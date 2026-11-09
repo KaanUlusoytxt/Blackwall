@@ -27,15 +27,19 @@ function renderFlows(flows) {
   for (const f of flows) {
     const tr = document.createElement("tr");
     if (f.id === selectedId) tr.classList.add("sel");
-    const status = f.error ? "ERR" : (f.status_code ?? "—");
+    const blocked = f.source === "blocked";
+    if (blocked) tr.classList.add("blocked");
+    const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
+    const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
+    const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
     tr.innerHTML = `
       <td>${f.id}</td>
       <td>${fmtTime(f.created_at)}</td>
-      <td class="${f.source === "repeater" ? "src-repeater" : ""}">${f.source}</td>
+      <td class="${srcCls}">${f.source}</td>
       <td class="m-${f.method}">${f.method}</td>
       <td title="${f.host}">${f.host}</td>
       <td title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</td>
-      <td class="${f.error ? "s-err" : statusClass(f.status_code)}">${status}</td>
+      <td class="${statusCls}" title="${blocked ? "out of scope" : ""}">${status}</td>
       <td>${f.resp_size ?? "—"}</td>
       <td>${f.duration_ms != null ? Math.round(f.duration_ms) : "—"}</td>`;
     tr.onclick = () => selectFlow(f.id);
@@ -266,6 +270,7 @@ for (const tab of document.querySelectorAll(".tab")) {
     $("#pane-" + tab.dataset.pane).classList.add("active");
     if (tab.dataset.pane === "websocket") { wsLoadFlows(); startWsPolling(); }
     else stopWsPolling();
+    if (tab.dataset.pane === "scope") loadScope();
   };
 }
 
@@ -547,6 +552,70 @@ $("#jwt-decode").onclick = jwtDecode;
 $("#jwt-jwk2pem").onclick = jwkToPem;
 $("#jwt-pem-copy").onclick = () => copyText($("#jwt-pem").value);
 $("#jwt-mr-go").onclick = recoverModulus;
+
+// ---- Scope & global headers --------------------------------------------
+function scopeHeaderRow(h) {
+  h = h || { name: "", value: "", enabled: true };
+  const row = document.createElement("div");
+  row.className = "rep-row scope-hrow";
+  const en = document.createElement("input");
+  en.type = "checkbox"; en.className = "scope-h-en"; en.checked = h.enabled !== false;
+  const name = document.createElement("input");
+  name.type = "text"; name.className = "scope-h-name"; name.placeholder = "Header-Name";
+  name.value = h.name || ""; name.style.flex = "1";
+  const val = document.createElement("input");
+  val.type = "text"; val.className = "scope-h-val"; val.placeholder = "value";
+  val.value = h.value || ""; val.style.flex = "1";
+  const del = document.createElement("button");
+  del.className = "mini danger"; del.textContent = "✕";
+  del.onclick = () => row.remove();
+  row.append(en, name, val, del);
+  return row;
+}
+
+function renderScopeHeaders(list) {
+  const box = $("#scope-headers");
+  box.innerHTML = "";
+  (list && list.length ? list : [{ name: "", value: "", enabled: true }])
+    .forEach((h) => box.appendChild(scopeHeaderRow(h)));
+}
+
+function applyScope(cfg) {
+  $("#scope-enabled").checked = !!cfg.scope_enabled;
+  $("#scope-hosts").value = (cfg.allowed_hosts || []).join("\n");
+  renderScopeHeaders(cfg.global_headers || []);
+  $("#scope-active").textContent = JSON.stringify(cfg, null, 2);
+}
+
+async function loadScope() {
+  const res = await fetch("/api/scope");
+  if (res.ok) applyScope(await res.json());
+}
+
+function collectScope() {
+  const hosts = $("#scope-hosts").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  const headers = [...$("#scope-headers").querySelectorAll(".scope-hrow")].map((row) => ({
+    name: row.querySelector(".scope-h-name").value.trim(),
+    value: row.querySelector(".scope-h-val").value,
+    enabled: row.querySelector(".scope-h-en").checked,
+  })).filter((h) => h.name);
+  return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, global_headers: headers };
+}
+
+async function saveScope() {
+  $("#scope-state").textContent = t("js.scopeSaving");
+  const res = await fetch("/api/scope", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(collectScope()),
+  });
+  if (!res.ok) { $("#scope-state").textContent = "⚠"; return; }
+  applyScope(await res.json());
+  $("#scope-state").textContent = t("js.scopeSaved");
+  setTimeout(() => { $("#scope-state").textContent = ""; }, 2500);
+}
+
+$("#scope-header-add").onclick = () => $("#scope-headers").appendChild(scopeHeaderRow());
+$("#scope-save").onclick = saveScope;
 $("#jwt-none").onclick = () => jwtSign("none");
 $("#jwt-hs256").onclick = () => jwtSign("HS256");
 $("#jwt-rs256").onclick = () => jwtSign("RS256");
@@ -1468,3 +1537,6 @@ oastStatus().then(() => { if ($("#oast-stop").disabled === false) startOastPolli
 
 // Repeater: one empty tab on load
 repNewTab(null);
+
+// Load the scope / global-header config on startup.
+loadScope();

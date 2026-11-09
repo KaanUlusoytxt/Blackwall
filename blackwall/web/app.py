@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import browser, collaborator, db, httpsend, oast, raw, tools
+from blackwall import browser, collaborator, config, db, httpsend, oast, raw, tools
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -158,6 +158,32 @@ def api_clear():
     finally:
         conn.close()
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Scope (bug-bounty allow-list) + global (researcher) headers
+# ---------------------------------------------------------------------------
+class ScopeConfig(BaseModel):
+    scope_enabled: Optional[bool] = None
+    allowed_hosts: object = None       # list[str] or a comma/space-separated string
+    global_headers: Optional[list] = None
+
+
+@app.get("/api/scope")
+def api_scope_get():
+    return config.load()
+
+
+@app.post("/api/scope")
+def api_scope_set(cfg: ScopeConfig):
+    data = dict(config.load())
+    if cfg.scope_enabled is not None:
+        data["scope_enabled"] = cfg.scope_enabled
+    if cfg.allowed_hosts is not None:
+        data["allowed_hosts"] = cfg.allowed_hosts
+    if cfg.global_headers is not None:
+        data["global_headers"] = cfg.global_headers
+    return config.save(data)
 
 
 # ---------------------------------------------------------------------------
@@ -826,6 +852,10 @@ async def api_raw_send(reqdata: RawSendRequest):
     if not (1 <= reqdata.port <= 65535):
         raise HTTPException(400, "port 1-65535 arası olmalı")
     sni = reqdata.sni.strip() if reqdata.sni else None
+    # Add the configured global (researcher) headers to the raw request text too.
+    reqdata.request1 = config.inject_into_raw_text(reqdata.request1)
+    if reqdata.request2:
+        reqdata.request2 = config.inject_into_raw_text(reqdata.request2)
 
     def _h2_req(text: str) -> dict:
         try:

@@ -56,6 +56,7 @@
         <button class="tab" data-pane="oast">OAST</button>
         <button class="tab" data-pane="decoder">Decoder</button>
         <button class="tab" data-pane="jwt">JWT</button>
+        <button class="tab" data-pane="scope">Scope</button>
       </div>
 
       <div class="pane active" id="pane-req">
@@ -427,6 +428,29 @@
             <div id="jwt-mr-results"></div>
           </div>
         </details>
+      </div>
+
+      <!-- Scope & global headers -->
+      <div class="pane" id="pane-scope">
+        <p class="jwt-hint" data-i18n="scope.intro">Bug bounty güvenliği: allow-list dışı host'lar proxy'de bloklanır (history'de BLOCKED). Global header'lar her giden isteğe eklenir (proxy/Repeater/Intruder/Raw).</p>
+
+        <label class="lbl"><input type="checkbox" id="scope-enabled" /> <span data-i18n="scope.enabled">Scope aktif — allow-list dışı host'ları blokla</span></label>
+        <label class="lbl" data-i18n="scope.hosts">İzinli host'lar (her satır bir host; *.domain = subdomain + apex wildcard)</label>
+        <textarea id="scope-hosts" rows="5" spellcheck="false" placeholder="*.example.com&#10;0a12.web-security-academy.net"></textarea>
+
+        <label class="lbl" data-i18n="scope.headers">Global istek header'ları (aktif olanlar her giden isteğe eklenir, aynı isim üzerine yazılır)</label>
+        <div id="scope-headers"></div>
+        <div class="rep-row">
+          <button id="scope-header-add" class="mini" data-i18n="scope.addHeader">+ header</button>
+        </div>
+
+        <div class="rep-row">
+          <button id="scope-save" data-i18n="scope.save">Kaydet</button>
+          <span id="scope-state" class="hint"></span>
+        </div>
+
+        <label class="lbl" data-i18n="scope.active">Aktif config (canlı)</label>
+        <pre id="scope-active" class="raw"></pre>
       </div>
     </section>
   </main>

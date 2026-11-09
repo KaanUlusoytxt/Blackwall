@@ -18,7 +18,7 @@ import time
 
 from mitmproxy import ctx, http
 
-from blackwall import db
+from blackwall import config, db
 
 
 class BlackwallAddon:
@@ -32,6 +32,23 @@ class BlackwallAddon:
         self._task: asyncio.Task | None = None
 
     # -- HTTP ---------------------------------------------------------------
+    def request(self, flow: http.HTTPFlow) -> None:
+        """Enforce bug-bounty scope and add the global (researcher) headers."""
+        cfg = config.load()
+        if not config.host_in_scope(flow.request.host, cfg):
+            # Out of scope: short-circuit so the request never reaches the target,
+            # and mark it so it is stored visibly as BLOCKED (not silently dropped).
+            flow.metadata["blackwall_blocked"] = True
+            flow.response = http.Response.make(
+                403,
+                b"Blocked by Blackwall: host is out of scope.\n",
+                {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"},
+            )
+            return
+        # In scope: apply the configured global headers (overwrite same-named).
+        for name, value in config.active_headers(cfg):
+            flow.request.headers[name] = value
+
     def response(self, flow: http.HTTPFlow) -> None:
         self._store(flow)
 
@@ -42,13 +59,15 @@ class BlackwallAddon:
     def _store(self, flow: http.HTTPFlow) -> None:
         req = flow.request
         resp = flow.response
+        blocked = bool(flow.metadata.get("blackwall_blocked"))
         duration_ms = None
         if resp is not None and req.timestamp_start and resp.timestamp_end:
             duration_ms = (resp.timestamp_end - req.timestamp_start) * 1000.0
+        error = config.BLOCKED_REASON if blocked else (str(flow.error) if flow.error else None)
         try:
             db.insert_flow(
                 self.conn,
-                source="proxy",
+                source="blocked" if blocked else "proxy",
                 method=req.method,
                 scheme=req.scheme,
                 host=req.host,
@@ -63,7 +82,7 @@ class BlackwallAddon:
                 resp_headers=list(resp.headers.items(multi=True)) if resp else None,
                 resp_body=resp.raw_content if resp else None,
                 duration_ms=duration_ms,
-                error=str(flow.error) if flow.error else None,
+                error=error,
                 created_at=req.timestamp_start,
             )
         except Exception as exc:

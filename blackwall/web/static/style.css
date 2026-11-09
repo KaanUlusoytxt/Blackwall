@@ -399,3 +399,10 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 .jwt-hint { color: var(--muted); font-size: 11px; margin: 8px 0 2px; }
 #jwt-mr-results .mr-cand { border: 1px solid var(--border); border-left: 2px solid var(--ok);
   padding: 6px 10px 10px; margin: 12px 0; background: rgba(70,211,105,0.03); }
+
+/* Scope: blocked (out-of-scope) history rows + global-header editor */
+#flows-body tr.blocked td { color: var(--err); opacity: .92; }
+.s-blocked, .src-blocked { color: var(--err); font-family: var(--hud); letter-spacing: .04em; }
+#pane-scope textarea, #pane-scope #scope-active { width: 100%; }
+.scope-hrow { align-items: center; gap: 6px; }
+.scope-hrow .scope-h-en { flex: 0 0 auto; margin: 0; }

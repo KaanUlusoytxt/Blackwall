@@ -70,6 +70,10 @@ def build_request(
     prepared Request is byte-identical for both tools.
     """
     final_headers = recompute_headers(headers, body)
+    # Add the configured global (researcher) headers to every outgoing request,
+    # overwriting any existing header with the same name.
+    from blackwall import config
+    final_headers = config.apply_to_pairs(final_headers)
     req = client.build_request(
         method.upper(),
         url,

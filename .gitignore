@@ -3,6 +3,10 @@
 *.db-wal
 *.db-shm
 
+# Runtime scope / global-header config (kullanıcıya özel)
+blackwall_config.json
+mcp_server.py.bak
+
 # mitmproxy CA ve sertifikalar
 *.pem
 *.cer

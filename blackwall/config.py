@@ -1,0 +1,195 @@
+"""Runtime config shared across processes: bug-bounty scope + global headers.
+
+The web process and the mitmproxy addon run as separate processes, so settings
+that both must see live in a small JSON file (``blackwall_config.json`` next to
+the DB, overridable via ``BLACKWALL_CONFIG``). The web UI writes it; the proxy
+addon re-reads it per request (cached by mtime).
+
+Config shape::
+
+    {
+      "scope_enabled": true,
+      "allowed_hosts": ["*.example.com", "0a12.web-security-academy.net"],
+      "global_headers": [{"name": "X-HackerOne-Research", "value": "<your-handle>",
+                          "enabled": true}]
+    }
+
+Scope: when ``scope_enabled`` and the list is non-empty, requests to hosts not in
+the allow-list are blocked at the proxy and marked BLOCKED in history. Entries can
+be exact hosts or ``*.domain`` wildcards (match subdomains and the apex).
+
+Global headers: every enabled header is added to every outgoing request (proxy,
+Repeater, Intruder, Raw), overwriting any existing header with the same name.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+# Shown in history (as the flow's `error`) for an out-of-scope request.
+BLOCKED_REASON = "BLOCKED (out of scope)"
+
+_DB_PATH = Path(os.environ.get("BLACKWALL_DB", Path(__file__).resolve().parent.parent / "blackwall.db"))
+CONFIG_PATH = Path(os.environ.get("BLACKWALL_CONFIG", _DB_PATH.parent / "blackwall_config.json"))
+
+_lock = threading.RLock()
+_cache: dict = {"mtime": None, "data": None}
+
+
+# -- normalization -----------------------------------------------------------
+def _norm_hosts(value) -> list[str]:
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    out, seen = [], set()
+    for h in value or []:
+        h = str(h).strip().lower().rstrip("/")
+        if h and h not in seen:
+            seen.add(h)
+            out.append(h)
+    return out
+
+
+def _norm_headers(value) -> list[dict]:
+    out = []
+    for h in value or []:
+        if not isinstance(h, dict):
+            continue
+        name = str(h.get("name", "")).strip()
+        if not name:
+            continue
+        out.append({
+            "name": name,
+            "value": str(h.get("value", "")),
+            "enabled": bool(h.get("enabled", True)),
+        })
+    return out
+
+
+def _normalize(data: dict) -> dict:
+    data = data if isinstance(data, dict) else {}
+    hosts = _norm_hosts(data.get("allowed_hosts"))
+    return {
+        "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
+        "allowed_hosts": hosts,
+        "global_headers": _norm_headers(data.get("global_headers")),
+    }
+
+
+def _seed() -> dict:
+    return _normalize({
+        "allowed_hosts": os.environ.get("BLACKWALL_ALLOWED_HOSTS", ""),
+        "global_headers": [],  # none by default; add yours in the Scope tab
+    })
+
+
+# -- load / save -------------------------------------------------------------
+def load() -> dict:
+    """Return the current config, re-reading the file when it has changed."""
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = None
+
+    with _lock:
+        if mtime is not None and _cache["mtime"] == mtime and _cache["data"] is not None:
+            return _cache["data"]
+
+    if mtime is None:
+        data = _seed()
+        try:
+            save(data)
+        except OSError:
+            pass
+        return data
+
+    try:
+        data = _normalize(json.loads(CONFIG_PATH.read_text("utf-8")))
+    except Exception:
+        data = _seed()
+
+    with _lock:
+        _cache["mtime"] = mtime
+        _cache["data"] = data
+    return data
+
+
+def save(data: dict) -> dict:
+    """Write the config (normalized) and refresh the cache."""
+    data = _normalize(data)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = None
+    with _lock:
+        _cache["mtime"] = mtime
+        _cache["data"] = data
+    return data
+
+
+# -- scope -------------------------------------------------------------------
+def host_in_scope(host: str, data: dict | None = None) -> bool:
+    """True if the host is in scope (or scope is disabled)."""
+    data = data if data is not None else load()
+    if not data.get("scope_enabled") or not data.get("allowed_hosts"):
+        return True
+    host = (host or "").lower()
+    if not host:
+        return False
+    for entry in data["allowed_hosts"]:
+        if entry == host:
+            return True
+        if entry.startswith("*."):
+            suffix = entry[1:]            # ".example.com"
+            if host == suffix[1:] or host.endswith(suffix):  # apex or subdomain
+                return True
+    return False
+
+
+# -- global headers ----------------------------------------------------------
+def active_headers(data: dict | None = None) -> list[tuple[str, str]]:
+    """Enabled (name, value) global headers."""
+    data = data if data is not None else load()
+    return [(h["name"], h["value"]) for h in data.get("global_headers", [])
+            if h.get("enabled") and h.get("name")]
+
+
+def apply_to_pairs(headers: list[tuple[str, str]], data: dict | None = None) -> list[tuple[str, str]]:
+    """Return `headers` with active global headers applied (same-name overwritten)."""
+    active = active_headers(data)
+    if not active:
+        return list(headers)
+    drop = {name.lower() for name, _ in active}
+    out = [(k, v) for (k, v) in headers if k.lower() not in drop]
+    out.extend(active)
+    return out
+
+
+def inject_into_raw_text(text: str, data: dict | None = None) -> str:
+    """Insert active global headers into an HTTP request's header block (text).
+
+    Overwrites same-named headers in the first (request-line) block. Preserves the
+    body and the original line ending. Best-effort: returns the text unchanged if
+    it has no recognizable header block.
+    """
+    active = active_headers(data)
+    if not active or not text.strip():
+        return text
+    eol = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(eol)
+    if len(lines) < 1 or not lines[0].strip():
+        return text
+    # Header block ends at the first empty line.
+    try:
+        blank = lines.index("")
+    except ValueError:
+        blank = len(lines)
+    drop = {name.lower() for name, _ in active}
+    kept = [ln for ln in lines[1:blank]
+            if ":" not in ln or ln.split(":", 1)[0].strip().lower() not in drop]
+    injected = [f"{name}: {value}" for name, value in active]
+    new_lines = [lines[0]] + kept + injected + lines[blank:]
+    return eol.join(new_lines)
