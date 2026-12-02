@@ -21,8 +21,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import (browser, collaborator, config, db, httpsend, intercept, matchreplace, oast,
-                       raw, security, session, tools)
+from blackwall import (browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
+                       payloads, raw, security, session, tools)
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -495,6 +495,23 @@ def api_flow_as_step(flow_id: int):
 
 
 # ---------------------------------------------------------------------------
+# Comparer
+# ---------------------------------------------------------------------------
+class CompareIn(BaseModel):
+    a: str = ""
+    b: str = ""
+    mode: str = "words"
+
+
+@app.post("/api/compare")
+async def api_compare(body: CompareIn):
+    try:
+        return await asyncio.to_thread(compare.diff, body.a, body.b, body.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+# ---------------------------------------------------------------------------
 # Intercept (Burp "Proxy → Intercept")
 # ---------------------------------------------------------------------------
 class InterceptSettings(BaseModel):
@@ -706,8 +723,15 @@ class IntruderStart(BaseModel):
     scheme: str = "https"
     host: str = ""                        # connection target (from source flow); else from Host header
     port: int = 0                         # 0 -> default per scheme
-    attack: str = "sniper"               # sniper | pitchfork | cluster
+    attack: str = "sniper"               # sniper | battering | pitchfork | cluster
     payload_sets: list[list[str]] = Field(default_factory=list)
+    # Optional generated payload sets (see blackwall/payloads.py); replace payload_sets.
+    payload_specs: Optional[list[dict]] = None
+    # Processing rules per plain payload set (index-aligned with payload_sets).
+    processing: list[list[dict]] = Field(default_factory=list)
+    grep_extract: list[str] = Field(default_factory=list)  # regexes; group 1 shown as a column
+    delay_ms: int = 0                     # throttle: minimum gap between request starts
+    jitter_ms: int = 0                    # + random 0..jitter
     concurrency: int = 10
     timeout: float = 15.0
     verify_tls: bool = False
@@ -724,10 +748,25 @@ def _prune_jobs() -> None:
 
 
 async def _run_intruder(job_id: str) -> None:
+    import random
+
     job = INTRUDER_JOBS[job_id]
     sem = asyncio.Semaphore(job["concurrency"])
     segments = job["segments"]
     cases: list[list[str]] = job["cases"]
+    pace_lock = asyncio.Lock()
+    pace = {"next": 0.0}
+
+    async def throttle() -> None:
+        """Space request starts by delay_ms (+ jitter), whatever the concurrency."""
+        if not job["delay_ms"] and not job["jitter_ms"]:
+            return
+        async with pace_lock:
+            now = time.monotonic()
+            if pace["next"] > now:
+                await asyncio.sleep(pace["next"] - now)
+            gap = job["delay_ms"] + (random.randint(0, job["jitter_ms"]) if job["jitter_ms"] else 0)
+            pace["next"] = time.monotonic() + gap / 1000.0
 
     async with httpx.AsyncClient(
         verify=job["verify_tls"],
@@ -750,7 +789,11 @@ async def _run_intruder(job_id: str) -> None:
                     "duration_ms": None,
                     "error": None,
                     "grep": [False] * len(grep_terms),
+                    "extract": [None] * len(job["extract"]),
                 }
+                await throttle()
+                if job["state"] == "cancelled":
+                    return
                 started = time.perf_counter()
                 sent_raw = concrete  # if parsing fails, at least keep the raw text
                 try:
@@ -775,6 +818,11 @@ async def _run_intruder(job_id: str) -> None:
                     # grep-match: search each string in the response BODY (before truncation)
                     if grep_terms:
                         result["grep"] = [(t in text) for t in grep_terms]
+                    if job["extract"] or job["recursive"]:
+                        full = session.response_text(resp)
+                        result["extract"] = [payloads.extract(rx, full) for rx in job["extract"]]
+                        if job["recursive"]:
+                            job["last_extract"] = payloads.extract(job["recursive"]["regex"], full)
                     truncated = len(text) > MAX_STORED_BODY
                     if truncated:
                         text = text[:MAX_STORED_BODY]
@@ -801,7 +849,22 @@ async def _run_intruder(job_id: str) -> None:
                     job["results"].append(result)
                     job["done"] += 1
 
-        await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
+        if job["recursive"]:
+            # Recursive grep: each payload is extracted from the previous response.
+            value = job["recursive"].get("initial") or ""
+            for i in range(job["total"]):
+                if job["state"] == "cancelled":
+                    break
+                job["last_extract"] = None
+                vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
+                await one(i, vals)
+                if job["last_extract"] is None:
+                    job["stopped"] = f"no match for the recursive grep regex after request {i}"
+                    job["total"] = i + 1
+                    break
+                value = job["last_extract"]
+        else:
+            await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
 
     if job["state"] != "cancelled":
         job["state"] = "done"
@@ -810,9 +873,33 @@ async def _run_intruder(job_id: str) -> None:
 @app.post("/api/intruder/start")
 async def api_intruder_start(cfg: IntruderStart):
     segments, defaults = tools.parse_positions(cfg.request_text)
+    recursive = None
     try:
-        cases = tools.build_cases(cfg.attack, defaults, cfg.payload_sets)
-    except ValueError as exc:
+        for rx in cfg.grep_extract:
+            re.compile(rx)
+        sets = cfg.payload_sets
+        if cfg.payload_specs is not None:
+            rec = [s for s in cfg.payload_specs if s.get("type") == "recursive"]
+            if rec:
+                if cfg.attack != "sniper" or len(defaults) != 1 or len(cfg.payload_specs) != 1:
+                    raise ValueError("recursive grep needs a sniper attack with exactly one position")
+                recursive = dict(rec[0])
+                if not recursive.get("regex"):
+                    raise ValueError("recursive grep needs a regex")
+                re.compile(recursive["regex"])
+                recursive["processing"] = payloads.validate_rules(recursive.get("processing"))
+                sets = [[""] * min(payloads.count(recursive), MAX_REQUESTS)]
+            else:
+                sets = []
+                for spec in cfg.payload_specs:
+                    spec = dict(spec)
+                    spec["processing"] = payloads.validate_rules(spec.get("processing"))
+                    sets.append(payloads.generate(spec, MAX_REQUESTS))
+        elif cfg.processing:
+            sets = [payloads.process(lst, payloads.validate_rules(cfg.processing[i]))
+                    if i < len(cfg.processing) else lst for i, lst in enumerate(sets)]
+        cases = tools.build_cases(cfg.attack, defaults, sets, MAX_REQUESTS)
+    except (ValueError, re.error) as exc:
         raise HTTPException(400, str(exc))
 
     if not cases:
@@ -826,7 +913,7 @@ async def api_intruder_start(cfg: IntruderStart):
 
     if cfg.host:
         _require_scope(cfg.host)
-    concurrency = max(1, min(cfg.concurrency, MAX_CONCURRENCY))
+    concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
     job_id = uuid.uuid4().hex[:12]
     INTRUDER_JOBS[job_id] = {
         "created": time.time(),
@@ -836,6 +923,12 @@ async def api_intruder_start(cfg: IntruderStart):
         "host": cfg.host.strip(),
         "port": cfg.port,
         "grep_terms": [t for t in (s.strip() for s in cfg.grep) if t],
+        "extract": [rx for rx in cfg.grep_extract if rx],
+        "recursive": recursive,
+        "last_extract": None,
+        "stopped": None,
+        "delay_ms": max(0, min(cfg.delay_ms, 600_000)),
+        "jitter_ms": max(0, min(cfg.jitter_ms, 600_000)),
         "segments": segments,
         "cases": cases,
         "concurrency": concurrency,
@@ -864,6 +957,8 @@ def api_intruder_status(job_id: str):
         "done": job["done"],
         "attack": job["attack"],
         "grep_terms": job["grep_terms"],
+        "extract": job["extract"],
+        "stopped": job["stopped"],
         "results": job["results"],
     }
 

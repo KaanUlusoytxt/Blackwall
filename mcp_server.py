@@ -311,7 +311,7 @@ def run_intruder(
     Args:
         request_text: raw HTTP request containing §...§ marked positions.
         payload_sets: payload list per position; for sniper a single list is enough.
-        attack: "sniper" | "pitchfork" | "cluster".
+        attack: "sniper" | "battering" | "pitchfork" | "cluster".
         target: target "https://host:port" (if omitted, taken from the Host header, scheme https).
         grep: strings to search in the response body; each is flagged present/absent per result.
         concurrency: number of concurrent requests (default 10).

@@ -1,0 +1,154 @@
+"""Intruder payload generation and processing (Burp "Payloads" tab).
+
+A payload *spec* describes one payload set::
+
+    {"type": "list",    "items": ["admin", "carlos"]}
+    {"type": "numbers", "from": 0, "to": 9999, "step": 1, "pad": 4, "base": "dec"}   # base: dec | hex
+    {"type": "brute",   "charset": "abc123", "min_len": 1, "max_len": 3}
+    {"type": "null",    "count": 50}                         # the same request N times
+    {"type": "recursive", "regex": "token=(\\w+)", "initial": "", "count": 20}
+        # payload i = extraction from response i-1 (runs sequentially; sniper, one position)
+
+plus optional ``"processing": [rule, ...]`` applied to every payload in order::
+
+    {"op": "prefix", "value": "x"}     {"op": "suffix", "value": "x"}
+    {"op": "replace", "match": "a", "replace": "b", "regex": false}
+    {"op": "transform", "name": "url-encode"}   # any Decoder op (base64-encode, md5, ...)
+    {"op": "url-encode-all"}           # every byte as %XX
+    {"op": "upper"} {"op": "lower"} {"op": "reverse"}
+    {"op": "skip-if", "regex": "^0"}   # drop payloads matching the regex
+"""
+from __future__ import annotations
+
+import itertools
+import re
+from typing import Optional
+
+from blackwall import tools
+
+TYPES = ("list", "numbers", "brute", "null", "recursive")
+OPS = ("prefix", "suffix", "replace", "transform", "url-encode-all", "upper", "lower",
+       "reverse", "skip-if")
+
+
+def _int(spec: dict, key: str, default: int) -> int:
+    try:
+        return int(spec.get(key, default))
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be an integer")
+
+
+def count(spec: dict) -> int:
+    """Number of payloads the spec produces (before skip-if), without generating them."""
+    t = spec.get("type", "list")
+    if t == "list":
+        return len(spec.get("items") or [])
+    if t == "numbers":
+        a, b, step = _int(spec, "from", 0), _int(spec, "to", 0), _int(spec, "step", 1)
+        if step == 0:
+            raise ValueError("step cannot be 0")
+        if (b - a) * step < 0:
+            return 0
+        return abs(b - a) // abs(step) + 1
+    if t == "brute":
+        cs = len(set(spec.get("charset") or ""))
+        lo, hi = _int(spec, "min_len", 1), _int(spec, "max_len", 1)
+        if cs == 0 or lo < 0 or hi < lo:
+            raise ValueError("brute forcer needs a charset and 0 <= min_len <= max_len")
+        return sum(cs ** n for n in range(lo, hi + 1))
+    if t == "null":
+        return max(0, _int(spec, "count", 1))
+    if t == "recursive":
+        return max(0, _int(spec, "count", 1))
+    raise ValueError(f"unknown payload type: {t}")
+
+
+def generate(spec: dict, limit: int) -> list[str]:
+    """Materialise a (non-recursive) spec. Raises if it exceeds ``limit``."""
+    n = count(spec)
+    if n > limit:
+        raise ValueError(f"payload set produces {n} payloads, limit {limit}")
+    t = spec.get("type", "list")
+    if t == "list":
+        out = [str(x) for x in spec.get("items") or []]
+    elif t == "numbers":
+        a, b, step = _int(spec, "from", 0), _int(spec, "to", 0), _int(spec, "step", 1)
+        pad = max(0, _int(spec, "pad", 0))
+        hexa = spec.get("base") == "hex"
+        stop = b + (1 if step > 0 else -1)
+        out = [(format(i, "x") if hexa else str(i)).zfill(pad) if i >= 0
+               else "-" + (format(-i, "x") if hexa else str(-i)).zfill(pad)
+               for i in range(a, stop, step)]
+    elif t == "brute":
+        cs = "".join(dict.fromkeys(spec.get("charset") or ""))   # unique, order kept
+        lo, hi = _int(spec, "min_len", 1), _int(spec, "max_len", 1)
+        out = ["".join(p) for n in range(lo, hi + 1) for p in itertools.product(cs, repeat=n)]
+    elif t == "null":
+        out = [""] * n
+    else:
+        raise ValueError("recursive payloads are generated while the attack runs")
+    return process(out, spec.get("processing") or [])
+
+
+def validate_rules(rules: list) -> list[dict]:
+    clean = []
+    for r in rules or []:
+        if not isinstance(r, dict) or r.get("op") not in OPS:
+            raise ValueError(f"unknown processing rule: {r!r}")
+        if r["op"] == "transform" and r.get("name") not in tools.DECODER_OPS:
+            raise ValueError(f"unknown transform: {r.get('name')!r}")
+        if (r["op"] == "replace" and r.get("regex")) or r["op"] == "skip-if":
+            try:
+                re.compile(r.get("match") if r["op"] == "replace" else r.get("regex") or "")
+            except re.error as exc:
+                raise ValueError(f"invalid regex in processing rule: {exc}")
+        clean.append(r)
+    return clean
+
+
+def process_one(p: str, rules: list[dict]) -> Optional[str]:
+    """Apply the rules; None means the payload is skipped."""
+    for r in rules:
+        op = r["op"]
+        if op == "prefix":
+            p = str(r.get("value", "")) + p
+        elif op == "suffix":
+            p = p + str(r.get("value", ""))
+        elif op == "replace":
+            m, rep = str(r.get("match", "")), str(r.get("replace", ""))
+            if r.get("regex"):
+                p = re.sub(m, re.sub(r"\$(\d+)", r"\\g<\1>", rep), p)
+            elif m:
+                p = p.replace(m, rep)
+        elif op == "transform":
+            p = tools.apply_op(r["name"], p)
+        elif op == "url-encode-all":
+            p = "".join(f"%{b:02X}" for b in p.encode("utf-8"))
+        elif op == "upper":
+            p = p.upper()
+        elif op == "lower":
+            p = p.lower()
+        elif op == "reverse":
+            p = p[::-1]
+        elif op == "skip-if":
+            if re.search(r.get("regex") or "", p):
+                return None
+    return p
+
+
+def process(items: list[str], rules: list[dict]) -> list[str]:
+    if not rules:
+        return list(items)
+    out = []
+    for p in items:
+        q = process_one(p, rules)
+        if q is not None:
+            out.append(q)
+    return out
+
+
+def extract(regex: str, text: str) -> Optional[str]:
+    m = re.search(regex, text)
+    if not m:
+        return None
+    return m.group(1) if m.groups() else m.group(0)

@@ -55,6 +55,7 @@
         <button class="tab" data-pane="race">Race</button>
         <button class="tab" data-pane="websocket">WebSocket</button>
         <button class="tab" data-pane="oast">OAST</button>
+        <button class="tab" data-pane="comparer">Comparer</button>
         <button class="tab" data-pane="decoder">Decoder</button>
         <button class="tab" data-pane="jwt">JWT</button>
         <button class="tab" data-pane="scope">Scope</button>
@@ -64,6 +65,10 @@
       <div class="pane active" id="pane-req">
         <div class="rep-row">
           <button id="req-to-repeater" data-i18n="req.toRepeater">→ Repeater (yeni sekme)</button>
+          <button id="req-cmp-a" class="mini" data-i18n="cmp.reqToA">istek → Comparer A</button>
+          <button id="req-cmp-b" class="mini" data-i18n="cmp.reqToB">istek → Comparer B</button>
+          <button id="resp-cmp-a" class="mini" data-i18n="cmp.respToA">yanıt → Comparer A</button>
+          <button id="resp-cmp-b" class="mini" data-i18n="cmp.respToB">yanıt → Comparer B</button>
         </div>
         <pre id="req-view" class="raw" data-i18n="req.empty">Soldan bir akış seçin.</pre>
       </div>
@@ -163,12 +168,15 @@
           <label class="inline"><span data-i18n="intr.attack">Saldırı:</span>
             <select id="intr-attack">
               <option value="sniper" data-i18n="intr.attack.sniper">sniper (tek liste, her konuma sırayla)</option>
+              <option value="battering" data-i18n="intr.attack.battering">battering ram (tek liste, tüm konumlara aynı)</option>
               <option value="pitchfork" data-i18n="intr.attack.pitchfork">pitchfork (konum başına liste, eşli)</option>
               <option value="cluster" data-i18n="intr.attack.cluster">cluster bomb (tüm kombinasyonlar)</option>
             </select>
           </label>
           <label class="inline"><span data-i18n="intr.conc">eşzamanlılık</span> <input id="intr-conc" type="number" value="10" min="1" max="100" /></label>
           <label class="inline"><span data-i18n="intr.timeout">timeout(s)</span> <input id="intr-timeout" type="number" value="15" min="1" /></label>
+          <label class="inline" data-i18n-title="intr.delay.title" title="İstek başlangıçları arası en az bekleme (hız sınırı)"><span data-i18n="intr.delay">gecikme ms</span> <input id="intr-delay" type="number" value="0" min="0" /></label>
+          <label class="inline"><span data-i18n="intr.jitter">+rastgele ms</span> <input id="intr-jitter" type="number" value="0" min="0" /></label>
         </div>
         <div class="rep-opts">
           <label><input id="intr-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
@@ -181,6 +189,8 @@
 
         <label class="lbl"><span data-i18n="intr.grep">grep-match</span> <span class="hint" data-i18n="intr.grepHint">(yanıt gövdesinde aranacak metinler — her satır bir sütun)</span></label>
         <textarea id="intr-grep" rows="3" spellcheck="false" data-i18n-ph="intr.grepPh" placeholder="ör. Welcome&#10;Invalid password&#10;error"></textarea>
+        <label class="lbl"><span data-i18n="intr.extract">grep-extract</span> <span class="hint" data-i18n="intr.extractHint">(yanıttan regex ile çekilecek değer, grup 1 — her satır bir sütun)</span></label>
+        <textarea id="intr-extract" rows="2" spellcheck="false" placeholder="&lt;title&gt;(.*?)&lt;/title&gt;&#10;Set-Cookie: session=(\w+)"></textarea>
 
         <div class="rep-row">
           <button id="intr-start" data-i18n="intr.start">Saldırıyı başlat</button>
@@ -208,7 +218,8 @@
             <tbody id="intr-tbody"></tbody>
           </table>
         </div>
-        <label class="lbl"><span data-i18n="intr.fullResp">Tam yanıt</span> <span id="intr-detail-idx" class="hint"></span></label>
+        <label class="lbl"><span data-i18n="intr.fullResp">Tam yanıt</span> <span id="intr-detail-idx" class="hint"></span>
+          <button id="intr-cmp-a" class="mini" data-i18n="cmp.toA">→ Comparer A</button><button id="intr-cmp-b" class="mini" data-i18n="cmp.toB">→ Comparer B</button></label>
         <pre id="intr-detail" class="raw"></pre>
       </div>
 
@@ -359,6 +370,31 @@
       </div>
 
       <!-- Decoder -->
+
+      <!-- Comparer -->
+      <div class="pane" id="pane-comparer">
+        <div class="rep-row">
+          <label class="inline"><span data-i18n="cmp.mode">karşılaştır:</span>
+            <select id="cmp-mode">
+              <option value="words" data-i18n="cmp.words">kelime</option>
+              <option value="bytes" data-i18n="cmp.bytes">karakter</option>
+              <option value="lines" data-i18n="cmp.lines">satır</option>
+            </select></label>
+          <button id="cmp-run" data-i18n="cmp.run">Karşılaştır</button>
+          <button id="cmp-swap" class="mini" data-i18n="cmp.swap">A ⇄ B</button>
+          <button id="cmp-clear" class="mini danger" data-i18n="cmp.clear">temizle</button>
+          <span id="cmp-state" class="hint"></span>
+        </div>
+        <div class="cmp-cols">
+          <div class="cmp-col"><label class="lbl">A</label><textarea id="cmp-a" class="raw-ta" spellcheck="false"></textarea></div>
+          <div class="cmp-col"><label class="lbl">B</label><textarea id="cmp-b" class="raw-ta" spellcheck="false"></textarea></div>
+        </div>
+        <div class="cmp-cols" id="cmp-result" hidden>
+          <pre id="cmp-out-a" class="cmp-out"></pre>
+          <pre id="cmp-out-b" class="cmp-out"></pre>
+        </div>
+      </div>
+
       <div class="pane" id="pane-decoder">
         <label class="lbl" data-i18n="dec.input">Girdi</label>
         <textarea id="dec-input" rows="4" spellcheck="false"></textarea>

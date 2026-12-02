@@ -436,3 +436,26 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 
 /* The hidden attribute always wins over component display rules. */
 [hidden] { display: none !important; }
+
+/* Intruder payload types / processing */
+.pset .pset-type { margin-left: 8px; }
+.pset .spec-params { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 4px 0; }
+.pset .spec-params input { width: 110px; }
+.pset .spec-params input.wide { width: 260px; }
+.pset .proc-rows { display: flex; flex-direction: column; gap: 3px; margin: 4px 0; }
+.pset .proc-row { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.pset .proc-row input[type=text] { width: 150px; font-family: var(--mono); }
+.ex-cell { font-family: var(--mono); color: var(--accent); max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Comparer */
+.cmp-cols { display: flex; gap: 8px; min-height: 0; }
+.cmp-col { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.cmp-col textarea { min-height: 160px; }
+#cmp-result { flex: 1; margin-top: 8px; }
+.cmp-out { flex: 1; min-width: 0; margin: 0; padding: 8px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; background: var(--bg-deep); border: 1px solid var(--border); overflow: auto; max-height: 60vh; }
+.cmp-out .d-del { background: rgba(255, 60, 60, .28); }
+.cmp-out .d-ins { background: rgba(80, 200, 120, .25); }
+.cmp-out .d-chg { background: rgba(255, 190, 60, .28); }
+
+/* Long tool panes scroll instead of squeezing their sections. */
+#pane-intruder > *, #pane-session > * { flex-shrink: 0; }

@@ -430,7 +430,7 @@ def build_request(segments: list[str], values: list[str]) -> str:
 
 
 def build_cases(
-    attack: str, defaults: list[str], payload_sets: list[list[str]]
+    attack: str, defaults: list[str], payload_sets: list[list[str]], max_cases: int = 10_000
 ) -> list[list[str]]:
     """Produce the per-request position values (length = position count) per attack type."""
     n = len(defaults)
@@ -449,6 +449,12 @@ def build_cases(
                 cases.append(values)
         return cases
 
+    if attack == "battering":
+        # Battering ram: the same payload goes into every position at once.
+        if not payload_sets or not payload_sets[0]:
+            raise ValueError("battering ram requires one payload list")
+        return [[p] * n for p in payload_sets[0]]
+
     if attack == "pitchfork":
         if len(payload_sets) < n:
             raise ValueError(f"pitchfork requires {n} lists (one per position)")
@@ -461,6 +467,11 @@ def build_cases(
         lists = [payload_sets[i] for i in range(n)]
         if any(len(x) == 0 for x in lists):
             raise ValueError("cluster bomb requires each list to have at least one payload")
+        total = 1
+        for x in lists:
+            total *= len(x)
+        if total > max_cases:
+            raise ValueError(f"cluster bomb would produce {total} requests, limit {max_cases}")
         return [list(combo) for combo in itertools.product(*lists)]
 
     raise ValueError(f"unknown attack type: {attack}")

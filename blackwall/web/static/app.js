@@ -646,7 +646,7 @@ $("#jwt-privkey-copy").onclick = () => copyText($("#jwt-privkey").value);
 $("#jwt-jwks-copy").onclick = () => copyText($("#jwt-jwks").value);
 
 // ---- Intruder ----------------------------------------------------------
-const intr = { jobId: null, results: [], poll: null, sort: { key: "index", dir: 1 }, selIdx: null, grepTerms: [], grepFilter: {} };
+const intr = { jobId: null, results: [], poll: null, sort: { key: "index", dir: 1 }, selIdx: null, grepTerms: [], grepFilter: {}, extract: [], detail: null };
 const psetCache = [];
 
 function rawFromFlow(f) {
@@ -694,16 +694,20 @@ function currentAttack() { return $("#intr-attack").value; }
 
 function neededEditors() {
   const pos = countPositions($("#intr-req").value);
-  if (currentAttack() === "sniper") return pos > 0 ? 1 : 0;
+  if (currentAttack() === "sniper" || currentAttack() === "battering") return pos > 0 ? 1 : 0;
   return pos;
 }
 
 function rebuildPayloadEditors() {
   const container = $("#intr-payloads");
   const n = neededEditors();
-  const sniper = currentAttack() === "sniper";
-  // keep the current values
-  container.querySelectorAll("textarea").forEach((ta) => { psetCache[+ta.dataset.i] = ta.value; });
+  const sniper = currentAttack() === "sniper" || currentAttack() === "battering";
+  // keep the current values (list text + type/params/processing)
+  container.querySelectorAll(".pset").forEach((d) => {
+    const i = +d.dataset.i;
+    psetCache[i] = d.querySelector("textarea").value;
+    psetState[i] = psetRead(d);
+  });
   container.innerHTML = "";
   if (n === 0) {
     container.innerHTML = `<div class="hint">${escapeHtml(t("js.intrMarkHint"))}</div>`;
@@ -714,8 +718,31 @@ function rebuildPayloadEditors() {
     const label = sniper ? t("js.intrSingleList") : t("js.intrPosition", { n: i + 1 });
     const div = document.createElement("div");
     div.className = "pset";
+    div.dataset.i = i;
     div.innerHTML = `
-      <div class="pset-head">${escapeHtml(label)}</div>
+      <div class="pset-head">${escapeHtml(label)}
+        <select class="pset-type">
+          <option value="list">${escapeHtml(t("pt.list"))}</option>
+          <option value="numbers">${escapeHtml(t("pt.numbers"))}</option>
+          <option value="brute">${escapeHtml(t("pt.brute"))}</option>
+          <option value="null">${escapeHtml(t("pt.null"))}</option>
+          <option value="recursive">${escapeHtml(t("pt.recursive"))}</option>
+        </select>
+        <input type="file" class="pset-file" accept=".txt,.lst,text/plain" title="${escapeHtml(t("pt.fileTitle"))}" />
+      </div>
+      <div class="spec-params" hidden>
+        <span class="sp sp-numbers">${escapeHtml(t("js.intrFrom"))} <input type="number" class="n-from" value="0" />
+          ${escapeHtml(t("js.intrTo"))} <input type="number" class="n-to" value="99" />
+          ${escapeHtml(t("js.intrStep"))} <input type="number" class="n-step" value="1" />
+          ${escapeHtml(t("pt.pad"))} <input type="number" class="n-pad" value="0" min="0" />
+          <select class="n-base"><option value="dec">dec</option><option value="hex">hex</option></select></span>
+        <span class="sp sp-brute">${escapeHtml(t("pt.charset"))} <input type="text" class="wide b-cs" value="abcdefghijklmnopqrstuvwxyz0123456789" />
+          min <input type="number" class="b-min" value="1" min="0" /> max <input type="number" class="b-max" value="2" min="0" /></span>
+        <span class="sp sp-null">${escapeHtml(t("pt.count"))} <input type="number" class="z-count" value="20" min="1" /></span>
+        <span class="sp sp-recursive">regex <input type="text" class="wide r-regex" placeholder="token=(\\w+)" />
+          ${escapeHtml(t("pt.initial"))} <input type="text" class="r-init" />
+          ${escapeHtml(t("pt.count"))} <input type="number" class="r-count" value="20" min="1" /></span>
+      </div>
       <textarea data-i="${i}" rows="4" spellcheck="false" placeholder="${escapeHtml(t("js.intrPayloadPh"))}"></textarea>
       <div class="gen">
         <span class="hint">${escapeHtml(t("js.intrNumber"))}</span>
@@ -728,8 +755,23 @@ function rebuildPayloadEditors() {
         <button class="mini g-char">${escapeHtml(t("js.addWord"))}</button>
         <span class="cnt"></span>
       </div>`;
+    div.insertAdjacentHTML("beforeend", `
+      <div class="proc-head"><span class="hint">${escapeHtml(t("pt.processing"))}</span>
+        <button class="mini proc-add">${escapeHtml(t("pt.addRule"))}</button></div>
+      <div class="proc-rows"></div>`);
+    div.querySelector(".proc-add").onclick = () => { procAddRow(div, null); updateEstimate(); };
+    div.querySelector(".pset-type").onchange = () => { psetApplyType(div); updateEstimate(); };
+    div.querySelectorAll(".spec-params input, .spec-params select").forEach((x) => { x.oninput = updateEstimate; });
+    div.querySelector(".pset-file").onchange = async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const text = await f.text();
+      appendLines(div.querySelector("textarea"), linesOf(text));
+      e.target.value = "";
+    };
     const ta = div.querySelector("textarea");
     ta.value = psetCache[i] || "";
+    psetRestore(div, psetState[i]);
     ta.oninput = () => { psetCache[i] = ta.value; updateCount(div, ta); updateEstimate(); };
     div.querySelector(".g-num").onclick = () => {
       const a = parseInt(div.querySelector(".g-from").value, 10);
@@ -750,6 +792,118 @@ function rebuildPayloadEditors() {
     updateCount(div, ta);
   }
   updateEstimate();
+}
+
+// ---- payload types / processing (per payload set) ----
+const psetState = [];
+const PROC_OPS = ["prefix", "suffix", "replace", "transform", "url-encode-all", "upper", "lower", "reverse", "skip-if"];
+const PROC_TRANSFORMS = ["url-encode", "url-decode", "base64-encode", "base64-decode", "base64url-encode",
+  "html-encode", "html-decode", "hex-encode", "hex-decode", "md5", "sha1", "sha256"];
+
+function procAddRow(div, rule) {
+  rule = rule || { op: "prefix" };
+  const row = el("div", { class: "proc-row" });
+  const op = elSelect(PROC_OPS.map((o) => [o, t("po." + o)]), rule.op, "po-op");
+  const a = el("input", { type: "text", class: "po-a" });
+  const b = el("input", { type: "text", class: "po-b" });
+  const tr = elSelect(PROC_TRANSFORMS.map((x) => [x, x]), rule.name || "url-encode", "po-tr");
+  const rx = el("label", { class: "inline" }, el("input", { type: "checkbox", class: "po-rx", checked: !!rule.regex }), " regex");
+  const del = el("button", { class: "mini", text: "✕", onclick: () => { row.remove(); updateEstimate(); } });
+  const sync = () => {
+    const o = op.value;
+    a.hidden = !["prefix", "suffix", "replace", "skip-if"].includes(o);
+    b.hidden = o !== "replace";
+    rx.hidden = o !== "replace";
+    tr.hidden = o !== "transform";
+    a.placeholder = o === "replace" ? t("ss.match") : (o === "skip-if" ? "regex" : t("pt.value"));
+    b.placeholder = t("ss.replace");
+  };
+  op.onchange = sync;
+  a.value = rule.op === "replace" ? (rule.match || "") : (rule.op === "skip-if" ? (rule.regex || "") : (rule.value || ""));
+  b.value = rule.replace || "";
+  row.append(op, a, b, tr, rx, del);
+  sync();
+  div.querySelector(".proc-rows").appendChild(row);
+}
+
+function procRead(div) {
+  return [...div.querySelectorAll(".proc-row")].map((row) => {
+    const op = row.querySelector(".po-op").value;
+    const a = row.querySelector(".po-a").value;
+    if (op === "prefix" || op === "suffix") return { op, value: a };
+    if (op === "replace") return { op, match: a, replace: row.querySelector(".po-b").value, regex: row.querySelector(".po-rx").checked };
+    if (op === "skip-if") return { op, regex: a };
+    if (op === "transform") return { op, name: row.querySelector(".po-tr").value };
+    return { op };
+  });
+}
+
+function psetApplyType(div) {
+  const type = div.querySelector(".pset-type").value;
+  const params = div.querySelector(".spec-params");
+  params.hidden = type === "list";
+  params.querySelectorAll(".sp").forEach((x) => { x.hidden = !x.classList.contains("sp-" + type); });
+  div.querySelector("textarea").hidden = type !== "list";
+  div.querySelector(".gen").hidden = type !== "list";
+  div.querySelector(".pset-file").hidden = type !== "list";
+}
+
+function psetRead(div) {
+  const q = (c) => div.querySelector(c);
+  return {
+    type: q(".pset-type").value,
+    numbers: { from: q(".n-from").value, to: q(".n-to").value, step: q(".n-step").value, pad: q(".n-pad").value, base: q(".n-base").value },
+    brute: { charset: q(".b-cs").value, min_len: q(".b-min").value, max_len: q(".b-max").value },
+    null: { count: q(".z-count").value },
+    recursive: { regex: q(".r-regex").value, initial: q(".r-init").value, count: q(".r-count").value },
+    processing: procRead(div),
+  };
+}
+
+function psetRestore(div, st) {
+  if (st) {
+    const set = (c, v) => { if (v != null) div.querySelector(c).value = v; };
+    set(".pset-type", st.type);
+    set(".n-from", st.numbers.from); set(".n-to", st.numbers.to); set(".n-step", st.numbers.step);
+    set(".n-pad", st.numbers.pad); set(".n-base", st.numbers.base);
+    set(".b-cs", st.brute.charset); set(".b-min", st.brute.min_len); set(".b-max", st.brute.max_len);
+    set(".z-count", st.null.count);
+    set(".r-regex", st.recursive.regex); set(".r-init", st.recursive.initial); set(".r-count", st.recursive.count);
+    (st.processing || []).forEach((r) => procAddRow(div, r));
+  }
+  psetApplyType(div);
+}
+
+function psetSpec(div) {
+  const st = psetRead(div);
+  const num = (v, d) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n; };
+  let spec;
+  if (st.type === "numbers") spec = { type: "numbers", from: num(st.numbers.from, 0), to: num(st.numbers.to, 0), step: num(st.numbers.step, 1), pad: num(st.numbers.pad, 0), base: st.numbers.base };
+  else if (st.type === "brute") spec = { type: "brute", charset: st.brute.charset, min_len: num(st.brute.min_len, 1), max_len: num(st.brute.max_len, 1) };
+  else if (st.type === "null") spec = { type: "null", count: num(st.null.count, 1) };
+  else if (st.type === "recursive") spec = { type: "recursive", regex: st.recursive.regex, initial: st.recursive.initial, count: num(st.recursive.count, 1) };
+  else spec = { type: "list", items: linesOf(div.querySelector("textarea").value) };
+  spec.processing = st.processing;
+  return spec;
+}
+
+function specCount(spec) {
+  if (spec.type === "list") return spec.items.length;
+  if (spec.type === "numbers") {
+    if (!spec.step || (spec.to - spec.from) * spec.step < 0) return 0;
+    return Math.floor(Math.abs(spec.to - spec.from) / Math.abs(spec.step)) + 1;
+  }
+  if (spec.type === "brute") {
+    const cs = new Set([...spec.charset]).size;
+    let n = 0;
+    for (let l = spec.min_len; l <= spec.max_len; l++) n += Math.pow(cs, l);
+    return n;
+  }
+  return Math.max(0, spec.count || 0);
+}
+
+function getPayloadSpecs() {
+  return [...$("#intr-payloads").querySelectorAll(".pset")].map(psetSpec);
 }
 
 function appendLines(ta, items) {
@@ -774,11 +928,12 @@ function getPayloadSets() {
 function updateEstimate() {
   const pos = countPositions($("#intr-req").value);
   $("#intr-poscount").textContent = pos;
-  const sets = getPayloadSets();
+  const sets = getPayloadSpecs().map((sp) => ({ length: specCount(sp) }));
   let est = 0;
   const attack = currentAttack();
   if (pos > 0 && sets.length) {
     if (attack === "sniper") est = pos * (sets[0] ? sets[0].length : 0);
+    else if (attack === "battering") est = sets[0] ? sets[0].length : 0;
     else if (attack === "pitchfork") est = sets.length >= pos ? Math.min(...sets.slice(0, pos).map((s) => s.length)) : 0;
     else if (attack === "cluster") est = sets.length >= pos ? sets.slice(0, pos).reduce((a, s) => a * s.length, 1) : 0;
   }
@@ -817,6 +972,10 @@ async function intruderStart() {
     port: tgt.port,
     attack: currentAttack(),
     payload_sets: getPayloadSets(),
+    payload_specs: getPayloadSpecs(),
+    grep_extract: linesOf($("#intr-extract").value),
+    delay_ms: parseInt($("#intr-delay").value, 10) || 0,
+    jitter_ms: parseInt($("#intr-jitter").value, 10) || 0,
     concurrency: parseInt($("#intr-conc").value, 10) || 10,
     timeout: parseFloat($("#intr-timeout").value) || 15,
     verify_tls: $("#intr-verify").checked,
@@ -845,8 +1004,10 @@ async function pollIntruder() {
   const data = await res.json();
   intr.results = data.results;
   ensureGrepUI(data.grep_terms || []);
+  ensureExtractUI(data.extract || []);
   $("#intr-progress").textContent =
-    `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total}`;
+    `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total}` +
+    (data.stopped ? " · " + data.stopped : "");
   renderIntrTable();
   if (data.state === "running") {
     intr.poll = setTimeout(pollIntruder, 500);
@@ -916,6 +1077,25 @@ function ensureGrepUI(terms) {
   });
 }
 
+function ensureExtractUI(rxs) {
+  const same = rxs.length === intr.extract.length && rxs.every((x, i) => x === intr.extract[i]);
+  if (same) return;
+  intr.extract = rxs.slice();
+  const headRow = document.querySelector("#intr-table thead tr");
+  headRow.querySelectorAll("th.ex-col").forEach((th) => th.remove());
+  rxs.forEach((rx, i) => {
+    const th = el("th", { class: "ex-col", title: rx, text: "⇲ " + grepLabel(rx) });
+    th.dataset.sort = "ex:" + i;
+    th.onclick = () => {
+      const key = th.dataset.sort;
+      if (intr.sort.key === key) intr.sort.dir *= -1;
+      else intr.sort = { key, dir: 1 };
+      renderIntrTable();
+    };
+    headRow.appendChild(th);
+  });
+}
+
 function passFilter(r) {
   if ($("#intr-f-err").checked && !r.error) return false;
   const sf = $("#intr-f-status").value.trim();
@@ -948,6 +1128,10 @@ function renderIntrTable() {
       const gi = +key.slice(5);
       x = (a.grep && a.grep[gi]) ? 1 : 0;
       y = (b.grep && b.grep[gi]) ? 1 : 0;
+    } else if (typeof key === "string" && key.indexOf("ex:") === 0) {
+      const ei = +key.slice(3);
+      x = (a.extract && a.extract[ei]) || "";
+      y = (b.extract && b.extract[ei]) || "";
     } else {
       x = a[key]; y = b[key];
       if (key === "payloads") { x = (x || []).join(","); y = (y || []).join(","); }
@@ -974,7 +1158,11 @@ function renderIntrTable() {
       <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
       <td>${escapeHtml(r.length ?? "—")}</td>
       <td>${r.duration_ms != null ? Math.round(r.duration_ms) : "—"}</td>
-      <td title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>${grepCells}`;
+      <td title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>${grepCells}${
+        intr.extract.map((_, i) => {
+          const v = r.extract ? r.extract[i] : null;
+          return `<td class="ex-cell" title="${escapeHtml(v ?? "")}">${escapeHtml(v ?? "—")}</td>`;
+        }).join("")}`;
     tr.onclick = () => showIntrDetail(r.index);
     tbody.appendChild(tr);
   }
@@ -989,6 +1177,7 @@ async function showIntrDetail(index) {
   $("#intr-detail-idx").textContent = `#${index}`;
   const row = (intr.results || []).find((r) => r.index === index);
   const notes = row && row.session ? row.session.map((n) => "# session: " + n).join("\n") + "\n\n" : "";
+  intr.detail = data;
   $("#intr-detail").textContent = notes +
     "=== " + t("js.reqSection") + " ===\n" + data.request + "\n\n=== " + t("js.respSection") + " ===\n" + data.response;
 }
@@ -2035,3 +2224,42 @@ $("#sr-save").onclick = async () => {
 
 function ssLoadAll() { mrLoad(); ssLoadSettings(); jarLoad(); macroLoad(macroCur && macroCur.id); }
 document.querySelector('.tab[data-pane="session"]').addEventListener("click", ssLoadAll);
+
+
+// ---- Comparer ----------------------------------------------------------
+function cmpSet(side, text) {
+  $("#cmp-" + side).value = text || "";
+  $("#cmp-state").textContent = t("cmp.loaded", { side: side.toUpperCase() });
+}
+function cmpRender(target, segs) {
+  const out = $(target);
+  out.textContent = "";
+  for (const [tag, text] of segs) {
+    if (tag === "eq") out.appendChild(document.createTextNode(text));
+    else out.appendChild(el("span", { class: "d-" + tag, text }));
+  }
+}
+async function cmpRun() {
+  const { ok, data } = await ssJson("/api/compare", "POST", {
+    a: $("#cmp-a").value, b: $("#cmp-b").value, mode: $("#cmp-mode").value,
+  });
+  if (!ok) { $("#cmp-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  cmpRender("#cmp-out-a", data.a);
+  cmpRender("#cmp-out-b", data.b);
+  $("#cmp-result").hidden = false;
+  $("#cmp-state").textContent = data.identical ? t("cmp.identical")
+    : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) });
+}
+$("#cmp-run").onclick = cmpRun;
+$("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; };
+$("#cmp-clear").onclick = () => { $("#cmp-a").value = ""; $("#cmp-b").value = ""; $("#cmp-result").hidden = true; $("#cmp-state").textContent = ""; };
+function cmpFromFlow(side, part) {
+  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  cmpSet(side, $(part === "req" ? "#req-view" : "#resp-view").textContent);
+}
+$("#req-cmp-a").onclick = () => cmpFromFlow("a", "req");
+$("#req-cmp-b").onclick = () => cmpFromFlow("b", "req");
+$("#resp-cmp-a").onclick = () => cmpFromFlow("a", "resp");
+$("#resp-cmp-b").onclick = () => cmpFromFlow("b", "resp");
+$("#intr-cmp-a").onclick = () => { if (intr.detail) cmpSet("a", intr.detail.response); };
+$("#intr-cmp-b").onclick = () => { if (intr.detail) cmpSet("b", intr.detail.response); };
