@@ -99,6 +99,27 @@ CREATE TABLE IF NOT EXISTS intercepts (
     decided_at         REAL
 );
 CREATE INDEX IF NOT EXISTS idx_intercepts_state ON intercepts (state, id);
+
+-- Cookie jar (session handling): fed by Set-Cookie from proxy, tools and macros
+CREATE TABLE IF NOT EXISTS cookie_jar (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain     TEXT NOT NULL,
+    host_only  INTEGER NOT NULL DEFAULT 1,
+    path       TEXT NOT NULL DEFAULT '/',
+    name       TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    expires    REAL,
+    updated_at REAL NOT NULL,
+    UNIQUE (domain, path, name)
+);
+
+-- Session macros: a JSON list of request steps with regex extractions
+CREATE TABLE IF NOT EXISTS macros (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL,
+    steps      TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -444,3 +465,61 @@ def intercept_expire_stale(conn: sqlite3.Connection) -> None:
     """At proxy start, nothing is held any more: close leftovers from a previous run."""
     conn.execute("UPDATE intercepts SET state='expired' WHERE state IN ('pending','forward','drop')")
     conn.execute("DELETE FROM intercepts WHERE created_at < ?", (time.time() - 86400,))
+
+
+# -- Cookie jar ------------------------------------------------------------------
+def jar_upsert(conn: sqlite3.Connection, c: dict) -> None:
+    conn.execute(
+        "INSERT INTO cookie_jar (domain, host_only, path, name, value, expires, updated_at)"
+        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(domain, path, name) DO UPDATE SET"
+        " value=excluded.value, host_only=excluded.host_only, expires=excluded.expires,"
+        " updated_at=excluded.updated_at",
+        (c["domain"], 1 if c.get("host_only", True) else 0, c.get("path") or "/", c["name"],
+         c["value"], c.get("expires"), time.time()),
+    )
+
+
+def jar_delete_cookie(conn: sqlite3.Connection, domain: str, path: str, name: str) -> None:
+    conn.execute("DELETE FROM cookie_jar WHERE domain=? AND path=? AND name=?",
+                 (domain, path or "/", name))
+
+
+def jar_list(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT * FROM cookie_jar ORDER BY domain, path, name").fetchall()
+    return [dict(r) for r in rows]
+
+
+def jar_delete(conn: sqlite3.Connection, cookie_id: Optional[int] = None) -> int:
+    if cookie_id is None:
+        return conn.execute("DELETE FROM cookie_jar").rowcount
+    return conn.execute("DELETE FROM cookie_jar WHERE id=?", (cookie_id,)).rowcount
+
+
+# -- Macros -------------------------------------------------------------------------
+def macro_list(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT * FROM macros ORDER BY id").fetchall()
+    return [{"id": r["id"], "name": r["name"], "steps": json.loads(r["steps"]),
+             "updated_at": r["updated_at"]} for r in rows]
+
+
+def macro_get(conn: sqlite3.Connection, macro_id: int) -> Optional[dict]:
+    r = conn.execute("SELECT * FROM macros WHERE id=?", (macro_id,)).fetchone()
+    if r is None:
+        return None
+    return {"id": r["id"], "name": r["name"], "steps": json.loads(r["steps"]),
+            "updated_at": r["updated_at"]}
+
+
+def macro_save(conn: sqlite3.Connection, macro: dict, macro_id: Optional[int] = None) -> int:
+    steps = json.dumps(macro["steps"], ensure_ascii=False)
+    if macro_id is None:
+        cur = conn.execute("INSERT INTO macros (name, steps, updated_at) VALUES (?,?,?)",
+                           (macro["name"], steps, time.time()))
+        return int(cur.lastrowid)
+    conn.execute("UPDATE macros SET name=?, steps=?, updated_at=? WHERE id=?",
+                 (macro["name"], steps, time.time(), macro_id))
+    return macro_id
+
+
+def macro_delete(conn: sqlite3.Connection, macro_id: int) -> int:
+    return conn.execute("DELETE FROM macros WHERE id=?", (macro_id,)).rowcount

@@ -72,12 +72,15 @@ def _norm_headers(value) -> list[dict]:
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
-    from blackwall import intercept  # local import: intercept has no config dependency
+    # local imports: these modules have no config dependency
+    from blackwall import intercept, matchreplace, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
+        "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
+        "session": session.normalize_settings(data.get("session")),
     }
 
 

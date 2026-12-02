@@ -58,6 +58,7 @@
         <button class="tab" data-pane="decoder">Decoder</button>
         <button class="tab" data-pane="jwt">JWT</button>
         <button class="tab" data-pane="scope">Scope</button>
+        <button class="tab" data-pane="session" data-i18n="tab.session">Oturum</button>
       </div>
 
       <div class="pane active" id="pane-req">
@@ -490,6 +491,76 @@
 
         <label class="lbl" data-i18n="scope.active">Aktif config (canlı)</label>
         <pre id="scope-active" class="raw"></pre>
+      </div>
+
+      <!-- Session: Match & Replace, cookie jar, macros, session rules -->
+      <div class="pane" id="pane-session">
+        <details class="ss-sec" open>
+          <summary data-i18n="ss.mr">Match &amp; Replace (proxy trafiği)</summary>
+          <p class="hint" data-i18n="ss.mrHint">Proxy'den geçen istek/yanıtları otomatik değiştirir. Header'da boş eşleşme = yeni header ekle; boşla değiştirilen header silinir. Regex'te $1 / \1 kullanılabilir.</p>
+          <div id="mr-rows" class="ss-rows"></div>
+          <div class="rep-row">
+            <button id="mr-add" class="mini" data-i18n="ss.addRule">+ kural</button>
+            <button id="mr-save" data-i18n="ss.save">Kaydet</button>
+            <span id="mr-state" class="hint"></span>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="ss.jar">Cookie jar</summary>
+          <div class="rep-row ss-flags">
+            <label class="inline"><input type="checkbox" id="jar-enabled" /> <span data-i18n="ss.jarEnabled">cookie'leri kaydet</span></label>
+            <label class="inline"><input type="checkbox" id="jar-proxy" /> <span data-i18n="ss.jarProxy">proxy trafiğinden</span></label>
+            <span class="hint" data-i18n="ss.jarUse">gönderirken ekle:</span>
+            <label class="inline"><input type="checkbox" id="jar-repeater" /> Repeater</label>
+            <label class="inline"><input type="checkbox" id="jar-intruder" /> Intruder</label>
+            <button id="jar-save" class="mini" data-i18n="ss.save">Kaydet</button>
+            <button id="jar-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
+            <button id="jar-clear" class="mini danger" data-i18n="ss.clear">temizle</button>
+            <span id="jar-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th>domain</th><th>path</th><th data-i18n="ss.name">ad</th><th data-i18n="ss.value">değer</th><th></th></tr></thead><tbody id="jar-body"></tbody></table>
+          <div class="rep-row">
+            <input id="jar-new-domain" type="text" placeholder="domain" />
+            <input id="jar-new-name" type="text" data-i18n-ph="ss.name" placeholder="ad" />
+            <input id="jar-new-value" type="text" data-i18n-ph="ss.value" placeholder="değer" />
+            <button id="jar-add" class="mini" data-i18n="ss.addCookie">+ cookie</button>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="ss.macros">Makrolar</summary>
+          <p class="hint" data-i18n-html="ss.macroHint">Sıralı istekler (örn. giriş). Her adım yanıtından regex ile değer çıkarır (grup 1); sonraki adımlarda <code>{{ad}}</code> olarak kullanılır. Cookie'ler adımlar arasında taşınır.</p>
+          <div class="rep-row">
+            <select id="macro-select"></select>
+            <button id="macro-new" class="mini" data-i18n="ss.newMacro">+ yeni makro</button>
+            <button id="macro-delete" class="mini danger" data-i18n="ss.delete">sil</button>
+          </div>
+          <div id="macro-editor" hidden>
+            <label class="lbl" data-i18n="ss.macroName">Makro adı</label>
+            <input id="macro-name" type="text" />
+            <div id="macro-steps"></div>
+            <div class="rep-row">
+              <button id="macro-add-step" class="mini" data-i18n="ss.addStep">+ boş adım</button>
+              <button id="macro-add-flow" class="mini" data-i18n="ss.addFlowStep">+ History'de seçili akıştan adım</button>
+              <button id="macro-save" data-i18n="ss.save">Kaydet</button>
+              <button id="macro-run" data-i18n="ss.runMacro">Test et</button>
+              <span id="macro-state" class="hint"></span>
+            </div>
+            <pre id="macro-result" class="raw" hidden></pre>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="ss.rules">Oturum kuralları (Repeater / Intruder)</summary>
+          <p class="hint" data-i18n="ss.rulesHint">Her istekten önce makroyu çalıştırır ("her zaman", örn. taze CSRF token) ya da yanıt oturum düştü derse makroyu çalıştırıp bir kez yeniden dener ("geçersizse"). Çıkarılan değerler istekteki aynı adlı parametrelere yazılır, makro cookie'leri isteğe eklenir.</p>
+          <div id="sr-rows" class="ss-rows"></div>
+          <div class="rep-row">
+            <button id="sr-add" class="mini" data-i18n="ss.addRule">+ kural</button>
+            <button id="sr-save" data-i18n="ss.save">Kaydet</button>
+            <span id="sr-state" class="hint"></span>
+          </div>
+        </details>
       </div>
     </section>
   </main>

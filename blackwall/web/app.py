@@ -21,7 +21,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import browser, collaborator, config, db, httpsend, intercept, oast, raw, security, tools
+from blackwall import (browser, collaborator, config, db, httpsend, intercept, matchreplace, oast,
+                       raw, security, session, tools)
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -106,6 +107,9 @@ _ERR_EN = {
     "mode crlf | lf | escape olmalı": "mode must be crlf | lf | escape",
     "boş istek gönderilemez": "cannot send an empty request",
     "Yakalanan mesaj bulunamadı": "Intercepted message not found",
+    "Makro bulunamadı": "Macro not found",
+    "Makroda en az bir adım olmalı": "A macro needs at least one step",
+    "domain ve name gerekli": "domain and name are required",
     "Mesaj artık beklemede değil": "Message is no longer pending",
 }
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
@@ -113,6 +117,8 @@ _ERR_EN_PREFIX = {
     "Tarayıcı başlatılamadı: ": "Failed to launch browser: ",
     "Kapsam dışı host: ": "Host out of scope: ",
     "Düzenlenen mesaj geçersiz: ": "Edited message is invalid: ",
+    "Geçersiz kural: ": "Invalid rule: ",
+    "Geçersiz makro: ": "Invalid macro: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
@@ -260,6 +266,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
     error: Optional[str] = None
     resp: Optional[httpx.Response] = None
     sent_raw: Optional[str] = None
+    notes: list[str] = []
     try:
         with httpx.Client(
             verify=reqdata.verify_tls,
@@ -267,15 +274,18 @@ def api_repeater_send(reqdata: RepeaterRequest):
             timeout=reqdata.timeout,
             event_hooks={"request": [_scope_hook]},
         ) as client:
-            # Exactly the same send path as Intruder (CL recomputed from the body).
-            req, sent_raw = httpsend.build_request(
-                client,
-                method=reqdata.method,
-                url=reqdata.url,
-                headers=headers,
-                body=body,
+            # Same send path as Intruder (CL recomputed), plus session rules
+            # (cookie jar / macros) when configured for Repeater.
+            resp, sent_req, sent_raw, notes = session.send_sync(
+                client, tool="repeater", method=reqdata.method, url=reqdata.url,
+                headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
+                verify_tls=reqdata.verify_tls,
             )
-            resp = client.send(req, follow_redirects=reqdata.follow_redirects)
+            if notes:
+                # Record what was really sent (session rules may have changed it).
+                headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
+                body = sent_req.content or None
+                parsed = sent_req.url
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     duration_ms = (time.time() - started) * 1000.0
@@ -290,7 +300,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
             host=parsed.host or "",
             port=parsed.port or (443 if parsed.scheme == "https" else 80),
             path=parsed.raw_path.decode("ascii", "replace") if parsed.raw_path else "/",
-            url=reqdata.url,
+            url=str(parsed) if notes else reqdata.url,
             http_version=resp.http_version if resp is not None else None,
             req_headers=headers,
             req_body=body,
@@ -304,7 +314,184 @@ def api_repeater_send(reqdata: RepeaterRequest):
         detail = db.get_flow(conn, flow_id)
     finally:
         conn.close()
+    detail["session_notes"] = notes
     return detail
+
+
+# ---------------------------------------------------------------------------
+# Match & Replace + session handling (cookie jar, macros, session rules)
+# ---------------------------------------------------------------------------
+class RuleList(BaseModel):
+    rules: list = Field(default_factory=list)
+
+
+@app.get("/api/match-replace")
+def api_mr_get():
+    return {"rules": config.load()["match_replace"]}
+
+
+@app.post("/api/match-replace")
+def api_mr_set(body: RuleList):
+    try:
+        rules = matchreplace.normalize_rules(body.rules, strict=True)
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz kural: {exc}")
+    data = dict(config.load())
+    data["match_replace"] = rules
+    return {"rules": config.save(data)["match_replace"]}
+
+
+class SessionSettings(BaseModel):
+    cookie_jar: Optional[dict] = None
+    rules: Optional[list] = None
+
+
+@app.get("/api/session")
+def api_session_get():
+    return config.load()["session"]
+
+
+@app.post("/api/session")
+def api_session_set(body: SessionSettings):
+    cur = dict(config.load()["session"])
+    if body.cookie_jar is not None:
+        cur["cookie_jar"] = body.cookie_jar
+    if body.rules is not None:
+        cur["rules"] = body.rules
+    try:
+        cur = session.normalize_settings(cur, strict=True)
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz kural: {exc}")
+    data = dict(config.load())
+    data["session"] = cur
+    return config.save(data)["session"]
+
+
+@app.get("/api/cookies")
+def api_cookies():
+    conn = db.connect()
+    try:
+        return {"cookies": db.jar_list(conn)}
+    finally:
+        conn.close()
+
+
+class CookieIn(BaseModel):
+    domain: str
+    name: str
+    value: str = ""
+    path: str = "/"
+    host_only: bool = True
+
+
+@app.post("/api/cookies")
+def api_cookie_set(c: CookieIn):
+    if not c.domain.strip() or not c.name.strip():
+        raise HTTPException(400, "domain ve name gerekli")
+    conn = db.connect()
+    try:
+        db.jar_upsert(conn, {"domain": c.domain.strip().lower().lstrip("."), "name": c.name.strip(),
+                             "value": c.value, "path": c.path or "/", "host_only": c.host_only,
+                             "expires": None})
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.delete("/api/cookies")
+def api_cookies_clear(cookie_id: Optional[int] = None):
+    conn = db.connect()
+    try:
+        return {"deleted": db.jar_delete(conn, cookie_id)}
+    finally:
+        conn.close()
+
+
+class MacroIn(BaseModel):
+    name: str = "macro"
+    steps: list = Field(default_factory=list)
+
+
+def _macro_clean(m: MacroIn) -> dict:
+    try:
+        macro = session.normalize_macro(m.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz makro: {exc}")
+    if not macro["steps"]:
+        raise HTTPException(400, "Makroda en az bir adım olmalı")
+    return macro
+
+
+@app.get("/api/macros")
+def api_macros():
+    conn = db.connect()
+    try:
+        return {"macros": db.macro_list(conn)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/macros")
+def api_macro_create(m: MacroIn):
+    macro = _macro_clean(m)
+    conn = db.connect()
+    try:
+        return db.macro_get(conn, db.macro_save(conn, macro))
+    finally:
+        conn.close()
+
+
+@app.put("/api/macros/{macro_id}")
+def api_macro_update(macro_id: int, m: MacroIn):
+    macro = _macro_clean(m)
+    conn = db.connect()
+    try:
+        if db.macro_get(conn, macro_id) is None:
+            raise HTTPException(404, "Makro bulunamadı")
+        db.macro_save(conn, macro, macro_id)
+        return db.macro_get(conn, macro_id)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/macros/{macro_id}")
+def api_macro_delete(macro_id: int):
+    conn = db.connect()
+    try:
+        if not db.macro_delete(conn, macro_id):
+            raise HTTPException(404, "Makro bulunamadı")
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/macros/{macro_id}/run")
+async def api_macro_run(macro_id: int):
+    conn = db.connect()
+    try:
+        macro = db.macro_get(conn, macro_id)
+    finally:
+        conn.close()
+    if macro is None:
+        raise HTTPException(404, "Makro bulunamadı")
+    return await asyncio.to_thread(session.run_macro, macro)
+
+
+@app.get("/api/flows/{flow_id}/as-step")
+def api_flow_as_step(flow_id: int):
+    """A History flow as a macro step (raw request text + connection target)."""
+    conn = db.connect()
+    try:
+        f = db.get_flow(conn, flow_id)
+    finally:
+        conn.close()
+    if f is None:
+        raise HTTPException(404, "Akış bulunamadı")
+    lines = [f"{f['method']} {f['path']} HTTP/1.1"] + [f"{k}: {v}" for k, v in f["req_headers"]]
+    body = (f.get("req_body") or {}).get("text") or ""
+    return {"scheme": f["scheme"], "host": f["host"], "port": f["port"],
+            "request_text": "\r\n".join(lines) + "\r\n\r\n" + body,
+            "follow_redirects": False, "extracts": []}
 
 
 # ---------------------------------------------------------------------------
@@ -576,10 +763,13 @@ async def _run_intruder(job_id: str) -> None:
                         job["port"],
                         path,
                     )
-                    req, sent_raw = httpsend.build_request(
-                        client, method=method, url=url, headers=headers, body=body
+                    resp, _req, sent_raw, notes = await session.send_async(
+                        client, tool="intruder", method=method, url=url, headers=headers,
+                        body=body, follow_redirects=job["follow_redirects"],
+                        verify_tls=job["verify_tls"],
                     )
-                    resp = await client.send(req, follow_redirects=job["follow_redirects"])
+                    if notes:
+                        result["session"] = notes
                     dur = (time.perf_counter() - started) * 1000.0
                     text = resp.text
                     # grep-match: search each string in the response BODY (before truncation)

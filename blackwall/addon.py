@@ -22,7 +22,7 @@ import time
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 
-from blackwall import config, db, intercept
+from blackwall import config, db, intercept, matchreplace, session
 
 DROPPED_REASON = "DROPPED (intercept)"
 
@@ -61,6 +61,7 @@ class BlackwallAddon:
         # In scope: apply the configured global headers (overwrite same-named).
         for name, value in config.active_headers(cfg):
             flow.request.headers[name] = value
+        self._match_replace(flow, "req", cfg)
         ic = cfg["intercept"]
         req = flow.request
         if ic["requests"] and intercept.matches(ic, req.host, req.method, req.path):
@@ -70,7 +71,10 @@ class BlackwallAddon:
 
     async def response(self, flow: http.HTTPFlow) -> None:
         if not flow.metadata.get("blackwall_blocked"):
-            ic = config.load()["intercept"]
+            cfg = config.load()
+            self._match_replace(flow, "resp", cfg)
+            self._update_cookie_jar(flow, cfg)
+            ic = cfg["intercept"]
             req = flow.request
             if flow.metadata.get("bw_intercept_response") or (
                     ic["responses"] and intercept.matches(ic, req.host, req.method, req.path)):
@@ -170,6 +174,62 @@ class BlackwallAddon:
             ctx.log.warn(f"Blackwall: failed to store ws_end: {exc}")
         finally:
             self.live_ws.pop(flow.id, None)
+
+    # -- Match & Replace / cookie jar -------------------------------------------
+    @staticmethod
+    def _match_replace(flow: http.HTTPFlow, kind: str, cfg: dict) -> None:
+        rules = cfg.get("match_replace") or []
+        if not rules:
+            return
+        msg = flow.request if kind == "req" else flow.response
+        if msg is None:
+            return
+        if kind == "req":
+            start = f"{msg.method} {msg.path} {msg.http_version}"
+        else:
+            start = f"{msg.http_version} {msg.status_code} {msg.reason}"
+        try:
+            msg.get_content(strict=True)
+            decoded_ok = True
+        except ValueError:
+            decoded_ok = False
+        body = msg.get_content(strict=False)
+        try:
+            new_start, headers, new_body, changed = matchreplace.apply(
+                rules, kind, start, list(msg.headers.items(multi=True)), body)
+            if not changed:
+                return
+            if new_start != start:
+                if kind == "req":
+                    m, p, v = intercept.parse_request_line(new_start)
+                    msg.method, msg.path = m, p
+                    if v:
+                        msg.http_version = v
+                else:
+                    v, code, reason = intercept.parse_status_line(new_start)
+                    msg.status_code, msg.reason = code, reason
+            msg.headers = Headers([(k.encode("utf-8"), v.encode("utf-8")) for k, v in headers])
+            if new_body is not body:
+                if decoded_ok:
+                    msg.content = new_body
+                else:
+                    msg.raw_content = new_body
+                    if "transfer-encoding" not in msg.headers:
+                        msg.headers["content-length"] = str(len(new_body))
+            flow.metadata["bw_match_replace"] = True
+        except Exception as exc:  # noqa: BLE001 — a bad rule must not break traffic
+            ctx.log.warn(f"Blackwall: match & replace failed: {exc}")
+
+    def _update_cookie_jar(self, flow: http.HTTPFlow, cfg: dict) -> None:
+        jar = cfg.get("session", {}).get("cookie_jar", {})
+        if not (jar.get("enabled") and jar.get("from_proxy")) or flow.response is None:
+            return
+        set_cookies = flow.response.headers.get_all("set-cookie")
+        if set_cookies:
+            try:
+                session.jar_store(self.conn, flow.request.host, flow.request.path, set_cookies)
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.warn(f"Blackwall: cookie jar update failed: {exc}")
 
     # -- Intercept ------------------------------------------------------------
     async def _hold(self, flow: http.HTTPFlow, phase: str) -> None:

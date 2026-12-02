@@ -263,7 +263,8 @@ async function sendRepeater() {
       $("#rep-resp").textContent = t("js.errPrefix") + f.error;
     } else {
       const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
-      $("#rep-resp").textContent =
+      const notes = (f.session_notes || []).map((n) => "# session: " + n).join("\n");
+      $("#rep-resp").textContent = (notes ? notes + "\n\n" : "") +
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
     repSaveActive();   // store the response in the active tab
@@ -986,7 +987,9 @@ async function showIntrDetail(index) {
   if (!res.ok) return;
   const data = await res.json();
   $("#intr-detail-idx").textContent = `#${index}`;
-  $("#intr-detail").textContent =
+  const row = (intr.results || []).find((r) => r.index === index);
+  const notes = row && row.session ? row.session.map((n) => "# session: " + n).join("\n") + "\n\n" : "";
+  $("#intr-detail").textContent = notes +
     "=== " + t("js.reqSection") + " ===\n" + data.request + "\n\n=== " + t("js.respSection") + " ===\n" + data.response;
 }
 
@@ -1738,3 +1741,297 @@ $("#ic-editor").addEventListener("keydown", (e) => {
 
 setInterval(icRefresh, 600);
 icRefresh().then(icRenderRules);
+
+// ---- Session tab: Match & Replace, cookie jar, macros, session rules -----
+// Inputs are built with the DOM API (values set as properties), never as HTML.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") n.className = v;
+    else if (k === "text") n.textContent = v;
+    else if (k.startsWith("on")) n[k] = v;
+    else if (k === "checked" || k === "value" || k === "disabled" || k === "hidden") n[k] = v;
+    else n.setAttribute(k, v);
+  }
+  for (const c of kids) if (c != null) n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+  return n;
+}
+function elSelect(options, value, cls) {
+  const s = el("select", cls ? { class: cls } : {});
+  for (const [v, label] of options) s.appendChild(el("option", { value: v, text: label }));
+  s.value = value;
+  return s;
+}
+async function ssJson(url, method, body) {
+  const res = await fetch(url, {
+    method: method || "GET",
+    headers: body !== undefined ? { "Content-Type": "application/json" } : {},
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  return { ok: res.ok, data };
+}
+function ssMsg(id, ok, data, okText) {
+  $(id).textContent = ok ? (okText || t("ic.rulesSaved")) : "⚠ " + (data.detail || t("js.errorWord"));
+}
+
+// -- Match & Replace
+const MR_TYPES = ["req_header", "req_body", "req_first_line", "resp_header", "resp_body", "resp_first_line"];
+function mrRow(r) {
+  r = r || { enabled: true, type: "req_header", match: "", replace: "", regex: false, comment: "" };
+  const row = el("div", { class: "ss-row" },
+    el("input", { type: "checkbox", class: "mr-en", checked: !!r.enabled, title: t("ss.enabled") }),
+    elSelect(MR_TYPES.map((x) => [x, t("mr." + x)]), r.type, "mr-type"),
+    el("input", { type: "text", class: "mr-match", value: r.match, placeholder: t("ss.match") }),
+    el("input", { type: "text", class: "mr-replace", value: r.replace, placeholder: t("ss.replace") }),
+    el("label", { class: "inline" }, el("input", { type: "checkbox", class: "mr-regex", checked: !!r.regex }), " regex"),
+    el("input", { type: "text", class: "mr-comment ss-narrow", value: r.comment, placeholder: t("ss.comment") }),
+    el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
+  return row;
+}
+async function mrLoad() {
+  const { ok, data } = await ssJson("/api/match-replace");
+  if (!ok) return;
+  const box = $("#mr-rows");
+  box.innerHTML = "";
+  for (const r of data.rules) box.appendChild(mrRow(r));
+}
+$("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
+$("#mr-save").onclick = async () => {
+  const rules = [...document.querySelectorAll("#mr-rows .ss-row")].map((row) => ({
+    enabled: row.querySelector(".mr-en").checked,
+    type: row.querySelector(".mr-type").value,
+    match: row.querySelector(".mr-match").value,
+    replace: row.querySelector(".mr-replace").value,
+    regex: row.querySelector(".mr-regex").checked,
+    comment: row.querySelector(".mr-comment").value,
+  }));
+  const { ok, data } = await ssJson("/api/match-replace", "POST", { rules });
+  ssMsg("#mr-state", ok, data);
+  if (ok) mrLoad();
+};
+
+// -- Session settings (cookie jar flags + rules)
+let ssSettings = null;
+let ssMacros = [];
+async function ssLoadSettings() {
+  const { ok, data } = await ssJson("/api/session");
+  if (!ok) return;
+  ssSettings = data;
+  const j = data.cookie_jar;
+  $("#jar-enabled").checked = j.enabled;
+  $("#jar-proxy").checked = j.from_proxy;
+  $("#jar-repeater").checked = j.tools.includes("repeater");
+  $("#jar-intruder").checked = j.tools.includes("intruder");
+  srRender();
+}
+$("#jar-save").onclick = async () => {
+  const tools = [];
+  if ($("#jar-repeater").checked) tools.push("repeater");
+  if ($("#jar-intruder").checked) tools.push("intruder");
+  const { ok, data } = await ssJson("/api/session", "POST", {
+    cookie_jar: { enabled: $("#jar-enabled").checked, from_proxy: $("#jar-proxy").checked, tools },
+  });
+  ssMsg("#jar-state", ok, data);
+};
+async function jarLoad() {
+  const { ok, data } = await ssJson("/api/cookies");
+  if (!ok) return;
+  const tb = $("#jar-body");
+  tb.innerHTML = "";
+  for (const c of data.cookies) {
+    tb.appendChild(el("tr", {},
+      el("td", { text: (c.host_only ? "" : ".") + c.domain }),
+      el("td", { text: c.path }),
+      el("td", { text: c.name }),
+      el("td", { text: c.value, title: c.value }),
+      el("td", {}, el("button", { class: "mini", text: "✕",
+        onclick: async () => { await ssJson("/api/cookies?cookie_id=" + c.id, "DELETE"); jarLoad(); } }))));
+  }
+  if (!data.cookies.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: "—" })));
+}
+$("#jar-refresh").onclick = jarLoad;
+$("#jar-clear").onclick = async () => {
+  if (!confirm(t("ss.jarClearConfirm"))) return;
+  await ssJson("/api/cookies", "DELETE");
+  jarLoad();
+};
+$("#jar-add").onclick = async () => {
+  const { ok, data } = await ssJson("/api/cookies", "POST", {
+    domain: $("#jar-new-domain").value, name: $("#jar-new-name").value, value: $("#jar-new-value").value,
+  });
+  ssMsg("#jar-state", ok, data);
+  if (ok) { $("#jar-new-name").value = ""; $("#jar-new-value").value = ""; jarLoad(); }
+};
+
+// -- Macros
+let macroCur = null;   // {id|null, name, steps}
+function macroStepBox(step, i) {
+  step = step || { scheme: "https", host: "", port: 0, request_text: "", follow_redirects: false, extracts: [] };
+  const exBox = el("div", { class: "ss-rows" });
+  const addEx = (e) => {
+    const r = el("div", { class: "ss-row" },
+      el("input", { type: "text", class: "ex-name ss-narrow", value: (e && e.name) || "", placeholder: t("ss.varName") }),
+      el("input", { type: "text", class: "ex-regex", value: (e && e.regex) || "", placeholder: 'name="csrf" value="([^"]+)"' }),
+      el("button", { class: "mini", text: "✕", onclick: () => r.remove() }));
+    exBox.appendChild(r);
+  };
+  (step.extracts || []).forEach(addEx);
+  const box = el("div", { class: "ss-step" },
+    el("div", { class: "ss-step-head", text: t("ss.step", { n: i + 1 }) }),
+    el("div", { class: "ss-row" },
+      elSelect([["https", "https"], ["http", "http"]], step.scheme, "st-scheme"),
+      el("input", { type: "text", class: "st-host", value: step.host, placeholder: t("ss.hostFromHeader") }),
+      el("input", { type: "text", class: "st-port ss-narrow", value: step.port ? String(step.port) : "", placeholder: "port" }),
+      el("label", { class: "inline" }, el("input", { type: "checkbox", class: "st-follow", checked: !!step.follow_redirects }), " " + t("ss.follow")),
+      el("button", { class: "mini danger", text: t("ss.removeStep"), onclick: () => { box.remove(); macroRenumber(); } })),
+    el("textarea", { class: "st-req", rows: "7", spellcheck: "false", value: step.request_text.replace(/\r\n/g, "\n"),
+      placeholder: "POST /login HTTP/1.1\nHost: target\n\ncsrf={{csrf}}&username=wiener&password=peter" }),
+    el("div", { class: "ss-step-head", text: t("ss.extracts") }),
+    exBox,
+    el("button", { class: "mini", text: t("ss.addExtract"), onclick: () => addEx() }));
+  return box;
+}
+function macroRenumber() {
+  document.querySelectorAll("#macro-steps .ss-step").forEach((s, i) => {
+    s.querySelector(".ss-step-head").textContent = t("ss.step", { n: i + 1 });
+  });
+}
+function macroShow(m) {
+  macroCur = m;
+  $("#macro-editor").hidden = !m;
+  $("#macro-result").hidden = true;
+  $("#macro-state").textContent = "";
+  if (!m) return;
+  $("#macro-name").value = m.name;
+  const box = $("#macro-steps");
+  box.innerHTML = "";
+  m.steps.forEach((s, i) => box.appendChild(macroStepBox(s, i)));
+}
+function macroFromDom() {
+  return {
+    name: $("#macro-name").value,
+    steps: [...document.querySelectorAll("#macro-steps .ss-step")].map((s) => ({
+      scheme: s.querySelector(".st-scheme").value,
+      host: s.querySelector(".st-host").value.trim(),
+      port: parseInt(s.querySelector(".st-port").value, 10) || 0,
+      request_text: s.querySelector(".st-req").value.replace(/\n/g, "\r\n"),
+      follow_redirects: s.querySelector(".st-follow").checked,
+      extracts: [...s.querySelectorAll(".ss-rows .ss-row")].map((r) => ({
+        name: r.querySelector(".ex-name").value.trim(), regex: r.querySelector(".ex-regex").value,
+      })).filter((e) => e.name && e.regex),
+    })),
+  };
+}
+async function macroLoad(selectId) {
+  const { ok, data } = await ssJson("/api/macros");
+  if (!ok) return;
+  ssMacros = data.macros;
+  const sel = $("#macro-select");
+  sel.innerHTML = "";
+  sel.appendChild(el("option", { value: "", text: ssMacros.length ? t("ss.pickMacro") : t("ss.noMacros") }));
+  for (const m of ssMacros) sel.appendChild(el("option", { value: String(m.id), text: `#${m.id} ${m.name}` }));
+  if (selectId != null) { sel.value = String(selectId); macroShow(ssMacros.find((m) => m.id === selectId) || null); }
+  srRender();
+}
+$("#macro-select").onchange = () => {
+  const id = parseInt($("#macro-select").value, 10);
+  macroShow(ssMacros.find((m) => m.id === id) || null);
+};
+$("#macro-new").onclick = () => {
+  $("#macro-select").value = "";
+  macroShow({ id: null, name: t("ss.newMacroName"), steps: [] });
+  $("#macro-steps").appendChild(macroStepBox(null, 0));
+};
+$("#macro-add-step").onclick = () => {
+  const n = document.querySelectorAll("#macro-steps .ss-step").length;
+  $("#macro-steps").appendChild(macroStepBox(null, n));
+};
+$("#macro-add-flow").onclick = async () => {
+  if (selectedId == null) { $("#macro-state").textContent = t("js.selectFlowFirst"); return; }
+  const { ok, data } = await ssJson(`/api/flows/${selectedId}/as-step`);
+  if (!ok) { ssMsg("#macro-state", ok, data); return; }
+  const n = document.querySelectorAll("#macro-steps .ss-step").length;
+  $("#macro-steps").appendChild(macroStepBox(data, n));
+};
+$("#macro-save").onclick = async () => {
+  if (!macroCur) return;
+  const body = macroFromDom();
+  const r = macroCur.id
+    ? await ssJson(`/api/macros/${macroCur.id}`, "PUT", body)
+    : await ssJson("/api/macros", "POST", body);
+  ssMsg("#macro-state", r.ok, r.data);
+  if (r.ok) macroLoad(r.data.id);
+};
+$("#macro-delete").onclick = async () => {
+  if (!macroCur || !macroCur.id || !confirm(t("ss.deleteMacroConfirm"))) return;
+  await ssJson(`/api/macros/${macroCur.id}`, "DELETE");
+  macroShow(null);
+  macroLoad();
+};
+$("#macro-run").onclick = async () => {
+  if (!macroCur || !macroCur.id) { $("#macro-state").textContent = t("ss.saveFirst"); return; }
+  $("#macro-state").textContent = t("ss.running");
+  const { ok, data } = await ssJson(`/api/macros/${macroCur.id}/run`, "POST", {});
+  if (!ok) { ssMsg("#macro-state", ok, data); return; }
+  $("#macro-state").textContent = data.ok ? "✓" : "⚠ " + t("ss.macroIncomplete");
+  const lines = data.steps.map((s) =>
+    `#${s.index + 1} ${s.status ?? "ERR"} ${s.url || ""}` + (s.error ? `\n   ${s.error}` : "") +
+    Object.entries(s.extracted).map(([k, v]) => `\n   ${k} = ${v === null ? "✗ " + t("ss.noMatch") : v}`).join(""));
+  lines.push("", "cookies: " + (Object.keys(data.cookies).join(", ") || "—"));
+  $("#macro-result").textContent = lines.join("\n");
+  $("#macro-result").hidden = false;
+  jarLoad();
+};
+
+// -- Session rules
+function srRow(r) {
+  r = r || { enabled: true, name: "", tools: ["repeater", "intruder"], hosts: [], macro_id: null,
+             when: "always", invalid_where: "any", invalid_regex: "", update_params: true };
+  const macroOpts = [["", t("ss.pickMacro")]].concat(ssMacros.map((m) => [String(m.id), `#${m.id} ${m.name}`]));
+  const row = el("div", { class: "ss-row" },
+    el("input", { type: "checkbox", class: "sr-en", checked: !!r.enabled, title: t("ss.enabled") }),
+    el("input", { type: "text", class: "sr-name ss-narrow", value: r.name, placeholder: t("ss.ruleName") }),
+    el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-rep", checked: r.tools.includes("repeater") }), " Repeater"),
+    el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-intr", checked: r.tools.includes("intruder") }), " Intruder"),
+    el("input", { type: "text", class: "sr-hosts", value: r.hosts.join(" "), placeholder: t("ss.hostsAll") }),
+    elSelect(macroOpts, r.macro_id != null ? String(r.macro_id) : "", "sr-macro"),
+    elSelect([["always", t("ss.whenAlways")], ["invalid", t("ss.whenInvalid")]], r.when, "sr-when"),
+    elSelect([["any", t("ss.whereAny")], ["body", t("ss.whereBody")], ["status", t("ss.whereStatus")], ["location", "Location"]], r.invalid_where, "sr-where"),
+    el("input", { type: "text", class: "sr-regex", value: r.invalid_regex, placeholder: t("ss.invalidRegexPh") }),
+    el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-upd", checked: !!r.update_params }), " " + t("ss.updateParams")),
+    el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
+  return row;
+}
+function srRender() {
+  if (!ssSettings) return;
+  const box = $("#sr-rows");
+  box.innerHTML = "";
+  for (const r of ssSettings.rules) box.appendChild(srRow(r));
+}
+$("#sr-add").onclick = () => $("#sr-rows").appendChild(srRow());
+$("#sr-save").onclick = async () => {
+  const rules = [...document.querySelectorAll("#sr-rows .ss-row")].map((row) => {
+    const tools = [];
+    if (row.querySelector(".sr-rep").checked) tools.push("repeater");
+    if (row.querySelector(".sr-intr").checked) tools.push("intruder");
+    return {
+      enabled: row.querySelector(".sr-en").checked,
+      name: row.querySelector(".sr-name").value,
+      tools,
+      hosts: row.querySelector(".sr-hosts").value,
+      macro_id: row.querySelector(".sr-macro").value || null,
+      when: row.querySelector(".sr-when").value,
+      invalid_where: row.querySelector(".sr-where").value,
+      invalid_regex: row.querySelector(".sr-regex").value,
+      update_params: row.querySelector(".sr-upd").checked,
+    };
+  });
+  const { ok, data } = await ssJson("/api/session", "POST", { rules });
+  ssMsg("#sr-state", ok, data);
+  if (ok) { ssSettings = data; srRender(); }
+};
+
+function ssLoadAll() { mrLoad(); ssLoadSettings(); jarLoad(); macroLoad(macroCur && macroCur.id); }
+document.querySelector('.tab[data-pane="session"]').addEventListener("click", ssLoadAll);

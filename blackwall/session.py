@@ -1,0 +1,494 @@
+"""Session handling (Burp "Settings → Sessions"): cookie jar, macros, session rules.
+
+* **Cookie jar** — Set-Cookie headers seen by the proxy (and by Repeater/Intruder/
+  macro responses) are recorded per domain/path. For the tools selected in the
+  settings, matching jar cookies are merged into the outgoing Cookie header.
+* **Macros** — a sequence of requests (e.g. GET /login → POST /login). Each step can
+  extract values from its response with a regex (``csrf`` = ``name="csrf" value="([^"]+)"``);
+  later steps may use them as ``{{csrf}}``. A macro keeps its own cookies (seeded
+  from the jar), so concurrent Intruder requests never mix sessions.
+* **Session rules** — for selected tools/hosts, run a macro before every request
+  (``when: always``, e.g. a fresh CSRF token) or only when the response looks logged
+  out (``when: invalid`` + a regex), then retry once. Extracted values update
+  same-named parameters in the request (query, urlencoded, JSON, multipart) and
+  fill ``{{name}}`` placeholders; macro cookies replace the request's cookies.
+
+Proxy Match & Replace lives in ``matchreplace.py``; these rules apply to the tools
+(Repeater, Intruder) — the same split Burp uses.
+"""
+from __future__ import annotations
+
+import asyncio
+import email.utils
+import json
+import re
+import time
+from typing import Any, Optional
+from urllib.parse import quote, unquote_plus
+
+import httpx
+
+TOOLS = ("repeater", "intruder")
+WHEN = ("always", "invalid")
+INVALID_WHERE = ("any", "body", "status", "location")
+
+
+# -- settings ----------------------------------------------------------------
+def _norm_list(value, lower: bool = True) -> list[str]:
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    out = []
+    for v in value or []:
+        s = str(v).strip()
+        s = s.lower() if lower else s
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def normalize_rule(r: dict, strict: bool = False) -> Optional[dict]:
+    if not isinstance(r, dict):
+        return None
+    rule = {
+        "enabled": bool(r.get("enabled", True)),
+        "name": str(r.get("name") or "rule").strip() or "rule",
+        "tools": [t for t in _norm_list(r.get("tools") or list(TOOLS)) if t in TOOLS],
+        "hosts": _norm_list(r.get("hosts")),
+        "macro_id": int(r["macro_id"]) if str(r.get("macro_id") or "").isdigit() else None,
+        "when": r.get("when") if r.get("when") in WHEN else "always",
+        "invalid_where": r.get("invalid_where") if r.get("invalid_where") in INVALID_WHERE else "any",
+        "invalid_regex": str(r.get("invalid_regex") or ""),
+        "update_params": bool(r.get("update_params", True)),
+    }
+    if rule["invalid_regex"]:
+        try:
+            re.compile(rule["invalid_regex"])
+        except re.error as exc:
+            if strict:
+                raise ValueError(f"invalid regex {rule['invalid_regex']!r}: {exc}")
+            rule["invalid_regex"] = ""
+    if strict and rule["when"] == "invalid" and not rule["invalid_regex"]:
+        raise ValueError(f"rule {rule['name']!r}: 'invalid' needs a regex that detects a logged-out response")
+    return rule
+
+
+def normalize_settings(data, strict: bool = False) -> dict:
+    data = data if isinstance(data, dict) else {}
+    jar = data.get("cookie_jar") if isinstance(data.get("cookie_jar"), dict) else {}
+    rules = [normalize_rule(r, strict) for r in data.get("rules") or []]
+    return {
+        "cookie_jar": {
+            "enabled": bool(jar.get("enabled", True)),      # record cookies
+            "from_proxy": bool(jar.get("from_proxy", True)),
+            # Tools that SEND jar cookies. Empty by default: Repeater/Intruder send
+            # exactly what you wrote unless you opt in (as in Burp).
+            "tools": [t for t in _norm_list(jar.get("tools")) if t in TOOLS],
+        },
+        "rules": [r for r in rules if r],
+    }
+
+
+def host_match(host: str, patterns: list[str]) -> bool:
+    if not patterns:
+        return True
+    host = (host or "").lower()
+    return any(p == host or (p.startswith("*.") and (host == p[2:] or host.endswith(p[1:])))
+               for p in patterns)
+
+
+# -- cookies -----------------------------------------------------------------
+def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict]:
+    """One Set-Cookie header -> cookie dict (``delete`` True when it expires it)."""
+    parts = [p.strip() for p in header.split(";")]
+    if not parts or "=" not in parts[0]:
+        return None
+    name, _, value = parts[0].partition("=")
+    name = name.strip()
+    if not name:
+        return None
+    host = (req_host or "").lower()
+    cookie = {"name": name, "value": value.strip(), "domain": host, "host_only": True,
+              "path": None, "expires": None, "delete": False}
+    for attr in parts[1:]:
+        k, _, v = attr.partition("=")
+        k, v = k.strip().lower(), v.strip()
+        if k == "domain" and v:
+            d = v.lstrip(".").lower()
+            # A server may only set cookies for its own domain or a parent of it.
+            if host == d or host.endswith("." + d):
+                cookie["domain"], cookie["host_only"] = d, False
+        elif k == "path" and v.startswith("/"):
+            cookie["path"] = v
+        elif k == "max-age":
+            try:
+                age = int(v)
+                cookie["expires"] = time.time() + age
+                cookie["delete"] = age <= 0
+            except ValueError:
+                pass
+        elif k == "expires" and cookie["expires"] is None:
+            try:
+                ts = email.utils.parsedate_to_datetime(v).timestamp()
+                cookie["expires"] = ts
+                cookie["delete"] = ts <= time.time()
+            except (TypeError, ValueError):
+                pass
+    if cookie["path"] is None:
+        p = (req_path or "/").split("?", 1)[0]
+        cookie["path"] = p[: p.rfind("/")] or "/" if "/" in p[1:] else "/"
+    return cookie
+
+
+def jar_store(conn, host: str, path: str, set_cookies: list[str]) -> None:
+    from blackwall import db
+    for header in set_cookies or []:
+        c = parse_set_cookie(header, host, path)
+        if c is None:
+            continue
+        if c["delete"]:
+            db.jar_delete_cookie(conn, c["domain"], c["path"], c["name"])
+        else:
+            db.jar_upsert(conn, c)
+
+
+def _path_match(cookie_path: str, req_path: str) -> bool:
+    req_path = (req_path or "/").split("?", 1)[0] or "/"
+    cp = cookie_path or "/"
+    return req_path == cp or req_path.startswith(cp if cp.endswith("/") else cp + "/") or cp == "/"
+
+
+def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
+    from blackwall import db
+    host = (host or "").lower()
+    now = time.time()
+    picked: dict[str, tuple[int, str]] = {}
+    for c in db.jar_list(conn):
+        if c["expires"] is not None and c["expires"] <= now:
+            continue
+        dom = c["domain"]
+        ok = host == dom if c["host_only"] else (host == dom or host.endswith("." + dom))
+        if not ok or not _path_match(c["path"], path):
+            continue
+        # Most specific path wins for the same name.
+        spec = len(c["path"] or "/")
+        if c["name"] not in picked or spec > picked[c["name"]][0]:
+            picked[c["name"]] = (spec, c["value"])
+    return [(n, v) for n, (_, v) in picked.items()]
+
+
+def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Merge cookies into the Cookie header: same names are replaced, new ones added."""
+    if not cookies:
+        return headers
+    existing: list[tuple[str, str]] = []
+    for k, v in headers:
+        if k.lower() == "cookie":
+            for part in v.split(";"):
+                n, sep, val = part.strip().partition("=")
+                if sep and n:
+                    existing.append((n, val))
+    new = {n: v for n, v in cookies}
+    merged = [(n, new.pop(n)) if n in new else (n, v) for n, v in existing]
+    merged += list(new.items())
+    out = [(k, v) for k, v in headers if k.lower() != "cookie"]
+    out.append(("Cookie", "; ".join(f"{n}={v}" for n, v in merged)))
+    return out
+
+
+# -- request rewriting ---------------------------------------------------------
+_PLACEHOLDER = re.compile(r"\{\{([A-Za-z0-9_.-]+)\}\}")
+
+
+def fill_placeholders(text: str, values: dict) -> str:
+    return _PLACEHOLDER.sub(lambda m: str(values.get(m.group(1), m.group(0))), text)
+
+
+def _replace_urlencoded(s: str, values: dict) -> str:
+    def one(part: str) -> str:
+        k, sep, _ = part.partition("=")
+        name = unquote_plus(k)
+        if sep and name in values:
+            return f"{k}={quote(str(values[name]), safe='')}"
+        return part
+    return "&".join(one(p) for p in s.split("&"))
+
+
+def update_params(url: str, headers: list[tuple[str, str]], body: Optional[bytes],
+                  values: dict) -> tuple[str, Optional[bytes]]:
+    """Set same-named parameters (query, urlencoded, JSON top level, multipart) to ``values``."""
+    if not values:
+        return url, body
+    base, qm, rest = url.partition("?")
+    if qm:
+        query, hm, frag = rest.partition("#")
+        url = base + "?" + _replace_urlencoded(query, values) + (hm + frag if hm else "")
+    if not body:
+        return url, body
+    ctype = next((v.lower() for k, v in headers if k.lower() == "content-type"), "")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return url, body
+    if "json" in ctype or text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and any(k in obj for k in values):
+                for k in values:
+                    if k in obj:
+                        obj[k] = values[k]
+                return url, json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        except ValueError:
+            pass
+    if "multipart/form-data" in ctype:
+        for name, val in values.items():
+            text = re.sub(
+                r'(name="' + re.escape(name) + r'"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)[^\r\n]*',
+                lambda m: m.group(1) + str(val), text)
+        return url, text.encode("utf-8")
+    if "=" in text and "\n" not in text.strip():
+        return url, _replace_urlencoded(text, values).encode("utf-8")
+    return url, body
+
+
+def response_text(resp: httpx.Response) -> str:
+    head = "\r\n".join(f"{k}: {v}" for k, v in resp.headers.multi_items())
+    return f"HTTP/1.1 {resp.status_code} {resp.reason_phrase}\r\n{head}\r\n\r\n{resp.text}"
+
+
+def is_invalid(rule: dict, resp: httpx.Response) -> bool:
+    rx = rule.get("invalid_regex")
+    if not rx:
+        return False
+    where = rule.get("invalid_where", "any")
+    if where == "status":
+        subject = str(resp.status_code)
+    elif where == "location":
+        subject = resp.headers.get("location", "")
+    elif where == "body":
+        subject = resp.text
+    else:
+        subject = response_text(resp)
+    return re.search(rx, subject) is not None
+
+
+# -- macros --------------------------------------------------------------------
+def normalize_macro(m: dict) -> dict:
+    steps = []
+    for s in (m or {}).get("steps") or []:
+        if not isinstance(s, dict) or not str(s.get("request_text") or "").strip():
+            continue
+        extracts = []
+        for e in s.get("extracts") or []:
+            if isinstance(e, dict) and str(e.get("name") or "").strip() and e.get("regex"):
+                try:
+                    re.compile(e["regex"])
+                except re.error as exc:
+                    raise ValueError(f"invalid extract regex {e['regex']!r}: {exc}")
+                extracts.append({"name": str(e["name"]).strip(), "regex": str(e["regex"])})
+        steps.append({
+            "scheme": "http" if s.get("scheme") == "http" else "https",
+            "host": str(s.get("host") or "").strip(),
+            "port": int(s.get("port") or 0),
+            "request_text": str(s["request_text"]),
+            "follow_redirects": bool(s.get("follow_redirects", False)),
+            "extracts": extracts,
+        })
+    return {"name": str((m or {}).get("name") or "macro").strip() or "macro", "steps": steps}
+
+
+def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0) -> dict:
+    """Run every step; returns {"values", "cookies", "steps", "ok"}.
+
+    Cookies are kept per run (seeded from the jar) and also written back to the jar.
+    """
+    from blackwall import config, db, httpsend, tools
+
+    values: dict[str, str] = {}
+    cookies: dict[str, str] = {}
+    steps_out: list[dict] = []
+    conn = db.connect()
+    try:
+        with httpx.Client(verify=verify_tls, timeout=timeout,
+                          event_hooks={"request": [lambda r: config.enforce_scope(r.url.host)]}) as client:
+            for i, step in enumerate(macro.get("steps") or []):
+                info: dict[str, Any] = {"index": i, "status": None, "url": None,
+                                        "error": None, "extracted": {}}
+                steps_out.append(info)
+                try:
+                    text = fill_placeholders(step["request_text"], values)
+                    method, path, headers, body = tools.parse_request(text)
+                    host = step["host"] or tools.host_header(headers)
+                    url = tools.resolve_url(step["scheme"], host, step["port"], path)
+                    info["url"] = url
+                    hostname = httpx.URL(url).host
+                    jar = dict(jar_cookies_for(conn, hostname, httpx.URL(url).path))
+                    jar.update(cookies)
+                    headers = merge_cookies(headers, list(jar.items()))
+                    req, _ = httpsend.build_request(client, method=method, url=url,
+                                                    headers=headers, body=body)
+                    resp = client.send(req, follow_redirects=step["follow_redirects"])
+                    for r in list(resp.history) + [resp]:
+                        sc = r.headers.get_list("set-cookie")
+                        if sc:
+                            jar_store(conn, r.url.host, r.url.path, sc)
+                            for h in sc:
+                                c = parse_set_cookie(h, r.url.host, r.url.path)
+                                if c and not c["delete"]:
+                                    cookies[c["name"]] = c["value"]
+                                elif c:
+                                    cookies.pop(c["name"], None)
+                    client.cookies.clear()  # cookies are managed explicitly above
+                    info["status"] = resp.status_code
+                    subject = response_text(resp)
+                    for ex in step["extracts"]:
+                        m = re.search(ex["regex"], subject)
+                        if m:
+                            val = m.group(1) if m.groups() else m.group(0)
+                            values[ex["name"]] = val
+                            info["extracted"][ex["name"]] = val
+                        else:
+                            info["extracted"][ex["name"]] = None
+                except Exception as exc:  # noqa: BLE001
+                    info["error"] = f"{type(exc).__name__}: {exc}"
+                    break
+    finally:
+        conn.close()
+    ok = all(s["error"] is None for s in steps_out) and all(
+        v is not None for s in steps_out for v in s["extracted"].values())
+    return {"values": values, "cookies": cookies, "steps": steps_out, "ok": ok}
+
+
+# -- the session-aware send path -------------------------------------------------
+def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
+    return [r for r in cfg["session"]["rules"]
+            if r["enabled"] and tool in r["tools"] and host_match(host, r["hosts"])]
+
+
+def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: list[str]):
+    from blackwall import db
+    u = httpx.URL(url)
+    jar_cfg = cfg["session"]["cookie_jar"]
+    if tool in jar_cfg["tools"] or macro_results:
+        conn = db.connect()
+        try:
+            cookies = jar_cookies_for(conn, u.host, u.path)
+        finally:
+            conn.close()
+        if cookies and tool in jar_cfg["tools"]:
+            headers = merge_cookies(headers, cookies)
+            notes.append(f"cookie jar: {', '.join(n for n, _ in cookies)}")
+    for res in macro_results:
+        if res["cookies"]:
+            headers = merge_cookies(headers, list(res["cookies"].items()))
+        vals = res["values"]
+        if vals:
+            if res.get("update_params", True):
+                url, body = update_params(url, headers, body, vals)
+            url = fill_placeholders(url, vals)
+            headers = [(k, fill_placeholders(v, vals)) for k, v in headers]
+            if body:
+                try:
+                    body = fill_placeholders(body.decode("utf-8"), vals).encode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+    return url, headers, body
+
+
+def _macro_for(rule: dict) -> Optional[dict]:
+    from blackwall import db
+    if rule["macro_id"] is None:
+        return None
+    conn = db.connect()
+    try:
+        return db.macro_get(conn, rule["macro_id"])
+    finally:
+        conn.close()
+
+
+def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool) -> list[dict]:
+    results = []
+    for rule in rules:
+        macro = _macro_for(rule)
+        if macro is None:
+            notes.append(f"rule '{rule['name']}': macro not found")
+            continue
+        res = run_macro(macro, verify_tls=verify_tls)
+        res["update_params"] = rule["update_params"]
+        shown = ", ".join(f"{k}={str(v)[:24]}" for k, v in res["values"].items()) or "no values"
+        notes.append(f"macro '{macro['name']}' ({rule['name']}): {shown}"
+                     + ("" if res["ok"] else " ⚠ incomplete"))
+        results.append(res)
+    return results
+
+
+def _observe(resp: httpx.Response, cfg: dict) -> None:
+    from blackwall import db
+    if not cfg["session"]["cookie_jar"]["enabled"]:
+        return
+    conn = db.connect()
+    try:
+        for r in list(resp.history) + [resp]:
+            sc = r.headers.get_list("set-cookie")
+            if sc:
+                jar_store(conn, r.url.host, r.url.path, sc)
+    finally:
+        conn.close()
+
+
+def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
+              headers: list[tuple[str, str]], body: Optional[bytes],
+              follow_redirects: bool, verify_tls: bool = False):
+    """Send with session handling. Returns (resp, req, sent_raw, notes)."""
+    from blackwall import config, httpsend
+    cfg = config.load()
+    host = httpx.URL(url).host
+    rules = active_rules(cfg, tool, host)
+    notes: list[str] = []
+    always = [r for r in rules if r["when"] == "always"]
+    on_invalid = [r for r in rules if r["when"] == "invalid"]
+    results = _run_rule_macros(always, notes, verify_tls) if always else []
+    for attempt in (0, 1):
+        u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [])
+        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b)
+        resp = client.send(req, follow_redirects=follow_redirects)
+        _observe(resp, cfg)
+        bad = [r for r in on_invalid if is_invalid(r, resp)]
+        if attempt == 0 and bad:
+            notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
+            results = results + _run_rule_macros(bad, notes, verify_tls)
+            continue
+        return resp, req, sent_raw, notes
+    raise AssertionError("unreachable")
+
+
+async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: str,
+                     headers: list[tuple[str, str]], body: Optional[bytes],
+                     follow_redirects: bool, verify_tls: bool = False):
+    """Async twin of send_sync (macros run in a worker thread)."""
+    from blackwall import config, httpsend
+    cfg = config.load()
+    host = httpx.URL(url).host
+    rules = active_rules(cfg, tool, host)
+    notes: list[str] = []
+    if not rules and tool not in cfg["session"]["cookie_jar"]["tools"]:
+        req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body)
+        resp = await client.send(req, follow_redirects=follow_redirects)
+        if cfg["session"]["cookie_jar"]["enabled"]:
+            await asyncio.to_thread(_observe, resp, cfg)
+        return resp, req, sent_raw, notes
+    always = [r for r in rules if r["when"] == "always"]
+    on_invalid = [r for r in rules if r["when"] == "invalid"]
+    results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls) if always else []
+    for attempt in (0, 1):
+        u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
+                                          notes if attempt == 0 else [])
+        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b)
+        resp = await client.send(req, follow_redirects=follow_redirects)
+        await asyncio.to_thread(_observe, resp, cfg)
+        bad = [r for r in on_invalid if is_invalid(r, resp)]
+        if attempt == 0 and bad:
+            notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
+            results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls)
+            continue
+        return resp, req, sent_raw, notes
+    raise AssertionError("unreachable")

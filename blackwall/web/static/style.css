@@ -418,3 +418,21 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 .ic-rules { margin-top: 8px; }
 .ic-rules summary { cursor: pointer; color: var(--muted); font-family: var(--hud); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .ic-rules textarea, .ic-rules input[type=text] { width: 100%; background: var(--bg-deep); font-family: var(--mono); }
+
+/* Session tab */
+.ss-sec { margin-bottom: 14px; }
+.ss-sec > summary { cursor: pointer; color: var(--accent); font-family: var(--hud); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 6px; }
+.ss-rows { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.ss-row { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.ss-row input[type=text] { flex: 1; min-width: 120px; font-family: var(--mono); background: var(--bg-deep); }
+.ss-row input.ss-narrow { flex: 0 0 110px; min-width: 0; }
+.ss-flags { flex-wrap: wrap; align-items: center; }
+.ss-table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; margin: 4px 0; }
+.ss-table td, .ss-table th { padding: 2px 6px; border-bottom: 1px solid var(--border); text-align: left; word-break: break-all; }
+.ss-step { border-left: 2px solid var(--edge); padding: 4px 0 4px 8px; margin: 8px 0; }
+.ss-step textarea { width: 100%; font-family: var(--mono); font-size: 12px; background: var(--bg-deep); }
+.ss-step .ss-step-head { color: var(--muted); font-size: 11px; font-family: var(--hud); }
+#macro-name { width: 100%; background: var(--bg-deep); }
+
+/* The hidden attribute always wins over component display rules. */
+[hidden] { display: none !important; }
