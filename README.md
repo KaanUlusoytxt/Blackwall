@@ -92,6 +92,19 @@ Override ports and DB path via environment variables (work with both `app.py` an
 PROXY_PORT=9090 WEB_PORT=9000 BLACKWALL_DB=/tmp/run1.db .venv/bin/python app.py
 ```
 
+### Local API protection
+
+The web UI's HTTP API only listens on `127.0.0.1`, and it also refuses requests
+other web pages in your browser could forge:
+
+- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
+- **CSRF check:** state-changing calls from another origin are refused.
+- **Per-launch API token:** every `/api` call needs it. The UI receives it as an HttpOnly, SameSite=Strict cookie; local clients (the MCP server) read it from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`.
+- **Strict CSP** on the UI (`script-src 'self'`) and all captured data is HTML-escaped.
+
+The scope allow-list (when enabled) is enforced on **every** send path — proxy,
+Repeater, Intruder, Raw, Race and WebSocket injection — and re-checked on each redirect hop.
+
 ### HTTPS capture (certificate)
 
 To decrypt HTTPS, the client must trust the mitmproxy CA.
@@ -120,7 +133,12 @@ The MCP server is a thin client over the running Blackwall HTTP API; it runs ove
 **Security:** the two tools that actually send traffic (`send_request`,
 `run_intruder`) are gated by a `BLACKWALL_ALLOWED_HOSTS` allow-list. If it is unset
 or empty, every target is refused — this prevents accidentally attacking the wrong
-host. As with the UI, **only use it against systems you own or are explicitly
+host. Redirects are followed hop by hop and each hop must be in the
+allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
+that response content is untrusted data. In HTTP/SSE mode the server refuses foreign
+`Host`/`Origin` headers, refuses to bind a non-loopback address unless
+`BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
+`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly
 authorized to test.**
 
 Full setup, transport options, and the Claude Desktop / Claude Code configuration

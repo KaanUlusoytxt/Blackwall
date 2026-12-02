@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import browser, collaborator, config, db, httpsend, oast, raw, tools
+from blackwall import browser, collaborator, config, db, httpsend, oast, raw, security, tools
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -31,12 +31,46 @@ MAX_JOBS = 20              # number of jobs kept in memory
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="Blackwall", version="0.3.0")
+app = FastAPI(title="Blackwall", version="0.4.0")
+
+
+def _require_scope(host: str) -> None:
+    """HTTP 403 if the host is outside the configured scope (no-op when scope is off)."""
+    if not config.host_in_scope(host):
+        raise HTTPException(403, f"Kapsam dışı host: {host}")
+
+
+def _scope_hook(request: httpx.Request) -> None:
+    # httpx calls request hooks for every hop, so redirects are checked too.
+    config.enforce_scope(request.url.host)
+
+
+async def _ascope_hook(request: httpx.Request) -> None:
+    config.enforce_scope(request.url.host)
+
+
+_UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
 
 
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    security.init_token()
+
+
+@app.middleware("http")
+async def _guard(request: Request, call_next):
+    """Host allow-list + CSRF check + API token (see blackwall/security.py)."""
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    refused = security.check_request(request.method, request.url.path, headers,
+                                     dict(request.cookies), _UI_HOSTS)
+    if refused:
+        resp = JSONResponse(status_code=refused[0], content={"detail": refused[1]})
+    else:
+        resp = await call_next(request)
+    for k, v in security.SECURITY_HEADERS.items():
+        resp.headers.setdefault(k, v)
+    return resp
 
 
 @app.on_event("shutdown")
@@ -72,6 +106,7 @@ _ERR_EN = {
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
 _ERR_EN_PREFIX = {
     "Tarayıcı başlatılamadı: ": "Failed to launch browser: ",
+    "Kapsam dışı host: ": "Host out of scope: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
@@ -213,6 +248,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
 
     headers = list(reqdata.headers)
     parsed = httpx.URL(reqdata.url)
+    _require_scope(parsed.host or "")
 
     started = time.time()
     error: Optional[str] = None
@@ -223,6 +259,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
             verify=reqdata.verify_tls,
             follow_redirects=reqdata.follow_redirects,
             timeout=reqdata.timeout,
+            event_hooks={"request": [_scope_hook]},
         ) as client:
             # Exactly the same send path as Intruder (CL recomputed from the body).
             req, sent_raw = httpsend.build_request(
@@ -394,6 +431,7 @@ async def _run_intruder(job_id: str) -> None:
         verify=job["verify_tls"],
         follow_redirects=job["follow_redirects"],
         timeout=job["timeout"],
+        event_hooks={"request": [_ascope_hook]},
     ) as client:
 
         async def one(index: int, values: list[str]) -> None:
@@ -481,6 +519,8 @@ async def api_intruder_start(cfg: IntruderStart):
             "Payload listelerini küçültün.",
         )
 
+    if cfg.host:
+        _require_scope(cfg.host)
     concurrency = max(1, min(cfg.concurrency, MAX_CONCURRENCY))
     job_id = uuid.uuid4().hex[:12]
     INTRUDER_JOBS[job_id] = {
@@ -792,10 +832,11 @@ def api_ws_inject(reqdata: WsInjectRequest):
     conn = db.connect()
     try:
         flow = conn.execute(
-            "SELECT state FROM ws_flows WHERE flow_id=?", (reqdata.flow_id,)
+            "SELECT state, host FROM ws_flows WHERE flow_id=?", (reqdata.flow_id,)
         ).fetchone()
         if flow is None:
             raise HTTPException(404, "WebSocket akışı bulunamadı")
+        _require_scope(flow["host"] or "")
         if flow["state"] != "open":
             raise HTTPException(409, "Bağlantı artık açık değil; mesaj gönderilemez")
         inject_id = db.ws_enqueue_inject(
@@ -851,6 +892,7 @@ async def api_raw_send(reqdata: RawSendRequest):
         raise HTTPException(400, "host gerekli")
     if not (1 <= reqdata.port <= 65535):
         raise HTTPException(400, "port 1-65535 arası olmalı")
+    _require_scope(host)
     sni = reqdata.sni.strip() if reqdata.sni else None
     # Add the configured global (researcher) headers to the raw request text too.
     reqdata.request1 = config.inject_into_raw_text(reqdata.request1)
@@ -950,6 +992,7 @@ async def api_race_run(reqdata: RaceRequest):
     host, port = tools.clean_host(reqdata.host, reqdata.port)
     if not host:
         raise HTTPException(400, "host gerekli")
+    _require_scope(host)
     if not port:
         port = 443 if reqdata.tls else 80
     if not (1 <= port <= 65535):
@@ -1019,7 +1062,11 @@ def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) 
 # ---------------------------------------------------------------------------
 @app.get("/")
 def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    resp = FileResponse(STATIC_DIR / "index.html")
+    resp.headers["cache-control"] = "no-store"
+    resp.set_cookie(security.TOKEN_COOKIE, security.token(), httponly=True,
+                    samesite="strict", path="/")
+    return resp
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

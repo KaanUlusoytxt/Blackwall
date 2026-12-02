@@ -131,6 +131,16 @@ def save(data: dict) -> dict:
 
 
 # -- scope -------------------------------------------------------------------
+class OutOfScope(Exception):
+    """Raised when an outgoing request targets a host outside the scope."""
+
+
+def enforce_scope(host: str, data: dict | None = None) -> None:
+    """Single scope gate for every send path (proxy, Repeater, Intruder, Raw, Race, WS)."""
+    if not host_in_scope(host, data):
+        raise OutOfScope(f"{BLOCKED_REASON}: {host}")
+
+
 def host_in_scope(host: str, data: dict | None = None) -> bool:
     """True if the host is in scope (or scope is disabled)."""
     data = data if data is not None else load()

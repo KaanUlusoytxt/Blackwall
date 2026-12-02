@@ -28,3 +28,6 @@ venv/
 .vscode/
 .idea/
 .mcp.json
+
+# Per-launch local API token
+blackwall_token

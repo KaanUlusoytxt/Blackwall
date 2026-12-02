@@ -33,14 +33,14 @@ function renderFlows(flows) {
     const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
     const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
     tr.innerHTML = `
-      <td>${f.id}</td>
-      <td>${fmtTime(f.created_at)}</td>
-      <td class="${srcCls}">${f.source}</td>
-      <td class="m-${f.method}">${f.method}</td>
-      <td title="${f.host}">${f.host}</td>
+      <td>${escapeHtml(f.id)}</td>
+      <td>${escapeHtml(fmtTime(f.created_at))}</td>
+      <td class="${srcCls}">${escapeHtml(f.source)}</td>
+      <td class="m-${escapeHtml(f.method)}">${escapeHtml(f.method)}</td>
+      <td title="${escapeHtml(f.host)}">${escapeHtml(f.host)}</td>
       <td title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</td>
-      <td class="${statusCls}" title="${blocked ? "out of scope" : ""}">${status}</td>
-      <td>${f.resp_size ?? "—"}</td>
+      <td class="${statusCls}" title="${blocked ? "out of scope" : ""}">${escapeHtml(status)}</td>
+      <td>${escapeHtml(f.resp_size ?? "—")}</td>
       <td>${f.duration_ms != null ? Math.round(f.duration_ms) : "—"}</td>`;
     tr.onclick = () => selectFlow(f.id);
     body.appendChild(tr);
@@ -48,8 +48,8 @@ function renderFlows(flows) {
 }
 
 function escapeHtml(s) {
-  return String(s ?? "").replace(/[&<>"]/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  return String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 // ---- Detail ------------------------------------------------------------
@@ -377,7 +377,7 @@ function renderPipeline(steps) {
     const out = step ? (step.error ? step.error : step.output) : "";
     li.innerHTML = `
       <span class="idx">${i + 1}.</span>
-      <span class="op">${op}</span>
+      <span class="op">${escapeHtml(op)}</span>
       <span class="out ${step && step.error ? "err" : ""}" title="${escapeHtml(out)}">${escapeHtml(truncate(out, 120))}</span>
       <button data-i="${i}">✕</button>`;
     li.querySelector("button").onclick = () => { decPipeline.splice(i, 1); runDecoder(); };
@@ -948,10 +948,10 @@ function renderIntrTable() {
       grepCells += `<td class="grep-cell ${has ? "g-yes" : "g-no"}" title="${escapeHtml(intr.grepTerms[i])}">${has ? "✓" : "✗"}</td>`;
     }
     tr.innerHTML = `
-      <td>${r.index}</td>
+      <td>${escapeHtml(r.index)}</td>
       <td title="${escapeHtml(pl)}">${escapeHtml(pl)}</td>
-      <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : (r.status ?? "—")}</td>
-      <td>${r.length ?? "—"}</td>
+      <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
+      <td>${escapeHtml(r.length ?? "—")}</td>
       <td>${r.duration_ms != null ? Math.round(r.duration_ms) : "—"}</td>
       <td title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>${grepCells}`;
     tr.onclick = () => showIntrDetail(r.index);
@@ -1021,9 +1021,9 @@ function renderOastTable(interactions) {
     if (it.matched) tr.classList.add("oast-matched");
     const t2 = it.timestamp ? it.timestamp.replace("T", " ").slice(0, 19) : "";
     tr.innerHTML = `
-      <td>${it.index}</td>
-      <td class="p-${it.protocol}">${it.protocol}</td>
-      <td>${it.q_type || "—"}</td>
+      <td>${escapeHtml(it.index)}</td>
+      <td class="p-${escapeHtml(it.protocol)}">${escapeHtml(it.protocol)}</td>
+      <td>${escapeHtml(it.q_type || "—")}</td>
       <td>${escapeHtml(it.remote_address || "—")}</td>
       <td>${escapeHtml(t2)}</td>
       <td title="${escapeHtml(it.full_id)}">${escapeHtml(it.token || "—")}</td>
@@ -1237,8 +1237,8 @@ function renderRawResult(data) {
     const div = document.createElement("div");
     div.className = "raw-result";
     const title = r.label ? escapeHtml(r.label) : escapeHtml(t("js.requestHash", { n: r.index + 1 }));
-    let head = `<span>${title}</span><span>${escapeHtml(t("js.sentLabel"))}${r.sent_size} B</span>` +
-      `<span>${escapeHtml(t("js.respLabel"))}${r.response_size} B</span><span>${Math.round(r.duration_ms)} ms</span>`;
+    let head = `<span>${title}</span><span>${escapeHtml(t("js.sentLabel"))}${escapeHtml(r.sent_size)} B</span>` +
+      `<span>${escapeHtml(t("js.respLabel"))}${escapeHtml(r.response_size)} B</span><span>${Math.round(r.duration_ms)} ms</span>`;
     if (r.send_error) head += `<span class="err">${escapeHtml(t("js.sendErr"))}${escapeHtml(r.send_error)}</span>`;
     if (r.recv_error) head += `<span class="err">${escapeHtml(t("js.recvErr"))}${escapeHtml(r.recv_error)}</span>`;
     const pre = document.createElement("pre");
@@ -1344,9 +1344,9 @@ function renderRaceTable(data) {
     if (r.distinct) tr.classList.add("distinct");
     if (r.index === raceSel.idx) tr.classList.add("sel");
     tr.innerHTML = `
-      <td>${r.index}</td>
-      <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : (r.status ?? "—")}</td>
-      <td>${r.response_size}</td>
+      <td>${escapeHtml(r.index)}</td>
+      <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
+      <td>${escapeHtml(r.response_size)}</td>
       <td>${r.sent_offset_ms != null ? r.sent_offset_ms.toFixed(1) : "—"}</td>
       <td>${r.arrival_ms != null ? r.arrival_ms.toFixed(1) : "—"}</td>
       <td>${r.distinct ? "★ " : ""}${escapeHtml(r.signature)}</td>
@@ -1403,9 +1403,9 @@ async function wsLoadFlows() {
     if (f.flow_id === ws.flowId) li.classList.add("sel");
     const when = new Date(f.created_at * 1000).toLocaleTimeString();
     li.innerHTML = `
-      <div class="host">${escapeHtml(f.host)}:${f.port}${escapeHtml(f.path)}</div>
+      <div class="host">${escapeHtml(f.host)}:${escapeHtml(f.port)}${escapeHtml(f.path)}</div>
       <div class="meta">
-        <span class="ws-state-${f.state}">●</span> ${f.state} ·
+        <span class="ws-state-${escapeHtml(f.state)}">●</span> ${escapeHtml(f.state)} ·
         ${escapeHtml(t("js.wsMsgCount", { n: f.msg_count }))} · ${when}
       </div>`;
     li.onclick = () => wsSelect(f.flow_id, f.state);
