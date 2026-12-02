@@ -11,7 +11,9 @@ Config shape::
       "scope_enabled": true,
       "allowed_hosts": ["*.example.com", "0a12.web-security-academy.net"],
       "global_headers": [{"name": "X-HackerOne-Research", "value": "<your-handle>",
-                          "enabled": true}]
+                          "enabled": true}],
+      "intercept": {"requests": false, "responses": false, "hosts": [],
+                    "methods": [], "skip_ext": ["js", "css", "png", ...]}
     }
 
 Scope: when ``scope_enabled`` and the list is non-empty, requests to hosts not in
@@ -70,10 +72,12 @@ def _norm_headers(value) -> list[dict]:
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
+    from blackwall import intercept  # local import: intercept has no config dependency
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
         "global_headers": _norm_headers(data.get("global_headers")),
+        "intercept": intercept.normalize_settings(data.get("intercept")),
     }
 
 

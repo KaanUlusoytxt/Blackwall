@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import browser, collaborator, config, db, httpsend, oast, raw, security, tools
+from blackwall import browser, collaborator, config, db, httpsend, intercept, oast, raw, security, tools
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -70,6 +70,9 @@ async def _guard(request: Request, call_next):
         resp = await call_next(request)
     for k, v in security.SECURITY_HEADERS.items():
         resp.headers.setdefault(k, v)
+    if request.url.path.startswith("/static/"):
+        # Revalidate (ETag) on every load so an upgrade never runs stale JS/CSS.
+        resp.headers["cache-control"] = "no-cache"
     return resp
 
 
@@ -102,11 +105,14 @@ _ERR_EN = {
         "Request 2 (follow-up) is required for smuggle mode",
     "mode crlf | lf | escape olmalı": "mode must be crlf | lf | escape",
     "boş istek gönderilemez": "cannot send an empty request",
+    "Yakalanan mesaj bulunamadı": "Intercepted message not found",
+    "Mesaj artık beklemede değil": "Message is no longer pending",
 }
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
 _ERR_EN_PREFIX = {
     "Tarayıcı başlatılamadı: ": "Failed to launch browser: ",
     "Kapsam dışı host: ": "Host out of scope: ",
+    "Düzenlenen mesaj geçersiz: ": "Edited message is invalid: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
@@ -299,6 +305,115 @@ def api_repeater_send(reqdata: RepeaterRequest):
     finally:
         conn.close()
     return detail
+
+
+# ---------------------------------------------------------------------------
+# Intercept (Burp "Proxy → Intercept")
+# ---------------------------------------------------------------------------
+class InterceptSettings(BaseModel):
+    requests: Optional[bool] = None
+    responses: Optional[bool] = None
+    hosts: object = None          # list[str] or comma/space separated
+    methods: object = None
+    skip_ext: object = None
+
+
+class InterceptDecision(BaseModel):
+    edited: Optional[str] = None  # full edited text; None = forward unchanged
+    intercept_response: bool = False
+
+
+def _intercept_item(row: dict) -> dict:
+    text = row["head"] + "\r\n\r\n" + intercept.decode_body(row["body"] or b"")[0]
+    return {
+        "id": row["id"], "phase": row["phase"], "created_at": row["created_at"],
+        "method": row["method"], "url": row["url"], "host": row["host"],
+        "status_code": row["status_code"], "text": text, "encoding": row["encoding"],
+    }
+
+
+@app.get("/api/intercept")
+def api_intercept_state():
+    conn = db.connect()
+    try:
+        pending = [_intercept_item(r) for r in db.intercept_pending(conn)]
+    finally:
+        conn.close()
+    return {"settings": config.load()["intercept"], "pending": pending}
+
+
+@app.post("/api/intercept/settings")
+def api_intercept_settings(body: InterceptSettings):
+    data = dict(config.load())
+    cur = dict(data["intercept"])
+    for key in ("requests", "responses", "hosts", "methods", "skip_ext"):
+        val = getattr(body, key)
+        if val is not None:
+            cur[key] = val
+    data["intercept"] = cur
+    saved = config.save(data)["intercept"]
+    # Turning a phase off releases what is held in it (Burp behaviour).
+    conn = db.connect()
+    try:
+        if not saved["requests"]:
+            db.intercept_release(conn, "request")
+        if not saved["responses"]:
+            db.intercept_release(conn, "response")
+    finally:
+        conn.close()
+    return saved
+
+
+def _validate_edit(row: dict, edited: str) -> None:
+    try:
+        new_head, _ = intercept.diff_edit(row["head"], row["body"] or b"", row["encoding"], edited)
+        if new_head is not None:
+            if row["phase"] == "request":
+                intercept.parse_request_line(new_head[0])
+            else:
+                intercept.parse_status_line(new_head[0])
+    except ValueError as exc:
+        raise HTTPException(400, f"Düzenlenen mesaj geçersiz: {exc}")
+
+
+@app.post("/api/intercept/{item_id}/forward")
+def api_intercept_forward(item_id: int, body: InterceptDecision = InterceptDecision()):
+    conn = db.connect()
+    try:
+        row = db.intercept_get(conn, item_id)
+        if row is None:
+            raise HTTPException(404, "Yakalanan mesaj bulunamadı")
+        if body.edited is not None:
+            _validate_edit(row, body.edited)
+        if not db.intercept_decide(conn, item_id, "forward", edited=body.edited,
+                                   intercept_response=body.intercept_response):
+            raise HTTPException(409, "Mesaj artık beklemede değil")
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/intercept/{item_id}/drop")
+def api_intercept_drop(item_id: int):
+    conn = db.connect()
+    try:
+        if db.intercept_get(conn, item_id) is None:
+            raise HTTPException(404, "Yakalanan mesaj bulunamadı")
+        if not db.intercept_decide(conn, item_id, "drop"):
+            raise HTTPException(409, "Mesaj artık beklemede değil")
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/intercept/forward-all")
+def api_intercept_forward_all():
+    conn = db.connect()
+    try:
+        n = db.intercept_release(conn)
+    finally:
+        conn.close()
+    return {"released": n}
 
 
 # ---------------------------------------------------------------------------

@@ -78,6 +78,27 @@ CREATE TABLE IF NOT EXISTS ws_inject (
     processed_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_ws_inject_status ON ws_inject (status, id);
+
+-- Intercept queue: the addon holds a message and writes it here; the web UI decides.
+CREATE TABLE IF NOT EXISTS intercepts (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at         REAL NOT NULL,
+    phase              TEXT NOT NULL,              -- request | response
+    flow_key           TEXT NOT NULL,              -- mitmproxy flow id
+    method             TEXT,
+    url                TEXT,
+    host               TEXT,
+    status_code        INTEGER,                    -- response phase
+    head               TEXT NOT NULL,              -- original start line + headers (CRLF)
+    body               BLOB,                       -- original (decoded) body
+    encoding           TEXT NOT NULL DEFAULT 'utf-8',
+    state              TEXT NOT NULL DEFAULT 'pending',  -- pending | forward | drop | done | gone | expired | error
+    edited             TEXT,                       -- edited full text (NULL = forward unchanged)
+    intercept_response INTEGER NOT NULL DEFAULT 0, -- also hold the response to this request
+    error              TEXT,
+    decided_at         REAL
+);
+CREATE INDEX IF NOT EXISTS idx_intercepts_state ON intercepts (state, id);
 """
 
 
@@ -356,3 +377,70 @@ def ws_mark_inject(
 def ws_get_inject(conn: sqlite3.Connection, inject_id: int) -> Optional[dict]:
     row = conn.execute("SELECT id, flow_id, direction, type, status, error FROM ws_inject WHERE id=?", (inject_id,)).fetchone()
     return dict(row) if row else None
+
+
+# -- Intercept queue -----------------------------------------------------------
+def intercept_add(conn: sqlite3.Connection, *, phase: str, flow_key: str, method: str,
+                  url: str, host: str, status_code: Optional[int], head: str,
+                  body: bytes, encoding: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO intercepts (created_at, phase, flow_key, method, url, host, status_code,"
+        " head, body, encoding) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (time.time(), phase, flow_key, method, url, host, status_code, head, body, encoding),
+    )
+    return int(cur.lastrowid)
+
+
+def intercept_get(conn: sqlite3.Connection, item_id: int) -> Optional[dict]:
+    row = conn.execute("SELECT * FROM intercepts WHERE id=?", (item_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def intercept_pending(conn: sqlite3.Connection) -> list[dict]:
+    rows = conn.execute("SELECT * FROM intercepts WHERE state='pending' ORDER BY id ASC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def intercept_decided(conn: sqlite3.Connection, ids: list[int]) -> list[dict]:
+    """Rows among `ids` that the UI has decided (forward/drop)."""
+    if not ids:
+        return []
+    q = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT * FROM intercepts WHERE id IN ({q}) AND state IN ('forward','drop')", ids
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def intercept_decide(conn: sqlite3.Connection, item_id: int, state: str, *,
+                     edited: Optional[str] = None, intercept_response: bool = False) -> bool:
+    """Record the UI decision. Only a pending item can be decided; returns success."""
+    cur = conn.execute(
+        "UPDATE intercepts SET state=?, edited=?, intercept_response=?, decided_at=?"
+        " WHERE id=? AND state='pending'",
+        (state, edited, 1 if intercept_response else 0, time.time(), item_id),
+    )
+    return cur.rowcount == 1
+
+
+def intercept_release(conn: sqlite3.Connection, phase: Optional[str] = None) -> int:
+    """Forward every pending item unchanged (intercept turned off / forward all)."""
+    if phase:
+        cur = conn.execute(
+            "UPDATE intercepts SET state='forward', decided_at=? WHERE state='pending' AND phase=?",
+            (time.time(), phase))
+    else:
+        cur = conn.execute(
+            "UPDATE intercepts SET state='forward', decided_at=? WHERE state='pending'", (time.time(),))
+    return cur.rowcount
+
+
+def intercept_finish(conn: sqlite3.Connection, item_id: int, state: str,
+                     error: Optional[str] = None) -> None:
+    conn.execute("UPDATE intercepts SET state=?, error=? WHERE id=?", (state, error, item_id))
+
+
+def intercept_expire_stale(conn: sqlite3.Connection) -> None:
+    """At proxy start, nothing is held any more: close leftovers from a previous run."""
+    conn.execute("UPDATE intercepts SET state='expired' WHERE state IN ('pending','forward','drop')")
+    conn.execute("DELETE FROM intercepts WHERE created_at < ?", (time.time() - 86400,))

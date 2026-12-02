@@ -47,6 +47,7 @@
       <div class="tabs">
         <button class="tab active" data-pane="req" data-i18n="tab.req">İstek</button>
         <button class="tab" data-pane="resp" data-i18n="tab.resp">Yanıt</button>
+        <button class="tab" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
         <button class="tab" data-pane="repeater">Repeater</button>
         <button class="tab" data-pane="inspector">Inspector</button>
         <button class="tab" data-pane="intruder">Intruder</button>
@@ -68,6 +69,44 @@
 
       <div class="pane" id="pane-resp">
         <pre id="resp-view" class="raw"></pre>
+      </div>
+
+      <!-- Intercept -->
+      <div class="pane" id="pane-intercept">
+        <div class="rep-row">
+          <button id="ic-toggle-req" class="ic-toggle" data-i18n-title="ic.toggleReq.title" title="Proxy'den geçen istekleri yolda durdur">İstek: KAPALI</button>
+          <button id="ic-toggle-resp" class="ic-toggle" data-i18n-title="ic.toggleResp.title" title="Sunucudan dönen yanıtları yolda durdur">Yanıt: KAPALI</button>
+          <button id="ic-forward-all" data-i18n="ic.forwardAll">Tümünü ilet</button>
+          <span id="ic-state" class="hint"></span>
+        </div>
+        <div class="ws-layout">
+          <div class="ws-conns">
+            <div class="lbl"><span data-i18n="ic.queue">Bekleyenler</span> <span id="ic-count" class="hint"></span></div>
+            <ul id="ic-list"></ul>
+          </div>
+          <div class="ws-main">
+            <div id="ic-head" class="insp-head" data-i18n="ic.headEmpty">Yakalanan mesaj yok. Intercept'i açıp tarayıcıda gezinin.</div>
+            <textarea id="ic-editor" class="raw-ta ic-editor" spellcheck="false" disabled></textarea>
+            <div class="rep-row">
+              <button id="ic-forward" disabled data-i18n="ic.forward" data-i18n-title="ic.forward.title" title="Düzenlenmiş haliyle ilet (Ctrl+Enter)">İlet</button>
+              <button id="ic-drop" class="danger" disabled data-i18n="ic.drop">Düşür</button>
+              <label class="inline"><input id="ic-catch-resp" type="checkbox" /> <span data-i18n="ic.catchResp">bu isteğin yanıtını da yakala</span></label>
+              <button id="ic-to-repeater" disabled data-i18n="ic.toRepeater">→ Repeater</button>
+              <button id="ic-revert" disabled data-i18n="ic.revert">geri al</button>
+              <span id="ic-msg" class="hint"></span>
+            </div>
+          </div>
+        </div>
+        <details class="ic-rules">
+          <summary data-i18n="ic.rules">Yakalama kuralları</summary>
+          <label class="lbl" data-i18n="ic.hosts">Host'lar (boş = hepsi; her satır bir host, *.domain wildcard)</label>
+          <textarea id="ic-hosts" rows="3" spellcheck="false" placeholder="*.web-security-academy.net"></textarea>
+          <label class="lbl" data-i18n="ic.methods">Metotlar (boş = hepsi; örn. POST PUT)</label>
+          <input id="ic-methods" type="text" placeholder="POST PUT DELETE" />
+          <label class="lbl" data-i18n="ic.skipExt">Atlanacak uzantılar (statik dosyalar yakalanmaz)</label>
+          <input id="ic-skip" type="text" />
+          <div class="rep-row"><button id="ic-rules-save" data-i18n="ic.rulesSave">Kuralları kaydet</button><span id="ic-rules-state" class="hint"></span></div>
+        </details>
       </div>
 
       <div class="pane" id="pane-repeater">

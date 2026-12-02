@@ -406,3 +406,15 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 #pane-scope textarea, #pane-scope #scope-active { width: 100%; }
 .scope-hrow { align-items: center; gap: 6px; }
 .scope-hrow .scope-h-en { flex: 0 0 auto; margin: 0; }
+
+/* Intercept */
+.ic-badge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 4px; background: var(--accent); color: #000; font-size: 10px; text-align: center; }
+.ic-toggle.on { color: #fff; border-color: var(--edge); background: var(--sel); box-shadow: 0 0 10px var(--glow); }
+#pane-intercept .ws-layout { flex: 1; height: auto; }
+#pane-intercept .ws-conns { width: 26%; min-width: 180px; }
+#pane-intercept .host { font-size: 11px; }
+.ic-editor { flex: 1; min-height: 260px; margin: 6px 0; }
+.ic-phase-request { color: var(--warn); } .ic-phase-response { color: var(--ok); }
+.ic-rules { margin-top: 8px; }
+.ic-rules summary { cursor: pointer; color: var(--muted); font-family: var(--hud); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.ic-rules textarea, .ic-rules input[type=text] { width: 100%; background: var(--bg-deep); font-family: var(--mono); }

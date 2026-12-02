@@ -7,6 +7,9 @@ Usage:
 - WebSocket connections go to `ws_flows`, messages to `ws_messages`.
 - The `ws_inject` queue: the web process enqueues an injection request; this
   addon actually sends it to the live connection via the `inject.websocket` command.
+- Intercept: matching requests/responses are held (mitmproxy intercept/resume),
+  queued in `intercepts`, and released when the web UI forwards (optionally
+  edited) or drops them.
 
 HTTP/2 proxy capture is out of scope.
 """
@@ -17,8 +20,11 @@ import sqlite3
 import time
 
 from mitmproxy import ctx, http
+from mitmproxy.http import Headers
 
-from blackwall import config, db
+from blackwall import config, db, intercept
+
+DROPPED_REASON = "DROPPED (intercept)"
 
 
 class BlackwallAddon:
@@ -30,10 +36,17 @@ class BlackwallAddon:
         self.live_ws: dict[str, http.HTTPFlow] = {}
         self._running = False
         self._task: asyncio.Task | None = None
+        # Held intercepts: row id -> (flow, phase, original head, original body, encoding, decoded_ok)
+        self.held: dict[int, tuple] = {}
+        self._itask: asyncio.Task | None = None
+        try:
+            db.intercept_expire_stale(self.conn)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.warn(f"Blackwall: intercept cleanup failed: {exc}")
 
     # -- HTTP ---------------------------------------------------------------
-    def request(self, flow: http.HTTPFlow) -> None:
-        """Enforce bug-bounty scope and add the global (researcher) headers."""
+    async def request(self, flow: http.HTTPFlow) -> None:
+        """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         cfg = config.load()
         if not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
@@ -48,22 +61,42 @@ class BlackwallAddon:
         # In scope: apply the configured global headers (overwrite same-named).
         for name, value in config.active_headers(cfg):
             flow.request.headers[name] = value
+        ic = cfg["intercept"]
+        req = flow.request
+        if ic["requests"] and intercept.matches(ic, req.host, req.method, req.path):
+            await self._hold(flow, "request")
+            if flow.metadata.get("bw_dropped"):
+                self._store(flow)
 
-    def response(self, flow: http.HTTPFlow) -> None:
+    async def response(self, flow: http.HTTPFlow) -> None:
+        if not flow.metadata.get("blackwall_blocked"):
+            ic = config.load()["intercept"]
+            req = flow.request
+            if flow.metadata.get("bw_intercept_response") or (
+                    ic["responses"] and intercept.matches(ic, req.host, req.method, req.path)):
+                await self._hold(flow, "response")
         self._store(flow)
 
     def error(self, flow: http.HTTPFlow) -> None:
-        if flow.response is None:
+        if flow.response is None and not flow.metadata.get("bw_stored"):
             self._store(flow)
 
     def _store(self, flow: http.HTTPFlow) -> None:
+        if flow.metadata.get("bw_stored"):
+            return
+        flow.metadata["bw_stored"] = True
         req = flow.request
         resp = flow.response
         blocked = bool(flow.metadata.get("blackwall_blocked"))
         duration_ms = None
         if resp is not None and req.timestamp_start and resp.timestamp_end:
             duration_ms = (resp.timestamp_end - req.timestamp_start) * 1000.0
-        error = config.BLOCKED_REASON if blocked else (str(flow.error) if flow.error else None)
+        if blocked:
+            error = config.BLOCKED_REASON
+        elif flow.metadata.get("bw_dropped"):
+            error = DROPPED_REASON
+        else:
+            error = str(flow.error) if flow.error else None
         try:
             db.insert_flow(
                 self.conn,
@@ -138,6 +171,109 @@ class BlackwallAddon:
         finally:
             self.live_ws.pop(flow.id, None)
 
+    # -- Intercept ------------------------------------------------------------
+    async def _hold(self, flow: http.HTTPFlow, phase: str) -> None:
+        """Queue the message for the UI and pause the flow until a decision arrives."""
+        msg = flow.request if phase == "request" else flow.response
+        if msg is None:
+            return
+        if phase == "request":
+            start = f"{msg.method} {msg.path} {msg.http_version}"
+        else:
+            start = f"{msg.http_version} {msg.status_code} {msg.reason}"
+        try:
+            msg.get_content(strict=True)
+            decoded_ok = True
+        except ValueError:
+            decoded_ok = False
+        body = msg.get_content(strict=False) or b""
+        headers = list(msg.headers.items(multi=True))
+        _text, head, enc = intercept.render(start, headers, body)
+        req = flow.request
+        try:
+            row_id = db.intercept_add(
+                self.conn, phase=phase, flow_key=flow.id, method=req.method,
+                url=req.pretty_url, host=req.host,
+                status_code=flow.response.status_code if phase == "response" else None,
+                head=head, body=body, encoding=enc,
+            )
+        except Exception as exc:  # noqa: BLE001 — never hang a flow on a DB error
+            ctx.log.warn(f"Blackwall: intercept queue failed, forwarding: {exc}")
+            return
+        self.held[row_id] = (flow, phase, head, body, enc, decoded_ok)
+        self._ensure_intercept_loop()
+        flow.intercept()
+        await flow.wait_for_resume()
+
+    def _ensure_intercept_loop(self) -> None:
+        if self._itask is None or self._itask.done():
+            self._itask = asyncio.ensure_future(self._intercept_loop())
+
+    async def _intercept_loop(self) -> None:
+        while self.held:
+            try:
+                self._process_intercepts()
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.warn(f"Blackwall: intercept loop error: {exc}")
+            await asyncio.sleep(0.1)
+
+    def _process_intercepts(self) -> None:
+        for row in db.intercept_decided(self.conn, list(self.held)):
+            entry = self.held.pop(row["id"], None)
+            if entry is None:
+                continue
+            flow, phase, head, body, enc, decoded_ok = entry
+            if row["state"] == "drop":
+                flow.metadata["bw_dropped"] = True
+                flow.resume()
+                if flow.killable:
+                    flow.kill()
+                db.intercept_finish(self.conn, row["id"], "done")
+                continue
+            error = None
+            if row["edited"] is not None:
+                try:
+                    self._apply_edit(flow, phase, head, body, enc, decoded_ok, row["edited"])
+                except Exception as exc:  # noqa: BLE001 — forward unchanged, report it
+                    error = f"edit not applied: {exc}"
+            if row["intercept_response"]:
+                flow.metadata["bw_intercept_response"] = True
+            flow.resume()
+            db.intercept_finish(self.conn, row["id"], "error" if error else "done", error)
+        # Client or server went away while the message was held.
+        for row_id, entry in list(self.held.items()):
+            flow = entry[0]
+            if flow.error is not None or not flow.live:
+                self.held.pop(row_id, None)
+                flow.resume()
+                db.intercept_finish(self.conn, row_id, "gone", str(flow.error or "connection closed"))
+
+    @staticmethod
+    def _apply_edit(flow: http.HTTPFlow, phase: str, head: str, body: bytes,
+                    enc: str, decoded_ok: bool, edited: str) -> None:
+        new_head, new_body = intercept.diff_edit(head, body, enc, edited)
+        msg = flow.request if phase == "request" else flow.response
+        if new_head is not None:
+            start, headers = new_head
+            if phase == "request":
+                method, path, version = intercept.parse_request_line(start)
+                msg.method, msg.path = method, path
+                if version:
+                    msg.http_version = version
+            else:
+                version, code, reason = intercept.parse_status_line(start)
+                msg.status_code, msg.reason = code, reason
+                if version:
+                    msg.http_version = version
+            msg.headers = Headers([(k.encode("utf-8"), v.encode("utf-8")) for k, v in headers])
+        if new_body is not None:
+            if decoded_ok:
+                msg.content = new_body          # re-applies Content-Encoding, fixes Content-Length
+            else:
+                msg.raw_content = new_body
+                if "transfer-encoding" not in msg.headers:
+                    msg.headers["content-length"] = str(len(new_body))
+
     # -- Injection queue ----------------------------------------------------
     def running(self) -> None:
         if self._task is None:
@@ -180,6 +316,9 @@ class BlackwallAddon:
         self._running = False
         if self._task is not None:
             self._task.cancel()
+        for flow, *_ in self.held.values():
+            flow.resume()
+        self.held.clear()
         try:
             self.conn.close()
         except Exception:

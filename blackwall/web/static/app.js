@@ -1,6 +1,25 @@
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
+
+// The API token is regenerated at every server start. If the server restarted
+// while this page stayed open, its cookie is stale: reload once to get a new one.
+(() => {
+  const origFetch = window.fetch.bind(window);
+  let reloading = false;
+  window.fetch = async (...args) => {
+    const res = await origFetch(...args);
+    if (res.status === 401 && !reloading) {
+      const last = Number(sessionStorage.getItem("bw-reauth") || 0);
+      if (Date.now() - last > 10000) {          // avoid a reload loop
+        reloading = true;
+        sessionStorage.setItem("bw-reauth", String(Date.now()));
+        location.reload();
+      }
+    }
+    return res;
+  };
+})();
 const body = $("#flows-body");
 let selectedId = null;
 let current = null; // detail of the selected flow
@@ -10,8 +29,9 @@ async function loadFlows() {
   const q = $("#search").value.trim();
   const url = "/api/flows?limit=300" + (q ? "&q=" + encodeURIComponent(q) : "");
   const res = await fetch(url);
+  if (!res.ok) return;
   const data = await res.json();
-  renderFlows(data.flows);
+  renderFlows(data.flows || []);
 }
 
 function fmtTime(ts) {
@@ -1522,6 +1542,8 @@ window.onLangChange = () => {
   if (oast.last) applyOastStatus(oast.last);
   if (lastRawData) renderRawResult(lastRawData);
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
+  icRenderToggles();
+  if (ic.selId != null) icSelect(ic.selId); else icRenderList();
   if (ws.flowId && ws.state) {
     $("#ws-msg-head").textContent =
       `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -1540,3 +1562,179 @@ repNewTab(null);
 
 // Load the scope / global-header config on startup.
 loadScope();
+
+// ---- Intercept ----------------------------------------------------------
+// Polls the held-message queue; the editor only reloads when the selected item
+// changes, so in-progress edits are never overwritten by a refresh.
+const ic = { settings: null, pending: [], selId: null, original: "" };
+
+async function icPost(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  return { ok: res.ok, data };
+}
+
+function icRenderToggles() {
+  const s = ic.settings || {};
+  const rq = $("#ic-toggle-req"), rs = $("#ic-toggle-resp");
+  rq.textContent = t(s.requests ? "ic.reqOn" : "ic.reqOff");
+  rs.textContent = t(s.responses ? "ic.respOn" : "ic.respOff");
+  rq.classList.toggle("on", !!s.requests);
+  rs.classList.toggle("on", !!s.responses);
+}
+
+function icRenderRules() {
+  const s = ic.settings || {};
+  $("#ic-hosts").value = (s.hosts || []).join("\n");
+  $("#ic-methods").value = (s.methods || []).join(" ");
+  $("#ic-skip").value = (s.skip_ext || []).join(" ");
+}
+
+function icItemLabel(it) {
+  return it.phase === "request"
+    ? `${it.method} ${it.url}`
+    : `${it.status_code ?? ""} ← ${it.method} ${it.url}`;
+}
+
+function icRenderList() {
+  const ul = $("#ic-list");
+  ul.innerHTML = "";
+  for (const it of ic.pending) {
+    const li = document.createElement("li");
+    if (it.id === ic.selId) li.classList.add("sel");
+    li.innerHTML = `
+      <div class="host">${escapeHtml(icItemLabel(it))}</div>
+      <div class="meta"><span class="ic-phase-${escapeHtml(it.phase)}">●</span>
+        ${escapeHtml(t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp"))} · #${escapeHtml(it.id)} ·
+        ${escapeHtml(new Date(it.created_at * 1000).toLocaleTimeString())}</div>`;
+    li.onclick = () => icSelect(it.id);
+    ul.appendChild(li);
+  }
+  const n = ic.pending.length;
+  $("#ic-count").textContent = n ? `(${n})` : "";
+  const badge = $("#ic-badge");
+  badge.hidden = !n;
+  badge.textContent = n;
+}
+
+function icSelected() { return ic.pending.find((x) => x.id === ic.selId) || null; }
+
+function icSelect(id) {
+  ic.selId = id;
+  const it = icSelected();
+  const ed = $("#ic-editor");
+  const on = !!it;
+  for (const b of ["#ic-forward", "#ic-drop", "#ic-to-repeater", "#ic-revert"]) $(b).disabled = !on;
+  ed.disabled = !on;
+  $("#ic-catch-resp").disabled = !on || it.phase !== "request";
+  $("#ic-catch-resp").checked = false;
+  $("#ic-msg").textContent = "";
+  if (!it) {
+    ed.value = "";
+    ic.original = "";
+    $("#ic-head").textContent = t("ic.headEmpty");
+  } else {
+    // textarea normalises CRLF to LF; keep the normalised form as the baseline.
+    ed.value = it.text.replace(/\r\n/g, "\n");
+    ic.original = ed.value;
+    $("#ic-head").textContent = `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`;
+  }
+  icRenderList();
+}
+
+async function icRefresh() {
+  let data;
+  try {
+    const res = await fetch("/api/intercept");
+    if (!res.ok) return;
+    data = await res.json();
+  } catch { return; }
+  ic.settings = data.settings;
+  ic.pending = data.pending || [];
+  icRenderToggles();
+  if (ic.selId != null && !icSelected()) ic.selId = null;   // decided elsewhere / connection gone
+  if (ic.selId == null && ic.pending.length) icSelect(ic.pending[0].id);
+  else if (ic.selId == null) icSelect(null);
+  else icRenderList();
+}
+
+async function icSetSettings(patch) {
+  const { ok, data } = await icPost("/api/intercept/settings", patch);
+  if (!ok) { $("#ic-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return null; }
+  ic.settings = data;
+  icRenderToggles();
+  return data;
+}
+
+async function icDecide(action) {
+  const it = icSelected();
+  if (!it) return;
+  let body = {};
+  if (action === "forward") {
+    const val = $("#ic-editor").value;
+    body = {
+      edited: val === ic.original ? null : val,
+      intercept_response: it.phase === "request" && $("#ic-catch-resp").checked,
+    };
+  }
+  const { ok, data } = await icPost(`/api/intercept/${it.id}/${action}`, body);
+  if (!ok) { $("#ic-msg").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  // Move to the next held message straight away.
+  const idx = ic.pending.findIndex((x) => x.id === it.id);
+  ic.pending.splice(idx, 1);
+  ic.selId = null;
+  icSelect(ic.pending.length ? ic.pending[Math.min(idx, ic.pending.length - 1)].id : null);
+  icRefresh();
+}
+
+function icToRepeater() {
+  const it = icSelected();
+  if (!it || it.phase !== "request") { $("#ic-msg").textContent = t("ic.onlyRequests"); return; }
+  const text = $("#ic-editor").value;
+  const [head, ...rest] = text.split("\n\n");
+  const lines = head.split("\n");
+  const parts = (lines[0] || "").split(/\s+/);
+  let url = it.url;
+  try { url = new URL(parts[1] || "/", it.url).toString(); } catch {}
+  repNewTab({
+    name: `${parts[0] || it.method} ${(parts[1] || "").slice(0, 18)}`,
+    method: parts[0] || it.method,
+    url,
+    headers: lines.slice(1).join("\n"),
+    body: rest.join("\n\n"),
+  });
+  const tab = document.querySelector('.tab[data-pane="repeater"]');
+  if (tab) tab.click();
+}
+
+$("#ic-toggle-req").onclick = () => icSetSettings({ requests: !(ic.settings && ic.settings.requests) }).then(icRefresh);
+$("#ic-toggle-resp").onclick = () => icSetSettings({ responses: !(ic.settings && ic.settings.responses) }).then(icRefresh);
+$("#ic-forward").onclick = () => icDecide("forward");
+$("#ic-drop").onclick = () => icDecide("drop");
+$("#ic-to-repeater").onclick = icToRepeater;
+$("#ic-revert").onclick = () => { $("#ic-editor").value = ic.original; };
+$("#ic-forward-all").onclick = async () => {
+  const { ok, data } = await icPost("/api/intercept/forward-all");
+  $("#ic-state").textContent = ok ? t("ic.released", { n: data.released }) : "⚠ " + (data.detail || "");
+  ic.selId = null;
+  icRefresh();
+};
+$("#ic-rules-save").onclick = async () => {
+  const s = await icSetSettings({
+    hosts: $("#ic-hosts").value,
+    methods: $("#ic-methods").value,
+    skip_ext: $("#ic-skip").value,
+  });
+  if (s) { icRenderRules(); $("#ic-rules-state").textContent = t("ic.rulesSaved"); }
+};
+$("#ic-editor").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); icDecide("forward"); }
+});
+
+setInterval(icRefresh, 600);
+icRefresh().then(icRenderRules);
