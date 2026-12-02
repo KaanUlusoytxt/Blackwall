@@ -137,6 +137,12 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # Additive migrations for databases created by older versions.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(flows)")}
+        if "highlight" not in cols:
+            conn.execute("ALTER TABLE flows ADD COLUMN highlight TEXT")
+        if "note" not in cols:
+            conn.execute("ALTER TABLE flows ADD COLUMN note TEXT")
     finally:
         conn.close()
 
@@ -197,29 +203,113 @@ def insert_flow(
     return int(cur.lastrowid)
 
 
+STATIC_EXT = {"js", "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp",
+              "woff", "woff2", "ttf", "otf", "eot", "map", "mp4", "webm", "mp3"}
+
+
+def _ext(path: str) -> str:
+    last = (path or "").split("?", 1)[0].rsplit("/", 1)[-1]
+    return last.rsplit(".", 1)[-1].lower() if "." in last else ""
+
+
 def list_flows(
     conn: sqlite3.Connection,
     *,
     limit: int = 200,
     offset: int = 0,
     q: Optional[str] = None,
+    body_q: Optional[str] = None,
+    methods: Optional[list[str]] = None,
+    status: Optional[list[str]] = None,       # "2".."5" status classes, "err"
+    sources: Optional[list[str]] = None,
+    hide_static: bool = False,
+    params_only: bool = False,
+    highlighted_only: bool = False,
+    host_filter=None,                          # callable(host) -> bool (scope)
+    host: Optional[str] = None,
+    path_prefix: Optional[str] = None,
 ) -> list[dict]:
-    """Summary rows for the History table (bodies excluded)."""
-    sql = [
-        "SELECT id, created_at, source, method, scheme, host, port, path, url,",
-        "       status_code, reason, duration_ms, error,",
-        "       LENGTH(resp_body) AS resp_size",
-        "FROM flows",
-    ]
-    args: list[Any] = []
+    """Summary rows for the History table (bodies excluded), with filters."""
+    where, args = [], []
     if q:
-        sql.append("WHERE url LIKE ? OR host LIKE ? OR method LIKE ?")
         like = f"%{q}%"
-        args += [like, like, like]
-    sql.append("ORDER BY id DESC LIMIT ? OFFSET ?")
-    args += [limit, offset]
-    rows = conn.execute("\n".join(sql), args).fetchall()
-    return [dict(r) for r in rows]
+        where.append("(url LIKE ? OR host LIKE ? OR method LIKE ? OR note LIKE ?)")
+        args += [like, like, like, like]
+    if body_q:
+        like = f"%{body_q}%"
+        where.append("(CAST(req_body AS TEXT) LIKE ? OR CAST(resp_body AS TEXT) LIKE ?"
+                     " OR req_headers LIKE ? OR resp_headers LIKE ?)")
+        args += [like] * 4
+    if methods:
+        where.append(f"UPPER(method) IN ({','.join('?' * len(methods))})")
+        args += [m.upper() for m in methods]
+    if sources:
+        where.append(f"source IN ({','.join('?' * len(sources))})")
+        args += sources
+    if status:
+        parts = []
+        for st in status:
+            if st == "err":
+                parts.append("(error IS NOT NULL OR status_code IS NULL)")
+            elif st.isdigit() and len(st) == 1:
+                parts.append("(status_code BETWEEN ? AND ?)")
+                args += [int(st) * 100, int(st) * 100 + 99]
+        if parts:
+            where.append("(" + " OR ".join(parts) + ")")
+    if params_only:
+        where.append("(path LIKE '%?%' OR LENGTH(req_body) > 0)")
+    if highlighted_only:
+        where.append("(highlight IS NOT NULL AND highlight != '' OR note IS NOT NULL AND note != '')")
+    if host:
+        where.append("host = ?")
+        args.append(host)
+    if path_prefix:
+        where.append("path LIKE ? ESCAPE '\\'")
+        args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+    sql = ("SELECT id, created_at, source, method, scheme, host, port, path, url,"
+           " status_code, reason, duration_ms, error, highlight, note,"
+           " LENGTH(resp_body) AS resp_size FROM flows")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY id DESC"
+    out: list[dict] = []
+    skipped = 0
+    for r in conn.execute(sql, args):
+        if hide_static and _ext(r["path"]) in STATIC_EXT:
+            continue
+        if host_filter is not None and not host_filter(r["host"]):
+            continue
+        if skipped < offset:
+            skipped += 1
+            continue
+        out.append(dict(r))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[str],
+                  note: Optional[str]) -> bool:
+    cur = conn.execute("UPDATE flows SET highlight=?, note=? WHERE id=?",
+                       (highlight or None, note or None, flow_id))
+    return cur.rowcount == 1
+
+
+def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes], Optional[str]]:
+    """Undo Content-Encoding (gzip/deflate/br/zstd) for display and analysis.
+
+    Returns (body, encoding_removed). Falls back to the raw bytes.
+    """
+    if not body:
+        return body, None
+    enc = next((str(v).strip().lower() for k, v in headers or [] if str(k).lower() == "content-encoding"), "")
+    if not enc or enc == "identity":
+        return body, None
+    try:
+        from mitmproxy.net import encoding as mencoding
+        return mencoding.decode(body, enc), enc
+    except Exception:  # noqa: BLE001 — unknown/invalid encoding: keep raw
+        return body, None
 
 
 def _row_to_detail(row: sqlite3.Row) -> dict:
@@ -227,7 +317,10 @@ def _row_to_detail(row: sqlite3.Row) -> dict:
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []
     d["req_body"] = _decode_body(d.get("req_body"))
-    d["resp_body"] = _decode_body(d.get("resp_body"))
+    resp_body, removed = decode_content(d.get("resp_body"), d["resp_headers"])
+    d["resp_body"] = _decode_body(resp_body)
+    if removed:
+        d["resp_body"]["decoded_from"] = removed   # shown decoded; wire bytes were compressed
     return d
 
 

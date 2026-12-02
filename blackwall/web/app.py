@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from blackwall import (browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
-                       payloads, raw, security, session, tools)
+                       payloads, raw, security, session, target, tools)
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -56,6 +56,11 @@ _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split("
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    conn = db.connect()
+    try:
+        target.init(conn)
+    finally:
+        conn.close()
     security.init_token()
 
 
@@ -108,6 +113,9 @@ _ERR_EN = {
     "boş istek gönderilemez": "cannot send an empty request",
     "Yakalanan mesaj bulunamadı": "Intercepted message not found",
     "Makro bulunamadı": "Macro not found",
+    "Geçersiz renk": "Invalid highlight colour",
+    "Geçersiz URL": "Invalid URL",
+    "Kelime listesi boş": "The wordlist is empty",
     "Makroda en az bir adım olmalı": "A macro needs at least one step",
     "domain ve name gerekli": "domain and name are required",
     "Mesaj artık beklemede değil": "Message is no longer pending",
@@ -119,6 +127,7 @@ _ERR_EN_PREFIX = {
     "Düzenlenen mesaj geçersiz: ": "Edited message is invalid: ",
     "Geçersiz kural: ": "Invalid rule: ",
     "Geçersiz makro: ": "Invalid macro: ",
+    "Geçersiz regex: ": "Invalid regex: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
@@ -172,17 +181,62 @@ def api_browser_open():
 # ---------------------------------------------------------------------------
 # History
 # ---------------------------------------------------------------------------
+def _csv(v: Optional[str]) -> Optional[list[str]]:
+    items = [x.strip() for x in (v or "").split(",") if x.strip()]
+    return items or None
+
+
 @app.get("/api/flows")
 def api_flows(
     limit: int = Query(200, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     q: Optional[str] = None,
+    body_q: Optional[str] = None,
+    methods: Optional[str] = None,
+    status: Optional[str] = None,
+    sources: Optional[str] = None,
+    hide_static: bool = False,
+    scope_only: bool = False,
+    params_only: bool = False,
+    highlighted_only: bool = False,
+    host: Optional[str] = None,
+    path_prefix: Optional[str] = None,
 ):
+    host_filter = None
+    if scope_only:
+        cfg = config.load()
+        if cfg["allowed_hosts"]:
+            host_filter = lambda h: config.host_in_scope(h, {**cfg, "scope_enabled": True})  # noqa: E731
     conn = db.connect()
     try:
-        return {"flows": db.list_flows(conn, limit=limit, offset=offset, q=q)}
+        return {"flows": db.list_flows(
+            conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
+            status=_csv(status), sources=_csv(sources), hide_static=hide_static,
+            params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
+            host=host, path_prefix=path_prefix)}
     finally:
         conn.close()
+
+
+class Annotation(BaseModel):
+    highlight: Optional[str] = None   # red | orange | yellow | green | blue | purple | None
+    note: Optional[str] = None
+
+
+HIGHLIGHTS = {"red", "orange", "yellow", "green", "blue", "purple"}
+
+
+@app.post("/api/flows/{flow_id}/annotate")
+def api_flow_annotate(flow_id: int, a: Annotation):
+    if a.highlight and a.highlight not in HIGHLIGHTS:
+        raise HTTPException(400, "Geçersiz renk")
+    conn = db.connect()
+    try:
+        if not db.annotate_flow(conn, flow_id, a.highlight, (a.note or "")[:2000]):
+            raise HTTPException(404, "Akış bulunamadı")
+    finally:
+        conn.close()
+    return {"ok": True}
 
 
 @app.get("/api/flows/{flow_id}")
@@ -492,6 +546,164 @@ def api_flow_as_step(flow_id: int):
     return {"scheme": f["scheme"], "host": f["host"], "port": f["port"],
             "request_text": "\r\n".join(lines) + "\r\n\r\n" + body,
             "follow_redirects": False, "extracts": []}
+
+
+# ---------------------------------------------------------------------------
+# Target: site map, crawler, content discovery, engagement tools
+# ---------------------------------------------------------------------------
+TARGET_JOBS: dict[str, dict] = {}
+
+
+@app.get("/api/sitemap")
+def api_sitemap(host: Optional[str] = None):
+    conn = db.connect()
+    try:
+        return target.sitemap(conn, host)
+    finally:
+        conn.close()
+
+
+@app.get("/api/target/find")
+def api_target_find(host: str, kind: str):
+    conn = db.connect()
+    try:
+        return {"items": target.engagement(conn, host, kind)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    finally:
+        conn.close()
+
+
+@app.get("/api/target/wordlists")
+def api_wordlists():
+    return {"wordlists": target.wordlists()}
+
+
+class CrawlIn(BaseModel):
+    start_url: str
+    max_pages: int = 200
+    max_depth: int = 5
+    concurrency: int = 4
+    delay_ms: int = 0
+    timeout: float = 15.0
+    verify_tls: bool = False
+    exclude: str = target.DEFAULT_EXCLUDE
+    fetch_resources: bool = False
+    submit_get_forms: bool = False
+
+
+class DiscoverIn(BaseModel):
+    base_url: str
+    wordlist: Optional[str] = "common"
+    words: list[str] = Field(default_factory=list)     # custom words (added to the wordlist)
+    extensions: list[str] = Field(default_factory=list)
+    recursion: int = 0
+    concurrency: int = 10
+    delay_ms: int = 0
+    timeout: float = 15.0
+    verify_tls: bool = False
+
+
+def _target_url(url: str) -> httpx.URL:
+    try:
+        u = httpx.URL(url.strip())
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, "Geçersiz URL")
+    if u.scheme not in ("http", "https") or not u.host:
+        raise HTTPException(400, "Geçersiz URL")
+    _require_scope(u.host)
+    return u
+
+
+def _new_job(kind: str, **fields) -> str:
+    job_id = uuid.uuid4().hex[:12]
+    if len(TARGET_JOBS) > 20:
+        for jid, _ in sorted(TARGET_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
+            TARGET_JOBS.pop(jid, None)
+    TARGET_JOBS[job_id] = {"kind": kind, "created": time.time(), "state": "running", "done": 0,
+                           "_next": 0.0, "_busy": 0, **fields}
+    return job_id
+
+
+async def _run_target_job(job: dict, coro) -> None:
+    try:
+        await coro
+    except Exception as exc:  # noqa: BLE001
+        job["state"] = "error"
+        job["error"] = f"{type(exc).__name__}: {exc}"
+
+
+@app.post("/api/target/crawl")
+async def api_crawl(c: CrawlIn):
+    u = _target_url(c.start_url)
+    if c.exclude:
+        try:
+            re.compile(c.exclude)
+        except re.error as exc:
+            raise HTTPException(400, f"Geçersiz regex: {exc}")
+    job_id = _new_job(
+        "crawl", start_url=str(u), max_pages=max(1, min(c.max_pages, 5000)),
+        max_depth=max(0, min(c.max_depth, 20)), concurrency=max(1, min(c.concurrency, 20)),
+        delay_ms=max(0, c.delay_ms), timeout=c.timeout, verify_tls=c.verify_tls, exclude=c.exclude,
+        fetch_resources=c.fetch_resources, submit_get_forms=c.submit_get_forms,
+        pages=[], queued=0, skipped=0)
+    job = TARGET_JOBS[job_id]
+    asyncio.create_task(_run_target_job(job, target.crawl(job)))
+    return {"job_id": job_id}
+
+
+@app.post("/api/target/discover")
+async def api_discover(d: DiscoverIn):
+    u = _target_url(d.base_url)
+    path = u.path or "/"
+    if not path.endswith("/"):
+        # ".../file.ext" -> its directory; ".../dir" -> ".../dir/"
+        path = path.rsplit("/", 1)[0] + "/" if "." in path.rsplit("/", 1)[-1] else path + "/"
+    base = str(u.copy_with(path=path, query=None, fragment=None))
+    words: list[str] = []
+    try:
+        if d.wordlist:
+            words += target.load_wordlist(d.wordlist)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    words += [w.strip().lstrip("/") for w in d.words if w.strip() and not w.startswith("#")]
+    words = list(dict.fromkeys(words))
+    exts = list(dict.fromkeys([""] + [e.strip().lstrip(".") for e in d.extensions if e.strip()]))
+    total = len(words) * len(exts)
+    if not words:
+        raise HTTPException(400, "Kelime listesi boş")
+    if total > MAX_REQUESTS:
+        raise HTTPException(400, f"Toplam istek sayısı {total}, üst sınır {MAX_REQUESTS}. "
+                                 "Payload listelerini küçültün.")
+    job_id = _new_job(
+        "discover", base_url=base, words=words, extensions=exts, recursion=max(0, min(d.recursion, 3)),
+        concurrency=max(1, min(d.concurrency, 50)), delay_ms=max(0, d.delay_ms), timeout=d.timeout,
+        verify_tls=d.verify_tls, total=total, hits=[], errors=[], baselines={})
+    job = TARGET_JOBS[job_id]
+    asyncio.create_task(_run_target_job(job, target.discover(job)))
+    return {"job_id": job_id, "total": total}
+
+
+@app.get("/api/target/job/{job_id}")
+def api_target_job(job_id: str):
+    job = TARGET_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    out = {k: v for k, v in job.items() if not k.startswith("_") and k != "words"}
+    if job["kind"] == "discover":
+        out["errors"] = job["errors"][-20:]
+        out["error_count"] = len(job["errors"])
+    return out
+
+
+@app.post("/api/target/job/{job_id}/cancel")
+def api_target_cancel(job_id: str):
+    job = TARGET_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    if job["state"] == "running":
+        job["state"] = "cancelled"
+    return {"state": job["state"]}
 
 
 # ---------------------------------------------------------------------------

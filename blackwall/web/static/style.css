@@ -459,3 +459,32 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 
 /* Long tool panes scroll instead of squeezing their sections. */
 #pane-intruder > *, #pane-session > * { flex-shrink: 0; }
+
+/* History filters + highlights */
+.hist-filters { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--panel-2); position: sticky; top: 0; z-index: 2; }
+.hist-filters input[type=text] { width: 140px; background: var(--bg-deep); }
+#flows-body tr.hl-red td { background: rgba(255, 60, 60, .22); }
+#flows-body tr.hl-orange td { background: rgba(255, 140, 40, .22); }
+#flows-body tr.hl-yellow td { background: rgba(255, 220, 60, .18); }
+#flows-body tr.hl-green td { background: rgba(80, 200, 120, .18); }
+#flows-body tr.hl-blue td { background: rgba(70, 140, 255, .2); }
+#flows-body tr.hl-purple td { background: rgba(170, 90, 255, .2); }
+.note-mark { color: var(--accent); margin-left: 4px; }
+#ann-note { width: 220px; background: var(--bg-deep); }
+
+/* Target */
+#pane-target > * { flex-shrink: 0; }
+.tg-layout { display: flex; gap: 8px; min-height: 0; }
+.tg-tree { width: 32%; min-width: 220px; display: flex; flex-direction: column; gap: 4px; }
+.tg-tree select { width: 100%; }
+.tg-nodes { list-style: none; margin: 0; padding: 0; font-family: var(--mono); font-size: 12px; max-height: 70vh; overflow: auto; border: 1px solid var(--border); background: var(--bg-deep); }
+.tg-nodes li { padding: 1px 4px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tg-nodes li:hover { background: var(--sel); }
+.tg-nodes li.sel { background: var(--sel); color: #fff; }
+.tg-nodes li.disc { color: var(--muted); font-style: italic; }
+.tg-nodes .tw { display: inline-block; width: 12px; color: var(--muted); }
+.tg-nodes .st { color: var(--muted); margin-left: 6px; font-size: 10px; }
+.tg-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+#tg-flows tr, #fd-items tr, #ds-hits tr { cursor: pointer; }
+#tg-flows tr:hover, #fd-items tr:hover, #ds-hits tr:hover { background: var(--sel); }
+#hf-toggle.on { color: #fff; border-color: var(--edge); box-shadow: 0 0 8px var(--glow); }

@@ -27,7 +27,7 @@ let current = null; // detail of the selected flow
 // ---- History ----------------------------------------------------------
 async function loadFlows() {
   const q = $("#search").value.trim();
-  const url = "/api/flows?limit=300" + (q ? "&q=" + encodeURIComponent(q) : "");
+  const url = "/api/flows?limit=300" + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
   const res = await fetch(url);
   if (!res.ok) return;
   const data = await res.json();
@@ -49,6 +49,7 @@ function renderFlows(flows) {
     if (f.id === selectedId) tr.classList.add("sel");
     const blocked = f.source === "blocked";
     if (blocked) tr.classList.add("blocked");
+    if (f.highlight) tr.classList.add("hl-" + f.highlight);
     const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
     const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
     const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
@@ -58,7 +59,7 @@ function renderFlows(flows) {
       <td class="${srcCls}">${escapeHtml(f.source)}</td>
       <td class="m-${escapeHtml(f.method)}">${escapeHtml(f.method)}</td>
       <td title="${escapeHtml(f.host)}">${escapeHtml(f.host)}</td>
-      <td title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</td>
+      <td title="${escapeHtml(f.note ? f.note + " — " + f.path : f.path)}">${escapeHtml(f.path)}${f.note ? '<span class="note-mark">✎</span>' : ""}</td>
       <td class="${statusCls}" title="${blocked ? "out of scope" : ""}">${escapeHtml(status)}</td>
       <td>${escapeHtml(f.resp_size ?? "—")}</td>
       <td>${f.duration_ms != null ? Math.round(f.duration_ms) : "—"}</td>`;
@@ -98,6 +99,8 @@ function bodyToText(b) {
 }
 
 function renderDetail(f) {
+  $("#ann-hl").value = f.highlight || "";
+  $("#ann-note").value = f.note || "";
   const reqLine = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   $("#req-view").textContent =
     reqLine + "\n" + headersToText(f.req_headers) + "\n\n" + bodyToText(f.req_body);
@@ -2263,3 +2266,282 @@ $("#resp-cmp-a").onclick = () => cmpFromFlow("a", "resp");
 $("#resp-cmp-b").onclick = () => cmpFromFlow("b", "resp");
 $("#intr-cmp-a").onclick = () => { if (intr.detail) cmpSet("a", intr.detail.response); };
 $("#intr-cmp-b").onclick = () => { if (intr.detail) cmpSet("b", intr.detail.response); };
+
+
+// ---- History filters + annotations --------------------------------------
+const HF_KEY = "bw-hist-filters";
+function histFilterState() {
+  return {
+    status: [...document.querySelectorAll(".hf-st:checked")].map((x) => x.value),
+    methods: $("#hf-methods").value.trim(),
+    sources: $("#hf-sources").value.trim(),
+    body: $("#hf-body").value.trim(),
+    hide_static: $("#hf-static").checked,
+    scope_only: $("#hf-scope").checked,
+    params_only: $("#hf-params").checked,
+    highlighted_only: $("#hf-hl").checked,
+  };
+}
+function histFilterQuery() {
+  const f = histFilterState();
+  const csv = (v) => v.split(/[\s,]+/).filter(Boolean).join(",");
+  let q = "";
+  if (f.status.length) q += "&status=" + encodeURIComponent(f.status.join(","));
+  if (f.methods) q += "&methods=" + encodeURIComponent(csv(f.methods));
+  if (f.sources) q += "&sources=" + encodeURIComponent(csv(f.sources));
+  if (f.body) q += "&body_q=" + encodeURIComponent(f.body);
+  for (const k of ["hide_static", "scope_only", "params_only", "highlighted_only"]) if (f[k]) q += `&${k}=true`;
+  const active = q !== "";
+  $("#hf-toggle").classList.toggle("on", active);
+  return q;
+}
+function histFilterSave() {
+  try { localStorage.setItem(HF_KEY, JSON.stringify(histFilterState())); } catch {}
+  loadFlows();
+}
+function histFilterLoad() {
+  let f = null;
+  try { f = JSON.parse(localStorage.getItem(HF_KEY) || "null"); } catch {}
+  if (!f) return;
+  document.querySelectorAll(".hf-st").forEach((x) => { x.checked = (f.status || []).includes(x.value); });
+  $("#hf-methods").value = f.methods || "";
+  $("#hf-sources").value = f.sources || "";
+  $("#hf-body").value = f.body || "";
+  $("#hf-static").checked = !!f.hide_static;
+  $("#hf-scope").checked = !!f.scope_only;
+  $("#hf-params").checked = !!f.params_only;
+  $("#hf-hl").checked = !!f.highlighted_only;
+}
+$("#hf-toggle").onclick = () => { $("#hist-filters").hidden = !$("#hist-filters").hidden; };
+document.querySelectorAll("#hist-filters input[type=checkbox]").forEach((x) => { x.onchange = histFilterSave; });
+["#hf-methods", "#hf-sources", "#hf-body"].forEach((sel) => { $(sel).oninput = debounce(histFilterSave, 300); });
+$("#hf-reset").onclick = () => {
+  document.querySelectorAll("#hist-filters input[type=checkbox]").forEach((x) => { x.checked = false; });
+  ["#hf-methods", "#hf-sources", "#hf-body"].forEach((sel) => { $(sel).value = ""; });
+  histFilterSave();
+};
+histFilterLoad();
+histFilterQuery();
+
+$("#ann-save").onclick = async () => {
+  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  const { ok, data } = await ssJson(`/api/flows/${current.id}/annotate`, "POST",
+    { highlight: $("#ann-hl").value || null, note: $("#ann-note").value });
+  if (!ok) { alert(data.detail || t("js.errorWord")); return; }
+  current.highlight = $("#ann-hl").value || null;
+  current.note = $("#ann-note").value;
+  loadFlows();
+};
+
+// ---- Target: site map, crawler, discovery, engagement tools -------------
+const tg = { host: null, nodes: [], sel: null, collapsed: new Set(), crawlJob: null, discJob: null, poll: null };
+
+async function tgLoadHosts() {
+  const { ok, data } = await ssJson("/api/sitemap");
+  if (!ok) return;
+  const sel = $("#tg-host");
+  const prev = tg.host || sel.value;
+  sel.innerHTML = "";
+  sel.appendChild(el("option", { value: "", text: data.hosts.length ? t("tg.pickHost") : t("tg.noHosts") }));
+  for (const h of data.hosts) {
+    sel.appendChild(el("option", { value: h.host, text: `${h.host}  (${h.requests} / +${h.discovered})` }));
+  }
+  if (prev && data.hosts.some((h) => h.host === prev)) { sel.value = prev; await tgLoadHost(prev); }
+}
+
+async function tgLoadHost(host) {
+  tg.host = host || null;
+  if (!host) { $("#tg-nodes").innerHTML = ""; return; }
+  const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host));
+  if (!ok) return;
+  tg.nodes = data.nodes || [];
+  tgRenderTree();
+}
+
+function tgBuildTree() {
+  const root = { name: "/", path: "/", children: new Map(), node: null };
+  for (const n of tg.nodes) {
+    const segs = n.path.split("/").filter(Boolean);
+    let cur = root;
+    let acc = "";
+    segs.forEach((seg, i) => {
+      acc += "/" + seg;
+      if (!cur.children.has(seg)) cur.children.set(seg, { name: seg, path: acc, children: new Map(), node: null });
+      cur = cur.children.get(seg);
+      if (i === segs.length - 1) cur.node = n;
+    });
+    if (!segs.length) root.node = n;
+  }
+  return root;
+}
+
+function tgRenderTree() {
+  const ul = $("#tg-nodes");
+  ul.innerHTML = "";
+  const showDisc = $("#tg-show-disc").checked;
+  const hasReq = (t2) => (t2.node && t2.node.requested) || [...t2.children.values()].some(hasReq);
+  const walk = (tn, depth) => {
+    if (!showDisc && !hasReq(tn)) return;
+    const kids = [...tn.children.values()].sort((a, b) => a.name.localeCompare(b.name));
+    const n = tn.node;
+    const li = el("li", { title: tn.path });
+    if (n && !n.requested) li.classList.add("disc");
+    if (tg.sel === tn.path) li.classList.add("sel");
+    li.style.paddingLeft = (4 + depth * 14) + "px";
+    const open = !tg.collapsed.has(tn.path);
+    li.appendChild(el("span", { class: "tw", text: kids.length ? (open ? "▾" : "▸") : "" }));
+    li.appendChild(document.createTextNode(depth === 0 ? tg.host : tn.name + (kids.length ? "/" : "")));
+    if (n && n.requested) {
+      const meta = [n.methods.join(","), n.statuses.join(","), n.params.length ? "?" + n.params.join("&") : ""].filter(Boolean).join(" ");
+      li.appendChild(el("span", { class: "st", text: meta }));
+    }
+    li.onclick = (e) => {
+      if (e.target.classList.contains("tw") && kids.length) {
+        if (open) tg.collapsed.add(tn.path); else tg.collapsed.delete(tn.path);
+        tgRenderTree();
+        return;
+      }
+      tg.sel = tn.path;
+      tgRenderTree();
+      tgShowNode(tn);
+    };
+    ul.appendChild(li);
+    if (open) for (const k of kids) walk(k, depth + 1);
+  };
+  walk(tgBuildTree(), 0);
+}
+
+function tgNodeUrl(path) {
+  const n = tg.nodes.find((x) => x.path === path) || tg.nodes[0];
+  const scheme = (n && n.scheme) || "https";
+  const port = n && n.port && !((scheme === "https" && n.port === 443) || (scheme === "http" && n.port === 80)) ? ":" + n.port : "";
+  return `${scheme}://${tg.host}${port}${path}`;
+}
+
+async function tgShowNode(tn) {
+  $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "");
+  const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
+  const { ok, data } = await ssJson(q);
+  const tb = $("#tg-flows");
+  tb.innerHTML = "";
+  if (!ok) return;
+  for (const f of data.flows) {
+    const tr = el("tr", {},
+      el("td", { text: String(f.id) }), el("td", { text: f.method }), el("td", { text: f.path }),
+      el("td", { text: f.error ? "ERR" : String(f.status_code ?? "—") }), el("td", { text: String(f.resp_size ?? "—") }),
+      el("td", { text: f.source }));
+    tr.onclick = () => tgOpenFlow(f.id);
+    tb.appendChild(tr);
+  }
+  if (!data.flows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("tg.noFlows") })));
+}
+
+function tgOpenFlow(id) {
+  selectFlow(id);
+  const tab = document.querySelector('.tab[data-pane="req"]');
+  if (tab) tab.click();
+}
+
+$("#tg-host").onchange = () => { tg.sel = null; tg.collapsed.clear(); tgLoadHost($("#tg-host").value); };
+$("#tg-refresh").onclick = tgLoadHosts;
+$("#tg-show-disc").onchange = tgRenderTree;
+$("#tg-scope-add").onclick = async () => {
+  if (!tg.host) return;
+  const cur = await ssJson("/api/scope");
+  if (!cur.ok) return;
+  const hosts = cur.data.allowed_hosts.includes(tg.host) ? cur.data.allowed_hosts : cur.data.allowed_hosts.concat([tg.host]);
+  const { ok, data } = await ssJson("/api/scope", "POST", { allowed_hosts: hosts });
+  $("#tg-state").textContent = ok ? t("tg.scopeAdded", { host: tg.host }) : "⚠ " + (data.detail || "");
+};
+$("#tg-use-crawl").onclick = () => { if (tg.host) $("#cr-url").value = tgNodeUrl(tg.sel || "/"); };
+$("#tg-use-disc").onclick = () => {
+  if (!tg.host) return;
+  const p = tg.sel || "/";
+  $("#ds-url").value = tgNodeUrl(p.endsWith("/") ? p : p + "/");
+};
+
+function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
+
+async function tgPoll() {
+  clearTimeout(tg.poll);
+  let running = false;
+  if (tg.crawlJob) {
+    const { ok, data } = await ssJson("/api/target/job/" + tg.crawlJob);
+    if (ok) {
+      $("#cr-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.max_pages} · ${t("tg.queued")}: ${data.queued}` +
+        (data.skipped ? ` · ${t("tg.skipped")}: ${data.skipped}` : "") + (data.error ? " · ⚠ " + data.error : "");
+      running = running || data.state === "running";
+      $("#cr-start").disabled = data.state === "running";
+      $("#cr-cancel").disabled = data.state !== "running";
+    }
+  }
+  if (tg.discJob) {
+    const { ok, data } = await ssJson("/api/target/job/" + tg.discJob);
+    if (ok) {
+      $("#ds-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
+        (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : "");
+      const tb = $("#ds-hits");
+      tb.innerHTML = "";
+      for (const h of data.hits) {
+        const tr = el("tr", {}, el("td", { text: h.url }), el("td", { text: String(h.status) }),
+          el("td", { text: String(h.length) }), el("td", { text: h.location || "" }));
+        tr.onclick = () => tgOpenFlow(h.flow_id);
+        tb.appendChild(tr);
+      }
+      running = running || data.state === "running";
+      $("#ds-start").disabled = data.state === "running";
+      $("#ds-cancel").disabled = data.state !== "running";
+    }
+  }
+  if (running) tg.poll = setTimeout(tgPoll, 700);
+  else tgLoadHosts();
+}
+
+$("#cr-start").onclick = async () => {
+  const { ok, data } = await ssJson("/api/target/crawl", "POST", {
+    start_url: $("#cr-url").value.trim(), max_pages: tgNum("#cr-max", 200), max_depth: tgNum("#cr-depth", 5),
+    concurrency: tgNum("#cr-conc", 4), delay_ms: tgNum("#cr-delay", 0), exclude: $("#cr-exclude").value,
+    fetch_resources: $("#cr-res").checked, submit_get_forms: $("#cr-forms").checked,
+  });
+  if (!ok) { $("#cr-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  tg.crawlJob = data.job_id;
+  tgPoll();
+};
+$("#ds-start").onclick = async () => {
+  const { ok, data } = await ssJson("/api/target/discover", "POST", {
+    base_url: $("#ds-url").value.trim(), wordlist: $("#ds-wordlist").value || null,
+    words: linesOf($("#ds-words").value), extensions: $("#ds-ext").value.split(/[\s,]+/).filter(Boolean),
+    recursion: tgNum("#ds-rec", 0), concurrency: tgNum("#ds-conc", 10), delay_ms: tgNum("#ds-delay", 0),
+  });
+  if (!ok) { $("#ds-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  tg.discJob = data.job_id;
+  tgPoll();
+};
+$("#cr-cancel").onclick = () => tg.crawlJob && ssJson(`/api/target/job/${tg.crawlJob}/cancel`, "POST", {});
+$("#ds-cancel").onclick = () => tg.discJob && ssJson(`/api/target/job/${tg.discJob}/cancel`, "POST", {});
+
+$("#fd-run").onclick = async () => {
+  if (!tg.host) { $("#fd-state").textContent = t("tg.pickHost"); return; }
+  const { ok, data } = await ssJson(`/api/target/find?host=${encodeURIComponent(tg.host)}&kind=${$("#fd-kind").value}`);
+  const tb = $("#fd-items");
+  tb.innerHTML = "";
+  if (!ok) { $("#fd-state").textContent = "⚠ " + (data.detail || ""); return; }
+  $("#fd-state").textContent = t("tg.found", { n: data.items.length });
+  for (const it of data.items) {
+    const tr = el("tr", {}, el("td", { text: it.value }), el("td", { text: it.url }));
+    tr.onclick = () => tgOpenFlow(it.flow_id);
+    tb.appendChild(tr);
+  }
+};
+
+async function tgInit() {
+  const { ok, data } = await ssJson("/api/target/wordlists");
+  const sel = $("#ds-wordlist");
+  if (ok && !sel.options.length) {
+    for (const w of data.wordlists) sel.appendChild(el("option", { value: w, text: "wordlist: " + w }));
+    sel.appendChild(el("option", { value: "", text: t("tg.onlyExtra") }));
+  }
+  if (!$("#cr-exclude").value) $("#cr-exclude").value = "(?i)log-?out|sign-?out|logoff|delete|remove|destroy";
+  tgLoadHosts();
+}
+document.querySelector('.tab[data-pane="target"]').addEventListener("click", tgInit);

@@ -25,6 +25,7 @@
       <input id="search" type="search" data-i18n-ph="search.ph" placeholder="url / host / method filtrele…" />
       <label class="auto"><input id="autorefresh" type="checkbox" checked /> <span data-i18n="topbar.autorefresh">otomatik yenile</span></label>
       <button id="open-browser" data-i18n="topbar.openBrowser" data-i18n-title="topbar.openBrowser.title" title="Proxy'ye ayarlı, sertifikası yüklü geçici tarayıcı aç">🌐 Tarayıcı Aç</button>
+      <button id="hf-toggle" data-i18n="hf.toggle">Filtre ▾</button>
       <button id="refresh" data-i18n="topbar.refresh">Yenile</button>
       <button id="clear" class="danger" data-i18n="topbar.clear">Temizle</button>
     </div>
@@ -32,6 +33,22 @@
 
   <main>
     <section class="history">
+      <div id="hist-filters" class="hist-filters" hidden>
+        <span class="hint" data-i18n="hf.status">durum:</span>
+        <label class="inline"><input type="checkbox" class="hf-st" value="2" />2xx</label>
+        <label class="inline"><input type="checkbox" class="hf-st" value="3" />3xx</label>
+        <label class="inline"><input type="checkbox" class="hf-st" value="4" />4xx</label>
+        <label class="inline"><input type="checkbox" class="hf-st" value="5" />5xx</label>
+        <label class="inline"><input type="checkbox" class="hf-st" value="err" />ERR</label>
+        <input id="hf-methods" type="text" data-i18n-ph="hf.methodsPh" placeholder="metotlar (GET POST)" />
+        <input id="hf-sources" type="text" data-i18n-ph="hf.sourcesPh" placeholder="kaynak (proxy crawler…)" />
+        <input id="hf-body" type="text" data-i18n-ph="hf.bodyPh" placeholder="header/gövdede ara" />
+        <label class="inline"><input type="checkbox" id="hf-static" /> <span data-i18n="hf.static">statikleri gizle</span></label>
+        <label class="inline"><input type="checkbox" id="hf-scope" /> <span data-i18n="hf.scope">yalnız scope</span></label>
+        <label class="inline"><input type="checkbox" id="hf-params" /> <span data-i18n="hf.params">parametreli</span></label>
+        <label class="inline"><input type="checkbox" id="hf-hl" /> <span data-i18n="hf.hl">vurgulu / notlu</span></label>
+        <button id="hf-reset" class="mini" data-i18n="hf.reset">sıfırla</button>
+      </div>
       <table id="flows">
         <thead>
           <tr>
@@ -47,6 +64,7 @@
       <div class="tabs">
         <button class="tab active" data-pane="req" data-i18n="tab.req">İstek</button>
         <button class="tab" data-pane="resp" data-i18n="tab.resp">Yanıt</button>
+        <button class="tab" data-pane="target">Target</button>
         <button class="tab" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
         <button class="tab" data-pane="repeater">Repeater</button>
         <button class="tab" data-pane="inspector">Inspector</button>
@@ -65,6 +83,12 @@
       <div class="pane active" id="pane-req">
         <div class="rep-row">
           <button id="req-to-repeater" data-i18n="req.toRepeater">→ Repeater (yeni sekme)</button>
+          <select id="ann-hl" data-i18n-title="ann.hl" title="vurgu rengi">
+            <option value="">—</option><option value="red">●red</option><option value="orange">●orange</option>
+            <option value="yellow">●yellow</option><option value="green">●green</option><option value="blue">●blue</option><option value="purple">●purple</option>
+          </select>
+          <input id="ann-note" type="text" data-i18n-ph="ann.notePh" placeholder="not" />
+          <button id="ann-save" class="mini" data-i18n="ann.save">not kaydet</button>
           <button id="req-cmp-a" class="mini" data-i18n="cmp.reqToA">istek → Comparer A</button>
           <button id="req-cmp-b" class="mini" data-i18n="cmp.reqToB">istek → Comparer B</button>
           <button id="resp-cmp-a" class="mini" data-i18n="cmp.respToA">yanıt → Comparer A</button>
@@ -75,6 +99,83 @@
 
       <div class="pane" id="pane-resp">
         <pre id="resp-view" class="raw"></pre>
+      </div>
+
+      <!-- Target -->
+      <div class="pane" id="pane-target">
+        <div class="tg-layout">
+          <div class="tg-tree">
+            <div class="lbl"><span data-i18n="tg.sitemap">Site map</span> <button id="tg-refresh" class="mini" data-i18n="ss.refresh">yenile</button></div>
+            <select id="tg-host"></select>
+            <label class="inline"><input type="checkbox" id="tg-show-disc" checked /> <span data-i18n="tg.showDisc">keşfedilmemişleri göster</span></label>
+            <ul id="tg-nodes" class="tg-nodes"></ul>
+          </div>
+          <div class="tg-main">
+            <div id="tg-node-head" class="insp-head" data-i18n="tg.pickNode">Soldan bir host ve yol seçin.</div>
+            <div class="rep-row">
+              <button id="tg-scope-add" class="mini" data-i18n="tg.scopeAdd">host'u scope'a ekle</button>
+              <button id="tg-use-crawl" class="mini" data-i18n="tg.useCrawl">buradan crawl</button>
+              <button id="tg-use-disc" class="mini" data-i18n="tg.useDisc">burada keşif</button>
+              <span id="tg-state" class="hint"></span>
+            </div>
+            <table class="ss-table"><thead><tr><th>#</th><th>method</th><th>path</th><th data-i18n="th.status">durum</th><th data-i18n="th.size">boyut</th><th data-i18n="th.source">kaynak</th></tr></thead>
+              <tbody id="tg-flows"></tbody></table>
+
+            <details class="ss-sec" open>
+              <summary data-i18n="tg.crawler">Crawler</summary>
+              <div class="ss-row">
+                <input id="cr-url" type="text" placeholder="https://target/" />
+                <span class="hint" data-i18n="tg.maxPages">sayfa</span><input id="cr-max" class="ss-narrow" type="text" value="200" />
+                <span class="hint" data-i18n="tg.depth">derinlik</span><input id="cr-depth" class="ss-narrow" type="text" value="5" />
+                <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="cr-conc" class="ss-narrow" type="text" value="4" />
+                <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="cr-delay" class="ss-narrow" type="text" value="0" />
+              </div>
+              <div class="ss-row">
+                <span class="hint" data-i18n="tg.exclude">hariç (regex)</span><input id="cr-exclude" type="text" />
+                <label class="inline"><input type="checkbox" id="cr-res" /> <span data-i18n="tg.resources">kaynakları da çek (css/img)</span></label>
+                <label class="inline"><input type="checkbox" id="cr-forms" /> <span data-i18n="tg.getForms">GET formlarını gönder</span></label>
+                <button id="cr-start" data-i18n="tg.start">Başlat</button>
+                <button id="cr-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+                <span id="cr-state" class="hint"></span>
+              </div>
+            </details>
+
+            <details class="ss-sec" open>
+              <summary data-i18n="tg.discovery">Content discovery</summary>
+              <div class="ss-row">
+                <input id="ds-url" type="text" placeholder="https://target/dir/" />
+                <select id="ds-wordlist"></select>
+                <span class="hint" data-i18n="tg.exts">uzantılar</span><input id="ds-ext" class="ss-narrow" type="text" placeholder="php bak txt" />
+                <span class="hint" data-i18n="tg.recursion">özyineleme</span><input id="ds-rec" class="ss-narrow" type="text" value="0" />
+                <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="ds-conc" class="ss-narrow" type="text" value="10" />
+                <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="ds-delay" class="ss-narrow" type="text" value="0" />
+              </div>
+              <textarea id="ds-words" rows="2" spellcheck="false" data-i18n-ph="tg.extraWordsPh" placeholder="ek kelimeler (her satır bir)"></textarea>
+              <div class="rep-row">
+                <button id="ds-start" data-i18n="tg.start">Başlat</button>
+                <button id="ds-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+                <span id="ds-state" class="hint"></span>
+              </div>
+              <table class="ss-table"><thead><tr><th>url</th><th data-i18n="th.status">durum</th><th data-i18n="th.size">boyut</th><th>location</th></tr></thead><tbody id="ds-hits"></tbody></table>
+            </details>
+
+            <details class="ss-sec" open>
+              <summary data-i18n="tg.find">Engagement araçları</summary>
+              <div class="rep-row">
+                <select id="fd-kind">
+                  <option value="comments" data-i18n="tg.kComments">yorumları bul</option>
+                  <option value="scripts" data-i18n="tg.kScripts">script'leri bul</option>
+                  <option value="links" data-i18n="tg.kLinks">referansları / linkleri bul</option>
+                  <option value="forms" data-i18n="tg.kForms">formları bul</option>
+                  <option value="emails" data-i18n="tg.kEmails">e-postaları bul</option>
+                </select>
+                <button id="fd-run" data-i18n="tg.findRun">Seçili host'ta ara</button>
+                <span id="fd-state" class="hint"></span>
+              </div>
+              <table class="ss-table"><thead><tr><th data-i18n="ss.value">değer</th><th data-i18n="tg.foundIn">bulunduğu yer</th></tr></thead><tbody id="fd-items"></tbody></table>
+            </details>
+          </div>
+        </div>
       </div>
 
       <!-- Intercept -->
