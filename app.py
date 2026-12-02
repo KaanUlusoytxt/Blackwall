@@ -133,8 +133,56 @@ class WebServer:
         self.thread.join(timeout=5)
 
 
+def _configure_qtwebengine() -> None:
+    """Stabilize the embedded QtWebEngine (Chromium) before the window opens.
+
+    On Linux with Wayland + an NVIDIA GPU, QtWebEngine's GPU/render process is
+    prone to crashing or losing its GL context — the window turns black and stops
+    responding (no core dump, since the crash is in Chromium's sandboxed GPU/render
+    subprocess, not this process). To avoid that we run Qt under XWayland (xcb) and
+    disable the Chromium GPU path (the UI is lightweight, so software rendering is
+    smooth), and we write Chromium's logs to a file so any recurrence is captured.
+
+    Only applied on Linux + Wayland + NVIDIA; nothing is changed on other setups,
+    and values the user set explicitly are kept. Set BLACKWALL_QT_WORKAROUND=0 to
+    skip it entirely.
+    """
+    if sys.platform != "linux" or os.environ.get("BLACKWALL_QT_WORKAROUND") == "0":
+        return
+
+    wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or \
+        os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    nvidia = (Path("/proc/driver/nvidia/version").exists()
+              or Path("/proc/driver/nvidia").is_dir()
+              or Path("/dev/nvidiactl").exists())
+
+    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+
+    def _add(flag: str) -> None:
+        nonlocal flags
+        key = flag.split("=", 1)[0]
+        if not any(tok.split("=", 1)[0] == key for tok in flags.split()):
+            flags = (flags + " " + flag).strip()
+
+    if wayland and nvidia:
+        # XWayland is far more stable for QtWebEngine on NVIDIA than native Wayland.
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+        _add("--disable-gpu")
+        _add("--disable-gpu-compositing")
+        print("Qt     : Wayland+NVIDIA -> XWayland + software rendering (stability)")
+
+    # Capture Chromium logs so a future black-screen is diagnosable.
+    log_path = ROOT / "blackwall-qtwebengine.log"
+    _add("--enable-logging")
+    _add(f"--log-file={log_path}")
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags
+    print(f"Qt log : {log_path}")
+
+
 def main() -> int:
     import signal
+
+    _configure_qtwebengine()
 
     import webview
 

@@ -7,6 +7,9 @@
 blackwall_config.json
 mcp_server.py.bak
 
+# Loglar (QtWebEngine/Chromium teşhis logu vb.)
+*.log
+
 # mitmproxy CA ve sertifikalar
 *.pem
 *.cer
