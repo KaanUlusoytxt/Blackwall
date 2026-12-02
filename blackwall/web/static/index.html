@@ -65,6 +65,7 @@
         <button class="tab active" data-pane="req" data-i18n="tab.req">İstek</button>
         <button class="tab" data-pane="resp" data-i18n="tab.resp">Yanıt</button>
         <button class="tab" data-pane="target">Target</button>
+        <button class="tab" data-pane="issues"><span data-i18n="tab.issues">Bulgular</span> <span id="is-badge" class="ic-badge" hidden></span></button>
         <button class="tab" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
         <button class="tab" data-pane="repeater">Repeater</button>
         <button class="tab" data-pane="inspector">Inspector</button>
@@ -174,6 +175,45 @@
               </div>
               <table class="ss-table"><thead><tr><th data-i18n="ss.value">değer</th><th data-i18n="tg.foundIn">bulunduğu yer</th></tr></thead><tbody id="fd-items"></tbody></table>
             </details>
+          </div>
+        </div>
+      </div>
+
+      <!-- Issues (scanner findings) -->
+      <div class="pane" id="pane-issues">
+        <div class="rep-row is-bar">
+          <label class="inline"><input type="checkbox" id="is-passive" /> <span data-i18n="is.passive">pasif tarama</span></label>
+          <span id="is-counts" class="is-counts"></span>
+          <select id="is-sev">
+            <option value="" data-i18n="is.allSev">tüm önem dereceleri</option>
+            <option value="high">high</option><option value="medium">medium</option><option value="low">low</option><option value="info">info</option>
+          </select>
+          <select id="is-host"></select>
+          <label class="inline"><input type="checkbox" id="is-fp" /> <span data-i18n="is.showFp">yanlış pozitifleri göster</span></label>
+          <button id="is-rescan" class="mini" data-i18n="is.rescan">temizle + yeniden tara</button>
+          <span id="is-progress" class="hint"></span>
+        </div>
+        <div class="is-layout">
+          <div class="is-list-wrap">
+            <table class="ss-table is-table"><thead><tr><th data-i18n="is.sev">önem</th><th data-i18n="is.name">bulgu</th><th>host</th><th>path</th><th data-i18n="is.conf">güven</th><th>#</th></tr></thead>
+              <tbody id="is-list"></tbody></table>
+          </div>
+          <div class="is-detail" id="is-detail" hidden>
+            <div class="is-title" id="is-d-title"></div>
+            <div class="hint" id="is-d-meta"></div>
+            <div class="rep-row">
+              <button id="is-open" class="mini" data-i18n="is.openFlow">isteği aç</button>
+              <button id="is-repeater" class="mini" data-i18n="is.toRepeater">→ Repeater</button>
+              <button id="is-fp-toggle" class="mini"></button>
+            </div>
+            <label class="lbl" data-i18n="is.desc">Açıklama</label>
+            <p id="is-d-desc"></p>
+            <label class="lbl" data-i18n="is.detail">Ayrıntı</label>
+            <p id="is-d-detail" class="mono"></p>
+            <label class="lbl" data-i18n="is.evidence">Kanıt</label>
+            <pre id="is-d-evidence" class="raw"></pre>
+            <label class="lbl" data-i18n="is.fix">Çözüm</label>
+            <p id="is-d-fix"></p>
           </div>
         </div>
       </div>

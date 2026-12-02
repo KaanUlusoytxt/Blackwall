@@ -1,0 +1,449 @@
+"""Passive scanner (Burp "passive scanning"): finds issues in traffic that already
+happened, without sending anything.
+
+Every stored flow (proxy, Repeater, Intruder results that were stored, crawler,
+discovery) is checked once. Findings go to the ``issues`` table, de-duplicated by
+a key (per host for header issues, per host+path+parameter for reflections, ...).
+
+Checks: missing security headers (CSP, clickjacking, HSTS, nosniff), cookie flags,
+reflected input (and unencoded special characters), CORS misconfiguration, error
+messages / stack traces / SQL errors, version disclosure, secrets in responses,
+sensitive data in URLs, cleartext password submission, password autocomplete,
+open-redirect candidates, mixed content, directory listing, exposed .git / .env,
+interesting HTML comments, JWTs, missing Content-Type.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Optional
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
+
+SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
+
+# id -> severity, names / descriptions / remediation (TR + EN)
+CATALOG: dict[str, dict] = {
+    "csp-missing": {"sev": "low", "name": ("Content-Security-Policy yok", "Content-Security-Policy missing"),
+        "desc": ("HTML yanıtında CSP başlığı yok; XSS'in etkisini sınırlayan katman eksik.",
+                 "The HTML response has no CSP header, so nothing limits the impact of XSS."),
+        "fix": ("Sıkı bir Content-Security-Policy (script-src 'self', object-src 'none') ekleyin.",
+                "Send a strict Content-Security-Policy (script-src 'self', object-src 'none').")},
+    "clickjacking": {"sev": "low", "name": ("Clickjacking koruması yok", "Frameable response (clickjacking)"),
+        "desc": ("Sayfa başka bir sitede iframe içine alınabilir (X-Frame-Options / frame-ancestors yok).",
+                 "The page can be framed by another site (no X-Frame-Options / frame-ancestors)."),
+        "fix": ("X-Frame-Options: DENY veya CSP frame-ancestors 'none' gönderin.",
+                "Send X-Frame-Options: DENY or CSP frame-ancestors 'none'.")},
+    "hsts-missing": {"sev": "low", "name": ("HSTS yok", "Strict-Transport-Security missing"),
+        "desc": ("HTTPS yanıtında HSTS yok; ilk bağlantı HTTP'ye düşürülebilir.",
+                 "HTTPS response without HSTS; a first visit can be downgraded to HTTP."),
+        "fix": ("Strict-Transport-Security: max-age=31536000; includeSubDomains ekleyin.",
+                "Add Strict-Transport-Security: max-age=31536000; includeSubDomains.")},
+    "nosniff-missing": {"sev": "info", "name": ("X-Content-Type-Options yok", "X-Content-Type-Options missing"),
+        "desc": ("Tarayıcı içerik türünü tahmin edebilir (MIME sniffing).", "Browsers may MIME-sniff the content."),
+        "fix": ("X-Content-Type-Options: nosniff gönderin.", "Send X-Content-Type-Options: nosniff.")},
+    "cookie-secure": {"sev": "low", "name": ("Cookie'de Secure bayrağı yok", "Cookie without Secure flag"),
+        "desc": ("HTTPS üzerinden konan cookie Secure değil; HTTP'de açık metin gidebilir.",
+                 "A cookie set over HTTPS lacks Secure and may be sent in cleartext over HTTP."),
+        "fix": ("Cookie'ye Secure ekleyin.", "Add the Secure attribute.")},
+    "cookie-httponly": {"sev": "low", "name": ("Cookie'de HttpOnly bayrağı yok", "Cookie without HttpOnly flag"),
+        "desc": ("Oturum benzeri cookie JavaScript'ten okunabilir; XSS ile çalınabilir.",
+                 "A session-like cookie is readable from JavaScript and can be stolen via XSS."),
+        "fix": ("Oturum cookie'lerine HttpOnly ekleyin.", "Add HttpOnly to session cookies.")},
+    "cookie-samesite": {"sev": "info", "name": ("Cookie'de SameSite yok", "Cookie without SameSite"),
+        "desc": ("SameSite belirtilmemiş; CSRF koruması tarayıcı varsayılanına kalıyor.",
+                 "No SameSite attribute; CSRF protection relies on browser defaults."),
+        "fix": ("SameSite=Lax veya Strict belirtin.", "Set SameSite=Lax or Strict.")},
+    "reflected-input": {"sev": "info", "name": ("Girdi yanıtta yansıyor", "Input returned in response (reflected)"),
+        "desc": ("Bir parametre değeri yanıtta aynen görünüyor; XSS ve enjeksiyon için başlangıç noktası.",
+                 "A parameter value appears verbatim in the response: a starting point for XSS/injection."),
+        "fix": ("Çıktıyı bağlamına göre kodlayın (HTML/attribute/JS).", "Encode output for its context (HTML/attribute/JS).")},
+    "reflected-xss": {"sev": "medium", "name": ("Olası yansıyan XSS", "Possible reflected XSS"),
+        "desc": ("Özel karakter içeren (<, >, \", ') bir parametre değeri yanıtta kodlanmadan yansıyor.",
+                 "A parameter value containing special characters (<, >, \", ') is reflected unencoded."),
+        "fix": ("Çıktıyı kodlayın; Repeater'da bir XSS payload'ı ile doğrulayın.",
+                "Encode the output; confirm with an XSS payload in Repeater.")},
+    "cors-reflect": {"sev": "medium", "name": ("CORS: Origin yansıtılıyor (credentials)", "CORS: arbitrary origin trusted with credentials"),
+        "desc": ("Access-Control-Allow-Origin isteğin Origin'ini yansıtıyor ve credentials izinli; başka site oturumla veri okuyabilir.",
+                 "Access-Control-Allow-Origin echoes the request Origin with credentials allowed: other sites can read data with the user's session."),
+        "fix": ("Origin'i sabit bir izin listesine göre doğrulayın.", "Validate Origin against a fixed allow-list.")},
+    "cors-null": {"sev": "medium", "name": ("CORS: null origin güveniliyor", "CORS: null origin trusted"),
+        "desc": ("Access-Control-Allow-Origin: null; sandbox iframe'ler bunu taklit edebilir.",
+                 "Access-Control-Allow-Origin: null can be produced by sandboxed iframes."),
+        "fix": ("null origin'e izin vermeyin.", "Do not allow the null origin.")},
+    "cors-wildcard": {"sev": "info", "name": ("CORS: her origin'e açık", "CORS: wildcard origin"),
+        "desc": ("Access-Control-Allow-Origin: * — herkese açık veri için sorun değil, hassas veri için kontrol edin.",
+                 "Access-Control-Allow-Origin: * — fine for public data, check if the data is sensitive."),
+        "fix": ("Hassas uç noktalarda wildcard kullanmayın.", "Avoid the wildcard on sensitive endpoints.")},
+    "sql-error": {"sev": "medium", "name": ("SQL hata mesajı", "SQL error message"),
+        "desc": ("Yanıtta veritabanı hata mesajı var; SQL enjeksiyonuna işaret edebilir.",
+                 "The response contains a database error message, which can indicate SQL injection."),
+        "fix": ("Hata ayrıntısını kullanıcıya göstermeyin, parametreli sorgu kullanın; isteği Repeater'da test edin.",
+                "Hide error details, use parameterised queries; test the request in Repeater.")},
+    "stack-trace": {"sev": "low", "name": ("Hata ayrıntısı / stack trace", "Error details / stack trace"),
+        "desc": ("Yanıtta stack trace ya da ayrıntılı hata var; iç yapı sızıyor.",
+                 "The response contains a stack trace or detailed error, leaking internals."),
+        "fix": ("Üretimde genel hata sayfası kullanın.", "Use a generic error page in production.")},
+    "version-disclosure": {"sev": "info", "name": ("Yazılım sürümü açığa çıkıyor", "Software version disclosed"),
+        "desc": ("Server / X-Powered-By başlığı sürüm bilgisi veriyor.", "Server / X-Powered-By headers reveal versions."),
+        "fix": ("Sürüm bilgisini başlıklardan kaldırın.", "Remove version details from headers.")},
+    "secret-in-response": {"sev": "high", "name": ("Yanıtta gizli anahtar", "Secret in response"),
+        "desc": ("Yanıtta özel anahtar ya da bulut erişim anahtarına benzeyen bir değer var.",
+                 "The response contains what looks like a private key or cloud access key."),
+        "fix": ("Anahtarı iptal edip yenileyin, istemciye göndermeyin.", "Revoke and rotate the key; never send it to clients.")},
+    "private-ip": {"sev": "info", "name": ("Özel IP adresi açığa çıkıyor", "Private IP address disclosed"),
+        "desc": ("Yanıtta iç ağ IP adresi var.", "The response contains an internal IP address."), "fix": ("İç adresleri yanıtlardan çıkarın.", "Remove internal addresses from responses.")},
+    "email-disclosure": {"sev": "info", "name": ("E-posta adresi açığa çıkıyor", "Email address disclosed"),
+        "desc": ("Yanıtta e-posta adresi var (kullanıcı adı tahmini için faydalı).", "The response contains email addresses (useful for username guessing)."),
+        "fix": ("Gereksiz e-posta adreslerini kaldırın.", "Remove unnecessary email addresses.")},
+    "sensitive-url": {"sev": "medium", "name": ("URL'de hassas veri", "Sensitive data in URL"),
+        "desc": ("Parola ya da oturum token'ı URL'de gönderiliyor; loglara ve Referer'a sızar.",
+                 "A password or session token is sent in the URL and leaks to logs and Referer."),
+        "fix": ("Hassas değerleri gövde veya header'da gönderin.", "Send sensitive values in the body or headers.")},
+    "cleartext-password": {"sev": "high", "name": ("Parola açık metin gönderiliyor", "Cleartext submission of password"),
+        "desc": ("Parola alanı olan form HTTP üzerinden gönderiliyor.", "A form with a password field submits over HTTP."),
+        "fix": ("Tüm siteyi HTTPS'e taşıyın.", "Serve the whole site over HTTPS.")},
+    "password-autocomplete": {"sev": "info", "name": ("Parola alanında autocomplete açık", "Password field with autocomplete enabled"),
+        "desc": ("Tarayıcı parolayı kaydedebilir.", "The browser may store the password."), "fix": ("autocomplete=\"off\" / \"new-password\" kullanın.", "Use autocomplete=\"off\" / \"new-password\".")},
+    "open-redirect": {"sev": "medium", "name": ("Olası açık yönlendirme", "Possible open redirect"),
+        "desc": ("Bir parametredeki URL, Location başlığına aynen yazılıyor.", "A URL taken from a parameter is used verbatim in the Location header."),
+        "fix": ("Yönlendirme hedefini izin listesine göre doğrulayın; Repeater'da dış bir alan adıyla test edin.",
+                "Validate redirect targets against an allow-list; test with an external domain in Repeater.")},
+    "mixed-content": {"sev": "low", "name": ("Karışık içerik", "Mixed content"),
+        "desc": ("HTTPS sayfa HTTP üzerinden script/stil yüklüyor.", "An HTTPS page loads scripts/styles over HTTP."),
+        "fix": ("Tüm kaynakları HTTPS'ten yükleyin.", "Load every resource over HTTPS.")},
+    "directory-listing": {"sev": "low", "name": ("Dizin listeleme açık", "Directory listing enabled"),
+        "desc": ("Sunucu dizin içeriğini listeliyor.", "The server lists directory contents."), "fix": ("Dizin listelemeyi kapatın.", "Disable directory listing.")},
+    "exposed-file": {"sev": "high", "name": ("Hassas dosya erişilebilir", "Sensitive file exposed"),
+        "desc": (".git, .env ya da benzeri bir dosya herkese açık.", "A .git, .env or similar file is publicly reachable."),
+        "fix": ("Dosyayı web kökünden kaldırın ve erişimi engelleyin.", "Remove the file from the web root and block access.")},
+    "interesting-comment": {"sev": "info", "name": ("İlginç HTML/JS yorumu", "Interesting comment"),
+        "desc": ("Yorumda TODO, parola, anahtar, gizli yol gibi bilgiler geçiyor.", "A comment mentions TODOs, passwords, keys or hidden paths."),
+        "fix": ("Yorumları üretim çıktısından kaldırın.", "Strip comments from production output.")},
+    "jwt": {"sev": "info", "name": ("JWT kullanılıyor", "JWT detected"),
+        "desc": ("İstekte JWT var; JWT sekmesindeki saldırılarla (alg:none, algorithm confusion, jku/jwk) deneyin.",
+                 "The request carries a JWT; try the JWT tab attacks (alg:none, algorithm confusion, jku/jwk)."),
+        "fix": ("İmzayı sabit algoritmayla doğrulayın, header'daki anahtarlara güvenmeyin.", "Verify with a fixed algorithm; never trust keys from the header.")},
+    "jwt-none": {"sev": "high", "name": ("JWT alg:none", "JWT with alg:none"),
+        "desc": ("İmzasız (alg:none) JWT kullanılıyor.", "An unsigned (alg:none) JWT is in use."), "fix": ("alg:none'ı reddedin.", "Reject alg:none.")},
+    "content-type-missing": {"sev": "info", "name": ("Content-Type belirtilmemiş", "Content type not specified"),
+        "desc": ("Gövdeli yanıtta Content-Type yok.", "A response with a body has no Content-Type."), "fix": ("Doğru Content-Type gönderin.", "Send a correct Content-Type.")},
+}
+
+# -- helpers -----------------------------------------------------------------------
+def _h(headers: list, name: str) -> list[str]:
+    n = name.lower()
+    return [str(v) for k, v in headers or [] if str(k).lower() == n]
+
+
+def _h1(headers: list, name: str) -> str:
+    v = _h(headers, name)
+    return v[0] if v else ""
+
+
+def _params(url: str, req_headers: list, req_body: Optional[bytes]) -> list[tuple[str, str]]:
+    out = [(k, v) for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+    ctype = _h1(req_headers, "content-type").lower()
+    if req_body and ("x-www-form-urlencoded" in ctype or (not ctype and b"=" in req_body[:200])):
+        try:
+            out += parse_qsl(req_body.decode("utf-8"), keep_blank_values=True)
+        except UnicodeDecodeError:
+            pass
+    elif req_body and "json" in ctype:
+        try:
+            obj = json.loads(req_body)
+            if isinstance(obj, dict):
+                out += [(k, str(v)) for k, v in obj.items() if isinstance(v, (str, int, float))]
+        except ValueError:
+            pass
+    return out
+
+
+SQL_ERRORS = re.compile(
+    r"(You have an error in your SQL syntax|SQLSTATE\[|ORA-\d{5}|PostgreSQL.{0,40}ERROR|pg_query\(\)|"
+    r"unterminated quoted string|SQLite3?::|sqlite3\.OperationalError|Microsoft OLE DB Provider for SQL Server|"
+    r"Unclosed quotation mark after the character string|quoted string not properly terminated|"
+    r"syntax error at or near|Warning: mysqli?_)", re.I)
+STACK = re.compile(
+    r"(Traceback \(most recent call last\)|at [a-zA-Z0-9_$.]+\([A-Za-z0-9_]+\.java:\d+\)|"
+    r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
+    r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]+:\d+:\d+)")
+SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
+                     r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
+                     r"sk_live_[0-9a-zA-Z]{24,})")
+PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
+                        r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
+EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|dev|test|local|co|edu|gov|[a-z]{2})\b")
+VERSION = re.compile(r"\d+\.\d+")
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+COMMENT_WORDS = re.compile(r"(?i)\b(todo|fixme|hack|password|passwd|secret|api[_-]?key|token|admin|debug|internal|"
+                           r"credentials?|remove (this|before))\b")
+SESSION_NAMES = re.compile(r"(?i)(sess|sid|auth|token|jwt|login|user)")
+SENSITIVE_PARAMS = re.compile(r"(?i)^(password|passwd|pwd|pass|secret|token|access_token|api_?key|session(id)?|"
+                              r"jsessionid|phpsessid|sid)$")
+
+
+def _is_html(ctype: str, body: str) -> bool:
+    return "html" in ctype or body.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
+
+
+# -- the checks ----------------------------------------------------------------------
+def check_flow(f: dict) -> list[dict]:
+    """f: url, scheme, host, path, method, req_headers, req_body(bytes), status_code,
+    resp_headers, resp_text(str, decoded), id. Returns issue dicts."""
+    out: list[dict] = []
+    url, host, scheme = f["url"], f["host"], f["scheme"]
+    path = (f["path"] or "/").split("?", 1)[0]
+    rh, qh = f["resp_headers"] or [], f["req_headers"] or []
+    body = f.get("resp_text") or ""
+    status = f.get("status_code")
+    ctype = _h1(rh, "content-type").lower()
+    html = _is_html(ctype, body)
+
+    def add(tid, key, evidence="", detail="", where=None):
+        out.append({"type": tid, "key": f"{tid}|{host}|{key}", "evidence": evidence[:500],
+                    "detail": detail[:1000], "path": where if where is not None else path})
+
+    if status is None:
+        return out
+
+    # security headers (once per host, on HTML 2xx pages)
+    if html and 200 <= status < 300:
+        csp = _h1(rh, "content-security-policy")
+        if not csp:
+            add("csp-missing", "", "", url, where="/")
+        if not _h1(rh, "x-frame-options") and "frame-ancestors" not in csp:
+            add("clickjacking", "", "", url, where="/")
+        if scheme == "https" and not _h1(rh, "strict-transport-security"):
+            add("hsts-missing", "", "", url, where="/")
+        if not _h1(rh, "x-content-type-options"):
+            add("nosniff-missing", "", "", url, where="/")
+
+    # cookies
+    for sc in _h(rh, "set-cookie"):
+        name = sc.split("=", 1)[0].strip()
+        attrs = [a.strip().lower() for a in sc.split(";")[1:]]
+        deleting = any(a.startswith("max-age=0") or a.startswith("expires=thu, 01 jan 1970") for a in attrs)
+        if deleting or not name:
+            continue
+        if scheme == "https" and "secure" not in attrs:
+            add("cookie-secure", name, sc[:200], f"cookie: {name}", where="/")
+        if SESSION_NAMES.search(name) and "httponly" not in attrs:
+            add("cookie-httponly", name, sc[:200], f"cookie: {name}", where="/")
+        if not any(a.startswith("samesite") for a in attrs):
+            add("cookie-samesite", name, sc[:200], f"cookie: {name}", where="/")
+
+    # parameters: reflection, open redirect, sensitive data in URL
+    params = _params(url, qh, f.get("req_body"))
+    location = _h1(rh, "location")
+    for k, v in params:
+        v = unquote_plus(v) if "%" in v or "+" in v else v
+        if location and re.match(r"(?i)^(https?:)?//", v) and location.startswith(v[:60]):
+            add("open-redirect", f"{path}|{k}", f"{k}={v} → Location: {location}", f"parameter: {k}")
+        if len(v) >= 4 and body and v in body and not v.isdigit() and v.lower() not in ("true", "false", "null"):
+            if any(c in v for c in "<>\"'"):   # special characters came back unencoded
+                add("reflected-xss", f"{path}|{k}", f"{k}={v[:120]}", f"parameter: {k}")
+            else:
+                idx = body.find(v)
+                add("reflected-input", f"{path}|{k}", body[max(0, idx - 60): idx + len(v) + 60],
+                    f"parameter: {k} = {v[:80]}")
+    for k, _v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if SENSITIVE_PARAMS.match(k):
+            add("sensitive-url", f"{path}|{k}", f"{k}=…", f"parameter: {k}")
+    if ";jsessionid=" in url.lower():
+        add("sensitive-url", f"{path}|jsessionid", "jsessionid in path", "jsessionid")
+
+    # JWTs in the request
+    reqtext = url + "\n" + "\n".join(f"{k}: {v}" for k, v in qh)
+    if f.get("req_body"):
+        try:
+            reqtext += "\n" + f["req_body"][:20000].decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            pass
+    m = JWT.search(reqtext)
+    if m:
+        import base64
+        try:
+            head = json.loads(base64.urlsafe_b64decode(m.group(0).split(".")[0] + "=="))
+            if str(head.get("alg", "")).lower() == "none":
+                add("jwt-none", "", m.group(0)[:80], "alg: none", where="/")
+        except Exception:  # noqa: BLE001
+            pass
+        add("jwt", "", m.group(0)[:80], url, where="/")
+
+    # CORS
+    acao = _h1(rh, "access-control-allow-origin")
+    acac = _h1(rh, "access-control-allow-credentials").lower() == "true"
+    origin = _h1(qh, "origin")
+    if acao:
+        if acao == "null":
+            add("cors-null", path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}")
+        elif origin and acao == origin and acac and urlsplit(origin).hostname != host:
+            add("cors-reflect", path, f"Origin: {origin} → ACAO: {acao}, ACAC: true")
+        elif acao == "*":
+            add("cors-wildcard", "", "Access-Control-Allow-Origin: *", url, where="/")
+
+    # versions
+    for hname in ("server", "x-powered-by", "x-aspnet-version", "x-aspnetmvc-version"):
+        v = _h1(rh, hname)
+        if v and VERSION.search(v):
+            add("version-disclosure", hname, f"{hname}: {v}", url, where="/")
+
+    if body:
+        sample = body[:500_000]
+        m = SQL_ERRORS.search(sample)
+        if m:
+            add("sql-error", path, sample[max(0, m.start() - 80): m.end() + 120])
+        m = STACK.search(sample)
+        if m and not (f.get("source") == "discovery"):
+            add("stack-trace", path, sample[max(0, m.start() - 60): m.end() + 200])
+        m = SECRETS.search(sample)
+        if m:
+            add("secret-in-response", f"{path}|{m.group(0)[:20]}", m.group(0)[:60] + "…")
+        for ip in sorted({x.group(0) for x in PRIVATE_IP.finditer(sample)})[:5]:
+            add("private-ip", ip, ip, url, where="/")
+        emails = sorted({x.group(0) for x in EMAIL.finditer(sample)})[:10]
+        if emails:
+            add("email-disclosure", ",".join(emails), ", ".join(emails), url)
+        if re.search(r"(?i)<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", sample):
+            add("directory-listing", path, "Index of …")
+        if (path.endswith("/.git/HEAD") and sample.startswith("ref: refs/")) or \
+           (path.endswith("/.git/config") and "[core]" in sample) or \
+           (path.endswith(".env") and re.search(r"(?m)^[A-Z][A-Z0-9_]{2,}=", sample)) or \
+           (path.endswith(".DS_Store") and sample.startswith("\x00\x00\x00\x01Bud1")):
+            add("exposed-file", path, sample[:120])
+        if status and status < 400 and not ctype and len(body) > 0:
+            add("content-type-missing", path, "")
+        if html:
+            for c in re.findall(r"<!--(.*?)-->", sample, re.S)[:50]:
+                if COMMENT_WORDS.search(c):
+                    add("interesting-comment", c.strip()[:80], "<!--" + c.strip()[:300] + "-->")
+            forms = re.findall(r"(?is)<form\b([^>]*)>(.*?)</form>", sample)
+            for attrs, inner in forms:
+                if not re.search(r"(?i)type\s*=\s*[\"']?password", inner):
+                    continue
+                action = re.search(r"(?i)action\s*=\s*[\"']([^\"']*)", attrs)
+                target = action.group(1) if action else ""
+                if scheme == "http" or target.lower().startswith("http://"):
+                    add("cleartext-password", path, f"<form {attrs.strip()[:160]}>")
+                pw = re.search(r"(?i)<input[^>]*type\s*=\s*[\"']?password[^>]*>", inner)
+                if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw.group(0) + attrs):
+                    add("password-autocomplete", path, pw.group(0)[:200])
+            if scheme == "https":
+                m = re.search(r"(?i)<(script|link)\b[^>]*(src|href)\s*=\s*[\"']http://[^\"']+", sample)
+                if m:
+                    add("mixed-content", path, m.group(0)[:200])
+    return out
+
+
+# -- storage + incremental runner -------------------------------------------------------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS issues (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    key         TEXT NOT NULL UNIQUE,
+    type        TEXT NOT NULL,
+    severity    TEXT NOT NULL,
+    confidence  TEXT NOT NULL DEFAULT 'firm',
+    host        TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    flow_id     INTEGER,
+    evidence    TEXT,
+    detail      TEXT,
+    origin      TEXT NOT NULL DEFAULT 'passive',   -- passive | active
+    status      TEXT NOT NULL DEFAULT 'open',      -- open | false_positive
+    count       INTEGER NOT NULL DEFAULT 1,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issues_host ON issues (host);
+CREATE TABLE IF NOT EXISTS scan_meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+CONFIDENCE = {"reflected-input": "certain", "reflected-xss": "tentative", "open-redirect": "tentative",
+              "sql-error": "firm", "interesting-comment": "tentative", "private-ip": "tentative",
+              "email-disclosure": "certain", "secret-in-response": "firm"}
+
+
+def init(conn) -> None:
+    conn.executescript(SCHEMA)
+
+
+def record(conn, issue: dict, f: dict, origin: str = "passive") -> None:
+    cat = CATALOG[issue["type"]]
+    now = time.time()
+    conn.execute(
+        "INSERT INTO issues (key, type, severity, confidence, host, path, url, flow_id, evidence, detail,"
+        " origin, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        " ON CONFLICT(key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+        (issue["key"], issue["type"], issue.get("severity") or cat["sev"],
+         issue.get("confidence") or CONFIDENCE.get(issue["type"], "firm"), f["host"], issue["path"],
+         f["url"], f["id"], issue.get("evidence", ""), issue.get("detail", ""), origin, now, now))
+
+
+def flow_for_check(row) -> dict:
+    from blackwall import db
+    resp_headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
+    body, _ = db.decode_content(row["resp_body"], resp_headers)
+    text = ""
+    if body:
+        try:
+            text = body[:1_000_000].decode("utf-8")
+        except UnicodeDecodeError:
+            text = body[:1_000_000].decode("latin-1")
+    return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
+            "path": row["path"], "method": row["method"], "source": row["source"],
+            "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
+            "req_body": row["req_body"], "status_code": row["status_code"],
+            "resp_headers": resp_headers, "resp_text": text}
+
+
+def scan_new(conn, batch: int = 300) -> int:
+    """Passively scan flows not scanned yet. Returns how many flows were checked."""
+    init(conn)
+    row = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
+    upto = int(row["value"]) if row else 0
+    rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
+    for r in rows:
+        if r["source"] == "blocked":
+            upto = r["id"]
+            continue
+        f = flow_for_check(r)
+        try:
+            for issue in check_flow(f):
+                record(conn, issue, f)
+        except Exception:  # noqa: BLE001 — a single odd response must not stop the scanner
+            pass
+        upto = r["id"]
+    if rows:
+        conn.execute("INSERT INTO scan_meta (key, value) VALUES ('passive_upto', ?)"
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(upto),))
+    return len(rows)
+
+
+def reset(conn) -> None:
+    init(conn)
+    conn.execute("DELETE FROM scan_meta WHERE key='passive_upto'")
+
+
+def list_issues(conn, lang: str = "tr", host: Optional[str] = None,
+                include_fp: bool = False) -> list[dict]:
+    init(conn)
+    where, args = [], []
+    if host:
+        where.append("host = ?")
+        args.append(host)
+    if not include_fp:
+        where.append("status != 'false_positive'")
+    sql = "SELECT * FROM issues" + (" WHERE " + " AND ".join(where) if where else "")
+    li = 0 if lang == "tr" else 1
+    out = []
+    for r in conn.execute(sql, args):
+        d = dict(r)
+        cat = CATALOG.get(d["type"], {})
+        d["name"] = cat.get("name", (d["type"], d["type"]))[li]
+        d["description"] = cat.get("desc", ("", ""))[li]
+        d["remediation"] = cat.get("fix", ("", ""))[li]
+        out.append(d)
+    out.sort(key=lambda d: (SEV_ORDER.get(d["severity"], 9), d["name"], d["host"], d["path"]))
+    return out

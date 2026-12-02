@@ -81,6 +81,7 @@ def _normalize(data: dict) -> dict:
         "intercept": intercept.normalize_settings(data.get("intercept")),
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
         "session": session.normalize_settings(data.get("session")),
+        "scanner": {"passive": bool((data.get("scanner") or {}).get("passive", True))},
     }
 
 

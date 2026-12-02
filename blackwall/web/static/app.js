@@ -1739,6 +1739,7 @@ window.onLangChange = () => {
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   icRenderToggles();
   if (ic.selId != null) icSelect(ic.selId); else icRenderList();
+  if (typeof issLoad === "function") issLoad();
   if (ws.flowId && ws.state) {
     $("#ws-msg-head").textContent =
       `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -2545,3 +2546,94 @@ async function tgInit() {
   tgLoadHosts();
 }
 document.querySelector('.tab[data-pane="target"]').addEventListener("click", tgInit);
+
+
+// ---- Issues (scanner findings) ------------------------------------------
+const iss = { items: [], sel: null, poll: null };
+const SEVS = ["high", "medium", "low", "info"];
+
+async function issLoad() {
+  const q = new URLSearchParams();
+  if ($("#is-fp").checked) q.set("include_fp", "true");
+  const { ok, data } = await ssJson("/api/issues?" + q.toString());
+  if (!ok) return;
+  iss.items = data.issues;
+  $("#is-passive").checked = data.passive;
+  const c = $("#is-counts");
+  c.textContent = "";
+  for (const sv of SEVS) c.appendChild(el("span", { class: "sev-" + sv, text: `${sv} ${data.counts[sv] || 0}` }));
+  const badge = $("#is-badge");
+  const urgent = (data.counts.high || 0) + (data.counts.medium || 0);
+  badge.hidden = !urgent;
+  badge.textContent = urgent;
+  $("#is-progress").textContent = data.scanned_upto < data.last_flow
+    ? t("is.scanning", { a: data.scanned_upto, b: data.last_flow }) : t("is.upToDate", { n: data.last_flow });
+  const hs = $("#is-host");
+  const cur = hs.value;
+  const hosts = [...new Set(data.issues.map((i) => i.host))].sort();
+  hs.innerHTML = "";
+  hs.appendChild(el("option", { value: "", text: t("is.allHosts") }));
+  for (const h of hosts) hs.appendChild(el("option", { value: h, text: h }));
+  hs.value = hosts.includes(cur) ? cur : "";
+  issRender();
+}
+
+function issRender() {
+  const sev = $("#is-sev").value, host = $("#is-host").value;
+  const tb = $("#is-list");
+  tb.innerHTML = "";
+  const rows = iss.items.filter((i) => (!sev || i.severity === sev) && (!host || i.host === host));
+  for (const it of rows) {
+    const tr = el("tr", {},
+      el("td", { class: "sev-" + it.severity, text: it.severity }), el("td", { text: it.name }),
+      el("td", { text: it.host }), el("td", { text: it.path, title: it.url }),
+      el("td", { text: it.confidence }), el("td", { text: String(it.count) }));
+    if (it.status === "false_positive") tr.classList.add("is-fp");
+    if (iss.sel === it.id) tr.classList.add("sel");
+    tr.onclick = () => { iss.sel = it.id; issRender(); issShow(it); };
+    tb.appendChild(tr);
+  }
+  if (!rows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("is.none") })));
+}
+
+function issShow(it) {
+  $("#is-detail").hidden = false;
+  $("#is-d-title").textContent = it.name;
+  $("#is-d-title").className = "is-title sev-" + it.severity;
+  $("#is-d-meta").textContent = `${it.severity} · ${it.confidence} · ${it.origin} · ${it.url} · ${t("is.seen", { n: it.count })}`;
+  $("#is-d-desc").textContent = it.description;
+  $("#is-d-detail").textContent = it.detail || "—";
+  $("#is-d-evidence").textContent = it.evidence || "—";
+  $("#is-d-fix").textContent = it.remediation;
+  $("#is-fp-toggle").textContent = t(it.status === "false_positive" ? "is.reopen" : "is.markFp");
+  $("#is-fp-toggle").onclick = async () => {
+    await ssJson(`/api/issues/${it.id}/status`, "POST", { status: it.status === "false_positive" ? "open" : "false_positive" });
+    await issLoad();
+    const again = iss.items.find((x) => x.id === it.id);
+    if (again) issShow(again); else $("#is-detail").hidden = true;
+  };
+  $("#is-open").onclick = () => { if (it.flow_id) tgOpenFlow(it.flow_id); };
+  $("#is-repeater").onclick = async () => {
+    if (!it.flow_id) return;
+    await selectFlow(it.flow_id);
+    if (!current) return;
+    repNewTab(repInitFromFlow(current));
+    const tab = document.querySelector('.tab[data-pane="repeater"]');
+    if (tab) tab.click();
+  };
+}
+
+$("#is-sev").onchange = issRender;
+$("#is-host").onchange = issRender;
+$("#is-fp").onchange = issLoad;
+$("#is-passive").onchange = async () => { await ssJson("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
+$("#is-rescan").onclick = async () => {
+  if (!confirm(t("is.rescanConfirm"))) return;
+  await ssJson("/api/issues?rescan=true", "DELETE");
+  iss.sel = null;
+  $("#is-detail").hidden = true;
+  issLoad();
+};
+// Keep the badge fresh; refresh the list only while the tab is visible.
+setInterval(() => { if (!document.hidden) issLoad(); }, 4000);
+issLoad();

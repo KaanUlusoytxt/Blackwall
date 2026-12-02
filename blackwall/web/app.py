@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from blackwall import (browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
-                       payloads, raw, security, session, target, tools)
+                       passive, payloads, raw, security, session, target, tools)
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -59,8 +59,31 @@ def _startup() -> None:
     conn = db.connect()
     try:
         target.init(conn)
+        passive.init(conn)
     finally:
         conn.close()
+    app.state.passive_task = asyncio.create_task(_passive_loop())  # keep a reference
+
+
+def _passive_batch() -> int:
+    conn = db.connect()
+    try:
+        return passive.scan_new(conn)
+    finally:
+        conn.close()
+
+
+async def _passive_loop() -> None:
+    """Passively scan new History flows in the background (off the event loop)."""
+    while True:
+        try:
+            if config.load()["scanner"]["passive"]:
+                n = await asyncio.to_thread(_passive_batch)
+                if n:
+                    continue          # more may be waiting: go again right away
+        except Exception:  # noqa: BLE001 — keep the loop alive
+            pass
+        await asyncio.sleep(1.5)
     security.init_token()
 
 
@@ -115,6 +138,8 @@ _ERR_EN = {
     "Makro bulunamadı": "Macro not found",
     "Geçersiz renk": "Invalid highlight colour",
     "Geçersiz URL": "Invalid URL",
+    "Bulgu bulunamadı": "Issue not found",
+    "status open | false_positive olmalı": "status must be open | false_positive",
     "Kelime listesi boş": "The wordlist is empty",
     "Makroda en az bir adım olmalı": "A macro needs at least one step",
     "domain ve name gerekli": "domain and name are required",
@@ -704,6 +729,68 @@ def api_target_cancel(job_id: str):
     if job["state"] == "running":
         job["state"] = "cancelled"
     return {"state": job["state"]}
+
+
+# ---------------------------------------------------------------------------
+# Issues (passive scanner; the active scanner adds to the same table)
+# ---------------------------------------------------------------------------
+@app.get("/api/issues")
+def api_issues(request: Request, host: Optional[str] = None, include_fp: bool = False):
+    lang = "en" if request.cookies.get("lang") == "en" else "tr"
+    conn = db.connect()
+    try:
+        items = passive.list_issues(conn, lang, host, include_fp)
+        upto = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
+        last = conn.execute("SELECT MAX(id) AS m FROM flows").fetchone()["m"] or 0
+    finally:
+        conn.close()
+    counts = {k: 0 for k in passive.SEV_ORDER}
+    for it in items:
+        counts[it["severity"]] = counts.get(it["severity"], 0) + 1
+    return {"issues": items, "counts": counts, "scanned_upto": int(upto["value"]) if upto else 0,
+            "last_flow": last, "passive": config.load()["scanner"]["passive"]}
+
+
+class IssueStatus(BaseModel):
+    status: str   # open | false_positive
+
+
+@app.post("/api/issues/{issue_id}/status")
+def api_issue_status(issue_id: int, body: IssueStatus):
+    if body.status not in ("open", "false_positive"):
+        raise HTTPException(400, "status open | false_positive olmalı")
+    conn = db.connect()
+    try:
+        n = conn.execute("UPDATE issues SET status=? WHERE id=?", (body.status, issue_id)).rowcount
+    finally:
+        conn.close()
+    if not n:
+        raise HTTPException(404, "Bulgu bulunamadı")
+    return {"ok": True}
+
+
+@app.delete("/api/issues")
+def api_issues_clear(rescan: bool = False):
+    conn = db.connect()
+    try:
+        passive.init(conn)
+        n = conn.execute("DELETE FROM issues").rowcount
+        if rescan:
+            passive.reset(conn)
+    finally:
+        conn.close()
+    return {"deleted": n}
+
+
+class ScannerSettings(BaseModel):
+    passive: bool
+
+
+@app.post("/api/scanner/settings")
+def api_scanner_settings(body: ScannerSettings):
+    data = dict(config.load())
+    data["scanner"] = {**data["scanner"], "passive": body.passive}
+    return config.save(data)["scanner"]
 
 
 # ---------------------------------------------------------------------------

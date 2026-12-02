@@ -488,3 +488,20 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 #tg-flows tr, #fd-items tr, #ds-hits tr { cursor: pointer; }
 #tg-flows tr:hover, #fd-items tr:hover, #ds-hits tr:hover { background: var(--sel); }
 #hf-toggle.on { color: #fff; border-color: var(--edge); box-shadow: 0 0 8px var(--glow); }
+
+/* Issues */
+.is-bar { flex-wrap: wrap; align-items: center; }
+.is-counts span { margin-right: 8px; font-family: var(--hud); font-size: 11px; }
+.is-layout { display: flex; gap: 8px; flex: 1; min-height: 0; }
+.is-list-wrap { flex: 1; min-width: 0; overflow: auto; }
+.is-table tr { cursor: pointer; }
+.is-table tr:hover, .is-table tr.sel { background: var(--sel); }
+.is-detail { width: 42%; min-width: 280px; overflow: auto; border-left: 1px solid var(--border); padding-left: 10px; }
+.is-title { font-family: var(--hud); font-size: 14px; color: #fff; margin-bottom: 4px; }
+.is-detail p { margin: 2px 0 6px; line-height: 1.45; }
+.is-detail .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+.sev-high { color: var(--err); font-weight: 600; }
+.sev-medium { color: var(--warn); }
+.sev-low { color: #e8c25a; }
+.sev-info { color: var(--muted); }
+tr.is-fp td { opacity: .45; text-decoration: line-through; }
