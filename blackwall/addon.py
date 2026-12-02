@@ -22,7 +22,9 @@ import time
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 
-from blackwall import config, db, dommon, intercept, matchreplace, session
+import json
+
+from blackwall import config, db, dommon, intercept, matchreplace, netcfg, session
 
 DROPPED_REASON = "DROPPED (intercept)"
 
@@ -372,6 +374,35 @@ class BlackwallAddon:
         if self._task is None:
             self._running = True
             self._task = asyncio.ensure_future(self._inject_loop())
+            self._ntask = asyncio.ensure_future(self._network_loop())
+
+    # -- Network settings (upstream proxy, client cert, listeners, pass-through) --
+    async def _network_loop(self) -> None:
+        applied = None
+        while self._running:
+            try:
+                wanted = netcfg.mitm_options(config.load()["network"])
+                if wanted != applied:
+                    self._apply_network(wanted)
+                    applied = wanted
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.warn(f"Blackwall: network settings loop: {exc}")
+            await asyncio.sleep(1.0)
+
+    def _apply_network(self, wanted: dict) -> None:
+        status = {"applied_at": time.time(), "options": wanted, "error": None,
+                  "listen": f"{ctx.options.listen_host or '127.0.0.1'}:{ctx.options.listen_port}"}
+        try:
+            ctx.options.update(**wanted)
+        except Exception as exc:  # noqa: BLE001 — keep the previous working options
+            status["error"] = str(exc)
+            ctx.log.warn(f"Blackwall: network settings not applied: {exc}")
+        try:
+            self.conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
+            self.conn.execute("INSERT OR REPLACE INTO proxy_status (key, value) VALUES ('network', ?)",
+                              (json.dumps(status),))
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _inject_loop(self) -> None:
         while self._running:

@@ -31,3 +31,8 @@ venv/
 
 # Per-launch local API token
 blackwall_token
+
+# Saved Blackwall projects
+projects/
+*.bwproj
+exports/

@@ -1,0 +1,342 @@
+"""Projects, export/import and the HTML report.
+
+A *project file* (``.bwproj``) is a SQLite database with the same tables as the
+live DB plus ``project_meta`` (the runtime config: scope, global headers, Match &
+Replace, session rules, scanner/DOM/network settings). The live DB path never
+changes — the proxy and the web app keep their connections — so *opening* a
+project replaces the rows of the live tables, and *saving* copies them out.
+
+Export: History as HAR 1.2 or JSON (with the same filters as the History list),
+issues as JSON. Import: HAR into History. Report: a self-contained HTML file of the
+issues (severity summary, then each issue with description, evidence, remediation
+and the evidence request/response).
+"""
+from __future__ import annotations
+
+import base64
+import html
+import json
+import re
+import sqlite3
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from urllib.parse import parse_qsl, urlsplit
+
+from blackwall import config, db, passive
+
+PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
+# Persistent data that belongs to a project (transient queues are left out).
+TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
+          "issues", "scan_meta", "dom_events"]
+NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
+
+
+def _ensure_tables(conn) -> None:
+    from blackwall import dommon, target
+    db.init_db()
+    target.init(conn)
+    passive.init(conn)
+    dommon.init(conn)
+
+
+def _path(name: str) -> Path:
+    name = name.strip()
+    if name.endswith(".bwproj"):
+        name = name[:-7]
+    if not NAME_RE.match(name) or name.startswith("."):
+        raise ValueError("project name may contain letters, digits, space, dot, dash and underscore")
+    return PROJECT_DIR / f"{name}.bwproj"
+
+
+def list_projects() -> list[dict]:
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for p in sorted(PROJECT_DIR.glob("*.bwproj"), key=lambda x: -x.stat().st_mtime):
+        out.append({"name": p.stem, "size": p.stat().st_size, "modified": p.stat().st_mtime})
+    return out
+
+
+def save(name: str) -> dict:
+    """Write the live project (tables + config) to projects/<name>.bwproj."""
+    path = _path(name)
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    if tmp.exists():
+        tmp.unlink()
+    conn = db.connect()
+    try:
+        _ensure_tables(conn)
+        conn.execute("VACUUM INTO ?", (str(tmp),))
+    finally:
+        conn.close()
+    out = sqlite3.connect(str(tmp))
+    try:
+        # Drop transient tables; store the runtime config.
+        for t in ("ws_inject", "intercepts"):
+            out.execute(f"DROP TABLE IF EXISTS {t}")
+        out.execute("CREATE TABLE IF NOT EXISTS project_meta (key TEXT PRIMARY KEY, value TEXT)")
+        meta = {"config": config.load(), "saved_at": time.time(), "format": 1}
+        for k, v in meta.items():
+            out.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)", (k, json.dumps(v)))
+        out.commit()
+        out.execute("VACUUM")
+    finally:
+        out.close()
+    tmp.replace(path)
+    return {"name": path.stem, "size": path.stat().st_size}
+
+
+def _check_project_file(path: Path) -> None:
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\x00":
+            raise ValueError("not a Blackwall project (SQLite) file")
+    c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        c.close()
+    if "flows" not in names or "project_meta" not in names:
+        raise ValueError("not a Blackwall project file (flows/project_meta tables missing)")
+
+
+def clear_all(conn) -> None:
+    """Delete every project row. Call _ensure_tables() first, outside any transaction:
+    executescript() (used to create tables) commits an open transaction."""
+    for t in TABLES + ["ws_inject", "intercepts"]:
+        conn.execute(f"DELETE FROM {t}")
+    conn.execute("DELETE FROM sqlite_sequence")
+
+
+def open_project(name: str) -> dict:
+    """Replace the live data with the project's rows and restore its config."""
+    path = _path(name)
+    if not path.exists():
+        raise FileNotFoundError(name)
+    _check_project_file(path)
+    conn = db.connect()
+    counts = {}
+    try:
+        _ensure_tables(conn)
+        conn.execute("ATTACH DATABASE ? AS p", (str(path),))
+        src_tables = {r[0] for r in conn.execute("SELECT name FROM p.sqlite_master WHERE type='table'")}
+        conn.execute("BEGIN")
+        try:
+            clear_all(conn)
+            for t in TABLES:
+                if t not in src_tables:
+                    continue
+                live_cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({t})")]
+                src_cols = {r[1] for r in conn.execute(f"PRAGMA p.table_info({t})")}
+                cols = [c for c in live_cols if c in src_cols]
+                cl = ", ".join(cols)
+                conn.execute(f"INSERT INTO main.{t} ({cl}) SELECT {cl} FROM p.{t}")
+                counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
+            meta = dict(conn.execute("SELECT key, value FROM p.project_meta").fetchall())
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("DETACH DATABASE p")
+    finally:
+        conn.close()
+    if "config" in meta:
+        config.save(json.loads(meta["config"]))
+    return {"name": path.stem, "rows": counts}
+
+
+def new_project(keep_config: bool = True) -> None:
+    conn = db.connect()
+    try:
+        _ensure_tables(conn)
+        conn.execute("BEGIN")
+        clear_all(conn)
+        conn.execute("COMMIT")
+    finally:
+        conn.close()
+    if not keep_config:
+        config.save({})
+
+
+def import_file(name: str, data: bytes) -> dict:
+    path = _path(name)
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".upload")
+    tmp.write_bytes(data)
+    try:
+        _check_project_file(tmp)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.replace(path)
+    return {"name": path.stem, "size": path.stat().st_size}
+
+
+def delete(name: str) -> None:
+    _path(name).unlink(missing_ok=True)
+
+
+# -- HAR -------------------------------------------------------------------------
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts or 0, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _har_content(body: Optional[bytes], headers: list) -> dict:
+    ctype = next((v for k, v in headers if str(k).lower() == "content-type"), "")
+    decoded, _ = db.decode_content(body, headers)
+    if not decoded:
+        return {"size": 0, "mimeType": ctype, "text": ""}
+    try:
+        return {"size": len(decoded), "mimeType": ctype, "text": decoded.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"size": len(decoded), "mimeType": ctype, "text": base64.b64encode(decoded).decode(), "encoding": "base64"}
+
+
+def to_har(rows: list) -> dict:
+    entries = []
+    for r in rows:
+        rqh = json.loads(r["req_headers"]) if r["req_headers"] else []
+        rsh = json.loads(r["resp_headers"]) if r["resp_headers"] else []
+        req_body = r["req_body"] or b""
+        ctype = next((v for k, v in rqh if str(k).lower() == "content-type"), "")
+        req = {"method": r["method"], "url": r["url"], "httpVersion": r["http_version"] or "HTTP/1.1",
+               "headers": [{"name": k, "value": v} for k, v in rqh],
+               "queryString": [{"name": k, "value": v} for k, v in parse_qsl(urlsplit(r["url"]).query, keep_blank_values=True)],
+               "cookies": [], "headersSize": -1, "bodySize": len(req_body)}
+        if req_body:
+            try:
+                req["postData"] = {"mimeType": ctype, "text": req_body.decode("utf-8")}
+            except UnicodeDecodeError:
+                req["postData"] = {"mimeType": ctype, "text": base64.b64encode(req_body).decode(), "encoding": "base64"}
+        resp = {"status": r["status_code"] or 0, "statusText": r["reason"] or "", "httpVersion": r["http_version"] or "HTTP/1.1",
+                "headers": [{"name": k, "value": v} for k, v in rsh], "cookies": [],
+                "content": _har_content(r["resp_body"], rsh),
+                "redirectURL": next((v for k, v in rsh if str(k).lower() == "location"), ""),
+                "headersSize": -1, "bodySize": len(r["resp_body"] or b"")}
+        entries.append({"startedDateTime": _iso(r["created_at"]), "time": r["duration_ms"] or 0,
+                        "request": req, "response": resp, "cache": {},
+                        "timings": {"send": 0, "wait": r["duration_ms"] or 0, "receive": 0},
+                        "comment": " ".join(x for x in (r["source"], r["note"] or "", r["error"] or "") if x)})
+    return {"log": {"version": "1.2", "creator": {"name": "Blackwall", "version": _version()}, "entries": entries}}
+
+
+def _version() -> str:
+    from blackwall import __version__
+    return __version__
+
+
+def import_har(conn, har: dict) -> int:
+    entries = (har or {}).get("log", {}).get("entries", [])
+    n = 0
+    for e in entries:
+        req, resp = e.get("request") or {}, e.get("response") or {}
+        url = req.get("url") or ""
+        sp = urlsplit(url)
+        if not sp.hostname:
+            continue
+        pd = req.get("postData") or {}
+        body = None
+        if pd.get("text"):
+            body = base64.b64decode(pd["text"]) if pd.get("encoding") == "base64" else pd["text"].encode("utf-8")
+        content = resp.get("content") or {}
+        rbody = None
+        if content.get("text"):
+            rbody = base64.b64decode(content["text"]) if content.get("encoding") == "base64" else content["text"].encode("utf-8")
+        # The stored body is already decoded: drop Content-Encoding so it is not decoded twice.
+        rsh = [(h["name"], h["value"]) for h in resp.get("headers") or [] if h.get("name", "").lower() != "content-encoding"]
+        try:
+            ts = datetime.fromisoformat(str(e.get("startedDateTime", "")).replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            ts = time.time()
+        path = sp.path or "/"
+        if sp.query:
+            path += "?" + sp.query
+        db.insert_flow(conn, source="import", method=req.get("method") or "GET", scheme=sp.scheme or "http",
+                       host=sp.hostname, port=sp.port or (443 if sp.scheme == "https" else 80), path=path, url=url,
+                       http_version=req.get("httpVersion"), req_headers=[(h["name"], h["value"]) for h in req.get("headers") or []],
+                       req_body=body, status_code=resp.get("status") or None, reason=resp.get("statusText"),
+                       resp_headers=rsh, resp_body=rbody, duration_ms=e.get("time"), created_at=ts)
+        n += 1
+    return n
+
+
+# -- HTML report -------------------------------------------------------------------
+SEV_COLORS = {"high": "#c4122f", "medium": "#d9661f", "low": "#b08900", "info": "#5c6370"}
+
+
+def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str, str]:
+    if not flow_id:
+        return "", ""
+    f = db.get_flow(conn, flow_id)
+    if not f:
+        return "", ""
+    req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n" + \
+          "\n".join(f"{k}: {v}" for k, v in f["req_headers"]) + "\n\n" + ((f["req_body"] or {}).get("text") or "")
+    resp = ""
+    if f.get("status_code") is not None:
+        resp = f"{f.get('http_version') or 'HTTP/1.1'} {f['status_code']} {f.get('reason') or ''}\n" + \
+               "\n".join(f"{k}: {v}" for k, v in f["resp_headers"]) + "\n\n" + ((f["resp_body"] or {}).get("text") or "")
+    cut = lambda s: s if len(s) <= limit else s[:limit] + f"\n… [{len(s) - limit} more characters]"  # noqa: E731
+    return cut(req), cut(resp)
+
+
+def report_html(conn, lang: str = "tr", min_sev: str = "info", host: Optional[str] = None,
+                title: str = "", include_requests: bool = True) -> str:
+    order = passive.SEV_ORDER
+    issues = [i for i in passive.list_issues(conn, lang, host)
+              if order.get(i["severity"], 9) <= order.get(min_sev, 3)]
+    tr = lang == "tr"
+    L = (lambda a, b: a if tr else b)
+    esc = html.escape
+    counts = {s: sum(1 for i in issues if i["severity"] == s) for s in order}
+    hosts = sorted({i["host"] for i in issues})
+    title = title or L("Blackwall güvenlik raporu", "Blackwall security report")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    parts = [f"""<!doctype html><html lang="{'tr' if tr else 'en'}"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)}</title>
+<style>
+body {{ font: 15px/1.55 Georgia, 'Source Serif 4', serif; color: #1c1c1c; max-width: 980px; margin: 40px auto; padding: 0 24px; }}
+h1 {{ font-size: 30px; margin: 0 0 4px; letter-spacing: .01em; }}
+h2 {{ font-size: 21px; margin: 38px 0 6px; padding-top: 18px; border-top: 2px solid #1c1c1c; }}
+h3 {{ font: 600 13px/1.4 ui-monospace, 'JetBrains Mono', monospace; letter-spacing: .08em; color: #555; margin: 18px 0 4px; }}
+.meta {{ color: #666; font-size: 13px; }}
+.sev {{ font: 700 12px ui-monospace, monospace; letter-spacing: .1em; }}
+table.sum {{ border-collapse: collapse; margin: 14px 0; font: 14px ui-monospace, monospace; }}
+table.sum td {{ padding: 3px 18px 3px 0; }}
+table.idx {{ border-collapse: collapse; width: 100%; font-size: 13.5px; }}
+table.idx th, table.idx td {{ text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid #ddd; vertical-align: top; }}
+pre {{ font: 12px/1.45 ui-monospace, 'JetBrains Mono', monospace; background: #f6f5f3; padding: 10px 12px; white-space: pre-wrap; word-break: break-all; margin: 4px 0; }}
+a {{ color: #c4122f; }}
+@media print {{ h2 {{ break-before: page; }} pre {{ max-height: none; }} }}
+</style></head><body>
+<h1>{esc(title)}</h1>
+<div class="meta">{esc(L('Oluşturulma', 'Generated'))}: {esc(now)} · Blackwall {esc(_version())} · {esc(L('Hedefler', 'Targets'))}: {esc(', '.join(hosts) or '—')}</div>
+<table class="sum">""" + "".join(
+        f'<tr><td class="sev" style="color:{SEV_COLORS[s]}">{s.upper()}</td><td>{counts[s]}</td></tr>' for s in order) + "</table>"]
+    if not issues:
+        parts.append(f"<p>{esc(L('Seçilen ölçütlere uyan bulgu yok.', 'No issues match the selected criteria.'))}</p>")
+    else:
+        parts.append(f"<table class='idx'><tr><th>#</th><th>{esc(L('Önem', 'Severity'))}</th><th>{esc(L('Bulgu', 'Issue'))}</th>"
+                     f"<th>{esc(L('Yer', 'Location'))}</th></tr>")
+        for n, i in enumerate(issues, 1):
+            parts.append(f"<tr><td><a href='#i{n}'>{n}</a></td><td class='sev' style='color:{SEV_COLORS[i['severity']]}'>"
+                         f"{esc(i['severity'].upper())}</td><td>{esc(i['name'])}</td><td>{esc(i['host'] + i['path'])}</td></tr>")
+        parts.append("</table>")
+        for n, i in enumerate(issues, 1):
+            parts.append(f"<h2 id='i{n}'>{n}. {esc(i['name'])}</h2>"
+                         f"<div class='meta'><span class='sev' style='color:{SEV_COLORS[i['severity']]}'>{esc(i['severity'].upper())}</span>"
+                         f" · {esc(L('güven', 'confidence'))}: {esc(i['confidence'])} · {esc(i['origin'])} · "
+                         f"{esc(i['url'])}{(' · ' + esc(i['detail'])) if i['detail'] else ''}</div>")
+            parts.append(f"<h3>{esc(L('AÇIKLAMA', 'DESCRIPTION'))}</h3><p>{esc(i['description'])}</p>")
+            if i["evidence"]:
+                parts.append(f"<h3>{esc(L('KANIT', 'EVIDENCE'))}</h3><pre>{esc(i['evidence'])}</pre>")
+            parts.append(f"<h3>{esc(L('ÇÖZÜM', 'REMEDIATION'))}</h3><p>{esc(i['remediation'])}</p>")
+            if include_requests:
+                rq, rs = _flow_excerpt(conn, i["flow_id"])
+                if rq:
+                    parts.append(f"<h3>{esc(L('İSTEK', 'REQUEST'))}</h3><pre>{esc(rq)}</pre>")
+                if rs:
+                    parts.append(f"<h3>{esc(L('YANIT', 'RESPONSE'))}</h3><pre>{esc(rs)}</pre>")
+    parts.append("</body></html>")
+    return "".join(parts)

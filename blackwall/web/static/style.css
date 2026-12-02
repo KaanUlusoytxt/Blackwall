@@ -520,3 +520,9 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .az-unknown { color: var(--warn); }
 #dm-events tr, #az-rows tr { cursor: pointer; }
 #dm-events tr:hover, #az-rows tr:hover { background: var(--sel); }
+
+/* Project tab */
+#pane-project > * { flex-shrink: 0; }
+.btn-link { color: var(--accent); font-family: var(--hud); font-size: 12px; text-decoration: none; border-bottom: 1px dotted var(--accent); margin: 0 4px; }
+.file-btn { cursor: pointer; color: var(--accent); font-family: var(--hud); font-size: 12px; border-bottom: 1px dotted var(--accent); }
+#pj-list button { margin-right: 4px; }

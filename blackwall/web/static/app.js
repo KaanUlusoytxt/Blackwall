@@ -2856,3 +2856,108 @@ $("#dm-save").onclick = async () => {
 $("#dm-refresh").onclick = dmLoad;
 $("#dm-clear").onclick = async () => { await ssJson("/api/dom/events", "DELETE"); dmLoad(); };
 document.querySelector('.tab[data-pane="tools"]').addEventListener("click", dmLoad);
+
+// ---- Project: files, export/import, report, network ----------------------
+function fmtSize(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB"; }
+
+async function pjLoad() {
+  const { ok, data } = await ssJson("/api/project");
+  if (!ok) return;
+  $("#pj-dir").textContent = data.dir;
+  const tb = $("#pj-list");
+  tb.innerHTML = "";
+  for (const p of data.projects) {
+    const actions = el("td", {},
+      el("button", { class: "mini", text: t("pj.open"), onclick: async () => {
+        if (!confirm(t("pj.openConfirm", { name: p.name }))) return;
+        const r = await ssJson("/api/project/open", "POST", { name: p.name });
+        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || "");
+        $("#pj-name").value = p.name;
+        loadFlows(); issLoad(); loadScope();
+      } }),
+      el("a", { class: "btn-link", href: `/api/project/${encodeURIComponent(p.name)}/download`, text: t("pj.download") }),
+      el("button", { class: "mini danger", text: t("ss.delete"), onclick: async () => {
+        if (!confirm(t("pj.deleteConfirm", { name: p.name }))) return;
+        await ssJson(`/api/project/${encodeURIComponent(p.name)}`, "DELETE"); pjLoad();
+      } }));
+    tb.appendChild(el("tr", {}, el("td", { text: p.name }), el("td", { text: fmtSize(p.size) }),
+      el("td", { text: new Date(p.modified * 1000).toLocaleString() }), actions));
+  }
+  if (!data.projects.length) tb.appendChild(el("tr", {}, el("td", { colspan: "4", class: "empty", text: t("pj.none") })));
+}
+$("#pj-save").onclick = async () => {
+  const name = $("#pj-name").value.trim();
+  if (!name) { $("#pj-state").textContent = t("pj.needName"); return; }
+  const { ok, data } = await ssJson("/api/project/save", "POST", { name });
+  $("#pj-state").textContent = ok ? t("pj.saved", { name: data.name, size: fmtSize(data.size) }) : "⚠ " + (data.detail || "");
+  pjLoad();
+};
+$("#pj-new").onclick = async () => {
+  if (!confirm(t("pj.newConfirm"))) return;
+  await ssJson("/api/project/new", "POST", { keep_config: $("#pj-keep").checked });
+  $("#pj-state").textContent = t("pj.cleared");
+  loadFlows(); issLoad(); loadScope();
+};
+$("#pj-upload").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const name = f.name.replace(/\.bwproj$/i, "");
+  const res = await fetch("/api/project/upload?name=" + encodeURIComponent(name), { method: "POST", body: f });
+  const data = await res.json().catch(() => ({}));
+  $("#pj-state").textContent = res.ok ? t("pj.uploaded", { name }) : "⚠ " + (data.detail || "");
+  e.target.value = "";
+  pjLoad();
+};
+async function exSave(body, stateSel) {
+  const { ok, data } = await ssJson("/api/export/save", "POST", body);
+  $(stateSel).textContent = ok ? t("pj.written", { path: data.path }) : "⚠ " + (data.detail || "");
+}
+document.querySelectorAll(".ex-save").forEach((b) => { b.onclick = () => exSave({ kind: b.dataset.kind }, "#ex-state"); });
+$("#ex-har-in").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const res = await fetch("/api/import/har", { method: "POST", body: await f.text() });
+  const data = await res.json().catch(() => ({}));
+  $("#ex-state").textContent = res.ok ? t("pj.imported", { n: data.imported }) : "⚠ " + (data.detail || "");
+  e.target.value = "";
+  loadFlows();
+};
+function rpQuery(download) {
+  const q = new URLSearchParams({ min_sev: $("#rp-sev").value, title: $("#rp-title").value, requests: $("#rp-req").checked });
+  if ($("#rp-host").value) q.set("host", $("#rp-host").value);
+  if (download) q.set("download", "true");
+  return "/api/report?" + q.toString();
+}
+$("#rp-view").onclick = () => { window.open(rpQuery(false), "_blank"); };
+$("#rp-download").onclick = (e) => { e.currentTarget.href = rpQuery(true); };
+$("#rp-save").onclick = () => exSave({ kind: "report", min_sev: $("#rp-sev").value, host: $("#rp-host").value || null,
+  title: $("#rp-title").value, requests: $("#rp-req").checked }, "#rp-state");
+async function rpHosts() {
+  const { ok, data } = await ssJson("/api/issues");
+  if (!ok) return;
+  const sel = $("#rp-host");
+  const cur = sel.value;
+  sel.innerHTML = "";
+  sel.appendChild(el("option", { value: "", text: t("is.allHosts") }));
+  for (const h of [...new Set(data.issues.map((i) => i.host))].sort()) sel.appendChild(el("option", { value: h, text: h }));
+  sel.value = cur;
+}
+async function nwLoad() {
+  const { ok, data } = await ssJson("/api/network");
+  if (!ok) return;
+  const s = data.settings;
+  $("#nw-up").value = s.upstream; $("#nw-auth").value = s.upstream_auth; $("#nw-verify").checked = s.verify_upstream_tls;
+  $("#nw-cert").value = s.client_cert; $("#nw-reverse").value = s.reverse.join("\n"); $("#nw-pass").value = s.passthrough.join("\n");
+  const st = data.status;
+  $("#nw-status").textContent = st
+    ? (st.error ? "⚠ " + st.error + "\n" : "✓ " + t("nw.applied") + "\n") + `listen: ${st.listen}\n` + JSON.stringify(st.options, null, 1)
+    : t("nw.noProxy");
+}
+$("#nw-save").onclick = async () => {
+  const { ok, data } = await ssJson("/api/network", "POST", {
+    upstream: $("#nw-up").value.trim(), upstream_auth: $("#nw-auth").value.trim(), verify_upstream_tls: $("#nw-verify").checked,
+    client_cert: $("#nw-cert").value.trim(), reverse: linesOf($("#nw-reverse").value), passthrough: linesOf($("#nw-pass").value) });
+  $("#nw-state").textContent = ok ? t("ic.rulesSaved") : "⚠ " + (data.detail || "");
+  setTimeout(nwLoad, 1600);
+};
+document.querySelector('.tab[data-pane="project"]').addEventListener("click", () => { pjLoad(); rpHosts(); nwLoad(); });

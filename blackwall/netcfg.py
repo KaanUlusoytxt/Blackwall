@@ -1,0 +1,102 @@
+"""Network settings of the proxy (Burp "Network" / "Proxy listeners" / "TLS").
+
+Stored in the runtime config (``config["network"]``) and applied by the proxy
+addon while it runs (mitmproxy rebuilds its listeners when ``mode`` changes):
+
+* upstream proxy (``http://host:port``) with optional ``user:pass``;
+* client TLS certificate (PEM file, or a directory of ``<host>.pem`` files);
+* reverse listeners — a fixed target on an extra local port, for clients that
+  cannot be configured to use a proxy (``https://api.target.com@8081``);
+* TLS pass-through — hosts whose TLS is not intercepted (certificate pinning);
+* verify upstream TLS certificates or not.
+"""
+from __future__ import annotations
+
+import os
+import re
+from typing import Optional
+
+_UPSTREAM = re.compile(r"^(https?)://([A-Za-z0-9.\-\[\]:]+):(\d{1,5})/?$")
+_REVERSE = re.compile(r"^(https?)://([A-Za-z0-9.\-]+(?::\d{1,5})?)@(\d{1,5})$")
+
+
+def _list(value) -> list[str]:
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    return [str(v).strip() for v in value or [] if str(v).strip()]
+
+
+def normalize_settings(data, strict: bool = False) -> dict:
+    data = data if isinstance(data, dict) else {}
+    out = {
+        "upstream": str(data.get("upstream") or "").strip(),
+        "upstream_auth": str(data.get("upstream_auth") or "").strip(),
+        "client_cert": str(data.get("client_cert") or "").strip(),
+        "reverse": _list(data.get("reverse")),
+        "passthrough": [h.lower() for h in _list(data.get("passthrough"))],
+        "verify_upstream_tls": bool(data.get("verify_upstream_tls", True)),
+    }
+    errors = []
+    if out["upstream"] and not _UPSTREAM.match(out["upstream"]):
+        errors.append("upstream must look like http://host:port")
+    if out["upstream_auth"] and ":" not in out["upstream_auth"]:
+        errors.append("upstream auth must be user:password")
+    if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
+        errors.append(f"client certificate not found: {out['client_cert']}")
+    for r in out["reverse"]:
+        m = _REVERSE.match(r)
+        if not m or not (1 <= int(m.group(3)) <= 65535):
+            errors.append(f"reverse listener must look like https://target.com@8081: {r}")
+    if errors:
+        if strict:
+            raise ValueError("; ".join(errors))
+        if out["upstream"] and not _UPSTREAM.match(out["upstream"]):
+            out["upstream"] = ""
+        out["reverse"] = [r for r in out["reverse"] if _REVERSE.match(r)]
+        if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
+            out["client_cert"] = ""
+    return out
+
+
+def host_pattern(h: str) -> str:
+    """'example.com' / '*.example.com' -> ignore_hosts regex; anything with regex chars is kept."""
+    if re.search(r"[\\^$()|+?\[\]]", h):
+        return h
+    h = h[2:] if h.startswith("*.") else h
+    return r"^(.+\.)?" + re.escape(h) + r"(:\d+)?$"
+
+
+def mitm_options(settings: dict) -> dict:
+    """mitmproxy option values for these settings."""
+    main = f"upstream:{settings['upstream']}" if settings["upstream"] else "regular"
+    modes = [main]
+    for r in settings["reverse"]:
+        m = _REVERSE.match(r)
+        if m:
+            modes.append(f"reverse:{m.group(1)}://{m.group(2)}@{m.group(3)}")
+    return {
+        "mode": modes,
+        "upstream_auth": settings["upstream_auth"] or None,
+        "client_certs": os.path.expanduser(settings["client_cert"]) if settings["client_cert"] else None,
+        "ignore_hosts": [host_pattern(h) for h in settings["passthrough"]],
+        "ssl_insecure": not settings["verify_upstream_tls"],
+    }
+
+
+def apply_env(settings: dict) -> None:
+    """Route the web process's tool traffic (Repeater, Intruder, scanner, crawler, ...)
+    through the same upstream proxy: httpx reads these variables for new clients.
+    Raw/Race write to sockets directly and are not routed."""
+    up = settings.get("upstream") or ""
+    if up:
+        if settings.get("upstream_auth"):
+            scheme, rest = up.split("://", 1)
+            up = f"{scheme}://{settings['upstream_auth']}@{rest}"
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            os.environ[k] = up
+        # Everything the tools send goes upstream, localhost targets included (as in Burp).
+        for k in ("NO_PROXY", "no_proxy"):
+            os.environ.pop(k, None)
+    else:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            os.environ.pop(k, None)

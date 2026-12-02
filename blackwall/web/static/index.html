@@ -64,22 +64,23 @@
       <div class="tabs">
         <button class="tab active" data-pane="req" data-i18n="tab.req">İstek</button>
         <button class="tab" data-pane="resp" data-i18n="tab.resp">Yanıt</button>
-        <button class="tab" data-pane="target">Target</button>
+        <button class="tab" lang="en" data-pane="target">Target</button>
         <button class="tab" data-pane="issues"><span data-i18n="tab.issues">Bulgular</span> <span id="is-badge" class="ic-badge" hidden></span></button>
-        <button class="tab" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
-        <button class="tab" data-pane="repeater">Repeater</button>
-        <button class="tab" data-pane="inspector">Inspector</button>
-        <button class="tab" data-pane="intruder">Intruder</button>
-        <button class="tab" data-pane="raw">Raw</button>
-        <button class="tab" data-pane="race">Race</button>
-        <button class="tab" data-pane="websocket">WebSocket</button>
-        <button class="tab" data-pane="oast">OAST</button>
-        <button class="tab" data-pane="comparer">Comparer</button>
+        <button class="tab" lang="en" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
+        <button class="tab" lang="en" data-pane="repeater">Repeater</button>
+        <button class="tab" lang="en" data-pane="inspector">Inspector</button>
+        <button class="tab" lang="en" data-pane="intruder">Intruder</button>
+        <button class="tab" lang="en" data-pane="raw">Raw</button>
+        <button class="tab" lang="en" data-pane="race">Race</button>
+        <button class="tab" lang="en" data-pane="websocket">WebSocket</button>
+        <button class="tab" lang="en" data-pane="oast">OAST</button>
+        <button class="tab" lang="en" data-pane="comparer">Comparer</button>
         <button class="tab" data-pane="tools" data-i18n="tab.tools">Araçlar</button>
-        <button class="tab" data-pane="decoder">Decoder</button>
-        <button class="tab" data-pane="jwt">JWT</button>
-        <button class="tab" data-pane="scope">Scope</button>
+        <button class="tab" lang="en" data-pane="decoder">Decoder</button>
+        <button class="tab" lang="en" data-pane="jwt">JWT</button>
+        <button class="tab" lang="en" data-pane="scope">Scope</button>
         <button class="tab" data-pane="session" data-i18n="tab.session">Oturum</button>
+        <button class="tab" data-pane="project" data-i18n="tab.project">Proje</button>
       </div>
 
       <div class="pane active" id="pane-req">
@@ -249,6 +250,71 @@
             <p id="is-d-fix"></p>
           </div>
         </div>
+      </div>
+
+      <!-- Project: files, export/import, report, network -->
+      <div class="pane" id="pane-project">
+        <details class="ss-sec" open>
+          <summary data-i18n="pj.files">Proje dosyaları</summary>
+          <p class="hint"><span data-i18n="pj.hint">Proje; History, bulgular, site map, cookie jar, makrolar, DOM olayları ve tüm ayarları tek dosyada tutar. Klasör:</span> <code id="pj-dir"></code></p>
+          <div class="ss-row">
+            <input id="pj-name" type="text" data-i18n-ph="pj.namePh" placeholder="proje adı" />
+            <button id="pj-save" data-i18n="pj.save">Kaydet</button>
+            <button id="pj-new" class="danger" data-i18n="pj.new">Yeni proje</button>
+            <label class="inline"><input type="checkbox" id="pj-keep" checked /> <span data-i18n="pj.keep">ayarları koru</span></label>
+            <label class="inline file-btn"><span data-i18n="pj.upload">.bwproj yükle</span><input id="pj-upload" type="file" accept=".bwproj" hidden /></label>
+            <span id="pj-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th data-i18n="ss.name">ad</th><th data-i18n="th.size">boyut</th><th data-i18n="pj.modified">değişti</th><th></th></tr></thead><tbody id="pj-list"></tbody></table>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="pj.export">Dışa / içe aktar</summary>
+          <div class="ss-row">
+            <span class="hint">History:</span>
+            <a id="ex-har" class="btn-link" href="/api/export/history?fmt=har">HAR</a>
+            <a id="ex-json" class="btn-link" href="/api/export/history?fmt=json">JSON</a>
+            <button class="mini ex-save" data-kind="har" data-i18n="pj.toDiskHar">HAR'ı diske kaydet</button>
+            <span class="hint" data-i18n="pj.issues">bulgular:</span>
+            <a class="btn-link" href="/api/export/issues">JSON</a>
+            <button class="mini ex-save" data-kind="issues" data-i18n="pj.toDisk">diske kaydet</button>
+            <label class="inline file-btn"><span data-i18n="pj.importHar">HAR içe aktar</span><input id="ex-har-in" type="file" accept=".har,.json" hidden /></label>
+            <span id="ex-state" class="hint"></span>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="pj.report">HTML rapor</summary>
+          <div class="ss-row">
+            <span class="hint" data-i18n="pj.minSev">en düşük önem</span>
+            <select id="rp-sev"><option value="info">info</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select>
+            <select id="rp-host"></select>
+            <input id="rp-title" type="text" data-i18n-ph="pj.titlePh" placeholder="rapor başlığı" />
+            <label class="inline"><input type="checkbox" id="rp-req" checked /> <span data-i18n="pj.withReq">istek/yanıtları ekle</span></label>
+            <button id="rp-view" data-i18n="pj.view">Görüntüle</button>
+            <a id="rp-download" class="btn-link" href="#" data-i18n="pj.download">İndir</a>
+            <button id="rp-save" class="mini" data-i18n="pj.toDisk">diske kaydet</button>
+            <span id="rp-state" class="hint"></span>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="pj.network">Ağ ayarları</summary>
+          <div class="ss-row">
+            <span class="hint" data-i18n="nw.upstream">upstream proxy</span><input id="nw-up" type="text" placeholder="http://127.0.0.1:3128" />
+            <span class="hint" data-i18n="nw.auth">kimlik</span><input id="nw-auth" type="password" placeholder="user:password" autocomplete="off" />
+            <label class="inline"><input type="checkbox" id="nw-verify" /> <span data-i18n="nw.verify">hedef TLS sertifikasını doğrula</span></label>
+          </div>
+          <div class="ss-row">
+            <span class="hint" data-i18n="nw.cert">istemci sertifikası (PEM)</span><input id="nw-cert" type="text" placeholder="~/certs/client.pem" />
+          </div>
+          <label class="lbl" data-i18n="nw.reverse">Reverse dinleyiciler (proxy ayarlanamayan istemciler için; her satır hedef@port)</label>
+          <textarea id="nw-reverse" rows="2" spellcheck="false" placeholder="https://api.target.com@8081"></textarea>
+          <label class="lbl" data-i18n="nw.pass">TLS pass-through (sertifika sabitleme; bu host'ların TLS'i açılmaz)</label>
+          <textarea id="nw-pass" rows="2" spellcheck="false" placeholder="*.googleapis.com&#10;pinned.example.com"></textarea>
+          <div class="rep-row"><button id="nw-save" data-i18n="ss.save">Kaydet</button><span id="nw-state" class="hint"></span></div>
+          <pre id="nw-status" class="raw"></pre>
+        </details>
       </div>
 
       <!-- Intercept -->
