@@ -2637,3 +2637,77 @@ $("#is-rescan").onclick = async () => {
 // Keep the badge fresh; refresh the list only while the tab is visible.
 setInterval(() => { if (!document.hidden) issLoad(); }, 4000);
 issLoad();
+
+// ---- Active scanner -----------------------------------------------------
+const SC_KEY = "bw-scan-settings";
+const sc = { poll: null };
+
+function scSettings() {
+  const num = (sel, d) => { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; };
+  return {
+    checks: [...document.querySelectorAll(".sc-chk:checked")].map((x) => x.value),
+    insertion_points: [...document.querySelectorAll(".sc-ip:checked")].map((x) => x.value),
+    concurrency: num("#sc-conc", 4), delay_ms: num("#sc-delay", 0),
+    time_checks: $("#sc-time").checked, sleep_s: num("#sc-sleep", 5), oast_wait: num("#sc-oast", 20),
+  };
+}
+function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings())); } catch {} }
+(function scLoad() {
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(SC_KEY) || "null"); } catch {}
+  if (!s) return;
+  document.querySelectorAll(".sc-chk").forEach((x) => { x.checked = s.checks.includes(x.value); });
+  document.querySelectorAll(".sc-ip").forEach((x) => { x.checked = s.insertion_points.includes(x.value); });
+  $("#sc-conc").value = s.concurrency; $("#sc-delay").value = s.delay_ms; $("#sc-time").checked = s.time_checks;
+  $("#sc-sleep").value = s.sleep_s; $("#sc-oast").value = s.oast_wait;
+})();
+document.querySelectorAll("#sc-sec input").forEach((x) => x.addEventListener("change", scSave));
+
+async function scStart(target) {
+  const { ok, data } = await ssJson("/api/scan", "POST", Object.assign(scSettings(), target));
+  if (!ok) { alert(t("sc.startFailed") + (data.detail || "")); return; }
+  const tab = document.querySelector('.tab[data-pane="issues"]');
+  if (tab) tab.click();
+  $("#sc-sec").open = true;
+  if (!data.oast && (scSettings().checks.includes("ssrf"))) $("#is-progress").textContent = t("sc.noOast");
+  scPoll();
+}
+
+async function scPoll() {
+  clearTimeout(sc.poll);
+  const { ok, data } = await ssJson("/api/scan");
+  if (!ok) return;
+  const tb = $("#sc-jobs");
+  tb.innerHTML = "";
+  let running = false;
+  for (const j of data.jobs) {
+    running = running || j.state === "running";
+    const pct = j.points_total ? Math.round((j.points_done / j.points_total) * 100) : 0;
+    const tr = el("tr", {},
+      el("td", { text: j.id }),
+      el("td", { text: t("istate." + j.state, null, j.state) }),
+      el("td", { text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}` }),
+      el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
+      el("td", { text: j.current || "" }),
+      el("td", {}, j.state === "running"
+        ? el("button", { class: "mini danger", text: t("intr.cancel"), onclick: () => ssJson(`/api/scan/${j.id}/cancel`, "POST", {}).then(scPoll) })
+        : el("button", { class: "mini", text: t("sc.log"), onclick: () => {
+            $("#sc-log").hidden = false;
+            $("#sc-log").textContent = [...j.targets.map((x) => "→ " + x), ...j.found.map((f) => `★ ${f.name} — ${f.point} — ${f.url}`), ...j.log].join("\n") || "—";
+          } })));
+    tb.appendChild(tr);
+  }
+  if (!data.jobs.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("sc.noJobs") })));
+  issLoad();
+  if (running) sc.poll = setTimeout(scPoll, 1200);
+}
+
+$("#req-scan").onclick = () => {
+  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  scStart({ flow_ids: [current.id] });
+};
+$("#tg-scan").onclick = () => {
+  if (!tg.host) return;
+  scStart({ host: tg.host, path_prefix: tg.sel || "/" });
+};
+document.querySelector('.tab[data-pane="issues"]').addEventListener("click", scPoll);

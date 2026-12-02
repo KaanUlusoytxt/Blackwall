@@ -90,6 +90,7 @@
           </select>
           <input id="ann-note" type="text" data-i18n-ph="ann.notePh" placeholder="not" />
           <button id="ann-save" class="mini" data-i18n="ann.save">not kaydet</button>
+          <button id="req-scan" class="mini" data-i18n="sc.scanThis">aktif tara</button>
           <button id="req-cmp-a" class="mini" data-i18n="cmp.reqToA">istek → Comparer A</button>
           <button id="req-cmp-b" class="mini" data-i18n="cmp.reqToB">istek → Comparer B</button>
           <button id="resp-cmp-a" class="mini" data-i18n="cmp.respToA">yanıt → Comparer A</button>
@@ -117,6 +118,7 @@
               <button id="tg-scope-add" class="mini" data-i18n="tg.scopeAdd">host'u scope'a ekle</button>
               <button id="tg-use-crawl" class="mini" data-i18n="tg.useCrawl">buradan crawl</button>
               <button id="tg-use-disc" class="mini" data-i18n="tg.useDisc">burada keşif</button>
+              <button id="tg-scan" class="mini" data-i18n="sc.scanPath">bu yolu aktif tara</button>
               <span id="tg-state" class="hint"></span>
             </div>
             <table class="ss-table"><thead><tr><th>#</th><th>method</th><th>path</th><th data-i18n="th.status">durum</th><th data-i18n="th.size">boyut</th><th data-i18n="th.source">kaynak</th></tr></thead>
@@ -193,6 +195,36 @@
           <button id="is-rescan" class="mini" data-i18n="is.rescan">temizle + yeniden tara</button>
           <span id="is-progress" class="hint"></span>
         </div>
+        <details class="ss-sec" id="sc-sec">
+          <summary data-i18n="sc.title">Aktif tarayıcı</summary>
+          <div class="ss-row">
+            <span class="hint" data-i18n="sc.checks">kontroller:</span>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="sqli" checked />SQLi</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="xss" checked />XSS</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="ssti" checked />SSTI</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="cmdi" checked /><span data-i18n="sc.cmdi">komut</span></label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="traversal" checked />path traversal</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="xxe" checked />XXE/XInclude</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="ssrf" checked />SSRF (OAST)</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="redirect" checked />open redirect</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="crlf" checked />CRLF</label>
+          </div>
+          <div class="ss-row">
+            <span class="hint" data-i18n="sc.points">noktalar:</span>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="query" checked />query</label>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="body" checked />body</label>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="cookie" checked />cookie</label>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="header" checked />Referer/User-Agent</label>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="path" checked />path</label>
+            <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="sc-conc" class="ss-narrow" type="text" value="4" />
+            <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="sc-delay" class="ss-narrow" type="text" value="0" />
+            <label class="inline"><input type="checkbox" id="sc-time" checked /> <span data-i18n="sc.time">zaman tabanlı (sn)</span></label><input id="sc-sleep" class="ss-narrow" type="text" value="5" />
+            <span class="hint" data-i18n="sc.oastWait">OAST bekleme sn</span><input id="sc-oast" class="ss-narrow" type="text" value="20" />
+          </div>
+          <p class="hint" data-i18n="sc.hint">Tarama History'den (İstek sekmesi → "aktif tara") ya da Target'ta bir yoldan başlatılır. Kör enjeksiyon ve SSRF için önce OAST sekmesinden bir oturum açın.</p>
+          <table class="ss-table"><thead><tr><th>#</th><th data-i18n="sc.state">durum</th><th data-i18n="sc.progress">ilerleme</th><th data-i18n="sc.found">bulunan</th><th data-i18n="sc.now">şu an</th><th></th></tr></thead><tbody id="sc-jobs"></tbody></table>
+          <pre id="sc-log" class="raw" hidden></pre>
+        </details>
         <div class="is-layout">
           <div class="is-list-wrap">
             <table class="ss-table is-table"><thead><tr><th data-i18n="is.sev">önem</th><th data-i18n="is.name">bulgu</th><th>host</th><th>path</th><th data-i18n="is.conf">güven</th><th>#</th></tr></thead>

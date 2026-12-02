@@ -28,7 +28,7 @@ from urllib.parse import quote, unquote_plus
 
 import httpx
 
-TOOLS = ("repeater", "intruder", "crawler", "discovery")
+TOOLS = ("repeater", "intruder", "crawler", "discovery", "scanner")
 WHEN = ("always", "invalid")
 INVALID_WHERE = ("any", "body", "status", "location")
 

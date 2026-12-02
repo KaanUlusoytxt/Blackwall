@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import time
 import uuid
@@ -16,12 +17,13 @@ from typing import Any, Optional
 import re
 
 import httpx
+from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import (browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
+from blackwall import (active, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        passive, payloads, raw, security, session, target, tools)
 
 # Intruder limits
@@ -139,6 +141,8 @@ _ERR_EN = {
     "Geçersiz renk": "Invalid highlight colour",
     "Geçersiz URL": "Invalid URL",
     "Bulgu bulunamadı": "Issue not found",
+    "Taranacak istek seçilmedi": "No request selected to scan",
+    "Taranacak istek bulunamadı": "No request found to scan",
     "status open | false_positive olmalı": "status must be open | false_positive",
     "Kelime listesi boş": "The wordlist is empty",
     "Makroda en az bir adım olmalı": "A macro needs at least one step",
@@ -153,6 +157,7 @@ _ERR_EN_PREFIX = {
     "Geçersiz kural: ": "Invalid rule: ",
     "Geçersiz makro: ": "Invalid macro: ",
     "Geçersiz regex: ": "Invalid regex: ",
+    "Bilinmeyen seçenek: ": "Unknown option: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
@@ -791,6 +796,226 @@ def api_scanner_settings(body: ScannerSettings):
     data = dict(config.load())
     data["scanner"] = {**data["scanner"], "passive": body.passive}
     return config.save(data)["scanner"]
+
+
+# ---------------------------------------------------------------------------
+# Active scanner
+# ---------------------------------------------------------------------------
+SCAN_JOBS: dict[str, dict] = {}
+
+
+class ScanIn(BaseModel):
+    flow_ids: list[int] = Field(default_factory=list)
+    host: Optional[str] = None             # or: every request under host (+ path_prefix)
+    path_prefix: Optional[str] = None
+    checks: list[str] = Field(default_factory=lambda: list(active.CHECKS))
+    insertion_points: list[str] = Field(default_factory=lambda: list(active.IP_KINDS))
+    concurrency: int = 4
+    delay_ms: int = 0
+    time_checks: bool = True
+    sleep_s: int = 5
+    oast_wait: int = 20                     # seconds to wait for late OAST hits at the end
+    verify_tls: bool = False
+    max_requests: int = 50                  # distinct requests (endpoints) per scan
+
+
+def _scan_bases(conn, body: ScanIn) -> list[tuple[int, active.Base]]:
+    rows = []
+    if body.flow_ids:
+        for fid in body.flow_ids[:500]:
+            r = db.get_flow_raw(conn, fid)
+            if r is not None:
+                rows.append(r)
+    elif body.host:
+        sql = "SELECT * FROM flows WHERE host = ?"
+        args: list[Any] = [body.host]
+        if body.path_prefix and body.path_prefix != "/":
+            sql += " AND path LIKE ? ESCAPE '\\'"
+            args.append(body.path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+        rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
+    out, seen = [], set()
+    for r in rows:
+        if r["source"] in ("blocked", "scanner"):
+            continue
+        headers = json.loads(r["req_headers"]) if r["req_headers"] else []
+        b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers],
+                        body=r["req_body"] or b"")
+        key = active.request_key(b.method, b.url, b.body, b.ctype)
+        ext = db._ext(r["path"])
+        if key in seen or ext in db.STATIC_EXT:
+            continue
+        seen.add(key)
+        out.append((r["id"], b))
+        if len(out) >= body.max_requests:
+            break
+    return out
+
+
+async def _run_scan(job: dict, bases: list) -> None:
+    import random as _random
+
+    pace = {"next": 0.0}
+    lock = asyncio.Lock()
+
+    async def send(url, headers, body_bytes):
+        if job["state"] != "running":
+            return active.Resp(None, "", [], 0.0, "cancelled")
+        if job["delay_ms"]:
+            async with lock:
+                wait = pace["next"] - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                pace["next"] = time.monotonic() + job["delay_ms"] / 1000.0
+        started = time.perf_counter()
+        try:
+            resp, req, _raw, _n = await session.send_async(
+                client, tool="scanner", method=cur["method"], url=url, headers=headers,
+                body=body_bytes or None, follow_redirects=False, verify_tls=job["verify_tls"])
+            job["requests"] += 1
+            return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
+                               time.perf_counter() - started, None, req, resp)
+        except Exception as exc:  # noqa: BLE001
+            job["requests"] += 1
+            return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
+
+    def report(itype, ip, payload, evidence, r, confidence="firm"):
+        conn = db.connect()
+        try:
+            fid = cur["flow_id"]
+            if r is not None and r.req is not None and r.raw is not None:
+                fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
+            sp = urlsplit(cur["url"])
+            issue = {"type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{ip.label}",
+                     "evidence": f"payload: {payload}\n{evidence}"[:2000],
+                     "detail": f"insertion point: {ip.label}", "path": sp.path or "/",
+                     "confidence": confidence}
+            passive.init(conn)
+            passive.record(conn, issue, {"host": sp.hostname, "url": cur["url"], "id": fid}, origin="active")
+        finally:
+            conn.close()
+        job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0],
+                             "url": cur["url"], "point": ip.label})
+
+    def oast_new(note: str) -> Optional[str]:
+        client_ = OAST_STATE["client"]
+        if client_ is None or not OAST_STATE["polling"]:
+            return None
+        rec = _oast_url_record(client_, f"scan {job['id']}: {note} @ {cur['url']}")
+        OAST_STATE["urls"].append(rec)
+        job["oast"].append({"rec": rec, "note": note, "url": cur["url"], "flow_id": cur["flow_id"]})
+        return rec["url"].split("://", 1)[-1].strip("/")
+
+    cur: dict = {}
+
+    async def scope_hook(request: httpx.Request) -> None:
+        config.enforce_scope(request.url.host)
+
+    try:
+        async with httpx.AsyncClient(verify=job["verify_tls"], timeout=job["sleep_s"] + 20,
+                                     event_hooks={"request": [scope_hook]}) as client:
+            for fid, base in bases:
+                if job["state"] != "running":
+                    break
+                cur.update(flow_id=fid, url=base.url, method=base.method)
+                await active.scan_request(job, base, send, report, oast_new)
+                job["requests_done"] += 1
+        # Late out-of-band hits: wait, then attribute interactions to their payloads.
+        if job["oast"] and job["state"] == "running":
+            job["current"] = "waiting for OAST interactions"
+            deadline = time.time() + job["oast_wait"]
+            while time.time() < deadline and job["state"] == "running":
+                await asyncio.sleep(1.0)
+        for o in job["oast"]:
+            if o["rec"]["hits"] > 0:
+                label = o["note"].split(" ", 1)
+                check, point = label[0], (label[1] if len(label) > 1 else "")
+                itype = "ssrf" if check == "ssrf" else ("xxe" if check == "xxe" else "oob-interaction")
+                conn = db.connect()
+                try:
+                    sp = urlsplit(o["url"])
+                    passive.init(conn)
+                    passive.record(conn, {
+                        "type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{point}|{check}|oast",
+                        "evidence": f"{o['rec']['hits']} interaction(s) with {o['rec']['url']}",
+                        "detail": f"check: {check}; insertion point: {point}", "path": sp.path or "/",
+                        "confidence": "certain"}, {"host": sp.hostname, "url": o["url"], "id": o["flow_id"]},
+                        origin="active")
+                finally:
+                    conn.close()
+                job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0],
+                                     "url": o["url"], "point": point})
+    except Exception as exc:  # noqa: BLE001
+        job["state"] = "error"
+        job["log"].append(f"{type(exc).__name__}: {exc}")
+    finally:
+        job["current"] = ""
+        if job["state"] == "running":
+            job["state"] = "done"
+        job["finished"] = time.time()
+
+
+@app.post("/api/scan")
+async def api_scan_start(body: ScanIn):
+    bad = [c for c in body.checks if c not in active.CHECKS]
+    bad += [k for k in body.insertion_points if k not in active.IP_KINDS]
+    if bad:
+        raise HTTPException(400, f"Bilinmeyen seçenek: {', '.join(bad)}")
+    if not body.flow_ids and not body.host:
+        raise HTTPException(400, "Taranacak istek seçilmedi")
+    conn = db.connect()
+    try:
+        bases = _scan_bases(conn, body)
+    finally:
+        conn.close()
+    if not bases:
+        raise HTTPException(400, "Taranacak istek bulunamadı")
+    for _fid, b in bases:
+        _require_scope(httpx.URL(b.url).host)
+    job_id = uuid.uuid4().hex[:10]
+    if len(SCAN_JOBS) > 20:
+        for jid, _ in sorted(SCAN_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
+            if SCAN_JOBS[jid]["state"] != "running":
+                SCAN_JOBS.pop(jid, None)
+    job = {"id": job_id, "created": time.time(), "finished": None, "state": "running",
+           "checks": body.checks, "insertion_points": body.insertion_points,
+           "concurrency": max(1, min(body.concurrency, 20)), "delay_ms": max(0, body.delay_ms),
+           "time_checks": body.time_checks, "sleep_s": max(2, min(body.sleep_s, 20)),
+           "oast_wait": max(0, min(body.oast_wait, 120)), "verify_tls": body.verify_tls,
+           "requests_total": len(bases), "requests_done": 0, "points_total": 0, "points_done": 0,
+           "requests": 0, "current": "", "found": [], "log": [], "oast": [],
+           "targets": [b.method + " " + b.url for _f, b in bases]}
+    SCAN_JOBS[job_id] = job
+    asyncio.create_task(_run_scan(job, bases))
+    return {"job_id": job_id, "requests": len(bases),
+            "oast": OAST_STATE["client"] is not None and OAST_STATE["polling"]}
+
+
+def _scan_summary(job: dict) -> dict:
+    return {k: v for k, v in job.items() if k != "oast"} | {"oast_payloads": len(job["oast"]),
+                                                          "log": job["log"][-30:]}
+
+
+@app.get("/api/scan")
+def api_scan_list():
+    return {"jobs": [_scan_summary(j) for j in sorted(SCAN_JOBS.values(), key=lambda j: -j["created"])]}
+
+
+@app.get("/api/scan/{job_id}")
+def api_scan_get(job_id: str):
+    job = SCAN_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    return _scan_summary(job)
+
+
+@app.post("/api/scan/{job_id}/cancel")
+def api_scan_cancel(job_id: str):
+    job = SCAN_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    if job["state"] == "running":
+        job["state"] = "cancelled"
+    return {"state": job["state"]}
 
 
 # ---------------------------------------------------------------------------
