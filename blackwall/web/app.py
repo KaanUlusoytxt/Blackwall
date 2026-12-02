@@ -23,8 +23,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import (active, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
-                       passive, payloads, raw, security, session, target, tools)
+from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
+                       paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
+from blackwall import dommon
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -143,6 +144,8 @@ _ERR_EN = {
     "Bulgu bulunamadı": "Issue not found",
     "Taranacak istek seçilmedi": "No request selected to scan",
     "Taranacak istek bulunamadı": "No request found to scan",
+    "mode cookie | header | regex ve spec gerekli": "mode must be cookie | header | regex and spec is required",
+    "Düşük yetkili header'lar ya da kimliksiz test gerekli": "Low-privileged headers or the unauthenticated test is required",
     "status open | false_positive olmalı": "status must be open | false_positive",
     "Kelime listesi boş": "The wordlist is empty",
     "Makroda en az bir adım olmalı": "A macro needs at least one step",
@@ -1016,6 +1019,328 @@ def api_scan_cancel(job_id: str):
     if job["state"] == "running":
         job["state"] = "cancelled"
     return {"state": job["state"]}
+
+
+# ---------------------------------------------------------------------------
+# Tools: Sequencer, Param Miner, authorization tester, DOM monitor
+# ---------------------------------------------------------------------------
+TOOL_JOBS: dict[str, dict] = {}
+
+
+def _flow_base(conn, flow_id: int) -> tuple[int, "active.Base"]:
+    r = db.get_flow_raw(conn, flow_id)
+    if r is None:
+        raise HTTPException(404, "Akış bulunamadı")
+    headers = json.loads(r["req_headers"]) if r["req_headers"] else []
+    b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=r["req_body"] or b"")
+    _require_scope(httpx.URL(b.url).host)
+    return r["id"], b
+
+
+def _new_tool_job(kind: str, **fields) -> dict:
+    if len(TOOL_JOBS) > 30:
+        for jid, j in sorted(TOOL_JOBS.items(), key=lambda kv: kv[1]["created"])[:10]:
+            if j["state"] != "running":
+                TOOL_JOBS.pop(jid, None)
+    job = {"id": uuid.uuid4().hex[:10], "kind": kind, "created": time.time(), "state": "running",
+           "done": 0, "total": 0, "log": [], "found": [], "requests": 0, **fields}
+    TOOL_JOBS[job["id"]] = job
+    return job
+
+
+def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str):
+    pace = {"next": 0.0}
+    lock = asyncio.Lock()
+
+    async def send(url, headers, body_bytes):
+        if job["state"] != "running":
+            return active.Resp(None, "", [], 0.0, "cancelled")
+        if job.get("delay_ms"):
+            async with lock:
+                wait = pace["next"] - time.monotonic()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                pace["next"] = time.monotonic() + job["delay_ms"] / 1000.0
+        started = time.perf_counter()
+        try:
+            resp, req, _raw, _n = await session.send_async(
+                client, tool=tool, method=method, url=url, headers=headers, body=body_bytes or None,
+                follow_redirects=False, verify_tls=False)
+            job["requests"] += 1
+            return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
+                               time.perf_counter() - started, None, req, resp)
+        except Exception as exc:  # noqa: BLE001
+            job["requests"] += 1
+            return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
+    return send
+
+
+def _tool_client(timeout: float = 20.0) -> httpx.AsyncClient:
+    async def hook(request: httpx.Request) -> None:
+        config.enforce_scope(request.url.host)
+    return httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]})
+
+
+def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidence: str, r, flow_id: int) -> None:
+    conn = db.connect()
+    try:
+        fid = flow_id
+        if r is not None and r.req is not None and r.raw is not None:
+            fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
+        sp = urlsplit(base_url)
+        passive.init(conn)
+        passive.record(conn, {"type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{point}",
+                              "evidence": evidence[:2000], "detail": point, "path": sp.path or "/",
+                              "confidence": "firm"}, {"host": sp.hostname, "url": base_url, "id": fid},
+                       origin="active")
+    finally:
+        conn.close()
+    job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0], "point": point,
+                         "evidence": evidence[:300], "url": base_url})
+
+
+async def _run_tool(job: dict, coro) -> None:
+    try:
+        await coro
+    except Exception as exc:  # noqa: BLE001
+        job["state"] = "error"
+        job["log"].append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if job["state"] == "running":
+            job["state"] = "done"
+
+
+@app.get("/api/tools/job/{job_id}")
+def api_tool_job(job_id: str):
+    job = TOOL_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    out = {k: v for k, v in job.items() if k not in ("tokens",)}
+    if job["kind"] == "sequencer":
+        out["token_count"] = len(job["tokens"])
+        out["sample"] = job["tokens"][:5]
+    out["log"] = job["log"][-30:]
+    return out
+
+
+@app.post("/api/tools/job/{job_id}/cancel")
+def api_tool_cancel(job_id: str):
+    job = TOOL_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    if job["state"] == "running":
+        job["state"] = "cancelled"
+    return {"state": job["state"]}
+
+
+# -- Sequencer
+class SeqAnalyze(BaseModel):
+    tokens: list[str] = Field(default_factory=list)
+    job_id: Optional[str] = None
+
+
+@app.post("/api/sequencer/analyze")
+async def api_seq_analyze(body: SeqAnalyze):
+    tokens = body.tokens
+    if body.job_id:
+        job = TOOL_JOBS.get(body.job_id)
+        if job is None or job["kind"] != "sequencer":
+            raise HTTPException(404, "İş bulunamadı")
+        tokens = list(job["tokens"])
+    try:
+        return await asyncio.to_thread(sequencer.analyze, tokens[:50_000])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+class SeqCapture(BaseModel):
+    flow_id: int
+    mode: str = "cookie"          # cookie | header | regex
+    spec: str
+    count: int = 500
+    concurrency: int = 5
+    delay_ms: int = 0
+
+
+@app.post("/api/sequencer/capture")
+async def api_seq_capture(body: SeqCapture):
+    if body.mode not in ("cookie", "header", "regex") or not body.spec.strip():
+        raise HTTPException(400, "mode cookie | header | regex ve spec gerekli")
+    if body.mode == "regex":
+        try:
+            re.compile(body.spec)
+        except re.error as exc:
+            raise HTTPException(400, f"Geçersiz regex: {exc}")
+    conn = db.connect()
+    try:
+        _fid, base = _flow_base(conn, body.flow_id)
+    finally:
+        conn.close()
+    job = _new_tool_job("sequencer", tokens=[], misses=0, total=max(2, min(body.count, 20_000)),
+                        delay_ms=max(0, body.delay_ms), url=base.url)
+
+    async def run():
+        async with _tool_client() as client:
+            send = _sender(job, client, "sequencer", base.method)
+            # Drop the request's own cookies for the captured name so the server issues a new one.
+            headers = base.headers
+            if body.mode == "cookie":
+                headers = []
+                for k, v in base.headers:
+                    if k.lower() == "cookie":
+                        v = "; ".join(p for p in (x.strip() for x in v.split(";"))
+                                      if p and p.split("=", 1)[0].strip() != body.spec)
+                        if not v:
+                            continue
+                    headers.append((k, v))
+            sem = asyncio.Semaphore(max(1, min(body.concurrency, 20)))
+
+            async def one():
+                async with sem:
+                    if job["state"] != "running" or len(job["tokens"]) >= job["total"]:
+                        return
+                    r = await send(base.url, headers, base.body)
+                    job["done"] += 1
+                    tok = None if r.error else sequencer.extract(r.headers, r.text, body.mode, body.spec)
+                    if tok:
+                        job["tokens"].append(tok)
+                    else:
+                        job["misses"] += 1
+                        if job["misses"] > 20 and not job["tokens"]:
+                            job["state"] = "error"
+                            job["log"].append("token not found in 20 responses: check the cookie/header/regex")
+            await asyncio.gather(*(one() for _ in range(job["total"])))
+    asyncio.create_task(_run_tool(job, run()))
+    return {"job_id": job["id"]}
+
+
+# -- Param Miner
+class MinerIn(BaseModel):
+    flow_id: int
+    params: bool = True
+    headers: bool = True
+    batch: int = 30
+    extra_params: list[str] = Field(default_factory=list)
+    delay_ms: int = 0
+
+
+@app.post("/api/paramminer")
+async def api_paramminer(body: MinerIn):
+    conn = db.connect()
+    try:
+        fid, base = _flow_base(conn, body.flow_id)
+    finally:
+        conn.close()
+    job = _new_tool_job("paramminer", params=body.params, headers=body.headers,
+                        batch=max(1, min(body.batch, 100)), delay_ms=max(0, body.delay_ms),
+                        extra_params=[p.strip() for p in body.extra_params if p.strip()], url=base.url)
+
+    def report(itype, point, payload, evidence, r):
+        _record_tool_issue(job, itype, base.url, point, f"{payload}\n{evidence}", r, fid)
+
+    async def run():
+        async with _tool_client() as client:
+            await paramminer.mine(job, base, _sender(job, client, "paramminer", base.method), report)
+    asyncio.create_task(_run_tool(job, run()))
+    return {"job_id": job["id"]}
+
+
+# -- Authorization tester
+class AuthzIn(BaseModel):
+    flow_ids: list[int] = Field(default_factory=list)
+    host: Optional[str] = None
+    path_prefix: Optional[str] = None
+    low_headers: str = ""          # "Cookie: session=..." lines for the low-privileged user
+    unauth: bool = True
+    enforce_regex: str = ""
+    delay_ms: int = 0
+    max_requests: int = 200
+
+
+@app.post("/api/authz")
+async def api_authz(body: AuthzIn):
+    low = authz.parse_header_lines(body.low_headers)
+    if not low and not body.unauth:
+        raise HTTPException(400, "Düşük yetkili header'lar ya da kimliksiz test gerekli")
+    if body.enforce_regex:
+        try:
+            re.compile(body.enforce_regex)
+        except re.error as exc:
+            raise HTTPException(400, f"Geçersiz regex: {exc}")
+    sb = ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix,
+                max_requests=max(1, min(body.max_requests, 1000)))
+    conn = db.connect()
+    try:
+        bases = _scan_bases(conn, sb)
+    finally:
+        conn.close()
+    if not bases:
+        raise HTTPException(400, "Taranacak istek bulunamadı")
+    for _f, b in bases:
+        _require_scope(httpx.URL(b.url).host)
+    job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
+                        delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
+
+    async def run():
+        async with _tool_client() as client:
+            for fid, base in bases:
+                if job["state"] != "running":
+                    break
+                send = _sender(job, client, "authz", base.method)
+
+                def report(itype, b, evidence, r, _fid=fid):
+                    _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid)
+                row = await authz.test_request(job, base, send, report)
+                row["flow_id"] = fid
+                job["rows"].append(row)
+                job["done"] += 1
+    asyncio.create_task(_run_tool(job, run()))
+    return {"job_id": job["id"], "requests": len(bases)}
+
+
+# -- DOM monitor
+class DomSettings(BaseModel):
+    enabled: Optional[bool] = None
+    hosts: object = None
+    canary: Optional[str] = None
+    strip_csp: Optional[bool] = None
+    postmessage: Optional[bool] = None
+
+
+@app.get("/api/dom/settings")
+def api_dom_settings_get():
+    return config.load()["dom_monitor"]
+
+
+@app.post("/api/dom/settings")
+def api_dom_settings(body: DomSettings):
+    data = dict(config.load())
+    cur = dict(data["dom_monitor"])
+    for k in ("enabled", "hosts", "canary", "strip_csp", "postmessage"):
+        v = getattr(body, k)
+        if v is not None:
+            cur[k] = v
+    data["dom_monitor"] = cur
+    return config.save(data)["dom_monitor"]
+
+
+@app.get("/api/dom/events")
+def api_dom_events(host: Optional[str] = None):
+    conn = db.connect()
+    try:
+        return {"events": dommon.list_events(conn, host)}
+    finally:
+        conn.close()
+
+
+@app.delete("/api/dom/events")
+def api_dom_clear():
+    conn = db.connect()
+    try:
+        dommon.init(conn)
+        return {"deleted": conn.execute("DELETE FROM dom_events").rowcount}
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------

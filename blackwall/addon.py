@@ -22,7 +22,7 @@ import time
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 
-from blackwall import config, db, intercept, matchreplace, session
+from blackwall import config, db, dommon, intercept, matchreplace, session
 
 DROPPED_REASON = "DROPPED (intercept)"
 
@@ -47,6 +47,16 @@ class BlackwallAddon:
     # -- HTTP ---------------------------------------------------------------
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
+        if flow.request.host == dommon.REPORT_HOST:
+            # DOM monitor reports (sendBeacon from injected pages): answered here, never forwarded.
+            flow.metadata["bw_nostore"] = True
+            if flow.request.path.startswith(dommon.REPORT_PATH) and flow.request.method == "POST":
+                try:
+                    dommon.store(self.conn, flow.request.get_content(strict=False) or b"")
+                except Exception as exc:  # noqa: BLE001
+                    ctx.log.warn(f"Blackwall: DOM event not stored: {exc}")
+            flow.response = http.Response.make(204, b"", {"Access-Control-Allow-Origin": "*"})
+            return
         cfg = config.load()
         if not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
@@ -80,13 +90,36 @@ class BlackwallAddon:
                     ic["responses"] and intercept.matches(ic, req.host, req.method, req.path)):
                 await self._hold(flow, "response")
         self._store(flow)
+        self._dom_inject(flow)
+
+    @staticmethod
+    def _dom_inject(flow: http.HTTPFlow) -> None:
+        """Add the DOM monitor script to HTML pages of enabled hosts (after storing)."""
+        resp = flow.response
+        if resp is None or flow.metadata.get("blackwall_blocked") or flow.metadata.get("bw_dropped"):
+            return
+        st = config.load()["dom_monitor"]
+        if not dommon.host_enabled(st, flow.request.host):
+            return
+        if "text/html" not in resp.headers.get("content-type", "").lower() or flow.request.method == "HEAD":
+            return
+        try:
+            html = resp.get_text(strict=False)
+            if not html or "__bwdom" in html:
+                return
+            resp.text = dommon.inject(html, st)
+            if st["strip_csp"]:
+                for h in ("content-security-policy", "content-security-policy-report-only"):
+                    resp.headers.pop(h, None)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.warn(f"Blackwall: DOM monitor injection failed: {exc}")
 
     def error(self, flow: http.HTTPFlow) -> None:
         if flow.response is None and not flow.metadata.get("bw_stored"):
             self._store(flow)
 
     def _store(self, flow: http.HTTPFlow) -> None:
-        if flow.metadata.get("bw_stored"):
+        if flow.metadata.get("bw_stored") or flow.metadata.get("bw_nostore"):
             return
         flow.metadata["bw_stored"] = True
         req = flow.request

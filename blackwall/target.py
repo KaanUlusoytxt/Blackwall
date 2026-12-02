@@ -273,11 +273,12 @@ def engagement(conn, host: str, kind: str, limit: int = 2000) -> list[dict]:
 
 # -- wordlists -------------------------------------------------------------------
 def wordlists() -> list[str]:
-    return sorted(p.stem for p in WORDLIST_DIR.glob("*.txt"))
+    # params/headers lists belong to Param Miner, not content discovery
+    return sorted(p.stem for p in WORDLIST_DIR.glob("*.txt") if p.stem not in ("params", "headers"))
 
 
 def load_wordlist(name: str) -> list[str]:
-    if name not in wordlists():
+    if name not in wordlists() and name not in ("params", "headers"):
         raise ValueError(f"unknown wordlist: {name}")
     words = []
     for line in (WORDLIST_DIR / f"{name}.txt").read_text("utf-8").splitlines():

@@ -2711,3 +2711,148 @@ $("#tg-scan").onclick = () => {
   scStart({ host: tg.host, path_prefix: tg.sel || "/" });
 };
 document.querySelector('.tab[data-pane="issues"]').addEventListener("click", scPoll);
+
+// ---- Tools: Sequencer, Param Miner, authorization tester, DOM monitor ----
+const tl = { seqJob: null, pmJob: null, azJob: null, poll: {} };
+
+function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
+
+async function tlPollJob(kind, id, render) {
+  clearTimeout(tl.poll[kind]);
+  const { ok, data } = await ssJson("/api/tools/job/" + id);
+  if (!ok) return;
+  render(data);
+  if (data.state === "running") tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), 800);
+}
+
+// Sequencer
+function sqRender(a) {
+  $("#sq-result").hidden = false;
+  const v = $("#sq-verdict");
+  v.textContent = t("sq.v." + a.verdict.replace(" ", "-")) + ` — ${a.effective_entropy_bits} bit`;
+  v.className = "sq-verdict v-" + a.verdict.split(" ")[0];
+  const fp = a.fips_blocks ? Object.entries(a.fips_passed).map(([k, n]) => `${k} ${n}/${a.fips_blocks}`).join(", ") : t("sq.noFips");
+  $("#sq-summary").textContent = t("sq.summary", { n: a.count, u: a.unique, d: a.duplicates, al: a.alphabet_size,
+    len: Object.keys(a.lengths).join("/"), max: a.max_possible_bits }) + " · FIPS 140-2: " + fp;
+  const ul = $("#sq-notes");
+  ul.innerHTML = "";
+  for (const n of a.notes) ul.appendChild(el("li", { text: n }));
+  const bars = $("#sq-bars");
+  bars.innerHTML = "";
+  const top = Math.max(1, ...a.positions.map((p) => p.entropy));
+  for (const p of a.positions) {
+    const d = el("div", { title: `#${p.pos}: ${p.entropy} bit, ${p.distinct} distinct` });
+    d.style.height = Math.max(2, (p.entropy / top) * 88) + "px";
+    bars.appendChild(d);
+  }
+}
+async function sqAnalyze(body) {
+  const { ok, data } = await ssJson("/api/sequencer/analyze", "POST", body);
+  if (!ok) { $("#sq-state").textContent = "⚠ " + (data.detail || ""); return; }
+  sqRender(data);
+}
+$("#sq-analyze").onclick = () => {
+  const toks = linesOf($("#sq-tokens").value);
+  if (toks.length) sqAnalyze({ tokens: toks });
+  else if (tl.seqJob) sqAnalyze({ job_id: tl.seqJob });
+};
+$("#sq-start").onclick = async () => {
+  if (selectedId == null) { $("#sq-state").textContent = t("js.selectFlowFirst"); return; }
+  const { ok, data } = await ssJson("/api/sequencer/capture", "POST", {
+    flow_id: selectedId, mode: $("#sq-mode").value, spec: $("#sq-spec").value.trim(),
+    count: tlNum("#sq-count", 500), concurrency: tlNum("#sq-conc", 5) });
+  if (!ok) { $("#sq-state").textContent = "⚠ " + (data.detail || ""); return; }
+  tl.seqJob = data.job_id;
+  $("#sq-start").disabled = true; $("#sq-cancel").disabled = false;
+  tlPollJob("seq", data.job_id, (j) => {
+    $("#sq-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.token_count}/${j.total} token` +
+      (j.misses ? ` · ${t("sq.misses")}: ${j.misses}` : "") + (j.log.length ? " · ⚠ " + j.log[j.log.length - 1] : "");
+    if (j.state !== "running") {
+      $("#sq-start").disabled = false; $("#sq-cancel").disabled = true;
+      if (j.token_count >= 2) sqAnalyze({ job_id: j.id });
+    }
+  });
+};
+$("#sq-cancel").onclick = () => tl.seqJob && ssJson(`/api/tools/job/${tl.seqJob}/cancel`, "POST", {});
+
+// Param Miner
+$("#pm-start").onclick = async () => {
+  if (selectedId == null) { $("#pm-state").textContent = t("js.selectFlowFirst"); return; }
+  const { ok, data } = await ssJson("/api/paramminer", "POST", {
+    flow_id: selectedId, params: $("#pm-params").checked, headers: $("#pm-headers").checked,
+    batch: tlNum("#pm-batch", 30), extra_params: $("#pm-extra").value.split(/[\s,]+/).filter(Boolean) });
+  if (!ok) { $("#pm-state").textContent = "⚠ " + (data.detail || ""); return; }
+  tl.pmJob = data.job_id;
+  $("#pm-start").disabled = true; $("#pm-cancel").disabled = false;
+  tlPollJob("pm", data.job_id, (j) => {
+    $("#pm-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.requests} ${t("sc.sent")}` +
+      (j.log.length ? " · " + j.log[j.log.length - 1] : "");
+    const tb = $("#pm-found");
+    tb.innerHTML = "";
+    for (const f of j.found) tb.appendChild(el("tr", {}, el("td", { text: f.name }), el("td", { text: f.point }), el("td", { text: f.evidence })));
+    if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "3", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+    if (j.state !== "running") { $("#pm-start").disabled = false; $("#pm-cancel").disabled = true; issLoad(); }
+  });
+};
+$("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
+
+// Authorization tester
+function azCell(x) {
+  if (!x) return el("td", { text: "—" });
+  return el("td", { class: "az-" + x.verdict, text: `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
+}
+$("#az-start").onclick = async () => {
+  const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim() };
+  if ($("#az-target").value === "flow") {
+    if (selectedId == null) { $("#az-state").textContent = t("js.selectFlowFirst"); return; }
+    body.flow_ids = [selectedId];
+  } else {
+    if (!tg.host) { $("#az-state").textContent = t("tg.pickHost"); return; }
+    body.host = tg.host; body.path_prefix = tg.sel || "/";
+  }
+  const { ok, data } = await ssJson("/api/authz", "POST", body);
+  if (!ok) { $("#az-state").textContent = "⚠ " + (data.detail || ""); return; }
+  tl.azJob = data.job_id;
+  $("#az-start").disabled = true; $("#az-cancel").disabled = false;
+  tlPollJob("az", data.job_id, (j) => {
+    $("#az-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total}` + (j.found.length ? ` · ★ ${j.found.length}` : "");
+    const tb = $("#az-rows");
+    tb.innerHTML = "";
+    for (const r of j.rows) {
+      const tr = el("tr", {}, el("td", { text: String(r.flow_id) }), el("td", { text: `${r.method} ${r.url}` }),
+        el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth));
+      tr.onclick = () => tgOpenFlow(r.flow_id);
+      tb.appendChild(tr);
+    }
+    if (j.state !== "running") { $("#az-start").disabled = false; $("#az-cancel").disabled = true; issLoad(); }
+  });
+};
+$("#az-cancel").onclick = () => tl.azJob && ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {});
+
+// DOM monitor
+async function dmLoad() {
+  const s = await ssJson("/api/dom/settings");
+  if (s.ok) {
+    $("#dm-enabled").checked = s.data.enabled; $("#dm-hosts").value = s.data.hosts.join(" ");
+    $("#dm-canary").value = s.data.canary; $("#dm-csp").checked = s.data.strip_csp; $("#dm-pm").checked = s.data.postmessage;
+  }
+  const { ok, data } = await ssJson("/api/dom/events");
+  if (!ok) return;
+  const tb = $("#dm-events");
+  tb.innerHTML = "";
+  for (const e of data.events) {
+    const tr = el("tr", {}, el("td", { text: e.sink }), el("td", { text: e.source }),
+      el("td", { text: e.value.slice(0, 140), title: e.value }), el("td", { text: e.page.slice(0, 80), title: e.page }));
+    tr.onclick = () => { $("#dm-detail").hidden = false; $("#dm-detail").textContent = `${e.sink}  ←  ${e.source}\n${e.page}\n\n${e.value}\n\n${e.stack}`; };
+    tb.appendChild(tr);
+  }
+  if (!data.events.length) tb.appendChild(el("tr", {}, el("td", { colspan: "4", class: "empty", text: t("dm.none") })));
+}
+$("#dm-save").onclick = async () => {
+  const { ok, data } = await ssJson("/api/dom/settings", "POST", { enabled: $("#dm-enabled").checked, hosts: $("#dm-hosts").value,
+    canary: $("#dm-canary").value, strip_csp: $("#dm-csp").checked, postmessage: $("#dm-pm").checked });
+  ssMsg("#dm-state", ok, data);
+};
+$("#dm-refresh").onclick = dmLoad;
+$("#dm-clear").onclick = async () => { await ssJson("/api/dom/events", "DELETE"); dmLoad(); };
+document.querySelector('.tab[data-pane="tools"]').addEventListener("click", dmLoad);

@@ -505,3 +505,18 @@ main::after { bottom: 2px; left: 2px; border-right: none; border-top: none; }
 .sev-low { color: #e8c25a; }
 .sev-info { color: var(--muted); }
 tr.is-fp td { opacity: .45; text-decoration: line-through; }
+
+/* Tools tab */
+#pane-tools > * { flex-shrink: 0; }
+.sq-verdict { font-family: var(--hud); font-size: 16px; margin: 6px 0 2px; text-transform: uppercase; letter-spacing: .08em; }
+.sq-verdict.v-excellent, .sq-verdict.v-reasonable { color: var(--ok); }
+.sq-verdict.v-poor { color: var(--warn); }
+.sq-verdict.v-extremely { color: var(--err); }
+.sq-notes { margin: 4px 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
+.sq-bars { display: flex; align-items: flex-end; gap: 1px; height: 90px; border-bottom: 1px solid var(--border); overflow-x: auto; }
+.sq-bars div { flex: 0 0 8px; background: var(--accent); opacity: .85; }
+.az-bypassed { color: var(--err); font-weight: 600; }
+.az-enforced { color: var(--ok); }
+.az-unknown { color: var(--warn); }
+#dm-events tr, #az-rows tr { cursor: pointer; }
+#dm-events tr:hover, #az-rows tr:hover { background: var(--sel); }

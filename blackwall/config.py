@@ -73,7 +73,7 @@ def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
     # local imports: these modules have no config dependency
-    from blackwall import intercept, matchreplace, session
+    from blackwall import dommon, intercept, matchreplace, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
@@ -82,6 +82,7 @@ def _normalize(data: dict) -> dict:
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
         "session": session.normalize_settings(data.get("session")),
         "scanner": {"passive": bool((data.get("scanner") or {}).get("passive", True))},
+        "dom_monitor": dommon.normalize_settings(data.get("dom_monitor")),
     }
 
 

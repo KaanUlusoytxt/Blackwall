@@ -1,0 +1,204 @@
+"""DOM XSS monitor (like DOM Invader, without a browser extension).
+
+When enabled for a host, the proxy injects a small script at the top of every
+HTML response. The script wraps DOM XSS sinks (innerHTML/outerHTML, document.write,
+insertAdjacentHTML, eval, setTimeout/setInterval with strings, Function, script/
+iframe/anchor src/href, setAttribute of on*/src/href, jQuery html/append/... and
+$(html)) and reports a call when the value contains the canary or a piece of a
+DOM source (location.search / hash, window.name, document.referrer). postMessage
+traffic is reported too. Reports go to ``<page scheme>://blackwall.invalid/__dom``
+via ``navigator.sendBeacon``; the proxy answers that host itself and stores the
+event, so nothing leaves the machine. The page's CSP is removed on injected
+responses (optional) so the inline script can run.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Optional
+
+REPORT_HOST = "blackwall.invalid"
+REPORT_PATH = "/__dom"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dom_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    page       TEXT NOT NULL,
+    host       TEXT,
+    sink       TEXT NOT NULL,
+    source     TEXT,
+    value      TEXT,
+    stack      TEXT,
+    UNIQUE (page, sink, value)
+);
+"""
+
+
+def normalize_settings(data) -> dict:
+    data = data if isinstance(data, dict) else {}
+    hosts = data.get("hosts") or []
+    if isinstance(hosts, str):
+        hosts = hosts.replace(",", " ").split()
+    return {
+        "enabled": bool(data.get("enabled", False)),
+        "hosts": [h.strip().lower() for h in hosts if str(h).strip()],
+        "canary": str(data.get("canary") or "bwdom").strip()[:40] or "bwdom",
+        "strip_csp": bool(data.get("strip_csp", True)),
+        "postmessage": bool(data.get("postmessage", True)),
+    }
+
+
+SCRIPT = r"""
+(function(){
+if (window.__bwdom) return; window.__bwdom = 1;
+var CANARY = %CANARY%, PM = %PM%;
+var EP = location.protocol + "//blackwall.invalid/__dom";
+var seen = {};
+function srcs(){
+  var s = {search: location.search, hash: location.hash, name: window.name || "", referrer: document.referrer || ""};
+  for (var k in s) { try { s[k] = decodeURIComponent(s[k]); } catch(e) {} }
+  return s;
+}
+function hit(v){
+  if (v == null) return null;
+  v = String(v);
+  if (v.length < 3) return null;
+  if (CANARY && v.indexOf(CANARY) !== -1) return "canary";
+  var s = srcs();
+  for (var k in s) {
+    if (!s[k]) continue;
+    var parts = s[k].split(/[?&#=\/;]/);
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i].length >= 5 && v.indexOf(parts[i]) !== -1) return "location." + k;
+    }
+  }
+  return null;
+}
+function send(sink, v, src){
+  v = String(v);
+  var key = sink + "|" + v.slice(0, 300);
+  if (seen[key]) return; seen[key] = 1;
+  var st = ""; try { st = (new Error()).stack.split("\n").slice(3, 9).join("\n"); } catch(e) {}
+  var ev = JSON.stringify({page: location.href, sink: sink, source: src, value: v.slice(0, 3000), stack: st});
+  try { navigator.sendBeacon(EP, ev); } catch(e) {}
+}
+function chk(sink, v){ var s = hit(v); if (s) send(sink, v, s); }
+function prop(proto, name, sink){
+  try {
+    var d = Object.getOwnPropertyDescriptor(proto, name);
+    if (!d || !d.set) return;
+    Object.defineProperty(proto, name, {configurable: true, enumerable: d.enumerable, get: d.get,
+      set: function(v){ chk(sink, v); return d.set.call(this, v); }});
+  } catch(e) {}
+}
+function fn(obj, name, sink, idx){
+  try {
+    var o = obj[name]; if (typeof o !== "function") return;
+    obj[name] = function(){ chk(sink, arguments[idx || 0]); return o.apply(this, arguments); };
+  } catch(e) {}
+}
+prop(Element.prototype, "innerHTML", "innerHTML");
+prop(Element.prototype, "outerHTML", "outerHTML");
+prop(HTMLScriptElement.prototype, "src", "script.src");
+prop(HTMLScriptElement.prototype, "text", "script.text");
+prop(HTMLIFrameElement.prototype, "src", "iframe.src");
+prop(HTMLIFrameElement.prototype, "srcdoc", "iframe.srcdoc");
+prop(HTMLAnchorElement.prototype, "href", "a.href");
+prop(HTMLFormElement.prototype, "action", "form.action");
+fn(document, "write", "document.write"); fn(document, "writeln", "document.writeln");
+fn(Element.prototype, "insertAdjacentHTML", "insertAdjacentHTML", 1);
+try {
+  var sa = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(n, v){
+    var l = String(n).toLowerCase();
+    if (l.indexOf("on") === 0 || l === "src" || l === "href" || l === "srcdoc" || l === "action") chk("setAttribute(" + l + ")", v);
+    return sa.apply(this, arguments);
+  };
+} catch(e) {}
+try { var ev0 = window.eval; window.eval = function(x){ chk("eval", x); return ev0(x); }; } catch(e) {}
+["setTimeout", "setInterval"].forEach(function(n){
+  try { var o = window[n]; window[n] = function(h){ if (typeof h === "string") chk(n + "(string)", h); return o.apply(this, arguments); }; } catch(e) {}
+});
+try {
+  var F = window.Function;
+  var W = function(){ chk("Function", Array.prototype.join.call(arguments, ",")); return F.apply(this, arguments); };
+  W.prototype = F.prototype; window.Function = W;
+} catch(e) {}
+if (PM) window.addEventListener("message", function(e){
+  var d = typeof e.data === "string" ? e.data : (function(){ try { return JSON.stringify(e.data); } catch(x) { return String(e.data); } })();
+  send("postMessage", d, "message from " + e.origin);
+}, true);
+var jq = setInterval(function(){
+  var $ = window.jQuery; if (!$ || $.__bw) return; $.__bw = 1;
+  ["html", "append", "prepend", "after", "before", "replaceWith", "wrap"].forEach(function(m){
+    var o = $.fn[m]; if (typeof o !== "function") return;
+    $.fn[m] = function(v){ if (typeof v === "string") chk("jQuery." + m, v); return o.apply(this, arguments); };
+  });
+  var ph = $.parseHTML;   // $(html) builds its nodes through jQuery.parseHTML
+  if (typeof ph === "function") $.parseHTML = function(d){ if (typeof d === "string") chk("jQuery(html)", d); return ph.apply(this, arguments); };
+}, 200);
+setTimeout(function(){ clearInterval(jq); }, 15000);
+})();
+"""
+
+
+def host_enabled(settings: dict, host: str) -> bool:
+    if not settings.get("enabled"):
+        return False
+    hosts = settings.get("hosts") or []
+    if not hosts:
+        return True
+    host = (host or "").lower()
+    return any(p == host or (p.startswith("*.") and (host == p[2:] or host.endswith(p[1:]))) for p in hosts)
+
+
+def script(settings: dict) -> str:
+    return SCRIPT.replace("%CANARY%", json.dumps(settings.get("canary") or "")) \
+                 .replace("%PM%", "true" if settings.get("postmessage", True) else "false")
+
+
+def inject(html: str, settings: dict) -> str:
+    tag = "<script>" + script(settings) + "</script>"
+    low = html[:5000].lower()
+    i = low.find("<head")
+    if i != -1:
+        j = html.find(">", i)
+        if j != -1:
+            return html[: j + 1] + tag + html[j + 1:]
+    i = low.find("<html")
+    if i != -1:
+        j = html.find(">", i)
+        if j != -1:
+            return html[: j + 1] + tag + html[j + 1:]
+    return tag + html
+
+
+def init(conn) -> None:
+    conn.executescript(SCHEMA)
+
+
+def store(conn, raw: bytes) -> None:
+    from urllib.parse import urlsplit
+    try:
+        ev = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return
+    if not isinstance(ev, dict) or not ev.get("sink"):
+        return
+    page = str(ev.get("page") or "")[:2000]
+    init(conn)
+    conn.execute("INSERT OR IGNORE INTO dom_events (created_at, page, host, sink, source, value, stack)"
+                 " VALUES (?,?,?,?,?,?,?)",
+                 (time.time(), page, urlsplit(page).hostname or "", str(ev["sink"])[:100],
+                  str(ev.get("source") or "")[:200], str(ev.get("value") or "")[:3000],
+                  str(ev.get("stack") or "")[:2000]))
+
+
+def list_events(conn, host: Optional[str] = None, limit: int = 500) -> list[dict]:
+    init(conn)
+    if host:
+        rows = conn.execute("SELECT * FROM dom_events WHERE host=? ORDER BY id DESC LIMIT ?", (host, limit))
+    else:
+        rows = conn.execute("SELECT * FROM dom_events ORDER BY id DESC LIMIT ?", (limit,))
+    return [dict(r) for r in rows]

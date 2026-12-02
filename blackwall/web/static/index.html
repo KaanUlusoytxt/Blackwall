@@ -75,6 +75,7 @@
         <button class="tab" data-pane="websocket">WebSocket</button>
         <button class="tab" data-pane="oast">OAST</button>
         <button class="tab" data-pane="comparer">Comparer</button>
+        <button class="tab" data-pane="tools" data-i18n="tab.tools">Araçlar</button>
         <button class="tab" data-pane="decoder">Decoder</button>
         <button class="tab" data-pane="jwt">JWT</button>
         <button class="tab" data-pane="scope">Scope</button>
@@ -566,6 +567,84 @@
           <pre id="cmp-out-a" class="cmp-out"></pre>
           <pre id="cmp-out-b" class="cmp-out"></pre>
         </div>
+      </div>
+
+      <!-- Tools: Sequencer, Param Miner, authorization tester, DOM monitor -->
+      <div class="pane" id="pane-tools">
+        <p class="hint" data-i18n="tl.hint">Sequencer, Param Miner ve yetki testi History'de seçili isteği kullanır (yetki testi Target'ta seçili yolu da kullanabilir).</p>
+
+        <details class="ss-sec" open>
+          <summary>Sequencer</summary>
+          <div class="ss-row">
+            <span class="hint" data-i18n="sq.from">token kaynağı:</span>
+            <select id="sq-mode"><option value="cookie">Set-Cookie</option><option value="header">header</option><option value="regex">regex</option></select>
+            <input id="sq-spec" type="text" data-i18n-ph="sq.specPh" placeholder="cookie adı / header adı / regex (grup 1)" />
+            <span class="hint" data-i18n="pt.count">adet</span><input id="sq-count" class="ss-narrow" type="text" value="500" />
+            <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="sq-conc" class="ss-narrow" type="text" value="5" />
+            <button id="sq-start" data-i18n="sq.capture">Seçili istekten topla</button>
+            <button id="sq-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+            <span id="sq-state" class="hint"></span>
+          </div>
+          <textarea id="sq-tokens" rows="3" spellcheck="false" data-i18n-ph="sq.pastePh" placeholder="ya da token'ları yapıştırın (her satır bir)"></textarea>
+          <div class="rep-row"><button id="sq-analyze" data-i18n="sq.analyze">Analiz et</button></div>
+          <div id="sq-result" hidden>
+            <div class="sq-verdict" id="sq-verdict"></div>
+            <div class="hint" id="sq-summary"></div>
+            <ul id="sq-notes" class="sq-notes"></ul>
+            <label class="lbl" data-i18n="sq.positions">Karakter konumu başına entropi (bit)</label>
+            <div id="sq-bars" class="sq-bars"></div>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary>Param Miner</summary>
+          <div class="ss-row">
+            <label class="inline"><input type="checkbox" id="pm-params" checked /> <span data-i18n="pm.params">parametreler</span></label>
+            <label class="inline"><input type="checkbox" id="pm-headers" checked /> <span data-i18n="pm.headers">header'lar</span></label>
+            <span class="hint" data-i18n="pm.batch">grup</span><input id="pm-batch" class="ss-narrow" type="text" value="30" />
+            <input id="pm-extra" type="text" data-i18n-ph="pm.extraPh" placeholder="ek parametre adları (boşlukla)" />
+            <button id="pm-start" data-i18n="pm.start">Seçili istekte ara</button>
+            <button id="pm-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+            <span id="pm-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th data-i18n="is.name">bulgu</th><th data-i18n="sc.points">nokta</th><th data-i18n="is.evidence">kanıt</th></tr></thead><tbody id="pm-found"></tbody></table>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="az.title">Yetki testi (Autorize benzeri)</summary>
+          <p class="hint" data-i18n="az.hint">Yetkili kullanıcıyla yapılmış istekler, düşük yetkili kullanıcının header'larıyla ve kimlik bilgisi olmadan tekrarlanır; yanıtlar karşılaştırılır.</p>
+          <textarea id="az-low" rows="2" spellcheck="false" data-i18n-ph="az.lowPh" placeholder="düşük yetkili kullanıcı header'ları, örn. Cookie: session=..."></textarea>
+          <div class="ss-row">
+            <label class="inline"><input type="checkbox" id="az-unauth" checked /> <span data-i18n="az.unauth">kimliksiz de dene</span></label>
+            <span class="hint" data-i18n="az.enforce">engellendi regex'i</span><input id="az-rx" type="text" placeholder="(?i)unauthori[sz]ed|access denied|please log in" />
+            <select id="az-target">
+              <option value="flow" data-i18n="az.tFlow">History'de seçili istek</option>
+              <option value="path" data-i18n="az.tPath">Target'ta seçili host/yol</option>
+            </select>
+            <button id="az-start" data-i18n="az.start">Test et</button>
+            <button id="az-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+            <span id="az-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th>#</th><th>url</th><th data-i18n="az.orig">orijinal</th><th data-i18n="az.low">düşük yetki</th><th data-i18n="az.none">kimliksiz</th></tr></thead><tbody id="az-rows"></tbody></table>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary data-i18n="dm.title">DOM XSS izleyici</summary>
+          <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle açın (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir.</p>
+          <div class="ss-row">
+            <label class="inline"><input type="checkbox" id="dm-enabled" /> <span data-i18n="dm.enabled">açık</span></label>
+            <input id="dm-hosts" type="text" data-i18n-ph="dm.hostsPh" placeholder="host'lar (boş = hepsi)" />
+            <span class="hint" data-i18n="dm.canary">kanarya</span><input id="dm-canary" class="ss-narrow" type="text" />
+            <label class="inline"><input type="checkbox" id="dm-csp" /> <span data-i18n="dm.csp">CSP'yi kaldır</span></label>
+            <label class="inline"><input type="checkbox" id="dm-pm" /> postMessage</label>
+            <button id="dm-save" class="mini" data-i18n="ss.save">Kaydet</button>
+            <button id="dm-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
+            <button id="dm-clear" class="mini danger" data-i18n="ss.clear">temizle</button>
+            <span id="dm-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th>sink</th><th data-i18n="dm.source">kaynak</th><th data-i18n="ss.value">değer</th><th data-i18n="dm.page">sayfa</th></tr></thead><tbody id="dm-events"></tbody></table>
+          <pre id="dm-detail" class="raw" hidden></pre>
+        </details>
       </div>
 
       <div class="pane" id="pane-decoder">
