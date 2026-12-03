@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **222** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **1** · ❓ needs checking: **11** · solved: **0**
+**279 labs** — ✅ ready: **223** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **11** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -19,7 +19,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G2 | **Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst. | 0 | 13 ✓ |
 | G3 | **Closed (Faz 13):** Raw HTTP/2 (malformed) decodes `\r\n`/`\xHH` escapes in header names and values, and pseudo-header lines (`:path: ...`) override the request line — request tunnelling. | 0 | 13 ✓ |
 | G4 | **Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and can send request 2 only after response 1 on the same connection — pause-based desync. | 0 | 13 ✓ |
-| G5 | Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a cookie or parameter), as Burp's scanner unpacks. | 1 | 13 |
+| G5 | **Closed (Faz 13):** the scanner unpacks nested data in parameter and cookie values (URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload. | 0 | 13 ✓ |
 | G6 | No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted. | 4 | 13 |
 | G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
 | G8 | No JWT HMAC secret brute force; needs hashcat or similar. | 1 | 13 |
@@ -57,7 +57,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [oauth](#oauth) | 6 | 6 | 0 | 0 | 0 |
 | [file-upload](#file-upload) | 7 | 6 | 1 | 0 | 0 |
 | [jwt](#jwt) | 8 | 7 | 1 | 0 | 0 |
-| [essential-skills](#essential-skills) | 2 | 1 | 0 | 1 | 0 |
+| [essential-skills](#essential-skills) | 2 | 2 | 0 | 0 | 0 |
 | [prototype-pollution](#prototype-pollution) | 10 | 5 | 5 | 0 | 0 |
 | [graphql](#graphql) | 5 | 5 | 0 | 0 | 0 |
 | [race-conditions](#race-conditions) | 6 | 6 | 0 | 0 | 0 |
@@ -415,7 +415,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
 | Practitioner | Discovering vulnerabilities quickly with targeted scanning | ✅ | Active scanner (XInclude) |  |  |
-| Practitioner | Scanning non-standard data structures | ❌ | Active scanner | G5 |  |
+| Practitioner | Scanning non-standard data structures | ✅ | Active scanner (nested insertion points), OAST |  |  |
 
 ### prototype-pollution
 

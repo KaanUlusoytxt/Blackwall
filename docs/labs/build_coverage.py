@@ -30,8 +30,8 @@ GAPS = OrderedDict([
             "and values, and pseudo-header lines (`:path: ...`) override the request line — request tunnelling.", "13 ✓")),
     ("G4", ("**Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and "
             "can send request 2 only after response 1 on the same connection — pause-based desync.", "13 ✓")),
-    ("G5", ("Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a "
-            "cookie or parameter), as Burp's scanner unpacks.", "13")),
+    ("G5", ("**Closed (Faz 13):** the scanner unpacks nested data in parameter and cookie values "
+            "(URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload.", "13 ✓")),
     ("G6", ("No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted.", "13")),
     ("G7", ("No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server.", "16")),
     ("G8", ("No JWT HMAC secret brute force; needs hashcat or similar.", "13")),
@@ -63,7 +63,7 @@ RULES = [
     (None, r"polyglot web shell", WORK, "Proxy upload + Intercept", ["G10"]),
     (None, r"weak signing key", WORK, "JWT tab", ["G8", "EXT"]),
     (None, r"Offline password cracking", WORK, "Repeater, OAST", ["EXT"]),
-    (None, r"Scanning non-standard data structures", MISSING, "Active scanner", ["G5"]),
+    (None, r"Scanning non-standard data structures", OK, "Active scanner (nested insertion points), OAST", []),
     (None, r"targeted scanning", OK, "Active scanner (XInclude)", []),
     (None, r"Limit overrun race conditions", OK, "Race (single-packet)", []),
     (None, r"Bypassing rate limits via race conditions", OK, "Race (payload list)", []),

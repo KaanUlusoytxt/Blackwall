@@ -2,7 +2,9 @@
 point of a request and reports confirmed behaviour as issues.
 
 Insertion points: query parameters, body parameters (urlencoded, JSON top level,
-multipart), cookies, the Referer / User-Agent headers and the last path segment.
+multipart), cookies, the Referer / User-Agent headers and the last path segment —
+plus *nested* data inside parameter/cookie values (URL-encoded, base64, JSON,
+':' or '|' separated parts, up to three layers deep), re-encoded around the payload.
 
 Checks (each stops at the first confirmed finding for that insertion point):
   * SQL injection — error-based, boolean-based (two independent true/false pairs
@@ -26,6 +28,8 @@ and linked from the issue.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import difflib
 import json
 import random
@@ -34,7 +38,7 @@ import string
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -90,7 +94,7 @@ passive.CATALOG.update({
 })
 
 CHECKS = ("sqli", "xss", "ssti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf")
-IP_KINDS = ("query", "body", "cookie", "header", "path")
+IP_KINDS = ("query", "body", "cookie", "header", "path", "nested")
 URLISH_NAMES = re.compile(r"(?i)(url|uri|link|href|src|dest|redirect|redir|next|return|goto|target|feed|host|"
                           r"site|domain|callback|webhook|image|img|path|file|stockapi|api)")
 FILEISH_NAMES = re.compile(r"(?i)(file|filename|path|doc|document|page|template|include|img|image|name|folder|dir|load)")
@@ -121,10 +125,117 @@ class InsertionPoint:
     name: str
     value: str
     index: int = 0      # position among same-kind points
+    # Nested data inside the value (outermost first): ("url",), ("b64", urlsafe, padded),
+    # ("json", key), ("split", sep, i). `value` is then the innermost piece and
+    # `outer` the whole value of the parameter/cookie it lives in.
+    layers: tuple = ()
+    outer: str = ""
 
     @property
     def label(self) -> str:
-        return f"{self.kind}:{self.name}"
+        if not self.layers:
+            return f"{self.kind}:{self.name}"
+        return f"{self.kind}:{self.name} [{' → '.join(_layer_label(l) for l in self.layers)}]"
+
+
+# -- nested data (Burp: "scan nested insertion points") ---------------------------------
+NESTED_MAX_DEPTH = 3
+NESTED_MAX_POINTS = 12          # per parameter
+_B64 = re.compile(r"^[A-Za-z0-9+/_-]{8,}={0,2}$")
+
+
+def _layer_label(layer: tuple) -> str:
+    if layer[0] == "split":
+        return f"split {layer[1]!r} #{layer[2]}"
+    if layer[0] == "json":
+        return f"json {layer[1]}"
+    return layer[0]
+
+
+def _b64_decode(v: str) -> Optional[tuple[str, bool, bool]]:
+    """Decoded text if ``v`` looks like base64 of readable text: (text, urlsafe, padded)."""
+    if not _B64.match(v) or v.isdigit() or v.isalpha():
+        return None
+    urlsafe = "-" in v or "_" in v
+    try:
+        raw = (base64.urlsafe_b64decode if urlsafe else base64.b64decode)(v + "=" * (-len(v) % 4))
+        text = raw.decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    if not text or any(ord(ch) < 0x20 and ch not in "\t\r\n" for ch in text):
+        return None
+    return text, urlsafe, v.endswith("=")
+
+
+def _nested(value: str, layers: tuple, depth: int, out: list[tuple[tuple, str]]) -> None:
+    """Collect (layers, piece) for every piece of nested data inside ``value``."""
+    if depth >= NESTED_MAX_DEPTH or len(value) > 4000 or len(out) >= NESTED_MAX_POINTS:
+        return
+    if re.search(r"%[0-9A-Fa-f]{2}", value):
+        dec = unquote(value)
+        if dec != value:
+            _nested(dec, layers + (("url",),), depth + 1, out)
+            return
+    s = value.strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool):
+                    out.append((layers + (("json", k),), str(v)))
+                    if isinstance(v, str):
+                        _nested(v, layers + (("json", k),), depth + 1, out)
+            return
+    b = _b64_decode(value)
+    if b:
+        text, urlsafe, padded = b
+        lay = layers + (("b64", urlsafe, padded),)
+        out.append((lay, text))
+        _nested(text, lay, depth + 1, out)
+        return
+    if "://" not in value:
+        for sep in (":", "|"):
+            parts = value.split(sep)
+            if 1 < len(parts) <= 8 and all(parts):
+                for i, part in enumerate(parts):
+                    out.append((layers + (("split", sep, i),), part))
+                    _nested(part, layers + (("split", sep, i),), depth + 1, out)
+                return
+
+
+def _wrap(outer: str, layers: tuple, payload: str) -> str:
+    """Put ``payload`` at the innermost layer of ``outer`` and re-encode outwards."""
+    if not layers:
+        return payload
+    step, rest = layers[0], layers[1:]
+    if step[0] == "url":
+        return quote(_wrap(unquote(outer), rest, payload), safe="")
+    if step[0] == "b64":
+        _, urlsafe, padded = step
+        text = _b64_decode(outer)[0]
+        enc = (base64.urlsafe_b64encode if urlsafe else base64.b64encode)(
+            _wrap(text, rest, payload).encode("utf-8")).decode("ascii")
+        return enc if padded else enc.rstrip("=")
+    if step[0] == "json":
+        obj = json.loads(outer)
+        compact = ", " not in outer and ": " not in outer
+        obj[step[1]] = _wrap(str(obj[step[1]]), rest, payload)
+        return json.dumps(obj, separators=(",", ":") if compact else (", ", ": "))
+    if step[0] == "split":
+        parts = outer.split(step[1])
+        parts[step[2]] = _wrap(parts[step[2]], rest, payload)
+        return step[1].join(parts)
+    raise ValueError(f"unknown layer {step!r}")
+
+
+def nested_points(ip: "InsertionPoint") -> list["InsertionPoint"]:
+    found: list[tuple[tuple, str]] = []
+    _nested(ip.value, (), 0, found)
+    return [InsertionPoint(ip.kind, ip.name, piece, ip.index, layers=lay, outer=ip.value)
+            for lay, piece in found[:NESTED_MAX_POINTS]]
 
 
 def _enc(s: str) -> str:
@@ -178,11 +289,18 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS) -> list[Inse
         seg = sp.path.rsplit("/", 1)[-1]
         if seg:
             out.append(InsertionPoint("path", "(last segment)", seg))
+    if "nested" in kinds:
+        out += [n for ip in list(out) if ip.kind in ("query", "body", "json", "cookie", "multipart")
+                for n in nested_points(ip)]
     return out
 
 
 def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tuple[str, list, bytes]:
     """Request with ``ip`` set to ``value`` (URL-encoded unless ``raw``)."""
+    if ip.layers:
+        # Nested point: rebuild the whole parameter value around the payload.
+        value = _wrap(ip.outer, ip.layers, value)
+        ip = InsertionPoint(ip.kind, ip.name, ip.outer, ip.index)
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")

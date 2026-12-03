@@ -2720,6 +2720,7 @@ function scSettings() {
   return {
     checks: [...document.querySelectorAll(".sc-chk:checked")].map((x) => x.value),
     insertion_points: [...document.querySelectorAll(".sc-ip:checked")].map((x) => x.value),
+    ip_kinds: [...document.querySelectorAll(".sc-ip")].map((x) => x.value),
     concurrency: num("#sc-conc", 4), delay_ms: num("#sc-delay", 0),
     time_checks: $("#sc-time").checked, sleep_s: num("#sc-sleep", 5), oast_wait: num("#sc-oast", 20),
   };
@@ -2730,14 +2731,20 @@ function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings
   try { s = JSON.parse(localStorage.getItem(SC_KEY) || "null"); } catch {}
   if (!s) return;
   document.querySelectorAll(".sc-chk").forEach((x) => { x.checked = s.checks.includes(x.value); });
-  document.querySelectorAll(".sc-ip").forEach((x) => { x.checked = s.insertion_points.includes(x.value); });
+  // Settings saved before a kind existed keep that kind on (its default).
+  const known = s.ip_kinds || ["query", "body", "cookie", "header", "path"];
+  document.querySelectorAll(".sc-ip").forEach((x) => {
+    x.checked = known.includes(x.value) ? s.insertion_points.includes(x.value) : x.checked;
+  });
   $("#sc-conc").value = s.concurrency; $("#sc-delay").value = s.delay_ms; $("#sc-time").checked = s.time_checks;
   $("#sc-sleep").value = s.sleep_s; $("#sc-oast").value = s.oast_wait;
 })();
 document.querySelectorAll("#sc-sec input").forEach((x) => x.addEventListener("change", scSave));
 
 async function scStart(target) {
-  const { ok, data } = await ssJson("/api/scan", "POST", Object.assign(scSettings(), target));
+  const settings = scSettings();
+  delete settings.ip_kinds;   // UI bookkeeping only
+  const { ok, data } = await ssJson("/api/scan", "POST", Object.assign(settings, target));
   if (!ok) { alert(t("sc.startFailed") + (data.detail || "")); return; }
   const tab = document.querySelector('.tab[data-pane="issues"]');
   if (tab) tab.click();
