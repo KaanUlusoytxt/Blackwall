@@ -33,6 +33,7 @@ venv/
 blackwall_token
 
 # Saved Blackwall projects
-projects/
+/projects/
 *.bwproj
-exports/
+/exports/
+/plugins/

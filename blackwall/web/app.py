@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, netcfg, project
+from blackwall import dommon, netcfg, plugins, project
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -59,6 +59,7 @@ _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split("
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    security.init_token()   # write blackwall_token now, so local clients (MCP) can authenticate
     conn = db.connect()
     try:
         target.init(conn)
@@ -67,6 +68,14 @@ def _startup() -> None:
         conn.close()
     app.state.passive_task = asyncio.create_task(_passive_loop())  # keep a reference
     netcfg.apply_env(config.load()["network"])
+
+    def _plugin_sink(pid, level, msg):
+        c = db.connect()
+        try:
+            db.plugin_log(c, "web", pid, level, msg)
+        finally:
+            c.close()
+    plugins.set_sink(_plugin_sink, "web")
 
 
 def _passive_batch() -> int:
@@ -144,6 +153,7 @@ _ERR_EN = {
     "Geçersiz URL": "Invalid URL",
     "Bulgu bulunamadı": "Issue not found",
     "Proje bulunamadı": "Project not found",
+    "Eklenti bulunamadı": "Plugin not found",
     "kind report | har | json | issues olmalı": "kind must be report | har | json | issues",
     "Dosya çok büyük": "File too large",
     "Geçersiz HAR (JSON değil)": "Invalid HAR (not JSON)",
@@ -166,6 +176,7 @@ _ERR_EN_PREFIX = {
     "Geçersiz kural: ": "Invalid rule: ",
     "Geçersiz makro: ": "Invalid macro: ",
     "Geçersiz regex: ": "Invalid regex: ",
+    "Eklenti hatası: ": "Plugin error: ",
     "Bilinmeyen seçenek: ": "Unknown option: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
@@ -1562,6 +1573,91 @@ def api_network_set(body: dict):
 
 
 # ---------------------------------------------------------------------------
+# Plugins
+# ---------------------------------------------------------------------------
+@app.get("/api/plugins")
+def api_plugins():
+    files = plugins.discover()
+    loaded = []
+    for p in plugins.current():
+        loaded.append({"id": p.id, "name": p.name, "file": getattr(p, "_file", ""),
+                       "fields": [{"name": f.name, "label": f.label or f.name, "type": f.type, "default": f.default}
+                                  for f in (p.fields or [])],
+                       "hooks": [h for h in plugins.HOOKS if plugins._implements(p, h)]})
+    for f in files:
+        f["load_error"] = plugins._state["errors"].get(f["file"])
+    return {"dir": str(plugins.PLUGIN_DIR), "files": files, "loaded": loaded,
+            "examples": sorted(x.stem for x in plugins.EXAMPLES_DIR.glob("*.py"))}
+
+
+class PluginToggle(BaseModel):
+    file: str
+    enabled: bool
+
+
+@app.post("/api/plugins/enable")
+def api_plugins_enable(body: PluginToggle):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", body.file) or not (plugins.PLUGIN_DIR / f"{body.file}.py").exists():
+        raise HTTPException(404, "Eklenti bulunamadı")
+    data = dict(config.load())
+    en = set(data["plugins"]["enabled"])
+    (en.add if body.enabled else en.discard)(body.file)
+    data["plugins"] = {"enabled": sorted(en)}
+    config.save(data)
+    plugins._state["checked"] = 0.0     # reload now
+    plugins.current()
+    return {"enabled": sorted(en), "error": plugins._state["errors"].get(body.file)}
+
+
+@app.post("/api/plugins/install-examples")
+def api_plugins_examples():
+    return {"copied": plugins.install_examples()}
+
+
+class PluginRun(BaseModel):
+    params: dict = Field(default_factory=dict)
+
+
+@app.post("/api/plugins/{plugin_id}/run")
+async def api_plugin_run(plugin_id: str, body: PluginRun):
+    p = plugins.find(plugin_id)
+    if p is None:
+        raise HTTPException(404, "Eklenti bulunamadı")
+    try:
+        out = await asyncio.to_thread(p.run, body.params)
+    except Exception as exc:  # noqa: BLE001
+        plugins._fail(p, "run", exc)
+        raise HTTPException(400, f"Eklenti hatası: {type(exc).__name__}: {exc}")
+    finally:
+        plugins._flush_logs(p)
+    try:
+        json.dumps(out)
+    except (TypeError, ValueError):
+        out = str(out)
+    return {"result": out}
+
+
+@app.get("/api/plugins/log")
+def api_plugins_log(limit: int = Query(200, ge=1, le=1000)):
+    conn = db.connect()
+    try:
+        rows = conn.execute("SELECT * FROM plugin_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return {"log": [dict(r) for r in rows]}
+
+
+@app.delete("/api/plugins/log")
+def api_plugins_log_clear():
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM plugin_log")
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
 # Comparer
 # ---------------------------------------------------------------------------
 class CompareIn(BaseModel):
@@ -2491,7 +2587,7 @@ async def api_race_run(reqdata: RaceRequest):
     url = tools.resolve_url(scheme, host, port, path)
     with httpx.Client() as client:
         req, _ = httpsend.build_request(
-            client, method=method, url=url, headers=headers, body=body
+            client, method=method, url=url, headers=headers, body=body, tool="race"
         )
     payload = httpsend.request_wire_bytes(req)
     if not payload:

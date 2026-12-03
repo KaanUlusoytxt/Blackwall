@@ -325,7 +325,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0) -
                     jar.update(cookies)
                     headers = merge_cookies(headers, list(jar.items()))
                     req, _ = httpsend.build_request(client, method=method, url=url,
-                                                    headers=headers, body=body)
+                                                    headers=headers, body=body, tool="macro")
                     resp = client.send(req, follow_redirects=step["follow_redirects"])
                     for r in list(resp.history) + [resp]:
                         sc = r.headers.get_list("set-cookie")
@@ -435,6 +435,19 @@ def _observe(resp: httpx.Response, cfg: dict) -> None:
         conn.close()
 
 
+def _plugin_response(tool: str, req: httpx.Request, resp: httpx.Response) -> None:
+    """on_response for tools: observe-only (the tool keeps the real response)."""
+    from blackwall import plugins
+    from blackwall.plugin_api import Request, Response
+    if not plugins.has("on_response"):
+        return
+    plugins.run_response(
+        tool,
+        Request(req.method, str(req.url), [[k.decode("latin-1"), v.decode("latin-1")] for k, v in req.headers.raw],
+                req.content or b""),
+        Response(resp.status_code, resp.reason_phrase, [[k, v] for k, v in resp.headers.multi_items()], resp.content))
+
+
 def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
               headers: list[tuple[str, str]], body: Optional[bytes],
               follow_redirects: bool, verify_tls: bool = False):
@@ -449,9 +462,12 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     results = _run_rule_macros(always, notes, verify_tls) if always else []
     for attempt in (0, 1):
         u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [])
-        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b)
+        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
+        if req.extensions.get("bw_plugins_changed") and attempt == 0:
+            notes.append("plugins: request modified")
         resp = client.send(req, follow_redirects=follow_redirects)
         _observe(resp, cfg)
+        _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
@@ -471,10 +487,13 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     rules = active_rules(cfg, tool, host)
     notes: list[str] = []
     if not rules and tool not in cfg["session"]["cookie_jar"]["tools"]:
-        req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body)
+        req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
+        if req.extensions.get("bw_plugins_changed"):
+            notes.append("plugins: request modified")
         resp = await client.send(req, follow_redirects=follow_redirects)
         if cfg["session"]["cookie_jar"]["enabled"]:
             await asyncio.to_thread(_observe, resp, cfg)
+        _plugin_response(tool, req, resp)
         return resp, req, sent_raw, notes
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
@@ -482,9 +501,12 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     for attempt in (0, 1):
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
                                           notes if attempt == 0 else [])
-        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b)
+        req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
+        if req.extensions.get("bw_plugins_changed") and attempt == 0:
+            notes.append("plugins: request modified")
         resp = await client.send(req, follow_redirects=follow_redirects)
         await asyncio.to_thread(_observe, resp, cfg)
+        _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")

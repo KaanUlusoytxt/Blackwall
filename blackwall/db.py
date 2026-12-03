@@ -113,6 +113,16 @@ CREATE TABLE IF NOT EXISTS cookie_jar (
     UNIQUE (domain, path, name)
 );
 
+-- Plugin messages from both processes (load errors, hook exceptions, plugin logs)
+CREATE TABLE IF NOT EXISTS plugin_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    process    TEXT NOT NULL,
+    plugin     TEXT NOT NULL,
+    level      TEXT NOT NULL,
+    message    TEXT NOT NULL
+);
+
 -- Session macros: a JSON list of request steps with regex extractions
 CREATE TABLE IF NOT EXISTS macros (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -616,3 +626,9 @@ def macro_save(conn: sqlite3.Connection, macro: dict, macro_id: Optional[int] = 
 
 def macro_delete(conn: sqlite3.Connection, macro_id: int) -> int:
     return conn.execute("DELETE FROM macros WHERE id=?", (macro_id,)).rowcount
+
+
+def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, message: str) -> None:
+    conn.execute("INSERT INTO plugin_log (created_at, process, plugin, level, message) VALUES (?,?,?,?,?)",
+                 (time.time(), process, plugin, level, message))
+    conn.execute("DELETE FROM plugin_log WHERE id < (SELECT MAX(id) - 1000 FROM plugin_log)")

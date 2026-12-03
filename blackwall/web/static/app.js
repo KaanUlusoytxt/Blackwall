@@ -2961,3 +2961,69 @@ $("#nw-save").onclick = async () => {
   setTimeout(nwLoad, 1600);
 };
 document.querySelector('.tab[data-pane="project"]').addEventListener("click", () => { pjLoad(); rpHosts(); nwLoad(); });
+
+// ---- Plugins -------------------------------------------------------------
+async function plLoad() {
+  const { ok, data } = await ssJson("/api/plugins");
+  if (!ok) return;
+  $("#pl-dir").textContent = data.dir;
+  const tb = $("#pl-files");
+  tb.innerHTML = "";
+  for (const f of data.files) {
+    const names = f.plugins.map((p) => p.name).join(", ") || "—";
+    const hooks = [...new Set(f.plugins.flatMap((p) => p.hooks))].join(", ") || "—";
+    const status = f.error ? "⚠ " + f.error : (f.load_error ? "⚠ " + f.load_error : (f.enabled ? t("pl.loaded") : t("pl.off")));
+    const cb = el("input", { type: "checkbox", checked: f.enabled, onchange: async (e) => {
+      const r = await ssJson("/api/plugins/enable", "POST", { file: f.file, enabled: e.target.checked });
+      $("#pl-state").textContent = r.ok ? (r.data.error ? "⚠ " + r.data.error : t("ic.rulesSaved")) : "⚠ " + (r.data.detail || "");
+      plLoad();
+    } });
+    if (f.error) cb.disabled = true;
+    tb.appendChild(el("tr", {}, el("td", {}, cb), el("td", { text: f.file + ".py" }),
+      el("td", { text: names, title: f.plugins.map((p) => p.description).join("\n") }), el("td", { text: hooks }),
+      el("td", { class: (f.error || f.load_error) ? "pl-err" : "", text: status })));
+  }
+  if (!data.files.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: t("pl.none") })));
+  const forms = $("#pl-forms");
+  forms.innerHTML = "";
+  for (const p of data.loaded) {
+    if (!p.fields.length) continue;
+    const box = el("div", { class: "pl-form" }, el("div", { class: "pl-title", text: p.name }));
+    const inputs = {};
+    for (const fd of p.fields) {
+      let inp;
+      if (fd.type === "checkbox") inp = el("input", { type: "checkbox", checked: !!fd.default });
+      else if (fd.type === "textarea") inp = el("textarea", { rows: "3", spellcheck: "false", value: String(fd.default || "") });
+      else inp = el("input", { type: "text", value: String(fd.default || "") });
+      inputs[fd.name] = inp;
+      box.appendChild(el("label", { class: "lbl", text: fd.label }));
+      box.appendChild(inp);
+    }
+    const out = el("pre", { class: "raw", hidden: true });
+    box.appendChild(el("div", { class: "rep-row" }, el("button", { text: t("pl.run"), onclick: async () => {
+      const params = {};
+      for (const [k, inp] of Object.entries(inputs)) params[k] = inp.type === "checkbox" ? inp.checked : inp.value;
+      const r = await ssJson(`/api/plugins/${encodeURIComponent(p.id)}/run`, "POST", { params });
+      out.hidden = false;
+      out.textContent = r.ok ? (typeof r.data.result === "string" ? r.data.result : JSON.stringify(r.data.result, null, 2)) : "⚠ " + (r.data.detail || "");
+      plLog();
+    } })));
+    box.appendChild(out);
+    forms.appendChild(box);
+  }
+  plLog();
+}
+async function plLog() {
+  const { ok, data } = await ssJson("/api/plugins/log?limit=200");
+  if (!ok) return;
+  $("#pl-log").textContent = data.log.map((l) =>
+    `${new Date(l.created_at * 1000).toLocaleTimeString()}  ${l.process.padEnd(5)}  ${l.level.padEnd(5)}  ${l.plugin}: ${l.message}`).join("\n") || "—";
+}
+$("#pl-refresh").onclick = plLoad;
+$("#pl-examples").onclick = async () => {
+  const { ok, data } = await ssJson("/api/plugins/install-examples", "POST", {});
+  $("#pl-state").textContent = ok ? t("pl.copied", { n: data.copied.length }) : "⚠ " + (data.detail || "");
+  plLoad();
+};
+$("#pl-log-clear").onclick = async () => { await ssJson("/api/plugins/log", "DELETE"); plLog(); };
+document.querySelector('.tab[data-pane="plugins"]').addEventListener("click", plLoad);

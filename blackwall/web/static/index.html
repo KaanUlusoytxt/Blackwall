@@ -81,6 +81,7 @@
         <button class="tab" lang="en" data-pane="scope">Scope</button>
         <button class="tab" data-pane="session" data-i18n="tab.session">Oturum</button>
         <button class="tab" data-pane="project" data-i18n="tab.project">Proje</button>
+        <button class="tab" data-pane="plugins" data-i18n="tab.plugins">Eklentiler</button>
       </div>
 
       <div class="pane active" id="pane-req">
@@ -314,6 +315,23 @@
           <textarea id="nw-pass" rows="2" spellcheck="false" placeholder="*.googleapis.com&#10;pinned.example.com"></textarea>
           <div class="rep-row"><button id="nw-save" data-i18n="ss.save">Kaydet</button><span id="nw-state" class="hint"></span></div>
           <pre id="nw-status" class="raw"></pre>
+        </details>
+      </div>
+
+      <!-- Plugins -->
+      <div class="pane" id="pane-plugins">
+        <p class="hint"><span data-i18n="pl.hint">Eklentiler Python dosyalarıdır ve sizin yetkilerinizle çalışır; yalnız güvendiğiniz dosyaları klasöre koyun. Açılana kadar kodları çalıştırılmaz. Klasör:</span> <code id="pl-dir"></code></p>
+        <div class="rep-row">
+          <button id="pl-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
+          <button id="pl-examples" class="mini" data-i18n="pl.examples">örnek eklentileri kopyala</button>
+          <span id="pl-state" class="hint"></span>
+        </div>
+        <table class="ss-table"><thead><tr><th data-i18n="pl.on">açık</th><th data-i18n="pl.file">dosya</th><th data-i18n="ss.name">ad</th><th data-i18n="pl.hooks">kancalar</th><th data-i18n="pl.status">durum</th></tr></thead><tbody id="pl-files"></tbody></table>
+        <div id="pl-forms"></div>
+        <details class="ss-sec" open>
+          <summary data-i18n="pl.log">Eklenti günlüğü</summary>
+          <div class="rep-row"><button id="pl-log-clear" class="mini danger" data-i18n="ss.clear">temizle</button></div>
+          <pre id="pl-log" class="raw"></pre>
         </details>
       </div>
 

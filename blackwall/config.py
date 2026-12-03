@@ -73,7 +73,7 @@ def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
     # local imports: these modules have no config dependency
-    from blackwall import dommon, intercept, matchreplace, netcfg, session
+    from blackwall import dommon, intercept, matchreplace, netcfg, plugins, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
@@ -84,6 +84,7 @@ def _normalize(data: dict) -> dict:
         "scanner": {"passive": bool((data.get("scanner") or {}).get("passive", True))},
         "dom_monitor": dommon.normalize_settings(data.get("dom_monitor")),
         "network": netcfg.normalize_settings(data.get("network")),
+        "plugins": plugins.normalize_settings(data.get("plugins")),
     }
 
 

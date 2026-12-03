@@ -565,12 +565,43 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
                         if name == "traversal" and ip.kind == "header":
                             continue
                         await CHECK_FUNCS[name](ctx, ip)
+                await _run_plugins(job, ctx, ip, report)
             except Exception as exc:  # noqa: BLE001 — one point failing must not stop the scan
                 job["log"].append(f"{ip.label}: {type(exc).__name__}: {exc}")
             finally:
                 job["points_done"] += 1
 
     await asyncio.gather(*(one(ip) for ip in points))
+
+
+class _PluginPoint:
+    """plugin_api.ScanPoint for one insertion point (see plugin_api.py)."""
+
+    def __init__(self, ctx: "Ctx", ip: InsertionPoint, plugin, report) -> None:
+        self._ctx, self._ip, self._plugin, self._report = ctx, ip, plugin, report
+        self.kind, self.name, self.value = ip.kind, ip.name, ip.value
+        self.url = ctx.base.url
+        self.baseline = ctx.baseline
+
+    async def send(self, value: str, raw: bool = False) -> Resp:
+        return await self._ctx.attack(self._ip, value, raw)
+
+    def report(self, issue, resp: Optional[Resp] = None) -> None:
+        from blackwall import plugins
+        t = plugins.register_issue_type(self._plugin, issue)
+        self._report(t, self._ip, issue.detail or "", issue.evidence or "", resp, issue.confidence or "firm")
+
+
+async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> None:
+    from blackwall import plugins
+    for p in plugins.active_plugins():
+        if job["state"] != "running":
+            return
+        try:
+            await p.active_check(_PluginPoint(ctx, ip, p, report))
+        except Exception as exc:  # noqa: BLE001 — a plugin must not stop the scan
+            plugins._fail(p, "active_check", exc)
+        plugins._flush_logs(p)
 
 
 def request_key(method: str, url: str, body: bytes, ctype: str) -> str:

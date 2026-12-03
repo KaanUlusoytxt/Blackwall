@@ -370,7 +370,7 @@ def init(conn) -> None:
 
 
 def record(conn, issue: dict, f: dict, origin: str = "passive") -> None:
-    cat = CATALOG[issue["type"]]
+    cat = CATALOG.get(issue["type"], {"sev": issue.get("severity", "info")})
     now = time.time()
     conn.execute(
         "INSERT INTO issues (key, type, severity, confidence, host, path, url, flow_id, evidence, detail,"
@@ -398,6 +398,23 @@ def flow_for_check(row) -> dict:
             "resp_headers": resp_headers, "resp_text": text}
 
 
+def _plugin_checks(conn, row, f: dict) -> None:
+    from blackwall import plugins
+    from blackwall.plugin_api import Request, Response
+    if f["status_code"] is None or not plugins.has("passive_check"):
+        return
+    req = Request(f["method"], f["url"], [[k, v] for k, v in f["req_headers"]], f["req_body"] or b"")
+    resp = Response(f["status_code"], row["reason"] or "", [[k, v] for k, v in f["resp_headers"]],
+                    f["resp_text"].encode("utf-8", "surrogateescape"))
+    for p, issue in plugins.passive(req, resp):
+        t = plugins.register_issue_type(p, issue)
+        path = (f["path"] or "/").split("?", 1)[0]
+        record(conn, {"type": t, "key": issue.key or f"{t}|{f['host']}|{path}",
+                      "evidence": issue.evidence[:2000], "detail": issue.detail[:1000], "path": path,
+                      "severity": issue.severity if issue.severity in SEV_ORDER else "info",
+                      "confidence": issue.confidence}, f)
+
+
 def scan_new(conn, batch: int = 300) -> int:
     """Passively scan flows not scanned yet. Returns how many flows were checked."""
     init(conn)
@@ -414,6 +431,7 @@ def scan_new(conn, batch: int = 300) -> int:
                 record(conn, issue, f)
         except Exception:  # noqa: BLE001 — a single odd response must not stop the scanner
             pass
+        _plugin_checks(conn, r, f)
         upto = r["id"]
     if rows:
         conn.execute("INSERT INTO scan_meta (key, value) VALUES ('passive_upto', ?)"
@@ -441,7 +459,9 @@ def list_issues(conn, lang: str = "tr", host: Optional[str] = None,
     for r in conn.execute(sql, args):
         d = dict(r)
         cat = CATALOG.get(d["type"], {})
-        d["name"] = cat.get("name", (d["type"], d["type"]))[li]
+        fallback = d["type"].split(":", 2)[-1].replace("-", " ") + " [" + d["type"].split(":")[1] + "]" \
+            if d["type"].startswith("plugin:") else d["type"]
+        d["name"] = cat.get("name", (fallback, fallback))[li]
         d["description"] = cat.get("desc", ("", ""))[li]
         d["remediation"] = cat.get("fix", ("", ""))[li]
         out.append(d)

@@ -24,7 +24,8 @@ from mitmproxy.http import Headers
 
 import json
 
-from blackwall import config, db, dommon, intercept, matchreplace, netcfg, session
+from blackwall import config, db, dommon, intercept, matchreplace, netcfg, plugins, session
+from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
 
@@ -41,6 +42,9 @@ class BlackwallAddon:
         # Held intercepts: row id -> (flow, phase, original head, original body, encoding, decoded_ok)
         self.held: dict[int, tuple] = {}
         self._itask: asyncio.Task | None = None
+        def sink(pid, level, msg, _conn=self.conn):
+            db.plugin_log(_conn, "proxy", pid, level, msg)
+        plugins.set_sink(sink, "proxy")
         try:
             db.intercept_expire_stale(self.conn)
         except Exception as exc:  # noqa: BLE001
@@ -74,6 +78,7 @@ class BlackwallAddon:
         for name, value in config.active_headers(cfg):
             flow.request.headers[name] = value
         self._match_replace(flow, "req", cfg)
+        self._plugins_request(flow)
         ic = cfg["intercept"]
         req = flow.request
         if ic["requests"] and intercept.matches(ic, req.host, req.method, req.path):
@@ -85,6 +90,7 @@ class BlackwallAddon:
         if not flow.metadata.get("blackwall_blocked"):
             cfg = config.load()
             self._match_replace(flow, "resp", cfg)
+            self._plugins_response(flow)
             self._update_cookie_jar(flow, cfg)
             ic = cfg["intercept"]
             req = flow.request
@@ -254,6 +260,43 @@ class BlackwallAddon:
             flow.metadata["bw_match_replace"] = True
         except Exception as exc:  # noqa: BLE001 — a bad rule must not break traffic
             ctx.log.warn(f"Blackwall: match & replace failed: {exc}")
+
+    @staticmethod
+    def _plugins_request(flow: http.HTTPFlow) -> None:
+        if not plugins.has("on_request"):
+            return
+        r = flow.request
+        try:
+            method, url, headers, body, changed = plugins.run_request(
+                "proxy", r.method, r.pretty_url, list(r.headers.items(multi=True)), r.get_content(strict=False))
+            if changed:
+                if url != r.pretty_url:
+                    r.url = url
+                r.method = method
+                r.headers = Headers([(k.encode("utf-8"), str(v).encode("utf-8")) for k, v in headers])
+                if (body or b"") != (r.get_content(strict=False) or b""):
+                    r.content = body or b""
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.warn(f"Blackwall: plugin on_request failed: {exc}")
+
+    @staticmethod
+    def _plugins_response(flow: http.HTTPFlow) -> None:
+        if flow.response is None or not plugins.has("on_response"):
+            return
+        r, s = flow.request, flow.response
+        try:
+            req = PRequest(r.method, r.pretty_url, [[k, v] for k, v in r.headers.items(multi=True)],
+                           r.get_content(strict=False) or b"")
+            resp = PResponse(s.status_code, s.reason, [[k, v] for k, v in s.headers.items(multi=True)],
+                             s.get_content(strict=False) or b"")
+            before_body = resp.body
+            if plugins.run_response("proxy", req, resp):
+                s.status_code, s.reason = resp.status, resp.reason
+                s.headers = Headers([(k.encode("utf-8"), str(v).encode("utf-8")) for k, v in resp.headers])
+                if resp.body != before_body:
+                    s.content = resp.body
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.warn(f"Blackwall: plugin on_response failed: {exc}")
 
     def _update_cookie_jar(self, flow: http.HTTPFlow, cfg: dict) -> None:
         jar = cfg.get("session", {}).get("cookie_jar", {})

@@ -526,3 +526,10 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .btn-link { color: var(--accent); font-family: var(--hud); font-size: 12px; text-decoration: none; border-bottom: 1px dotted var(--accent); margin: 0 4px; }
 .file-btn { cursor: pointer; color: var(--accent); font-family: var(--hud); font-size: 12px; border-bottom: 1px dotted var(--accent); }
 #pj-list button { margin-right: 4px; }
+
+/* Plugins tab */
+#pane-plugins > * { flex-shrink: 0; }
+.pl-form { margin: 10px 0; padding-left: 8px; border-left: 2px solid var(--edge); }
+.pl-form .pl-title { font-family: var(--hud); font-size: 12px; color: var(--accent); text-transform: uppercase; letter-spacing: .08em; margin-bottom: 4px; }
+.pl-form input[type=text], .pl-form textarea { width: 100%; background: var(--bg-deep); font-family: var(--mono); }
+.pl-err { color: var(--err); }

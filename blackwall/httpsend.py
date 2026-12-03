@@ -63,6 +63,7 @@ def build_request(
     url: str,
     headers: list[tuple[str, str]],
     body: Optional[bytes],
+    tool: str = "tool",
 ) -> tuple[httpx.Request, str]:
     """Shared setup: recompute CL, build the httpx Request, render the raw text to send.
 
@@ -74,10 +75,18 @@ def build_request(
     # overwriting any existing header with the same name.
     from blackwall import config
     final_headers = config.apply_to_pairs(final_headers)
+    changed = False
+    # Plugins (on_request) see the final request and may change it.
+    from blackwall import plugins
+    method, url, final_headers, body, changed = plugins.run_request(tool, method, url, final_headers, body)
+    if changed:
+        final_headers = recompute_headers(final_headers, body)
     req = client.build_request(
         method.upper(),
         url,
         headers=final_headers,
         content=(body if body else None),
     )
+    if changed:
+        req.extensions["bw_plugins_changed"] = True   # lets callers record what was really sent
     return req, render_sent(req)
