@@ -1544,12 +1544,28 @@ const raceSel = { idx: null };
 
 // Load the selected History/Repeater request: all headers + body verbatim,
 // request line HTTP/1.1; target host/port/scheme from the flow (do not trust the Host line).
+function raceRawFromFlow(f) {
+  const line = `${f.method} ${f.path} HTTP/1.1`;
+  const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
+  const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
+  return line + "\n" + hdr + "\n\n" + body;
+}
+
+// Append the selected request to the group (requests are separated by "---").
+$("#race-add").onclick = () => {
+  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  const cur = $("#race-req").value.replace(/\s+$/, "");
+  $("#race-req").value = cur ? cur + "\n---\n" + raceRawFromFlow(current) : raceRawFromFlow(current);
+  if (!$("#race-host").value.trim()) {
+    $("#race-host").value = current.host;
+    $("#race-port").value = current.port;
+    $("#race-tls").checked = current.scheme === "https";
+  }
+};
+
 $("#race-load").onclick = () => {
   if (!current) { alert(t("js.selectFlowFirst")); return; }
-  const line = `${current.method} ${current.path} HTTP/1.1`;
-  const hdr = current.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  const body = current.req_body && current.req_body.text != null ? current.req_body.text : "";
-  $("#race-req").value = line + "\n" + hdr + "\n\n" + body;
+  $("#race-req").value = raceRawFromFlow(current);
   $("#race-host").value = current.host;
   $("#race-port").value = current.port;
   $("#race-tls").checked = current.scheme === "https";
@@ -1566,6 +1582,7 @@ async function raceRun() {
     sync_mode: $("#race-sync").value,
     request: $("#race-req").value,
     count: parseInt($("#race-count").value, 10) || 20,
+    payloads: $("#race-payloads").value.split("\n").map((x) => x.replace(/\r$/, "")).filter((x) => x !== ""),
     timeout: parseFloat($("#race-timeout").value) || 10,
     read_idle: parseFloat($("#race-idle").value) || 1,
     prefix_delay_ms: parseInt($("#race-prefix").value, 10) || 0,
@@ -1603,6 +1620,7 @@ function renderRaceTable(data) {
     if (r.index === raceSel.idx) tr.classList.add("sel");
     tr.innerHTML = `
       <td>${escapeHtml(r.index)}</td>
+      <td title="${escapeHtml(r.label || "")}">${escapeHtml((r.label || "").slice(0, 48))}</td>
       <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
       <td>${escapeHtml(r.response_size)}</td>
       <td>${r.sent_offset_ms != null ? r.sent_offset_ms.toFixed(1) : "—"}</td>

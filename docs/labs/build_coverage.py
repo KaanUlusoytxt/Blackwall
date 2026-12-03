@@ -24,8 +24,8 @@ GAPS = OrderedDict([
     ("G1", ("Repeater cannot send some HTTP/1.1 requests as written: duplicate `Host`, absolute-form "
             "request target (`GET https://x/ HTTP/1.1` sent to another host), `Transfer-Encoding` bodies "
             "(re-chunked), Content-Length that does not match. Today only the Raw tab can.", "13")),
-    ("G2", ("Race tab sends one request N times. Missing: a group of *different* requests in one "
-            "single-packet / last-byte burst, and Turbo-Intruder-style bursts with per-request payloads.", "13")),
+    ("G2", ("**Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) "
+            "or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst.", "13 ✓")),
     ("G3", ("Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers "
             "(`:path`, `:method`) for request tunnelling.", "13")),
     ("G4", ("No pause-based sending (send headers, wait, send body on the same connection).", "13")),
@@ -55,16 +55,17 @@ RULES = [
     (None, r"Bypassing access controls via HTTP/2 request tunnelling|Web cache poisoning via HTTP/2 request tunnelling",
      MISSING, "Raw (HTTP/2)", ["G3"]),
     (None, r"pause-based", MISSING, "Raw", ["G4"]),
-    (None, r"^0\.CL request smuggling", CHECK, "Raw", ["G2", "G4"]),
+    (None, r"^0\.CL request smuggling", CHECK, "Raw", ["G4"]),
     (None, r"Client-side desync", WORK, "Raw, exploit server, browser", []),
     (None, r"Response queue poisoning|H2\.CL|HTTP/2 request (smuggling|splitting) via CRLF", OK, "Raw (HTTP/2, malformed)", []),
-    (None, r"Web shell upload via race condition", MISSING, "Race", ["G2"]),
+    (None, r"Web shell upload via race condition", OK, "Race (request group: upload + fetch)", []),
     (None, r"polyglot web shell", WORK, "Proxy upload + Intercept", ["G10"]),
     (None, r"weak signing key", WORK, "JWT tab", ["G8", "EXT"]),
     (None, r"Offline password cracking", WORK, "Repeater, OAST", ["EXT"]),
     (None, r"Scanning non-standard data structures", MISSING, "Active scanner", ["G5"]),
     (None, r"targeted scanning", OK, "Active scanner (XInclude)", []),
     (None, r"Limit overrun race conditions", OK, "Race (single-packet)", []),
+    (None, r"Bypassing rate limits via race conditions", OK, "Race (payload list)", []),
     (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing|connection state attack",
      WORK, "Raw", ["G1"]),
     (None, r"Manipulating the WebSocket handshake", WORK, "Match & Replace, WebSocket", ["G11"]),
@@ -100,7 +101,7 @@ RULES = [
     ("prototype-pollution/client-side", None, WORK, "Browser devtools", ["G9"]),
     ("prototype-pollution", None, OK, "Repeater, OAST", []),
     ("graphql", None, OK, "Repeater, Intruder", []),
-    ("race-conditions", None, MISSING, "Race", ["G2"]),
+    ("race-conditions", None, OK, "Race (request groups)", []),
     ("nosql-injection", None, OK, "Repeater, Intruder", []),
     ("api-testing", None, OK, "Repeater, content discovery", []),
     ("llm-attacks/ai-powered-scanner-vulnerabilities", None, CHECK, "Browser, Repeater", []),

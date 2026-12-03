@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **210** · 🟡 solvable with a workaround: **48** · ❌ blocked by a missing feature: **10** · ❓ needs checking: **11** · solved: **0**
+**279 labs** — ✅ ready: **216** · 🟡 solvable with a workaround: **48** · ❌ blocked by a missing feature: **4** · ❓ needs checking: **11** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -16,7 +16,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Gap | What is missing | Labs held back | Phase |
 |---|---|---|---|
 | G1 | Repeater cannot send some HTTP/1.1 requests as written: duplicate `Host`, absolute-form request target (`GET https://x/ HTTP/1.1` sent to another host), `Transfer-Encoding` bodies (re-chunked), Content-Length that does not match. Today only the Raw tab can. | 3 | 13 |
-| G2 | Race tab sends one request N times. Missing: a group of *different* requests in one single-packet / last-byte burst, and Turbo-Intruder-style bursts with per-request payloads. | 7 | 13 |
+| G2 | **Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst. | 0 | 13 ✓ |
 | G3 | Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers (`:path`, `:method`) for request tunnelling. | 2 | 13 |
 | G4 | No pause-based sending (send headers, wait, send body on the same connection). | 2 | 13 |
 | G5 | Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a cookie or parameter), as Burp's scanner unpacks. | 1 | 13 |
@@ -55,12 +55,12 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [logic-flaws](#logic-flaws) | 12 | 12 | 0 | 0 | 0 |
 | [host-header](#host-header) | 7 | 4 | 3 | 0 | 0 |
 | [oauth](#oauth) | 6 | 6 | 0 | 0 | 0 |
-| [file-upload](#file-upload) | 7 | 5 | 1 | 1 | 0 |
+| [file-upload](#file-upload) | 7 | 6 | 1 | 0 | 0 |
 | [jwt](#jwt) | 8 | 7 | 1 | 0 | 0 |
 | [essential-skills](#essential-skills) | 2 | 1 | 0 | 1 | 0 |
 | [prototype-pollution](#prototype-pollution) | 10 | 5 | 5 | 0 | 0 |
 | [graphql](#graphql) | 5 | 5 | 0 | 0 | 0 |
-| [race-conditions](#race-conditions) | 6 | 1 | 0 | 5 | 0 |
+| [race-conditions](#race-conditions) | 6 | 6 | 0 | 0 | 0 |
 | [nosql-injection](#nosql-injection) | 4 | 4 | 0 | 0 | 0 |
 | [api-testing](#api-testing) | 5 | 5 | 0 | 0 | 0 |
 | [llm-attacks](#llm-attacks) | 8 | 4 | 0 | 0 | 4 |
@@ -212,7 +212,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | H2.CL request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request smuggling via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request splitting via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
-| Expert | 0.CL request smuggling | ❓ | Raw | G2, G4 |  |
+| Expert | 0.CL request smuggling | ❓ | Raw | G4 |  |
 | Practitioner | CL.0 request smuggling | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
@@ -395,7 +395,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Web shell upload via extension blacklist bypass | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Web shell upload via obfuscated file extension | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Remote code execution via polyglot web shell upload | 🟡 | Proxy upload + Intercept | G10 |  |
-| Expert | Web shell upload via race condition | ❌ | Race | G2 |  |
+| Expert | Web shell upload via race condition | ✅ | Race (request group: upload + fetch) |  |  |
 
 ### jwt
 
@@ -447,11 +447,11 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
 | Apprentice | Limit overrun race conditions | ✅ | Race (single-packet) |  |  |
-| Practitioner | Bypassing rate limits via race conditions | ❌ | Race | G2 |  |
-| Practitioner | Multi-endpoint race conditions | ❌ | Race | G2 |  |
-| Practitioner | Single-endpoint race conditions | ❌ | Race | G2 |  |
-| Practitioner | Exploiting time-sensitive vulnerabilities | ❌ | Race | G2 |  |
-| Expert | Partial construction race conditions | ❌ | Race | G2 |  |
+| Practitioner | Bypassing rate limits via race conditions | ✅ | Race (payload list) |  |  |
+| Practitioner | Multi-endpoint race conditions | ✅ | Race (request groups) |  |  |
+| Practitioner | Single-endpoint race conditions | ✅ | Race (request groups) |  |  |
+| Practitioner | Exploiting time-sensitive vulnerabilities | ✅ | Race (request groups) |  |  |
+| Expert | Partial construction race conditions | ✅ | Race (request groups) |  |  |
 
 ### nosql-injection
 

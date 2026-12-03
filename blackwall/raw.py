@@ -359,8 +359,9 @@ def race_last_byte(
     host: str,
     port: int,
     use_tls: bool,
-    payload: bytes,
-    count: int,
+    payload: bytes = b"",
+    count: int = 1,
+    payloads: Optional[list[bytes]] = None,
     timeout: float = 10.0,
     read_idle: float = 1.0,
     prefix_delay_ms: int = 100,
@@ -371,11 +372,15 @@ def race_last_byte(
     Each connection sends all but the LAST byte of the request, waits a short while
     (so the server buffers the prefix), then meets at a barrier and flushes the last
     byte together -> requests arrive at the server ~simultaneously (HTTP/1.1).
+
+    ``payloads`` sends a group of *different* requests (one connection each, in
+    one burst); otherwise ``payload`` is sent ``count`` times.
     """
-    if len(payload) < 1:
+    group = list(payloads) if payloads else [payload] * max(1, min(count, MAX_RACE))
+    group = group[:MAX_RACE]
+    if not group or any(len(p) < 1 for p in group):
         return {"error": "cannot send an empty request", "results": [], "count": 0}
-    count = max(1, min(count, MAX_RACE))   # N=1 -> single request
-    prefix, last = payload[:-1], payload[-1:]
+    count = len(group)
     results: list[Optional[dict]] = [None] * count
     barrier = threading.Barrier(count)
     t0 = time.perf_counter()
@@ -387,6 +392,7 @@ def race_last_byte(
             "response_base64": "", "tls_version": None,
         }
         sock: Optional[socket.socket] = None
+        prefix, last = group[idx][:-1], group[idx][-1:]
         try:
             sock, entry["tls_version"] = open_connection(host, port, use_tls, timeout, sni)
             sock.sendall(prefix)
@@ -464,11 +470,12 @@ def race_single_packet(
     *,
     host: str,
     port: int,
-    method: str,
-    path: str,
-    headers: list[tuple[str, str]],
-    body: Optional[bytes],
-    count: int,
+    method: str = "GET",
+    path: str = "/",
+    headers: Optional[list[tuple[str, str]]] = None,
+    body: Optional[bytes] = None,
+    count: int = 1,
+    requests: Optional[list[dict]] = None,
     timeout: float = 15.0,
     read_idle: float = 2.0,
     prefix_delay_ms: int = 100,
@@ -481,13 +488,20 @@ def race_single_packet(
     (HEADERS + body if any, NO END_STREAM). Once all are ready, it sends every
     stream's END_STREAM frame in a SINGLE write() -> the requests arrive at the
     server in one TCP packet, simultaneously.
+
+    ``requests`` ([{method, path, headers, body, authority}]) sends a group of
+    *different* requests; otherwise the one request is sent ``count`` times.
     """
     import h2.config
     import h2.connection
     import h2.events
 
-    count = max(1, min(count, MAX_RACE))
-    body = body or b""
+    if requests:
+        group = [dict(r) for r in requests[:MAX_RACE]]
+    else:
+        group = [{"method": method, "path": path, "headers": headers or [], "body": body,
+                  "authority": authority}] * max(1, min(count, MAX_RACE))
+    count = len(group)
 
     # Connection (ALPN h2 required)
     try:
@@ -520,28 +534,28 @@ def race_single_packet(
         tsock.sendall(conn.data_to_send())
 
         # h2 headers: pseudo-headers first; drop connection-specific + Host/CL.
-        if not authority:
-            authority = tools_host_header(headers) or host
         forbidden = {
             "host", "connection", "keep-alive", "proxy-connection",
             "transfer-encoding", "upgrade", "content-length",
         }
-        h2_headers = [
-            (":method", method),
-            (":path", path),
-            (":scheme", "https"),
-            (":authority", authority),
-        ] + [(k.lower(), v) for k, v in headers if k.lower() not in forbidden]
 
         # Prime: HEADERS (NO END_STREAM) + body if any (NO END_STREAM).
         # So even body-less requests get END_STREAM in the salvo -> single-packet.
         stream_ids: list[int] = []
-        for _ in range(count):
+        for r in group:
+            hdrs = r.get("headers") or []
+            auth = r.get("authority") or tools_host_header(hdrs) or host
+            h2_headers = [
+                (":method", r.get("method") or "GET"),
+                (":path", r.get("path") or "/"),
+                (":scheme", "https"),
+                (":authority", auth),
+            ] + [(k.lower(), v) for k, v in hdrs if k.lower() not in forbidden]
             sid = conn.get_next_available_stream_id()
             stream_ids.append(sid)
             conn.send_headers(sid, h2_headers, end_stream=False)
-            if body:
-                conn.send_data(sid, body, end_stream=False)
+            if r.get("body"):
+                conn.send_data(sid, r["body"], end_stream=False)
         prime = conn.data_to_send()
         if prime:
             tsock.sendall(prime)

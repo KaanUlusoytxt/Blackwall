@@ -2619,12 +2619,41 @@ class RaceRequest(BaseModel):
     port: int = 80
     tls: bool = False
     sync_mode: str = "last-byte"     # last-byte (HTTP/1.1) | single-packet (HTTP/2)
+    # One request sent `count` times; or several requests separated by a line that
+    # is exactly "---" (a group: each sent once, all in the same burst).
     request: str = ""
     count: int = 20
+    # With §markers§ in a single request: one request per payload (Turbo Intruder
+    # style; every marker gets the same payload). `count` is then ignored.
+    payloads: list[str] = Field(default_factory=list)
     timeout: float = 10.0
     read_idle: float = 1.0
     prefix_delay_ms: int = 100
     sni: Optional[str] = None
+
+
+_GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
+
+
+def race_requests(text: str, payloads: list[str]) -> list[str]:
+    """The concrete request texts of a race: a "---" separated group, payload
+    substitutions of one §marked§ template, or the single request as-is."""
+    parts = [p.strip("\r\n") for p in _GROUP_SPLIT.split(text or "") if p.strip()]
+    if not parts:
+        raise ValueError("empty request")
+    marked = [p for p in parts if tools.parse_positions(p)[1]]
+    values = [v for v in payloads if v != ""]
+    if values:
+        if len(parts) != 1 or not marked:
+            raise ValueError("a payload list needs exactly one request with §markers§")
+        segments, defaults = tools.parse_positions(parts[0])
+        parts = [tools.build_request(segments, [v] * len(defaults)) for v in values]
+    elif marked:
+        # Markers without payloads: send the default values.
+        parts = [tools.build_request(*tools.parse_positions(p)) for p in parts]
+    if len(parts) > raw.MAX_RACE:
+        raise ValueError(f"{len(parts)} requests; the limit is {raw.MAX_RACE}")
+    return parts
 
 
 @app.post("/api/race/run")
@@ -2639,45 +2668,55 @@ async def api_race_run(reqdata: RaceRequest):
         raise HTTPException(400, "port 1-65535 arası olmalı")
 
     try:
-        method, path, headers, body = tools.parse_request(reqdata.request)
+        texts = race_requests(reqdata.request, reqdata.payloads)
+        parsed = [tools.parse_request(t) for t in texts]
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    single = len(parsed) == 1
+    labels = [f"{m} {p}" for m, p, _, _ in parsed]
+    copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
     sni = reqdata.sni.strip() if reqdata.sni else None
 
     if reqdata.sync_mode == "single-packet":
         # HTTP/2 single-packet attack (ALPN h2 → TLS zorunlu).
-        authority = tools.host_header(headers) or (host if port == 443 else f"{host}:{port}")
+        group, shown = [], []
+        for method, path, headers, body in parsed:
+            headers = config.apply_to_pairs(headers)      # global (researcher) headers
+            authority = tools.host_header(headers) or (host if port == 443 else f"{host}:{port}")
+            group.append({"method": method, "path": path, "headers": headers,
+                          "body": body, "authority": authority})
+            shown.append(_render_h2_request(method, path, authority, headers, body))
         result = await asyncio.to_thread(
             raw.race_single_packet,
-            host=host, port=port, method=method, path=path,
-            headers=headers, body=body, count=reqdata.count,
+            host=host, port=port, requests=group * copies,
             timeout=reqdata.timeout, read_idle=reqdata.read_idle,
-            prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni, authority=authority,
+            prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
         )
-        sent = _render_h2_request(method, path, authority, headers, body)
-        result["sent_request"] = sent
-        result["sent_request_hex"] = raw.hexdump(sent.encode("latin-1", "replace"))
-        return result
-
-    # last-byte (HTTP/1.1): payload is the exact same httpx wire bytes as Repeater.
-    scheme = "https" if reqdata.tls else "http"
-    url = tools.resolve_url(scheme, host, port, path)
-    with httpx.Client() as client:
-        req, _ = httpsend.build_request(
-            client, method=method, url=url, headers=headers, body=body, tool="race"
+    else:
+        # last-byte (HTTP/1.1): the exact same wire bytes as Repeater.
+        scheme = "https" if reqdata.tls else "http"
+        wires = []
+        with httpx.Client() as client:
+            for method, path, headers, body in parsed:
+                url = tools.resolve_url(scheme, host, port, path)
+                req, _ = httpsend.build_request(
+                    client, method=method, url=url, headers=headers,
+                    body=httpsend.fix_multipart_crlf(headers, body), tool="race")
+                wires.append(httpsend.request_wire_bytes(req))
+        result = await asyncio.to_thread(
+            raw.race_last_byte,
+            host=host, port=port, use_tls=reqdata.tls, payloads=wires * copies,
+            timeout=reqdata.timeout, read_idle=reqdata.read_idle,
+            prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
         )
-    payload = httpsend.request_wire_bytes(req)
-    if not payload:
-        raise HTTPException(400, "boş istek gönderilemez")
+        shown = [w.decode("latin-1") for w in wires]
 
-    result = await asyncio.to_thread(
-        raw.race_last_byte,
-        host=host, port=port, use_tls=reqdata.tls, payload=payload,
-        count=reqdata.count, timeout=reqdata.timeout, read_idle=reqdata.read_idle,
-        prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
-    )
-    result["sent_request"] = payload.decode("latin-1")
-    result["sent_request_hex"] = raw.hexdump(payload)
+    for r in result.get("results", []):
+        r["label"] = labels[0] if single else labels[r["index"]]
+    sep = "\r\n\r\n--- next request ---\r\n\r\n"
+    result["group_size"] = len(texts)
+    result["sent_request"] = sep.join(shown)
+    result["sent_request_hex"] = raw.hexdump(result["sent_request"].encode("latin-1", "replace"))
     return result
 
 

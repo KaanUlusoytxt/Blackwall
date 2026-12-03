@@ -528,6 +528,7 @@
       <div class="pane" id="pane-race">
         <div class="rep-row">
           <button id="race-load" data-i18n="intr.load">⟵ Seçili isteği yükle</button>
+          <button id="race-add" data-i18n="race.add" data-i18n-title="race.addTitle" title="Seçili isteği gruba ekle (--- ile ayrılır)">+ Gruba ekle</button>
           <label class="inline"><span data-i18n="race.host">host</span> <input id="race-host" type="text" data-i18n-ph="race.hostPh" placeholder="(yüklenince otomatik)" /></label>
           <label class="inline"><span data-i18n="race.port">port</span> <input id="race-port" type="number" value="443" min="1" max="65535" /></label>
           <label class="inline"><input id="race-tls" type="checkbox" checked /> TLS</label>
@@ -547,7 +548,10 @@
         </div>
         <span class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek canonical HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; header/body birebir korunur.</span>
         <label class="lbl" data-i18n="race.rawReq">Ham istek</label>
+        <span class="hint" data-i18n="race.groupHint">Grup: farklı istekleri yalnız "---" olan bir satırla ayır; her biri bir kez, hepsi aynı anda gider (N yok sayılır). Payload listesi: tek isteğe §işaret§ koy, her payload için bir istek üretilir.</span>
         <textarea id="race-req" class="raw-ta" rows="8" spellcheck="false" data-i18n-ph="race.reqPh" placeholder="'Seçili isteği yükle' ile History'den bir isteği alın (tüm header'lar + body korunur)"></textarea>
+        <label class="lbl" data-i18n="race.payloads">Payload listesi (her satır bir istek; boşsa kullanılmaz)</label>
+        <textarea id="race-payloads" class="raw-ta" rows="3" spellcheck="false"></textarea>
         <div class="rep-row">
           <button id="race-run" data-i18n="race.run">Saldır (N kez)</button>
           <label class="inline"><input id="race-hex" type="checkbox" /> <span data-i18n="race.hex">gönderilen isteği hex göster</span></label>
@@ -556,7 +560,7 @@
         <div class="intr-table-wrap">
           <table id="race-table">
             <thead><tr>
-              <th>#</th><th>status</th><th data-i18n="race.th.length">uzunluk</th><th data-i18n="race.th.lastByte">son bayt @ms</th><th data-i18n="race.th.arrival">varış @ms</th><th data-i18n="race.th.signature">imza</th><th data-i18n="race.th.error">hata</th>
+              <th>#</th><th data-i18n="race.th.request">istek</th><th>status</th><th data-i18n="race.th.length">uzunluk</th><th data-i18n="race.th.lastByte">son bayt @ms</th><th data-i18n="race.th.arrival">varış @ms</th><th data-i18n="race.th.signature">imza</th><th data-i18n="race.th.error">hata</th>
             </tr></thead>
             <tbody id="race-tbody"></tbody>
           </table>

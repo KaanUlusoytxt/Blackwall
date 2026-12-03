@@ -42,6 +42,7 @@ class WireServer:
         self.sock.listen(16)
         self.port = self.sock.getsockname()[1]
         self.requests: list[bytes] = []
+        self.completed_at: list[float] = []   # monotonic time each request was fully read
         self.responses: dict[bytes, bytes] = {}
         self._stop = False
         threading.Thread(target=self._serve, daemon=True).start()
@@ -76,13 +77,19 @@ class WireServer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with conn:
-                req = self._read_request(conn)
-                self.requests.append(req)
-                line = req.split(b"\r\n", 1)[0]
-                resp = next((r for k, r in self.responses.items() if k in line),
-                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                conn.sendall(resp)
+            # One thread per connection, so concurrent (race) requests are seen as such.
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        import time
+        with conn:
+            req = self._read_request(conn)
+            self.completed_at.append(time.monotonic())
+            self.requests.append(req)
+            line = req.split(b"\r\n", 1)[0]
+            resp = next((r for k, r in self.responses.items() if k in line),
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            conn.sendall(resp)
 
     def close(self) -> None:
         self._stop = True
@@ -134,6 +141,8 @@ class H2Server:
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.requests: list[list[tuple[bytes, bytes]]] = []
+        self.bodies: dict[bytes, bytes] = {}          # :path -> request body
+        self.end_stream_reads: list[int] = []         # which recv() delivered each END_STREAM
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self) -> None:
@@ -154,15 +163,25 @@ class H2Server:
             h2c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
             h2c.initiate_connection()
             conn_sock.sendall(h2c.data_to_send())
+            paths: dict[int, bytes] = {}
+            reads = 0
             try:
                 while True:   # keep the connection open: clients reuse it for more streams
                     data = conn_sock.recv(65536)
                     if not data:
                         break
+                    reads += 1
                     for ev in h2c.receive_data(data):
                         if isinstance(ev, h2.events.RequestReceived):
-                            self.requests.append([(bytes(k), bytes(v)) for k, v in ev.headers])
+                            hdrs = [(bytes(k), bytes(v)) for k, v in ev.headers]
+                            self.requests.append(hdrs)
+                            paths[ev.stream_id] = dict(hdrs).get(b":path", b"")
+                        if isinstance(ev, h2.events.DataReceived):
+                            key = paths.get(ev.stream_id, b"")
+                            self.bodies[key] = self.bodies.get(key, b"") + ev.data
+                            h2c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
                         if isinstance(ev, h2.events.StreamEnded):
+                            self.end_stream_reads.append(reads)
                             h2c.send_headers(ev.stream_id, [(":status", "200"), ("content-length", "2")])
                             h2c.send_data(ev.stream_id, b"h2", end_stream=True)
                     conn_sock.sendall(h2c.data_to_send())
