@@ -1,7 +1,5 @@
 <div align="center">
-  <img src="blackwall/web/static/blackwall.svg" width="96" height="96" alt="Blackwall logo" />
-
-  # Blackwall
+  <img src="docs/blackwall-wordmark.svg" width="460" alt="Blackwall" />
 
   **A mitmproxy-powered web pentesting tool — built from scratch to solve PortSwigger Web Security Academy labs.**
 

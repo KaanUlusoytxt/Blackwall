@@ -229,12 +229,12 @@ def main() -> int:
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
 
     window = webview.create_window(
-        "Blackwall // Breach Protocol",
+        "Blackwall",
         url=f"http://{WEB_HOST}:{WEB_PORT}/",
         width=1400,
         height=900,
         min_size=(900, 600),
-        background_color="#0a0a0a",  # avoid a white flash while loading
+        background_color="#080103",  # avoid a white flash while loading
         js_api=_ClipboardApi(),      # native copy (avoids a Qt clipboard-permission crash)
     )
 
@@ -253,7 +253,7 @@ def main() -> int:
 
     try:
         # Pin the Qt backend (avoid a noisy traceback when the GTK 'gi' module is missing).
-        webview.start(gui="qt")
+        webview.start(gui="qt", icon=str(ROOT / "blackwall" / "web" / "static" / "blackwall.png"))
     finally:
         cleanup()
     return 0
