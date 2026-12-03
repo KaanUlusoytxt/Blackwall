@@ -262,7 +262,8 @@ def import_har(conn, har: dict) -> int:
 
 
 # -- HTML report -------------------------------------------------------------------
-SEV_COLORS = {"high": "#c4122f", "medium": "#d9661f", "low": "#b08900", "info": "#5c6370"}
+# Light variant of the Blackwall palette (printable): one red family + greys.
+SEV_COLORS = {"high": "#9b082f", "medium": "#cc3b5e", "low": "#3e0611", "info": "#4a4a4a"}
 
 
 def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str, str]:
@@ -296,19 +297,23 @@ def report_html(conn, lang: str = "tr", min_sev: str = "info", host: Optional[st
     parts = [f"""<!doctype html><html lang="{'tr' if tr else 'en'}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)}</title>
 <style>
-body {{ font: 15px/1.55 Georgia, 'Source Serif 4', serif; color: #1c1c1c; max-width: 980px; margin: 40px auto; padding: 0 24px; }}
-h1 {{ font-size: 30px; margin: 0 0 4px; letter-spacing: .01em; }}
-h2 {{ font-size: 21px; margin: 38px 0 6px; padding-top: 18px; border-top: 2px solid #1c1c1c; }}
-h3 {{ font: 600 13px/1.4 ui-monospace, 'JetBrains Mono', monospace; letter-spacing: .08em; color: #555; margin: 18px 0 4px; }}
-.meta {{ color: #666; font-size: 13px; }}
-.sev {{ font: 700 12px ui-monospace, monospace; letter-spacing: .1em; }}
-table.sum {{ border-collapse: collapse; margin: 14px 0; font: 14px ui-monospace, monospace; }}
-table.sum td {{ padding: 3px 18px 3px 0; }}
+body {{ font: 15px/1.6 'Hanken Grotesk', system-ui, sans-serif; color: #1a0309; background: #f6efef; max-width: 980px; margin: 48px auto; padding: 0 28px; }}
+h1 {{ font: 500 34px/1.15 'Source Serif 4', Georgia, serif; letter-spacing: -.01em; margin: 0 0 6px; }}
+h2 {{ font: 500 23px/1.25 'Source Serif 4', Georgia, serif; letter-spacing: -.01em; margin: 44px 0 6px; padding-top: 16px;
+      background: linear-gradient(90deg, #9b082f 0 56px, #e3cfd3 56px 100%) top left / 100% 1px no-repeat; }}
+h3 {{ font: 600 12px/1.4 'Hanken Grotesk', system-ui, sans-serif; letter-spacing: .04em; color: #7f182e; margin: 18px 0 4px; }}
+p {{ margin: 4px 0 10px; }}
+.meta {{ color: #6b5a5e; font-size: 13px; }}
+.sev {{ font: 600 12px 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .06em; }}
+table.sum {{ border-collapse: collapse; margin: 18px 0; font: 14px 'JetBrains Mono', ui-monospace, monospace; }}
+table.sum td {{ padding: 2px 22px 2px 0; }}
 table.idx {{ border-collapse: collapse; width: 100%; font-size: 13.5px; }}
-table.idx th, table.idx td {{ text-align: left; padding: 4px 8px 4px 0; border-bottom: 1px solid #ddd; vertical-align: top; }}
-pre {{ font: 12px/1.45 ui-monospace, 'JetBrains Mono', monospace; background: #f6f5f3; padding: 10px 12px; white-space: pre-wrap; word-break: break-all; margin: 4px 0; }}
-a {{ color: #c4122f; }}
-@media print {{ h2 {{ break-before: page; }} pre {{ max-height: none; }} }}
+table.idx th {{ text-align: left; font-weight: 600; color: #6b5a5e; padding: 4px 10px 6px 0; border-bottom: 1px solid #3e0611; }}
+table.idx td {{ padding: 5px 10px 5px 0; border-bottom: 1px solid #e3cfd3; vertical-align: top; }}
+pre {{ font: 12px/1.5 'JetBrains Mono', ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; margin: 4px 0;
+       padding: 10px 12px; background: linear-gradient(90deg, #ead9dc 0%, rgba(234, 217, 220, .5) 50%, transparent 88%); }}
+a {{ color: #9b082f; }}
+@media print {{ body {{ background: #fff; margin: 0 auto; }} h2 {{ break-before: page; }} }}
 </style></head><body>
 <h1>{esc(title)}</h1>
 <div class="meta">{esc(L('Oluşturulma', 'Generated'))}: {esc(now)} · Blackwall {esc(_version())} · {esc(L('Hedefler', 'Targets'))}: {esc(', '.join(hosts) or '—')}</div>

@@ -9,14 +9,13 @@
 <body>
   <!-- Boot screen: pure CSS, disappears after ~3s and reveals the app -->
   <div id="boot" aria-hidden="true">
-    <div class="boot-scan"></div>
-    <div class="boot-title">BLACKWALL</div>
-    <div class="boot-sub" data-i18n="boot.sub">// BREACH PROTOCOL</div>
+    <div class="boot-title">Blackwall</div>
     <div class="boot-bar"></div>
   </div>
 
   <header class="topbar">
-    <div class="brand"><img src="/static/blackwall.svg" alt="" width="32" height="32" style="vertical-align:middle;margin-right:8px;" /> BLACKWALL<span style="color:var(--muted);font-size:10px;letter-spacing:.2em;margin-left:10px;">// BREACH PROTOCOL</span></div>
+    <div class="brand">Blackwall</div>
+    <canvas id="bw-horizon" aria-hidden="true"></canvas>
     <div class="controls">
       <select id="lang-select" title="language / dil">
         <option value="tr">TR</option>
@@ -24,7 +23,7 @@
       </select>
       <input id="search" type="search" data-i18n-ph="search.ph" placeholder="url / host / method filtrele…" />
       <label class="auto"><input id="autorefresh" type="checkbox" checked /> <span data-i18n="topbar.autorefresh">otomatik yenile</span></label>
-      <button id="open-browser" data-i18n="topbar.openBrowser" data-i18n-title="topbar.openBrowser.title" title="Proxy'ye ayarlı, sertifikası yüklü geçici tarayıcı aç">🌐 Tarayıcı Aç</button>
+      <button id="open-browser" data-i18n="topbar.openBrowser" data-i18n-title="topbar.openBrowser.title" title="Proxy'ye ayarlı, sertifikası yüklü geçici tarayıcı aç">Tarayıcı Aç</button>
       <button id="hf-toggle" data-i18n="hf.toggle">Filtre ▾</button>
       <button id="refresh" data-i18n="topbar.refresh">Yenile</button>
       <button id="clear" class="danger" data-i18n="topbar.clear">Temizle</button>
@@ -88,8 +87,8 @@
         <div class="rep-row">
           <button id="req-to-repeater" data-i18n="req.toRepeater">→ Repeater (yeni sekme)</button>
           <select id="ann-hl" data-i18n-title="ann.hl" title="vurgu rengi">
-            <option value="">—</option><option value="red">●red</option><option value="orange">●orange</option>
-            <option value="yellow">●yellow</option><option value="green">●green</option><option value="blue">●blue</option><option value="purple">●purple</option>
+            <option value="">—</option><option value="red" data-i18n="hl.red">kırmızı</option><option value="orange" data-i18n="hl.orange">bordo</option>
+            <option value="yellow" data-i18n="hl.yellow">gül</option><option value="green" data-i18n="hl.green">beyaz</option><option value="blue" data-i18n="hl.blue">gri</option><option value="purple" data-i18n="hl.purple">karanlık</option>
           </select>
           <input id="ann-note" type="text" data-i18n-ph="ann.notePh" placeholder="not" />
           <button id="ann-save" class="mini" data-i18n="ann.save">not kaydet</button>

@@ -42,10 +42,15 @@ function statusClass(code) {
   return "s-" + String(code)[0];
 }
 
+let bwLastFlowId = null;   // newest id already shown: newer rows get the detection sweep
 function renderFlows(flows) {
   body.innerHTML = "";
+  const top = flows.reduce((m, f) => Math.max(m, f.id), 0);
+  const fresh = bwLastFlowId == null ? 0 : flows.filter((f) => f.id > bwLastFlowId).length;
+  if (fresh && window.bwHorizon) window.bwHorizon.pulse(fresh);
   for (const f of flows) {
     const tr = document.createElement("tr");
+    if (bwLastFlowId != null && f.id > bwLastFlowId) tr.classList.add("bw-new");
     if (f.id === selectedId) tr.classList.add("sel");
     const blocked = f.source === "blocked";
     if (blocked) tr.classList.add("blocked");
@@ -66,6 +71,8 @@ function renderFlows(flows) {
     tr.onclick = () => selectFlow(f.id);
     body.appendChild(tr);
   }
+  if (top > (bwLastFlowId || 0)) bwLastFlowId = top;
+  else if (bwLastFlowId == null) bwLastFlowId = top;
 }
 
 function escapeHtml(s) {
@@ -1053,7 +1060,7 @@ function ensureGrepUI(terms) {
     th.className = "grep-col";
     th.dataset.sort = "grep:" + i;
     th.title = t2;
-    th.textContent = "🔎 " + grepLabel(t2);
+    th.textContent = "" + grepLabel(t2);
     th.onclick = () => {
       const key = th.dataset.sort;
       if (intr.sort.key === key) intr.sort.dir *= -1;
@@ -2565,6 +2572,13 @@ async function issLoad() {
   const badge = $("#is-badge");
   const urgent = (data.counts.high || 0) + (data.counts.medium || 0);
   badge.hidden = !urgent;
+  // A new high/medium finding tears the Issues tab once (~150 ms).
+  if (iss.urgent != null && urgent > iss.urgent) {
+    const tab = document.querySelector('.tab[data-pane="issues"]');
+    if (tab) { tab.classList.remove("bw-tear"); void tab.offsetWidth; tab.classList.add("bw-tear");
+      setTimeout(() => tab.classList.remove("bw-tear"), 200); }
+  }
+  iss.urgent = urgent;
   badge.textContent = urgent;
   $("#is-progress").textContent = data.scanned_upto < data.last_flow
     ? t("is.scanning", { a: data.scanned_upto, b: data.last_flow }) : t("is.upToDate", { n: data.last_flow });
@@ -2686,7 +2700,7 @@ async function scPoll() {
     const tr = el("tr", {},
       el("td", { text: j.id }),
       el("td", { text: t("istate." + j.state, null, j.state) }),
-      el("td", { text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}` }),
+      el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}` })),
       el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
       el("td", { text: j.current || "" }),
       el("td", {}, j.state === "running"
@@ -3027,3 +3041,86 @@ $("#pl-examples").onclick = async () => {
 };
 $("#pl-log-clear").onclick = async () => { await ssJson("/api/plugins/log", "DELETE"); plLog(); };
 document.querySelector('.tab[data-pane="plugins"]').addEventListener("click", plLoad);
+
+
+// ---- Infection: scan progress as a strip of tiles ------------------------
+// Tiles stay the same elements between polls so newly reached ones turn red
+// in a wave (staggered transitions); a tile flares where a finding appeared.
+const SC_TILE_N = 40;
+const scTileState = {};
+function scTiles(j) {
+  let st = scTileState[j.id];
+  if (!st) {
+    const box = el("div", { class: "sc-tiles", title: `${j.points_done}/${j.points_total}` });
+    for (let i = 0; i < SC_TILE_N; i++) box.appendChild(el("i"));
+    st = scTileState[j.id] = { box, on: 0, found: 0 };
+  }
+  const target = j.points_total ? Math.round((j.points_done / j.points_total) * SC_TILE_N) : 0;
+  const tiles = st.box.children;
+  for (let i = st.on; i < target; i++) {
+    tiles[i].style.transitionDelay = ((i - st.on) * 35) + "ms";
+    tiles[i].classList.add("on");
+  }
+  if (j.found.length > st.found && target > 0) tiles[Math.max(0, target - 1)].classList.add("hit");
+  st.on = Math.max(st.on, target);
+  st.found = j.found.length;
+  st.box.title = `${j.points_done}/${j.points_total}`;
+  return st.box;
+}
+
+// ---- Signal: the horizon under the top bar follows live proxy traffic ------
+// A bright core line with symmetric bars; idle it breathes slowly, new History
+// rows swell it, and it settles back. Edges dissolve into the ground.
+window.bwHorizon = (() => {
+  const cv = document.getElementById("bw-horizon");
+  if (!cv || !cv.getContext) return null;
+  const ctx = cv.getContext("2d");
+  const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let level = 0, target = 0, t0 = performance.now(), raf = 0;
+  const seeds = Array.from({ length: 512 }, (_, i) => Math.sin(i * 12.9898) * 43758.5453 % 1);
+
+  function size() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    cv.width = Math.max(1, Math.floor(cv.clientWidth * dpr));
+    cv.height = Math.max(1, Math.floor(cv.clientHeight * dpr));
+  }
+  function draw(now) {
+    const w = cv.width, h = cv.height, mid = h / 2, cx = w / 2;
+    const time = (now - t0) / 1000;
+    level += (target - level) * 0.04;
+    target *= 0.985;
+    ctx.clearRect(0, 0, w, h);
+    const step = Math.max(3, Math.round(w / 220));
+    for (let x = 0; x <= cx; x += step) {
+      const d = x / cx;                                   // 0 centre .. 1 edge
+      const fade = Math.pow(1 - d, 1.6);                  // edges dissolve
+      const n = Math.abs(seeds[((x / step) | 0) % 512]);
+      const breath = 0.18 + 0.12 * Math.sin(time * 0.9 + d * 7 + n * 6);
+      const amp = (breath + level * (0.45 + 0.55 * n)) * fade * mid;
+      if (amp < 0.4) continue;
+      const a = Math.min(1, 0.35 + level) * fade;
+      ctx.fillStyle = `rgba(${level > 0.55 && n > 0.7 ? "255,88,128" : "204,59,94"},${a.toFixed(3)})`;
+      ctx.fillRect(cx + x, mid - amp, Math.max(1, step - 2), amp * 2);
+      ctx.fillRect(cx - x - step + 2, mid - amp, Math.max(1, step - 2), amp * 2);
+    }
+    const core = ctx.createLinearGradient(0, 0, w, 0);
+    core.addColorStop(0, "rgba(204,59,94,0)");
+    core.addColorStop(0.35, "rgba(204,59,94,.9)");
+    core.addColorStop(0.5, "rgba(255,240,244,1)");
+    core.addColorStop(0.65, "rgba(204,59,94,.9)");
+    core.addColorStop(1, "rgba(204,59,94,0)");
+    ctx.fillStyle = core;
+    ctx.shadowColor = "rgba(204,59,94,.8)";
+    ctx.shadowBlur = 6 + level * 10;
+    ctx.fillRect(0, mid - 0.5, w, Math.max(1, (window.devicePixelRatio || 1)));
+    ctx.shadowBlur = 0;
+    if (!still) raf = requestAnimationFrame(draw);
+  }
+  size();
+  window.addEventListener("resize", () => { size(); if (still) draw(performance.now()); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelAnimationFrame(raf); else if (!still) raf = requestAnimationFrame(draw);
+  });
+  raf = requestAnimationFrame(draw);
+  return { pulse(n) { target = Math.min(1, target + 0.12 + Math.min(n, 20) * 0.04); } };
+})();

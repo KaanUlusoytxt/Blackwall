@@ -7,7 +7,7 @@ const I18N = {
     // Top bar
     "search.ph": "url / host / method filtrele…",
     "topbar.autorefresh": "otomatik yenile",
-    "topbar.openBrowser": "🌐 Tarayıcı Aç",
+    "topbar.openBrowser": "Tarayıcı Aç",
     "topbar.openBrowser.title": "Proxy'ye ayarlı, sertifikası yüklü geçici tarayıcı aç",
     "topbar.refresh": "Yenile",
     "topbar.clear": "Temizle",
@@ -606,12 +606,18 @@ const I18N = {
     "pl.none": "Klasörde eklenti yok",
     "pl.run": "Çalıştır",
     "pl.copied": "{n} örnek kopyalandı",
+    "hl.red": "kırmızı",
+    "hl.orange": "bordo",
+    "hl.yellow": "gül",
+    "hl.green": "beyaz",
+    "hl.blue": "gri",
+    "hl.purple": "karanlık",
   },
 
   en: {
     "search.ph": "filter url / host / method…",
     "topbar.autorefresh": "auto refresh",
-    "topbar.openBrowser": "🌐 Open Browser",
+    "topbar.openBrowser": "Open Browser",
     "topbar.openBrowser.title": "Open a throwaway browser pre-configured with the proxy and CA",
     "topbar.refresh": "Refresh",
     "topbar.clear": "Clear",
@@ -1197,6 +1203,12 @@ const I18N = {
     "pl.none": "No plugins in the folder",
     "pl.run": "Run",
     "pl.copied": "{n} example(s) copied",
+    "hl.red": "red",
+    "hl.orange": "maroon",
+    "hl.yellow": "rose",
+    "hl.green": "white",
+    "hl.blue": "grey",
+    "hl.purple": "dark",
   },
 };
 
