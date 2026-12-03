@@ -502,3 +502,10 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
   #boot { display: none; }
 }
+
+/* MCP discovery */
+#mcp-endpoint { flex: 1; font-family: var(--mono); font-size: 12px; }
+#mcp-headers { width: 100%; resize: vertical; background: #000; font-family: var(--mono); }
+.mcp-list h4 { margin: 12px 0 4px; }
+.mcp-item { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; }
+.mcp-item code { color: var(--fg-strong); }

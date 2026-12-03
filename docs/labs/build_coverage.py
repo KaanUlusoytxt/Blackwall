@@ -40,7 +40,9 @@ GAPS = OrderedDict([
     ("G10", ("Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk.", "13")),
     ("G11", ("No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of "
              "WebSocket messages; only injection into a live connection.", "13")),
-    ("G12", ("Streaming responses (SSE) in Repeater are untested; MCP-over-HTTP labs may need them.", "13")),
+    ("G12", ("**Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open "
+             "streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / "
+             "prompts) and turns each into a Repeater request.", "13 ✓")),
     ("G13", ("Decoder lacks Hackvertor-style encodings (numeric/hex XML entities for every character, "
              "unicode escapes).", "13")),
     ("EXT", ("Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper).", "—")),
@@ -106,10 +108,10 @@ RULES = [
     ("race-conditions", None, OK, "Race (request groups)", []),
     ("nosql-injection", None, OK, "Repeater, Intruder", []),
     ("api-testing", None, OK, "Repeater, content discovery", []),
-    ("llm-attacks/ai-powered-scanner-vulnerabilities", None, CHECK, "Browser, Repeater", []),
+    ("llm-attacks/ai-powered-scanner-vulnerabilities", None, OK, "Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner", []),
     ("llm-attacks", None, OK, "Browser, exploit server", []),
     ("web-cache-deception", None, OK, "Repeater, Intruder", []),
-    ("mcp", None, CHECK, "Repeater", ["G12"]),
+    ("mcp", None, OK, "Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server", []),
 ]
 
 # Labs solved end to end with Blackwall alone (title -> date). Filled in during Faz 17.

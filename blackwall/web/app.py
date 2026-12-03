@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, netcfg, plugins, project, rawrequest
+from blackwall import dommon, mcpclient, netcfg, plugins, project, rawrequest
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -492,6 +492,8 @@ def api_repeater_send(reqdata: RepeaterRequest):
                 verify_tls=reqdata.verify_tls,
             )
             notes += send_notes
+            if resp.extensions.get("bw_stream_note"):
+                notes.append(resp.extensions["bw_stream_note"])
             # Record what was really sent (global headers, session rules, plugins).
             headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
             body = sent_req.content or None
@@ -529,6 +531,23 @@ def api_repeater_send(reqdata: RepeaterRequest):
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
     return detail
+
+
+class McpDiscover(BaseModel):
+    endpoint: str                          # e.g. https://lab.example/mcp
+    headers: list[tuple[str, str]] = Field(default_factory=list)   # e.g. Authorization
+    verify_tls: bool = False
+    timeout: float = 20.0
+
+
+@app.post("/api/mcp/discover")
+def api_mcp_discover(body: McpDiscover):
+    url = httpx.URL(body.endpoint.strip())
+    if url.scheme not in ("http", "https") or not url.host:
+        raise HTTPException(400, "endpoint must be an http(s) URL, e.g. https://target/mcp")
+    _require_scope(url.host)
+    return mcpclient.discover(str(url), [(k, v) for k, v in body.headers if k.strip()],
+                              verify_tls=body.verify_tls, timeout=body.timeout)
 
 
 # Repeater tabs are kept in the DB (and so in .bwproj project files), like Burp.

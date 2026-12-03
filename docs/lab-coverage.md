@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **223** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **11** · solved: **0**
+**279 labs** — ✅ ready: **233** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -26,7 +26,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G9 | No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype pollution gadgets); browser devtools instead. | 12 | 15 |
 | G10 | Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk. | 1 | 13 |
 | G11 | No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of WebSocket messages; only injection into a live connection. | 1 | 13 |
-| G12 | Streaming responses (SSE) in Repeater are untested; MCP-over-HTTP labs may need them. | 6 | 13 |
+| G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
 | G13 | Decoder lacks Hackvertor-style encodings (numeric/hex XML entities for every character, unicode escapes). | 1 | 13 |
 | EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 9 | — |
 
@@ -63,9 +63,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [race-conditions](#race-conditions) | 6 | 6 | 0 | 0 | 0 |
 | [nosql-injection](#nosql-injection) | 4 | 4 | 0 | 0 | 0 |
 | [api-testing](#api-testing) | 5 | 5 | 0 | 0 | 0 |
-| [llm-attacks](#llm-attacks) | 8 | 4 | 0 | 0 | 4 |
+| [llm-attacks](#llm-attacks) | 8 | 8 | 0 | 0 | 0 |
 | [web-cache-deception](#web-cache-deception) | 5 | 5 | 0 | 0 | 0 |
-| [mcp](#mcp) | 6 | 0 | 0 | 0 | 6 |
+| [mcp](#mcp) | 6 | 6 | 0 | 0 | 0 |
 
 ### sql-injection
 
@@ -480,10 +480,10 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Exploiting vulnerabilities in LLM APIs | ✅ | Browser, exploit server |  |  |
 | Practitioner | Indirect prompt injection | ✅ | Browser, exploit server |  |  |
 | Expert | Exploiting insecure output handling in LLMs | ✅ | Browser, exploit server |  |  |
-| Apprentice | Exploiting AI agents to perform destructive actions | ❓ | Browser, Repeater |  |  |
-| Apprentice | Exploiting AI agents to exfiltrate sensitive information | ❓ | Browser, Repeater |  |  |
-| Practitioner | Exploiting AI agents to trigger secondary vulnerabilities | ❓ | Browser, Repeater |  |  |
-| Practitioner | Bypassing AI scanner defenses to exfiltrate sensitive information | ❓ | Browser, Repeater |  |  |
+| Apprentice | Exploiting AI agents to perform destructive actions | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
+| Apprentice | Exploiting AI agents to exfiltrate sensitive information | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
+| Practitioner | Exploiting AI agents to trigger secondary vulnerabilities | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
+| Practitioner | Bypassing AI scanner defenses to exfiltrate sensitive information | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
 
 ### web-cache-deception
 
@@ -499,9 +499,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | SQL injection in an MCP server tool | ❓ | Repeater | G12 |  |
-| Apprentice | Broken access control in an MCP server tool | ❓ | Repeater | G12 |  |
-| Apprentice | MCP server hides tools without restricting them | ❓ | Repeater | G12 |  |
-| Practitioner | MCP server authentication fails open | ❓ | Repeater | G12 |  |
-| Practitioner | MCP session ID used for authentication | ❓ | Repeater | G12 |  |
-| Expert | MCP OAuth account takeover via dynamic client registration | ❓ | Repeater | G12 |  |
+| Apprentice | SQL injection in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Apprentice | Broken access control in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Apprentice | MCP server hides tools without restricting them | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Practitioner | MCP server authentication fails open | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Practitioner | MCP session ID used for authentication | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Expert | MCP OAuth account takeover via dynamic client registration | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |

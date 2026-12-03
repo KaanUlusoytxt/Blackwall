@@ -3190,3 +3190,98 @@ window.bwHorizon = (() => {
   raf = requestAnimationFrame(draw);
   return { pulse(n) { target = Math.min(1, target + 0.12 + Math.min(n, 20) * 0.04); } };
 })();
+
+// ---- MCP discovery -------------------------------------------------------
+// Everything shown here comes from the target server: only textContent is used.
+const mcp = { last: null };
+
+function mcpHeaderLines() {
+  return $("#mcp-headers").value.split("\n").map((l) => l.trim()).filter((l) => l.includes(":"));
+}
+
+// A Repeater tab with a JSON-RPC POST to the endpoint (session id + extra headers).
+function mcpToRepeater(name, message) {
+  const endpoint = $("#mcp-endpoint").value.trim();
+  const { origin, path } = repSplitUrl(endpoint);
+  const lines = [`POST ${path} HTTP/1.1`, "Host: " + origin.replace(/^[a-z]+:\/\//i, ""),
+    "Content-Type: application/json", "Accept: application/json, text/event-stream"];
+  if (mcp.last && mcp.last.session_id) lines.push("Mcp-Session-Id: " + mcp.last.session_id);
+  lines.push(...mcpHeaderLines());
+  repNewTab({ target: origin, raw: lines.join("\n") + "\n\n" + JSON.stringify(message, null, 0) }, name);
+  const tab = document.querySelector('.tab[data-pane="repeater"]');
+  if (tab) tab.click();
+}
+
+// Argument skeleton from a JSON schema (optional arguments included: they are attack surface).
+function mcpSkeleton(schema) {
+  const out = {};
+  for (const [k, p] of Object.entries((schema && schema.properties) || {})) {
+    const t = Array.isArray(p.type) ? p.type[0] : p.type;
+    out[k] = p.default !== undefined ? p.default
+      : t === "number" || t === "integer" ? 0 : t === "boolean" ? false
+      : t === "array" ? [] : t === "object" ? {} : "";
+  }
+  return out;
+}
+
+let mcpSeq = 10;
+function mcpList(title, items, toMessage, describe) {
+  const box = el("div", { class: "mcp-list" }, el("h4", { text: `${title} (${items.length})` }));
+  for (const it of items) {
+    const row = el("div", { class: "mcp-item" },
+      el("button", { class: "mini", text: "→ Repeater", onclick: () => mcpToRepeater(it.name || it.uri || it.uriTemplate, toMessage(it)) }),
+      el("code", { text: it.name || it.uri || it.uriTemplate || "?" }),
+      el("span", { class: "hint", text: " " + (describe(it) || "") }));
+    box.appendChild(row);
+  }
+  return box;
+}
+
+function mcpRender(d) {
+  mcp.last = d;
+  $("#mcp-result").hidden = false;
+  const info = d.server_info ? `${d.server_info.name || "?"} ${d.server_info.version || ""}` : "—";
+  $("#mcp-server").textContent = `${info} · protocol ${d.protocol_version || "?"} · ${t("mcp.session")}: ${d.session_id || t("mcp.none")}`;
+  $("#mcp-instructions").hidden = !d.instructions;
+  $("#mcp-instructions").textContent = d.instructions || "";
+  $("#mcp-errors").textContent = (d.errors || []).join(" · ") + (d.www_authenticate ? " · WWW-Authenticate: " + d.www_authenticate : "");
+  const lists = $("#mcp-lists");
+  lists.innerHTML = "";
+  lists.appendChild(mcpList("tools", d.tools || [],
+    (x) => ({ jsonrpc: "2.0", id: ++mcpSeq, method: "tools/call", params: { name: x.name, arguments: mcpSkeleton(x.inputSchema) } }),
+    (x) => [x.description, x.inputSchema && x.inputSchema.properties ? "(" + Object.keys(x.inputSchema.properties).join(", ") + ")" : ""].filter(Boolean).join(" ")));
+  lists.appendChild(mcpList("resources", d.resources || [],
+    (x) => ({ jsonrpc: "2.0", id: ++mcpSeq, method: "resources/read", params: { uri: x.uri } }),
+    (x) => [x.name !== x.uri ? x.name : "", x.mimeType, x.description].filter(Boolean).join(" · ")));
+  lists.appendChild(mcpList("resource templates", d.resource_templates || [],
+    (x) => ({ jsonrpc: "2.0", id: ++mcpSeq, method: "resources/read", params: { uri: x.uriTemplate } }),
+    (x) => [x.name, x.description].filter(Boolean).join(" · ")));
+  lists.appendChild(mcpList("prompts", d.prompts || [],
+    (x) => ({ jsonrpc: "2.0", id: ++mcpSeq, method: "prompts/get",
+              params: { name: x.name, arguments: Object.fromEntries((x.arguments || []).map((a) => [a.name, ""])) } }),
+    (x) => [x.description, (x.arguments || []).length ? "(" + x.arguments.map((a) => a.name).join(", ") + ")" : ""].filter(Boolean).join(" ")));
+}
+
+$("#mcp-discover").onclick = async () => {
+  const endpoint = $("#mcp-endpoint").value.trim();
+  if (!endpoint) { $("#mcp-state").textContent = t("mcp.needEndpoint"); return; }
+  const headers = mcpHeaderLines().map((l) => { const i = l.indexOf(":"); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+  $("#mcp-discover").disabled = true;
+  $("#mcp-state").textContent = t("mcp.running");
+  try {
+    const { ok, data } = await ssJson("/api/mcp/discover", "POST", { endpoint, headers });
+    if (!ok) { $("#mcp-state").textContent = "⚠ " + (data.detail || ""); return; }
+    mcpRender(data);
+    $("#mcp-state").textContent = t("mcp.done", { tools: data.tools.length, resources: data.resources.length,
+      templates: data.resource_templates.length, prompts: data.prompts.length });
+    loadFlows();
+  } finally {
+    $("#mcp-discover").disabled = false;
+  }
+};
+
+$("#mcp-init").onclick = () => {
+  if (!$("#mcp-endpoint").value.trim()) { $("#mcp-state").textContent = t("mcp.needEndpoint"); return; }
+  mcpToRepeater("initialize", { jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "repeater", version: "1.0" } } });
+};

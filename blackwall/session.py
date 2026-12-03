@@ -465,7 +465,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
-        resp = client.send(req, follow_redirects=follow_redirects)
+        resp = httpsend.send_sync(client, req, follow_redirects)
         _observe(resp, cfg)
         _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]
@@ -490,7 +490,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
         if req.extensions.get("bw_plugins_changed"):
             notes.append("plugins: request modified")
-        resp = await client.send(req, follow_redirects=follow_redirects)
+        resp = await httpsend.send_async(client, req, follow_redirects)
         if cfg["session"]["cookie_jar"]["enabled"]:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
@@ -504,7 +504,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
-        resp = await client.send(req, follow_redirects=follow_redirects)
+        resp = await httpsend.send_async(client, req, follow_redirects)
         await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]

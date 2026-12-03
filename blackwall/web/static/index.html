@@ -668,6 +668,25 @@
         <p class="hint" data-i18n="tl.hint">Sequencer, Param Miner ve yetki testi History'de seçili isteği kullanır (yetki testi Target'ta seçili yolu da kullanabilir).</p>
 
         <details class="ss-sec" open>
+          <summary lang="en">MCP</summary>
+          <p class="hint" data-i18n="mcp.hint">MCP sunucusunu doğrudan keşfet: initialize, tools/list, resources/list, resources/templates/list, prompts/list. Her biri History'ye düşer; her araç, kaynak ve prompt hazır bir Repeater isteği olur.</p>
+          <div class="ss-row">
+            <input id="mcp-endpoint" type="text" placeholder="https://hedef/mcp" />
+            <button id="mcp-discover" data-i18n="mcp.discover">Keşfet</button>
+            <button id="mcp-init" class="mini" data-i18n="mcp.toRepeater">initialize → Repeater</button>
+            <span id="mcp-state" class="hint"></span>
+          </div>
+          <label class="lbl" data-i18n="mcp.headers">Ek header'lar (her satır İsim: değer — ör. Authorization: Bearer …)</label>
+          <textarea id="mcp-headers" rows="2" spellcheck="false"></textarea>
+          <div id="mcp-result" hidden>
+            <div class="hint" id="mcp-server"></div>
+            <pre id="mcp-instructions" class="raw" hidden></pre>
+            <div id="mcp-errors" class="hint"></div>
+            <div id="mcp-lists"></div>
+          </div>
+        </details>
+
+        <details class="ss-sec" open>
           <summary>Sequencer</summary>
           <div class="ss-row">
             <span class="hint" data-i18n="sq.from">token kaynağı:</span>

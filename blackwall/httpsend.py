@@ -11,6 +11,7 @@ Rules (identical for both tools):
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Optional, Union
 
@@ -172,3 +173,91 @@ def build_request(
     if changed:
         req.extensions["bw_plugins_changed"] = True   # lets callers record what was really sent
     return req, render_sent(req)
+
+
+# ---------------------------------------------------------------------------
+# Reading responses: server-sent event streams (MCP "Streamable HTTP")
+# ---------------------------------------------------------------------------
+# An MCP server may answer a JSON-RPC POST with an event stream that it keeps
+# open. Reading "until the server closes" would hang until the timeout and then
+# lose everything; instead the stream is read until the JSON-RPC response for
+# the request's id has arrived (or it ends / times out, keeping what came).
+def _rpc_id(body: Optional[bytes]):
+    if not body or not body.lstrip().startswith(b"{"):
+        return None
+    try:
+        msg = json.loads(body)
+    except ValueError:
+        return None
+    return msg.get("id") if isinstance(msg, dict) else None
+
+
+def sse_has_response(data: bytes, rpc_id) -> bool:
+    """True when an event in ``data`` is the JSON-RPC result/error for ``rpc_id``."""
+    for event in re.split(rb"\r?\n\r?\n", data):
+        payload = b"\n".join(ln[5:].lstrip(b" ") for ln in event.splitlines() if ln.startswith(b"data:"))
+        if not payload:
+            continue
+        try:
+            msg = json.loads(payload)
+        except ValueError:
+            continue
+        for m in (msg if isinstance(msg, list) else [msg]):
+            if isinstance(m, dict) and m.get("id") == rpc_id and ("result" in m or "error" in m):
+                return True
+    return False
+
+
+def _is_stream(resp: httpx.Response) -> bool:
+    return "text/event-stream" in resp.headers.get("content-type", "").lower()
+
+
+def _finish(resp: httpx.Response, chunks: list, note: Optional[str]) -> None:
+    # httpx keeps a read body in ``_content`` (what Response.read() itself sets).
+    resp._content = b"".join(chunks)
+    if note:
+        resp.extensions["bw_stream_note"] = note
+
+
+def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
+    """client.send that reads event streams up to the JSON-RPC response."""
+    resp = client.send(req, follow_redirects=follow_redirects, stream=True)
+    try:
+        if not _is_stream(resp):
+            resp.read()
+            return resp
+        rpc_id, chunks, note = _rpc_id(req.content), [], None
+        try:
+            for chunk in resp.iter_bytes():
+                chunks.append(chunk)
+                if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
+                    note = "event stream: stopped after the JSON-RPC response"
+                    break
+        except httpx.TimeoutException:
+            note = "event stream: still open at the timeout; showing what arrived"
+        _finish(resp, chunks, note)
+        return resp
+    finally:
+        resp.close()
+
+
+async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
+    """Async twin of send_sync."""
+    resp = await client.send(req, follow_redirects=follow_redirects, stream=True)
+    try:
+        if not _is_stream(resp):
+            await resp.aread()
+            return resp
+        rpc_id, chunks, note = _rpc_id(req.content), [], None
+        try:
+            async for chunk in resp.aiter_bytes():
+                chunks.append(chunk)
+                if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
+                    note = "event stream: stopped after the JSON-RPC response"
+                    break
+        except httpx.TimeoutException:
+            note = "event stream: still open at the timeout; showing what arrived"
+        _finish(resp, chunks, note)
+        return resp
+    finally:
+        await resp.aclose()
