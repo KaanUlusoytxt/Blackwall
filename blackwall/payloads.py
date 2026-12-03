@@ -22,11 +22,37 @@ from __future__ import annotations
 
 import itertools
 import re
+from pathlib import Path
 from typing import Optional
 
 from blackwall import tools
 
 TYPES = ("list", "numbers", "brute", "null", "recursive")
+
+# Built-in payload lists (Intruder "Add from list"): blackwall/wordlists/payloads/*.txt.
+# The first line, when it starts with "# ", describes the list; every other line is
+# a payload exactly as written ("#" alone is a payload — a delimiter candidate).
+LIST_DIR = Path(__file__).resolve().parent / "wordlists" / "payloads"
+
+
+def _read_list(name: str) -> tuple[str, list[str]]:
+    if not re.fullmatch(r"[a-z0-9-]+", name or "") or not (LIST_DIR / f"{name}.txt").is_file():
+        raise ValueError(f"unknown payload list: {name}")
+    lines = (LIST_DIR / f"{name}.txt").read_text("utf-8").split("\n")
+    desc = lines.pop(0)[2:].strip() if lines and lines[0].startswith("# ") else ""
+    return desc, [ln.rstrip("\r") for ln in lines if ln.rstrip("\r") != ""]
+
+
+def builtin_lists() -> list[dict]:
+    out = []
+    for p in sorted(LIST_DIR.glob("*.txt")):
+        desc, items = _read_list(p.stem)
+        out.append({"name": p.stem, "description": desc, "count": len(items)})
+    return out
+
+
+def builtin_list(name: str) -> list[str]:
+    return _read_list(name)[1]
 OPS = ("prefix", "suffix", "replace", "transform", "url-encode-all", "upper", "lower",
        "reverse", "skip-if")
 

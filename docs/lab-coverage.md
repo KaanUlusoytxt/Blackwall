@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **233** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **239** · 🟡 solvable with a workaround: **39** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -20,22 +20,22 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G3 | **Closed (Faz 13):** Raw HTTP/2 (malformed) decodes `\r\n`/`\xHH` escapes in header names and values, and pseudo-header lines (`:path: ...`) override the request line — request tunnelling. | 0 | 13 ✓ |
 | G4 | **Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and can send request 2 only after response 1 on the same connection — pause-based desync. | 0 | 13 ✓ |
 | G5 | **Closed (Faz 13):** the scanner unpacks nested data in parameter and cookie values (URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload. | 0 | 13 ✓ |
-| G6 | No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted. | 4 | 13 |
+| G6 | **Closed (Faz 13):** built-in payload lists in Intruder and Race (XSS tags, event handlers, delimiters, upload extensions, traversal sequences, JWT secrets). | 0 | 13 ✓ |
 | G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
-| G8 | No JWT HMAC secret brute force; needs hashcat or similar. | 1 | 13 |
+| G8 | **Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist). | 0 | 13 ✓ |
 | G9 | No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype pollution gadgets); browser devtools instead. | 12 | 15 |
 | G10 | Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk. | 1 | 13 |
 | G11 | No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of WebSocket messages; only injection into a live connection. | 1 | 13 |
 | G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
-| G13 | Decoder lacks Hackvertor-style encodings (numeric/hex XML entities for every character, unicode escapes). | 1 | 13 |
-| EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 9 | — |
+| G13 | **Closed (Faz 13):** Decoder and Intruder processing have every-character entities (`&#NN;`, `&#xHH;`), `\uXXXX` / `\xHH` escapes and their decoding, every-byte URL encoding. | 0 | 13 ✓ |
+| EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 8 | — |
 
 ## By topic
 
 | Topic | Labs | ✅ | 🟡 | ❌ | ❓ |
 |---|---|---|---|---|---|
-| [sql-injection](#sql-injection) | 18 | 17 | 1 | 0 | 0 |
-| [cross-site-scripting](#cross-site-scripting) | 30 | 26 | 4 | 0 | 0 |
+| [sql-injection](#sql-injection) | 18 | 18 | 0 | 0 | 0 |
+| [cross-site-scripting](#cross-site-scripting) | 30 | 30 | 0 | 0 | 0 |
 | [csrf](#csrf) | 11 | 0 | 11 | 0 | 0 |
 | [clickjacking](#clickjacking) | 5 | 0 | 5 | 0 | 0 |
 | [dom-based](#dom-based) | 7 | 0 | 7 | 0 | 0 |
@@ -56,7 +56,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [host-header](#host-header) | 7 | 7 | 0 | 0 | 0 |
 | [oauth](#oauth) | 6 | 6 | 0 | 0 | 0 |
 | [file-upload](#file-upload) | 7 | 6 | 1 | 0 | 0 |
-| [jwt](#jwt) | 8 | 7 | 1 | 0 | 0 |
+| [jwt](#jwt) | 8 | 8 | 0 | 0 | 0 |
 | [essential-skills](#essential-skills) | 2 | 2 | 0 | 0 | 0 |
 | [prototype-pollution](#prototype-pollution) | 10 | 5 | 5 | 0 | 0 |
 | [graphql](#graphql) | 5 | 5 | 0 | 0 | 0 |
@@ -88,7 +88,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Blind SQL injection with time delays and information retrieval | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | Blind SQL injection with out-of-band interaction | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | Blind SQL injection with out-of-band data exfiltration | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
-| Practitioner | SQL injection with filter bypass via XML encoding | 🟡 | Repeater, Decoder | G13 |  |
+| Practitioner | SQL injection with filter bypass via XML encoding | ✅ | Repeater, Decoder (&#xHH; entities) |  |  |
 
 ### cross-site-scripting
 
@@ -107,9 +107,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | Browser, DOM XSS monitor |  |  |
 | Practitioner | Reflected DOM XSS | ✅ | Browser, DOM XSS monitor |  |  |
 | Practitioner | Stored DOM XSS | ✅ | Browser, DOM XSS monitor |  |  |
-| Practitioner | Reflected XSS into HTML context with most tags and attributes blocked | 🟡 | Intruder, exploit server | G6 |  |
-| Practitioner | Reflected XSS into HTML context with all tags blocked except custom ones | 🟡 | Intruder, exploit server | G6 |  |
-| Practitioner | Reflected XSS with some SVG markup allowed | 🟡 | Intruder, exploit server | G6 |  |
+| Practitioner | Reflected XSS into HTML context with most tags and attributes blocked | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
+| Practitioner | Reflected XSS into HTML context with all tags blocked except custom ones | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
+| Practitioner | Reflected XSS with some SVG markup allowed | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
 | Practitioner | Reflected XSS in canonical link tag | ✅ | Repeater, exploit server |  |  |
 | Practitioner | Reflected XSS into a JavaScript string with single quote and backslash escaped | ✅ | Repeater, exploit server |  |  |
 | Practitioner | Reflected XSS into a JavaScript string with angle brackets and double quotes HTML-encoded and single quotes escaped | ✅ | Repeater, exploit server |  |  |
@@ -120,7 +120,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Exploiting XSS to bypass CSRF defenses | ✅ | Repeater, exploit server |  |  |
 | Expert | Reflected XSS with AngularJS sandbox escape without strings | ✅ | Repeater, exploit server |  |  |
 | Expert | Reflected XSS with AngularJS sandbox escape and CSP | ✅ | Repeater, exploit server |  |  |
-| Expert | Reflected XSS with event handlers and href attributes blocked | 🟡 | Intruder, exploit server | G6 |  |
+| Expert | Reflected XSS with event handlers and href attributes blocked | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
 | Expert | Reflected XSS in a JavaScript URL with some characters blocked | ✅ | Repeater, exploit server |  |  |
 | Practitioner | Reflected XSS protected by very strict CSP, with dangling markup attack | ✅ | Repeater, exploit server |  |  |
 | Expert | Reflected XSS protected by CSP, with CSP bypass | ✅ | Repeater, exploit server |  |  |
@@ -403,7 +403,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|---|---|
 | Apprentice | JWT authentication bypass via unverified signature | ✅ | JWT tab |  |  |
 | Apprentice | JWT authentication bypass via flawed signature verification | ✅ | JWT tab |  |  |
-| Practitioner | JWT authentication bypass via weak signing key | 🟡 | JWT tab | G8, EXT |  |
+| Practitioner | JWT authentication bypass via weak signing key | ✅ | JWT tab (secret search) |  |  |
 | Practitioner | JWT authentication bypass via jwk header injection | ✅ | JWT tab |  |  |
 | Practitioner | JWT authentication bypass via jku header injection | ✅ | JWT tab |  |  |
 | Practitioner | JWT authentication bypass via kid header path traversal | ✅ | JWT tab |  |  |

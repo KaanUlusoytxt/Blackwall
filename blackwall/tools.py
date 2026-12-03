@@ -32,9 +32,15 @@ DECODER_OPS = {
     "base64url-encode",
     "base64url-decode",
     "url-encode",
+    "url-encode-all",
     "url-decode",
     "html-encode",
+    "html-dec-entities",
+    "html-hex-entities",
     "html-decode",
+    "unicode-escape",
+    "js-hex-escape",
+    "js-unescape",
     "hex-encode",
     "hex-decode",
     "ascii-encode",
@@ -42,7 +48,16 @@ DECODER_OPS = {
     "md5",
     "sha1",
     "sha256",
+    "sha512",
 }
+
+_JS_ESC = re.compile(r"\\u\{([0-9A-Fa-f]{1,6})\}|\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})")
+
+
+def _js_unescape(text: str) -> str:
+    """Decode \\uXXXX, \\u{X...} and \\xHH escapes (surrogate pairs joined)."""
+    out = _JS_ESC.sub(lambda m: chr(int(m.group(1) or m.group(2) or m.group(3), 16)), text)
+    return out.encode("utf-16", "surrogatepass").decode("utf-16")
 
 
 def apply_op(op: str, text: str) -> str:
@@ -58,8 +73,24 @@ def apply_op(op: str, text: str) -> str:
         return urllib.parse.quote(text, safe="")
     if op == "url-decode":
         return urllib.parse.unquote(text)
+    if op == "url-encode-all":
+        return "".join(f"%{b:02X}" for b in text.encode("utf-8"))
     if op == "html-encode":
         return html.escape(text)
+    # Every character as an entity — filter bypass (e.g. SQL keywords inside XML).
+    if op == "html-dec-entities":
+        return "".join(f"&#{ord(c)};" for c in text)
+    if op == "html-hex-entities":
+        return "".join(f"&#x{ord(c):x};" for c in text)
+    if op == "unicode-escape":   # JavaScript/JSON \\uXXXX for every character (UTF-16 units)
+        units = text.encode("utf-16-be")
+        return "".join(f"\\u{int.from_bytes(units[i:i + 2], 'big'):04x}" for i in range(0, len(units), 2))
+    if op == "js-hex-escape":    # \\xHH for ASCII, \\uXXXX above
+        return "".join(f"\\x{ord(c):02x}" if ord(c) < 0x100 else
+                       "".join(f"\\u{int.from_bytes(c.encode('utf-16-be')[i:i + 2], 'big'):04x}"
+                               for i in range(0, len(c.encode('utf-16-be')), 2)) for c in text)
+    if op == "js-unescape":
+        return _js_unescape(text)
     if op == "html-decode":
         return html.unescape(text)
     if op == "hex-encode":
@@ -71,7 +102,7 @@ def apply_op(op: str, text: str) -> str:
         return " ".join(str(ord(c)) for c in text)
     if op == "ascii-decode":
         return "".join(chr(int(tok)) for tok in text.split())
-    if op in ("md5", "sha1", "sha256"):
+    if op in ("md5", "sha1", "sha256", "sha512"):
         return hashlib.new(op, text.encode("utf-8")).hexdigest()
     raise ValueError(f"unknown op: {op}")
 
@@ -109,6 +140,36 @@ def _int_to_b64url(value: int) -> str:
     """Big-endian, minimal-length base64url of a non-negative integer (JWK n/e)."""
     length = max(1, (value.bit_length() + 7) // 8)
     return _b64url_encode(value.to_bytes(length, "big"))
+
+
+JWT_CRACK_MAX = 5_000_000
+_HMAC_ALGS = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
+
+
+def jwt_crack(token: str, candidates, limit: int = JWT_CRACK_MAX) -> dict:
+    """Find the HMAC secret of an HS256/384/512 JWT among ``candidates`` (offline).
+
+    Returns {"alg", "secret" (None if not found), "tried"}.
+    """
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not parts[2]:
+        raise ValueError("a signed JWT is needed (header.payload.signature)")
+    header = json.loads(_b64url_decode(parts[0]))
+    alg = str(header.get("alg", "")).upper() if isinstance(header, dict) else ""
+    if alg not in _HMAC_ALGS:
+        raise ValueError(f"only HMAC tokens (HS256/384/512) can be cracked; this one is {alg or 'unknown'}")
+    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
+    sig = _b64url_decode(parts[2])
+    digest = _HMAC_ALGS[alg]
+    tried = 0
+    for cand in candidates:
+        if tried >= limit:
+            break
+        tried += 1
+        key = cand.encode("utf-8") if isinstance(cand, str) else cand
+        if hmac.compare_digest(hmac.new(key, signing_input, digest).digest(), sig):
+            return {"alg": alg, "secret": cand if isinstance(cand, str) else cand.decode("latin-1"), "tried": tried}
+    return {"alg": alg, "secret": None, "tried": tried}
 
 
 def jwt_decode(token: str) -> dict:

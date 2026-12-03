@@ -32,9 +32,10 @@ GAPS = OrderedDict([
             "can send request 2 only after response 1 on the same connection — pause-based desync.", "13 ✓")),
     ("G5", ("**Closed (Faz 13):** the scanner unpacks nested data in parameter and cookie values "
             "(URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload.", "13 ✓")),
-    ("G6", ("No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted.", "13")),
+    ("G6", ("**Closed (Faz 13):** built-in payload lists in Intruder and Race (XSS tags, event handlers, "
+            "delimiters, upload extensions, traversal sequences, JWT secrets).", "13 ✓")),
     ("G7", ("No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server.", "16")),
-    ("G8", ("No JWT HMAC secret brute force; needs hashcat or similar.", "13")),
+    ("G8", ("**Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist).", "13 ✓")),
     ("G9", ("No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype "
             "pollution gadgets); browser devtools instead.", "15")),
     ("G10", ("Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk.", "13")),
@@ -43,17 +44,17 @@ GAPS = OrderedDict([
     ("G12", ("**Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open "
              "streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / "
              "prompts) and turns each into a Repeater request.", "13 ✓")),
-    ("G13", ("Decoder lacks Hackvertor-style encodings (numeric/hex XML entities for every character, "
-             "unicode escapes).", "13")),
+    ("G13", ("**Closed (Faz 13):** Decoder and Intruder processing have every-character entities "
+             "(`&#NN;`, `&#xHH;`), `\\uXXXX` / `\\xHH` escapes and their decoding, every-byte URL encoding.", "13 ✓")),
     ("EXT", ("Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper).", "—")),
 ])
 
 # (topic prefix or None, title regex or None, status, tools, gaps). First match wins.
 RULES = [
     # --- specific labs first -------------------------------------------------
-    (None, r"filter bypass via XML encoding", WORK, "Repeater, Decoder", ["G13"]),
+    (None, r"filter bypass via XML encoding", OK, "Repeater, Decoder (&#xHH; entities)", []),
     (None, r"most tags and attributes blocked|all tags blocked except custom|some SVG markup allowed|event handlers and href attributes blocked",
-     WORK, "Intruder, exploit server", ["G6"]),
+     OK, "Intruder (built-in XSS tag / event lists), exploit server", []),
     (None, r"Exploiting cross-site scripting to (steal cookies|capture passwords)", OK, "Repeater, OAST (Collaborator)", []),
     (None, r"Bypassing access controls via HTTP/2 request tunnelling|Web cache poisoning via HTTP/2 request tunnelling",
      OK, "Raw (HTTP/2 malformed: escapes in names, `:path` override)", []),
@@ -63,7 +64,7 @@ RULES = [
     (None, r"Response queue poisoning|H2\.CL|HTTP/2 request (smuggling|splitting) via CRLF", OK, "Raw (HTTP/2, malformed)", []),
     (None, r"Web shell upload via race condition", OK, "Race (request group: upload + fetch)", []),
     (None, r"polyglot web shell", WORK, "Proxy upload + Intercept", ["G10"]),
-    (None, r"weak signing key", WORK, "JWT tab", ["G8", "EXT"]),
+    (None, r"weak signing key", OK, "JWT tab (secret search)", []),
     (None, r"Offline password cracking", WORK, "Repeater, OAST", ["EXT"]),
     (None, r"Scanning non-standard data structures", OK, "Active scanner (nested insertion points), OAST", []),
     (None, r"targeted scanning", OK, "Active scanner (XInclude)", []),

@@ -557,7 +557,8 @@
         <label class="lbl" data-i18n="race.rawReq">Ham istek</label>
         <span class="hint" data-i18n="race.groupHint">Grup: farklı istekleri yalnız "---" olan bir satırla ayır; her biri bir kez, hepsi aynı anda gider (N yok sayılır). Payload listesi: tek isteğe §işaret§ koy, her payload için bir istek üretilir.</span>
         <textarea id="race-req" class="raw-ta" rows="8" spellcheck="false" data-i18n-ph="race.reqPh" placeholder="'Seçili isteği yükle' ile History'den bir isteği alın (tüm header'lar + body korunur)"></textarea>
-        <label class="lbl" data-i18n="race.payloads">Payload listesi (her satır bir istek; boşsa kullanılmaz)</label>
+        <div class="rep-row"><label class="lbl" data-i18n="race.payloads">Payload listesi (her satır bir istek; boşsa kullanılmaz)</label>
+          <select id="race-builtin"><option value="" data-i18n="pt.builtin">+ hazır liste…</option></select></div>
         <textarea id="race-payloads" class="raw-ta" rows="3" spellcheck="false"></textarea>
         <div class="rep-row">
           <button id="race-run" data-i18n="race.run">Saldır (N kez)</button>
@@ -773,11 +774,19 @@
             </optgroup>
             <optgroup label="URL">
               <option value="url-encode">url encode</option>
+              <option value="url-encode-all">url encode (every byte)</option>
               <option value="url-decode">url decode</option>
             </optgroup>
-            <optgroup label="HTML">
+            <optgroup label="HTML / XML">
               <option value="html-encode">html entity encode</option>
+              <option value="html-dec-entities">&amp;#NN; (every char)</option>
+              <option value="html-hex-entities">&amp;#xHH; (every char)</option>
               <option value="html-decode">html entity decode</option>
+            </optgroup>
+            <optgroup label="JavaScript">
+              <option value="unicode-escape">\uXXXX (every char)</option>
+              <option value="js-hex-escape">\xHH (every char)</option>
+              <option value="js-unescape">\u / \x decode</option>
             </optgroup>
             <optgroup label="Hex / ASCII">
               <option value="hex-encode">hex encode</option>
@@ -789,6 +798,7 @@
               <option value="md5">md5</option>
               <option value="sha1">sha1</option>
               <option value="sha256">sha256</option>
+              <option value="sha512">sha512</option>
             </optgroup>
           </select>
           <button id="dec-add" data-i18n="dec.add">+ katman ekle</button>
@@ -821,6 +831,21 @@
             </div>
             <label class="lbl"><span data-i18n="jwt.out">Çıkan token</span> <button id="jwt-copy" class="mini" data-i18n="jwt.copy">kopyala</button></label>
             <pre id="jwt-out" class="raw"></pre>
+          </div>
+        </details>
+
+        <details class="jwt-sec">
+          <summary data-i18n="jwt.secCrack">Zayıf HMAC anahtarı kır (HS256 / HS384 / HS512)</summary>
+          <div class="jwt-sec-body">
+            <p class="hint" data-i18n="jwt.crackHint">Yukarıdaki token'ın imzası, yerleşik zayıf anahtar listesine ve verdiğin kelimelere karşı çevrimdışı denenir. Bulunan anahtar imzalama kutusuna yazılır.</p>
+            <label class="lbl" data-i18n="jwt.crackWords">Ek kelimeler (her satır bir; boş bırakılabilir)</label>
+            <textarea id="jwt-crack-words" rows="3" spellcheck="false"></textarea>
+            <div class="rep-row">
+              <input type="file" id="jwt-crack-file" accept=".txt,.lst,text/plain" />
+              <label class="inline"><input type="checkbox" id="jwt-crack-builtin" checked /> <span data-i18n="jwt.crackBuiltin">yerleşik listeyi de dene</span></label>
+              <button id="jwt-crack" data-i18n="jwt.crack">Kır</button>
+              <span id="jwt-crack-state" class="hint"></span>
+            </div>
           </div>
         </details>
 

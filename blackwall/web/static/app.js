@@ -737,6 +737,25 @@ function countPositions(text) {
   return m ? m.length : 0;
 }
 
+// Built-in payload lists (XSS tags/events, delimiters, upload extensions, ...).
+let builtinListsCache = null;
+async function builtinListsFill(sel, onItems) {
+  if (!builtinListsCache) {
+    try { builtinListsCache = (await (await fetch("/api/payload-lists")).json()).lists || []; }
+    catch { builtinListsCache = []; }
+  }
+  for (const l of builtinListsCache) {
+    sel.appendChild(el("option", { value: l.name, text: `${l.name} (${l.count})`, title: l.description }));
+  }
+  sel.onchange = async () => {
+    const name = sel.value;
+    sel.value = "";
+    if (!name) return;
+    const r = await fetch("/api/payload-lists/" + encodeURIComponent(name));
+    if (r.ok) onItems((await r.json()).items || []);
+  };
+}
+
 function linesOf(text) {
   const arr = (text || "").split("\n");
   if (arr.length && arr[arr.length - 1] === "") arr.pop();
@@ -782,6 +801,7 @@ function rebuildPayloadEditors() {
           <option value="recursive">${escapeHtml(t("pt.recursive"))}</option>
         </select>
         <input type="file" class="pset-file" accept=".txt,.lst,text/plain" title="${escapeHtml(t("pt.fileTitle"))}" />
+        <select class="pset-builtin"><option value="">${escapeHtml(t("pt.builtin"))}</option></select>
       </div>
       <div class="spec-params" hidden>
         <span class="sp sp-numbers">${escapeHtml(t("js.intrFrom"))} <input type="number" class="n-from" value="0" />
@@ -815,6 +835,7 @@ function rebuildPayloadEditors() {
     div.querySelector(".proc-add").onclick = () => { procAddRow(div, null); updateEstimate(); };
     div.querySelector(".pset-type").onchange = () => { psetApplyType(div); updateEstimate(); };
     div.querySelectorAll(".spec-params input, .spec-params select").forEach((x) => { x.oninput = updateEstimate; });
+    builtinListsFill(div.querySelector(".pset-builtin"), (items) => appendLines(div.querySelector("textarea"), items));
     div.querySelector(".pset-file").onchange = async (e) => {
       const f = e.target.files[0];
       if (!f) return;
@@ -851,7 +872,8 @@ function rebuildPayloadEditors() {
 const psetState = [];
 const PROC_OPS = ["prefix", "suffix", "replace", "transform", "url-encode-all", "upper", "lower", "reverse", "skip-if"];
 const PROC_TRANSFORMS = ["url-encode", "url-decode", "base64-encode", "base64-decode", "base64url-encode",
-  "html-encode", "html-decode", "hex-encode", "hex-decode", "md5", "sha1", "sha256"];
+  "html-encode", "html-dec-entities", "html-hex-entities", "html-decode", "unicode-escape", "js-hex-escape",
+  "js-unescape", "hex-encode", "hex-decode", "md5", "sha1", "sha256", "sha512"];
 
 function procAddRow(div, rule) {
   rule = rule || { op: "prefix" };
@@ -1557,6 +1579,12 @@ function raceRawFromFlow(f) {
   const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
   return line + "\n" + hdr + "\n\n" + body;
 }
+
+builtinListsFill($("#race-builtin"), (items) => {
+  const ta = $("#race-payloads");
+  const cur = ta.value.replace(/\n+$/, "");
+  ta.value = (cur ? cur + "\n" : "") + items.join("\n");
+});
 
 // Append the selected request to the group (requests are separated by "---").
 $("#race-add").onclick = () => {
@@ -3284,4 +3312,33 @@ $("#mcp-init").onclick = () => {
   if (!$("#mcp-endpoint").value.trim()) { $("#mcp-state").textContent = t("mcp.needEndpoint"); return; }
   mcpToRepeater("initialize", { jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "repeater", version: "1.0" } } });
+};
+
+// ---- JWT: weak HMAC secret search ----------------------------------------
+$("#jwt-crack-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const ta = $("#jwt-crack-words");
+  const cur = ta.value.replace(/\n+$/, "");
+  ta.value = (cur ? cur + "\n" : "") + (await f.text()).replace(/\r/g, "");
+  e.target.value = "";
+};
+$("#jwt-crack").onclick = async () => {
+  const token = $("#jwt-token").value.trim();
+  const words = $("#jwt-crack-words").value.split("\n").filter((w) => w !== "");
+  $("#jwt-crack").disabled = true;
+  $("#jwt-crack-state").textContent = t("jwt.cracking");
+  try {
+    const { ok, data } = await ssJson("/api/jwt/crack", "POST",
+      { token, wordlist: words, builtin: $("#jwt-crack-builtin").checked });
+    if (!ok) { $("#jwt-crack-state").textContent = "⚠ " + (data.detail || ""); return; }
+    if (data.secret !== null) {
+      $("#jwt-secret").value = data.secret;
+      $("#jwt-crack-state").textContent = t("jwt.cracked", { alg: data.alg, secret: data.secret === "" ? "(empty)" : data.secret, tried: data.tried });
+    } else {
+      $("#jwt-crack-state").textContent = t("jwt.notCracked", { alg: data.alg, tried: data.tried });
+    }
+  } finally {
+    $("#jwt-crack").disabled = false;
+  }
 };

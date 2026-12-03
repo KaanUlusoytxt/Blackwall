@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import json
 import os
 import time
@@ -548,6 +549,19 @@ def api_mcp_discover(body: McpDiscover):
     _require_scope(url.host)
     return mcpclient.discover(str(url), [(k, v) for k, v in body.headers if k.strip()],
                               verify_tls=body.verify_tls, timeout=body.timeout)
+
+
+@app.get("/api/payload-lists")
+def api_payload_lists():
+    return {"lists": payloads.builtin_lists()}
+
+
+@app.get("/api/payload-lists/{name}")
+def api_payload_list(name: str):
+    try:
+        return {"name": name, "items": payloads.builtin_list(name)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
 
 
 # Repeater tabs are kept in the DB (and so in .bwproj project files), like Burp.
@@ -1977,6 +1991,23 @@ class JwtSignRequest(BaseModel):
     header: Optional[dict] = None   # optional extra header fields
     private_key_pem: str = ""       # RS256: reuse an RSA private key (PEM); empty = generate
     jku: str = ""                   # RS256: if set, use jku header injection (no embedded jwk)
+
+
+class JwtCrackRequest(BaseModel):
+    token: str
+    wordlist: list[str] = Field(default_factory=list)   # extra candidates (one per line in the UI)
+    builtin: bool = True                                 # also try the built-in weak-secret list
+
+
+@app.post("/api/jwt/crack")
+def api_jwt_crack(reqdata: JwtCrackRequest):
+    """Offline HMAC secret search (Burp: hashcat -m 16500). Runs in a worker thread."""
+    cands = list(dict.fromkeys(([""] + payloads.builtin_list("jwt-secrets") if reqdata.builtin else [])
+                               + [w for w in reqdata.wordlist if w != ""]))
+    try:
+        return tools.jwt_crack(reqdata.token, cands)
+    except (ValueError, binascii.Error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, f"{type(exc).__name__}: {exc}")
 
 
 class Jwk2PemRequest(BaseModel):
