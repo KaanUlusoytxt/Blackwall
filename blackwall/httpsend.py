@@ -11,9 +11,66 @@ Rules (identical for both tools):
 """
 from __future__ import annotations
 
+import re
 from typing import Optional, Union
 
 import httpx
+
+# Headers httpx adds on its own. They are sent only when the user's request has them
+# (Burp sends what you wrote: deleting User-Agent must not resend "python-httpx").
+_HTTPX_DEFAULT_HEADERS = ("accept", "accept-encoding", "connection", "user-agent")
+
+# HTTP/2 forbids connection-specific headers (RFC 9113 §8.2.2); h2 refuses to send them.
+H2_CONNECTION_HEADERS = ("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
+
+_ORIGIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+
+
+def raw_target(url: str) -> bytes:
+    """The request-target exactly as written in ``url`` (path + query).
+
+    httpx would remove dot segments (``/a/../../etc/passwd`` → ``/etc/passwd``) and
+    percent-encode characters such as ``<"'>`` — fatal for path traversal, XSS and
+    parser-differential tests. Here only bytes that cannot appear in a request line
+    at all (whitespace, control characters, non-ASCII) are percent-encoded.
+    """
+    m = _ORIGIN_RE.match(url)
+    rest = url[m.end():] if m else url
+    if not rest:
+        rest = "/"
+    elif rest[0] in "?#":
+        rest = "/" + rest
+    out = bytearray()
+    for b in rest.encode("utf-8"):
+        if b <= 0x20 or b >= 0x7F:
+            out += b"%%%02X" % b
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+class RawTargetURL(httpx.URL):
+    """An httpx.URL whose request-target (``raw_path``) is sent verbatim.
+
+    httpx's transports build the request line (HTTP/1.1) and ``:path`` (HTTP/2)
+    from ``url.raw_path``; host, port and scheme still come from the parsed URL,
+    so connection, TLS/SNI, proxies, scope checks and redirects work as before.
+    """
+
+    def __init__(self, url: Union[str, httpx.URL], target: bytes) -> None:
+        super().__init__(url)
+        self._bw_target = target
+
+    @property
+    def raw_path(self) -> bytes:  # type: ignore[override]
+        return self._bw_target
+
+    def __str__(self) -> str:
+        origin = f"{self.scheme}://{self.netloc.decode('ascii')}"
+        return origin + self._bw_target.decode("ascii")
+
+    def __repr__(self) -> str:
+        return f"RawTargetURL({str(self)!r})"
 
 
 def recompute_headers(
@@ -81,12 +138,23 @@ def build_request(
     method, url, final_headers, body, changed = plugins.run_request(tool, method, url, final_headers, body)
     if changed:
         final_headers = recompute_headers(final_headers, body)
+    # httpx refuses some bytes in a URL (tab, raw control characters); hand it the
+    # already-sanitised target, then put the verbatim target back on the request.
+    target = raw_target(url)
+    m = _ORIGIN_RE.match(url)
     req = client.build_request(
         method.upper(),
-        url,
+        (m.group(0) + target.decode("ascii")) if m else url,
         headers=final_headers,
         content=(body if body else None),
     )
+    # Send the request-target as written (no dot-segment removal, no re-encoding).
+    req.url = RawTargetURL(req.url, target)
+    # Do not add httpx's own default headers the user did not write.
+    written = {k.lower() for k, _ in final_headers}
+    for name in _HTTPX_DEFAULT_HEADERS:
+        if name not in written and name in req.headers:
+            del req.headers[name]
     if changed:
         req.extensions["bw_plugins_changed"] = True   # lets callers record what was really sent
     return req, render_sent(req)

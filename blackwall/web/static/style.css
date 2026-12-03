@@ -231,9 +231,10 @@ label.inline input[type=number] { width: 64px; }
 .rep-tab .x:hover { color: var(--signature); }
 .rep-tab-add { padding: 2px 8px; border: 1px solid var(--border); background: transparent; color: var(--muted); cursor: pointer; }
 .rep-tab-add:hover { border-color: var(--red-400); color: var(--fg-strong); }
-#rep-url { flex: 1; font-family: var(--mono); font-size: 12px; }
-#rep-headers, #rep-body { width: 100%; resize: vertical; background: #000; }
+#rep-target { flex: 1; font-family: var(--mono); font-size: 12px; }
+#rep-raw { width: 100%; resize: vertical; background: #000; }
 #rep-resp { max-height: 40vh; }
+#rep-sent { max-height: 30vh; }
 
 /* Inspector */
 .detail h4 { margin: 16px 0 4px; color: var(--fg-strong); font: 500 15px/1.3 var(--serif); }

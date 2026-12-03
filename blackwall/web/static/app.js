@@ -126,24 +126,45 @@ const rep = { tabs: [], activeId: null, seq: 0 };
 
 function repFieldsFromDom() {
   return {
-    method: $("#rep-method").value,
-    url: $("#rep-url").value,
-    headers: $("#rep-headers").value,
-    body: $("#rep-body").value,
+    target: $("#rep-target").value,
+    raw: $("#rep-raw").value,
     verify: $("#rep-verify").checked,
     follow: $("#rep-follow").checked,
+    http2: $("#rep-h2").checked,
     resp: $("#rep-resp").textContent,
+    sent: $("#rep-sent").textContent,
   };
 }
 
 function repFieldsToDom(t) {
-  $("#rep-method").value = t.method || "GET";
-  $("#rep-url").value = t.url || "";
-  $("#rep-headers").value = t.headers || "";
-  $("#rep-body").value = t.body || "";
+  $("#rep-target").value = t.target || "";
+  $("#rep-raw").value = t.raw || "";
   $("#rep-verify").checked = !!t.verify;
   $("#rep-follow").checked = !!t.follow;
+  $("#rep-h2").checked = !!t.http2;
   $("#rep-resp").textContent = t.resp || "";
+  $("#rep-sent").textContent = t.sent || "";
+}
+
+// Split an absolute URL into origin ("https://host:port") and the request-target
+// exactly as written — no URL() parsing, which would collapse "../" and re-encode.
+function repSplitUrl(url) {
+  const m = /^([a-z][a-z0-9+.-]*:\/\/[^\/?#]*)(.*)$/i.exec(url || "");
+  if (!m) return { origin: "", path: url || "/" };
+  let path = m[2] || "/";
+  if (path[0] === "?" || path[0] === "#") path = "/" + path;
+  return { origin: m[1], path };
+}
+
+// Build a Burp-style raw request (request line, headers, blank line, body).
+// A Host header is added from the URL when the headers have none.
+function repRawRequest(method, url, headersText, body) {
+  const { origin, path } = repSplitUrl(url);
+  const lines = (headersText || "").split("\n").filter((l) => l.trim());
+  if (!lines.some((l) => /^host\s*:/i.test(l)) && origin) {
+    lines.unshift("Host: " + origin.replace(/^[a-z]+:\/\//i, ""));
+  }
+  return `${method || "GET"} ${path} HTTP/1.1\n${lines.join("\n")}\n\n${body || ""}`;
 }
 
 function repActive() { return rep.tabs.find((t) => t.id === rep.activeId) || null; }
@@ -165,7 +186,7 @@ function repNewTab(init, name) {
   repSaveActive();
   const id = ++rep.seq;
   const tab = Object.assign(
-    { id, name: name || t("js.tabName", { id }), auto: !name, method: "GET", url: "", headers: "", body: "", verify: false, follow: false, resp: "" },
+    { id, name: name || t("js.tabName", { id }), auto: !name, target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
     init || {},
   );
   rep.tabs.push(tab);
@@ -227,23 +248,11 @@ function repInitFromFlow(f) {
   try { name = f.method + " " + new URL(f.url).pathname.slice(0, 18); } catch { name = f.method + " " + (f.path || "").slice(0, 18); }
   return {
     name,
-    method: f.method,
-    url: f.url,
-    headers: headersToText(f.req_headers),
-    body: f.req_body && f.req_body.text != null ? f.req_body.text : "",
+    target: repSplitUrl(f.url).origin,
+    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers),
+                       f.req_body && f.req_body.text != null ? f.req_body.text : ""),
+    http2: /^HTTP\/2/i.test(f.http_version || ""),
   };
-}
-
-function parseHeaders(text) {
-  const out = [];
-  for (const line of text.split("\n")) {
-    const t = line.trim();
-    if (!t) continue;
-    const idx = t.indexOf(":");
-    if (idx === -1) continue;
-    out.push([t.slice(0, idx).trim(), t.slice(idx + 1).trim()]);
-  }
-  return out;
 }
 
 async function sendRepeater() {
@@ -252,12 +261,11 @@ async function sendRepeater() {
   btn.textContent = "…";
   try {
     const payload = {
-      method: $("#rep-method").value,
-      url: $("#rep-url").value.trim(),
-      headers: parseHeaders($("#rep-headers").value),
-      body_text: $("#rep-body").value || null,
+      target: $("#rep-target").value.trim() || null,
+      raw: $("#rep-raw").value,
       verify_tls: $("#rep-verify").checked,
       follow_redirects: $("#rep-follow").checked,
+      http2: $("#rep-h2").checked,
     };
     const res = await fetch("/api/repeater/send", {
       method: "POST",
@@ -269,6 +277,7 @@ async function sendRepeater() {
       $("#rep-resp").textContent = t("js.requestFailed") + JSON.stringify(f);
       return;
     }
+    $("#rep-sent").textContent = f.sent_raw || "";
     if (f.error) {
       $("#rep-resp").textContent = t("js.errPrefix") + f.error;
     } else {
@@ -1337,11 +1346,6 @@ async function showOastDetail(index) {
 // the request at the cursor (the "header inject point"). The proxy/intercept flow
 // is untouched; this only edits the Repeater request text and copies the payload.
 // The OAST session (OAST tab) must be started first.
-let lastRepEditor = null;
-for (const id of ["#rep-headers", "#rep-body"]) {
-  const el = $(id);
-  if (el) el.addEventListener("focus", () => { lastRepEditor = el; });
-}
 
 function insertAtCursor(ta, text) {
   ta.focus();
@@ -1353,7 +1357,7 @@ function insertAtCursor(ta, text) {
 }
 
 $("#rep-oob").onclick = async () => {
-  const note = `${$("#rep-method").value} ${$("#rep-url").value.trim()}`.trim();
+  const note = `${$("#rep-target").value.trim()} ${($("#rep-raw").value.split("\n")[0] || "").trim()}`.trim();
   const res = await fetch("/api/oast/generate", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ note }),
@@ -1364,8 +1368,7 @@ $("#rep-oob").onclick = async () => {
     setTimeout(() => { $("#rep-oob-state").textContent = ""; }, 5000);
     return;
   }
-  const target = (lastRepEditor && (lastRepEditor.id === "rep-headers" || lastRepEditor.id === "rep-body"))
-    ? lastRepEditor : $("#rep-headers");
+  const target = $("#rep-raw");
   insertAtCursor(target, data.url);
   repSaveActive();
   copyText(data.url);
@@ -1902,14 +1905,10 @@ function icToRepeater() {
   const [head, ...rest] = text.split("\n\n");
   const lines = head.split("\n");
   const parts = (lines[0] || "").split(/\s+/);
-  let url = it.url;
-  try { url = new URL(parts[1] || "/", it.url).toString(); } catch {}
   repNewTab({
     name: `${parts[0] || it.method} ${(parts[1] || "").slice(0, 18)}`,
-    method: parts[0] || it.method,
-    url,
-    headers: lines.slice(1).join("\n"),
-    body: rest.join("\n\n"),
+    target: repSplitUrl(it.url).origin,
+    raw: text,
   });
   const tab = document.querySelector('.tab[data-pane="repeater"]');
   if (tab) tab.click();

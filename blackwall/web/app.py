@@ -341,8 +341,12 @@ def api_scope_set(cfg: ScopeConfig):
 # Repeater
 # ---------------------------------------------------------------------------
 class RepeaterRequest(BaseModel):
+    # Either a raw request (Burp-style editor: request line + headers + body) with a
+    # connection target, or the structured method/url/headers form (MCP, old clients).
+    raw: Optional[str] = None
+    target: Optional[str] = None          # "https://host[:port]"; Host header if empty
     method: str = "GET"
-    url: str
+    url: Optional[str] = None
     # Headers as [[name, value], ...]; the same header may appear multiple times.
     headers: list[tuple[str, str]] = Field(default_factory=list)
     body_text: Optional[str] = None
@@ -350,46 +354,84 @@ class RepeaterRequest(BaseModel):
     # Server certificate verification (usually disabled for pentest targets).
     verify_tls: bool = False
     follow_redirects: bool = False
+    http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
     timeout: float = 30.0
+
+
+def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list, Optional[bytes]]:
+    """Parse a raw request + target into (method, url, headers, body)."""
+    method, path, headers, body = tools.parse_request(raw)
+    tgt = (target or "").strip()
+    if tgt:
+        scheme = "http" if tgt.lower().startswith("http://") else "https"
+        host, port = tools.clean_host(tgt)
+    else:
+        scheme, (host, port) = "https", tools.clean_host(tools.host_header(headers))
+    if not host:
+        raise ValueError("no target: fill in the target or a Host header")
+    url = tools.resolve_url(scheme, host, port, path)
+    # Browsers turn CRLF into LF inside a textarea; multipart needs CRLF back.
+    ctype = next((v for k, v in headers if k.lower() == "content-type"), "")
+    if body and "multipart/" in ctype.lower() and b"\r\n" not in body:
+        body = body.replace(b"\n", b"\r\n")
+    return method, url, headers, (body or None)
 
 
 @app.post("/api/repeater/send")
 def api_repeater_send(reqdata: RepeaterRequest):
-    if reqdata.body_base64 is not None:
-        body: Optional[bytes] = base64.b64decode(reqdata.body_base64)
-    elif reqdata.body_text is not None:
-        body = reqdata.body_text.encode("utf-8")
+    if reqdata.raw is not None:
+        try:
+            method, url, headers, body = _repeater_from_raw(reqdata.raw, reqdata.target)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     else:
-        body = None
+        if not reqdata.url:
+            raise HTTPException(400, "url or raw is required")
+        method, url = reqdata.method, reqdata.url
+        if reqdata.body_base64 is not None:
+            body = base64.b64decode(reqdata.body_base64)
+        elif reqdata.body_text is not None:
+            body = reqdata.body_text.encode("utf-8")
+        else:
+            body = None
+        headers = list(reqdata.headers)
 
-    headers = list(reqdata.headers)
-    parsed = httpx.URL(reqdata.url)
+    parsed = httpx.URL(url)
     _require_scope(parsed.host or "")
+
+    notes: list[str] = []
+    if reqdata.http2:
+        dropped = [k for k, _ in headers if k.lower() in httpsend.H2_CONNECTION_HEADERS]
+        if dropped:
+            headers = [(k, v) for k, v in headers if k.lower() not in httpsend.H2_CONNECTION_HEADERS]
+            notes.append("HTTP/2: dropped connection-specific headers: " + ", ".join(dropped))
 
     started = time.time()
     error: Optional[str] = None
     resp: Optional[httpx.Response] = None
     sent_raw: Optional[str] = None
-    notes: list[str] = []
+    sent_url = url
     try:
         with httpx.Client(
             verify=reqdata.verify_tls,
             follow_redirects=reqdata.follow_redirects,
             timeout=reqdata.timeout,
+            http2=reqdata.http2,
             event_hooks={"request": [_scope_hook]},
         ) as client:
             # Same send path as Intruder (CL recomputed), plus session rules
             # (cookie jar / macros) when configured for Repeater.
-            resp, sent_req, sent_raw, notes = session.send_sync(
-                client, tool="repeater", method=reqdata.method, url=reqdata.url,
+            resp, sent_req, sent_raw, send_notes = session.send_sync(
+                client, tool="repeater", method=method, url=url,
                 headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
                 verify_tls=reqdata.verify_tls,
             )
-            if notes:
-                # Record what was really sent (session rules may have changed it).
-                headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
-                body = sent_req.content or None
-                parsed = sent_req.url
+            notes += send_notes
+            # Record what was really sent (global headers, session rules, plugins).
+            headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
+            body = sent_req.content or None
+            sent_url = str(sent_req.url)
+            parsed = sent_req.url
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     duration_ms = (time.time() - started) * 1000.0
@@ -399,18 +441,19 @@ def api_repeater_send(reqdata: RepeaterRequest):
         flow_id = db.insert_flow(
             conn,
             source="repeater",
-            method=reqdata.method.upper(),
+            method=method.upper(),
             scheme=parsed.scheme or "http",
             host=parsed.host or "",
             port=parsed.port or (443 if parsed.scheme == "https" else 80),
-            path=parsed.raw_path.decode("ascii", "replace") if parsed.raw_path else "/",
-            url=str(parsed) if notes else reqdata.url,
+            path=httpsend.raw_target(sent_url).decode("ascii"),
+            url=sent_url,
             http_version=resp.http_version if resp is not None else None,
             req_headers=headers,
             req_body=body,
             status_code=resp.status_code if resp is not None else None,
             reason=resp.reason_phrase if resp is not None else None,
-            resp_headers=list(resp.headers.items()) if resp is not None else None,
+            # multi_items: keep repeated headers (Set-Cookie) as separate lines.
+            resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
             resp_body=resp.content if resp is not None else None,
             duration_ms=duration_ms,
             error=error,
@@ -419,6 +462,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
     finally:
         conn.close()
     detail["session_notes"] = notes
+    detail["sent_raw"] = sent_raw
     return detail
 
 
@@ -1997,7 +2041,7 @@ async def _run_intruder(job_id: str) -> None:
                     status_line = (
                         f"{resp.http_version} {resp.status_code} {resp.reason_phrase}"
                     )
-                    hdrs = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
+                    hdrs = "\n".join(f"{k}: {v}" for k, v in resp.headers.multi_items())
                     job["responses"][index] = (
                         status_line + "\n" + hdrs + "\n\n" + text
                         + ("\n\n[... truncated ...]" if truncated else "")

@@ -1,0 +1,195 @@
+"""Shared test setup.
+
+Every test run gets its own DB, config and API token in a temp directory, set
+before any ``blackwall`` module is imported (they read these paths at import).
+The servers below record the exact bytes they receive, so tests can assert what
+Blackwall really puts on the wire.
+"""
+from __future__ import annotations
+
+import datetime
+import os
+import socket
+import ssl
+import tempfile
+import threading
+from pathlib import Path
+
+_TMP = Path(tempfile.mkdtemp(prefix="blackwall-test-"))
+os.environ["BLACKWALL_DB"] = str(_TMP / "blackwall.db")
+os.environ["BLACKWALL_CONFIG"] = str(_TMP / "blackwall_config.json")
+os.environ["BLACKWALL_TOKEN_FILE"] = str(_TMP / "blackwall_token")
+os.environ["BLACKWALL_API_TOKEN"] = "test-token"
+for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+    os.environ.pop(var, None)
+
+import pytest  # noqa: E402
+
+TOKEN = "test-token"
+
+
+class WireServer:
+    """HTTP/1.1 server on 127.0.0.1 that records each raw request.
+
+    ``responses`` maps a substring of the request line to a raw response; the
+    default is a small 200.
+    """
+
+    def __init__(self) -> None:
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.requests: list[bytes] = []
+        self.responses: dict[bytes, bytes] = {}
+        self._stop = False
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    @property
+    def origin(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def _read_request(self, conn: socket.socket) -> bytes:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return data
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            k, _, v = line.partition(b":")
+            if k.strip().lower() == b"content-length":
+                length = int(v.strip())
+        while len(body) < length:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        return head + b"\r\n\r\n" + body
+
+    def _serve(self) -> None:
+        while not self._stop:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                req = self._read_request(conn)
+                self.requests.append(req)
+                line = req.split(b"\r\n", 1)[0]
+                resp = next((r for k, r in self.responses.items() if k in line),
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                conn.sendall(resp)
+
+    def close(self) -> None:
+        self._stop = True
+        self.sock.close()
+
+
+@pytest.fixture
+def wire():
+    srv = WireServer()
+    yield srv
+    srv.close()
+
+
+def _self_signed(tmp: Path) -> tuple[str, str]:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name)
+        .public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path, key_path = tmp / "cert.pem", tmp / "key.pem"
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                           serialization.PrivateFormat.PKCS8,
+                                           serialization.NoEncryption()))
+    return str(cert_path), str(key_path)
+
+
+class H2Server:
+    """TLS server offering ALPN h2 that records each request's header list."""
+
+    def __init__(self, tmp: Path) -> None:
+        cert, key = _self_signed(tmp)
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cert, key)
+        self.ctx.set_alpn_protocols(["h2"])
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        self.requests: list[list[tuple[bytes, bytes]]] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        import h2.config
+        import h2.connection
+        import h2.events
+
+        while True:
+            try:
+                raw, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                conn_sock = self.ctx.wrap_socket(raw, server_side=True)
+            except (ssl.SSLError, OSError):
+                raw.close()
+                continue
+            h2c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+            h2c.initiate_connection()
+            conn_sock.sendall(h2c.data_to_send())
+            try:
+                done = False
+                while not done:
+                    data = conn_sock.recv(65536)
+                    if not data:
+                        break
+                    for ev in h2c.receive_data(data):
+                        if isinstance(ev, h2.events.RequestReceived):
+                            self.requests.append([(bytes(k), bytes(v)) for k, v in ev.headers])
+                        if isinstance(ev, h2.events.StreamEnded):
+                            h2c.send_headers(ev.stream_id, [(":status", "200"), ("content-length", "2")])
+                            h2c.send_data(ev.stream_id, b"h2", end_stream=True)
+                            done = True
+                    conn_sock.sendall(h2c.data_to_send())
+            except (ssl.SSLError, OSError, Exception):
+                pass
+            finally:
+                conn_sock.close()
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+@pytest.fixture
+def h2server(tmp_path):
+    srv = H2Server(tmp_path)
+    yield srv
+    srv.close()
+
+
+@pytest.fixture
+def api():
+    """FastAPI test client authenticated like a local client (MCP)."""
+    from fastapi.testclient import TestClient
+    from blackwall.web.app import app
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        client.headers["X-Blackwall-Token"] = TOKEN
+        yield client
