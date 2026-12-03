@@ -155,8 +155,7 @@ class H2Server:
             h2c.initiate_connection()
             conn_sock.sendall(h2c.data_to_send())
             try:
-                done = False
-                while not done:
+                while True:   # keep the connection open: clients reuse it for more streams
                     data = conn_sock.recv(65536)
                     if not data:
                         break
@@ -166,7 +165,6 @@ class H2Server:
                         if isinstance(ev, h2.events.StreamEnded):
                             h2c.send_headers(ev.stream_id, [(":status", "200"), ("content-length", "2")])
                             h2c.send_data(ev.stream_id, b"h2", end_stream=True)
-                            done = True
                     conn_sock.sendall(h2c.data_to_send())
             except (ssl.SSLError, OSError, Exception):
                 pass

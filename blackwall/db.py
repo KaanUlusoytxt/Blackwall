@@ -123,6 +123,13 @@ CREATE TABLE IF NOT EXISTS plugin_log (
     message    TEXT NOT NULL
 );
 
+-- UI state that belongs to the project (e.g. Repeater tabs), one JSON value per key
+CREATE TABLE IF NOT EXISTS ui_state (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 -- Session macros: a JSON list of request steps with regex extractions
 CREATE TABLE IF NOT EXISTS macros (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -632,3 +639,19 @@ def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, 
     conn.execute("INSERT INTO plugin_log (created_at, process, plugin, level, message) VALUES (?,?,?,?,?)",
                  (time.time(), process, plugin, level, message))
     conn.execute("DELETE FROM plugin_log WHERE id < (SELECT MAX(id) - 1000 FROM plugin_log)")
+
+
+# ---------------------------------------------------------------------------
+# UI state (Repeater tabs, ...)
+# ---------------------------------------------------------------------------
+def get_ui_state(conn: sqlite3.Connection, key: str):
+    row = conn.execute("SELECT value FROM ui_state WHERE key = ?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def set_ui_state(conn: sqlite3.Connection, key: str, value) -> None:
+    conn.execute(
+        "INSERT INTO ui_state (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, json.dumps(value, ensure_ascii=False), time.time()),
+    )

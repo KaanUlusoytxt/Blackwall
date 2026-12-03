@@ -49,6 +49,20 @@ def raw_target(url: str) -> bytes:
     return bytes(out)
 
 
+def strip_h2_headers(headers: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Drop headers HTTP/2 forbids; returns (headers, dropped names)."""
+    dropped = [k for k, _ in headers if k.lower() in H2_CONNECTION_HEADERS]
+    return [(k, v) for k, v in headers if k.lower() not in H2_CONNECTION_HEADERS], dropped
+
+
+def fix_multipart_crlf(headers: list[tuple[str, str]], body: Optional[bytes]) -> Optional[bytes]:
+    """Browsers turn CRLF into LF inside a textarea; multipart needs CRLF back."""
+    ctype = next((v for k, v in headers if k.lower() == "content-type"), "")
+    if body and "multipart/" in ctype.lower() and b"\r\n" not in body:
+        return body.replace(b"\n", b"\r\n")
+    return body
+
+
 class RawTargetURL(httpx.URL):
     """An httpx.URL whose request-target (``raw_path``) is sent verbatim.
 

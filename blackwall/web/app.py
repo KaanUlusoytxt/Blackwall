@@ -370,11 +370,7 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
     if not host:
         raise ValueError("no target: fill in the target or a Host header")
     url = tools.resolve_url(scheme, host, port, path)
-    # Browsers turn CRLF into LF inside a textarea; multipart needs CRLF back.
-    ctype = next((v for k, v in headers if k.lower() == "content-type"), "")
-    if body and "multipart/" in ctype.lower() and b"\r\n" not in body:
-        body = body.replace(b"\n", b"\r\n")
-    return method, url, headers, (body or None)
+    return method, url, headers, (httpsend.fix_multipart_crlf(headers, body) or None)
 
 
 @app.post("/api/repeater/send")
@@ -401,9 +397,8 @@ def api_repeater_send(reqdata: RepeaterRequest):
 
     notes: list[str] = []
     if reqdata.http2:
-        dropped = [k for k, _ in headers if k.lower() in httpsend.H2_CONNECTION_HEADERS]
+        headers, dropped = httpsend.strip_h2_headers(headers)
         if dropped:
-            headers = [(k, v) for k, v in headers if k.lower() not in httpsend.H2_CONNECTION_HEADERS]
             notes.append("HTTP/2: dropped connection-specific headers: " + ", ".join(dropped))
 
     started = time.time()
@@ -464,6 +459,38 @@ def api_repeater_send(reqdata: RepeaterRequest):
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
     return detail
+
+
+# Repeater tabs are kept in the DB (and so in .bwproj project files), like Burp.
+REPEATER_TABS_MAX = 16 * 1024 * 1024     # bytes of JSON
+
+
+class RepeaterTabs(BaseModel):
+    tabs: list[dict] = Field(default_factory=list)
+    active_id: Optional[int] = None
+    seq: int = 0
+
+
+@app.get("/api/repeater/tabs")
+def api_repeater_tabs_get():
+    conn = db.connect()
+    try:
+        return db.get_ui_state(conn, "repeater") or {"tabs": [], "active_id": None, "seq": 0}
+    finally:
+        conn.close()
+
+
+@app.put("/api/repeater/tabs")
+def api_repeater_tabs_put(state: RepeaterTabs):
+    data = state.model_dump()
+    if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > REPEATER_TABS_MAX:
+        raise HTTPException(413, "Repeater tabs are too large to store")
+    conn = db.connect()
+    try:
+        db.set_ui_state(conn, "repeater", data)
+    finally:
+        conn.close()
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1943,6 +1970,7 @@ class IntruderStart(BaseModel):
     timeout: float = 15.0
     verify_tls: bool = False
     follow_redirects: bool = False
+    http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
     grep: list[str] = Field(default_factory=list)   # strings to search in the response body
 
 
@@ -1979,6 +2007,7 @@ async def _run_intruder(job_id: str) -> None:
         verify=job["verify_tls"],
         follow_redirects=job["follow_redirects"],
         timeout=job["timeout"],
+        http2=job["http2"],
         event_hooks={"request": [_ascope_hook]},
     ) as client:
 
@@ -2007,6 +2036,9 @@ async def _run_intruder(job_id: str) -> None:
                     # Target is resolved from the source flow (scheme+host+port), NOT the
                     # Host: line; path comes from the request line. Then the same send path as Repeater.
                     method, path, headers, body = tools.parse_request(concrete)
+                    body = httpsend.fix_multipart_crlf(headers, body)
+                    if job["http2"]:
+                        headers, _ = httpsend.strip_h2_headers(headers)
                     url = tools.resolve_url(
                         job["scheme"],
                         job["host"] or tools.host_header(headers),
@@ -2142,6 +2174,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "timeout": cfg.timeout,
         "verify_tls": cfg.verify_tls,
         "follow_redirects": cfg.follow_redirects,
+        "http2": cfg.http2,
         "total": len(cases),
         "done": 0,
         "results": [],

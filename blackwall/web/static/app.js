@@ -124,6 +124,35 @@ function renderDetail(f) {
 // ---- Repeater (tabbed) -------------------------------------------------
 const rep = { tabs: [], activeId: null, seq: 0 };
 
+// Tabs are kept in the DB, and so in .bwproj project files (like Burp);
+// saved shortly after any change.
+const repPersist = debounce(async () => {
+  repSaveActive();
+  try {
+    await fetch("/api/repeater/tabs", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tabs: rep.tabs, active_id: rep.activeId, seq: rep.seq }),
+    });
+  } catch {}
+}, 500);
+
+async function repLoadTabs() {
+  let st = null;
+  try {
+    const r = await fetch("/api/repeater/tabs");
+    if (r.ok) st = await r.json();
+  } catch {}
+  rep.tabs = []; rep.activeId = null; rep.seq = 0;
+  const tabs = st && Array.isArray(st.tabs) ? st.tabs.filter((x) => x && Number.isInteger(x.id)) : [];
+  if (!tabs.length) { repNewTab(null); return; }
+  rep.tabs = tabs;
+  rep.seq = Math.max(st.seq || 0, ...tabs.map((x) => x.id));
+  rep.activeId = tabs.some((x) => x.id === st.active_id) ? st.active_id : tabs[0].id;
+  repFieldsToDom(repActive());
+  renderRepTabs();
+}
+
 function repFieldsFromDom() {
   return {
     target: $("#rep-target").value,
@@ -240,6 +269,7 @@ function renderRepTabs() {
   add.className = "rep-tab-add"; add.textContent = "+"; add.title = t("js.newTab");
   add.onclick = () => repNewTab(null);
   bar.appendChild(add);
+  repPersist();
 }
 
 // Initial fields for a new tab from a History/flow record.
@@ -287,6 +317,7 @@ async function sendRepeater() {
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
     repSaveActive();   // store the response in the active tab
+    repPersist();
     loadFlows();
   } finally {
     btn.disabled = false;
@@ -964,6 +995,7 @@ $("#intr-load").onclick = () => {
   $("#intr-req").value = rawFromFlow(current);
   // Take the target (scheme+host+port) from the flow automatically — no manual Host/https needed.
   $("#intr-target").value = flowTargetUrl(current);
+  $("#intr-h2").checked = /^HTTP\/2/i.test(current.http_version || "");
   rebuildPayloadEditors();
 };
 
@@ -999,6 +1031,7 @@ async function intruderStart() {
     timeout: parseFloat($("#intr-timeout").value) || 15,
     verify_tls: $("#intr-verify").checked,
     follow_redirects: $("#intr-follow").checked,
+    http2: $("#intr-h2").checked,
     grep: linesOf($("#intr-grep").value),
   };
   const res = await fetch("/api/intruder/start", {
@@ -1763,8 +1796,10 @@ loadFlows();
 // On load, if there is an active OAST session, load it and resume polling
 oastStatus().then(() => { if ($("#oast-stop").disabled === false) startOastPolling(); });
 
-// Repeater: one empty tab on load
-repNewTab(null);
+// Repeater: restore the saved tabs (one empty tab if there are none)
+repLoadTabs();
+for (const id of ["#rep-raw", "#rep-target"]) $(id).addEventListener("input", repPersist);
+for (const id of ["#rep-verify", "#rep-follow", "#rep-h2"]) $(id).addEventListener("change", repPersist);
 
 // Load the scope / global-header config on startup.
 loadScope();
@@ -2886,7 +2921,7 @@ async function pjLoad() {
         const r = await ssJson("/api/project/open", "POST", { name: p.name });
         $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || "");
         $("#pj-name").value = p.name;
-        loadFlows(); issLoad(); loadScope();
+        loadFlows(); issLoad(); loadScope(); repLoadTabs();
       } }),
       el("a", { class: "btn-link", href: `/api/project/${encodeURIComponent(p.name)}/download`, text: t("pj.download") }),
       el("button", { class: "mini danger", text: t("ss.delete"), onclick: async () => {
@@ -2909,7 +2944,7 @@ $("#pj-new").onclick = async () => {
   if (!confirm(t("pj.newConfirm"))) return;
   await ssJson("/api/project/new", "POST", { keep_config: $("#pj-keep").checked });
   $("#pj-state").textContent = t("pj.cleared");
-  loadFlows(); issLoad(); loadScope();
+  loadFlows(); issLoad(); loadScope(); repLoadTabs();
 };
 $("#pj-upload").onchange = async (e) => {
   const f = e.target.files[0];

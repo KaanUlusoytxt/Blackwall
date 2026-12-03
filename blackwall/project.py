@@ -29,7 +29,7 @@ from blackwall import config, db, passive
 PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 # Persistent data that belongs to a project (transient queues are left out).
 TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
-          "issues", "scan_meta", "dom_events"]
+          "issues", "scan_meta", "dom_events", "ui_state"]
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
 
 
