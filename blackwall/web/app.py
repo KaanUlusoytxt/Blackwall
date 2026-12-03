@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, netcfg, plugins, project
+from blackwall import dommon, netcfg, plugins, project, rawrequest
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -355,12 +355,13 @@ class RepeaterRequest(BaseModel):
     verify_tls: bool = False
     follow_redirects: bool = False
     http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
+    # Burp's "Update Content-Length". Off: the Content-Length header is sent as written.
+    update_content_length: bool = True
     timeout: float = 30.0
 
 
-def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list, Optional[bytes]]:
-    """Parse a raw request + target into (method, url, headers, body)."""
-    method, path, headers, body = tools.parse_request(raw)
+def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, int]:
+    """(scheme, host, port) to connect to: the target field, else the Host header (https)."""
     tgt = (target or "").strip()
     if tgt:
         scheme = "http" if tgt.lower().startswith("http://") else "https"
@@ -369,6 +370,67 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
         scheme, (host, port) = "https", tools.clean_host(tools.host_header(headers))
     if not host:
         raise ValueError("no target: fill in the target or a Host header")
+    return scheme, host, port or (443 if scheme == "https" else 80)
+
+
+def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> dict:
+    """Send the editor text byte for byte (rawrequest) and record it in History."""
+    line = reqdata.raw.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
+    parts = line.split()
+    if len(parts) < 2:
+        raise HTTPException(400, f"invalid request line: {line!r} (expected 'METHOD target [HTTP/x]')")
+    method, target = parts[0], parts[1]
+    loose = [(k.strip(), v.strip()) for k, c, v in
+             (h.partition(":") for h in reqdata.raw.replace("\r\n", "\n").split("\n\n", 1)[0].split("\n")[1:])
+             if c]
+    try:
+        scheme, host, port = _repeater_target(reqdata.target, loose)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _require_scope(host)
+    text = config.inject_into_raw_text(reqdata.raw)           # global (researcher) headers
+    wire = rawrequest.build_wire(text, reqdata.update_content_length)
+    notes = ["sent verbatim over a socket — " + "; ".join(reasons),
+             "this mode does not apply session rules, cookie jar, plugins, upstream proxy or redirects"]
+    started = time.time()
+    error: Optional[str] = None
+    data = b""
+    try:
+        data = rawrequest.send(host, port, scheme == "https", wire, timeout=reqdata.timeout,
+                               head_request=method.upper() == "HEAD")
+        if not data:
+            error = "no response (connection closed or timed out)"
+    except OSError as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    duration_ms = (time.time() - started) * 1000.0
+    version, status, reason, resp_headers, resp_body = rawrequest.parse_response(data)
+    head, _, body = wire.partition(b"\r\n\r\n")
+    sent_headers = [(k.strip(), v.strip()) for k, c, v in
+                    (h.partition(":") for h in head.decode("latin-1").split("\r\n")[1:]) if c]
+    default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    origin = f"{scheme}://{host}" + ("" if default else f":{port}")
+    conn = db.connect()
+    try:
+        flow_id = db.insert_flow(
+            conn, source="repeater", method=method.upper(), scheme=scheme, host=host, port=port,
+            path=target, url=(origin + target) if target.startswith("/") else target,
+            http_version=version, req_headers=sent_headers, req_body=body or None,
+            status_code=status, reason=reason, resp_headers=resp_headers if data else None,
+            resp_body=resp_body if data else None, duration_ms=duration_ms, error=error,
+        )
+        detail = db.get_flow(conn, flow_id)
+    finally:
+        conn.close()
+    detail["session_notes"] = notes
+    detail["sent_raw"] = wire.decode("latin-1")
+    detail["verbatim"] = True
+    return detail
+
+
+def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list, Optional[bytes]]:
+    """Parse a raw request + target into (method, url, headers, body)."""
+    method, path, headers, body = tools.parse_request(raw)
+    scheme, host, port = _repeater_target(target, headers)
     url = tools.resolve_url(scheme, host, port, path)
     return method, url, headers, (httpsend.fix_multipart_crlf(headers, body) or None)
 
@@ -376,6 +438,12 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
 @app.post("/api/repeater/send")
 def api_repeater_send(reqdata: RepeaterRequest):
     if reqdata.raw is not None:
+        reasons = rawrequest.raw_reasons(reqdata.raw, reqdata.update_content_length)
+        if reasons and reqdata.http2:
+            raise HTTPException(400, "HTTP/2 cannot carry this request as written ("
+                                + "; ".join(reasons) + "). Use the Raw tab (HTTP/2, malformed) instead.")
+        if reasons:
+            return _repeater_send_verbatim(reqdata, reasons)
         try:
             method, url, headers, body = _repeater_from_raw(reqdata.raw, reqdata.target)
         except ValueError as exc:

@@ -21,9 +21,9 @@ LEVEL = {"A": "Apprentice", "P": "Practitioner", "E": "Expert"}
 
 # Gaps: what is missing, and which labs it holds back. Phase = roadmap phase.
 GAPS = OrderedDict([
-    ("G1", ("Repeater cannot send some HTTP/1.1 requests as written: duplicate `Host`, absolute-form "
-            "request target (`GET https://x/ HTTP/1.1` sent to another host), `Transfer-Encoding` bodies "
-            "(re-chunked), Content-Length that does not match. Today only the Raw tab can.", "13")),
+    ("G1", ("**Closed (Faz 13):** Repeater sends duplicate `Host`, absolute-form targets, hand-written "
+            "`Transfer-Encoding` bodies, obfuscated header lines and Content-Length as written "
+            "(byte for byte over a socket, Burp's *Update Content-Length* option).", "13 ✓")),
     ("G2", ("**Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) "
             "or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst.", "13 ✓")),
     ("G3", ("Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers "
@@ -66,8 +66,9 @@ RULES = [
     (None, r"targeted scanning", OK, "Active scanner (XInclude)", []),
     (None, r"Limit overrun race conditions", OK, "Race (single-packet)", []),
     (None, r"Bypassing rate limits via race conditions", OK, "Race (payload list)", []),
-    (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing|connection state attack",
-     WORK, "Raw", ["G1"]),
+    (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing",
+     OK, "Repeater (verbatim: duplicate Host / absolute-form)", []),
+    (None, r"connection state attack", OK, "Raw (two requests on one connection)", []),
     (None, r"Manipulating the WebSocket handshake", WORK, "Match & Replace, WebSocket", ["G11"]),
     (None, r"Information disclosure in version control history", WORK, "Content discovery", ["EXT"]),
     (None, r"Apache Commons|pre-built gadget chain|documented gadget chain|custom gadget chain|PHAR deserialization",
@@ -84,7 +85,7 @@ RULES = [
     ("cors", None, OK, "Repeater, exploit server", []),
     ("xxe", None, OK, "Repeater, OAST, exploit server", []),
     ("ssrf", None, OK, "Repeater, Intruder, OAST", []),
-    ("request-smuggling", None, OK, "Raw (HTTP/1.1, two requests on one socket)", []),
+    ("request-smuggling", None, OK, "Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket)", []),
     ("os-command-injection", None, OK, "Repeater, OAST", []),
     ("server-side-template-injection", None, OK, "Repeater", []),
     ("access-control", None, OK, "Repeater, Match & Replace", []),

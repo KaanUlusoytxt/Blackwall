@@ -160,6 +160,7 @@ function repFieldsFromDom() {
     verify: $("#rep-verify").checked,
     follow: $("#rep-follow").checked,
     http2: $("#rep-h2").checked,
+    updateCl: $("#rep-updcl").checked,
     resp: $("#rep-resp").textContent,
     sent: $("#rep-sent").textContent,
   };
@@ -171,6 +172,7 @@ function repFieldsToDom(t) {
   $("#rep-verify").checked = !!t.verify;
   $("#rep-follow").checked = !!t.follow;
   $("#rep-h2").checked = !!t.http2;
+  $("#rep-updcl").checked = t.updateCl !== false;
   $("#rep-resp").textContent = t.resp || "";
   $("#rep-sent").textContent = t.sent || "";
 }
@@ -296,6 +298,7 @@ async function sendRepeater() {
       verify_tls: $("#rep-verify").checked,
       follow_redirects: $("#rep-follow").checked,
       http2: $("#rep-h2").checked,
+      update_content_length: $("#rep-updcl").checked,
     };
     const res = await fetch("/api/repeater/send", {
       method: "POST",
@@ -312,7 +315,7 @@ async function sendRepeater() {
       $("#rep-resp").textContent = t("js.errPrefix") + f.error;
     } else {
       const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
-      const notes = (f.session_notes || []).map((n) => "# session: " + n).join("\n");
+      const notes = (f.session_notes || []).map((n) => "# " + n).join("\n");
       $("#rep-resp").textContent = (notes ? notes + "\n\n" : "") +
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
@@ -1817,7 +1820,7 @@ oastStatus().then(() => { if ($("#oast-stop").disabled === false) startOastPolli
 // Repeater: restore the saved tabs (one empty tab if there are none)
 repLoadTabs();
 for (const id of ["#rep-raw", "#rep-target"]) $(id).addEventListener("input", repPersist);
-for (const id of ["#rep-verify", "#rep-follow", "#rep-h2"]) $(id).addEventListener("change", repPersist);
+for (const id of ["#rep-verify", "#rep-follow", "#rep-h2", "#rep-updcl"]) $(id).addEventListener("change", repPersist);
 
 // Load the scope / global-header config on startup.
 loadScope();

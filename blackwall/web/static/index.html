@@ -385,6 +385,7 @@
           <label><input id="rep-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
           <label><input id="rep-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
           <label><input id="rep-h2" type="checkbox" /> <span lang="en">HTTP/2</span></label>
+          <label data-i18n-title="rep.updateClTitle" title="Kapalıysa Content-Length yazdığın gibi gider (smuggling). Çift Host, mutlak URL, Transfer-Encoding ya da bozuk header satırı olan istekler bayt bayt gönderilir."><input id="rep-updcl" type="checkbox" checked /> <span data-i18n="rep.updateCl">Content-Length güncelle</span></label>
         </div>
         <label class="lbl" data-i18n="rep.request">İstek (istek satırı, başlıklar, boş satır, gövde — yazdığın gibi gider; Content-Length otomatik)</label>
         <textarea id="rep-raw" spellcheck="false" rows="16"></textarea>

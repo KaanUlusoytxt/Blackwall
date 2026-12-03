@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **216** · 🟡 solvable with a workaround: **48** · ❌ blocked by a missing feature: **4** · ❓ needs checking: **11** · solved: **0**
+**279 labs** — ✅ ready: **219** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **4** · ❓ needs checking: **11** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -15,7 +15,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Gap | What is missing | Labs held back | Phase |
 |---|---|---|---|
-| G1 | Repeater cannot send some HTTP/1.1 requests as written: duplicate `Host`, absolute-form request target (`GET https://x/ HTTP/1.1` sent to another host), `Transfer-Encoding` bodies (re-chunked), Content-Length that does not match. Today only the Raw tab can. | 3 | 13 |
+| G1 | **Closed (Faz 13):** Repeater sends duplicate `Host`, absolute-form targets, hand-written `Transfer-Encoding` bodies, obfuscated header lines and Content-Length as written (byte for byte over a socket, Burp's *Update Content-Length* option). | 0 | 13 ✓ |
 | G2 | **Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst. | 0 | 13 ✓ |
 | G3 | Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers (`:path`, `:method`) for request tunnelling. | 2 | 13 |
 | G4 | No pause-based sending (send headers, wait, send body on the same connection). | 2 | 13 |
@@ -53,7 +53,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [deserialization](#deserialization) | 10 | 4 | 6 | 0 | 0 |
 | [information-disclosure](#information-disclosure) | 5 | 4 | 1 | 0 | 0 |
 | [logic-flaws](#logic-flaws) | 12 | 12 | 0 | 0 | 0 |
-| [host-header](#host-header) | 7 | 4 | 3 | 0 | 0 |
+| [host-header](#host-header) | 7 | 7 | 0 | 0 | 0 |
 | [oauth](#oauth) | 6 | 6 | 0 | 0 | 0 |
 | [file-upload](#file-upload) | 7 | 6 | 1 | 0 | 0 |
 | [jwt](#jwt) | 8 | 7 | 1 | 0 | 0 |
@@ -201,24 +201,24 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | HTTP request smuggling, confirming a TE.CL vulnerability via differential responses | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, CL.TE vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, TE.CL vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | Exploiting HTTP request smuggling to reveal front-end request rewriting | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | Exploiting HTTP request smuggling to capture other users' requests | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | Exploiting HTTP request smuggling to deliver reflected XSS | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, confirming a TE.CL vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | Exploiting HTTP request smuggling to reveal front-end request rewriting | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | Exploiting HTTP request smuggling to capture other users' requests | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | Exploiting HTTP request smuggling to deliver reflected XSS | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | Response queue poisoning via H2.TE request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | H2.CL request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request smuggling via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request splitting via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Expert | 0.CL request smuggling | ❓ | Raw | G4 |  |
-| Practitioner | CL.0 request smuggling | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Practitioner | HTTP request smuggling, obfuscating the TE header | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Expert | Exploiting HTTP request smuggling to perform web cache poisoning | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
-| Expert | Exploiting HTTP request smuggling to perform web cache deception | ✅ | Raw (HTTP/1.1, two requests on one socket) |  |  |
+| Practitioner | CL.0 request smuggling | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, obfuscating the TE header | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Expert | Exploiting HTTP request smuggling to perform web cache poisoning | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Expert | Exploiting HTTP request smuggling to perform web cache deception | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Expert | Bypassing access controls via HTTP/2 request tunnelling | ❌ | Raw (HTTP/2) | G3 |  |
 | Expert | Web cache poisoning via HTTP/2 request tunnelling | ❌ | Raw (HTTP/2) | G3 |  |
 | Expert | Client-side desync | 🟡 | Raw, exploit server, browser |  |  |
@@ -368,10 +368,10 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|---|---|
 | Apprentice | Basic password reset poisoning | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 | Apprentice | Host header authentication bypass | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
-| Practitioner | Web cache poisoning via ambiguous requests | 🟡 | Raw | G1 |  |
+| Practitioner | Web cache poisoning via ambiguous requests | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
 | Practitioner | Routing-based SSRF | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
-| Practitioner | SSRF via flawed request parsing | 🟡 | Raw | G1 |  |
-| Practitioner | Host validation bypass via connection state attack | 🟡 | Raw | G1 |  |
+| Practitioner | SSRF via flawed request parsing | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
+| Practitioner | Host validation bypass via connection state attack | ✅ | Raw (two requests on one connection) |  |  |
 | Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 
 ### oauth
