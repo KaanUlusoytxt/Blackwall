@@ -35,7 +35,9 @@ MAX_JOBS = 20              # number of jobs kept in memory
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title="Blackwall", version="0.8.0")
+from blackwall import __version__
+
+app = FastAPI(title="Blackwall", version=__version__)
 
 
 def _require_scope(host: str) -> None:
