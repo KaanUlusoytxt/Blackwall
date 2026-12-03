@@ -72,29 +72,52 @@ def encode_payload(text: str, mode: str) -> bytes:
     raise ValueError(f"unknown mode: {mode}")
 
 
+def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
+                 sni: Optional[str] = None) -> ssl.SSLSocket:
+    """TCP + TLS (no certificate checks). If the handshake fails with SNI, it is
+    retried once on a FRESH connection without SNI; if that fails too, the first
+    (real) error is raised — never a confusing error from a dead socket."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.set_alpn_protocols(alpn)
+    except NotImplementedError:
+        pass
+
+    def attempt(server_hostname: Optional[str]) -> ssl.SSLSocket:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            return ctx.wrap_socket(sock, server_hostname=server_hostname)
+        except BaseException:
+            sock.close()
+            raise
+
+    name = sni or host
+    try:
+        return attempt(name)
+    except ValueError:            # not a valid SNI name (e.g. an IP literal)
+        return attempt(None)
+    except ssl.SSLError as first:
+        try:
+            return attempt(None)  # some servers reject the SNI they get
+        except OSError:
+            raise first
+
+
 def open_connection(
     host: str, port: int, use_tls: bool, timeout: float, sni: Optional[str] = None
 ) -> tuple[socket.socket, Optional[str]]:
     """Open a raw TCP (optionally TLS) connection. Errors raise as OSError/SSLError."""
-    sock = socket.create_connection((host, port), timeout=timeout)
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     tls_version: Optional[str] = None
     if use_tls:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
         # Same TLS as Repeater (httpx): ALPN is http/1.1 only (do not negotiate h2).
-        try:
-            ctx.set_alpn_protocols(["http/1.1"])
-        except NotImplementedError:
-            pass
-        # SNI is sent (server_hostname); it may not be sent for an IP.
-        server_hostname = sni if sni else host
-        try:
-            sock = ctx.wrap_socket(sock, server_hostname=server_hostname)
-        except (ValueError, ssl.SSLError):
-            sock = ctx.wrap_socket(sock, server_hostname=None)
+        sock = _tls_connect(host, port, timeout, ["http/1.1"], sni)
         tls_version = sock.version()
+    else:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock, tls_version
 
 
@@ -204,6 +227,28 @@ def split_http_responses(data: bytes) -> list[bytes]:
     return responses
 
 
+def _write(sock: socket.socket, payload: bytes, pause_after: Optional[bytes], pause_ms: int,
+           entry: dict) -> None:
+    """Write a payload; with ``pause_ms`` it stops after the first ``pause_after``
+    (default: the end of the header block), waits, then writes the rest
+    (pause-based desync: the server times out waiting for the body)."""
+    if pause_ms > 0:
+        marker = pause_after
+        if not marker:   # default: end of the header block (CRLF, or LF in "lf" mode)
+            marker = b"\r\n\r\n" if b"\r\n\r\n" in payload else b"\n\n"
+        cut = payload.find(marker)
+        if cut != -1 and cut + len(marker) < len(payload):
+            cut += len(marker)
+            sock.sendall(payload[:cut])
+            entry["paused_ms"] = pause_ms
+            entry["paused_at"] = cut
+            time.sleep(pause_ms / 1000.0)
+            sock.sendall(payload[cut:])
+            return
+        entry["pause_note"] = "pause marker not found before the end of the request; sent without pause"
+    sock.sendall(payload)
+
+
 def send_raw(
     *,
     host: str,
@@ -214,6 +259,9 @@ def send_raw(
     read_idle: float = 1.0,
     delay_ms: int = 0,
     sni: Optional[str] = None,
+    pause_after: Optional[bytes] = None,
+    pause_ms: int = 0,
+    sequential: bool = False,
 ) -> dict:
     """Open one socket and send the payloads.
 
@@ -222,6 +270,9 @@ def send_raw(
       back-to-back without waiting for the first response (pipeline), then ALL
       incoming data is read and split into responses. This way the second response
       (e.g. 404) is captured even with `Connection: close`.
+    * ``sequential``: send each request only after the previous response was read
+      (same connection) — e.g. pause-based desync, connection-state attacks.
+    * ``pause_ms``: the FIRST request is paused after ``pause_after``.
     """
     result: dict = {"requests": [], "error": None, "tls": use_tls}
     sock: Optional[socket.socket] = None
@@ -239,10 +290,11 @@ def send_raw(
         return result
 
     try:
-        if len(payloads) >= 2:
-            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms)
+        pause = (pause_after, pause_ms)
+        if len(payloads) >= 2 and not sequential:
+            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause)
         else:
-            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms)
+            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause)
     finally:
         try:
             sock.close()
@@ -251,7 +303,7 @@ def send_raw(
     return result
 
 
-def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms) -> None:
+def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0)) -> None:
     """Single-request (and generally sequential) behavior: send -> read the response."""
     for i, payload in enumerate(payloads):
         if i > 0 and delay_ms > 0:
@@ -269,7 +321,7 @@ def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms) -> No
         started = time.time()
         try:
             sock.settimeout(timeout)
-            sock.sendall(payload)
+            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entry)
         except OSError as exc:
             entry["send_error"] = f"{type(exc).__name__}: {exc}"
             entry["duration_ms"] = (time.time() - started) * 1000.0
@@ -285,7 +337,7 @@ def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms) -> No
         result["requests"].append(entry)
 
 
-def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms) -> None:
+def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0)) -> None:
     """Pipeline: write all requests back-to-back, then read all data and split into responses."""
     entries: list[dict] = []
     for i, payload in enumerate(payloads):
@@ -307,7 +359,7 @@ def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms) -> None
             time.sleep(delay_ms / 1000.0)
         try:
             sock.settimeout(timeout)
-            sock.sendall(payload)
+            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entries[i])
         except OSError as exc:
             entries[i]["send_error"] = f"{type(exc).__name__}: {exc}"
             break
@@ -505,17 +557,7 @@ def race_single_packet(
 
     # Connection (ALPN h2 required)
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["h2"])
-        server_hostname = sni if sni else host
-        try:
-            tsock = ctx.wrap_socket(sock, server_hostname=server_hostname)
-        except (ValueError, ssl.SSLError):
-            tsock = ctx.wrap_socket(sock, server_hostname=None)
+        tsock = _tls_connect(host, port, timeout, ["h2"], sni)
     except OSError as exc:
         return _finalize_race([], error=f"Connection error: {type(exc).__name__}: {exc}")
 
@@ -666,17 +708,48 @@ def _as_bytes(x) -> bytes:
     return x if isinstance(x, (bytes, bytearray)) else str(x).encode("latin-1", "replace")
 
 
-def _h2_headers(method, path, authority, headers, malformed):
+def split_pseudo(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """Take pseudo-header lines (``:path: /x``) out of a raw request's header block.
+
+    They override the values derived from the request line (HTTP/2 only), e.g. a
+    ``:path`` carrying ``\\r\\n`` for request tunnelling.
+    """
+    norm = text.replace("\r\n", "\n")
+    head, sep, body = norm.partition("\n\n")
+    lines = head.split("\n")
+    keep, pseudo = lines[:1], []
+    for ln in lines[1:]:
+        if ln.startswith(":") and ":" in ln[1:]:
+            name, _, value = ln[1:].partition(":")
+            pseudo.append((":" + name.strip(), value.lstrip(" ")))
+        else:
+            keep.append(ln)
+    return "\n".join(keep) + sep + body, pseudo
+
+
+def _h2_headers(method, path, authority, headers, malformed, pseudo_override=None):
     """Build the h2 pseudo + regular header list.
 
     malformed=False: connection-specific headers are dropped, names lowercased.
     malformed=True: untouched except Host->:authority; \\r \\n \\t \\0 \\xHH
-      \\\\ escapes INSIDE VALUES are turned into real bytes (CRLF injection).
+      \\\\ escapes in header NAMES and VALUES (and in pseudo-header overrides) are
+      turned into real bytes — CRLF injection and request tunnelling. A colon
+      inside a name is written as \\x3a.
+    pseudo_override: [(":path", "/x"), ...] replaces the request-line values; an
+      unknown pseudo-header is appended to the pseudo block.
     """
     pseudo = [(":method", method), (":path", path),
               (":scheme", "https"), (":authority", authority)]
+    for name, value in pseudo_override or []:
+        value = _decode_escapes(value) if malformed else value
+        for i, (k, _) in enumerate(pseudo):
+            if k == name:
+                pseudo[i] = (k, value)
+                break
+        else:
+            pseudo.append((name, value))
     if malformed:
-        reg = [(k, _decode_escapes(v)) for k, v in headers if k.lower() != "host"]
+        reg = [(_decode_escapes(k), _decode_escapes(v)) for k, v in headers if k.lower() != "host"]
     else:
         reg = [(k.lower(), v) for k, v in headers if k.lower() not in _H2_FORBIDDEN]
     return pseudo, reg
@@ -728,17 +801,7 @@ def h2_send(
 
     result: dict = {"requests": [], "error": None, "tls": True, "malformed": malformed}
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["h2"])
-        server_hostname = sni if sni else host
-        try:
-            tsock = ctx.wrap_socket(sock, server_hostname=server_hostname)
-        except (ValueError, ssl.SSLError):
-            tsock = ctx.wrap_socket(sock, server_hostname=None)
+        tsock = _tls_connect(host, port, timeout, ["h2"], sni)
         result["tls_version"] = tsock.version()
     except OSError as exc:
         result["error"] = f"Connection error: {type(exc).__name__}: {exc}"
@@ -772,7 +835,7 @@ def h2_send(
             body = rq["body"] or b""
             pseudo, reg = _h2_headers(
                 rq["method"], rq["path"], rq.get("authority") or host,
-                rq["headers"], malformed,
+                rq["headers"], malformed, rq.get("pseudo"),
             )
             sid = conn.get_next_available_stream_id()
             conn.send_headers(sid, pseudo + reg, end_stream=(not body))
@@ -858,16 +921,7 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
     out: dict = {"conn_error": None, "tls_version": None, "followup": None}
     tsock = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_alpn_protocols(["h2"])
-        try:
-            tsock = ctx.wrap_socket(sock, server_hostname=(sni if sni else host))
-        except (ValueError, ssl.SSLError):
-            tsock = ctx.wrap_socket(sock, server_hostname=None)
+        tsock = _tls_connect(host, port, timeout, ["h2"], sni)
         out["tls_version"] = tsock.version()
     except OSError as exc:
         out["conn_error"] = f"Connection error: {type(exc).__name__}: {exc}"
@@ -892,7 +946,8 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
         # 1) Smuggle stream (malformed) — the first stream on the same connection.
         sbody = smuggle["body"] or b""
         ps, rs = _h2_headers(smuggle["method"], smuggle["path"],
-                             smuggle.get("authority") or host, smuggle["headers"], True)
+                             smuggle.get("authority") or host, smuggle["headers"], True,
+                             smuggle.get("pseudo"))
         s_sid = conn.get_next_available_stream_id()
         conn.send_headers(s_sid, ps + rs, end_stream=(not sbody))
         if sbody:
@@ -905,7 +960,8 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
         # 2) Follow-up stream (valid) — right after, on the SAME connection.
         fbody = followup["body"] or b""
         pf, rf = _h2_headers(followup["method"], followup["path"],
-                             followup.get("authority") or host, followup["headers"], False)
+                             followup.get("authority") or host, followup["headers"], False,
+                             followup.get("pseudo"))
         f_sid = conn.get_next_available_stream_id()
         conn.send_headers(f_sid, pf + rf, end_stream=(not fbody))
         if fbody:
@@ -1002,7 +1058,8 @@ def h2_smuggle_followup(
 
     # Sent view of the smuggle request (same every round; show it once).
     ps, rs = _h2_headers(smuggle["method"], smuggle["path"],
-                         smuggle.get("authority") or host, smuggle["headers"], True)
+                         smuggle.get("authority") or host, smuggle["headers"], True,
+                             smuggle.get("pseudo"))
     smuggle_sent = _render_h2_from_parts(ps, rs, smuggle["body"] or b"")
     result["requests"].append({
         "index": 0,

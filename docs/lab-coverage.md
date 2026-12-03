@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **219** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **4** · ❓ needs checking: **11** · solved: **0**
+**279 labs** — ✅ ready: **222** · 🟡 solvable with a workaround: **45** · ❌ blocked by a missing feature: **1** · ❓ needs checking: **11** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -17,8 +17,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|
 | G1 | **Closed (Faz 13):** Repeater sends duplicate `Host`, absolute-form targets, hand-written `Transfer-Encoding` bodies, obfuscated header lines and Content-Length as written (byte for byte over a socket, Burp's *Update Content-Length* option). | 0 | 13 ✓ |
 | G2 | **Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst. | 0 | 13 ✓ |
-| G3 | Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers (`:path`, `:method`) for request tunnelling. | 2 | 13 |
-| G4 | No pause-based sending (send headers, wait, send body on the same connection). | 2 | 13 |
+| G3 | **Closed (Faz 13):** Raw HTTP/2 (malformed) decodes `\r\n`/`\xHH` escapes in header names and values, and pseudo-header lines (`:path: ...`) override the request line — request tunnelling. | 0 | 13 ✓ |
+| G4 | **Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and can send request 2 only after response 1 on the same connection — pause-based desync. | 0 | 13 ✓ |
 | G5 | Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a cookie or parameter), as Burp's scanner unpacks. | 1 | 13 |
 | G6 | No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted. | 4 | 13 |
 | G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
@@ -42,7 +42,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [cors](#cors) | 3 | 3 | 0 | 0 | 0 |
 | [xxe](#xxe) | 9 | 9 | 0 | 0 | 0 |
 | [ssrf](#ssrf) | 7 | 7 | 0 | 0 | 0 |
-| [request-smuggling](#request-smuggling) | 22 | 17 | 1 | 3 | 1 |
+| [request-smuggling](#request-smuggling) | 22 | 20 | 1 | 0 | 1 |
 | [os-command-injection](#os-command-injection) | 5 | 5 | 0 | 0 | 0 |
 | [server-side-template-injection](#server-side-template-injection) | 7 | 7 | 0 | 0 | 0 |
 | [file-path-traversal](#file-path-traversal) | 6 | 6 | 0 | 0 | 0 |
@@ -212,17 +212,17 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | H2.CL request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request smuggling via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request splitting via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
-| Expert | 0.CL request smuggling | ❓ | Raw | G4 |  |
+| Expert | 0.CL request smuggling | ❓ | Raw (sequential, pause), Repeater (verbatim) |  |  |
 | Practitioner | CL.0 request smuggling | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, obfuscating the TE header | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Expert | Exploiting HTTP request smuggling to perform web cache poisoning | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Expert | Exploiting HTTP request smuggling to perform web cache deception | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
-| Expert | Bypassing access controls via HTTP/2 request tunnelling | ❌ | Raw (HTTP/2) | G3 |  |
-| Expert | Web cache poisoning via HTTP/2 request tunnelling | ❌ | Raw (HTTP/2) | G3 |  |
+| Expert | Bypassing access controls via HTTP/2 request tunnelling | ✅ | Raw (HTTP/2 malformed: escapes in names, `:path` override) |  |  |
+| Expert | Web cache poisoning via HTTP/2 request tunnelling | ✅ | Raw (HTTP/2 malformed: escapes in names, `:path` override) |  |  |
 | Expert | Client-side desync | 🟡 | Raw, exploit server, browser |  |  |
-| Expert | Server-side pause-based request smuggling | ❌ | Raw | G4 |  |
+| Expert | Server-side pause-based request smuggling | ✅ | Raw (pause after headers, sequential) |  |  |
 
 ### os-command-injection
 
@@ -371,7 +371,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Web cache poisoning via ambiguous requests | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
 | Practitioner | Routing-based SSRF | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 | Practitioner | SSRF via flawed request parsing | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
-| Practitioner | Host validation bypass via connection state attack | ✅ | Raw (two requests on one connection) |  |  |
+| Practitioner | Host validation bypass via connection state attack | ✅ | Raw (two requests on one connection, sequential) |  |  |
 | Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 
 ### oauth

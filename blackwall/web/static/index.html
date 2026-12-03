@@ -510,6 +510,11 @@
           <label class="inline"><span data-i18n="raw.idle">read-idle(s)</span> <input id="raw-idle" type="number" value="1" min="0.1" step="0.1" /></label>
           <label class="inline"><span data-i18n="raw.delay">2. istekten önce gecikme(ms)</span> <input id="raw-delay" type="number" value="0" min="0" /></label>
         </div>
+        <div class="rep-row" id="raw-h1-opts">
+          <label class="inline" data-i18n-title="raw.seqTitle" title="İstek 2, İstek 1'in yanıtı okunduktan sonra aynı bağlantıdan gider (connection-state, pause-based)."><input id="raw-seq" type="checkbox" /> <span data-i18n="raw.seq">sıralı (yanıtı bekle)</span></label>
+          <label class="inline" data-i18n-title="raw.pauseTitle" title="İstek 1 işaretten sonra bu kadar bekletilir, kalanı sonra gönderilir (pause-based desync)."><span data-i18n="raw.pause">İstek 1'de bekle (ms)</span> <input id="raw-pause" type="number" value="0" min="0" step="1000" /></label>
+          <label class="inline"><span data-i18n="raw.pauseMarker">şundan sonra</span> <input id="raw-pause-marker" type="text" placeholder="\r\n\r\n" data-i18n-ph="raw.pauseMarkerPh" /></label>
+        </div>
         <span class="hint" id="raw-mode-hint"></span>
 
         <label class="lbl" data-i18n="raw.req1">İstek 1</label>

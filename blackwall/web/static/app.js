@@ -1468,6 +1468,9 @@ async function rawSend() {
     read_idle: parseFloat($("#raw-idle").value) || 1,
     delay_ms: parseInt($("#raw-delay").value, 10) || 0,
     sni: $("#raw-sni").value.trim() || null,
+    sequential: $("#raw-seq").checked,
+    pause_ms: parseInt($("#raw-pause").value, 10) || 0,
+    pause_marker: $("#raw-pause-marker").value,
   };
   try {
     const res = await fetch("/api/raw/send", {
@@ -1527,6 +1530,7 @@ $("#raw-httpver").onchange = () => {
   $("#raw-smuggle-wrap").style.display = h2 ? "" : "none";
   $("#raw-rounds-wrap").style.display = (h2 && $("#raw-smuggle").checked) ? "" : "none";
   $("#raw-state").textContent = h2 ? t("js.rawH2State") : "";
+  $("#raw-h1-opts").style.display = h2 ? "none" : "";   // pause / sequential: HTTP/1.1 only
 };
 $("#raw-malformed").onchange = () => {
   $("#raw-state").textContent = $("#raw-malformed").checked

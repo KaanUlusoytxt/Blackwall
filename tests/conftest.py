@@ -160,7 +160,9 @@ class H2Server:
             except (ssl.SSLError, OSError):
                 raw.close()
                 continue
-            h2c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+            # Inbound validation off: tests send deliberately malformed headers.
+            h2c = h2.connection.H2Connection(h2.config.H2Configuration(
+                client_side=False, validate_inbound_headers=False, normalize_inbound_headers=False))
             h2c.initiate_connection()
             conn_sock.sendall(h2c.data_to_send())
             paths: dict[int, bytes] = {}

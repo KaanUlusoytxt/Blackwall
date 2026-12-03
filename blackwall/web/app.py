@@ -2591,6 +2591,12 @@ class RawSendRequest(BaseModel):
     read_idle: float = 1.0
     delay_ms: int = 0
     sni: Optional[str] = None
+    # HTTP/1.1: pause request 1 for pause_ms after pause_marker (escape syntax,
+    # e.g. "\\r\\n\\r\\n"; empty = end of the header block) — pause-based desync.
+    pause_ms: int = 0
+    pause_marker: str = ""
+    # HTTP/1.1: send request 2 only after reading response 1 (same connection).
+    sequential: bool = False
 
 
 @app.post("/api/raw/send")
@@ -2608,6 +2614,8 @@ async def api_raw_send(reqdata: RawSendRequest):
         reqdata.request2 = config.inject_into_raw_text(reqdata.request2)
 
     def _h2_req(text: str) -> dict:
+        # Pseudo-header lines (":path: ...") override the request line (HTTP/2 only).
+        text, pseudo = raw.split_pseudo(text)
         try:
             method, path, headers, body = tools.parse_request(text)
         except ValueError as exc:
@@ -2616,7 +2624,7 @@ async def api_raw_send(reqdata: RawSendRequest):
             host if reqdata.port == 443 else f"{host}:{reqdata.port}"
         )
         return {"method": method, "path": path, "headers": headers,
-                "body": body, "authority": authority}
+                "body": body, "authority": authority, "pseudo": pseudo}
 
     if reqdata.smuggle:
         # h2 smuggle (Request 1, malformed) + follow-up (Request 2, normal).
@@ -2637,17 +2645,7 @@ async def api_raw_send(reqdata: RawSendRequest):
         req_texts = [reqdata.request1]
         if reqdata.request2 and reqdata.request2.strip():
             req_texts.append(reqdata.request2)
-        requests = []
-        for text in req_texts:
-            try:
-                method, path, headers, body = tools.parse_request(text)
-            except ValueError as exc:
-                raise HTTPException(400, str(exc))
-            authority = tools.host_header(headers) or (
-                host if reqdata.port == 443 else f"{host}:{reqdata.port}"
-            )
-            requests.append({"method": method, "path": path, "headers": headers,
-                             "body": body, "authority": authority})
+        requests = [_h2_req(text) for text in req_texts]
         result = await asyncio.to_thread(
             raw.h2_send, host=host, port=reqdata.port, requests=requests,
             timeout=reqdata.timeout, read_idle=reqdata.read_idle, sni=sni,
@@ -2675,6 +2673,9 @@ async def api_raw_send(reqdata: RawSendRequest):
         read_idle=reqdata.read_idle,
         delay_ms=reqdata.delay_ms,
         sni=sni,
+        pause_after=raw._decode_escapes(reqdata.pause_marker) if reqdata.pause_marker else None,
+        pause_ms=max(0, min(reqdata.pause_ms, 600_000)),
+        sequential=reqdata.sequential,
     )
     return result
 

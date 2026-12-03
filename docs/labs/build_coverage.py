@@ -26,9 +26,10 @@ GAPS = OrderedDict([
             "(byte for byte over a socket, Burp's *Update Content-Length* option).", "13 ✓")),
     ("G2", ("**Closed (Faz 13):** the Race tab sends a group of *different* requests (separated by `---`) "
             "or one request per payload (Turbo-Intruder style) in one single-packet / last-byte burst.", "13 ✓")),
-    ("G3", ("Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers "
-            "(`:path`, `:method`) for request tunnelling.", "13")),
-    ("G4", ("No pause-based sending (send headers, wait, send body on the same connection).", "13")),
+    ("G3", ("**Closed (Faz 13):** Raw HTTP/2 (malformed) decodes `\\r\\n`/`\\xHH` escapes in header names "
+            "and values, and pseudo-header lines (`:path: ...`) override the request line — request tunnelling.", "13 ✓")),
+    ("G4", ("**Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and "
+            "can send request 2 only after response 1 on the same connection — pause-based desync.", "13 ✓")),
     ("G5", ("Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a "
             "cookie or parameter), as Burp's scanner unpacks.", "13")),
     ("G6", ("No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted.", "13")),
@@ -53,9 +54,9 @@ RULES = [
      WORK, "Intruder, exploit server", ["G6"]),
     (None, r"Exploiting cross-site scripting to (steal cookies|capture passwords)", OK, "Repeater, OAST (Collaborator)", []),
     (None, r"Bypassing access controls via HTTP/2 request tunnelling|Web cache poisoning via HTTP/2 request tunnelling",
-     MISSING, "Raw (HTTP/2)", ["G3"]),
-    (None, r"pause-based", MISSING, "Raw", ["G4"]),
-    (None, r"^0\.CL request smuggling", CHECK, "Raw", ["G4"]),
+     OK, "Raw (HTTP/2 malformed: escapes in names, `:path` override)", []),
+    (None, r"pause-based", OK, "Raw (pause after headers, sequential)", []),
+    (None, r"^0\.CL request smuggling", CHECK, "Raw (sequential, pause), Repeater (verbatim)", []),
     (None, r"Client-side desync", WORK, "Raw, exploit server, browser", []),
     (None, r"Response queue poisoning|H2\.CL|HTTP/2 request (smuggling|splitting) via CRLF", OK, "Raw (HTTP/2, malformed)", []),
     (None, r"Web shell upload via race condition", OK, "Race (request group: upload + fetch)", []),
@@ -68,7 +69,7 @@ RULES = [
     (None, r"Bypassing rate limits via race conditions", OK, "Race (payload list)", []),
     (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing",
      OK, "Repeater (verbatim: duplicate Host / absolute-form)", []),
-    (None, r"connection state attack", OK, "Raw (two requests on one connection)", []),
+    (None, r"connection state attack", OK, "Raw (two requests on one connection, sequential)", []),
     (None, r"Manipulating the WebSocket handshake", WORK, "Match & Replace, WebSocket", ["G11"]),
     (None, r"Information disclosure in version control history", WORK, "Content discovery", ["EXT"]),
     (None, r"Apache Commons|pre-built gadget chain|documented gadget chain|custom gadget chain|PHAR deserialization",
