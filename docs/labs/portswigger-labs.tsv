@@ -1,0 +1,281 @@
+# PortSwigger Web Security Academy — all labs (https://portswigger.net/web-security/all-labs), taken 2026-12-04.
+# level (A=Apprentice, P=Practitioner, E=Expert) <TAB> topic path <TAB> title
+A	sql-injection	SQL injection vulnerability in WHERE clause allowing retrieval of hidden data
+A	sql-injection	SQL injection vulnerability allowing login bypass
+P	sql-injection/examining-the-database	SQL injection attack, querying the database type and version on Oracle
+P	sql-injection/examining-the-database	SQL injection attack, querying the database type and version on MySQL and Microsoft
+P	sql-injection/examining-the-database	SQL injection attack, listing the database contents on non-Oracle databases
+P	sql-injection/examining-the-database	SQL injection attack, listing the database contents on Oracle
+P	sql-injection/union-attacks	SQL injection UNION attack, determining the number of columns returned by the query
+P	sql-injection/union-attacks	SQL injection UNION attack, finding a column containing text
+P	sql-injection/union-attacks	SQL injection UNION attack, retrieving data from other tables
+P	sql-injection/union-attacks	SQL injection UNION attack, retrieving multiple values in a single column
+P	sql-injection/blind	Blind SQL injection with conditional responses
+P	sql-injection/blind	Blind SQL injection with conditional errors
+P	sql-injection/blind	Visible error-based SQL injection
+P	sql-injection/blind	Blind SQL injection with time delays
+P	sql-injection/blind	Blind SQL injection with time delays and information retrieval
+P	sql-injection/blind	Blind SQL injection with out-of-band interaction
+P	sql-injection/blind	Blind SQL injection with out-of-band data exfiltration
+P	sql-injection	SQL injection with filter bypass via XML encoding
+A	cross-site-scripting/reflected	Reflected XSS into HTML context with nothing encoded
+A	cross-site-scripting/stored	Stored XSS into HTML context with nothing encoded
+A	cross-site-scripting/dom-based	DOM XSS in document.write sink using source location.search
+A	cross-site-scripting/dom-based	DOM XSS in innerHTML sink using source location.search
+A	cross-site-scripting/dom-based	DOM XSS in jQuery anchor href attribute sink using location.search source
+A	cross-site-scripting/dom-based	DOM XSS in jQuery selector sink using a hashchange event
+A	cross-site-scripting/contexts	Reflected XSS into attribute with angle brackets HTML-encoded
+A	cross-site-scripting/contexts	Stored XSS into anchor href attribute with double quotes HTML-encoded
+A	cross-site-scripting/contexts	Reflected XSS into a JavaScript string with angle brackets HTML encoded
+P	cross-site-scripting/dom-based	DOM XSS in document.write sink using source location.search inside a select element
+P	cross-site-scripting/dom-based	DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded
+P	cross-site-scripting/dom-based	Reflected DOM XSS
+P	cross-site-scripting/dom-based	Stored DOM XSS
+P	cross-site-scripting/contexts	Reflected XSS into HTML context with most tags and attributes blocked
+P	cross-site-scripting/contexts	Reflected XSS into HTML context with all tags blocked except custom ones
+P	cross-site-scripting/contexts	Reflected XSS with some SVG markup allowed
+P	cross-site-scripting/contexts	Reflected XSS in canonical link tag
+P	cross-site-scripting/contexts	Reflected XSS into a JavaScript string with single quote and backslash escaped
+P	cross-site-scripting/contexts	Reflected XSS into a JavaScript string with angle brackets and double quotes HTML-encoded and single quotes escaped
+P	cross-site-scripting/contexts	Stored XSS into onclick event with angle brackets and double quotes HTML-encoded and single quotes and backslash escaped
+P	cross-site-scripting/contexts	Reflected XSS into a template literal with angle brackets, single, double quotes, backslash and backticks Unicode-escaped
+P	cross-site-scripting/exploiting	Exploiting cross-site scripting to steal cookies
+P	cross-site-scripting/exploiting	Exploiting cross-site scripting to capture passwords
+P	cross-site-scripting/exploiting	Exploiting XSS to bypass CSRF defenses
+E	cross-site-scripting/contexts/client-side-template-injection	Reflected XSS with AngularJS sandbox escape without strings
+E	cross-site-scripting/contexts/client-side-template-injection	Reflected XSS with AngularJS sandbox escape and CSP
+E	cross-site-scripting/contexts	Reflected XSS with event handlers and href attributes blocked
+E	cross-site-scripting/contexts	Reflected XSS in a JavaScript URL with some characters blocked
+P	cross-site-scripting/content-security-policy	Reflected XSS protected by very strict CSP, with dangling markup attack
+E	cross-site-scripting/content-security-policy	Reflected XSS protected by CSP, with CSP bypass
+A	csrf	CSRF vulnerability with no defenses
+P	csrf/bypassing-token-validation	CSRF where token validation depends on request method
+P	csrf/bypassing-token-validation	CSRF where token validation depends on token being present
+P	csrf/bypassing-token-validation	CSRF where token is not tied to user session
+P	csrf/bypassing-token-validation	CSRF where token is tied to non-session cookie
+P	csrf/bypassing-token-validation	CSRF where token is duplicated in cookie
+P	csrf/bypassing-samesite-restrictions	SameSite Lax bypass via method override
+P	csrf/bypassing-samesite-restrictions	SameSite Strict bypass via client-side redirect
+P	csrf/bypassing-samesite-restrictions	SameSite Strict bypass via sibling domain
+P	csrf/bypassing-referer-based-defenses	CSRF where Referer validation depends on header being present
+P	csrf/bypassing-referer-based-defenses	CSRF with broken Referer validation
+A	clickjacking	Basic clickjacking with CSRF token protection
+A	clickjacking	Clickjacking with form input data prefilled from a URL parameter
+A	clickjacking	Clickjacking with a frame buster script
+P	clickjacking	Exploiting clickjacking vulnerability to trigger DOM-based XSS
+P	clickjacking	Multistep clickjacking
+P	dom-based/controlling-the-web-message-source	DOM XSS using web messages
+P	dom-based/controlling-the-web-message-source	DOM XSS using web messages and a JavaScript URL
+P	dom-based/controlling-the-web-message-source	DOM XSS using web messages and JSON.parse
+P	dom-based/open-redirection	DOM-based open redirection
+P	dom-based/cookie-manipulation	DOM-based cookie manipulation
+E	dom-based/dom-clobbering	Exploiting DOM clobbering to enable XSS
+E	dom-based/dom-clobbering	Clobbering DOM attributes to bypass HTML filters
+A	cors	CORS vulnerability with basic origin reflection
+A	cors	CORS vulnerability with trusted null origin
+P	cors	CORS vulnerability with trusted insecure protocols
+A	xxe	Exploiting XXE using external entities to retrieve files
+A	xxe	Exploiting XXE to perform SSRF attacks
+P	xxe/blind	Blind XXE with out-of-band interaction
+P	xxe/blind	Blind XXE with out-of-band interaction via XML parameter entities
+P	xxe/blind	Exploiting blind XXE to exfiltrate data using a malicious external DTD
+P	xxe/blind	Exploiting blind XXE to retrieve data via error messages
+P	xxe	Exploiting XInclude to retrieve files
+P	xxe	Exploiting XXE via image file upload
+E	xxe/blind	Exploiting XXE to retrieve data by repurposing a local DTD
+A	ssrf	Basic SSRF against the local server
+A	ssrf	Basic SSRF against another back-end system
+P	ssrf/blind	Blind SSRF with out-of-band detection
+P	ssrf	SSRF with blacklist-based input filter
+P	ssrf	SSRF with filter bypass via open redirection vulnerability
+E	ssrf/blind	Blind SSRF with Shellshock exploitation
+E	ssrf	SSRF with whitelist-based input filter
+P	request-smuggling/finding	HTTP request smuggling, confirming a CL.TE vulnerability via differential responses
+P	request-smuggling/finding	HTTP request smuggling, confirming a TE.CL vulnerability via differential responses
+P	request-smuggling/exploiting	Exploiting HTTP request smuggling to bypass front-end security controls, CL.TE vulnerability
+P	request-smuggling/exploiting	Exploiting HTTP request smuggling to bypass front-end security controls, TE.CL vulnerability
+P	request-smuggling/exploiting	Exploiting HTTP request smuggling to reveal front-end request rewriting
+P	request-smuggling/exploiting	Exploiting HTTP request smuggling to capture other users' requests
+P	request-smuggling/exploiting	Exploiting HTTP request smuggling to deliver reflected XSS
+P	request-smuggling/advanced/response-queue-poisoning	Response queue poisoning via H2.TE request smuggling
+P	request-smuggling/advanced	H2.CL request smuggling
+P	request-smuggling/advanced	HTTP/2 request smuggling via CRLF injection
+P	request-smuggling/advanced	HTTP/2 request splitting via CRLF injection
+E	request-smuggling/advanced	0.CL request smuggling
+P	request-smuggling/browser/cl-0	CL.0 request smuggling
+P	request-smuggling	HTTP request smuggling, basic CL.TE vulnerability
+P	request-smuggling	HTTP request smuggling, basic TE.CL vulnerability
+P	request-smuggling	HTTP request smuggling, obfuscating the TE header
+E	request-smuggling/exploiting	Exploiting HTTP request smuggling to perform web cache poisoning
+E	request-smuggling/exploiting	Exploiting HTTP request smuggling to perform web cache deception
+E	request-smuggling/advanced/request-tunnelling	Bypassing access controls via HTTP/2 request tunnelling
+E	request-smuggling/advanced/request-tunnelling	Web cache poisoning via HTTP/2 request tunnelling
+E	request-smuggling/browser/client-side-desync	Client-side desync
+E	request-smuggling/browser/pause-based-desync	Server-side pause-based request smuggling
+A	os-command-injection	OS command injection, simple case
+P	os-command-injection	Blind OS command injection with time delays
+P	os-command-injection	Blind OS command injection with output redirection
+P	os-command-injection	Blind OS command injection with out-of-band interaction
+P	os-command-injection	Blind OS command injection with out-of-band data exfiltration
+P	server-side-template-injection/exploiting	Basic server-side template injection
+P	server-side-template-injection/exploiting	Basic server-side template injection (code context)
+P	server-side-template-injection/exploiting	Server-side template injection using documentation
+P	server-side-template-injection/exploiting	Server-side template injection in an unknown language with a documented exploit
+P	server-side-template-injection/exploiting	Server-side template injection with information disclosure via user-supplied objects
+E	server-side-template-injection/exploiting	Server-side template injection in a sandboxed environment
+E	server-side-template-injection/exploiting	Server-side template injection with a custom exploit
+A	file-path-traversal	File path traversal, simple case
+P	file-path-traversal	File path traversal, traversal sequences blocked with absolute path bypass
+P	file-path-traversal	File path traversal, traversal sequences stripped non-recursively
+P	file-path-traversal	File path traversal, traversal sequences stripped with superfluous URL-decode
+P	file-path-traversal	File path traversal, validation of start of path
+P	file-path-traversal	File path traversal, validation of file extension with null byte bypass
+A	access-control	Unprotected admin functionality
+A	access-control	Unprotected admin functionality with unpredictable URL
+A	access-control	User role controlled by request parameter
+A	access-control	User role can be modified in user profile
+A	access-control	User ID controlled by request parameter
+A	access-control	User ID controlled by request parameter, with unpredictable user IDs
+A	access-control	User ID controlled by request parameter with data leakage in redirect
+A	access-control	User ID controlled by request parameter with password disclosure
+A	access-control	Insecure direct object references
+P	access-control	URL-based access control can be circumvented
+P	access-control	Method-based access control can be circumvented
+P	access-control	Multi-step process with no access control on one step
+P	access-control	Referer-based access control
+A	authentication/password-based	Username enumeration via different responses
+A	authentication/multi-factor	2FA simple bypass
+A	authentication/other-mechanisms	Password reset broken logic
+P	authentication/password-based	Username enumeration via subtly different responses
+P	authentication/password-based	Username enumeration via response timing
+P	authentication/password-based	Broken brute-force protection, IP block
+P	authentication/password-based	Username enumeration via account lock
+P	authentication/multi-factor	2FA broken logic
+P	authentication/other-mechanisms	Brute-forcing a stay-logged-in cookie
+P	authentication/other-mechanisms	Offline password cracking
+P	authentication/other-mechanisms	Password reset poisoning via middleware
+P	authentication/other-mechanisms	Password brute-force via password change
+E	authentication/password-based	Broken brute-force protection, multiple credentials per request
+E	authentication/multi-factor	2FA bypass using a brute-force attack
+A	websockets	Manipulating WebSocket messages to exploit vulnerabilities
+P	websockets/cross-site-websocket-hijacking	Cross-site WebSocket hijacking
+P	websockets	Manipulating the WebSocket handshake to exploit vulnerabilities
+P	web-cache-poisoning/exploiting-design-flaws	Web cache poisoning with an unkeyed header
+P	web-cache-poisoning/exploiting-design-flaws	Web cache poisoning with an unkeyed cookie
+P	web-cache-poisoning/exploiting-design-flaws	Web cache poisoning with multiple headers
+P	web-cache-poisoning/exploiting-design-flaws	Targeted web cache poisoning using an unknown header
+P	web-cache-poisoning/exploiting-implementation-flaws	Web cache poisoning via an unkeyed query string
+P	web-cache-poisoning/exploiting-implementation-flaws	Web cache poisoning via an unkeyed query parameter
+P	web-cache-poisoning/exploiting-implementation-flaws	Parameter cloaking
+P	web-cache-poisoning/exploiting-implementation-flaws	Web cache poisoning via a fat GET request
+P	web-cache-poisoning/exploiting-implementation-flaws	URL normalization
+E	web-cache-poisoning/exploiting-design-flaws	Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria
+E	web-cache-poisoning/exploiting-design-flaws	Combining web cache poisoning vulnerabilities
+E	web-cache-poisoning/exploiting-implementation-flaws	Cache key injection
+E	web-cache-poisoning/exploiting-implementation-flaws	Internal cache poisoning
+A	deserialization/exploiting	Modifying serialized objects
+P	deserialization/exploiting	Modifying serialized data types
+P	deserialization/exploiting	Using application functionality to exploit insecure deserialization
+P	deserialization/exploiting	Arbitrary object injection in PHP
+P	deserialization/exploiting	Exploiting Java deserialization with Apache Commons
+P	deserialization/exploiting	Exploiting PHP deserialization with a pre-built gadget chain
+P	deserialization/exploiting	Exploiting Ruby deserialization using a documented gadget chain
+E	deserialization/exploiting	Developing a custom gadget chain for Java deserialization
+E	deserialization/exploiting	Developing a custom gadget chain for PHP deserialization
+E	deserialization/exploiting	Using PHAR deserialization to deploy a custom gadget chain
+A	information-disclosure/exploiting	Information disclosure in error messages
+A	information-disclosure/exploiting	Information disclosure on debug page
+A	information-disclosure/exploiting	Source code disclosure via backup files
+A	information-disclosure/exploiting	Authentication bypass via information disclosure
+P	information-disclosure/exploiting	Information disclosure in version control history
+A	logic-flaws/examples	Excessive trust in client-side controls
+A	logic-flaws/examples	High-level logic vulnerability
+A	logic-flaws/examples	Inconsistent security controls
+A	logic-flaws/examples	Flawed enforcement of business rules
+P	logic-flaws/examples	Low-level logic flaw
+P	logic-flaws/examples	Inconsistent handling of exceptional input
+P	logic-flaws/examples	Weak isolation on dual-use endpoint
+P	logic-flaws/examples	Insufficient workflow validation
+P	logic-flaws/examples	Authentication bypass via flawed state machine
+P	logic-flaws/examples	Infinite money logic flaw
+P	logic-flaws/examples	Authentication bypass via encryption oracle
+E	logic-flaws/examples	Bypassing access controls using email address parsing discrepancies
+A	host-header/exploiting/password-reset-poisoning	Basic password reset poisoning
+A	host-header/exploiting	Host header authentication bypass
+P	host-header/exploiting	Web cache poisoning via ambiguous requests
+P	host-header/exploiting	Routing-based SSRF
+P	host-header/exploiting	SSRF via flawed request parsing
+P	host-header/exploiting	Host validation bypass via connection state attack
+E	host-header/exploiting/password-reset-poisoning	Password reset poisoning via dangling markup
+A	oauth	Authentication bypass via OAuth implicit flow
+P	oauth/openid	SSRF via OpenID dynamic client registration
+P	oauth	Forced OAuth profile linking
+P	oauth	OAuth account hijacking via redirect_uri
+P	oauth	Stealing OAuth access tokens via an open redirect
+E	oauth	Stealing OAuth access tokens via a proxy page
+A	file-upload	Remote code execution via web shell upload
+A	file-upload	Web shell upload via Content-Type restriction bypass
+P	file-upload	Web shell upload via path traversal
+P	file-upload	Web shell upload via extension blacklist bypass
+P	file-upload	Web shell upload via obfuscated file extension
+P	file-upload	Remote code execution via polyglot web shell upload
+E	file-upload	Web shell upload via race condition
+A	jwt	JWT authentication bypass via unverified signature
+A	jwt	JWT authentication bypass via flawed signature verification
+P	jwt	JWT authentication bypass via weak signing key
+P	jwt	JWT authentication bypass via jwk header injection
+P	jwt	JWT authentication bypass via jku header injection
+P	jwt	JWT authentication bypass via kid header path traversal
+E	jwt/algorithm-confusion	JWT authentication bypass via algorithm confusion
+E	jwt/algorithm-confusion	JWT authentication bypass via algorithm confusion with no exposed key
+P	essential-skills/using-burp-scanner-during-manual-testing	Discovering vulnerabilities quickly with targeted scanning
+P	essential-skills/using-burp-scanner-during-manual-testing	Scanning non-standard data structures
+P	prototype-pollution/client-side/browser-apis	Client-side prototype pollution via browser APIs
+P	prototype-pollution/client-side	DOM XSS via client-side prototype pollution
+P	prototype-pollution/client-side	DOM XSS via an alternative prototype pollution vector
+P	prototype-pollution/client-side	Client-side prototype pollution via flawed sanitization
+P	prototype-pollution/client-side	Client-side prototype pollution in third-party libraries
+P	prototype-pollution/server-side	Privilege escalation via server-side prototype pollution
+P	prototype-pollution/server-side	Detecting server-side prototype pollution without polluted property reflection
+P	prototype-pollution/server-side	Bypassing flawed input filters for server-side prototype pollution
+P	prototype-pollution/server-side	Remote code execution via server-side prototype pollution
+E	prototype-pollution/server-side	Exfiltrating sensitive data via server-side prototype pollution
+A	graphql	Accessing private GraphQL posts
+P	graphql	Accidental exposure of private GraphQL fields
+P	graphql	Finding a hidden GraphQL endpoint
+P	graphql	Bypassing GraphQL brute force protections
+P	graphql	Performing CSRF exploits over GraphQL
+A	race-conditions	Limit overrun race conditions
+P	race-conditions	Bypassing rate limits via race conditions
+P	race-conditions	Multi-endpoint race conditions
+P	race-conditions	Single-endpoint race conditions
+P	race-conditions	Exploiting time-sensitive vulnerabilities
+E	race-conditions	Partial construction race conditions
+A	nosql-injection	Detecting NoSQL injection
+A	nosql-injection	Exploiting NoSQL operator injection to bypass authentication
+P	nosql-injection	Exploiting NoSQL injection to extract data
+P	nosql-injection	Exploiting NoSQL operator injection to extract unknown fields
+A	api-testing	Exploiting an API endpoint using documentation
+P	api-testing/server-side-parameter-pollution	Exploiting server-side parameter pollution in a query string
+P	api-testing	Finding and exploiting an unused API endpoint
+P	api-testing	Exploiting a mass assignment vulnerability
+E	api-testing/server-side-parameter-pollution	Exploiting server-side parameter pollution in a REST URL
+A	llm-attacks	Exploiting LLM APIs with excessive agency
+P	llm-attacks	Exploiting vulnerabilities in LLM APIs
+P	llm-attacks	Indirect prompt injection
+E	llm-attacks	Exploiting insecure output handling in LLMs
+A	llm-attacks/ai-powered-scanner-vulnerabilities	Exploiting AI agents to perform destructive actions
+A	llm-attacks/ai-powered-scanner-vulnerabilities	Exploiting AI agents to exfiltrate sensitive information
+P	llm-attacks/ai-powered-scanner-vulnerabilities	Exploiting AI agents to trigger secondary vulnerabilities
+P	llm-attacks/ai-powered-scanner-vulnerabilities	Bypassing AI scanner defenses to exfiltrate sensitive information
+A	web-cache-deception	Exploiting path mapping for web cache deception
+P	web-cache-deception	Exploiting path delimiters for web cache deception
+P	web-cache-deception	Exploiting origin server normalization for web cache deception
+P	web-cache-deception	Exploiting cache server normalization for web cache deception
+E	web-cache-deception	Exploiting exact-match cache rules for web cache deception
+A	mcp	SQL injection in an MCP server tool
+A	mcp	Broken access control in an MCP server tool
+A	mcp	MCP server hides tools without restricting them
+P	mcp	MCP server authentication fails open
+P	mcp	MCP session ID used for authentication
+E	mcp	MCP OAuth account takeover via dynamic client registration

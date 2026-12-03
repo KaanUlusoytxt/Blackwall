@@ -53,6 +53,10 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
 - **One-click browser** — launches your installed Chromium/Chrome pre-configured with the proxy and a throwaway profile; the mitmproxy CA is loaded into that profile's isolated store so HTTPS "just works" (falls back to ignoring cert errors if `certutil`/CA is unavailable). Your normal browser profile is never touched.
 - **Desktop app** — runs in its own window (PyWebView); proxy + web server + window start together and shut down cleanly on close. TR/EN interface in its own visual language: black ground, one red scale, Source Serif 4 / Hanken Grotesk / JetBrains Mono (bundled, SIL OFL — see `blackwall/web/static/fonts/`), no boxed panels. Effects follow the work: a horizon under the top bar that swells with live proxy traffic, a sweep over new History rows, active-scan progress spreading through a strip of tiles, and a short tear on the Issues tab when a serious finding arrives (all off under `prefers-reduced-motion`).
 
+## PortSwigger lab coverage
+
+[`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 Web Security Academy labs to the Blackwall features each one needs, with the gaps that still block some of them. It is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
+
 ## Tests
 
 ```bash

@@ -1,0 +1,185 @@
+"""Build docs/lab-coverage.md from portswigger-labs.tsv and the rules below.
+
+    python3 docs/labs/build_coverage.py
+
+The status of a lab is an assessment from Blackwall's code (what each lab needs vs.
+what the tool can do), not a record of solving it. The "solved" column is filled in
+by hand once a lab has been solved with Blackwall alone (SOLVED below).
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter, OrderedDict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parent / "lab-coverage.md"
+
+OK, WORK, MISSING, CHECK = "ok", "workaround", "missing", "check"
+ICON = {OK: "✅", WORK: "🟡", MISSING: "❌", CHECK: "❓"}
+LEVEL = {"A": "Apprentice", "P": "Practitioner", "E": "Expert"}
+
+# Gaps: what is missing, and which labs it holds back. Phase = roadmap phase.
+GAPS = OrderedDict([
+    ("G1", ("Repeater cannot send some HTTP/1.1 requests as written: duplicate `Host`, absolute-form "
+            "request target (`GET https://x/ HTTP/1.1` sent to another host), `Transfer-Encoding` bodies "
+            "(re-chunked), Content-Length that does not match. Today only the Raw tab can.", "13")),
+    ("G2", ("Race tab sends one request N times. Missing: a group of *different* requests in one "
+            "single-packet / last-byte burst, and Turbo-Intruder-style bursts with per-request payloads.", "13")),
+    ("G3", ("Raw HTTP/2: CRLF/escapes only in header values. Missing: header *names* and pseudo-headers "
+            "(`:path`, `:method`) for request tunnelling.", "13")),
+    ("G4", ("No pause-based sending (send headers, wait, send body on the same connection).", "13")),
+    ("G5", ("Scanner insertion points are flat. Missing: nested data (base64/JSON/URL-encoded inside a "
+            "cookie or parameter), as Burp's scanner unpacks.", "13")),
+    ("G6", ("No built-in XSS tag / event / payload lists for Intruder (cheat-sheet style); they must be pasted.", "13")),
+    ("G7", ("No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server.", "16")),
+    ("G8", ("No JWT HMAC secret brute force; needs hashcat or similar.", "13")),
+    ("G9", ("No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype "
+            "pollution gadgets); browser devtools instead.", "15")),
+    ("G10", ("Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk.", "13")),
+    ("G11", ("No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of "
+             "WebSocket messages; only injection into a live connection.", "13")),
+    ("G12", ("Streaming responses (SSE) in Repeater are untested; MCP-over-HTTP labs may need them.", "13")),
+    ("G13", ("Decoder lacks Hackvertor-style encodings (numeric/hex XML entities for every character, "
+             "unicode escapes).", "13")),
+    ("EXT", ("Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper).", "—")),
+])
+
+# (topic prefix or None, title regex or None, status, tools, gaps). First match wins.
+RULES = [
+    # --- specific labs first -------------------------------------------------
+    (None, r"filter bypass via XML encoding", WORK, "Repeater, Decoder", ["G13"]),
+    (None, r"most tags and attributes blocked|all tags blocked except custom|some SVG markup allowed|event handlers and href attributes blocked",
+     WORK, "Intruder, exploit server", ["G6"]),
+    (None, r"Exploiting cross-site scripting to (steal cookies|capture passwords)", OK, "Repeater, OAST (Collaborator)", []),
+    (None, r"Bypassing access controls via HTTP/2 request tunnelling|Web cache poisoning via HTTP/2 request tunnelling",
+     MISSING, "Raw (HTTP/2)", ["G3"]),
+    (None, r"pause-based", MISSING, "Raw", ["G4"]),
+    (None, r"^0\.CL request smuggling", CHECK, "Raw", ["G2", "G4"]),
+    (None, r"Client-side desync", WORK, "Raw, exploit server, browser", []),
+    (None, r"Response queue poisoning|H2\.CL|HTTP/2 request (smuggling|splitting) via CRLF", OK, "Raw (HTTP/2, malformed)", []),
+    (None, r"Web shell upload via race condition", MISSING, "Race", ["G2"]),
+    (None, r"polyglot web shell", WORK, "Proxy upload + Intercept", ["G10"]),
+    (None, r"weak signing key", WORK, "JWT tab", ["G8", "EXT"]),
+    (None, r"Offline password cracking", WORK, "Repeater, OAST", ["EXT"]),
+    (None, r"Scanning non-standard data structures", MISSING, "Active scanner", ["G5"]),
+    (None, r"targeted scanning", OK, "Active scanner (XInclude)", []),
+    (None, r"Limit overrun race conditions", OK, "Race (single-packet)", []),
+    (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing|connection state attack",
+     WORK, "Raw", ["G1"]),
+    (None, r"Manipulating the WebSocket handshake", WORK, "Match & Replace, WebSocket", ["G11"]),
+    (None, r"Information disclosure in version control history", WORK, "Content discovery", ["EXT"]),
+    (None, r"Apache Commons|pre-built gadget chain|documented gadget chain|custom gadget chain|PHAR deserialization",
+     WORK, "Decoder, Repeater", ["EXT"]),
+    (None, r"File path traversal|path delimiters|normalization|URL normalization|Parameter cloaking",
+     OK, "Repeater, Intruder (verbatim request-target since Faz 11)", []),
+    # --- whole topics --------------------------------------------------------
+    ("sql-injection", None, OK, "Repeater, Intruder, OAST (Collaborator)", []),
+    ("cross-site-scripting/dom-based", None, OK, "Browser, DOM XSS monitor", []),
+    ("cross-site-scripting", None, OK, "Repeater, exploit server", []),
+    ("csrf", None, WORK, "Repeater, exploit server", ["G7"]),
+    ("clickjacking", None, WORK, "Exploit server", ["G7"]),
+    ("dom-based", None, WORK, "Browser, DOM XSS monitor, exploit server", ["G9"]),
+    ("cors", None, OK, "Repeater, exploit server", []),
+    ("xxe", None, OK, "Repeater, OAST, exploit server", []),
+    ("ssrf", None, OK, "Repeater, Intruder, OAST", []),
+    ("request-smuggling", None, OK, "Raw (HTTP/1.1, two requests on one socket)", []),
+    ("os-command-injection", None, OK, "Repeater, OAST", []),
+    ("server-side-template-injection", None, OK, "Repeater", []),
+    ("access-control", None, OK, "Repeater, Match & Replace", []),
+    ("authentication", None, OK, "Intruder (pitchfork, grep, timing), session macros", []),
+    ("websockets", None, OK, "WebSocket history + inject, exploit server, OAST", []),
+    ("web-cache-poisoning", None, OK, "Repeater, Param Miner", []),
+    ("deserialization", None, OK, "Decoder, Repeater", []),
+    ("information-disclosure", None, OK, "Repeater, content discovery, find comments", []),
+    ("logic-flaws", None, OK, "Repeater, Intruder, session macros", []),
+    ("host-header", None, OK, "Repeater, Intruder (Host payloads), OAST", []),
+    ("oauth", None, OK, "Proxy, Repeater, exploit server", []),
+    ("file-upload", None, OK, "Repeater (multipart)", []),
+    ("jwt", None, OK, "JWT tab", []),
+    ("prototype-pollution/client-side", None, WORK, "Browser devtools", ["G9"]),
+    ("prototype-pollution", None, OK, "Repeater, OAST", []),
+    ("graphql", None, OK, "Repeater, Intruder", []),
+    ("race-conditions", None, MISSING, "Race", ["G2"]),
+    ("nosql-injection", None, OK, "Repeater, Intruder", []),
+    ("api-testing", None, OK, "Repeater, content discovery", []),
+    ("llm-attacks/ai-powered-scanner-vulnerabilities", None, CHECK, "Browser, Repeater", []),
+    ("llm-attacks", None, OK, "Browser, exploit server", []),
+    ("web-cache-deception", None, OK, "Repeater, Intruder", []),
+    ("mcp", None, CHECK, "Repeater", ["G12"]),
+]
+
+# Labs solved end to end with Blackwall alone (title -> date). Filled in during Faz 17.
+SOLVED: dict[str, str] = {}
+
+
+def load() -> list[dict]:
+    labs = []
+    for line in (HERE / "portswigger-labs.tsv").read_text("utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        level, topic, title = line.split("\t")
+        labs.append({"level": level, "topic": topic, "title": title})
+    return labs
+
+
+def classify(lab: dict) -> tuple[str, str, list[str]]:
+    for prefix, rx, status, tools, gaps in RULES:
+        if prefix and not (lab["topic"] == prefix or lab["topic"].startswith(prefix + "/")):
+            continue
+        if rx and not re.search(rx, lab["title"], re.I):
+            continue
+        return status, tools, gaps
+    raise ValueError(f"no rule for {lab}")
+
+
+def main() -> None:
+    labs = load()
+    for lab in labs:
+        lab["status"], lab["tools"], lab["gaps"] = classify(lab)
+    count = Counter(l["status"] for l in labs)
+    gap_labs = Counter(g for l in labs for g in l["gaps"])
+    topics: "OrderedDict[str, list]" = OrderedDict()
+    for lab in labs:
+        topics.setdefault(lab["topic"].split("/")[0], []).append(lab)
+
+    o = ["# PortSwigger lab coverage",
+         "",
+         "Every Web Security Academy lab, mapped to the Blackwall features it needs. Generated by "
+         "`docs/labs/build_coverage.py` from `docs/labs/portswigger-labs.tsv` — edit those, not this file.",
+         "",
+         "The status is an assessment from the code, **not** a record of solving the lab. "
+         "The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.",
+         "",
+         f"**{len(labs)} labs** — "
+         f"{ICON[OK]} ready: **{count[OK]}** · {ICON[WORK]} solvable with a workaround: **{count[WORK]}** · "
+         f"{ICON[MISSING]} blocked by a missing feature: **{count[MISSING]}** · {ICON[CHECK]} needs checking: **{count[CHECK]}** · "
+         f"solved: **{len(SOLVED)}**",
+         "",
+         "- ✅ every feature the lab needs exists",
+         "- 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)",
+         "- ❌ a feature the lab needs is missing",
+         "- ❓ not enough is known yet (new lab type, or untested path)",
+         "",
+         "## Gaps",
+         "",
+         "| Gap | What is missing | Labs held back | Phase |",
+         "|---|---|---|---|"]
+    for gid, (desc, phase) in GAPS.items():
+        o.append(f"| {gid} | {desc} | {gap_labs.get(gid, 0)} | {phase} |")
+    o += ["", "## By topic", "", "| Topic | Labs | ✅ | 🟡 | ❌ | ❓ |", "|---|---|---|---|---|---|"]
+    for t, ls in topics.items():
+        c = Counter(l["status"] for l in ls)
+        o.append(f"| [{t}](#{t}) | {len(ls)} | {c[OK]} | {c[WORK]} | {c[MISSING]} | {c[CHECK]} |")
+    for t, ls in topics.items():
+        o += ["", f"### {t}", "", "| Level | Lab | Status | Blackwall | Gap | Solved |", "|---|---|---|---|---|---|"]
+        for l in ls:
+            o.append(f"| {LEVEL[l['level']]} | {l['title']} | {ICON[l['status']]} | {l['tools']} | "
+                     f"{', '.join(l['gaps'])} | {SOLVED.get(l['title'], '')} |")
+    OUT.write_text("\n".join(o) + "\n", "utf-8")
+    print(f"{len(labs)} labs: " + ", ".join(f"{k}={v}" for k, v in count.items()))
+    print("gaps: " + ", ".join(f"{k}={v}" for k, v in gap_labs.most_common()))
+
+
+if __name__ == "__main__":
+    main()
