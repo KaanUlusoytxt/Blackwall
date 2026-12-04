@@ -26,7 +26,8 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, domscan, h1report, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
+from csv import Error as csv_Error  # noqa: E402
+from blackwall import dommon, domscan, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -320,6 +321,7 @@ def api_clear():
 class ScopeConfig(BaseModel):
     scope_enabled: Optional[bool] = None
     allowed_hosts: object = None       # list[str] or a comma/space-separated string
+    excluded_hosts: object = None      # same; wins over allowed_hosts
     global_headers: Optional[list] = None
 
 
@@ -335,9 +337,32 @@ def api_scope_set(cfg: ScopeConfig):
         data["scope_enabled"] = cfg.scope_enabled
     if cfg.allowed_hosts is not None:
         data["allowed_hosts"] = cfg.allowed_hosts
+    if cfg.excluded_hosts is not None:
+        data["excluded_hosts"] = cfg.excluded_hosts
     if cfg.global_headers is not None:
         data["global_headers"] = cfg.global_headers
     return config.save(data)
+
+
+class ScopeImport(BaseModel):
+    text: str
+    apply: bool = False          # False: preview only
+    replace: bool = False        # True: replace the lists instead of adding to them
+
+
+@app.post("/api/scope/import")
+def api_scope_import(body: ScopeImport):
+    if not body.text.strip():
+        raise HTTPException(400, "Scope metni boş")
+    try:
+        parsed = h1scope.parse(body.text)
+    except (ValueError, csv_Error) as exc:
+        raise HTTPException(400, f"Scope okunamadı: {exc}")
+    if body.apply:
+        if not parsed["allowed"] and not parsed["excluded"]:
+            raise HTTPException(400, "İçe alınacak web varlığı yok")
+        parsed["config"] = config.save(h1scope.merge(config.load(), parsed, body.replace))
+    return parsed
 
 
 # ---------------------------------------------------------------------------
@@ -1395,7 +1420,8 @@ async def api_scan_start(body: ScanIn):
     cfg = config.load()
     if not config.scope_defined(cfg):
         raise HTTPException(400, "Aktif tarama kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.")
-    scope = {"scope_enabled": True, "allowed_hosts": list(cfg["allowed_hosts"])}   # snapshot for the run
+    scope = {"scope_enabled": True, "allowed_hosts": list(cfg["allowed_hosts"]),
+             "excluded_hosts": list(cfg["excluded_hosts"])}   # snapshot for the run
     conn = db.connect()
     try:
         bases = _scan_bases(conn, body)

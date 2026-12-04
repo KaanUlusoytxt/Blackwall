@@ -690,6 +690,7 @@ function renderScopeHeaders(list) {
 function applyScope(cfg) {
   $("#scope-enabled").checked = !!cfg.scope_enabled;
   $("#scope-hosts").value = (cfg.allowed_hosts || []).join("\n");
+  $("#scope-excluded").value = (cfg.excluded_hosts || []).join("\n");
   renderScopeHeaders(cfg.global_headers || []);
   $("#scope-active").textContent = JSON.stringify(cfg, null, 2);
 }
@@ -706,7 +707,8 @@ function collectScope() {
     value: row.querySelector(".scope-h-val").value,
     enabled: row.querySelector(".scope-h-en").checked,
   })).filter((h) => h.name);
-  return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, global_headers: headers };
+  const excluded = $("#scope-excluded").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+  return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, excluded_hosts: excluded, global_headers: headers };
 }
 
 async function saveScope() {
@@ -723,6 +725,30 @@ async function saveScope() {
 
 $("#scope-header-add").onclick = () => $("#scope-headers").appendChild(scopeHeaderRow());
 $("#scope-save").onclick = saveScope;
+$("#scope-import-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (f) $("#scope-import-text").value = await f.text();
+  e.target.value = "";
+};
+async function scopeImport(apply, replace) {
+  const text = $("#scope-import-text").value;
+  if (!text.trim()) { $("#scope-import-state").textContent = t("scope.needText"); return; }
+  const { ok, data } = await ssJson("/api/scope/import", "POST", { text, apply, replace });
+  if (!ok) { $("#scope-import-state").textContent = "⚠ " + (data.detail || ""); return; }
+  const lines = [`format: ${data.format}`, "", `${t("scope.inScope")} (${data.allowed.length})`, ...data.allowed.map((h) => "  " + h),
+    "", `${t("scope.outScope")} (${data.excluded.length})`, ...data.excluded.map((h) => "  " + h)];
+  if (data.skipped.length) lines.push("", `${t("scope.skipped")} (${data.skipped.length})`,
+    ...data.skipped.map((x) => `  ${x.identifier}${x.type ? " [" + x.type + "]" : ""} — ${x.reason}`));
+  if (data.instructions.length) lines.push("", t("scope.instructions"),
+    ...data.instructions.map((x) => `  ${x.identifier}: ${x.instruction.replace(/\s+/g, " ")}`));
+  $("#scope-import-out").hidden = false;
+  $("#scope-import-out").textContent = lines.join("\n");
+  if (apply && data.config) { applyScope(data.config); $("#scope-import-state").textContent = t("js.scopeSaved"); }
+  else $("#scope-import-state").textContent = t("scope.previewed", { a: data.allowed.length, x: data.excluded.length, s: data.skipped.length });
+}
+$("#scope-import-preview").onclick = () => scopeImport(false, false);
+$("#scope-import-add").onclick = () => scopeImport(true, false);
+$("#scope-import-replace").onclick = () => { if (confirm(t("scope.replaceConfirm"))) scopeImport(true, true); };
 $("#jwt-none").onclick = () => jwtSign("none");
 $("#jwt-hs256").onclick = () => jwtSign("HS256");
 $("#jwt-rs256").onclick = () => jwtSign("RS256");

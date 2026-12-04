@@ -79,6 +79,9 @@ def _require_allowed(host: str) -> None:
             f"'{host}' is not in the allow-list. Allowed: {', '.join(allowed)}. "
             f"Add the target to BLACKWALL_ALLOWED_HOSTS to prevent accidental attacks."
         )
+    from blackwall import config
+    if not config.host_in_scope(host):
+        raise ValueError(f"'{host}' is out of scope in Blackwall's Scope tab (excluded or not allowed).")
 
 
 def _url_host(url: str) -> str:

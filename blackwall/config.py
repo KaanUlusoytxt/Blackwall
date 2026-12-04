@@ -18,13 +18,16 @@ Config shape::
 
 Scope: when ``scope_enabled`` and the list is non-empty, requests to hosts not in
 the allow-list are blocked at the proxy and marked BLOCKED in history. Entries can
-be exact hosts or ``*.domain`` wildcards (match subdomains and the apex).
+be exact hosts, ``*.domain`` wildcards (match subdomains and the apex) or IP
+networks (``10.0.0.0/24``). ``excluded_hosts`` (same syntax) wins over the
+allow-list: a program's out-of-scope assets stay blocked even under a wildcard.
 
 Global headers: every enabled header is added to every outgoing request (proxy,
 Repeater, Intruder, Raw), overwriting any existing header with the same name.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import threading
@@ -72,11 +75,13 @@ def _norm_headers(value) -> list[dict]:
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
+    excluded = _norm_hosts(data.get("excluded_hosts"))
     # local imports: these modules have no config dependency
     from blackwall import dommon, intercept, matchreplace, netcfg, plugins, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
+        "excluded_hosts": excluded,
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
@@ -179,22 +184,32 @@ def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
     return bool(h) and host_in_scope(h, data)
 
 
+def host_matches(host: str, entry: str) -> bool:
+    """One scope entry: exact host, ``*.domain`` (subdomains + apex) or an IP network."""
+    if entry == host:
+        return True
+    if entry.startswith("*."):
+        suffix = entry[1:]                    # ".example.com"
+        return host == suffix[1:] or host.endswith(suffix)
+    if "/" in entry:
+        try:
+            return ipaddress.ip_address(host) in ipaddress.ip_network(entry, strict=False)
+        except ValueError:
+            return False
+    return False
+
+
 def host_in_scope(host: str, data: dict | None = None) -> bool:
-    """True if the host is in scope (or scope is disabled)."""
+    """True if the host is in scope (or scope is disabled); exclusions win."""
     data = data if data is not None else load()
     if not data.get("scope_enabled") or not data.get("allowed_hosts"):
         return True
     host = (host or "").lower()
     if not host:
         return False
-    for entry in data["allowed_hosts"]:
-        if entry == host:
-            return True
-        if entry.startswith("*."):
-            suffix = entry[1:]            # ".example.com"
-            if host == suffix[1:] or host.endswith(suffix):  # apex or subdomain
-                return True
-    return False
+    if any(host_matches(host, e) for e in data.get("excluded_hosts") or ()):
+        return False
+    return any(host_matches(host, e) for e in data["allowed_hosts"])
 
 
 # -- global headers ----------------------------------------------------------

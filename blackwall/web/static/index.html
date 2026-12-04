@@ -1034,6 +1034,24 @@ Content-Type: text/html; charset=utf-8</textarea>
         <label class="lbl"><input type="checkbox" id="scope-enabled" /> <span data-i18n="scope.enabled">Scope aktif — allow-list dışı host'ları blokla</span></label>
         <label class="lbl" data-i18n="scope.hosts">İzinli host'lar (her satır bir host; *.domain = subdomain + apex wildcard)</label>
         <textarea id="scope-hosts" rows="5" spellcheck="false" placeholder="*.example.com&#10;0a12.web-security-academy.net"></textarea>
+        <label class="lbl" data-i18n="scope.excluded">Kapsam dışı (izinli listeye uysa da bloklanır; aynı söz dizimi, IP ağı da olur)</label>
+        <textarea id="scope-excluded" rows="3" spellcheck="false" placeholder="admin.example.com&#10;*.corp.example.com"></textarea>
+
+        <details class="ss-sec">
+          <summary data-i18n="scope.import">Program scope'unu içe al</summary>
+          <p class="hint" data-i18n="scope.importHint">HackerOne'da programın Scope sayfasındaki CSV'yi, API JSON'unu ya da düz listeyi (her satır bir varlık; - ya da ! ile başlayan satır kapsam dışı) yapıştır. Gönderime uygun olmayan varlıklar kapsam dışına gider; mobil uygulama, kaynak kod gibi web dışı varlıklar atlanır.</p>
+          <div class="rep-row">
+            <input type="file" id="scope-import-file" accept=".csv,.json,.txt" />
+          </div>
+          <textarea id="scope-import-text" rows="5" spellcheck="false" placeholder="identifier,asset_type,instruction,eligible_for_bounty,eligible_for_submission,…"></textarea>
+          <div class="rep-row">
+            <button id="scope-import-preview" data-i18n="scope.preview">Önizle</button>
+            <button id="scope-import-add" data-i18n="scope.importAdd">Listelere ekle</button>
+            <button id="scope-import-replace" class="danger" data-i18n="scope.importReplace">Listeleri değiştir</button>
+            <span id="scope-import-state" class="hint"></span>
+          </div>
+          <pre id="scope-import-out" class="raw" hidden></pre>
+        </details>
 
         <label class="lbl" data-i18n="scope.headers">Global istek header'ları (aktif olanlar her giden isteğe eklenir, aynı isim üzerine yazılır)</label>
         <div id="scope-headers"></div>
