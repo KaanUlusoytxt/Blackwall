@@ -38,7 +38,8 @@ GAPS = OrderedDict([
     ("G8", ("**Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist).", "13 ✓")),
     ("G9", ("No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype "
             "pollution gadgets); browser devtools instead.", "15")),
-    ("G10", ("Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk.", "13")),
+    ("G10", ("**Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); "
+             "binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor.", "13 ✓")),
     ("G11", ("No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of "
              "WebSocket messages; only injection into a live connection.", "13")),
     ("G12", ("**Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open "
@@ -63,7 +64,7 @@ RULES = [
     (None, r"Client-side desync", WORK, "Raw, exploit server, browser", []),
     (None, r"Response queue poisoning|H2\.CL|HTTP/2 request (smuggling|splitting) via CRLF", OK, "Raw (HTTP/2, malformed)", []),
     (None, r"Web shell upload via race condition", OK, "Race (request group: upload + fetch)", []),
-    (None, r"polyglot web shell", WORK, "Proxy upload + Intercept", ["G10"]),
+    (None, r"polyglot web shell", OK, "Repeater (binary markers / insert file)", []),
     (None, r"weak signing key", OK, "JWT tab (secret search)", []),
     (None, r"Offline password cracking", WORK, "Repeater, OAST", ["EXT"]),
     (None, r"Scanning non-standard data structures", OK, "Active scanner (nested insertion points), OAST", []),

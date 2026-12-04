@@ -11,6 +11,7 @@ Rules (identical for both tools):
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 from typing import Optional, Union
@@ -48,6 +49,26 @@ def raw_target(url: str) -> bytes:
         else:
             out.append(b)
     return bytes(out)
+
+
+# Binary data inside a text editor (Repeater): {{hex:89504e47...}} and {{b64:iVBORw0...}}
+# are replaced by their bytes when the request is sent (whitespace inside is ignored).
+_BYTES_MARK = re.compile(rb"\{\{(hex|b64):([0-9A-Za-z+/=\s]*)\}\}")
+
+
+def expand_bytes(body: Optional[bytes]) -> Optional[bytes]:
+    if not body or b"{{" not in body:
+        return body
+
+    def sub(m: "re.Match[bytes]") -> bytes:
+        data = re.sub(rb"\s+", b"", m.group(2))
+        try:
+            if m.group(1) == b"hex":
+                return bytes.fromhex(data.decode("ascii"))
+            return base64.b64decode(data + b"=" * (-len(data) % 4), validate=True)
+        except ValueError:
+            return m.group(0)       # not valid hex/base64: leave the text as written
+    return _BYTES_MARK.sub(sub, body)
 
 
 def strip_h2_headers(headers: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], list[str]]:

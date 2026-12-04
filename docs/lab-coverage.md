@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **239** · 🟡 solvable with a workaround: **39** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **240** · 🟡 solvable with a workaround: **38** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -24,7 +24,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
 | G8 | **Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist). | 0 | 13 ✓ |
 | G9 | No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype pollution gadgets); browser devtools instead. | 12 | 15 |
-| G10 | Repeater/Intercept bodies are text: binary files (image polyglots) cannot be edited or sent from disk. | 1 | 13 |
+| G10 | **Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor. | 0 | 13 ✓ |
 | G11 | No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of WebSocket messages; only injection into a live connection. | 1 | 13 |
 | G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
 | G13 | **Closed (Faz 13):** Decoder and Intruder processing have every-character entities (`&#NN;`, `&#xHH;`), `\uXXXX` / `\xHH` escapes and their decoding, every-byte URL encoding. | 0 | 13 ✓ |
@@ -55,7 +55,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [logic-flaws](#logic-flaws) | 12 | 12 | 0 | 0 | 0 |
 | [host-header](#host-header) | 7 | 7 | 0 | 0 | 0 |
 | [oauth](#oauth) | 6 | 6 | 0 | 0 | 0 |
-| [file-upload](#file-upload) | 7 | 6 | 1 | 0 | 0 |
+| [file-upload](#file-upload) | 7 | 7 | 0 | 0 | 0 |
 | [jwt](#jwt) | 8 | 8 | 0 | 0 | 0 |
 | [essential-skills](#essential-skills) | 2 | 2 | 0 | 0 | 0 |
 | [prototype-pollution](#prototype-pollution) | 10 | 5 | 5 | 0 | 0 |
@@ -394,7 +394,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Web shell upload via path traversal | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Web shell upload via extension blacklist bypass | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Web shell upload via obfuscated file extension | ✅ | Repeater (multipart) |  |  |
-| Practitioner | Remote code execution via polyglot web shell upload | 🟡 | Proxy upload + Intercept | G10 |  |
+| Practitioner | Remote code execution via polyglot web shell upload | ✅ | Repeater (binary markers / insert file) |  |  |
 | Expert | Web shell upload via race condition | ✅ | Race (request group: upload + fetch) |  |  |
 
 ### jwt

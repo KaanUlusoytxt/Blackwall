@@ -435,7 +435,8 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
     method, path, headers, body = tools.parse_request(raw)
     scheme, host, port = _repeater_target(target, headers)
     url = tools.resolve_url(scheme, host, port, path)
-    return method, url, headers, (httpsend.fix_multipart_crlf(headers, body) or None)
+    body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
+    return method, url, headers, (body or None)
 
 
 @app.post("/api/repeater/send")

@@ -509,3 +509,5 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .mcp-list h4 { margin: 12px 0 4px; }
 .mcp-item { display: flex; gap: 8px; align-items: baseline; padding: 2px 0; }
 .mcp-item code { color: var(--fg-strong); }
+.btn-file { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
+.btn-file:hover { border-color: var(--red-400); color: var(--fg-strong); }

@@ -24,7 +24,7 @@ import ssl
 import time
 from typing import Optional
 
-from blackwall import raw
+from blackwall import httpsend, raw
 
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -71,7 +71,7 @@ def build_wire(text: str, update_content_length: bool = True) -> bytes:
     parts = line.split(" ")
     if len(parts) == 3 and parts[2].upper() in ("HTTP/2", "HTTP/2.0"):
         line = " ".join(parts[:2] + ["HTTP/1.1"])   # this path speaks HTTP/1.1
-    body_b = body.replace("\n", "\r\n").encode("utf-8")
+    body_b = httpsend.expand_bytes(body.replace("\n", "\r\n").encode("utf-8")) or b""
     headers = [h for h in headers if h != ""]
     if update_content_length:
         has_te = any(h.partition(":")[0].strip().lower() == "transfer-encoding" for h in headers)

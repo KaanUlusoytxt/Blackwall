@@ -274,6 +274,40 @@ function renderRepTabs() {
   repPersist();
 }
 
+// Binary request bodies in the text editor: readable runs stay text, binary runs
+// become {{hex:...}} markers that the server turns back into bytes when sending.
+function bytesToEditorText(bytes) {
+  const printable = (b, next) => (b >= 0x20 && b < 0x7f) || b === 0x0a || b === 0x09 || (b === 0x0d && next === 0x0a);
+  const segs = [];               // [isText, start, end]
+  for (let i = 0; i < bytes.length; i++) {
+    const tx = printable(bytes[i], bytes[i + 1]);
+    const last = segs[segs.length - 1];
+    if (last && last[0] === tx) last[2] = i + 1; else segs.push([tx, i, i + 1]);
+  }
+  // Short readable islands inside binary data are part of the data.
+  for (let k = 1; k < segs.length - 1; k++) {
+    if (segs[k][0] && segs[k][2] - segs[k][1] < 8 && !segs[k - 1][0] && !segs[k + 1][0]) segs[k][0] = false;
+  }
+  let out = "", hex = "";
+  for (const [tx, a, b] of segs) {
+    if (tx) {
+      if (hex) { out += "{{hex:" + hex + "}}"; hex = ""; }
+      out += String.fromCharCode(...bytes.slice(a, b));
+    } else {
+      for (let i = a; i < b; i++) hex += bytes[i].toString(16).padStart(2, "0");
+    }
+  }
+  if (hex) out += "{{hex:" + hex + "}}";
+  return out;
+}
+
+function bodyForEditor(b) {
+  if (!b || b.size === 0) return "";
+  if (b.text != null) return b.text;
+  if (!b.base64) return "";
+  return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)));
+}
+
 // Initial fields for a new tab from a History/flow record.
 function repInitFromFlow(f) {
   let name = t("js.requestWord");
@@ -281,8 +315,7 @@ function repInitFromFlow(f) {
   return {
     name,
     target: repSplitUrl(f.url).origin,
-    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers),
-                       f.req_body && f.req_body.text != null ? f.req_body.text : ""),
+    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers), bodyForEditor(f.req_body)),
     http2: /^HTTP\/2/i.test(f.http_version || ""),
   };
 }
@@ -3341,4 +3374,18 @@ $("#jwt-crack").onclick = async () => {
   } finally {
     $("#jwt-crack").disabled = false;
   }
+};
+
+// ---- Repeater: insert a file as {{b64:...}} at the cursor ----------------
+$("#rep-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  if (f.size > 10 * 1024 * 1024) { alert(t("rep.fileTooBig")); return; }
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  insertAtCursor($("#rep-raw"), "{{b64:" + btoa(bin) + "}}");
+  repSaveActive();
+  repPersist();
 };
