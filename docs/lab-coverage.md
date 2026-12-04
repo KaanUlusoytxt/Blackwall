@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **10**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **13**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -147,9 +147,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic clickjacking with CSRF token protection | ✅ | Clickjacking generator, exploit server |  |  |
-| Apprentice | Clickjacking with form input data prefilled from a URL parameter | ✅ | Clickjacking generator, exploit server |  |  |
-| Apprentice | Clickjacking with a frame buster script | ✅ | Clickjacking generator, exploit server |  |  |
+| Apprentice | Basic clickjacking with CSRF token protection | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
+| Apprentice | Clickjacking with form input data prefilled from a URL parameter | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
+| Apprentice | Clickjacking with a frame buster script | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
 | Practitioner | Exploiting clickjacking vulnerability to trigger DOM-based XSS | ✅ | Clickjacking generator, exploit server |  |  |
 | Practitioner | Multistep clickjacking | ✅ | Clickjacking generator, exploit server |  |  |
 

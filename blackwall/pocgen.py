@@ -190,7 +190,8 @@ def clickjacking_poc(url: str, *, decoys: list, width: int = 1000, height: int =
                      opacity: float = 0.1, sandbox: bool = False) -> dict:
     """A transparent iframe over "click" decoys; one decoy per step for multistep.
 
-    ``decoys`` is a list of {"text", "top", "left"} (pixels, inside the frame).
+    ``decoys`` is a list of {"text", "top", "left"} (pixels, inside the frame: the page has no
+    margin, so a button at (x, y) in the framed page is covered by a decoy at top=y, left=x).
     ``sandbox`` adds sandbox="allow-forms" so a frame buster script cannot run.
     Start with opacity 0.1 to line the decoys up, then send it with ~0.0001.
     """
@@ -203,6 +204,7 @@ def clickjacking_poc(url: str, *, decoys: list, width: int = 1000, height: int =
     css = [
         f"  iframe {{ position: relative; width: {width}px; height: {height}px; "
         f"opacity: {opacity:g}; z-index: 2; border: 0; }}",
+        "  body { margin: 0; }",
         "  .bw-decoy { position: absolute; z-index: 1; }",
     ]
     lines = ["<!DOCTYPE html>", "<html>", "<head>", "<style>", *css, "</style>", "</head>", "<body>"]
