@@ -1,0 +1,758 @@
+"""DOM scanner (Burp's DOM Invader, driven instead of clicked).
+
+A headless Chromium (``cdp.Browser``) opens the page through Blackwall's proxy with
+a hook installed before any page script. The hook wraps DOM sinks (HTML, script,
+URL, cookie and jQuery sinks), records ``message`` listeners and reports to Python
+over a CDP binding — nothing is sent over the network.
+
+Sources tried, each with its own canary token so a sink hit names its source:
+
+* URL: every query parameter, common extra parameter names, the fragment (on load
+  and as a ``hashchange``), ``window.name``; inline ``onclick`` elements are clicked.
+* Web messages: ``postMessage`` to the page — a string, and JSON objects / strings
+  built from the property names and string literals in the recorded listeners.
+* Client-side prototype pollution: ``__proto__`` / ``constructor.prototype`` in the
+  query string and the fragment, including sanitizer-bypass spellings; for a working
+  technique, a gadget scan pollutes many property names (built-in list + names read
+  from the page's scripts) and watches which ones reach a sink.
+
+A canary that reaches a sink is a *flow*. Each flow is then confirmed with payloads
+for its sink type (HTML, JavaScript, URL); a payload counts only when it really
+runs (it calls back through the binding). Navigations to a canary host are DOM open
+redirects; canaries written to ``document.cookie`` are cookie manipulation. Global
+fallbacks such as ``window.x || {}`` in the page's scripts are listed as DOM
+clobbering candidates.
+
+Canary hosts live under ``cdp.CANARY_DOMAIN``: the browser never resolves them and
+never sends them to the proxy.
+"""
+from __future__ import annotations
+
+import json
+import random
+import re
+import string
+import time
+from typing import Any, Optional
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+
+from blackwall import cdp, passive
+from blackwall.jscrawl import _Page
+
+BINDING = "__bwReport"
+TOKEN_PREFIX = "bwc"
+TOKEN_RX = re.compile(TOKEN_PREFIX + r"[a-z0-9]{6}")
+
+passive.CATALOG.update({
+    "dom-xss": {"sev": "high", "name": ("DOM tabanlı XSS (doğrulandı)", "DOM-based XSS (confirmed)"),
+        "desc": ("Tarayıcıda kontrol edilebilen bir kaynak (URL, mesaj, prototype) bir sink'e ulaşıyor ve gönderilen payload sayfada çalıştı.",
+                 "A browser-controlled source (URL, message, prototype) reaches a sink, and the injected payload ran in the page."),
+        "fix": ("Kaynağı sink'e vermeden önce bağlamına göre kodlayın; HTML için textContent, URL için şema izin listesi kullanın.",
+                "Encode the value for the sink's context before use; use textContent for text and allow-list URL schemes.")},
+    "dom-open-redirect": {"sev": "medium", "name": ("DOM tabanlı açık yönlendirme", "DOM-based open redirection"),
+        "desc": ("Sayfa, kontrol edilebilen bir değere göre dış bir adrese gidiyor.", "The page navigates to an attacker-controlled address."),
+        "fix": ("Yönlendirme hedefini izin listesine göre doğrulayın.", "Validate navigation targets against an allow-list.")},
+    "dom-cookie": {"sev": "medium", "name": ("DOM tabanlı cookie manipülasyonu", "DOM-based cookie manipulation"),
+        "desc": ("Kontrol edilebilen bir değer document.cookie'ye yazılıyor; sonraki sayfalarda kullanılırsa XSS veya oturum sabitlemeye varabilir.",
+                 "A controllable value is written to document.cookie; where later pages use it, this can lead to XSS or session fixation."),
+        "fix": ("Cookie'ye yalnız doğrulanmış değer yazın.", "Only write validated values to cookies.")},
+    "dom-flow": {"sev": "low", "name": ("Kaynaktan sink'e veri akışı", "Source-to-sink data flow"),
+        "desc": ("Kontrol edilebilen bir değer bir DOM sink'ine ulaşıyor; payload çalıştırılamadı, elle inceleyin.",
+                 "A controllable value reaches a DOM sink; no payload ran, review it by hand."),
+        "fix": ("Değeri sink'e vermeden önce kodlayın ya da doğrulayın.", "Encode or validate the value before it reaches the sink.")},
+    "proto-pollution": {"sev": "medium", "name": ("İstemci tarafı prototype pollution kaynağı", "Client-side prototype pollution source"),
+        "desc": ("URL'deki bir değer Object.prototype'a özellik ekliyor; uygun bir gadget ile XSS'e varabilir.",
+                 "A value in the URL adds a property to Object.prototype; with a gadget this can lead to XSS."),
+        "fix": ("Anahtarları ayrıştırırken __proto__, constructor ve prototype'ı reddedin; Object.create(null) kullanın.",
+                "Reject __proto__, constructor and prototype keys when parsing; use Object.create(null) maps.")},
+    "web-message": {"sev": "info", "name": ("postMessage dinleyicisi", "Web message listener"),
+        "desc": ("Sayfa message olaylarını dinliyor; dinleyici kaynağı (origin) kontrol etmiyorsa her site mesaj gönderebilir.",
+                 "The page listens for message events; without an origin check any site can send it messages."),
+        "fix": ("event.origin'i izin listesine göre kontrol edin.", "Check event.origin against an allow-list.")},
+    "dom-clobbering": {"sev": "info", "name": ("DOM clobbering adayı", "DOM clobbering candidate"),
+        "desc": ("Script, tanımsız olabilecek bir global değişkene varsayılanla başvuruyor; aynı id/name'li HTML eklenebiliyorsa değeri ele geçirilebilir.",
+                 "A script reads a possibly undefined global with a fallback; where HTML with that id/name can be injected, its value can be clobbered."),
+        "fix": ("Global yerine yerel/modül değişkeni kullanın; kullanıcı HTML'inde id/name'i temizleyin.",
+                "Use local or module variables; strip id/name from user HTML.")},
+})
+
+# ---------------------------------------------------------------------------------------
+# In-page hook. ``R`` is the CDP binding captured before any page script can replace it.
+HOOK_JS = r"""
+(() => {
+  if (window.__bwDom) return;
+  const R = window.__bwReport;
+  if (typeof R !== "function") return;
+  Object.defineProperty(window, "__bwDom", { value: 1 });
+  const send = (o) => { try { R(JSON.stringify(o)); } catch (e) {} };
+  const str = (v) => { try { return v == null ? "" : String(v); } catch (e) { return ""; } };
+  const seen = new Set();
+  const hit = (sink, v) => {
+    const s = str(v);
+    if (!sink || s.indexOf("bwc") < 0) return;
+    const k = sink + "|" + s.slice(0, 300);
+    if (seen.has(k) || seen.size > 400) return;
+    seen.add(k);
+    send({ t: "sink", sink, value: s.slice(0, 800), url: location.href,
+           stack: str(new Error().stack).split("\n").slice(2, 7).join("\n") });
+  };
+  Object.defineProperty(window, "__bwFire", { value: (id) => send({ t: "fire", id: String(id), url: location.href }) });
+
+  const setter = (proto, prop, name) => {
+    const d = proto && Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.set) return;
+    Object.defineProperty(proto, prop, Object.assign({}, d, { set(v) {
+      hit(typeof name === "function" ? name(this) : name, v); return d.set.call(this, v); } }));
+  };
+  const method = (obj, prop, name, pick) => {
+    const o = obj && obj[prop];
+    if (typeof o !== "function") return;
+    obj[prop] = function (...a) { try { const r = pick(a); if (r) hit(r[0] || name, r[1]); } catch (e) {} return o.apply(this, a); };
+  };
+  setter(Element.prototype, "innerHTML", "innerHTML");
+  setter(Element.prototype, "outerHTML", "outerHTML");
+  setter(HTMLScriptElement.prototype, "src", "script.src");
+  setter(HTMLScriptElement.prototype, "text", "script.text");
+  setter(Node.prototype, "textContent", (el) => el && el.tagName === "SCRIPT" ? "script.text" : null);
+  setter(HTMLIFrameElement.prototype, "src", "iframe.src");
+  setter(HTMLIFrameElement.prototype, "srcdoc", "iframe.srcdoc");
+  setter(HTMLAnchorElement.prototype, "href", "a.href");
+  setter(HTMLFormElement.prototype, "action", "form.action");
+  setter(HTMLEmbedElement.prototype, "src", "embed.src");
+  setter(HTMLObjectElement.prototype, "data", "object.data");
+  setter(Document.prototype, "cookie", "document.cookie");
+  method(Element.prototype, "insertAdjacentHTML", "insertAdjacentHTML", (a) => [0, a[1]]);
+  method(Document.prototype, "write", "document.write", (a) => [0, a.join("")]);
+  method(Document.prototype, "writeln", "document.writeln", (a) => [0, a.join("")]);
+  method(Range.prototype, "createContextualFragment", "createContextualFragment", (a) => [0, a[0]]);
+  method(DOMParser.prototype, "parseFromString", "DOMParser", (a) => [0, a[0]]);
+  method(window, "eval", "eval", (a) => [0, a[0]]);
+  method(window, "setTimeout", "setTimeout", (a) => typeof a[0] === "string" && [0, a[0]]);
+  method(window, "setInterval", "setInterval", (a) => typeof a[0] === "string" && [0, a[0]]);
+  method(window, "open", "window.open", (a) => [0, a[0]]);
+  method(Element.prototype, "setAttribute", "setAttribute", (a) => {
+    const n = str(a[0]).toLowerCase();
+    return (/^on/.test(n) || /^(src|href|srcdoc|action|formaction|data|xlink:href)$/.test(n)) && ["setAttribute(" + n + ")", a[1]];
+  });
+  const F = window.Function;
+  window.Function = new Proxy(F, {
+    apply(t, self, args) { hit("Function", args.join(",")); return Reflect.apply(t, self, args); },
+    construct(t, args) { hit("Function", args.join(",")); return Reflect.construct(t, args); },
+  });
+
+  // jQuery sinks, hooked when the library assigns itself to window.
+  const hookJq = ($) => {
+    if (!$ || !$.fn || $.fn.__bw) return;
+    $.fn.__bw = 1;
+    for (const m of ["html", "append", "prepend", "after", "before", "replaceWith", "wrap", "wrapAll"]) {
+      const o = $.fn[m];
+      if (o) $.fn[m] = function (v) { if (typeof v === "string") hit("jQuery." + m, v); return o.apply(this, arguments); };
+    }
+    const attr = $.fn.attr;
+    if (attr) $.fn.attr = function (n, v) {
+      if (typeof n === "string" && v !== undefined && (/^on/i.test(n) || /^(src|href|srcdoc|action|formaction)$/i.test(n)))
+        hit("jQuery.attr(" + n.toLowerCase() + ")", v);
+      return attr.apply(this, arguments);
+    };
+    const init = $.fn.init;
+    if (init) {
+      const I = function (sel, ctx, root) { if (typeof sel === "string") hit("jQuery()", sel); return init.call(this, sel, ctx, root); };
+      I.prototype = init.prototype;
+      $.fn.init = I;
+    }
+  };
+  for (const name of ["jQuery", "$"]) {
+    let v;
+    try {
+      Object.defineProperty(window, name, { configurable: true, enumerable: true,
+        get() { return v; }, set(x) { v = x; try { hookJq(x); } catch (e) {} } });
+    } catch (e) {}
+  }
+
+  // Web message listeners (their source is sent once, for building messages).
+  const listen = (fn) => { try { send({ t: "listener", src: str(fn && (fn.handleEvent || fn)).slice(0, 8000), url: location.href }); } catch (e) {} };
+  const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function (type, fn) {
+    if (type === "message" && this === window && fn) listen(fn);
+    return add.apply(this, arguments);
+  };
+  for (const o of [window, Window.prototype]) {
+    const d = Object.getOwnPropertyDescriptor(o, "onmessage");
+    if (d && d.set) {
+      Object.defineProperty(o, "onmessage", Object.assign({}, d, { set(fn) { if (fn) listen(fn); return d.set.call(this, fn); } }));
+      break;
+    }
+  }
+})();
+"""
+
+# Text of the page's scripts (inline + same-origin src), for gadget and clobbering names.
+SCRIPTS_JS = r"""
+(async () => {
+  const out = [];
+  for (const s of document.scripts) {
+    if (!s.src) { out.push(s.textContent || ""); continue; }
+    try {
+      const u = new URL(s.src, location.href);
+      if (u.origin === location.origin) out.push(await (await fetch(u.href)).text());
+    } catch (e) {}
+  }
+  return out.join("\n;\n").slice(0, 2000000);
+})()
+"""
+
+CLICKABLE_JS = r"""
+[...document.querySelectorAll('[onclick], a[href^="#"], a[href^="javascript:"]')].length
+"""
+
+CLICK_JS = r"""
+((i) => { const e = [...document.querySelectorAll('[onclick], a[href^="#"], a[href^="javascript:"]')][i]; if (e) e.click(); return !!e; })
+"""
+
+# After a confirmation load: click anchors whose href is one of our javascript: payloads.
+CLICK_PAYLOAD_LINKS_JS = r"""
+(() => { let n = 0; for (const a of document.querySelectorAll("a[href]"))
+  if (a.getAttribute("href").indexOf("__bwFire") >= 0) { try { a.click(); n++; } catch (e) {} } return n; })()
+"""
+
+EXTRA_PARAMS = ("q", "search", "query", "s", "keyword", "id", "url", "redirect", "redirect_uri", "return",
+                "returnUrl", "returnPath", "next", "goto", "dest", "target", "callback", "page", "name",
+                "lang", "ref", "productId", "storeId", "message", "msg", "error", "path", "file", "view")
+
+# Prototype pollution sources: (label, key template with {p} = property name).
+PP_TECHNIQUES = (
+    ("__proto__[x]", "__proto__[{p}]"),
+    ("__proto__.x", "__proto__.{p}"),
+    ("constructor[prototype][x]", "constructor[prototype][{p}]"),
+    ("constructor.prototype.x", "constructor.prototype.{p}"),
+    ("__pro__proto__to__[x]", "__pro__proto__to__[{p}]"),
+    ("__pro__proto__to__.x", "__pro__proto__to__.{p}"),
+    ("constructor[protoprototypetype][x]", "constructor[protoprototypetype][{p}]"),
+)
+
+GADGET_NAMES = (
+    "transport_url", "sequence", "hitCallback", "value", "src", "href", "url", "html", "innerHTML", "srcdoc",
+    "data", "template", "content", "script", "scriptSrc", "callback", "onload", "onerror", "handler", "jsonp",
+    "path", "source", "text", "title", "description", "message", "body", "action", "formaction", "test",
+    "debug", "config", "baseUrl", "base_url", "cdn", "apiUrl", "endpoint", "redirect", "returnUrl", "next",
+    "template_url", "image", "img", "imgSrc", "icon", "logo", "avatar", "link", "target", "location",
+    "selector", "el", "element", "container", "tag", "attrs", "attributes", "style", "class", "className",
+    "nonce", "integrity", "crossorigin", "async", "defer", "type", "language", "srcset", "sanitize",
+    "allowedTags", "ALLOWED_TAGS", "allowTags", "whitelist", "escape", "parse", "format", "render",
+)
+# Never polluted: would break the page's JavaScript rather than reveal a gadget.
+_NOT_GADGETS = frozenset({
+    "length", "prototype", "constructor", "__proto__", "call", "apply", "bind", "toString", "valueOf",
+    "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "then", "catch", "finally",
+    "push", "pop", "shift", "unshift", "slice", "splice", "concat", "join", "map", "forEach", "filter",
+    "reduce", "indexOf", "includes", "keys", "values", "entries", "get", "set", "has", "add", "delete",
+    "size", "next", "done", "return", "throw", "name", "message", "stack", "caller", "arguments",
+    "nodeType", "nodeName", "tagName", "parentNode", "childNodes", "ownerDocument", "addEventListener",
+    "removeEventListener", "preventDefault", "stopPropagation", "target", "currentTarget", "toJSON",
+    "Symbol", "iterator", "default", "exports", "module", "require", "define", "amd", "window", "document",
+})
+PP_BATCH = 45
+
+# Confirmation payloads by sink family; "ID" is replaced by the payload's id.
+_FIRE = "top.__bwFire('ID')"
+HTML_PAYLOADS = (f"<img src=x onerror={_FIRE}>", f"\"><img src=x onerror={_FIRE}>", f"'><img src=x onerror={_FIRE}>",
+                 f"</select><img src=x onerror={_FIRE}>", f"</script><img src=x onerror={_FIRE}>",
+                 f"<svg onload={_FIRE}>")
+JS_PAYLOADS = (f"{_FIRE}", f"{_FIRE}-", f"{_FIRE};//", f"';{_FIRE}//", f"\";{_FIRE}//", f"'-{_FIRE}-'", f"\"-{_FIRE}-\"")
+URL_PAYLOADS = (f"javascript:{_FIRE}", f"javascript:{_FIRE}//https:", f"javascript:{_FIRE}//http:")
+SCRIPT_SRC_PAYLOADS = (f"data:,{_FIRE}", f"data:text/javascript,{_FIRE}")
+SELECTOR_PAYLOADS = (f"<img src=x onerror={_FIRE}>", f")<img src=x onerror={_FIRE}>")
+
+HTML_SINKS = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "document.writeln",
+              "createContextualFragment", "DOMParser", "iframe.srcdoc", "setAttribute(srcdoc)", "jQuery.html",
+              "jQuery.append", "jQuery.prepend", "jQuery.after", "jQuery.before", "jQuery.replaceWith",
+              "jQuery.wrap", "jQuery.wrapAll")
+JS_SINKS = ("eval", "setTimeout", "setInterval", "Function", "script.text")
+
+
+def _rand(n: int = 6) -> str:
+    return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
+
+
+def new_token() -> str:
+    return TOKEN_PREFIX + _rand(6)
+
+
+def canary_url(token: str) -> str:
+    """A value that is a canary token and an absolute URL at once."""
+    return f"https://{token}.{cdp.CANARY_DOMAIN}/{token}"
+
+
+def canary_host(url: str) -> str:
+    """The canary token if ``url`` goes to a canary host, else ""."""
+    try:
+        h = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    if h.endswith("." + cdp.CANARY_DOMAIN):
+        m = TOKEN_RX.fullmatch(h[: -len(cdp.CANARY_DOMAIN) - 1])
+        return m.group(0) if m else ""
+    return ""
+
+
+def payloads_for(sink: str) -> tuple[str, ...]:
+    if sink in HTML_SINKS:
+        return HTML_PAYLOADS
+    if sink in JS_SINKS or sink.startswith(("setAttribute(on", "jQuery.attr(on")):
+        return JS_PAYLOADS
+    if sink in ("script.src", "setAttribute(src)", "jQuery.attr(src)", "embed.src", "object.data"):
+        return SCRIPT_SRC_PAYLOADS + URL_PAYLOADS
+    if sink == "jQuery()":
+        return SELECTOR_PAYLOADS
+    if sink == "document.cookie":
+        return ()
+    return URL_PAYLOADS                          # a.href, iframe.src, form.action, window.open, navigation, …
+
+
+# -- message building --------------------------------------------------------------------
+_PROP_RX = re.compile(r"\.([A-Za-z_$][\w$]{0,40})")
+_LIT_RX = re.compile(r"""(?:case\s+|[=!]==?\s*)(['"])([^'"\\\n]{1,60})\1""")
+_LISTENER_SKIP = frozenset({"data", "origin", "source", "length", "innerHTML", "outerHTML", "src", "href", "log",
+                            "parse", "stringify", "indexOf", "includes", "startsWith", "getElementById",
+                            "querySelector", "createElement", "appendChild", "body", "document", "location",
+                            "contentWindow", "postMessage", "addEventListener", "style", "split", "replace",
+                            "match", "test", "slice", "substring", "toLowerCase", "toUpperCase", "trim", "push",
+                            "call", "apply", "then", "preventDefault", "setAttribute", "getAttribute", "value",
+                            "textContent", "insertAdjacentHTML", "write", "console", "error", "warn", "info"})
+
+
+_CMP_RX = re.compile(r"""\.([A-Za-z_$][\w$]{0,40})\s*[!=]==?\s*(['"])([^'"\\\n]{1,60})\2""")
+_SWITCH_RX = re.compile(r"switch\s*\(\s*[\w$]+(?:\.[\w$]+)*\.([A-Za-z_$][\w$]{0,40})\s*\)\s*\{")
+_CASE_RX = re.compile(r"""case\s+(['"])([^'"\\\n]{1,60})\1""")
+
+
+def message_shapes(listener_srcs: list[str], limit: int = 24) -> list[dict]:
+    """Objects to post, built from the listeners: every property name the listener reads
+    gets a canary slot; a string literal compared with a property (``m.type === "x"``,
+    ``switch (m.type) { case "x": … }``) is tried in that property. Literals with no
+    known property are tried in every slot."""
+    keys: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    loose: list[str] = []
+    for src in listener_srcs:
+        for m in _PROP_RX.finditer(src):
+            k = m.group(1)
+            if k not in _LISTENER_SKIP and k not in keys:
+                keys.append(k)
+        for m in _CMP_RX.finditer(src):
+            if (m.group(1), m.group(3)) not in pairs:
+                pairs.append((m.group(1), m.group(3)))
+        for sw in _SWITCH_RX.finditer(src):
+            body = src[sw.end():sw.end() + 4000]
+            for c in _CASE_RX.finditer(body):
+                if (sw.group(1), c.group(2)) not in pairs:
+                    pairs.append((sw.group(1), c.group(2)))
+        paired = {lit for _, lit in pairs}
+        for m in _LIT_RX.finditer(src):
+            if m.group(2) not in paired and m.group(2) not in loose:
+                loose.append(m.group(2))
+    keys = keys[:12]
+    if not keys:
+        return []
+    blank = {k: None for k in keys}
+    shapes: list[dict] = [dict(blank)]
+    tries = [(k, lit) for k, lit in pairs if k in blank] + [(k, lit) for lit in loose[:6] for k in keys]
+    for k, lit in tries:
+        shapes.append({**blank, k: lit})
+        if len(shapes) >= limit:
+            break
+    return shapes
+
+
+def clobbering_candidates(scripts: str) -> list[str]:
+    names = []
+    for rx in (r"window\.([A-Za-z_$][\w$]{0,40})\s*\|\|", r"\b(?:var|let|const)\s+([A-Za-z_$][\w$]{0,40})\s*=\s*window\.\1\b",
+               r"typeof\s+window\.([A-Za-z_$][\w$]{0,40})\s*[!=]==?\s*['\"]undefined['\"]"):
+        for m in re.finditer(rx, scripts):
+            if m.group(1) not in names and m.group(1) not in ("__bwDom", "__bwFire", "__bwReport"):
+                names.append(m.group(1))
+    return names[:20]
+
+
+def gadget_names(scripts: str, limit: int = 300) -> list[str]:
+    out = [n for n in GADGET_NAMES]
+    for m in re.finditer(r"\.([A-Za-z_$][\w$]{2,30})\b", scripts):
+        n = m.group(1)
+        if n not in out and n not in _NOT_GADGETS and not n.startswith("__"):
+            out.append(n)
+        if len(out) >= limit:
+            break
+    return [n for n in out if n not in _NOT_GADGETS]
+
+
+def with_params(url: str, pairs: list[tuple[str, str]], keep: bool = True) -> str:
+    sp = urlsplit(url)
+    base = parse_qsl(sp.query, keep_blank_values=True) if keep else []
+    # ':' '/' and brackets stay literal, as an attacker's link would carry them.
+    q = urlencode(base + pairs, safe=":/[]") if pairs or base else ""
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, q, ""))
+
+
+# -- one observation ---------------------------------------------------------------------
+class Obs:
+    def __init__(self) -> None:
+        self.sinks: list[dict] = []
+        self.fires: set[str] = set()
+        self.listeners: list[str] = []
+        self.navs: list[str] = []
+
+
+class DomScanner:
+    def __init__(self, b: cdp.Browser, session: str, job: dict, timeout: float) -> None:
+        self.b, self.s, self.job, self.timeout = b, session, job, timeout
+        self.page = _Page(b, session)
+        self.found: list[dict] = []
+        self.confirmed: set[str] = set()        # sources already proven to give XSS
+
+    # transport ------------------------------------------------------------------------
+    def _collect(self, mark: int, obs: Obs) -> None:
+        evs, _ = self.b.events_since(mark, self.s)
+        for e in evs:
+            m, p = e.get("method"), e.get("params", {})
+            if m == "Runtime.bindingCalled" and p.get("name") == BINDING:
+                try:
+                    d = json.loads(p.get("payload") or "{}")
+                except ValueError:
+                    continue
+                if d.get("t") == "sink" and str(d.get("url", "")).startswith(("http:", "https:")):
+                    obs.sinks.append(d)          # (not the browser's own error page)
+                elif d.get("t") == "fire":
+                    obs.fires.add(d.get("id", ""))
+                elif d.get("t") == "listener" and d.get("src") and d["src"] not in obs.listeners:
+                    obs.listeners.append(d["src"])
+            elif m in ("Network.requestWillBeSent", "Page.frameRequestedNavigation"):
+                if m == "Network.requestWillBeSent" and p.get("type") != "Document":
+                    continue                     # a script/image load is not a navigation
+                u = p.get("request", {}).get("url", "") if m == "Network.requestWillBeSent" else p.get("url", "")
+                if canary_host(u) and u not in obs.navs:
+                    obs.navs.append(u)
+
+    def blank(self) -> None:
+        """Leave the page (so the next load is a full one, even for a fragment change)."""
+        m = self.b.mark()
+        try:
+            self.b.call("Page.navigate", {"url": "about:blank"}, self.s, timeout=self.timeout)
+        except cdp.CDPError:
+            return
+        self.b.wait_event("Page.loadEventFired", self.s, m, 3.0)
+
+    def load(self, url: str, actions: Optional[list[str]] = None, name: Optional[str] = None,
+             click: Optional[int] = None, wait: float = 0.15) -> Obs:
+        """Fresh load of ``url`` (always a full load, even for a fragment-only change)."""
+        obs = Obs()
+        mark = self.b.mark()
+        self.blank()
+        if name is not None:
+            # window.name survives a same-tab navigation: set it on the target origin first.
+            sp = urlsplit(url)
+            self.page.goto(f"{sp.scheme}://{sp.netloc}/", self.timeout)
+            m2 = self.b.mark()
+            try:
+                self.page.eval(f"window.name = {json.dumps(name)}; location.href = {json.dumps(url)}; 1")
+            except cdp.CDPError:
+                pass
+            self.page.settle(m2, self.timeout)
+        else:
+            self.page.goto(url, self.timeout)
+        time.sleep(wait)
+        if click is not None:
+            try:
+                self.page.eval(f"({CLICK_JS.strip()})({click})")
+            except cdp.CDPError:
+                pass
+            time.sleep(0.4)
+        for a in actions or []:
+            try:
+                self.page.eval(a)
+            except cdp.CDPError:
+                pass
+            time.sleep(0.2)
+        try:
+            if self.page.eval(CLICK_PAYLOAD_LINKS_JS):
+                time.sleep(0.3)
+        except cdp.CDPError:
+            pass
+        self._collect(mark, obs)
+        self.job["loads"] = self.job.get("loads", 0) + 1
+        return obs
+
+    def running(self) -> bool:
+        return self.job["state"] == "running"
+
+    # findings ---------------------------------------------------------------------------
+    def report(self, kind: str, url: str, source: str, sink: str, evidence: str, confidence: str,
+               payload: str = "") -> None:
+        key = f"{kind}|{urlsplit(url).hostname}|{urlsplit(url).path}|{source}|{sink}"
+        if any(f["key"] == key for f in self.found):
+            return
+        rec = {"key": key, "type": kind, "name": passive.CATALOG[kind]["name"][0], "url": url,
+               "source": source, "sink": sink, "payload": payload, "evidence": evidence[:1500],
+               "confidence": confidence}
+        self.found.append(rec)
+        self.job["found"].append({k: v for k, v in rec.items() if k != "key"})
+
+    # the scan of one page ---------------------------------------------------------------
+    def scan(self, url: str) -> None:
+        job = self.job
+        self.confirmed = set()                  # per page: a source proven on one page says nothing of another
+        job["current"] = f"{url} · baseline"
+        base = self.load(url)
+        scripts = ""
+        try:
+            scripts = self.page.eval(SCRIPTS_JS, await_promise=True, timeout=self.timeout) or ""
+        except cdp.CDPError:
+            pass
+        try:
+            clickable = int(self.page.eval(CLICKABLE_JS) or 0)
+        except (cdp.CDPError, TypeError, ValueError):
+            clickable = 0
+        listeners = list(base.listeners)
+        flows: list[dict] = []          # {source, sink, value, stack, make(payload)->(url, actions, name)}
+
+        def note(obs: Obs, tokens: dict[str, dict], click: Optional[int] = None) -> None:
+            for l in obs.listeners:
+                if l not in listeners:
+                    listeners.append(l)
+            for s in obs.sinks:
+                toks = [t for t in dict.fromkeys(TOKEN_RX.findall(s["value"])) if t in tokens]
+                query = [t for t in toks if tokens[t]["src"][0] == "query"]
+                if len(query) >= 3:
+                    # The whole URL reached the sink (location.href): one flow, not one per parameter.
+                    toks = [t for t in toks if t not in query[1:]]
+                for tok in toks:
+                    info = dict(tokens[tok])
+                    if len(query) >= 3 and tok == query[0]:
+                        info["source"] = "location (whole URL)"
+                    flows.append({**info, "sink": s["sink"], "value": s["value"],
+                                  "stack": s.get("stack", ""), "kind": "sink", "click": click})
+            for n in obs.navs:
+                for tok in {canary_host(n)}:
+                    if tok in tokens:
+                        flows.append({**tokens[tok], "sink": "navigation", "value": n, "stack": "", "kind": "nav",
+                                      "click": click})
+
+        checks = job["checks"]
+        # 1. URL sources --------------------------------------------------------------------
+        if "url" in checks and self.running():
+            job["current"] = f"{url} · URL sources"
+            tokens: dict[str, dict] = {}
+            pairs = []
+            existing = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+            names = [k for k, _ in existing] + [p for p in EXTRA_PARAMS if p not in dict(existing)]
+            for n in names:
+                t = new_token()
+                tokens[t] = {"source": f"query:{n}", "src": ("query", n)}
+                pairs.append((n, canary_url(t)))
+            qurl = with_params(url, pairs, keep=False)
+            note(self.load(qurl), tokens)
+            for i in range(min(clickable, 6)):
+                if not self.running():
+                    break
+                note(self.load(qurl, click=i), tokens, click=i)
+            # fragment on load, then a hashchange
+            t1, t2 = new_token(), new_token()
+            tokens[t1] = {"source": "location.hash", "src": ("hash", None)}
+            tokens[t2] = {"source": "location.hash (hashchange)", "src": ("hashchange", None)}
+            note(self.load(url.split("#", 1)[0] + "#" + canary_url(t1),
+                           actions=[f"location.hash = {json.dumps(canary_url(t2))}; 1"]), tokens)
+            t3 = new_token()
+            tokens[t3] = {"source": "window.name", "src": ("name", None)}
+            note(self.load(url, name=canary_url(t3)), tokens)
+
+        # 2. web messages ---------------------------------------------------------------------
+        if "messages" in checks and self.running() and listeners:
+            job["current"] = f"{url} · web messages"
+            msgs: list[tuple[str, dict]] = []      # (js expression posting it, token info)
+            tok = new_token()
+            msgs.append((f"postMessage({json.dumps(canary_url(tok))}, '*')",
+                         {tok: {"source": "postMessage (string)", "src": ("msg", None)}}))
+            for shape in message_shapes(listeners):
+                for as_json in (False, True):
+                    info, obj = {}, {}
+                    for k, v in shape.items():
+                        if v is None:
+                            t = new_token()
+                            info[t] = {"source": f"postMessage ({'JSON' if as_json else 'object'}) .{k}",
+                                       "src": ("msgobj", (shape, k, as_json))}
+                            obj[k] = canary_url(t)
+                        else:
+                            obj[k] = v
+                    data = json.dumps(json.dumps(obj)) if as_json else json.dumps(obj)
+                    msgs.append((f"postMessage({data}, '*')", info))
+            pending = msgs
+            while pending and self.running():
+                tokens = {}
+                for _, info in pending:
+                    tokens.update(info)
+                obs = Obs()
+                mark = self.b.mark()
+                self.blank()
+                self.page.goto(url, self.timeout)
+                sent = 0
+                for expr, _ in pending:
+                    try:
+                        self.page.eval(expr + "; 1")
+                    except cdp.CDPError:
+                        break                        # the page navigated away
+                    sent += 1
+                    time.sleep(0.15)
+                time.sleep(0.4)
+                self._collect(mark, obs)
+                note(obs, tokens)
+                pending = pending[max(1, sent):]
+            for src in listeners:
+                checked = re.search(r"\.origin\b", src) is not None
+                self.report("web-message", url, "postMessage", "message listener",
+                            ("origin is checked" if checked else "no origin check") + ":\n" + src[:800],
+                            "firm" if not checked else "tentative")
+
+        # 3. prototype pollution ---------------------------------------------------------------
+        if "proto" in checks and self.running():
+            job["current"] = f"{url} · prototype pollution"
+            techniques = []
+            for where in ("query", "hash"):
+                probes = {f"bwpp{_rand(5)}": tech for tech in PP_TECHNIQUES}
+                parts = [(tmpl.format(p=prop), "1") for prop, (_, tmpl) in probes.items()]
+                u = self._pp_url(url, where, parts)
+                self.load(u)
+                try:
+                    polluted = self.page.eval(f"{json.dumps(list(probes))}.filter((p) => ({{}})[p] !== undefined)") or []
+                except cdp.CDPError:
+                    polluted = []
+                for prop in polluted:
+                    label, tmpl = probes[prop]
+                    techniques.append((where, label, tmpl))
+                    self.report("proto-pollution", url, f"{where}: {label}", "Object.prototype",
+                                f"{u}\n→ Object.prototype.{prop} is set", "certain")
+            if techniques and self.running():
+                where, label, tmpl = techniques[0]
+                names = gadget_names(scripts)
+                job["current"] = f"{url} · gadget scan ({len(names)} names)"
+                for i in range(0, len(names), PP_BATCH):
+                    if not self.running():
+                        break
+                    tokens = {}
+                    parts = []
+                    for n in names[i:i + PP_BATCH]:
+                        t = new_token()
+                        tokens[t] = {"source": f"prototype pollution ({where}: {label}) → {n}",
+                                     "src": ("pp", (where, tmpl, n))}
+                        parts.append((tmpl.format(p=n), canary_url(t)))
+                    note(self.load(self._pp_url(url, where, parts)), tokens)
+
+        # 4. DOM clobbering candidates (static) ---------------------------------------------------
+        if "clobbering" in checks:
+            for n in clobbering_candidates(scripts):
+                self.report("dom-clobbering", url, f"window.{n}", "global fallback",
+                            f"a script reads window.{n} with a fallback; try injecting e.g. "
+                            f"<a id={n}><a id={n} name=… href=…>", "tentative")
+
+        # 5. confirm each flow --------------------------------------------------------------------
+        done: set[tuple[str, str]] = set()
+        for f in flows:
+            if not self.running():
+                break
+            k = (f["source"], f["sink"])
+            if k in done or f["source"] in self.confirmed:
+                continue
+            done.add(k)
+            job["current"] = f"{url} · confirm {f['source']} → {f['sink']}"
+            self._confirm(url, f)
+
+    def _pp_url(self, url: str, where: str, parts: list[tuple[str, str]]) -> str:
+        if where == "query":
+            return with_params(url, parts)
+        q = "&".join(f"{k}={quote(v, safe=':/')}" for k, v in parts)
+        return url.split("#", 1)[0] + "#" + q
+
+    def _source_load(self, url: str, f: dict, value: str) -> Obs:
+        kind, arg = f["src"]
+        if kind == "query":
+            pairs = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+            if arg in dict(pairs):
+                pairs = [(k, value if k == arg else v) for k, v in pairs]
+            else:
+                pairs.append((arg, value))
+            return self.load(with_params(url, pairs, keep=False), click=f.get("click"))
+        if kind == "hash":
+            return self.load(url.split("#", 1)[0] + "#" + value)
+        if kind == "hashchange":
+            return self.load(url.split("#", 1)[0], actions=[f"location.hash = {json.dumps(value)}; 1"])
+        if kind == "name":
+            return self.load(url, name=value)
+        if kind == "msg":
+            return self.load(url, actions=[f"postMessage({json.dumps(value)}, '*'); 1"])
+        if kind == "msgobj":
+            shape, key, as_json = arg
+            obj = {k: (value if k == key else (v if v is not None else "x")) for k, v in shape.items()}
+            data = json.dumps(json.dumps(obj)) if as_json else json.dumps(obj)
+            return self.load(url, actions=[f"postMessage({data}, '*'); 1"])
+        if kind == "pp":
+            where, tmpl, name = arg
+            return self.load(self._pp_url(url, where, [(tmpl.format(p=name), value)]))
+        return Obs()
+
+    def _confirm(self, url: str, f: dict) -> None:
+        sink, source = f["sink"], f["source"]
+        trace = f"value at sink: {f['value'][:300]}" + (f"\nstack:\n{f['stack']}" if f.get("stack") else "")
+        for tmpl in payloads_for(sink):
+            if not self.running():
+                return
+            pid = _rand(8)
+            payload = tmpl.replace("ID", pid)
+            obs = self._source_load(url, f, payload)
+            if pid in obs.fires:
+                self.report("dom-xss", url, source, sink, f"payload ran: {payload}\n{trace}", "certain", payload)
+                self.confirmed.add(source)
+                return
+        if f["kind"] == "nav":
+            self.report("dom-open-redirect", url, source, "navigation", f"navigated to {f['value']}", "firm")
+        elif sink == "document.cookie":
+            self.report("dom-cookie", url, source, sink, trace, "firm")
+        else:
+            self.report("dom-flow", url, source, sink, trace, "tentative")
+
+
+def run(job: dict, proxy: Optional[str]) -> None:
+    """Scan ``job["urls"]`` (blocking; run it in a worker thread)."""
+    from blackwall import db
+    timeout = float(job.get("timeout") or 15)
+    try:
+        with cdp.Browser(proxy, timeout=timeout + 10) as b:
+            s = b.new_page()
+            b.call("Runtime.addBinding", {"name": BINDING}, s)
+            if proxy:
+                b.call("Network.setExtraHTTPHeaders", {"headers": {"X-Blackwall-Source": "dom-scan"}}, s)
+            b.call("Page.addScriptToEvaluateOnNewDocument", {"source": HOOK_JS}, s)
+            sc = DomScanner(b, s, job, timeout)
+            for url in job["urls"]:
+                if job["state"] != "running":
+                    break
+                try:
+                    sc.scan(url)
+                except cdp.CDPError as exc:
+                    job["log"].append(f"{url}: {exc}")
+                job["done"] += 1
+            conn = db.connect()
+            try:
+                passive.init(conn)
+                for f in sc.found:
+                    sp = urlsplit(f["url"])
+                    passive.record(conn, {"type": f["type"], "key": f["key"], "path": sp.path or "/",
+                                          "confidence": f["confidence"],
+                                          "evidence": (f"payload: {f['payload']}\n" if f["payload"] else "") + f["evidence"],
+                                          "detail": f"source: {f['source']}; sink: {f['sink']}"},
+                                   {"host": sp.hostname, "url": f["url"], "id": None}, origin="dom")
+            finally:
+                conn.close()
+    except cdp.CDPError as exc:
+        job["state"], job["error"] = "error", str(exc)
+    finally:
+        job["current"] = ""
+        if job["state"] == "running":
+            job["state"] = "done"

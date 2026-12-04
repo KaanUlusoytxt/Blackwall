@@ -31,7 +31,7 @@ DROPPED_REASON = "DROPPED (intercept)"
 # Blackwall's own browser (JS crawler) marks its requests with this header so they are
 # stored under their tool's name; the header is removed before the request goes out.
 SOURCE_HEADER = "x-blackwall-source"
-TOOL_SOURCES = {"crawler-js"}
+TOOL_SOURCES = {"crawler-js", "dom-scan"}
 
 
 class BlackwallAddon:

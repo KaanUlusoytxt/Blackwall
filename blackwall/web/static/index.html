@@ -778,6 +778,23 @@
         </details>
 
         <details class="ss-sec" open>
+          <summary data-i18n="ds.title">DOM tarayıcı (DOM Invader benzeri)</summary>
+          <p class="hint" data-i18n="ds.hint">Başsız Chromium sayfayı proxy üzerinden açar; URL parametrelerine, hash'e, window.name'e, postMessage'a ve prototype pollution kaynaklarına kanarya koyar, kanaryanın ulaştığı sink'i gerçek bir payload'la doğrular. Yalnız Scope'taki hostlar.</p>
+          <textarea id="ds-urls" rows="2" spellcheck="false" data-i18n-ph="ds.urlsPh" placeholder="URL'ler, her satır bir (boşsa History'de seçili istek)"></textarea>
+          <div class="ss-row">
+            <label class="inline"><input type="checkbox" class="ds-chk" value="url" checked /> <span data-i18n="ds.url">URL / hash / window.name</span></label>
+            <label class="inline"><input type="checkbox" class="ds-chk" value="messages" checked /> postMessage</label>
+            <label class="inline"><input type="checkbox" class="ds-chk" value="proto" checked /> prototype pollution</label>
+            <label class="inline"><input type="checkbox" class="ds-chk" value="clobbering" checked /> DOM clobbering</label>
+            <button id="ds-start" data-i18n="ds.start">Tara</button>
+            <button id="ds-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+            <span id="ds-state" class="hint"></span>
+          </div>
+          <table class="ss-table"><thead><tr><th data-i18n="is.name">bulgu</th><th data-i18n="dm.source">kaynak</th><th>sink</th><th data-i18n="is.conf">güven</th><th data-i18n="dm.page">sayfa</th></tr></thead><tbody id="ds-found"></tbody></table>
+          <pre id="ds-detail" class="raw" hidden></pre>
+        </details>
+
+        <details class="ss-sec" open>
           <summary data-i18n="dm.title">DOM XSS izleyici</summary>
           <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle açın (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir.</p>
           <div class="ss-row">

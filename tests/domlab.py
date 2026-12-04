@@ -1,0 +1,139 @@
+"""A small fake DOM lab for the DOM scanner tests: one page per flaw (our own code)."""
+from __future__ import annotations
+
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+FAKE_JQUERY = """
+<script>
+(function () {
+  function J(sel) { return new J.fn.init(sel); }
+  J.fn = J.prototype = {
+    html: function (v) { this.el && (this.el.innerHTML = v); return this; },
+  };
+  J.fn.init = function (sel) {
+    if (typeof sel === "string" && sel.indexOf("<") >= 0) {
+      var d = document.createElement("div");
+      d.innerHTML = sel.slice(sel.indexOf("<"));
+      document.body.appendChild(d);
+    }
+    return this;
+  };
+  J.fn.init.prototype = J.fn;
+  window.jQuery = window.$ = J;
+})();
+</script>
+"""
+
+PARSE_QUERY = """
+function deep(target, key, value) {
+  var parts = key.replace(/\\]/g, "").split(/[\\[.]/);
+  var o = target;
+  for (var i = 0; i < parts.length - 1; i++) { o = o[parts[i]] = o[parts[i]] || {}; }
+  o[parts[parts.length - 1]] = value;
+}
+"""
+
+PAGES = {
+    "/innerhtml": """<div id="out"></div><script>
+var term = new URLSearchParams(location.search).get("search");
+if (term) document.getElementById("out").innerHTML = "Results for " + term;
+</script>""",
+    "/docwrite-select": """<form><script>
+var store = new URLSearchParams(location.search).get("storeId");
+document.write("<select name=s>");
+if (store) document.write("<option selected>" + store + "</option>");
+document.write("<option>London</option></select>");
+</script></form>""",
+    "/hash-jq": FAKE_JQUERY + """<h2>First post</h2><script>
+addEventListener("hashchange", function () {
+  $("h2:contains(" + decodeURIComponent(location.hash.slice(1)) + ")");
+});
+</script>""",
+    "/webmsg": """<div id="ads"></div><script>
+addEventListener("message", function (ev) { document.getElementById("ads").innerHTML = ev.data; });
+</script>""",
+    "/webmsg-js": """<script>
+addEventListener("message", function (ev) {
+  var target = ev.data;
+  if (target.indexOf("http:") > -1 || target.indexOf("https:") > -1) { location.href = target; }
+});
+</script>""",
+    "/webmsg-json": """<script>
+addEventListener("message", function (ev) {
+  var frame = document.createElement("iframe"), msg;
+  document.body.appendChild(frame);
+  try { msg = JSON.parse(ev.data); } catch (x) { return; }
+  if (msg.action === "open-video") { frame.src = msg.link; }
+  else if (msg.action === "resize") { frame.height = msg.size; }
+});
+</script>""",
+    "/redirect": """<a id="back" href="#" onclick="var m = /next=(https?:\\/\\/.+)/.exec(location); location.href = m ? m[1] : '/'; return false;">Back</a>""",
+    "/cookie": """<script>document.cookie = "lastViewed=" + location.href + "; path=/";</script>""",
+    "/name": """<div id="o"></div><script>document.getElementById("o").innerHTML = "Hi " + window.name;</script>""",
+    "/pp": """<script>""" + PARSE_QUERY + """
+var cfg = {};
+new URLSearchParams(location.search).forEach(function (v, k) { deep(cfg, k, v); });
+var opts = {};
+if (opts.loaderUrl) { var s = document.createElement("script"); s.src = opts.loaderUrl; document.body.appendChild(s); }
+</script>""",
+    "/pp-sanitized": """<script>""" + PARSE_QUERY + """
+function clean(k) { return k.replace("__proto__", "").replace("constructor", "").replace("prototype", ""); }
+var cfg = {};
+new URLSearchParams(location.search).forEach(function (v, k) { deep(cfg, clean(k), v); });
+var settings = {};
+if (settings.counterStart) { eval("var counter = " + settings.counterStart + ";"); }
+</script>""",
+    "/pp-api": """<script>""" + PARSE_QUERY + """
+var cfg = {};
+new URLSearchParams(location.search).forEach(function (v, k) { deep(cfg, k, v); });
+var feed = {};
+Object.defineProperty(feed, "endpointUrl", { configurable: false, writable: false });
+if (feed.endpointUrl) { var s = document.createElement("script"); s.src = feed.endpointUrl; document.body.appendChild(s); }
+</script>""",
+    "/pp-hash": """<script>""" + PARSE_QUERY + """
+var state = {};
+location.hash.slice(1).split("&").forEach(function (pair) {
+  var i = pair.indexOf("=");
+  if (i > 0) deep(state, decodeURIComponent(pair.slice(0, i)), decodeURIComponent(pair.slice(i + 1)));
+});
+var tracker = {};
+if (tracker.onDone) { setTimeout(tracker.onDone, 10); }
+</script>""",
+    "/safe": """<div id="out"></div><script>
+var term = new URLSearchParams(location.search).get("search");
+if (term) document.getElementById("out").textContent = term;
+</script>""",
+    "/escaped": """<div id="out"></div><script>
+var term = new URLSearchParams(location.search).get("search") || "";
+document.getElementById("out").innerHTML = term.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+</script>""",
+    "/clobber": """<script>var appConfig = window.appConfig || { avatar: "/a.png" };</script>""",
+}
+
+
+class _H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        body = PAGES.get(path)
+        if body is None:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        data = f"<!doctype html><html><body>{body}</body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def start() -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv

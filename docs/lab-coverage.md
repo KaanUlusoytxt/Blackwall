@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **241** · 🟡 solvable with a workaround: **37** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **251** · 🟡 solvable with a workaround: **27** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -23,11 +23,12 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G6 | **Closed (Faz 13):** built-in payload lists in Intruder and Race (XSS tags, event handlers, delimiters, upload extensions, traversal sequences, JWT secrets). | 0 | 13 ✓ |
 | G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
 | G8 | **Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist). | 0 | 13 ✓ |
-| G9 | No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype pollution gadgets); browser devtools instead. | 12 | 15 |
+| G9 | **Closed (Faz 15):** Tools → DOM scanner drives a headless Chromium: canaries in URL parameters, the fragment, `window.name`, web messages (built from the page's listeners) and prototype pollution sources (with sanitizer bypasses and a gadget scan); every sink hit is confirmed with a payload that must run. | 0 | 15 ✓ |
 | G10 | **Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor. | 0 | 13 ✓ |
 | G11 | **Closed (Faz 13):** WebSocket Repeater opens new connections with an edited handshake (X-Forwarded-For, Origin, Cookie) and sends text/binary messages; injection into live proxied connections stays in the WebSocket tab. | 0 | 13 ✓ |
 | G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
 | G13 | **Closed (Faz 13):** Decoder and Intruder processing have every-character entities (`&#NN;`, `&#xHH;`), `\uXXXX` / `\xHH` escapes and their decoding, every-byte URL encoding. | 0 | 13 ✓ |
+| G14 | DOM clobbering: the DOM scanner lists the clobberable globals (`window.x || …`), but the clobbering markup is written by hand. | 2 | — |
 | EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 8 | — |
 
 ## By topic
@@ -38,7 +39,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [cross-site-scripting](#cross-site-scripting) | 30 | 30 | 0 | 0 | 0 |
 | [csrf](#csrf) | 11 | 0 | 11 | 0 | 0 |
 | [clickjacking](#clickjacking) | 5 | 0 | 5 | 0 | 0 |
-| [dom-based](#dom-based) | 7 | 0 | 7 | 0 | 0 |
+| [dom-based](#dom-based) | 7 | 5 | 2 | 0 | 0 |
 | [cors](#cors) | 3 | 3 | 0 | 0 | 0 |
 | [xxe](#xxe) | 9 | 9 | 0 | 0 | 0 |
 | [ssrf](#ssrf) | 7 | 7 | 0 | 0 | 0 |
@@ -58,7 +59,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [file-upload](#file-upload) | 7 | 7 | 0 | 0 | 0 |
 | [jwt](#jwt) | 8 | 8 | 0 | 0 | 0 |
 | [essential-skills](#essential-skills) | 2 | 2 | 0 | 0 | 0 |
-| [prototype-pollution](#prototype-pollution) | 10 | 5 | 5 | 0 | 0 |
+| [prototype-pollution](#prototype-pollution) | 10 | 10 | 0 | 0 | 0 |
 | [graphql](#graphql) | 5 | 5 | 0 | 0 | 0 |
 | [race-conditions](#race-conditions) | 6 | 6 | 0 | 0 | 0 |
 | [nosql-injection](#nosql-injection) | 4 | 4 | 0 | 0 | 0 |
@@ -96,17 +97,17 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|---|---|
 | Apprentice | Reflected XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Stored XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  |
-| Apprentice | DOM XSS in document.write sink using source location.search | ✅ | Browser, DOM XSS monitor |  |  |
-| Apprentice | DOM XSS in innerHTML sink using source location.search | ✅ | Browser, DOM XSS monitor |  |  |
-| Apprentice | DOM XSS in jQuery anchor href attribute sink using location.search source | ✅ | Browser, DOM XSS monitor |  |  |
-| Apprentice | DOM XSS in jQuery selector sink using a hashchange event | ✅ | Browser, DOM XSS monitor |  |  |
+| Apprentice | DOM XSS in document.write sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Apprentice | DOM XSS in innerHTML sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Apprentice | DOM XSS in jQuery anchor href attribute sink using location.search source | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Apprentice | DOM XSS in jQuery selector sink using a hashchange event | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Apprentice | Reflected XSS into attribute with angle brackets HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Stored XSS into anchor href attribute with double quotes HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Reflected XSS into a JavaScript string with angle brackets HTML encoded | ✅ | Repeater, exploit server |  |  |
-| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | Browser, DOM XSS monitor |  |  |
-| Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | Browser, DOM XSS monitor |  |  |
-| Practitioner | Reflected DOM XSS | ✅ | Browser, DOM XSS monitor |  |  |
-| Practitioner | Stored DOM XSS | ✅ | Browser, DOM XSS monitor |  |  |
+| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Practitioner | Reflected DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Practitioner | Stored DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Reflected XSS into HTML context with most tags and attributes blocked | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
 | Practitioner | Reflected XSS into HTML context with all tags blocked except custom ones | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
 | Practitioner | Reflected XSS with some SVG markup allowed | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
@@ -155,13 +156,13 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | DOM XSS using web messages | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Practitioner | DOM XSS using web messages and a JavaScript URL | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Practitioner | DOM XSS using web messages and JSON.parse | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Practitioner | DOM-based open redirection | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Practitioner | DOM-based cookie manipulation | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
-| Expert | Clobbering DOM attributes to bypass HTML filters | 🟡 | Browser, DOM XSS monitor, exploit server | G9 |  |
+| Practitioner | DOM XSS using web messages | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Practitioner | DOM XSS using web messages and a JavaScript URL | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Practitioner | DOM XSS using web messages and JSON.parse | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Practitioner | DOM-based open redirection | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Practitioner | DOM-based cookie manipulation | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  |
+| Expert | Clobbering DOM attributes to bypass HTML filters | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  |
 
 ### cors
 
@@ -421,11 +422,11 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Client-side prototype pollution via browser APIs | 🟡 | Browser devtools | G9 |  |
-| Practitioner | DOM XSS via client-side prototype pollution | 🟡 | Browser devtools | G9 |  |
-| Practitioner | DOM XSS via an alternative prototype pollution vector | 🟡 | Browser devtools | G9 |  |
-| Practitioner | Client-side prototype pollution via flawed sanitization | 🟡 | Browser devtools | G9 |  |
-| Practitioner | Client-side prototype pollution in third-party libraries | 🟡 | Browser devtools | G9 |  |
+| Practitioner | Client-side prototype pollution via browser APIs | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
+| Practitioner | DOM XSS via client-side prototype pollution | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
+| Practitioner | DOM XSS via an alternative prototype pollution vector | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
+| Practitioner | Client-side prototype pollution via flawed sanitization | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
+| Practitioner | Client-side prototype pollution in third-party libraries | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
 | Practitioner | Privilege escalation via server-side prototype pollution | ✅ | Repeater, OAST |  |  |
 | Practitioner | Detecting server-side prototype pollution without polluted property reflection | ✅ | Repeater, OAST |  |  |
 | Practitioner | Bypassing flawed input filters for server-side prototype pollution | ✅ | Repeater, OAST |  |  |

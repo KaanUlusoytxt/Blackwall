@@ -40,6 +40,11 @@ _SERVICE_HOSTS = (
 )
 
 
+# Canary hosts of the DOM scanner (``domscan``): a navigation or script load to one of
+# them is the evidence, so they never reach the proxy and never resolve.
+CANARY_DOMAIN = "bw-canary.invalid"
+
+
 _DISABLED_FEATURES = (
     "AutofillServerCommunication", "PasswordLeakDetection", "OptimizationHints",
     "OptimizationGuideModelDownloading", "OptimizationHintsFetching", "Translate", "MediaRouter",
@@ -78,9 +83,13 @@ class Browser:
             # browser's own Google service endpoints, sent to a closed port (they never
             # leave the machine even if a flag above stops working).
             # They bypass the proxy and their names cannot be resolved, so they fail locally.
+            unresolved = _SERVICE_HOSTS + (f"*.{CANARY_DOMAIN}",)
             args[1:1] = [f"--proxy-server={proxy}",
-                         "--proxy-bypass-list=" + ";".join(("<-loopback>",) + _SERVICE_HOSTS),
-                         "--host-resolver-rules=" + ", ".join(f"MAP {h} ~NOTFOUND" for h in _SERVICE_HOSTS)]
+                         "--proxy-bypass-list=" + ";".join(("<-loopback>",) + unresolved),
+                         "--host-resolver-rules=" + ", ".join(f"MAP {h} ~NOTFOUND" for h in unresolved)]
+        else:
+            args[1:1] = ["--host-resolver-rules=" + ", ".join(
+                f"MAP {h} ~NOTFOUND" for h in _SERVICE_HOSTS + (f"*.{CANARY_DOMAIN}",))]
         # Chromium refuses to run as root with its sandbox; some CI machines cannot
         # create the sandbox either (BLACKWALL_CHROME_NO_SANDBOX=1). Otherwise it stays on.
         if os.geteuid() == 0 or os.environ.get("BLACKWALL_CHROME_NO_SANDBOX") == "1":

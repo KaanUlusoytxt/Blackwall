@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, jscrawl, mcpclient, netcfg, plugins, project, rawrequest, wsclient
+from blackwall import dommon, domscan, jscrawl, mcpclient, netcfg, plugins, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -1462,6 +1462,51 @@ def api_tool_cancel(job_id: str):
     if job["state"] == "running":
         job["state"] = "cancelled"
     return {"state": job["state"]}
+
+
+# -- DOM scanner (DOM Invader-like, headless Chromium through the proxy)
+DOMSCAN_CHECKS = ("url", "messages", "proto", "clobbering")
+
+
+class DomScanIn(BaseModel):
+    urls: list[str] = Field(default_factory=list)
+    checks: list[str] = Field(default_factory=lambda: list(DOMSCAN_CHECKS))
+    timeout: float = 15.0
+
+
+@app.post("/api/tools/domscan")
+async def api_domscan(body: DomScanIn):
+    bad = [c for c in body.checks if c not in DOMSCAN_CHECKS]
+    if bad:
+        raise HTTPException(400, f"Bilinmeyen kontrol: {', '.join(bad)}")
+    urls = [u.strip() for u in body.urls if u.strip()][:20]
+    if not urls:
+        raise HTTPException(400, "Taranacak URL yok")
+    cfg = config.load()
+    if not config.scope_defined(cfg):
+        raise HTTPException(400, "DOM taraması kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.")
+    for u in urls:
+        if not u.startswith(("http://", "https://")):
+            raise HTTPException(400, f"http(s) URL olmalı: {u[:100]}")
+        host = httpx.URL(u).host
+        if not config.host_in_strict_scope(host, cfg):
+            raise HTTPException(403, f"Kapsam dışı host: {host}")
+    port = int(os.environ.get("PROXY_PORT", "8080"))
+    if not _proxy_listening(port):
+        raise HTTPException(409, f"The DOM scan runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+    if not browser.find_browser():
+        raise HTTPException(404, "No Chromium/Chrome found on the system (install chromium or google-chrome).")
+    job = _new_tool_job("domscan", urls=urls, checks=body.checks, timeout=max(3.0, min(body.timeout, 60.0)),
+                        total=len(urls), current="", loads=0)
+    asyncio.create_task(_run_domscan(job, f"http://127.0.0.1:{port}"))
+    return {"job_id": job["id"]}
+
+
+async def _run_domscan(job: dict, proxy: str) -> None:
+    try:
+        await asyncio.to_thread(domscan.run, job, proxy)
+    except Exception as exc:  # noqa: BLE001
+        job["state"], job["error"] = "error", f"{type(exc).__name__}: {exc}"
 
 
 # -- Sequencer

@@ -13,48 +13,10 @@ from pathlib import Path
 import pytest
 
 from blackwall import browser, jscrawl
+from conftest import _free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 pytestmark = pytest.mark.skipif(browser.find_browser() is None, reason="no Chromium/Chrome on this machine")
-
-
-def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
-
-
-@pytest.fixture(scope="module")
-def proxy(tmp_path_factory):
-    """mitmdump with Blackwall's addon, writing to the test DB."""
-    port = _free_port()
-    confdir = tmp_path_factory.mktemp("mitm")
-    mitmdump = Path(sys.executable).with_name("mitmdump")
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
-    proc = subprocess.Popen([str(mitmdump), "-q", "-s", str(ROOT / "blackwall" / "addon.py"),
-                             "--listen-host", "127.0.0.1", "--listen-port", str(port),
-                             "--set", f"confdir={confdir}"], cwd=ROOT, env=env,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-            break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        proc.kill()
-        pytest.skip("mitmdump did not start")
-    old = os.environ.get("PROXY_PORT")
-    os.environ["PROXY_PORT"] = str(port)
-    yield port
-    proc.terminate()
-    proc.wait(timeout=10)
-    if old is None:
-        os.environ.pop("PROXY_PORT", None)
-    else:
-        os.environ["PROXY_PORT"] = old
 
 
 PAGES = {

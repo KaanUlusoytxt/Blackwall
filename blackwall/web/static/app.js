@@ -2946,6 +2946,34 @@ $("#pm-start").onclick = async () => {
 };
 $("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
 
+// DOM scanner
+$("#ds-start").onclick = async () => {
+  let urls = $("#ds-urls").value.split("\n").map((x) => x.trim()).filter(Boolean);
+  if (!urls.length && current && current.url) urls = [current.url];
+  if (!urls.length) { $("#ds-state").textContent = t("js.selectFlowFirst"); return; }
+  const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value);
+  const { ok, data } = await ssJson("/api/tools/domscan", "POST", { urls, checks });
+  if (!ok) { $("#ds-state").textContent = "⚠ " + (data.detail || ""); return; }
+  tl.dsJob = data.job_id;
+  $("#ds-start").disabled = true; $("#ds-cancel").disabled = false; $("#ds-detail").hidden = true;
+  tlPollJob("ds", data.job_id, (j) => {
+    $("#ds-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
+      (j.current ? " · " + j.current : "") + (j.error ? " · ⚠ " + j.error : "");
+    const tb = $("#ds-found");
+    tb.innerHTML = "";
+    for (const f of j.found) {
+      const tr = el("tr", { class: f.type === "dom-xss" ? "sev-high" : "" },
+        el("td", { text: f.name }), el("td", { text: f.source }), el("td", { text: f.sink }),
+        el("td", { text: f.confidence }), el("td", { text: f.url }));
+      tr.onclick = () => { $("#ds-detail").hidden = false; $("#ds-detail").textContent = (f.payload ? "payload: " + f.payload + "\n" : "") + f.evidence; };
+      tb.appendChild(tr);
+    }
+    if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+    if (j.state !== "running") { $("#ds-start").disabled = false; $("#ds-cancel").disabled = true; issLoad(); }
+  });
+};
+$("#ds-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
+
 // Authorization tester
 function azCell(x) {
   if (!x) return el("td", { text: "—" });

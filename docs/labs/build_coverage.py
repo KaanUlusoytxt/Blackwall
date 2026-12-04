@@ -36,8 +36,9 @@ GAPS = OrderedDict([
             "delimiters, upload extensions, traversal sequences, JWT secrets).", "13 ✓")),
     ("G7", ("No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server.", "16")),
     ("G8", ("**Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist).", "13 ✓")),
-    ("G9", ("No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype "
-            "pollution gadgets); browser devtools instead.", "15")),
+    ("G9", ("**Closed (Faz 15):** Tools → DOM scanner drives a headless Chromium: canaries in URL parameters, "
+            "the fragment, `window.name`, web messages (built from the page's listeners) and prototype pollution "
+            "sources (with sanitizer bypasses and a gadget scan); every sink hit is confirmed with a payload that must run.", "15 ✓")),
     ("G10", ("**Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); "
              "binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor.", "13 ✓")),
     ("G11", ("**Closed (Faz 13):** WebSocket Repeater opens new connections with an edited handshake "
@@ -48,6 +49,8 @@ GAPS = OrderedDict([
              "prompts) and turns each into a Repeater request.", "13 ✓")),
     ("G13", ("**Closed (Faz 13):** Decoder and Intruder processing have every-character entities "
              "(`&#NN;`, `&#xHH;`), `\\uXXXX` / `\\xHH` escapes and their decoding, every-byte URL encoding.", "13 ✓")),
+    ("G14", ("DOM clobbering: the DOM scanner lists the clobberable globals (`window.x || …`), but the "
+             "clobbering markup is written by hand.", "—")),
     ("EXT", ("Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper).", "—")),
 ])
 
@@ -83,11 +86,12 @@ RULES = [
      OK, "Repeater, Intruder (verbatim request-target since Faz 11)", []),
     # --- whole topics --------------------------------------------------------
     ("sql-injection", None, OK, "Repeater, Intruder, OAST (Collaborator)", []),
-    ("cross-site-scripting/dom-based", None, OK, "Browser, DOM XSS monitor", []),
+    ("cross-site-scripting/dom-based", None, OK, "DOM scanner, DOM XSS monitor, browser", []),
     ("cross-site-scripting", None, OK, "Repeater, exploit server", []),
     ("csrf", None, WORK, "Repeater, exploit server", ["G7"]),
     ("clickjacking", None, WORK, "Exploit server", ["G7"]),
-    ("dom-based", None, WORK, "Browser, DOM XSS monitor, exploit server", ["G9"]),
+    ("dom-based", r"(?i)clobber", WORK, "DOM scanner (clobbering candidates), Repeater, exploit server", ["G14"]),
+    ("dom-based", None, OK, "DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server", []),
     ("cors", None, OK, "Repeater, exploit server", []),
     ("xxe", None, OK, "Repeater, OAST, exploit server", []),
     ("ssrf", None, OK, "Repeater, Intruder, OAST", []),
@@ -105,7 +109,7 @@ RULES = [
     ("oauth", None, OK, "Proxy, Repeater, exploit server", []),
     ("file-upload", None, OK, "Repeater (multipart)", []),
     ("jwt", None, OK, "JWT tab", []),
-    ("prototype-pollution/client-side", None, WORK, "Browser devtools", ["G9"]),
+    ("prototype-pollution/client-side", None, OK, "DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server", []),
     ("prototype-pollution", None, OK, "Repeater, OAST", []),
     ("graphql", None, OK, "Repeater, Intruder", []),
     ("race-conditions", None, OK, "Race (request groups)", []),
