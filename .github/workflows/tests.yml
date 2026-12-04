@@ -20,4 +20,7 @@ jobs:
           grep -v '^pywebview' requirements.txt > /tmp/req.txt
           pip install -r /tmp/req.txt "pytest>=8"
       - name: Test
+        env:
+          # The runner cannot create Chrome's sandbox (unprivileged user namespaces are restricted).
+          BLACKWALL_CHROME_NO_SANDBOX: "1"
         run: python -m pytest -q tests

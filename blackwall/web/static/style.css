@@ -519,3 +519,5 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 #wsr-url { flex: 1; font-family: var(--mono); font-size: 12px; }
 #wsr-headers, #wsr-body { width: 100%; resize: vertical; background: #000; font-family: var(--mono); }
 #wsr-messages { max-height: 30vh; }
+#cr-login-url { flex: 1; min-width: 180px; }
+.ss-narrow-wide { width: 130px; }

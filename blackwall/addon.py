@@ -28,6 +28,10 @@ from blackwall import config, db, dommon, intercept, matchreplace, netcfg, plugi
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
+# Blackwall's own browser (JS crawler) marks its requests with this header so they are
+# stored under their tool's name; the header is removed before the request goes out.
+SOURCE_HEADER = "x-blackwall-source"
+TOOL_SOURCES = {"crawler-js"}
 
 
 class BlackwallAddon:
@@ -53,6 +57,9 @@ class BlackwallAddon:
     # -- HTTP ---------------------------------------------------------------
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
+        tag = flow.request.headers.pop(SOURCE_HEADER, None)
+        if tag in TOOL_SOURCES:
+            flow.metadata["bw_source"] = tag
         if flow.request.host == dommon.REPORT_HOST:
             # DOM monitor reports (sendBeacon from injected pages): answered here, never forwarded.
             flow.metadata["bw_nostore"] = True
@@ -145,7 +152,7 @@ class BlackwallAddon:
         try:
             db.insert_flow(
                 self.conn,
-                source="blocked" if blocked else "proxy",
+                source="blocked" if blocked else flow.metadata.get("bw_source", "proxy"),
                 method=req.method,
                 scheme=req.scheme,
                 host=req.host,

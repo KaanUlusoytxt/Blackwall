@@ -137,9 +137,20 @@
                 <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="cr-delay" class="ss-narrow" type="text" value="0" />
               </div>
               <div class="ss-row">
-                <span class="hint" data-i18n="tg.exclude">hariç (regex)</span><input id="cr-exclude" type="text" />
+                <span class="hint" data-i18n="tg.exclude">hariç (regex)</span><input id="cr-exclude" type="text" value="(?i)log-?out|sign-?out|logoff|delete|remove|destroy" />
                 <label class="inline"><input type="checkbox" id="cr-res" /> <span data-i18n="tg.resources">kaynakları da çek (css/img)</span></label>
                 <label class="inline"><input type="checkbox" id="cr-forms" /> <span data-i18n="tg.getForms">GET formlarını gönder</span></label>
+              </div>
+              <div class="ss-row">
+                <label class="inline" data-i18n-title="tg.jsTitle" title="Headless Chromium sayfaları JavaScript'iyle çalıştırır; trafik Blackwall proxy'sinden geçer ve History'ye crawler-js olarak düşer. SPA rotaları, JS'in eklediği linkler ve düğmeler de bulunur."><input type="checkbox" id="cr-js" /> <span data-i18n="tg.js">tarayıcıyla (JavaScript çalıştır)</span></label>
+                <label class="inline cr-js-opt"><input type="checkbox" id="cr-click" checked /> <span data-i18n="tg.click">düğmelere tıkla</span></label>
+                <label class="inline cr-js-opt"><input type="checkbox" id="cr-post" /> <span data-i18n="tg.postForms">POST formlarını da gönder</span></label>
+              </div>
+              <div class="ss-row cr-js-opt">
+                <span class="hint" data-i18n="tg.login">giriş</span>
+                <input id="cr-login-url" type="text" data-i18n-ph="tg.loginUrlPh" placeholder="giriş sayfası (boşsa başlangıç)" />
+                <input id="cr-user" type="text" class="ss-narrow-wide" data-i18n-ph="tg.userPh" placeholder="kullanıcı" autocomplete="off" />
+                <input id="cr-pass" type="password" class="ss-narrow-wide" data-i18n-ph="tg.passPh" placeholder="parola" autocomplete="new-password" />
                 <button id="cr-start" data-i18n="tg.start">Başlat</button>
                 <button id="cr-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
                 <span id="cr-state" class="hint"></span>

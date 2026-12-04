@@ -1,0 +1,220 @@
+"""A small Chrome DevTools Protocol client over ``--remote-debugging-pipe``.
+
+The browser is the system Chromium/Chrome (``browser.find_browser``), started
+headless with a throwaway profile and Blackwall's proxy, so everything it loads
+lands in History and goes through scope, global headers and Match & Replace —
+like Burp's browser-powered crawl. The pipe transport opens no debugging port
+(nothing else on the machine can attach to it).
+
+Protocol: JSON messages separated by a NUL byte; the browser reads fd 3 and
+writes fd 4.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Optional
+
+from blackwall import browser
+
+
+class CDPError(Exception):
+    pass
+
+
+# Hosts the browser itself talks to (sign-in, autofill, leak check, updates, …).
+_SERVICE_HOSTS = (
+    "accounts.google.com", "www.google.com", "clients1.google.com", "clients2.google.com",
+    "clients3.google.com", "clients4.google.com", "clients5.google.com", "clients6.google.com",
+    "clientservices.googleapis.com", "content-autofill.googleapis.com", "passwordsleakcheck-pa.googleapis.com",
+    "optimizationguide-pa.googleapis.com", "safebrowsing.googleapis.com", "update.googleapis.com",
+    "www.googleapis.com", "android.clients.google.com", "redirector.gvt1.com", "edgedl.me.gvt1.com",
+)
+
+
+_DISABLED_FEATURES = (
+    "AutofillServerCommunication", "PasswordLeakDetection", "OptimizationHints",
+    "OptimizationGuideModelDownloading", "OptimizationHintsFetching", "Translate", "MediaRouter",
+    "InterestFeedContentSuggestions", "SafeBrowsingEnhancedProtection", "NetworkTimeServiceQuerying",
+    "CertificateTransparencyComponentUpdater", "AccountConsistency", "DiceWebSigninInterception",
+    "SigninInterceptBubble", "PrivacySandboxSettings4", "HttpsUpgrades", "LensOverlay",
+    "GlobalMediaControls", "DialMediaRouteProvider", "SegmentationPlatform",
+)
+
+
+class Browser:
+    def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
+                 extra_args: Optional[list[str]] = None, timeout: float = 20.0) -> None:
+        self.binary = binary or browser.find_browser()
+        if not self.binary:
+            raise CDPError("No Chromium/Chrome found on the system (install chromium or google-chrome).")
+        self.timeout = timeout
+        self.profile = tempfile.mkdtemp(prefix="blackwall-crawl-")
+        args = [
+            self.binary, "--headless=new", "--remote-debugging-pipe",
+            f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check",
+            "--disable-gpu", "--disable-extensions", "--disable-background-networking",
+            "--disable-component-update", "--disable-sync", "--metrics-recording-only",
+            "--mute-audio", "--ignore-certificate-errors", "--window-size=1280,900",
+            # No traffic of the browser's own (Google services): it would leave the
+            # machine and clutter History during a test.
+            "--disable-client-side-phishing-detection", "--disable-domain-reliability",
+            "--disable-default-apps", "--disable-breakpad", "--no-pings", "--no-service-autorun",
+            "--password-store=basic", "--use-mock-keychain", "--disable-search-engine-choice-screen",
+            "--allow-browser-signin=false",
+            "--disable-features=" + ",".join(_DISABLED_FEATURES),
+            "about:blank",
+        ]
+        if proxy:
+            # Everything, localhost included, goes through Blackwall's proxy — except the
+            # browser's own Google service endpoints, sent to a closed port (they never
+            # leave the machine even if a flag above stops working).
+            # They bypass the proxy and their names cannot be resolved, so they fail locally.
+            args[1:1] = [f"--proxy-server={proxy}",
+                         "--proxy-bypass-list=" + ";".join(("<-loopback>",) + _SERVICE_HOSTS),
+                         "--host-resolver-rules=" + ", ".join(f"MAP {h} ~NOTFOUND" for h in _SERVICE_HOSTS)]
+        # Chromium refuses to run as root with its sandbox; some CI machines cannot
+        # create the sandbox either (BLACKWALL_CHROME_NO_SANDBOX=1). Otherwise it stays on.
+        if os.geteuid() == 0 or os.environ.get("BLACKWALL_CHROME_NO_SANDBOX") == "1":
+            args.insert(1, "--no-sandbox")
+        args[1:1] = extra_args or []
+        to_child_r, to_child_w = os.pipe()     # we write, browser reads on fd 3
+        from_child_r, from_child_w = os.pipe() # browser writes on fd 4, we read
+
+        def child_fds() -> None:
+            # Copy first: the pipes may already sit on fd 3/4 (dup2(3, 3) would keep
+            # close-on-exec), or crosswise. Then make 3 and 4 inheritable explicitly.
+            r, w = os.dup(to_child_r), os.dup(from_child_w)
+            os.dup2(r, 3)
+            os.dup2(w, 4)
+            os.set_inheritable(3, True)
+            os.set_inheritable(4, True)
+
+        # close_fds would close fds 3/4 after preexec_fn has set them; with it off, only
+        # fds 3/4 are inherited (Python's own fds are non-inheritable, PEP 446).
+        self.proc = subprocess.Popen(args, close_fds=False, preexec_fn=child_fds,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        os.close(to_child_r)
+        os.close(from_child_w)
+        self._w = os.fdopen(to_child_w, "wb", buffering=0)
+        self._r = os.fdopen(from_child_r, "rb", buffering=0)
+        self._next = 0
+        self._lock = threading.Lock()
+        self._pending: dict[int, dict] = {}
+        self._events: list[dict] = []
+        self._cond = threading.Condition()
+        self._closed = False
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    # -- transport ------------------------------------------------------------------
+    def _reader(self) -> None:
+        buf = b""
+        while True:
+            try:
+                chunk = self._r.read(65536)
+            except OSError:
+                chunk = b""
+            if not chunk:
+                with self._cond:
+                    self._closed = True
+                    self._cond.notify_all()
+                return
+            buf += chunk
+            while b"\0" in buf:
+                raw, buf = buf.split(b"\0", 1)
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                with self._cond:
+                    if "id" in msg:
+                        self._pending[msg["id"]] = msg
+                    else:
+                        self._events.append(msg)
+                        del self._events[:-5000]
+                    self._cond.notify_all()
+
+    def call(self, method: str, params: Optional[dict] = None, session: Optional[str] = None,
+             timeout: Optional[float] = None) -> dict:
+        with self._lock:
+            self._next += 1
+            mid = self._next
+            msg: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
+            if session:
+                msg["sessionId"] = session
+            self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
+        deadline = time.monotonic() + (timeout or self.timeout)
+        with self._cond:
+            while mid not in self._pending:
+                if self._closed:
+                    raise CDPError(f"browser exited during {method}")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise CDPError(f"timeout waiting for {method}")
+                self._cond.wait(left)
+            res = self._pending.pop(mid)
+        if "error" in res:
+            raise CDPError(f"{method}: {res['error'].get('message')}")
+        return res.get("result", {})
+
+    def events_since(self, mark: int, session: Optional[str] = None) -> tuple[list[dict], int]:
+        """Events received after position ``mark`` (optionally for one session)."""
+        with self._cond:
+            evs = self._events[mark:]
+            new_mark = len(self._events)
+        if session:
+            evs = [e for e in evs if e.get("sessionId") == session]
+        return evs, new_mark
+
+    def mark(self) -> int:
+        with self._cond:
+            return len(self._events)
+
+    def wait_event(self, method: str, session: Optional[str], mark: int, timeout: float) -> Optional[dict]:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                for e in self._events[mark:]:
+                    if e.get("method") == method and (session is None or e.get("sessionId") == session):
+                        return e
+                left = deadline - time.monotonic()
+                if left <= 0 or self._closed:
+                    return None
+                self._cond.wait(left)
+
+    # -- pages ---------------------------------------------------------------------
+    def new_page(self) -> str:
+        """Open a tab and return its CDP session id (Page/Runtime/Network enabled)."""
+        target = self.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        session = self.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        for domain in ("Page", "Runtime", "Network"):
+            self.call(f"{domain}.enable", {}, session)
+        return session
+
+    def close(self) -> None:
+        try:
+            self.call("Browser.close", {}, timeout=3)
+        except CDPError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        for f in (self._w, self._r):
+            try:
+                f.close()
+            except OSError:
+                pass
+        shutil.rmtree(self.profile, ignore_errors=True)
+
+    def __enter__(self) -> "Browser":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

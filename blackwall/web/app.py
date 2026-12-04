@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, mcpclient, netcfg, plugins, project, rawrequest, wsclient
+from blackwall import dommon, jscrawl, mcpclient, netcfg, plugins, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -895,6 +895,14 @@ class CrawlIn(BaseModel):
     exclude: str = target.DEFAULT_EXCLUDE
     fetch_resources: bool = False
     submit_get_forms: bool = False
+    # Browser-powered crawl (headless Chromium through Blackwall's proxy).
+    js: bool = False
+    submit_post_forms: bool = False
+    click: bool = True
+    max_clicks: int = 15
+    login_url: Optional[str] = None
+    username: str = ""
+    password: str = ""
 
 
 class DiscoverIn(BaseModel):
@@ -946,6 +954,8 @@ async def api_crawl(c: CrawlIn):
             re.compile(c.exclude)
         except re.error as exc:
             raise HTTPException(400, f"Geçersiz regex: {exc}")
+    if c.js:
+        return _start_js_crawl(c, u)
     job_id = _new_job(
         "crawl", start_url=str(u), max_pages=max(1, min(c.max_pages, 5000)),
         max_depth=max(0, min(c.max_depth, 20)), concurrency=max(1, min(c.concurrency, 20)),
@@ -955,6 +965,34 @@ async def api_crawl(c: CrawlIn):
     job = TARGET_JOBS[job_id]
     asyncio.create_task(_run_target_job(job, target.crawl(job)))
     return {"job_id": job_id}
+
+
+def _proxy_listening(port: int) -> bool:
+    import socket as _socket
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def _start_js_crawl(c: "CrawlIn", u: httpx.URL) -> dict:
+    port = int(os.environ.get("PROXY_PORT", "8080"))
+    if not _proxy_listening(port):
+        raise HTTPException(409, f"The browser crawl runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+    if not browser.find_browser():
+        raise HTTPException(404, "No Chromium/Chrome found on the system (install chromium or google-chrome).")
+    if c.login_url:
+        _require_scope(_target_url(c.login_url).host)
+    job_id = _new_job(
+        "crawl", engine="browser", start_url=str(u), max_pages=max(1, min(c.max_pages, 2000)),
+        max_depth=max(0, min(c.max_depth, 20)), delay_ms=max(0, c.delay_ms), timeout=max(3.0, min(c.timeout, 60.0)),
+        exclude=c.exclude, submit_post_forms=c.submit_post_forms, click=c.click,
+        max_clicks=max(0, min(c.max_clicks, 50)), login_url=c.login_url or None,
+        username=c.username, _password=c.password, pages=[], queued=0, skipped=0, log=[])
+    job = TARGET_JOBS[job_id]
+    asyncio.create_task(_run_target_job(job, asyncio.to_thread(jscrawl.crawl, job, f"http://127.0.0.1:{port}")))
+    return {"job_id": job_id, "engine": "browser"}
 
 
 @app.post("/api/target/discover")

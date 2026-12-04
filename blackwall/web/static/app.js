@@ -2597,7 +2597,8 @@ async function tgPoll() {
     const { ok, data } = await ssJson("/api/target/job/" + tg.crawlJob);
     if (ok) {
       $("#cr-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.max_pages} · ${t("tg.queued")}: ${data.queued}` +
-        (data.skipped ? ` · ${t("tg.skipped")}: ${data.skipped}` : "") + (data.error ? " · ⚠ " + data.error : "");
+        (data.skipped ? ` · ${t("tg.skipped")}: ${data.skipped}` : "") + (data.error ? " · ⚠ " + data.error : "") +
+        (data.log && data.log.length ? " · " + data.log[data.log.length - 1] : "");
       running = running || data.state === "running";
       $("#cr-start").disabled = data.state === "running";
       $("#cr-cancel").disabled = data.state !== "running";
@@ -2630,6 +2631,8 @@ $("#cr-start").onclick = async () => {
     start_url: $("#cr-url").value.trim(), max_pages: tgNum("#cr-max", 200), max_depth: tgNum("#cr-depth", 5),
     concurrency: tgNum("#cr-conc", 4), delay_ms: tgNum("#cr-delay", 0), exclude: $("#cr-exclude").value,
     fetch_resources: $("#cr-res").checked, submit_get_forms: $("#cr-forms").checked,
+    js: $("#cr-js").checked, click: $("#cr-click").checked, submit_post_forms: $("#cr-post").checked,
+    login_url: $("#cr-login-url").value.trim() || null, username: $("#cr-user").value, password: $("#cr-pass").value,
   });
   if (!ok) { $("#cr-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
   tg.crawlJob = data.job_id;
@@ -2646,6 +2649,11 @@ $("#ds-start").onclick = async () => {
   tgPoll();
 };
 $("#cr-cancel").onclick = () => tg.crawlJob && ssJson(`/api/target/job/${tg.crawlJob}/cancel`, "POST", {});
+function crJsToggle() {
+  document.querySelectorAll(".cr-js-opt").forEach((x) => { x.hidden = !$("#cr-js").checked; });
+}
+$("#cr-js").onchange = crJsToggle;
+crJsToggle();
 $("#ds-cancel").onclick = () => tg.discJob && ssJson(`/api/target/job/${tg.discJob}/cancel`, "POST", {});
 
 $("#fd-run").onclick = async () => {
@@ -2669,7 +2677,6 @@ async function tgInit() {
     for (const w of data.wordlists) sel.appendChild(el("option", { value: w, text: "wordlist: " + w }));
     sel.appendChild(el("option", { value: "", text: t("tg.onlyExtra") }));
   }
-  if (!$("#cr-exclude").value) $("#cr-exclude").value = "(?i)log-?out|sign-?out|logoff|delete|remove|destroy";
   tgLoadHosts();
 }
 document.querySelector('.tab[data-pane="target"]').addEventListener("click", tgInit);
