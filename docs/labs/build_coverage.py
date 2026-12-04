@@ -131,6 +131,15 @@ RULES = [
 # Labs solved end to end with Blackwall alone (title -> date). Filled in during Faz 17.
 SOLVED: dict[str, str] = {
     "CSRF vulnerability with no defenses": "2026-12-04",
+    "CSRF where token validation depends on request method": "2026-12-05",
+    "CSRF where token validation depends on token being present": "2026-12-05",
+    "CSRF where token is not tied to user session": "2026-12-05",
+    "CSRF where token is tied to non-session cookie": "2026-12-05",
+    "CSRF where token is duplicated in cookie": "2026-12-05",
+    "SameSite Lax bypass via method override": "2026-12-05",
+    "SameSite Strict bypass via client-side redirect": "2026-12-05",
+    "CSRF where Referer validation depends on header being present": "2026-12-05",
+    "CSRF with broken Referer validation": "2026-12-05",
 }
 
 
