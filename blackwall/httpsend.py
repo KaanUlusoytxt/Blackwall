@@ -193,6 +193,7 @@ def build_request(
             del req.headers[name]
     if changed:
         req.extensions["bw_plugins_changed"] = True   # lets callers record what was really sent
+    req.extensions["bw_tool"] = tool                  # the rate limit applies per tool kind
     return req, render_sent(req)
 
 
@@ -241,7 +242,12 @@ def _finish(resp: httpx.Response, chunks: list, note: Optional[str]) -> None:
 
 
 def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
-    """client.send that reads event streams up to the JSON-RPC response."""
+    """client.send that reads event streams up to the JSON-RPC response.
+
+    Automated tools wait for their host's rate-limit slot first; the wait is kept
+    in ``req.extensions["bw_rate_wait"]`` so response timings can leave it out."""
+    from blackwall import ratelimit
+    req.extensions["bw_rate_wait"] = ratelimit.wait_sync(req.url.host, req.extensions.get("bw_tool", "tool"))
     resp = client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):
@@ -264,6 +270,8 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
 
 async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
     """Async twin of send_sync."""
+    from blackwall import ratelimit
+    req.extensions["bw_rate_wait"] = await ratelimit.wait_async(req.url.host, req.extensions.get("bw_tool", "tool"))
     resp = await client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):

@@ -1037,6 +1037,20 @@ Content-Type: text/html; charset=utf-8</textarea>
         <label class="lbl" data-i18n="scope.excluded">Kapsam dışı (izinli listeye uysa da bloklanır; aynı söz dizimi, IP ağı da olur)</label>
         <textarea id="scope-excluded" rows="3" spellcheck="false" placeholder="admin.example.com&#10;*.corp.example.com"></textarea>
 
+        <label class="lbl" data-i18n="rl.title">Hız sınırı (host başına, otomatik araçların toplamı)</label>
+        <p class="hint" data-i18n="rl.hint">Intruder, tarayıcılar, crawler, keşif, Param Miner, yetki testi ve Sequencer aynı host'a toplamda bu hızı aşmaz. Repeater, Race, exploit server ve kendi gezinmen sınırlanmaz.</p>
+        <div class="ss-row">
+          <label class="inline"><input type="checkbox" id="rl-enabled" /> <span data-i18n="rl.enabled">açık</span></label>
+          <input id="rl-rps" class="ss-narrow" type="text" /> <span class="hint" data-i18n="rl.rps">istek/sn</span>
+          <span id="rl-suggest" class="hint"></span>
+        </div>
+        <div class="ss-row">
+          <div style="flex:1"><label class="lbl" data-i18n="rl.exempt">Sınırsız host'lar</label>
+            <textarea id="rl-exempt" rows="2" spellcheck="false"></textarea></div>
+          <div style="flex:1"><label class="lbl" data-i18n="rl.perHost">Host'a özel (her satır host hız)</label>
+            <textarea id="rl-perhost" rows="2" spellcheck="false" placeholder="api.example.com 2"></textarea></div>
+        </div>
+
         <details class="ss-sec">
           <summary data-i18n="scope.import">Program scope'unu içe al</summary>
           <p class="hint" data-i18n="scope.importHint">HackerOne'da programın Scope sayfasındaki CSV'yi, API JSON'unu ya da düz listeyi (her satır bir varlık; - ya da ! ile başlayan satır kapsam dışı) yapıştır. Gönderime uygun olmayan varlıklar kapsam dışına gider; mobil uygulama, kaynak kod gibi web dışı varlıklar atlanır.</p>

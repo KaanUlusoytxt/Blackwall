@@ -691,6 +691,11 @@ function applyScope(cfg) {
   $("#scope-enabled").checked = !!cfg.scope_enabled;
   $("#scope-hosts").value = (cfg.allowed_hosts || []).join("\n");
   $("#scope-excluded").value = (cfg.excluded_hosts || []).join("\n");
+  const rl = cfg.rate_limit || {};
+  $("#rl-enabled").checked = !!rl.enabled;
+  $("#rl-rps").value = rl.rps ?? "";
+  $("#rl-exempt").value = (rl.exempt_hosts || []).join("\n");
+  $("#rl-perhost").value = Object.entries(rl.per_host || {}).map(([h, r]) => `${h} ${r}`).join("\n");
   renderScopeHeaders(cfg.global_headers || []);
   $("#scope-active").textContent = JSON.stringify(cfg, null, 2);
 }
@@ -708,7 +713,17 @@ function collectScope() {
     enabled: row.querySelector(".scope-h-en").checked,
   })).filter((h) => h.name);
   const excluded = $("#scope-excluded").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-  return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, excluded_hosts: excluded, global_headers: headers };
+  const perHost = {};
+  for (const line of $("#rl-perhost").value.split("\n")) {
+    const [h, r] = line.trim().split(/\s+/);
+    if (h && r && !Number.isNaN(parseFloat(r))) perHost[h] = parseFloat(r);
+  }
+  const rps = parseFloat($("#rl-rps").value);
+  const rate_limit = { enabled: $("#rl-enabled").checked, exempt_hosts: $("#rl-exempt").value.split(/[\s,]+/).filter(Boolean),
+    per_host: perHost };
+  if (!Number.isNaN(rps)) rate_limit.rps = rps;
+  return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, excluded_hosts: excluded,
+    global_headers: headers, rate_limit };
 }
 
 async function saveScope() {
@@ -741,6 +756,12 @@ async function scopeImport(apply, replace) {
     ...data.skipped.map((x) => `  ${x.identifier}${x.type ? " [" + x.type + "]" : ""} — ${x.reason}`));
   if (data.instructions.length) lines.push("", t("scope.instructions"),
     ...data.instructions.map((x) => `  ${x.identifier}: ${x.instruction.replace(/\s+/g, " ")}`));
+  $("#rl-suggest").textContent = "";
+  if (data.suggested_rps) {
+    const use = el("button", { class: "mini", text: t("rl.use", { n: data.suggested_rps }) });
+    use.onclick = async () => { $("#rl-rps").value = data.suggested_rps; $("#rl-enabled").checked = true; await saveScope(); $("#rl-suggest").textContent = ""; };
+    $("#rl-suggest").append(t("rl.programSays", { n: data.suggested_rps }) + " ", use);
+  }
   $("#scope-import-out").hidden = false;
   $("#scope-import-out").textContent = lines.join("\n");
   if (apply && data.config) { applyScope(data.config); $("#scope-import-state").textContent = t("js.scopeSaved"); }

@@ -394,7 +394,7 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .ss-step textarea { width: 100%; background: #000; }
 .ss-step .ss-step-head { color: var(--fg-strong); font: 500 14px var(--serif); margin: 2px 0 4px; }
 #macro-name { width: 100%; background: #000; }
-#pane-intruder > *, #pane-session > *, #pane-target > *, #pane-tools > *, #pane-project > *, #pane-plugins > * { flex-shrink: 0; }
+#pane-intruder > *, #pane-session > *, #pane-target > *, #pane-tools > *, #pane-project > *, #pane-plugins > *, #pane-scope > * { flex-shrink: 0; }
 
 /* Comparer: changes in the red scale, no outside colours */
 .cmp-cols { display: flex; gap: 12px; min-height: 0; }

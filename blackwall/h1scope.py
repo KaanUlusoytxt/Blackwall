@@ -126,7 +126,26 @@ def parse(text: str) -> dict:
     # an excluded exact host under an allowed wildcard is the normal case; an
     # identical entry on both sides means "out of scope" wins.
     allowed = [a for a in allowed if a not in excluded]
-    return {"format": fmt, "allowed": allowed, "excluded": excluded, "skipped": skipped, "instructions": notes}
+    rates = [r for n in notes for r in [suggested_rps(n["instruction"])] if r]
+    return {"format": fmt, "allowed": allowed, "excluded": excluded, "skipped": skipped, "instructions": notes,
+            "suggested_rps": min(rates) if rates else None}
+
+
+_RATE_RE = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(?:requests?|reqs?|r)\s*(?:/|per|a|an|each)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes)\b"
+    r"|(\d+(?:[.,]\d+)?)\s*(rps|rpm)\b", re.I)
+
+
+def suggested_rps(text: str) -> float | None:
+    """The request rate a program note asks for (``5 requests per second``, ``300 req/min``, ``10 rps``)."""
+    best = None
+    for m in _RATE_RE.finditer(text or ""):
+        n = float((m.group(1) or m.group(3)).replace(",", "."))
+        unit = (m.group(2) or m.group(4)).lower()
+        rps = n / 60.0 if unit.startswith(("m", "rpm")) and unit != "rps" else n
+        if rps > 0 and (best is None or rps < best):
+            best = rps
+    return round(best, 3) if best else None
 
 
 def merge(cfg: dict, parsed: dict, replace: bool = False) -> dict:

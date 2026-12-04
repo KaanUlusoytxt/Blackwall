@@ -323,6 +323,7 @@ class ScopeConfig(BaseModel):
     allowed_hosts: object = None       # list[str] or a comma/space-separated string
     excluded_hosts: object = None      # same; wins over allowed_hosts
     global_headers: Optional[list] = None
+    rate_limit: Optional[dict] = None   # {enabled, rps, exempt_hosts, per_host}
 
 
 @app.get("/api/scope")
@@ -339,6 +340,8 @@ def api_scope_set(cfg: ScopeConfig):
         data["allowed_hosts"] = cfg.allowed_hosts
     if cfg.excluded_hosts is not None:
         data["excluded_hosts"] = cfg.excluded_hosts
+    if cfg.rate_limit is not None:
+        data["rate_limit"] = dict(data["rate_limit"], **cfg.rate_limit)
     if cfg.global_headers is not None:
         data["global_headers"] = cfg.global_headers
     return config.save(data)
@@ -1314,8 +1317,10 @@ async def _run_scan(job: dict, bases: list) -> None:
                 client, tool="scanner", method=cur["method"], url=url, headers=headers,
                 body=body_bytes or None, follow_redirects=False, verify_tls=job["verify_tls"])
             job["requests"] += 1
+            # leave the rate-limit wait out: time-based checks compare response times
+            took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
-                               time.perf_counter() - started, None, req, resp)
+                               took, None, req, resp)
         except config.OutOfScope as exc:
             job["blocked"] += 1
             if job["blocked"] <= 20:
@@ -1527,8 +1532,10 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str):
                 client, tool=tool, method=method, url=url, headers=headers, body=body_bytes or None,
                 follow_redirects=False, verify_tls=False)
             job["requests"] += 1
+            # leave the rate-limit wait out: time-based checks compare response times
+            took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
-                               time.perf_counter() - started, None, req, resp)
+                               took, None, req, resp)
         except Exception as exc:  # noqa: BLE001
             job["requests"] += 1
             return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
@@ -2486,7 +2493,7 @@ async def _run_intruder(job_id: str) -> None:
                     )
                     if notes:
                         result["session"] = notes
-                    dur = (time.perf_counter() - started) * 1000.0
+                    dur = (time.perf_counter() - started - _req.extensions.get("bw_rate_wait", 0.0)) * 1000.0
                     text = resp.text
                     # grep-match: search each string in the response BODY (before truncation)
                     if grep_terms:
