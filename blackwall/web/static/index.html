@@ -253,6 +253,7 @@
               <button id="is-open" class="mini" data-i18n="is.openFlow">isteği aç</button>
               <button id="is-repeater" class="mini" data-i18n="is.toRepeater">→ Repeater</button>
               <button id="is-fp-toggle" class="mini"></button>
+              <button id="is-h1" class="mini" data-i18n="h1.btn">rapor taslağı</button>
             </div>
             <label class="lbl" data-i18n="is.desc">Açıklama</label>
             <p id="is-d-desc"></p>
@@ -262,6 +263,19 @@
             <pre id="is-d-evidence" class="raw"></pre>
             <label class="lbl" data-i18n="is.fix">Çözüm</label>
             <p id="is-d-fix"></p>
+            <div id="h1-box" hidden>
+              <label class="lbl" data-i18n="h1.title">HackerOne rapor taslağı</label>
+              <div class="ss-row">
+                <select id="h1-lang"><option value="en">EN</option><option value="tr">TR</option></select>
+                <label class="inline"><input type="checkbox" id="h1-redact" checked /> <span data-i18n="h1.redact">kimlik bilgilerini gizle</span></label>
+                <button id="h1-copy" class="mini" data-i18n="h1.copy">gövdeyi kopyala</button>
+                <button id="h1-download" class="mini" data-i18n="h1.download">.md indir</button>
+                <span id="h1-state" class="hint"></span>
+              </div>
+              <table class="ss-table"><tbody id="h1-fields"></tbody></table>
+              <textarea id="h1-md" rows="16" spellcheck="false"></textarea>
+              <p class="hint" data-i18n="h1.hint">Taslaktır: adımları sınayın, programa özgü gerçek etkiyi yazın, ekran görüntüsü ve PoC ekleyin.</p>
+            </div>
           </div>
         </div>
       </div>

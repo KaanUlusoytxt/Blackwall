@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, domscan, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
+from blackwall import dommon, domscan, h1report, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -1153,6 +1153,23 @@ def api_issues(request: Request, host: Optional[str] = None, include_fp: bool = 
         counts[it["severity"]] = counts.get(it["severity"], 0) + 1
     return {"issues": items, "counts": counts, "scanned_upto": int(upto["value"]) if upto else 0,
             "last_flow": last, "passive": config.load()["scanner"]["passive"]}
+
+
+@app.get("/api/issues/{issue_id}/h1-report")
+def api_issue_h1_report(issue_id: int, lang: str = "en", redact: bool = True, download: bool = False):
+    if lang not in ("en", "tr"):
+        raise HTTPException(400, "lang en | tr")
+    conn = db.connect()
+    try:
+        d = h1report.draft(conn, issue_id, lang=lang, redact=redact)
+    finally:
+        conn.close()
+    if d is None:
+        raise HTTPException(404, "Bulgu bulunamadı")
+    if download:
+        return _RawResponse(f"# {d['title']}\n\n" + d["markdown"], media_type="text/markdown; charset=utf-8",
+                            headers={"content-disposition": f'attachment; filename="report-{issue_id}.md"'})
+    return d
 
 
 class IssueStatus(BaseModel):

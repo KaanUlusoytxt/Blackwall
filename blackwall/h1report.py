@@ -1,0 +1,243 @@
+"""Bug bounty report draft (HackerOne's report form) from a finding.
+
+The draft fills the fields the form asks for — title, asset, weakness (CWE),
+severity — and a Markdown body: summary, steps to reproduce (with a curl
+command), the request and response as evidence, impact and remediation.
+Credentials in the evidence (Cookie, Authorization, …) are masked by default,
+since a report is read by people outside the engagement.
+
+It is a draft: the reporter checks the steps, writes the real-world impact for
+the program and attaches the proof (screenshots, PoC page) before sending.
+"""
+from __future__ import annotations
+
+import shlex
+from typing import Optional
+
+from blackwall import db, passive
+
+# HackerOne weakness names are CWE based; (CWE id, name).
+CWE = {
+    "csp-missing": (693, "Protection Mechanism Failure"),
+    "clickjacking": (1021, "Improper Restriction of Rendered UI Layers or Frames"),
+    "hsts-missing": (319, "Cleartext Transmission of Sensitive Information"),
+    "nosniff-missing": (693, "Protection Mechanism Failure"),
+    "cookie-secure": (614, "Sensitive Cookie in HTTPS Session Without 'Secure' Attribute"),
+    "cookie-httponly": (1004, "Sensitive Cookie Without 'HttpOnly' Flag"),
+    "cookie-samesite": (1275, "Sensitive Cookie with Improper SameSite Attribute"),
+    "reflected-input": (79, "Cross-site Scripting (XSS) - Reflected"),
+    "reflected-xss": (79, "Cross-site Scripting (XSS) - Reflected"),
+    "xss": (79, "Cross-site Scripting (XSS) - Reflected"),
+    "cors-reflect": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
+    "cors-null": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
+    "cors-wildcard": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
+    "sql-error": (209, "Generation of Error Message Containing Sensitive Information"),
+    "stack-trace": (209, "Generation of Error Message Containing Sensitive Information"),
+    "version-disclosure": (200, "Information Disclosure"),
+    "secret-in-response": (200, "Information Disclosure"),
+    "private-ip": (200, "Information Disclosure"),
+    "email-disclosure": (200, "Information Disclosure"),
+    "sensitive-url": (598, "Use of GET Request Method With Sensitive Query Strings"),
+    "cleartext-password": (319, "Cleartext Transmission of Sensitive Information"),
+    "password-autocomplete": (522, "Insufficiently Protected Credentials"),
+    "open-redirect": (601, "Open Redirect"),
+    "open-redirect-active": (601, "Open Redirect"),
+    "mixed-content": (319, "Cleartext Transmission of Sensitive Information"),
+    "directory-listing": (548, "Exposure of Information Through Directory Listing"),
+    "exposed-file": (538, "Insertion of Sensitive Information into Externally-Accessible File or Directory"),
+    "interesting-comment": (615, "Inclusion of Sensitive Information in Source Code Comments"),
+    "jwt": (200, "Information Disclosure"),
+    "jwt-none": (347, "Improper Verification of Cryptographic Signature"),
+    "content-type-missing": (436, "Interpretation Conflict"),
+    "sqli": (89, "SQL Injection"),
+    "ssti": (1336, "Server-Side Template Injection"),
+    "cmdi": (78, "OS Command Injection"),
+    "path-traversal": (22, "Path Traversal"),
+    "xxe": (611, "XML External Entities (XXE)"),
+    "xinclude": (611, "XML External Entities (XXE)"),
+    "ssrf": (918, "Server-Side Request Forgery (SSRF)"),
+    "oob-interaction": (918, "Server-Side Request Forgery (SSRF)"),
+    "crlf": (113, "HTTP Response Splitting"),
+    "dom-xss": (79, "Cross-site Scripting (XSS) - DOM"),
+    "dom-open-redirect": (601, "Open Redirect"),
+    "dom-cookie": (565, "Reliance on Cookies without Validation and Integrity Checking"),
+    "dom-flow": (79, "Cross-site Scripting (XSS) - DOM"),
+    "proto-pollution": (1321, "Improperly Controlled Modification of Object Prototype Attributes ('Prototype Pollution')"),
+    "web-message": (345, "Insufficient Verification of Data Authenticity"),
+    "dom-clobbering": (79, "Cross-site Scripting (XSS) - DOM"),
+    "authz-bypass": (639, "Insecure Direct Object Reference (IDOR)"),
+    "authz-unauth": (306, "Missing Authentication for Critical Function"),
+    "hidden-param": (912, "Hidden Functionality"),
+    "hidden-header": (912, "Hidden Functionality"),
+    "host-header-reflect": (644, "Improper Neutralization of HTTP Headers for Scripting Syntax"),
+    "url-override-header": (284, "Improper Access Control - Generic"),
+    "ip-header-trust": (290, "Authentication Bypass by Spoofing"),
+}
+
+# What an attacker gains — the part triagers read first. (tr, en)
+IMPACT = {
+    "xss": ("Saldırgan, kurbanın oturumunda hedef sitenin kökeninde JavaScript çalıştırır: hesap adına işlem yapabilir, sayfadaki verileri ve CSRF token'larını okuyabilir, oturumu ele geçirebilir.",
+            "An attacker runs JavaScript in the victim's session on the target's origin: they can act as the victim, read data and CSRF tokens on the page, and take over the session."),
+    "sqli": ("Saldırgan veritabanı sorgusunu değiştirir: yetkisi olmayan verileri okuyabilir, değiştirebilir ya da kimlik doğrulamayı atlatabilir.",
+             "An attacker alters the database query: they can read or modify data they should not reach, or bypass authentication."),
+    "ssti": ("Şablon motoru saldırganın ifadesini çalıştırır; çoğu motorda bu sunucuda kod çalıştırmaya varır.",
+             "The template engine evaluates the attacker's expression; with most engines this leads to code execution on the server."),
+    "cmdi": ("Saldırgan sunucuda işletim sistemi komutu çalıştırır.",
+             "An attacker executes operating system commands on the server."),
+    "path-traversal": ("Saldırgan uygulama dizini dışındaki dosyaları okur (yapılandırma, anahtarlar, kaynak kod).",
+                       "An attacker reads files outside the intended directory (configuration, keys, source code)."),
+    "xxe": ("XML ayrıştırıcı dış varlıkları çözer: sunucudaki dosyalar okunabilir, iç ağa istek attırılabilir.",
+            "The XML parser resolves external entities: files on the server can be read and requests sent into the internal network."),
+    "ssrf": ("Sunucu saldırganın seçtiği adrese istek atar: iç servislere, bulut metadata uç noktasına ve güvenlik duvarı arkasına erişim sağlar.",
+             "The server sends requests to an address the attacker chooses, reaching internal services, cloud metadata endpoints and hosts behind the firewall."),
+    "open-redirect": ("Güvenilen alan adı, saldırganın sitesine yönlendirmek için kullanılır (oltalama, OAuth token sızdırma zincirleri).",
+                      "The trusted domain is used to redirect to the attacker's site (phishing, OAuth token theft chains)."),
+    "cors": ("Saldırganın sitesi, kurbanın oturumuyla hedefin yanıtlarını okuyabilir (kişisel veri, API anahtarları, CSRF token'ları).",
+             "The attacker's site can read the target's responses with the victim's session (personal data, API keys, CSRF tokens)."),
+    "crlf": ("Saldırgan yanıta header ya da gövde ekler: cookie basma, önbellek zehirleme, XSS.",
+             "An attacker injects headers or body into the response: setting cookies, cache poisoning, XSS."),
+    "clickjacking": ("Saldırgan sayfayı görünmez bir çerçevede açıp kurbanı istemediği bir işleme tıklatır.",
+                     "An attacker frames the page invisibly and tricks the victim into clicking an action they did not intend."),
+    "proto-pollution": ("Saldırgan nesne prototipine özellik ekler; uygun bir gadget ile istemci tarafında XSS'e varır.",
+                        "An attacker adds properties to the object prototype; with a suitable gadget this leads to client-side XSS."),
+    "web-message": ("Herhangi bir site, mesaj dinleyicisine veri gönderip sayfanın davranışını değiştirebilir.",
+                    "Any site can post data to the message listener and change what the page does."),
+    "access": ("Saldırgan, yetkisi olmayan veriye ya da işleve erişir (başka kullanıcının kaydı, yönetici işlevi).",
+               "An attacker reaches data or functions they are not allowed to (another user's records, admin functions)."),
+    "jwt-none": ("İmzasız token kabul edilir: saldırgan istediği kullanıcı ya da rol adına token üretir.",
+                 "Unsigned tokens are accepted: the attacker mints tokens for any user or role."),
+    "disclosure": ("Açığa çıkan bilgi, başka saldırıları kolaylaştırır; tek başına etkisi sınırlı olabilir.",
+                   "The disclosed information helps further attacks; on its own the impact may be limited."),
+    "hardening": ("Eksik bir koruma katmanı; tek başına sömürülebilir olduğu gösterilmedikçe çoğu program bunu bilgi düzeyinde değerlendirir.",
+                  "A missing defence-in-depth layer; most programs rate it informational unless an exploit is shown."),
+}
+_IMPACT_KEY = {
+    "reflected-input": "xss", "reflected-xss": "xss", "xss": "xss", "dom-xss": "xss", "dom-flow": "xss",
+    "dom-clobbering": "xss", "sqli": "sqli", "ssti": "ssti", "cmdi": "cmdi", "path-traversal": "path-traversal",
+    "xxe": "xxe", "xinclude": "xxe", "ssrf": "ssrf", "oob-interaction": "ssrf", "open-redirect": "open-redirect",
+    "open-redirect-active": "open-redirect", "dom-open-redirect": "open-redirect", "cors-reflect": "cors",
+    "cors-null": "cors", "crlf": "crlf", "clickjacking": "clickjacking", "proto-pollution": "proto-pollution",
+    "web-message": "web-message", "jwt-none": "jwt-none",
+    "authz-bypass": "access", "authz-unauth": "access", "url-override-header": "access", "ip-header-trust": "access",
+    "host-header-reflect": "crlf", "dom-cookie": "crlf",
+    "csp-missing": "hardening", "hsts-missing": "hardening", "nosniff-missing": "hardening",
+    "cookie-secure": "hardening", "cookie-httponly": "hardening", "cookie-samesite": "hardening",
+    "password-autocomplete": "hardening", "content-type-missing": "hardening", "cors-wildcard": "hardening",
+}
+# Blackwall severity → HackerOne rating (the reporter can raise it with a CVSS vector).
+H1_SEVERITY = {"high": "high", "medium": "medium", "low": "low", "info": "none"}
+
+SECRET_HEADERS = {"cookie", "set-cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
+                  "x-csrf-token", "x-xsrf-token"}
+_SKIP_CURL = {"host", "content-length", "connection"}
+
+
+def _mask(name: str, value: str) -> str:
+    n = name.lower()
+    if n in ("cookie",):
+        return "; ".join(p.split("=", 1)[0] + "=<redacted>" if "=" in p else p for p in value.split("; "))
+    if n == "set-cookie":
+        first, _, rest = value.partition(";")
+        k = first.split("=", 1)[0]
+        return f"{k}=<redacted>" + (";" + rest if rest else "")
+    if n in ("authorization", "proxy-authorization"):
+        scheme = value.split(" ", 1)[0] if " " in value else ""
+        return (scheme + " " if scheme else "") + "<redacted>"
+    return "<redacted>"
+
+
+def _headers(pairs: list, redact: bool) -> list[tuple[str, str]]:
+    return [(k, _mask(k, v) if redact and k.lower() in SECRET_HEADERS else v) for k, v in pairs]
+
+
+def curl_command(flow: dict, redact: bool = True) -> str:
+    """One curl line that sends the same request (headers as sent, body verbatim)."""
+    parts = ["curl", "-i", "-s", "-k", "-X", flow["method"], shlex.quote(flow["url"])]
+    for k, v in _headers(flow["req_headers"], redact):
+        if k.lower() in _SKIP_CURL or k.startswith(":"):
+            continue
+        parts += ["-H", shlex.quote(f"{k}: {v}")]
+    body = (flow.get("req_body") or {}).get("text")
+    if body:
+        parts += ["--data-binary", shlex.quote(body)]
+    elif (flow.get("req_body") or {}).get("base64"):
+        parts += ["--data-binary", "@body.bin"]
+    return " \\\n  ".join(_group(parts))
+
+
+def _group(parts: list[str]) -> list[str]:
+    """Keep flag and value on one line: curl -i -s -k -X POST 'url' / -H '…' / --data-binary '…'."""
+    out, i = [" ".join(parts[:7])], 7
+    while i < len(parts):
+        out.append(parts[i] + " " + parts[i + 1])
+        i += 2
+    return out
+
+
+def _raw(flow: dict, redact: bool, limit: int) -> tuple[str, str]:
+    def cut(s: str) -> str:
+        return s if len(s) <= limit else s[:limit] + f"\n… [{len(s) - limit} more characters]"
+    req = f"{flow['method']} {flow['path']} {flow.get('http_version') or 'HTTP/1.1'}\n" + \
+        "\n".join(f"{k}: {v}" for k, v in _headers(flow["req_headers"], redact)) + "\n\n" + \
+        ((flow["req_body"] or {}).get("text") or "")
+    resp = ""
+    if flow.get("status_code") is not None:
+        resp = f"{flow.get('http_version') or 'HTTP/1.1'} {flow['status_code']} {flow.get('reason') or ''}\n" + \
+            "\n".join(f"{k}: {v}" for k, v in _headers(flow["resp_headers"], redact)) + "\n\n" + \
+            ((flow["resp_body"] or {}).get("text") or "")
+    return cut(req.rstrip()), cut(resp.rstrip())
+
+
+def _fence(text: str, lang: str = "") -> str:
+    tick = "```"
+    while tick in text:
+        tick += "`"
+    return f"{tick}{lang}\n{text}\n{tick}"
+
+
+def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: int = 3000) -> Optional[dict]:
+    """The report draft for one finding, or None if it does not exist."""
+    li = 0 if lang == "tr" else 1
+    issue = next((i for i in passive.list_issues(conn, lang, include_fp=True) if i["id"] == issue_id), None)
+    if issue is None:
+        return None
+    L = (lambda a, b: (a, b)[li])  # noqa: E731
+    flow = db.get_flow(conn, issue["flow_id"]) if issue.get("flow_id") else None
+    cwe_id, cwe_name = CWE.get(issue["type"], (None, None))
+    weakness = f"CWE-{cwe_id}: {cwe_name}" if cwe_id else ""
+    where = issue["url"]
+    point = f" ({issue['detail']})" if issue.get("detail") else ""
+    title = f"{issue['name']} — {issue['host']}{issue['path']}"
+    impact = IMPACT.get(_IMPACT_KEY.get(issue["type"], "disclosure"), IMPACT["disclosure"])[li]
+
+    md = [f"## {L('Özet', 'Summary')}", "",
+          f"{issue['description']}".strip(), "",
+          f"- **{L('Adres', 'URL')}:** `{where}`" + point]
+    if weakness:
+        md.append(f"- **{L('Zafiyet', 'Weakness')}:** {weakness}")
+    md.append(f"- **{L('Güven', 'Confidence')}:** {issue['confidence']} ({issue['origin']})")
+    md += ["", f"## {L('Yeniden üretme adımları', 'Steps to reproduce')}", ""]
+    step = 1
+    if flow:
+        md += [f"{step}. {L('Aşağıdaki isteği gönderin', 'Send the following request')}"
+               f"{L(' (oturum açmış bir test hesabıyla)', ' (as a logged-in test account)') if any(k.lower() in ('cookie', 'authorization') for k, _ in flow['req_headers']) else ''}:",
+               "", _fence(curl_command(flow, redact), "bash"), ""]
+        step += 1
+    if issue.get("evidence"):
+        md += [f"{step}. {L('Yanıtta şunu görün', 'Observe in the response')}:", "", _fence(issue["evidence"]), ""]
+        step += 1
+    md += [f"{step}. {L('_[Tarayıcıda etkiyi gösteren adımı ve ekran görüntüsünü ekleyin.]_', '_[Add the step that shows the impact in a browser, with a screenshot.]_')}", ""]
+    if flow:
+        rq, rs = _raw(flow, redact, limit)
+        md += [f"## {L('Destekleyici materyal', 'Supporting material')}", "",
+               f"**{L('İstek', 'Request')}**", "", _fence(rq, "http"), ""]
+        if rs:
+            md += [f"**{L('Yanıt', 'Response')}**", "", _fence(rs, "http"), ""]
+    md += [f"## {L('Etki', 'Impact')}", "", impact, ""]
+    if issue.get("remediation"):
+        md += [f"## {L('Çözüm önerisi', 'Remediation')}", "", issue["remediation"], ""]
+    if redact:
+        md += [f"_{L('Kimlik bilgileri <redacted> olarak gizlendi.', 'Credentials are shown as <redacted>.')}_", ""]
+    return {"issue_id": issue_id, "title": title, "asset": issue["host"], "weakness": weakness,
+            "severity": H1_SEVERITY.get(issue["severity"], "none"), "impact": impact,
+            "markdown": "\n".join(md).rstrip() + "\n"}

@@ -2754,6 +2754,8 @@ function issShow(it) {
     if (again) issShow(again); else $("#is-detail").hidden = true;
   };
   $("#is-open").onclick = () => { if (it.flow_id) tgOpenFlow(it.flow_id); };
+  $("#h1-box").hidden = true;
+  $("#is-h1").onclick = () => h1Load(it.id);
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
@@ -3574,3 +3576,33 @@ $("#ex-view").onclick = async () => {
 };
 $("#ex-deliver").onclick = async () => { const d = await exSend("STORE"); if (d && d.ok) await exSend("DELIVER_TO_VICTIM"); };
 $("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#ex-state").textContent = t("ex.copied"); };
+
+// ---- Bug bounty report draft (HackerOne form) ------------------------------
+const h1 = { id: null };
+async function h1Load(id) {
+  h1.id = id;
+  const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked });
+  const { ok, data } = await ssJson(`/api/issues/${id}/h1-report?${q}`);
+  $("#h1-box").hidden = false;
+  if (!ok) { $("#h1-state").textContent = "⚠ " + (data.detail || ""); return; }
+  $("#h1-state").textContent = "";
+  const tb = $("#h1-fields");
+  tb.innerHTML = "";
+  for (const [k, v] of [["Title", data.title], ["Asset", data.asset], ["Weakness", data.weakness || "—"], ["Severity", data.severity]]) {
+    const copy = el("button", { class: "mini", text: t("h1.copyOne") });
+    copy.onclick = async () => { await copyText(v); $("#h1-state").textContent = t("ex.copied"); };
+    const tr = el("tr", {});
+    tr.append(el("td", { class: "hint", text: k }), el("td", { class: "mono", text: v }), el("td", {}));
+    tr.lastChild.appendChild(copy);
+    tb.appendChild(tr);
+  }
+  $("#h1-md").value = data.markdown;
+}
+$("#h1-lang").onchange = () => h1.id != null && h1Load(h1.id);
+$("#h1-redact").onchange = () => h1.id != null && h1Load(h1.id);
+$("#h1-copy").onclick = async () => { await copyText($("#h1-md").value); $("#h1-state").textContent = t("ex.copied"); };
+$("#h1-download").onclick = () => {
+  if (h1.id == null) return;
+  const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked, download: true });
+  window.open(`/api/issues/${h1.id}/h1-report?${q}`, "_blank");
+};

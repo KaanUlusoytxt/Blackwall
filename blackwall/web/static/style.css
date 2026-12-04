@@ -450,6 +450,9 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .is-detail p { margin: 2px 0 8px; line-height: 1.55; font-size: 13.5px; }
 .is-detail .mono { font: 12px var(--mono); word-break: break-all; }
 .is-detail .lbl { color: var(--accent); }
+#h1-box { margin-top: 14px; }
+#h1-md { width: 100%; box-sizing: border-box; font: 12px/1.5 var(--mono); }
+#h1-fields td:last-child { width: 1%; }
 .sev-high { color: var(--signature); font-weight: 600; }
 .sev-medium { color: var(--red-400); }
 .sev-low { color: var(--fg); }
