@@ -23,6 +23,9 @@ from typing import Any, Optional
 from blackwall import browser
 
 
+COLD_START_TIMEOUT = 90.0     # seconds the first answer may take (cold start)
+
+
 class CDPError(Exception):
     pass
 
@@ -113,14 +116,19 @@ class Browser:
         self._cond = threading.Condition()
         self._closed = False
         threading.Thread(target=self._reader, daemon=True).start()
-        # A cold start (first run, busy CI machine) can take a while: wait for the browser
+        # A cold start can take a while: the very first launch on a fresh machine took 19 s
+        # on a CI runner (0.4 s afterwards) and over 30 s under load. Wait for the browser
         # to answer before the first real command, and say why if it does not.
+        started = time.monotonic()
         try:
-            self.call("Browser.getVersion", timeout=max(30.0, timeout))
+            self.call("Browser.getVersion", timeout=max(COLD_START_TIMEOUT, timeout))
         except CDPError as exc:
             tail = self.log_tail()
+            alive = self.proc.poll() is None
             self.close()
-            raise CDPError(f"browser did not start: {exc}" + (f" — {tail}" if tail else ""))
+            raise CDPError(f"browser did not start after {time.monotonic() - started:.0f}s "
+                           f"({'still running' if alive else f'exited {self.proc.returncode}'}): {exc}"
+                           + (f" — {tail}" if tail else ""))
 
     # -- transport ------------------------------------------------------------------
     def _reader(self) -> None:
@@ -207,7 +215,7 @@ class Browser:
             self.call(f"{domain}.enable", {}, session)
         return session
 
-    def log_tail(self, n: int = 400) -> str:
+    def log_tail(self, n: int = 4000) -> str:
         try:
             with open(self._log_path, "rb") as f:
                 data = f.read()[-n:]
