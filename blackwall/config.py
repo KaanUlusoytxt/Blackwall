@@ -152,6 +152,33 @@ def enforce_scope(host: str, data: dict | None = None) -> None:
         raise OutOfScope(f"{BLOCKED_REASON}: {host}")
 
 
+def scope_defined(data: dict | None = None) -> bool:
+    """True if scope is on and lists at least one host."""
+    data = data if data is not None else load()
+    return bool(data.get("scope_enabled") and data.get("allowed_hosts"))
+
+
+def bare_host(host: str) -> str:
+    """Host without port, brackets or trailing dot, lower-cased."""
+    h = (host or "").strip().lower()
+    if h.startswith("["):                       # [::1]:8080
+        h = h[1:].split("]", 1)[0]
+    elif h.count(":") == 1:                     # host:port (bare IPv6 keeps its colons)
+        h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
+    """Fail-closed variant of ``host_in_scope``: with no scope defined nothing is in scope.
+
+    Used by the tools that send attack traffic (the active scanner)."""
+    data = data if data is not None else load()
+    if not scope_defined(data):
+        return False
+    h = bare_host(host)
+    return bool(h) and host_in_scope(h, data)
+
+
 def host_in_scope(host: str, data: dict | None = None) -> bool:
     """True if the host is in scope (or scope is disabled)."""
     data = data if data is not None else load()

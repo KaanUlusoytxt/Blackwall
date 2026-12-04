@@ -2,16 +2,21 @@
 point of a request and reports confirmed behaviour as issues.
 
 Insertion points: query parameters, body parameters (urlencoded, JSON top level,
-multipart), cookies, the Referer / User-Agent headers and the last path segment —
+multipart), cookies, the Referer / User-Agent headers, any header names the user
+picks, and the last path segment —
 plus *nested* data inside parameter/cookie values (URL-encoded, base64, JSON,
 ':' or '|' separated parts, up to three layers deep), re-encoded around the payload.
 
 Checks (each stops at the first confirmed finding for that insertion point):
   * SQL injection — error-based, boolean-based (two independent true/false pairs
-    against a stable baseline), time-based (confirmed twice, with a fast control),
+    against a stable baseline, payload reflections removed before comparing),
+    time-based (see below),
     out-of-band (Oracle/MSSQL/PostgreSQL/MySQL payloads) when an OAST session runs.
-  * Reflected XSS — a canary finds the reflection, the context (HTML text,
-    attribute, script) decides the probe, the probe must come back unencoded.
+  * Reflected XSS — a canary finds the reflection, its context (HTML text, comment,
+    title/textarea/style, attribute with its quote, script string with its quote)
+    decides the probe, and the probe must come back unencoded *in that same context*.
+    A bare reflection in a URL attribute, an event handler or script code is
+    reported as tentative.
   * Server-side template injection — ``A*B`` in several template syntaxes, the
     product must appear (and not be in the baseline).
   * OS command injection — output (shell arithmetic), time (sleep / ping), OAST.
@@ -21,7 +26,13 @@ Checks (each stops at the first confirmed finding for that insertion point):
   * SSRF / external interaction — OAST URLs in URL-like parameters and headers.
   * Open redirect and CRLF / header injection.
 
-Only scope-allowed hosts are contacted (the same gate as every other tool). The
+Time-based checks run after everything else, one request at a time, so no other
+scan traffic skews them. Five baseline samples measure the target's own jitter;
+if it is too noisy the timing checks are skipped (and logged). A hit needs the
+long delay, a fast 0-second control, and a shorter second delay that scales with it.
+
+Only hosts in the scope captured when the scan started are contacted (fail-closed:
+no scope, no scan; the Host header is checked too). The
 attack request/response behind each finding is stored in History as ``scanner``
 and linked from the issue.
 """
@@ -31,14 +42,16 @@ import asyncio
 import base64
 import binascii
 import difflib
+import html
 import json
+import statistics
 import random
 import re
 import string
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -98,6 +111,11 @@ IP_KINDS = ("query", "body", "cookie", "header", "path", "nested")
 URLISH_NAMES = re.compile(r"(?i)(url|uri|link|href|src|dest|redirect|redir|next|return|goto|target|feed|host|"
                           r"site|domain|callback|webhook|image|img|path|file|stockapi|api)")
 FILEISH_NAMES = re.compile(r"(?i)(file|filename|path|doc|document|page|template|include|img|image|name|folder|dir|load)")
+# Header names the user may add as insertion points: an RFC 7230 token, and not one
+# that frames or routes the request (or has an insertion-point kind of its own).
+_HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,100}")
+FORBIDDEN_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "cookie", "connection",
+                               "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect"})
 PASSWD = re.compile(r"root:[^:\n]*:0:0:")
 WININI = re.compile(r"(?i)\[fonts\]|; for 16-bit app support")
 
@@ -242,7 +260,22 @@ def _enc(s: str) -> str:
     return quote(s, safe="")
 
 
-def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS) -> list[InsertionPoint]:
+def normalize_header_names(names: list[str]) -> list[str]:
+    """Validated, de-duplicated header names; ValueError names the first bad one."""
+    out: list[str] = []
+    for n in names or []:
+        n = (n or "").strip()
+        if not n:
+            continue
+        if not _HEADER_TOKEN.fullmatch(n) or n.lower() in FORBIDDEN_HEADERS:
+            raise ValueError(n[:60])
+        if n.lower() not in {x.lower() for x in out}:
+            out.append(n)
+    return out[:20]
+
+
+def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
+                     header_names: tuple[str, ...] | list[str] = ()) -> list[InsertionPoint]:
     out: list[InsertionPoint] = []
     sp = urlsplit(base.url)
     if "query" in kinds:
@@ -285,6 +318,13 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS) -> list[Inse
         present = {k.lower(): v for k, v in base.headers}
         out.append(InsertionPoint("header", "Referer", present.get("referer", f"{sp.scheme}://{sp.netloc}/")))
         out.append(InsertionPoint("header", "User-Agent", present.get("user-agent", "Mozilla/5.0")))
+    if header_names:
+        present = {k.lower(): v for k, v in base.headers}
+        have = {ip.name.lower() for ip in out if ip.kind == "header"}
+        for n in header_names:
+            if n.lower() not in have:
+                have.add(n.lower())
+                out.append(InsertionPoint("header", n, present.get(n.lower(), "")))
     if "path" in kinds:
         seg = sp.path.rsplit("/", 1)[-1]
         if seg:
@@ -370,13 +410,28 @@ class Resp:
         return next((v for k, v in self.headers if k.lower() == n), "")
 
 
-def similar(a: Resp, b: Resp) -> bool:
+def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
+    """``text`` without the payloads as the page may echo them (raw, HTML- or URL-encoded)."""
+    for p in payloads:
+        if not p:
+            continue
+        for form in sorted({p, html.escape(p), html.escape(p, quote=False), quote(p, safe=""),
+                            quote_plus(p, safe="")}, key=len, reverse=True):
+            text = text.replace(form, "")
+    return text
+
+
+def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> bool:
+    """Same status and (nearly) the same body. ``payloads`` are removed from both
+    bodies first, so a page that echoes the injected value does not look changed."""
     if a.status != b.status:
         return False
-    x, y = a.text[:8000], b.text[:8000]
-    if x == y:
+    ta, tb = (strip_reflections(a.text, payloads), strip_reflections(b.text, payloads)) if payloads \
+        else (a.text, b.text)
+    x, y = ta[:8000], tb[:8000]
+    if ta == tb:
         return True
-    la, lb = len(a.text), len(b.text)
+    la, lb = len(ta), len(tb)
     if max(la, lb) and abs(la - lb) / max(la, lb) > 0.05:
         return False
     return difflib.SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97
@@ -393,6 +448,7 @@ class Ctx:
     stable: bool
     sleep_s: int = 5
     time_checks: bool = True
+    timing_base: float = 0.0          # median baseline latency (s), set before timing checks
 
     async def attack(self, ip: InsertionPoint, value: str, raw: bool = False) -> Resp:
         url, headers, body = build(self.base, ip, value, raw)
@@ -424,7 +480,8 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             for t, f in pairs:
                 rt = await c.attack(ip, ip.value + t)
                 rf = await c.attack(ip, ip.value + f)
-                if similar(rt, c.baseline) and not similar(rf, c.baseline):
+                if (similar(rt, c.baseline, [t]) and not similar(rf, c.baseline, [f])
+                        and not similar(rf, rt, [t, f])):
                     confirmed += 1
                     last = (t, f, rt, rf)
                 else:
@@ -435,19 +492,7 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
                          f"boolean-based: '{t}' → same as baseline ({rt.status}, {len(rt.text)} B); "
                          f"'{f}' → different ({rf.status}, {len(rf.text)} B)", rf, "firm")
                 return
-    # time-based
-    if c.time_checks:
-        s = c.sleep_s
-        payloads = [f"'||pg_sleep({s})--", f"' AND SLEEP({s})-- -", f"'; WAITFOR DELAY '0:0:{s}'--",
-                    f"'||dbms_pipe.receive_message(('a'),{s})--", f"' AND (SELECT {s} FROM (SELECT SLEEP({s}))x)-- -"]
-        if ip.value.lstrip("-").isdigit():
-            payloads += [f" AND SLEEP({s})", f";SELECT pg_sleep({s})--"]
-        for p in payloads:
-            if await _timed(c, ip, ip.value + p, ip.value + p.replace(str(s), "0")):
-                r = await c.attack(ip, ip.value + p)
-                c.report("sqli", ip, ip.value + p, f"time-based: response delayed ≈{r.elapsed:.1f}s for sleep {s}s "
-                         f"(baseline {c.baseline.elapsed:.1f}s, confirmed twice, 0s control fast)", r, "firm")
-                return
+    # (time-based: check_sqli_time, run later on its own)
     # out-of-band
     dom = c.oast_new(f"sqli {ip.label}")
     if dom:
@@ -458,36 +503,207 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             await c.attack(ip, ip.value + p)
 
 
-async def _timed(c: Ctx, ip: InsertionPoint, payload: str, control: str) -> bool:
-    """Delay seen twice and the 0-second control is fast → time-based hit."""
-    need = c.baseline.elapsed + c.sleep_s * 0.85
-    r1 = await c.attack(ip, payload)
-    if r1.error or r1.elapsed < need:
-        return False
-    r0 = await c.attack(ip, control)
-    if r0.elapsed >= need:
-        return False
-    r2 = await c.attack(ip, payload)
-    return not r2.error and r2.elapsed >= need
+# -- time-based checks --------------------------------------------------------------------
+# "{N}" is the delay in seconds, "{N1}" the delay + 1 (ping counts). Our own constants.
+SQLI_TIME_FORMS = ("'||pg_sleep({N})--", "' AND SLEEP({N})-- -", "'; WAITFOR DELAY '0:0:{N}'--",
+                   "'||dbms_pipe.receive_message(('a'),{N})--", "' AND (SELECT {N} FROM (SELECT SLEEP({N}))x)-- -")
+SQLI_TIME_FORMS_NUM = (" AND SLEEP({N})", ";SELECT pg_sleep({N})--")
+CMDI_TIME_FORMS = ("||ping -c {N1} 127.0.0.1||", ";sleep {N};", "|sleep {N}", "$(sleep {N})", "`sleep {N}`",
+                   "&& sleep {N} &&", "& ping -n {N1} 127.0.0.1 &")
+TIMING_SAMPLES = 5            # baseline requests that measure the target's own jitter
+TIMING_NOISE_RATIO = 0.25     # skip timing when the jitter exceeds this share of the short delay
 
 
-def _xss_contexts(text: str, canary: str) -> list[str]:
-    ctxs = []
-    for m in re.finditer(re.escape(canary), text):
-        i = m.start()
-        before = text[:i]
-        lt, gt = before.rfind("<"), before.rfind(">")
-        script_open = before.lower().rfind("<script")
-        script_close = before.lower().rfind("</script")
-        if script_open > script_close:
-            ctxs.append("script")
-        elif lt > gt:
-            tag = before[lt:]
-            q = re.search(r"=\s*([\"']?)[^\"'=]*$", tag)
-            ctxs.append({"\"": "attr-dq", "'": "attr-sq"}.get(q.group(1) if q else "", "attr-unquoted"))
-        else:
-            ctxs.append("html")
-    return ctxs
+def _fill(form: str, n: int) -> str:
+    return form.replace("{N1}", str(n + 1)).replace("{N}", str(n))
+
+
+def timing_delays(sleep_s: int) -> tuple[int, int]:
+    """(long, short) delays: the second, shorter one must scale with the first."""
+    return sleep_s, max(1, sleep_s // 2)
+
+
+def timing_too_noisy(samples: list[float], sleep_s: int) -> bool:
+    return max(samples) - min(samples) > TIMING_NOISE_RATIO * timing_delays(sleep_s)[1]
+
+
+def _delay_fits(delta: float, n: int) -> bool:
+    return 0.85 * n <= delta <= 2 * n + 3
+
+
+async def _timed(c: Ctx, ip: InsertionPoint, form: str) -> Optional[str]:
+    """Long delay seen, the 0-second control is fast, and a shorter delay scales with
+    it → evidence text; else None. Latencies are measured against ``c.timing_base``."""
+    n1, n2 = timing_delays(c.sleep_s)
+    r1 = await c.attack(ip, ip.value + _fill(form, n1))
+    d1 = r1.elapsed - c.timing_base
+    if r1.error or not _delay_fits(d1, n1):
+        return None
+    r0 = await c.attack(ip, ip.value + _fill(form, 0))
+    d0 = r0.elapsed - c.timing_base
+    if r0.error or d0 >= 0.85 * n2:
+        return None
+    r2 = await c.attack(ip, ip.value + _fill(form, n2))
+    d2 = r2.elapsed - c.timing_base
+    if r2.error or not _delay_fits(d2, n2) or d1 - d2 < 0.5 * (n1 - n2):
+        return None
+    return (f"time-based: {n1}s → +{d1:.1f}s, {n2}s → +{d2:.1f}s, 0s control +{d0:.1f}s "
+            f"(baseline median {c.timing_base:.2f}s)")
+
+
+async def check_sqli_time(c: Ctx, ip: InsertionPoint) -> None:
+    forms = SQLI_TIME_FORMS + (SQLI_TIME_FORMS_NUM if ip.value.lstrip("-").isdigit() else ())
+    for form in forms:
+        ev = await _timed(c, ip, form)
+        if ev:
+            p = ip.value + _fill(form, c.sleep_s)
+            r = await c.attack(ip, p)
+            c.report("sqli", ip, p, ev, r, "firm")
+            return
+
+
+async def check_cmdi_time(c: Ctx, ip: InsertionPoint) -> None:
+    for form in CMDI_TIME_FORMS:
+        ev = await _timed(c, ip, form)
+        if ev:
+            p = ip.value + _fill(form, c.sleep_s)
+            r = await c.attack(ip, p)
+            c.report("cmdi", ip, p, ev, r, "firm")
+            return
+
+
+TIME_CHECK_FUNCS = {"sqli": check_sqli_time, "cmdi": check_cmdi_time}
+
+
+# -- reflected XSS: where does the reflection land? ---------------------------------------
+_XSS_WINDOW = 20_000                       # characters before a reflection that are parsed
+_RAW_TEXT_TAGS = ("title", "textarea", "style")
+_URL_ATTRS = frozenset({"href", "src", "action", "formaction", "data", "poster", "background",
+                        "srcdoc", "xlink:href"})
+_TAG_OPEN = re.compile(r"<[a-z]")
+
+
+@dataclass(frozen=True)
+class XssCtx:
+    kind: str           # html | comment | rawtext | attr | script
+    quote: str = ""     # open quote (attr value / JS string), "" if none
+    tag: str = ""       # rawtext element
+    attr: str = ""      # attribute name ("" if the reflection is not in a value)
+
+
+def _js_open_quote(code: str) -> str:
+    """Quote of the JS string open at the end of ``code`` ("" if none); honours escapes."""
+    q, esc = "", False
+    for ch in code:
+        if q:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == q:
+                q = ""
+        elif ch in "\"'`":
+            q = ch
+    return q
+
+
+def _in_tag(tagtext: str) -> Optional[str]:
+    """For text starting at a '<name', the open attribute quote ("" if none) while still
+    inside the tag, or None if the tag was already closed by an unquoted '>'."""
+    q = ""
+    for ch in tagtext:
+        if q:
+            if ch == q:
+                q = ""
+        elif ch in "\"'":
+            q = ch
+        elif ch == ">":
+            return None
+    return q
+
+
+def xss_context(text: str, pos: int) -> XssCtx:
+    """Parsing context of ``text`` at ``pos`` (a light HTML tokenizer, enough for scanning)."""
+    start = max(0, pos - _XSS_WINDOW)
+    w = text[start:pos]
+    lw = w.lower()
+    if lw.rfind("<!--") > lw.rfind("-->"):
+        return XssCtx("comment")
+    so = lw.rfind("<script")
+    if so > lw.rfind("</script"):
+        gt = lw.find(">", so)
+        if gt != -1:
+            return XssCtx("script", quote=_js_open_quote(w[gt + 1:]))
+    for tag in _RAW_TEXT_TAGS:
+        o = lw.rfind("<" + tag)
+        if o > lw.rfind("</" + tag) and lw.find(">", o) != -1:
+            return XssCtx("rawtext", tag=tag)
+    opens = list(_TAG_OPEN.finditer(lw))
+    if opens:
+        lt = opens[-1].start()
+        q = _in_tag(w[lt:])
+        if q is not None:
+            tagtext = lw[lt:]
+            if q:
+                vstart = tagtext.rfind(q)
+                m = re.search(r"([a-z_:][-a-z0-9_:.]*)\s*=\s*$", tagtext[:vstart])
+            else:
+                m = re.search(r"([a-z_:][-a-z0-9_:.]*)\s*=\s*[^\s\"'>=]*$", tagtext)
+            return XssCtx("attr", quote=q, attr=m.group(1) if m else "")
+    return XssCtx("html")
+
+
+def _xss_contexts(text: str, canary: str, limit: int = 3) -> list[XssCtx]:
+    out: list[XssCtx] = []
+    for i, m in enumerate(re.finditer(re.escape(canary), text)):
+        if i >= 10 or len(out) >= limit:
+            break
+        c = xss_context(text, m.start())
+        if c not in out:
+            out.append(c)
+    return out
+
+
+def _xss_probes(c: XssCtx, mark: str) -> list[tuple[str, str, bool]]:
+    """(payload suffix, literal that must come back, whether it must sit in the same quote)."""
+    if c.kind == "html":
+        return [(f"<{mark}>", f"<{mark}>", False)]
+    if c.kind == "comment":
+        return [(f"--><{mark}>", f"--><{mark}>", False)]
+    if c.kind == "rawtext":
+        return [(f"</{c.tag}><{mark}>", f"</{c.tag}><{mark}>", False)]
+    if c.kind == "attr":
+        if c.quote:
+            return [(f"{c.quote} {mark}=1", f"{c.quote} {mark}=1", True)]
+        return [(f" {mark}=1", f" {mark}=1", True), (f"><{mark}>", f"><{mark}>", True)]
+    # script
+    probes = [(f"</script><{mark}>", f"</script><{mark}>", False)]
+    if c.quote:
+        probes.insert(0, (f"{c.quote}-{mark}-{c.quote}", f"{c.quote}-{mark}", True))
+    else:
+        probes.insert(0, (f";{mark}(1);", f";{mark}(1);", True))
+    return probes
+
+
+def _found_in_context(text: str, literal: str, c: XssCtx, same_quote: bool) -> bool:
+    """``literal`` occurs at a position whose context is ``c`` (kind, and quote if asked)."""
+    for i, m in enumerate(re.finditer(re.escape(literal), text)):
+        if i >= 10:
+            break
+        at = xss_context(text, m.start())
+        if at.kind == c.kind and (not same_quote or at.quote == c.quote):
+            return True
+    return False
+
+
+def _tentative(c: XssCtx) -> Optional[str]:
+    if c.kind == "attr" and c.attr.startswith("on"):
+        return f"reflected inside the {c.attr} event handler"
+    if c.kind == "attr" and c.attr in _URL_ATTRS:
+        return f"reflected inside the {c.attr} attribute"
+    if c.kind == "script" and not c.quote:
+        return "reflected into script code"
+    return None
 
 
 async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
@@ -495,23 +711,34 @@ async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
     r = await c.attack(ip, ip.value + canary)
     if canary not in r.text:
         return
-    probes = {
-        "html": ["<bwx{c}>", "<bwx{c}"],
-        "attr-dq": ['"bwx{c}=1', '">bwx{c}'],
-        "attr-sq": ["'bwx{c}=1", "'>bwx{c}"],
-        "attr-unquoted": [" bwx{c}=1", ">bwx{c}"],
-        "script": ["'-bwx{c}-'", '"-bwx{c}-"', "</script><bwx{c}>"],
-    }
-    for ctx in dict.fromkeys(_xss_contexts(r.text, canary)):
-        for probe in probes[ctx]:
-            tag = probe.format(c=_rand(5))
-            rr = await c.attack(ip, ip.value + canary + tag)
-            if canary + tag in rr.text:
-                if ctx == "script" and "\\" + tag[0] in rr.text:
-                    continue
-                c.report("xss", ip, ip.value + canary + tag,
-                         f"context: {ctx}; probe returned unencoded: {_snippet(rr.text, canary + tag, 60)}", rr, "firm")
+    tentative: Optional[tuple[str, Resp]] = None
+    for ctx in _xss_contexts(r.text, canary):
+        for suffix, literal, same_quote in _xss_probes(ctx, "bwx" + _rand(5)):
+            payload = ip.value + canary + suffix
+            rr = await c.attack(ip, payload)
+            # canary + literal contiguous: an escape inserted between them (\' in a JS
+            # string) or any encoding breaks the match.
+            if _found_in_context(rr.text, canary + literal, ctx, same_quote):
+                where = ctx.kind + (f" ({ctx.attr})" if ctx.attr else "") + (f" quote {ctx.quote}" if ctx.quote else "")
+                c.report("xss", ip, payload, f"context: {where}; probe returned unencoded in the same context: "
+                         f"{_snippet(rr.text, literal, 60)}", rr, "firm")
                 return
+        if ctx.kind == "attr" and ctx.attr in _URL_ATTRS - {"srcdoc"}:
+            # The value may *be* the URL: try a javascript: URL as the whole value.
+            js = f"javascript:bwx{_rand(5)}(1)"
+            rr = await c.attack(ip, js)
+            for m in re.finditer(re.escape(js), rr.text):
+                at = xss_context(rr.text, m.start())
+                if at.kind == "attr" and at.attr == ctx.attr and rr.text[:m.start()].rstrip()[-1:] in ("=", '"', "'"):
+                    c.report("xss", ip, js, f"context: {ctx.attr} attribute value is the injected javascript: URL: "
+                             f"{_snippet(rr.text, js, 60)}", rr, "firm")
+                    return
+        why = _tentative(ctx)
+        if why and tentative is None:
+            tentative = (why, r)
+    if tentative:
+        c.report("xss", ip, ip.value + canary, f"{tentative[0]}; no breakout confirmed, check by hand: "
+                 f"{_snippet(tentative[1].text, canary, 60)}", tentative[1], "tentative")
 
 
 async def check_ssti(c: Ctx, ip: InsertionPoint) -> None:
@@ -544,16 +771,7 @@ async def check_cmdi(c: Ctx, ip: InsertionPoint) -> None:
             if prod in r.text:
                 c.report("cmdi", ip, ip.value + p, f"{a}*{b} = {prod} returned", r, "firm")
                 return
-    if c.time_checks:
-        s = c.sleep_s
-        for p in (f"||ping -c {s + 1} 127.0.0.1||", f";sleep {s};", f"|sleep {s}", f"$(sleep {s})", f"`sleep {s}`",
-                  f"&& sleep {s} &&", f"& ping -n {s + 1} 127.0.0.1 &"):
-            ctl = p.replace(f"-c {s + 1}", "-c 1").replace(f"-n {s + 1}", "-n 1").replace(f"sleep {s}", "sleep 0")
-            if await _timed(c, ip, ip.value + p, ip.value + ctl):
-                r = await c.attack(ip, ip.value + p)
-                c.report("cmdi", ip, ip.value + p, f"time-based: ≈{r.elapsed:.1f}s delay for {s}s "
-                         f"(confirmed twice, fast control)", r, "firm")
-                return
+    # (time-based: check_cmdi_time, run later on its own)
     dom = c.oast_new(f"cmdi {ip.label}")
     if dom:
         for p in (f"||nslookup {dom}||", f";nslookup {dom};", f"$(nslookup {dom})", f"`nslookup {dom}`", f"&nslookup {dom}&"):
@@ -649,17 +867,24 @@ CHECK_FUNCS = {
 
 # -- the scan job ---------------------------------------------------------------------------
 async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
-    """Scan one base request: baseline, then each insertion point through the checks."""
+    """Scan one base request: baseline, every insertion point through the checks in
+    parallel, then the time-based checks one request at a time."""
     b1 = await send(base.url, base.headers, base.body)
     if b1.error:
         job["log"].append(f"baseline failed for {base.url}: {b1.error}")
         return
     b2 = await send(base.url, base.headers, base.body)
-    ctx = Ctx(base=base, send=send, report=report, oast_new=oast_new, baseline=b1,
+    found: set[tuple[str, str]] = set()
+
+    def report_hit(itype, ip, *args, **kwargs):
+        found.add((ip.label, itype))
+        report(itype, ip, *args, **kwargs)
+
+    ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"])
     if not ctx.stable:
         job["log"].append(f"unstable response (boolean checks skipped): {base.url}")
-    points = insertion_points(base, tuple(job["insertion_points"]))
+    points = insertion_points(base, tuple(job["insertion_points"]), job.get("headers") or ())
     job["points_total"] += len(points)
     sem = asyncio.Semaphore(job["concurrency"])
 
@@ -683,13 +908,48 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
                         if name == "traversal" and ip.kind == "header":
                             continue
                         await CHECK_FUNCS[name](ctx, ip)
-                await _run_plugins(job, ctx, ip, report)
+                await _run_plugins(job, ctx, ip, report_hit)
             except Exception as exc:  # noqa: BLE001 — one point failing must not stop the scan
                 job["log"].append(f"{ip.label}: {type(exc).__name__}: {exc}")
             finally:
                 job["points_done"] += 1
 
     await asyncio.gather(*(one(ip) for ip in points))
+    await _scan_timing(job, ctx, [ip for ip in points if ip.kind != "xml"], found)
+
+
+async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], found: set) -> None:
+    """Time-based checks, serially, with nothing else of this scan on the wire."""
+    names = [n for n in TIME_CHECK_FUNCS if n in job["checks"]]
+    if not (ctx.time_checks and names and points) or job["state"] != "running":
+        return
+    base = ctx.base
+    job["current"] = f"{base.method} {urlsplit(base.url).path} · timing baseline"
+    samples = []
+    for _ in range(TIMING_SAMPLES):
+        r = await ctx.send(base.url, base.headers, base.body)
+        if r.error:
+            job["log"].append(f"timing baseline failed for {base.url}: {r.error} (time-based checks skipped)")
+            job["timing_skipped"] = job.get("timing_skipped", 0) + len(points)
+            return
+        samples.append(r.elapsed)
+    if timing_too_noisy(samples, ctx.sleep_s):
+        job["log"].append(f"latency too noisy for time-based checks on {base.url}: "
+                          f"spread {max(samples) - min(samples):.2f}s over {TIMING_SAMPLES} samples (skipped)")
+        job["timing_skipped"] = job.get("timing_skipped", 0) + len(points)
+        return
+    ctx.timing_base = statistics.median(samples)
+    for ip in points:
+        for name in names:
+            if job["state"] != "running":
+                return
+            if (ip.label, name) in found:
+                continue
+            job["current"] = f"{base.method} {urlsplit(base.url).path} · {ip.label} · {name} timing"
+            try:
+                await TIME_CHECK_FUNCS[name](ctx, ip)
+            except Exception as exc:  # noqa: BLE001
+                job["log"].append(f"{ip.label} ({name} timing): {type(exc).__name__}: {exc}")
 
 
 class _PluginPoint:

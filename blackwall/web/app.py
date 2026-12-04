@@ -1123,6 +1123,7 @@ class ScanIn(BaseModel):
     path_prefix: Optional[str] = None
     checks: list[str] = Field(default_factory=lambda: list(active.CHECKS))
     insertion_points: list[str] = Field(default_factory=lambda: list(active.IP_KINDS))
+    headers: list[str] = Field(default_factory=list)   # extra header names to inject into
     concurrency: int = 4
     delay_ms: int = 0
     time_checks: bool = True
@@ -1187,6 +1188,11 @@ async def _run_scan(job: dict, bases: list) -> None:
             job["requests"] += 1
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
                                time.perf_counter() - started, None, req, resp)
+        except config.OutOfScope as exc:
+            job["blocked"] += 1
+            if job["blocked"] <= 20:
+                job["log"].append(str(exc))
+            return active.Resp(None, "", [], 0.0, config.BLOCKED_REASON)
         except Exception as exc:  # noqa: BLE001
             job["requests"] += 1
             return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
@@ -1221,7 +1227,11 @@ async def _run_scan(job: dict, bases: list) -> None:
     cur: dict = {}
 
     async def scope_hook(request: httpx.Request) -> None:
-        config.enforce_scope(request.url.host)
+        # Fail-closed against the scope captured at start: the URL host and any
+        # Host header (which could steer an in-scope address to another vhost).
+        for h in [request.url.host] + [v for k, v in request.headers.multi_items() if k.lower() == "host"]:
+            if not config.host_in_strict_scope(h, job["scope"]):
+                raise config.OutOfScope(f"{config.BLOCKED_REASON}: {config.bare_host(h) or h}")
 
     try:
         async with httpx.AsyncClient(verify=job["verify_tls"], timeout=job["sleep_s"] + 20,
@@ -1275,6 +1285,14 @@ async def api_scan_start(body: ScanIn):
         raise HTTPException(400, f"Bilinmeyen seçenek: {', '.join(bad)}")
     if not body.flow_ids and not body.host:
         raise HTTPException(400, "Taranacak istek seçilmedi")
+    try:
+        header_names = active.normalize_header_names(body.headers)
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz ya da yasak header adı: {exc}") from None
+    cfg = config.load()
+    if not config.scope_defined(cfg):
+        raise HTTPException(400, "Aktif tarama kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.")
+    scope = {"scope_enabled": True, "allowed_hosts": list(cfg["allowed_hosts"])}   # snapshot for the run
     conn = db.connect()
     try:
         bases = _scan_bases(conn, body)
@@ -1283,7 +1301,9 @@ async def api_scan_start(body: ScanIn):
     if not bases:
         raise HTTPException(400, "Taranacak istek bulunamadı")
     for _fid, b in bases:
-        _require_scope(httpx.URL(b.url).host)
+        host = httpx.URL(b.url).host
+        if not config.host_in_strict_scope(host, scope):
+            raise HTTPException(403, f"Kapsam dışı host: {host}")
     job_id = uuid.uuid4().hex[:10]
     if len(SCAN_JOBS) > 20:
         for jid, _ in sorted(SCAN_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
@@ -1291,6 +1311,7 @@ async def api_scan_start(body: ScanIn):
                 SCAN_JOBS.pop(jid, None)
     job = {"id": job_id, "created": time.time(), "finished": None, "state": "running",
            "checks": body.checks, "insertion_points": body.insertion_points,
+           "headers": header_names, "scope": scope, "blocked": 0, "timing_skipped": 0,
            "concurrency": max(1, min(body.concurrency, 20)), "delay_ms": max(0, body.delay_ms),
            "time_checks": body.time_checks, "sleep_s": max(2, min(body.sleep_s, 20)),
            "oast_wait": max(0, min(body.oast_wait, 120)), "verify_tls": body.verify_tls,

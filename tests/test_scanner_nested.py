@@ -91,7 +91,7 @@ def _scan(api, flow_id, kinds):
     raise AssertionError("scan did not finish")
 
 
-def test_scan_finds_xss_only_through_the_nested_point(api, lab):
+def test_scan_finds_xss_only_through_the_nested_point(api, lab, scan_scope):
     port = lab.server_address[1]
     raw = f"GET /my-account HTTP/1.1\nHost: 127.0.0.1:{port}\nCookie: session=wiener%3aAbc123\n\n"
     flow = api.post("/api/repeater/send", json={"raw": raw, "target": f"http://127.0.0.1:{port}"}).json()

@@ -229,6 +229,7 @@
             <label class="inline"><input type="checkbox" class="sc-ip" value="body" checked />body</label>
             <label class="inline"><input type="checkbox" class="sc-ip" value="cookie" checked />cookie</label>
             <label class="inline"><input type="checkbox" class="sc-ip" value="header" checked />Referer/User-Agent</label>
+            <span class="hint" data-i18n="sc.extraHeaders">ek header'lar</span><input id="sc-headers" type="text" placeholder="X-Forwarded-For, Origin" data-i18n-title="sc.extraHeadersTitle" title="Payload konacak ek header adları, virgülle ayrılır. Host, Content-Length, Cookie gibi isteği yönlendiren header'lar kabul edilmez." />
             <label class="inline"><input type="checkbox" class="sc-ip" value="path" checked />path</label>
             <label class="inline" data-i18n-title="sc.nestedTitle" title="Parametre ve cookie değerlerinin içindeki veri: URL kodlu, base64, JSON, ':' ya da '|' ile ayrılmış parçalar"><input type="checkbox" class="sc-ip" value="nested" checked /><span data-i18n="sc.nested">iç içe veri</span></label>
             <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="sc-conc" class="ss-narrow" type="text" value="4" />
@@ -236,7 +237,7 @@
             <label class="inline"><input type="checkbox" id="sc-time" checked /> <span data-i18n="sc.time">zaman tabanlı (sn)</span></label><input id="sc-sleep" class="ss-narrow" type="text" value="5" />
             <span class="hint" data-i18n="sc.oastWait">OAST bekleme sn</span><input id="sc-oast" class="ss-narrow" type="text" value="20" />
           </div>
-          <p class="hint" data-i18n="sc.hint">Tarama History'den (İstek sekmesi → "aktif tara") ya da Target'ta bir yoldan başlatılır. Kör enjeksiyon ve SSRF için önce OAST sekmesinden bir oturum açın.</p>
+          <p class="hint" data-i18n="sc.hint">Tarama History'den (İstek sekmesi → "aktif tara") ya da Target'ta bir yoldan başlatılır. Aktif tarama yalnız Scope sekmesinde tanımlı hostlara gider; kapsam boşsa başlamaz. Kör enjeksiyon ve SSRF için önce OAST sekmesinden bir oturum açın.</p>
           <table class="ss-table"><thead><tr><th>#</th><th data-i18n="sc.state">durum</th><th data-i18n="sc.progress">ilerleme</th><th data-i18n="sc.found">bulunan</th><th data-i18n="sc.now">şu an</th><th></th></tr></thead><tbody id="sc-jobs"></tbody></table>
           <pre id="sc-log" class="raw" hidden></pre>
         </details>

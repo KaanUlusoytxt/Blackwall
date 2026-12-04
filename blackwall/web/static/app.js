@@ -2789,6 +2789,7 @@ function scSettings() {
     checks: [...document.querySelectorAll(".sc-chk:checked")].map((x) => x.value),
     insertion_points: [...document.querySelectorAll(".sc-ip:checked")].map((x) => x.value),
     ip_kinds: [...document.querySelectorAll(".sc-ip")].map((x) => x.value),
+    headers: $("#sc-headers").value.split(/[\s,]+/).filter(Boolean),
     concurrency: num("#sc-conc", 4), delay_ms: num("#sc-delay", 0),
     time_checks: $("#sc-time").checked, sleep_s: num("#sc-sleep", 5), oast_wait: num("#sc-oast", 20),
   };
@@ -2806,6 +2807,7 @@ function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings
   });
   $("#sc-conc").value = s.concurrency; $("#sc-delay").value = s.delay_ms; $("#sc-time").checked = s.time_checks;
   $("#sc-sleep").value = s.sleep_s; $("#sc-oast").value = s.oast_wait;
+  $("#sc-headers").value = (s.headers || []).join(", ");
 })();
 document.querySelectorAll("#sc-sec input").forEach((x) => x.addEventListener("change", scSave));
 
@@ -2834,7 +2836,7 @@ async function scPoll() {
     const tr = el("tr", {},
       el("td", { text: j.id }),
       el("td", { text: t("istate." + j.state, null, j.state) }),
-      el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}` })),
+      el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}` })),
       el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
       el("td", { text: j.current || "" }),
       el("td", {}, j.state === "running"

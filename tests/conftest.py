@@ -212,3 +212,13 @@ def api():
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         client.headers["X-Blackwall-Token"] = TOKEN
         yield client
+
+
+@pytest.fixture
+def scan_scope():
+    """Scope = 127.0.0.1 (the active scanner refuses to run without one); restored after."""
+    from blackwall import config
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    yield
+    config.save(before)
