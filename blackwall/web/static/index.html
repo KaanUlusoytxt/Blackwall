@@ -602,6 +602,28 @@
             </div>
           </div>
         </div>
+        <details class="ss-sec" id="wsr-sec" open>
+          <summary lang="en">WebSocket Repeater</summary>
+          <p class="hint" data-i18n="wsr.hint">Düzenlediğin el sıkışmayla YENİ bir bağlantı aç (ör. X-Forwarded-For ile IP yasağını aş, Origin/Cookie değiştir) ve elle mesaj gönder. Yukarıdaki enjeksiyon canlı proxy bağlantısına gider; bu ayrı bir bağlantıdır.</p>
+          <div class="rep-row">
+            <input id="wsr-url" type="text" placeholder="wss://hedef/chat" />
+            <button id="wsr-from-history" class="mini" data-i18n="wsr.fromHistory">History'de seçili el sıkışmadan al</button>
+            <button id="wsr-from-conn" class="mini" data-i18n="wsr.fromConn">seçili bağlantının URL'si</button>
+          </div>
+          <label class="lbl" data-i18n="wsr.headers">El sıkışma header'ları (her satır İsim: değer; Upgrade/Sec-WebSocket-* otomatik)</label>
+          <textarea id="wsr-headers" rows="4" spellcheck="false"></textarea>
+          <div class="rep-row">
+            <button id="wsr-open" data-i18n="wsr.open">Bağlan</button>
+            <button id="wsr-close" class="danger" disabled data-i18n="wsr.close">Kapat</button>
+            <span id="wsr-state" class="hint"></span>
+          </div>
+          <div class="ws-msg-wrap"><div id="wsr-messages"></div></div>
+          <div class="rep-row">
+            <select id="wsr-type"><option value="text">text</option><option value="binary">binary (base64)</option></select>
+            <button id="wsr-send" disabled data-i18n="wsr.send">Gönder</button>
+          </div>
+          <textarea id="wsr-body" rows="3" spellcheck="false"></textarea>
+        </details>
       </div>
 
       <!-- OAST -->

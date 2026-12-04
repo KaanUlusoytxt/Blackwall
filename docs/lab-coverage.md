@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **240** · 🟡 solvable with a workaround: **38** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **241** · 🟡 solvable with a workaround: **37** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -25,7 +25,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G8 | **Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist). | 0 | 13 ✓ |
 | G9 | No DOM Invader-like client-side tooling (sources/sinks, postMessage, client-side prototype pollution gadgets); browser devtools instead. | 12 | 15 |
 | G10 | **Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor. | 0 | 13 ✓ |
-| G11 | No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of WebSocket messages; only injection into a live connection. | 1 | 13 |
+| G11 | **Closed (Faz 13):** WebSocket Repeater opens new connections with an edited handshake (X-Forwarded-For, Origin, Cookie) and sends text/binary messages; injection into live proxied connections stays in the WebSocket tab. | 0 | 13 ✓ |
 | G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
 | G13 | **Closed (Faz 13):** Decoder and Intruder processing have every-character entities (`&#NN;`, `&#xHH;`), `\uXXXX` / `\xHH` escapes and their decoding, every-byte URL encoding. | 0 | 13 ✓ |
 | EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 8 | — |
@@ -48,7 +48,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | [file-path-traversal](#file-path-traversal) | 6 | 6 | 0 | 0 | 0 |
 | [access-control](#access-control) | 13 | 13 | 0 | 0 | 0 |
 | [authentication](#authentication) | 14 | 13 | 1 | 0 | 0 |
-| [websockets](#websockets) | 3 | 2 | 1 | 0 | 0 |
+| [websockets](#websockets) | 3 | 3 | 0 | 0 | 0 |
 | [web-cache-poisoning](#web-cache-poisoning) | 13 | 13 | 0 | 0 | 0 |
 | [deserialization](#deserialization) | 10 | 4 | 6 | 0 | 0 |
 | [information-disclosure](#information-disclosure) | 5 | 4 | 1 | 0 | 0 |
@@ -300,7 +300,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|---|---|
 | Apprentice | Manipulating WebSocket messages to exploit vulnerabilities | ✅ | WebSocket history + inject, exploit server, OAST |  |  |
 | Practitioner | Cross-site WebSocket hijacking | ✅ | WebSocket history + inject, exploit server, OAST |  |  |
-| Practitioner | Manipulating the WebSocket handshake to exploit vulnerabilities | 🟡 | Match & Replace, WebSocket | G11 |  |
+| Practitioner | Manipulating the WebSocket handshake to exploit vulnerabilities | ✅ | WebSocket Repeater (edited handshake) |  |  |
 
 ### web-cache-poisoning
 

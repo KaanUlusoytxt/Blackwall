@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, mcpclient, netcfg, plugins, project, rawrequest
+from blackwall import dommon, mcpclient, netcfg, plugins, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -563,6 +563,86 @@ def api_payload_list(name: str):
         return {"name": name, "items": payloads.builtin_list(name)}
     except ValueError as exc:
         raise HTTPException(404, str(exc))
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Repeater — new connections with an edited handshake
+# ---------------------------------------------------------------------------
+WS_REPEATER: dict[str, "wsclient.WsSession"] = {}
+
+
+class WsRepOpen(BaseModel):
+    url: str                                      # ws(s):// or http(s)://
+    headers: list[tuple[str, str]] = Field(default_factory=list)
+    timeout: float = 15.0
+
+
+class WsRepSend(BaseModel):
+    text: Optional[str] = None
+    base64: Optional[str] = None
+
+
+def _wsrep(sid: str) -> "wsclient.WsSession":
+    s = WS_REPEATER.get(sid)
+    if s is None:
+        raise HTTPException(404, "WebSocket session not found")
+    return s
+
+
+@app.post("/api/wsrep/open")
+def api_wsrep_open(body: WsRepOpen):
+    try:
+        host, port, tls, target_ = wsclient.parse_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _require_scope(host)
+    headers = config.apply_to_pairs([(k, v) for k, v in body.headers if k.strip()])
+    sess = wsclient.WsSession(body.url, headers, timeout=max(1.0, min(body.timeout, 60.0)))
+    started = time.time()
+    sess.connect()
+    # Keep the most recent sessions only.
+    for old in sorted(WS_REPEATER.values(), key=lambda x: x.created)[:-19]:
+        old.close()
+        WS_REPEATER.pop(old.id, None)
+    WS_REPEATER[sess.id] = sess
+    head = sess.handshake_raw.decode("latin-1").split("\r\n")
+    conn = db.connect()
+    try:
+        db.insert_flow(
+            conn, source="ws-repeater", method="GET", scheme="https" if tls else "http", host=host, port=port,
+            path=target_, url=("https" if tls else "http") + f"://{host}:{port}{target_}", http_version="HTTP/1.1",
+            req_headers=[(k.strip(), v.strip()) for k, c, v in (h.partition(":") for h in head[1:]) if c],
+            req_body=None, status_code=sess.status, reason=None,
+            resp_headers=sess.response_headers or None, resp_body=None,
+            duration_ms=(time.time() - started) * 1000.0, error=sess.error)
+    finally:
+        conn.close()
+    return sess.summary()
+
+
+@app.post("/api/wsrep/{sid}/send")
+def api_wsrep_send(sid: str, body: WsRepSend):
+    sess = _wsrep(sid)
+    try:
+        if body.base64 is not None:
+            sess.send(base64.b64decode(body.base64), binary=True)
+        else:
+            sess.send(body.text or "")
+    except (ConnectionError, OSError, binascii.Error, ValueError) as exc:
+        raise HTTPException(409, f"{type(exc).__name__}: {exc}")
+    return {"ok": True}
+
+
+@app.get("/api/wsrep/{sid}")
+def api_wsrep_get(sid: str, since: int = 0):
+    return _wsrep(sid).summary(max(0, since))
+
+
+@app.post("/api/wsrep/{sid}/close")
+def api_wsrep_close(sid: str):
+    sess = _wsrep(sid)
+    sess.close()
+    return sess.summary()
 
 
 # Repeater tabs are kept in the DB (and so in .bwproj project files), like Burp.

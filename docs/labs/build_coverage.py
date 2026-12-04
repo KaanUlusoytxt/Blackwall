@@ -40,8 +40,9 @@ GAPS = OrderedDict([
             "pollution gadgets); browser devtools instead.", "15")),
     ("G10", ("**Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); "
              "binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor.", "13 ✓")),
-    ("G11", ("No WebSocket Repeater (new connection with an edited handshake) and no in-flight edit of "
-             "WebSocket messages; only injection into a live connection.", "13")),
+    ("G11", ("**Closed (Faz 13):** WebSocket Repeater opens new connections with an edited handshake "
+             "(X-Forwarded-For, Origin, Cookie) and sends text/binary messages; injection into live proxied "
+             "connections stays in the WebSocket tab.", "13 ✓")),
     ("G12", ("**Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open "
              "streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / "
              "prompts) and turns each into a Repeater request.", "13 ✓")),
@@ -74,7 +75,7 @@ RULES = [
     (None, r"web cache poisoning via ambiguous requests|SSRF via flawed request parsing",
      OK, "Repeater (verbatim: duplicate Host / absolute-form)", []),
     (None, r"connection state attack", OK, "Raw (two requests on one connection, sequential)", []),
-    (None, r"Manipulating the WebSocket handshake", WORK, "Match & Replace, WebSocket", ["G11"]),
+    (None, r"Manipulating the WebSocket handshake", OK, "WebSocket Repeater (edited handshake)", []),
     (None, r"Information disclosure in version control history", WORK, "Content discovery", ["EXT"]),
     (None, r"Apache Commons|pre-built gadget chain|documented gadget chain|custom gadget chain|PHAR deserialization",
      WORK, "Decoder, Repeater", ["EXT"]),

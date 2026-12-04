@@ -7,3 +7,4 @@ h2>=4,<5
 pywebview[qt]>=5,<7
 mcp>=2,<3
 gmpy2>=2.1
+wsproto>=1.2

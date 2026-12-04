@@ -1752,7 +1752,7 @@ async function wsLoadFlows() {
         <span class="ws-state-${escapeHtml(f.state)}">●</span> ${escapeHtml(f.state)} ·
         ${escapeHtml(t("js.wsMsgCount", { n: f.msg_count }))} · ${when}
       </div>`;
-    li.onclick = () => wsSelect(f.flow_id, f.state);
+    li.onclick = () => { ws.url = f.url; wsSelect(f.flow_id, f.state); };
     ul.appendChild(li);
   }
 }
@@ -3388,4 +3388,83 @@ $("#rep-file").onchange = async (e) => {
   insertAtCursor($("#rep-raw"), "{{b64:" + btoa(bin) + "}}");
   repSaveActive();
   repPersist();
+};
+
+// ---- WebSocket Repeater ----------------------------------------------------
+// Messages come from the target: rendered with textContent only.
+const wsr = { id: null, seen: 0, timer: null };
+const WSR_SKIP = /^(upgrade|connection|sec-websocket-key|sec-websocket-version|sec-websocket-extensions|content-length)$/i;
+
+function wsrSetState(d) {
+  const st = d.state + (d.status ? ` (${d.status})` : "") + (d.error ? " — " + d.error : "");
+  $("#wsr-state").textContent = t("wsr.state", { state: st, status: "" });
+  const open = d.state === "open";
+  $("#wsr-send").disabled = !open;
+  $("#wsr-close").disabled = !open;
+  $("#wsr-open").disabled = open;
+  if (!open && wsr.timer) { clearInterval(wsr.timer); wsr.timer = null; }
+}
+
+function wsrAppend(msgs) {
+  const box = $("#wsr-messages");
+  for (const m of msgs) {
+    const arrow = m.dir === "out" ? "▲" : "▼";
+    const body = m.text != null ? m.text : "[" + m.type + "] " + (m.base64 || "");
+    box.appendChild(el("div", { class: "ws-msg " + (m.dir === "out" ? "c2s" : "s2c") },
+      el("span", { class: "dir", text: arrow }),
+      (m.type === "text" || m.type === "binary") ? body : `[${m.type}] ${body}`,
+      el("span", { class: "t", text: new Date(m.t * 1000).toLocaleTimeString() })));
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+async function wsrPoll() {
+  if (!wsr.id) return;
+  const r = await fetch(`/api/wsrep/${wsr.id}?since=${wsr.seen}`);
+  if (!r.ok) return;
+  const d = await r.json();
+  wsr.seen = d.total;
+  wsrAppend(d.messages);
+  wsrSetState(d);
+}
+
+$("#wsr-from-history").onclick = () => {
+  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  const scheme = current.scheme === "https" ? "wss" : "ws";
+  const def = (current.scheme === "https" && current.port === 443) || (current.scheme === "http" && current.port === 80);
+  $("#wsr-url").value = `${scheme}://${current.host}${def ? "" : ":" + current.port}${current.path}`;
+  $("#wsr-headers").value = (current.req_headers || [])
+    .filter(([k]) => !WSR_SKIP.test(k)).map(([k, v]) => `${k}: ${v}`).join("\n");
+};
+$("#wsr-from-conn").onclick = () => {
+  if (ws.url) $("#wsr-url").value = ws.url.replace(/^http/i, "ws");
+};
+$("#wsr-open").onclick = async () => {
+  const url = $("#wsr-url").value.trim();
+  if (!url) { $("#wsr-state").textContent = t("wsr.needUrl"); return; }
+  const headers = $("#wsr-headers").value.split("\n").map((l) => l.trim()).filter((l) => l.includes(":"))
+    .map((l) => { const i = l.indexOf(":"); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+  $("#wsr-open").disabled = true;
+  $("#wsr-state").textContent = t("wsr.connecting");
+  const { ok, data } = await ssJson("/api/wsrep/open", "POST", { url, headers });
+  if (!ok) { $("#wsr-state").textContent = "⚠ " + (data.detail || ""); $("#wsr-open").disabled = false; return; }
+  wsr.id = data.id; wsr.seen = data.total;
+  $("#wsr-messages").innerHTML = "";
+  wsrAppend(data.messages);
+  wsrSetState(data);
+  if (data.state === "open" && !wsr.timer) wsr.timer = setInterval(wsrPoll, 700);
+  loadFlows();
+};
+$("#wsr-send").onclick = async () => {
+  const binary = $("#wsr-type").value === "binary";
+  const val = $("#wsr-body").value;
+  const { ok, data } = await ssJson(`/api/wsrep/${wsr.id}/send`, "POST", binary ? { base64: val.trim() } : { text: val });
+  if (!ok) $("#wsr-state").textContent = "⚠ " + (data.detail || "");
+  wsrPoll();
+};
+$("#wsr-close").onclick = async () => {
+  if (!wsr.id) return;
+  const { data } = await ssJson(`/api/wsrep/${wsr.id}/close`, "POST");
+  await wsrPoll();
+  if (data) wsrSetState(data);
 };

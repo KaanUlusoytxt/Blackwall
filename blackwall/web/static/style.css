@@ -362,6 +362,11 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .ic-badge { display: inline-block; min-width: 16px; padding: 0 4px; margin-left: 4px; background: var(--red-600); color: #fff; font: 600 10.5px/1.5 var(--mono); text-align: center; }
 .ic-toggle.on { color: #fff; border-color: var(--signature); box-shadow: 0 0 12px var(--glow); }
 #pane-intercept .ws-layout { flex: 1; height: auto; }
+/* WebSocket tab: the live-connection view is sized by its content and scrolls inside,
+   so the WebSocket Repeater section below never sits on top of it. */
+#pane-websocket .ws-layout { height: auto; min-height: 0; flex: none; }
+#pane-websocket .ws-conns ul { max-height: 32vh; }
+#pane-websocket .ws-main .ws-msg-wrap { flex: none; height: 32vh; }
 #pane-intercept .ws-conns { width: 26%; min-width: 180px; }
 #pane-intercept .host { font-size: 11.5px; }
 .ic-editor { flex: 1; min-height: 260px; margin: 6px 0; }
@@ -511,3 +516,6 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .mcp-item code { color: var(--fg-strong); }
 .btn-file { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--border); color: var(--muted); cursor: pointer; }
 .btn-file:hover { border-color: var(--red-400); color: var(--fg-strong); }
+#wsr-url { flex: 1; font-family: var(--mono); font-size: 12px; }
+#wsr-headers, #wsr-body { width: 100%; resize: vertical; background: #000; font-family: var(--mono); }
+#wsr-messages { max-height: 30vh; }
