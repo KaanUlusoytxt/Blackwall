@@ -7,6 +7,7 @@ import time
 
 import pytest
 from wsproto import ConnectionType, WSConnection
+from wsproto.connection import ConnectionState
 from wsproto.events import (AcceptConnection, BytesMessage, CloseConnection, Message, Ping, Pong,
                             RejectConnection, Request, TextMessage)
 
@@ -63,7 +64,9 @@ class _WsServer:
                     elif isinstance(ev, BytesMessage):
                         out += ws.send(Message(data=b"\x00" + bytes(ev.data)))
                     elif isinstance(ev, CloseConnection):
-                        out += ws.send(ev.response())
+                        # Answer a close the client started; ours is already answered.
+                        if ws.state != ConnectionState.CLOSED:
+                            out += ws.send(ev.response())
                 if out:
                     c.sendall(out)
         except OSError:
