@@ -135,7 +135,13 @@ class _Lab(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._record("POST")
-        if self.path == "/":                         # exploit server
+        if self.path == "/":                         # exploit server (PortSwigger's behaviour)
+            if b"formAction=DELIVER_TO_VICTIM" in body:
+                self.send_response(302)
+                self.send_header("Location", "/deliver-to-victim")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             return self._send(b"stored")
         self._send(b"done")
 
@@ -232,6 +238,14 @@ def test_api_exploit_server_store(api, lab):
                     "responseBody": "<p>x</p>", "formAction": "STORE"}
     flow = api.get(f"/api/flows/{d['flow_id']}").json()
     assert flow["source"] == "exploit"
+
+
+def test_api_exploit_server_delivery_follows_the_redirect(api, lab):
+    """The real server delivers on GET /deliver-to-victim, after the POST's 302."""
+    d = api.post("/api/poc/exploit-server", json={"server": lab, "html": "<p>x</p>",
+                                                  "action": "DELIVER_TO_VICTIM"}).json()
+    assert d["ok"] and d["location"] == "/deliver-to-victim" and len(d["flow_ids"]) == 2
+    assert _Lab.seen[-1]["method"] == "GET" and _Lab.seen[-1]["path"] == "/deliver-to-victim"
 
 
 def test_api_exploit_server_respects_scope(api, lab):

@@ -254,9 +254,20 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                 client, tool="exploit", method="POST", url=base, headers=hdrs, body=body,
                 follow_redirects=False, verify_tls=verify_tls)
             flow_id = target._store(conn, "exploit", req, resp, started)
+            flow_ids = [flow_id]
+            location = resp.headers.get("location")
+            # PortSwigger's server answers "deliver" (and "view", "log") with a redirect,
+            # and the delivery itself happens on that GET: follow one hop on the same host.
+            if resp.is_redirect and location and action != "STORE":
+                nxt = httpx.URL(base).join(location)
+                if nxt.host == u.host:
+                    started = time.time()
+                    resp, req, _raw, _notes = session.send_sync(
+                        client, tool="exploit", method="GET", url=str(nxt), headers=[],
+                        body=None, follow_redirects=False, verify_tls=verify_tls)
+                    flow_ids.append(target._store(conn, "exploit", req, resp, started))
     finally:
         conn.close()
     ok = resp.status_code < 400
-    return {"ok": ok, "status": resp.status_code, "flow_id": flow_id,
-            "exploit_url": base.rstrip("/") + path, "action": action,
-            "location": resp.headers.get("location")}
+    return {"ok": ok, "status": resp.status_code, "flow_id": flow_ids[-1], "flow_ids": flow_ids,
+            "exploit_url": base.rstrip("/") + path, "action": action, "location": location}

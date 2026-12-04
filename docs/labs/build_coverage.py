@@ -129,7 +129,9 @@ RULES = [
 ]
 
 # Labs solved end to end with Blackwall alone (title -> date). Filled in during Faz 17.
-SOLVED: dict[str, str] = {}
+SOLVED: dict[str, str] = {
+    "CSRF vulnerability with no defenses": "2026-12-04",
+}
 
 
 def load() -> list[dict]:

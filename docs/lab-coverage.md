@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **1**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -131,7 +131,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | CSRF vulnerability with no defenses | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Apprentice | CSRF vulnerability with no defenses | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-04 |
 | Practitioner | CSRF where token validation depends on request method | ✅ | CSRF PoC, Repeater, exploit server |  |  |
 | Practitioner | CSRF where token validation depends on token being present | ✅ | CSRF PoC, Repeater, exploit server |  |  |
 | Practitioner | CSRF where token is not tied to user session | ✅ | CSRF PoC, Repeater, exploit server |  |  |
