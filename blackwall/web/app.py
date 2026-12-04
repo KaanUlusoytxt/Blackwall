@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
-from blackwall import dommon, domscan, jscrawl, mcpclient, netcfg, plugins, project, rawrequest, wsclient
+from blackwall import dommon, domscan, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -550,6 +550,92 @@ def api_mcp_discover(body: McpDiscover):
     _require_scope(url.host)
     return mcpclient.discover(str(url), [(k, v) for k, v in body.headers if k.strip()],
                               verify_tls=body.verify_tls, timeout=body.timeout)
+
+
+# ---------------------------------------------------------------------------
+# PoC generators: CSRF, clickjacking, exploit server
+# ---------------------------------------------------------------------------
+class CsrfPocIn(BaseModel):
+    flow_id: int
+    fields: Optional[list[tuple[str, str]]] = None   # None: parsed from the request
+    method: str = "auto"
+    encoding: str = "auto"
+    delivery: str = "form"
+    auto_submit: bool = True
+    action: str = ""
+    prestep_url: str = ""
+    referrer: str = ""
+    referrer_query: str = ""
+
+
+@app.post("/api/poc/csrf")
+def api_poc_csrf(body: CsrfPocIn):
+    conn = db.connect()
+    try:
+        r = db.get_flow_raw(conn, body.flow_id)
+    finally:
+        conn.close()
+    if r is None:
+        raise HTTPException(404, "Akış bulunamadı")
+    headers = json.loads(r["req_headers"]) if r["req_headers"] else []
+    req = pocgen.parse_request(r["method"], r["url"], [(k, v) for k, v in headers], r["req_body"])
+    try:
+        out = pocgen.csrf_poc(req, fields=[list(f) for f in body.fields] if body.fields is not None else None,
+                              method=body.method, encoding=body.encoding, delivery=body.delivery,
+                              auto_submit=body.auto_submit, action=body.action,
+                              prestep_url=body.prestep_url.strip(), referrer=body.referrer,
+                              referrer_query=body.referrer_query)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    out["url"] = req["url"]
+    return out
+
+
+class ClickjackIn(BaseModel):
+    url: str
+    decoys: list[dict] = Field(default_factory=lambda: [{"text": "Click me", "top": 300, "left": 60}])
+    width: int = 1000
+    height: int = 700
+    opacity: float = 0.1
+    sandbox: bool = False
+
+
+@app.post("/api/poc/clickjacking")
+def api_poc_clickjacking(body: ClickjackIn):
+    try:
+        return pocgen.clickjacking_poc(body.url.strip(), decoys=body.decoys, width=body.width,
+                                       height=body.height, opacity=body.opacity, sandbox=body.sandbox)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+
+class ExploitIn(BaseModel):
+    server: str                       # https://exploit-....exploit-server.net
+    html: str
+    head: str = pocgen.DEFAULT_HEAD
+    path: str = "/exploit"
+    action: str = "STORE"
+    verify_tls: bool = False
+
+
+@app.post("/api/poc/exploit-server")
+def api_poc_exploit_server(body: ExploitIn):
+    try:
+        u = httpx.URL(body.server.strip())
+    except Exception:  # noqa: BLE001
+        raise HTTPException(400, "exploit server must be an http(s) URL")
+    if u.scheme not in ("http", "https") or not u.host:
+        raise HTTPException(400, "exploit server must be an http(s) URL")
+    _require_scope(u.host)
+    try:
+        return pocgen.send_to_exploit_server(body.server, html_body=body.html, head=body.head,
+                                             path=body.path, action=body.action, verify_tls=body.verify_tls)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except config.OutOfScope as exc:
+        raise HTTPException(403, str(exc))
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, f"{type(exc).__name__}: {exc}")
 
 
 @app.get("/api/payload-lists")

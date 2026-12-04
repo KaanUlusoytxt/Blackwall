@@ -34,7 +34,11 @@ GAPS = OrderedDict([
             "(URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload.", "13 ✓")),
     ("G6", ("**Closed (Faz 13):** built-in payload lists in Intruder and Race (XSS tags, event handlers, "
             "delimiters, upload extensions, traversal sequences, JWT secrets).", "13 ✓")),
-    ("G7", ("No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server.", "16")),
+    ("G7", ("**Closed (Faz 16):** Tools → CSRF PoC builds the attack page from a History request (form or "
+            "top-level navigation, urlencoded / multipart / text/plain JSON trick, dropped or edited fields, "
+            "pre-step image for cookie injection, Referer suppression or pushState query); Tools → Clickjacking "
+            "frames the target over multistep decoys (sandbox against frame busters); one click stores or "
+            "delivers either on the exploit server.", "16 ✓")),
     ("G8", ("**Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist).", "13 ✓")),
     ("G9", ("**Closed (Faz 15):** Tools → DOM scanner drives a headless Chromium: canaries in URL parameters, "
             "the fragment, `window.name`, web messages (built from the page's listeners) and prototype pollution "
@@ -51,6 +55,8 @@ GAPS = OrderedDict([
              "(`&#NN;`, `&#xHH;`), `\\uXXXX` / `\\xHH` escapes and their decoding, every-byte URL encoding.", "13 ✓")),
     ("G14", ("DOM clobbering: the DOM scanner lists the clobberable globals (`window.x || …`), but the "
              "clobbering markup is written by hand.", "—")),
+    ("G15", ("Cross-site WebSocket hijacking: the CSRF PoC navigates to the sibling-domain XSS, but the "
+             "WebSocket script inside it is written by hand.", "—")),
     ("EXT", ("Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper).", "—")),
 ])
 
@@ -88,8 +94,9 @@ RULES = [
     ("sql-injection", None, OK, "Repeater, Intruder, OAST (Collaborator)", []),
     ("cross-site-scripting/dom-based", None, OK, "DOM scanner, DOM XSS monitor, browser", []),
     ("cross-site-scripting", None, OK, "Repeater, exploit server", []),
-    ("csrf", None, WORK, "Repeater, exploit server", ["G7"]),
-    ("clickjacking", None, WORK, "Exploit server", ["G7"]),
+    ("csrf", r"sibling domain", WORK, "CSRF PoC (navigation), Repeater, exploit server", ["G15"]),
+    ("csrf", None, OK, "CSRF PoC, Repeater, exploit server", []),
+    ("clickjacking", None, OK, "Clickjacking generator, exploit server", []),
     ("dom-based", r"(?i)clobber", WORK, "DOM scanner (clobbering candidates), Repeater, exploit server", ["G14"]),
     ("dom-based", None, OK, "DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server", []),
     ("cors", None, OK, "Repeater, exploit server", []),

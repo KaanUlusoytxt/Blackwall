@@ -4,7 +4,7 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **251** · 🟡 solvable with a workaround: **27** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **0**
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -21,7 +21,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G4 | **Closed (Faz 13):** Raw HTTP/1.1 pauses request 1 after a marker (default: end of headers) and can send request 2 only after response 1 on the same connection — pause-based desync. | 0 | 13 ✓ |
 | G5 | **Closed (Faz 13):** the scanner unpacks nested data in parameter and cookie values (URL-encoded, base64, JSON, `:`/`|` separated, three layers deep) and re-encodes around the payload. | 0 | 13 ✓ |
 | G6 | **Closed (Faz 13):** built-in payload lists in Intruder and Race (XSS tags, event handlers, delimiters, upload extensions, traversal sequences, JWT secrets). | 0 | 13 ✓ |
-| G7 | No CSRF PoC / clickjacking HTML generator; exploits are hand-written for the exploit server. | 16 | 16 |
+| G7 | **Closed (Faz 16):** Tools → CSRF PoC builds the attack page from a History request (form or top-level navigation, urlencoded / multipart / text/plain JSON trick, dropped or edited fields, pre-step image for cookie injection, Referer suppression or pushState query); Tools → Clickjacking frames the target over multistep decoys (sandbox against frame busters); one click stores or delivers either on the exploit server. | 0 | 16 ✓ |
 | G8 | **Closed (Faz 13):** JWT tab cracks weak HS256/384/512 secrets offline (built-in list + wordlist). | 0 | 13 ✓ |
 | G9 | **Closed (Faz 15):** Tools → DOM scanner drives a headless Chromium: canaries in URL parameters, the fragment, `window.name`, web messages (built from the page's listeners) and prototype pollution sources (with sanitizer bypasses and a gadget scan); every sink hit is confirmed with a payload that must run. | 0 | 15 ✓ |
 | G10 | **Closed (Faz 13):** Repeater carries binary data as `{{hex:…}}` / `{{b64:…}}` markers (sent as bytes); binary History bodies open with readable parts as text; *Insert file* adds a file at the cursor. | 0 | 13 ✓ |
@@ -29,6 +29,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | G12 | **Closed (Faz 13):** event-stream answers are read up to the JSON-RPC response (no hang on open streams), and Tools → MCP discovers a server (initialize, session id, tools / resources / templates / prompts) and turns each into a Repeater request. | 0 | 13 ✓ |
 | G13 | **Closed (Faz 13):** Decoder and Intruder processing have every-character entities (`&#NN;`, `&#xHH;`), `\uXXXX` / `\xHH` escapes and their decoding, every-byte URL encoding. | 0 | 13 ✓ |
 | G14 | DOM clobbering: the DOM scanner lists the clobberable globals (`window.x || …`), but the clobbering markup is written by hand. | 2 | — |
+| G15 | Cross-site WebSocket hijacking: the CSRF PoC navigates to the sibling-domain XSS, but the WebSocket script inside it is written by hand. | 1 | — |
 | EXT | Needs an external tool, as with Burp (ysoserial, PHPGGC, hashcat, git-dumper). | 8 | — |
 
 ## By topic
@@ -37,8 +38,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 |---|---|---|---|---|---|
 | [sql-injection](#sql-injection) | 18 | 18 | 0 | 0 | 0 |
 | [cross-site-scripting](#cross-site-scripting) | 30 | 30 | 0 | 0 | 0 |
-| [csrf](#csrf) | 11 | 0 | 11 | 0 | 0 |
-| [clickjacking](#clickjacking) | 5 | 0 | 5 | 0 | 0 |
+| [csrf](#csrf) | 11 | 10 | 1 | 0 | 0 |
+| [clickjacking](#clickjacking) | 5 | 5 | 0 | 0 | 0 |
 | [dom-based](#dom-based) | 7 | 5 | 2 | 0 | 0 |
 | [cors](#cors) | 3 | 3 | 0 | 0 | 0 |
 | [xxe](#xxe) | 9 | 9 | 0 | 0 | 0 |
@@ -130,27 +131,27 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | CSRF vulnerability with no defenses | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where token validation depends on request method | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where token validation depends on token being present | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where token is not tied to user session | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where token is tied to non-session cookie | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where token is duplicated in cookie | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | SameSite Lax bypass via method override | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | SameSite Strict bypass via client-side redirect | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | SameSite Strict bypass via sibling domain | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF where Referer validation depends on header being present | 🟡 | Repeater, exploit server | G7 |  |
-| Practitioner | CSRF with broken Referer validation | 🟡 | Repeater, exploit server | G7 |  |
+| Apprentice | CSRF vulnerability with no defenses | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF where token validation depends on request method | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF where token validation depends on token being present | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF where token is not tied to user session | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF where token is tied to non-session cookie | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF where token is duplicated in cookie | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | SameSite Lax bypass via method override | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | SameSite Strict bypass via client-side redirect | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | SameSite Strict bypass via sibling domain | 🟡 | CSRF PoC (navigation), Repeater, exploit server | G15 |  |
+| Practitioner | CSRF where Referer validation depends on header being present | ✅ | CSRF PoC, Repeater, exploit server |  |  |
+| Practitioner | CSRF with broken Referer validation | ✅ | CSRF PoC, Repeater, exploit server |  |  |
 
 ### clickjacking
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic clickjacking with CSRF token protection | 🟡 | Exploit server | G7 |  |
-| Apprentice | Clickjacking with form input data prefilled from a URL parameter | 🟡 | Exploit server | G7 |  |
-| Apprentice | Clickjacking with a frame buster script | 🟡 | Exploit server | G7 |  |
-| Practitioner | Exploiting clickjacking vulnerability to trigger DOM-based XSS | 🟡 | Exploit server | G7 |  |
-| Practitioner | Multistep clickjacking | 🟡 | Exploit server | G7 |  |
+| Apprentice | Basic clickjacking with CSRF token protection | ✅ | Clickjacking generator, exploit server |  |  |
+| Apprentice | Clickjacking with form input data prefilled from a URL parameter | ✅ | Clickjacking generator, exploit server |  |  |
+| Apprentice | Clickjacking with a frame buster script | ✅ | Clickjacking generator, exploit server |  |  |
+| Practitioner | Exploiting clickjacking vulnerability to trigger DOM-based XSS | ✅ | Clickjacking generator, exploit server |  |  |
+| Practitioner | Multistep clickjacking | ✅ | Clickjacking generator, exploit server |  |  |
 
 ### dom-based
 

@@ -723,6 +723,71 @@
         </details>
 
         <details class="ss-sec" open>
+          <summary lang="en">CSRF PoC</summary>
+          <p class="hint" data-i18n="csrf.hint">History'de seçili istekten kurbanın tarayıcısına aynı isteği attıran sayfa. Alanlar her satırda ad=değer; token satırını silebilir, değeri değiştirebilirsin. JSON gövde text/plain hilesiyle gider.</p>
+          <div class="ss-row">
+            <button id="csrf-gen" data-i18n="csrf.fromSel">Seçili istekten üret</button>
+            <span class="hint" data-i18n="csrf.method">metot</span>
+            <select id="csrf-method"><option value="auto">auto</option><option>POST</option><option>GET</option></select>
+            <span class="hint" data-i18n="csrf.encoding">kodlama</span>
+            <select id="csrf-encoding"><option value="auto">auto</option><option value="urlencoded">urlencoded</option><option value="multipart">multipart</option><option value="text/plain">text/plain</option></select>
+            <span class="hint" data-i18n="csrf.delivery">gönderim</span>
+            <select id="csrf-delivery"><option value="form" data-i18n="csrf.form">form</option><option value="navigate" data-i18n="csrf.navigate">sayfa yönlendirmesi (GET)</option></select>
+            <span class="hint">Referer</span>
+            <select id="csrf-referrer"><option value="" data-i18n="csrf.refDefault">varsayılan</option><option value="no-referrer" data-i18n="csrf.refNone">gönderme</option><option value="unsafe-url" data-i18n="csrf.refFull">tam URL</option></select>
+            <label class="inline"><input type="checkbox" id="csrf-auto" checked /> <span data-i18n="csrf.auto">kendiliğinden gönder</span></label>
+            <span id="csrf-state" class="hint"></span>
+          </div>
+          <div class="ss-row">
+            <input id="csrf-action" type="text" data-i18n-ph="csrf.actionPh" placeholder="hedef URL (boşsa isteğin URL'i)" />
+            <input id="csrf-prestep" type="text" data-i18n-ph="csrf.prestepPh" placeholder="ön adım URL'i (img ile yüklenir, ör. cookie basan istek)" />
+            <input id="csrf-refq" type="text" class="ss-narrow-wide" data-i18n-ph="csrf.refqPh" placeholder="Referer'a eklenecek sorgu" />
+          </div>
+          <label class="lbl" data-i18n="csrf.fields">Alanlar (ad=değer)</label>
+          <textarea id="csrf-fields" rows="3" spellcheck="false"></textarea>
+          <div class="rep-row"><button id="csrf-regen" data-i18n="csrf.regen">Alanlarla yeniden üret</button></div>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary lang="en">Clickjacking</summary>
+          <p class="hint" data-i18n="cj.hint">Hedef sayfa şeffaf iframe'de, altında "tıkla" yemleri. Önce 0.1 opaklıkla yemleri düğmenin üstüne hizala, sonra ~0.0001 ile gönder. Çok adımlı saldırıda her adım bir yem satırı.</p>
+          <div class="ss-row">
+            <input id="cj-url" type="text" placeholder="https://hedef/my-account?email=…" />
+            <button id="cj-from-sel" class="mini" data-i18n="cj.fromSel">seçili isteğin URL'i</button>
+          </div>
+          <div class="ss-row">
+            <span class="hint" data-i18n="cj.size">genişlik × yükseklik</span>
+            <input id="cj-w" class="ss-narrow" type="text" value="1000" /><input id="cj-h" class="ss-narrow" type="text" value="700" />
+            <span class="hint" data-i18n="cj.opacity">opaklık</span><input id="cj-op" class="ss-narrow" type="text" value="0.1" />
+            <label class="inline" data-i18n-title="cj.sandboxTitle" title="Frame buster script'i çalışmasın diye sandbox=&quot;allow-forms&quot;"><input type="checkbox" id="cj-sandbox" /> <span data-i18n="cj.sandbox">frame buster'ı sustur</span></label>
+            <button id="cj-gen" data-i18n="cj.gen">Üret</button>
+            <span id="cj-state" class="hint"></span>
+          </div>
+          <label class="lbl" data-i18n="cj.decoys">Yemler (her satır üst,sol,yazı — piksel)</label>
+          <textarea id="cj-decoys" rows="2" spellcheck="false">300,60,Click me</textarea>
+        </details>
+
+        <details class="ss-sec" open>
+          <summary lang="en">Exploit server</summary>
+          <p class="hint" data-i18n="ex.hint">Üretilen sayfa burada; düzenleyip exploit server'a tek tıkla koy. İstek History'ye "exploit" kaynağıyla düşer; sunucu kapsamda olmalı (kapsam açıksa).</p>
+          <div class="ss-row">
+            <input id="ex-server" type="text" placeholder="https://exploit-….exploit-server.net" />
+            <input id="ex-path" class="ss-narrow" type="text" value="/exploit" />
+            <button id="ex-store" data-i18n="ex.store">Kaydet</button>
+            <button id="ex-view" class="mini" data-i18n="ex.view">Görüntüle</button>
+            <button id="ex-deliver" data-i18n="ex.deliver">Kurbana gönder</button>
+            <button id="ex-copy" class="mini" data-i18n="ex.copy">HTML'i kopyala</button>
+            <span id="ex-state" class="hint"></span>
+          </div>
+          <label class="lbl" data-i18n="ex.head">Yanıt başlığı</label>
+          <textarea id="ex-head" rows="2" spellcheck="false">HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8</textarea>
+          <label class="lbl" data-i18n="ex.body">Gövde (HTML)</label>
+          <textarea id="ex-html" rows="10" spellcheck="false"></textarea>
+          <div id="ex-notes" class="hint"></div>
+        </details>
+
+        <details class="ss-sec" open>
           <summary>Sequencer</summary>
           <div class="ss-row">
             <span class="hint" data-i18n="sq.from">token kaynağı:</span>

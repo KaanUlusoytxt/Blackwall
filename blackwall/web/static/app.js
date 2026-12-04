@@ -3505,3 +3505,72 @@ $("#wsr-close").onclick = async () => {
   await wsrPoll();
   if (data) wsrSetState(data);
 };
+
+// ---- PoC generators: CSRF, clickjacking, exploit server -------------------
+const poc = { flow: null };
+function pocShow(out) {
+  $("#ex-html").value = out.html;
+  $("#ex-head").value = out.head;
+  $("#ex-notes").textContent = (out.notes || []).map((n) => "· " + n).join("  ");
+}
+function csrfFieldLines() {
+  return $("#csrf-fields").value.split("\n").filter((l) => l !== "").map((l) => {
+    const i = l.indexOf("=");
+    return i < 0 ? [l, ""] : [l.slice(0, i), l.slice(i + 1)];
+  });
+}
+async function csrfGenerate(fields) {
+  if (poc.flow == null) { $("#csrf-state").textContent = t("js.selectFlowFirst"); return; }
+  const { ok, data } = await ssJson("/api/poc/csrf", "POST", {
+    flow_id: poc.flow, fields, method: $("#csrf-method").value, encoding: $("#csrf-encoding").value,
+    delivery: $("#csrf-delivery").value, auto_submit: $("#csrf-auto").checked,
+    action: $("#csrf-action").value.trim(), prestep_url: $("#csrf-prestep").value.trim(),
+    referrer: $("#csrf-referrer").value, referrer_query: $("#csrf-refq").value.trim() });
+  if (!ok) { $("#csrf-state").textContent = "⚠ " + (data.detail || ""); return; }
+  $("#csrf-fields").value = data.fields.map(([n, v]) => n + "=" + v).join("\n");
+  $("#csrf-state").textContent = `#${poc.flow} · ${data.method} · ${data.encoding}`;
+  pocShow(data);
+}
+$("#csrf-gen").onclick = () => {
+  if (selectedId == null) { $("#csrf-state").textContent = t("js.selectFlowFirst"); return; }
+  poc.flow = selectedId;
+  csrfGenerate(null);
+};
+$("#csrf-regen").onclick = () => csrfGenerate(csrfFieldLines());
+
+$("#cj-from-sel").onclick = async () => {
+  if (selectedId == null) { $("#cj-state").textContent = t("js.selectFlowFirst"); return; }
+  const { ok, data } = await ssJson(`/api/flows/${selectedId}`);
+  if (ok) $("#cj-url").value = data.url;
+};
+$("#cj-gen").onclick = async () => {
+  const decoys = $("#cj-decoys").value.split("\n").filter((l) => l.trim()).map((l) => {
+    const [top, left, ...text] = l.split(",");
+    return { top: parseInt(top, 10) || 0, left: parseInt(left, 10) || 0, text: text.join(",").trim() || "Click me" };
+  });
+  const op = parseFloat($("#cj-op").value);
+  const { ok, data } = await ssJson("/api/poc/clickjacking", "POST", {
+    url: $("#cj-url").value.trim(), decoys, width: tlNum("#cj-w", 1000), height: tlNum("#cj-h", 700),
+    opacity: Number.isNaN(op) ? 0.1 : op, sandbox: $("#cj-sandbox").checked });
+  $("#cj-state").textContent = ok ? t("cj.done", { n: decoys.length }) : "⚠ " + (data.detail || "");
+  if (ok) pocShow(data);
+};
+
+async function exSend(action) {
+  const server = $("#ex-server").value.trim();
+  if (!server) { $("#ex-state").textContent = t("ex.needServer"); return; }
+  $("#ex-state").textContent = "…";
+  const { ok, data } = await ssJson("/api/poc/exploit-server", "POST", {
+    server, html: $("#ex-html").value, head: $("#ex-head").value, path: $("#ex-path").value.trim() || "/exploit", action });
+  if (!ok) { $("#ex-state").textContent = "⚠ " + (data.detail || ""); return null; }
+  $("#ex-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
+  loadFlows();
+  return data;
+}
+$("#ex-store").onclick = () => exSend("STORE");
+$("#ex-view").onclick = async () => {
+  const d = await exSend("STORE");
+  if (d && d.ok) window.open(d.exploit_url, "_blank", "noopener");
+};
+$("#ex-deliver").onclick = async () => { const d = await exSend("STORE"); if (d && d.ok) await exSend("DELIVER_TO_VICTIM"); };
+$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#ex-state").textContent = t("ex.copied"); };
