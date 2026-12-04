@@ -160,6 +160,9 @@ def init_db() -> None:
             conn.execute("ALTER TABLE flows ADD COLUMN highlight TEXT")
         if "note" not in cols:
             conn.execute("ALTER TABLE flows ADD COLUMN note TEXT")
+        if "resp_plain" not in cols:
+            # decoded copy of a compressed response body, for History body search
+            conn.execute("ALTER TABLE flows ADD COLUMN resp_plain BLOB")
     finally:
         conn.close()
 
@@ -189,13 +192,14 @@ def insert_flow(
     error: Optional[str] = None,
     created_at: Optional[float] = None,
 ) -> int:
+    plain = _plain(resp_body, resp_headers)
     cur = conn.execute(
         """
         INSERT INTO flows (
             created_at, source, method, scheme, host, port, path, url, http_version,
             req_headers, req_body, status_code, reason, resp_headers, resp_body,
-            duration_ms, error
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            duration_ms, error, resp_plain
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             created_at if created_at is not None else time.time(),
@@ -215,9 +219,42 @@ def insert_flow(
             resp_body,
             duration_ms,
             error,
+            plain,
         ),
     )
     return int(cur.lastrowid)
+
+
+def _plain(body: Optional[bytes], headers) -> Optional[bytes]:
+    """Decoded body when the response is compressed (else None: resp_body is already plain)."""
+    if not body or not headers:
+        return None
+    if not any(str(k).lower() == "content-encoding" for k, _ in headers):
+        return None
+    decoded, removed = decode_content(body, headers)
+    return decoded if removed else body
+
+
+def backfill_plain(conn: sqlite3.Connection, batch: int = 300) -> int:
+    """Fill resp_plain for compressed flows stored before it existed (old DBs, old projects).
+
+    Walks ids upwards from a bookmark in scan_meta; returns how many rows it looked at."""
+    conn.execute("CREATE TABLE IF NOT EXISTS scan_meta (key TEXT PRIMARY KEY, value TEXT)")
+    row = conn.execute("SELECT value FROM scan_meta WHERE key='plain_upto'").fetchone()
+    upto = int(row["value"]) if row else 0
+    rows = conn.execute(
+        "SELECT id, resp_headers, resp_body, resp_plain IS NULL AS missing FROM flows"
+        " WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
+    if not rows:
+        return 0
+    for r in rows:
+        if r["missing"] and r["resp_body"] and r["resp_headers"] and "content-encoding" in r["resp_headers"].lower():
+            plain = _plain(r["resp_body"], json.loads(r["resp_headers"]))
+            if plain is not None:
+                conn.execute("UPDATE flows SET resp_plain = ? WHERE id = ?", (plain, r["id"]))
+    conn.execute("INSERT INTO scan_meta (key, value) VALUES ('plain_upto', ?)"
+                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(rows[-1]["id"]),))
+    return len(rows)
 
 
 STATIC_EXT = {"js", "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "webp", "avif", "bmp",
@@ -254,7 +291,7 @@ def list_flows(
         args += [like, like, like, like]
     if body_q:
         like = f"%{body_q}%"
-        where.append("(CAST(req_body AS TEXT) LIKE ? OR CAST(resp_body AS TEXT) LIKE ?"
+        where.append("(CAST(req_body AS TEXT) LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
                      " OR req_headers LIKE ? OR resp_headers LIKE ?)")
         args += [like] * 4
     if methods:
@@ -331,6 +368,7 @@ def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes
 
 def _row_to_detail(row: sqlite3.Row) -> dict:
     d = dict(row)
+    d.pop("resp_plain", None)            # search copy only; the UI decodes resp_body itself
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []
     d["req_body"] = _decode_body(d.get("req_body"))

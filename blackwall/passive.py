@@ -175,6 +175,12 @@ PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d
                         r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|dev|test|local|co|edu|gov|[a-z]{2})\b")
 VERSION = re.compile(r"\d+\.\d+")
+# Cheap substring pre-checks (on the lower-cased body) before the slower patterns:
+# a pattern can only match when one of its literals is present.
+SQL_HINTS = ("sql", "ora-", "postgres", "pg_query", "unterminated quoted", "ole db", "unclosed quotation",
+             "quoted string not properly", "syntax error at or near")
+DIR_HINTS = ("index of /", "directory listing for /")
+PRIVATE_IP_HINTS = ("10.", "192.168.", "172.")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
 COMMENT_WORDS = re.compile(r"(?i)\b(todo|fixme|hack|password|passwd|secret|api[_-]?key|token|admin|debug|internal|"
                            r"credentials?|remove (this|before))\b")
@@ -291,7 +297,8 @@ def check_flow(f: dict) -> list[dict]:
 
     if body:
         sample = body[:500_000]
-        m = SQL_ERRORS.search(sample)
+        low = sample.lower()
+        m = SQL_ERRORS.search(sample) if any(h in low for h in SQL_HINTS) else None
         if m:
             add("sql-error", path, sample[max(0, m.start() - 80): m.end() + 120])
         m = STACK.search(sample)
@@ -300,12 +307,14 @@ def check_flow(f: dict) -> list[dict]:
         m = SECRETS.search(sample)
         if m:
             add("secret-in-response", f"{path}|{m.group(0)[:20]}", m.group(0)[:60] + "…")
-        for ip in sorted({x.group(0) for x in PRIVATE_IP.finditer(sample)})[:5]:
+        ips = PRIVATE_IP.finditer(sample) if any(h in sample for h in PRIVATE_IP_HINTS) else ()
+        for ip in sorted({x.group(0) for x in ips})[:5]:
             add("private-ip", ip, ip, url, where="/")
-        emails = sorted({x.group(0) for x in EMAIL.finditer(sample)})[:10]
+        emails = sorted({x.group(0) for x in EMAIL.finditer(sample)})[:10] if "@" in sample else []
         if emails:
             add("email-disclosure", ",".join(emails), ", ".join(emails), url)
-        if re.search(r"(?i)<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", sample):
+        if any(h in low for h in DIR_HINTS) and \
+                re.search(r"(?i)<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", sample):
             add("directory-listing", path, "Index of …")
         if (path.endswith("/.git/HEAD") and sample.startswith("ref: refs/")) or \
            (path.endswith("/.git/config") and "[core]" in sample) or \
@@ -384,7 +393,8 @@ def record(conn, issue: dict, f: dict, origin: str = "passive") -> None:
 def flow_for_check(row) -> dict:
     from blackwall import db
     resp_headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
-    body, _ = db.decode_content(row["resp_body"], resp_headers)
+    plain = row["resp_plain"] if "resp_plain" in row.keys() else None
+    body = plain if plain is not None else db.decode_content(row["resp_body"], resp_headers)[0]
     text = ""
     if body:
         try:

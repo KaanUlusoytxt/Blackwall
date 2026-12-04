@@ -90,9 +90,23 @@ def _passive_batch() -> int:
         conn.close()
 
 
+def _plain_batch() -> int:
+    conn = db.connect()
+    try:
+        return db.backfill_plain(conn)
+    finally:
+        conn.close()
+
+
 async def _passive_loop() -> None:
     """Passively scan new History flows in the background (off the event loop)."""
     while True:
+        try:
+            # decoded search copies for compressed bodies stored by older versions
+            if await asyncio.to_thread(_plain_batch):
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         try:
             if config.load()["scanner"]["passive"]:
                 n = await asyncio.to_thread(_passive_batch)
