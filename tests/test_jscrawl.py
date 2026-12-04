@@ -167,7 +167,7 @@ def test_get_form_url():
 
 def test_browser_crawl_finds_what_javascript_builds(api, proxy, app):
     job = _crawl(api, start_url=app + "/")
-    assert job["state"] == "done", job
+    assert job["state"] == "done", (job.get("error"), job.get("log"))
     seen = _paths()
     assert "/api/data" in seen                       # the page's own JavaScript ran
     assert "/rendered-by-js" in seen                 # link added by JavaScript was followed

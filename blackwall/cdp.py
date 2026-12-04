@@ -97,9 +97,11 @@ class Browser:
 
         # close_fds would close fds 3/4 after preexec_fn has set them; with it off, only
         # fds 3/4 are inherited (Python's own fds are non-inheritable, PEP 446).
+        # Chromium's own output goes to a file in the profile: its tail explains a failed start.
+        self._log_path = os.path.join(self.profile, "chromium.log")
+        self._log = open(self._log_path, "wb")
         self.proc = subprocess.Popen(args, close_fds=False, preexec_fn=child_fds,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stdin=subprocess.DEVNULL, stdout=self._log, stderr=self._log)
         os.close(to_child_r)
         os.close(from_child_w)
         self._w = os.fdopen(to_child_w, "wb", buffering=0)
@@ -111,6 +113,14 @@ class Browser:
         self._cond = threading.Condition()
         self._closed = False
         threading.Thread(target=self._reader, daemon=True).start()
+        # A cold start (first run, busy CI machine) can take a while: wait for the browser
+        # to answer before the first real command, and say why if it does not.
+        try:
+            self.call("Browser.getVersion", timeout=max(30.0, timeout))
+        except CDPError as exc:
+            tail = self.log_tail()
+            self.close()
+            raise CDPError(f"browser did not start: {exc}" + (f" — {tail}" if tail else ""))
 
     # -- transport ------------------------------------------------------------------
     def _reader(self) -> None:
@@ -197,6 +207,14 @@ class Browser:
             self.call(f"{domain}.enable", {}, session)
         return session
 
+    def log_tail(self, n: int = 400) -> str:
+        try:
+            with open(self._log_path, "rb") as f:
+                data = f.read()[-n:]
+            return data.decode("utf-8", "replace").strip().replace("\n", " | ")
+        except OSError:
+            return ""
+
     def close(self) -> None:
         try:
             self.call("Browser.close", {}, timeout=3)
@@ -206,7 +224,7 @@ class Browser:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-        for f in (self._w, self._r):
+        for f in (self._w, self._r, self._log):
             try:
                 f.close()
             except OSError:
