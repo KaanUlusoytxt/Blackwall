@@ -2340,7 +2340,8 @@ $("#macro-delete").onclick = async () => {
 $("#macro-run").onclick = async () => {
   if (!macroCur || !macroCur.id) { $("#macro-state").textContent = t("ss.saveFirst"); return; }
   $("#macro-state").textContent = t("ss.running");
-  const { ok, data } = await ssJson(`/api/macros/${macroCur.id}/run`, "POST", {});
+  const tgt = $("#macro-target").value.trim();
+  const { ok, data } = await ssJson(`/api/macros/${macroCur.id}/run` + (tgt ? `?target=${encodeURIComponent(tgt)}` : ""), "POST", {});
   if (!ok) { ssMsg("#macro-state", ok, data); return; }
   $("#macro-state").textContent = data.ok ? "✓" : "⚠ " + t("ss.macroIncomplete");
   const lines = data.steps.map((s) =>

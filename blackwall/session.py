@@ -296,14 +296,20 @@ def normalize_macro(m: dict) -> dict:
     return {"name": str((m or {}).get("name") or "macro").strip() or "macro", "steps": steps}
 
 
-def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0) -> dict:
+def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
+              target: Optional[str] = None) -> dict:
     """Run every step; returns {"values", "cookies", "steps", "ok"}.
 
     Cookies are kept per run (seeded from the jar) and also written back to the jar.
+    ``target`` is the host (``host[:port]``) of the request that triggered the macro:
+    ``{{host}}`` in a step's host field or Host header becomes it, so one login macro
+    serves every host a rule matches (e.g. each new ``*.web-security-academy.net`` lab).
+    It only fills the macro's own requests, never the tool's request.
     """
     from blackwall import config, db, httpsend, tools
 
     values: dict[str, str] = {}
+    builtins = {"host": target} if target else {}
     cookies: dict[str, str] = {}
     steps_out: list[dict] = []
     conn = db.connect()
@@ -315,9 +321,13 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0) -
                                         "error": None, "extracted": {}}
                 steps_out.append(info)
                 try:
-                    text = fill_placeholders(step["request_text"], values)
+                    fill = {**builtins, **values}
+                    text = fill_placeholders(step["request_text"], fill)
                     method, path, headers, body = tools.parse_request(text)
-                    host = step["host"] or tools.host_header(headers)
+                    host = fill_placeholders(step["host"], fill) or tools.host_header(headers)
+                    if "{{host}}" in host:
+                        raise ValueError("{{host}} needs a target: run the macro from a session rule, "
+                                         "or give a target host to the test")
                     url = tools.resolve_url(step["scheme"], host, step["port"], path)
                     info["url"] = url
                     hostname = httpx.URL(url).host
@@ -405,14 +415,21 @@ def _macro_for(rule: dict) -> Optional[dict]:
         conn.close()
 
 
-def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool) -> list[dict]:
+def _target_of(url: str) -> str:
+    """``host[:port]`` of the tool's request — what ``{{host}}`` means in a rule's macro."""
+    u = httpx.URL(url)
+    return u.host + (f":{u.port}" if u.port else "")
+
+
+def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool,
+                     target: Optional[str] = None) -> list[dict]:
     results = []
     for rule in rules:
         macro = _macro_for(rule)
         if macro is None:
             notes.append(f"rule '{rule['name']}': macro not found")
             continue
-        res = run_macro(macro, verify_tls=verify_tls)
+        res = run_macro(macro, verify_tls=verify_tls, target=target)
         res["update_params"] = rule["update_params"]
         shown = ", ".join(f"{k}={str(v)[:24]}" for k, v in res["values"].items()) or "no values"
         notes.append(f"macro '{macro['name']}' ({rule['name']}): {shown}"
@@ -455,11 +472,12 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     from blackwall import config, httpsend
     cfg = config.load()
     host = httpx.URL(url).host
+    target = _target_of(url)
     rules = active_rules(cfg, tool, host)
     notes: list[str] = []
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
-    results = _run_rule_macros(always, notes, verify_tls) if always else []
+    results = _run_rule_macros(always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [])
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
@@ -471,7 +489,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
-            results = results + _run_rule_macros(bad, notes, verify_tls)
+            results = results + _run_rule_macros(bad, notes, verify_tls, target)
             continue
         return resp, req, sent_raw, notes
     raise AssertionError("unreachable")
@@ -484,6 +502,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     from blackwall import config, httpsend
     cfg = config.load()
     host = httpx.URL(url).host
+    target = _target_of(url)
     rules = active_rules(cfg, tool, host)
     notes: list[str] = []
     if not rules and tool not in cfg["session"]["cookie_jar"]["tools"]:
@@ -497,7 +516,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         return resp, req, sent_raw, notes
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
-    results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls) if always else []
+    results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
                                           notes if attempt == 0 else [])
@@ -510,7 +529,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
-            results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls)
+            results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls, target)
             continue
         return resp, req, sent_raw, notes
     raise AssertionError("unreachable")

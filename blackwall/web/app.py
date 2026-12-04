@@ -953,7 +953,8 @@ def api_macro_delete(macro_id: int):
 
 
 @app.post("/api/macros/{macro_id}/run")
-async def api_macro_run(macro_id: int):
+async def api_macro_run(macro_id: int, target: Optional[str] = None):
+    """Test a macro; ``target`` (host[:port]) stands in for {{host}}."""
     conn = db.connect()
     try:
         macro = db.macro_get(conn, macro_id)
@@ -961,7 +962,10 @@ async def api_macro_run(macro_id: int):
         conn.close()
     if macro is None:
         raise HTTPException(404, "Makro bulunamadı")
-    return await asyncio.to_thread(session.run_macro, macro)
+    target = (target or "").strip() or None
+    if target:
+        _require_scope(config.bare_host(target))
+    return await asyncio.to_thread(session.run_macro, macro, target=target)
 
 
 @app.get("/api/flows/{flow_id}/as-step")
