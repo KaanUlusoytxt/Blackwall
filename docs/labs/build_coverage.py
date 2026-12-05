@@ -160,6 +160,10 @@ SOLVED: dict[str, str] = {
     "OS command injection, simple case": "2026-12-05",
     "Blind OS command injection with time delays": "2026-12-05",
     "Basic server-side template injection": "2026-12-05",
+    "File path traversal, simple case": "2026-12-05",
+    "File path traversal, traversal sequences blocked with absolute path bypass": "2026-12-05",
+    "Unprotected admin functionality": "2026-12-05",
+    "URL-based access control can be circumvented": "2026-12-05",
 }
 
 

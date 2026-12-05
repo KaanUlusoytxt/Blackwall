@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **30**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **34**
 
-**Field sample (Faz 17):** 30 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 34 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -254,8 +254,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | File path traversal, simple case | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
-| Practitioner | File path traversal, traversal sequences blocked with absolute path bypass | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
+| Apprentice | File path traversal, simple case | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  | 2026-12-05 ◆ |
+| Practitioner | File path traversal, traversal sequences blocked with absolute path bypass | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  | 2026-12-05 ◆ |
 | Practitioner | File path traversal, traversal sequences stripped non-recursively | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | File path traversal, traversal sequences stripped with superfluous URL-decode | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | File path traversal, validation of start of path | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
@@ -265,7 +265,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Unprotected admin functionality | ✅ | Repeater, Match & Replace |  |  ◆ |
+| Apprentice | Unprotected admin functionality | ✅ | Repeater, Match & Replace |  | 2026-12-05 ◆ |
 | Apprentice | Unprotected admin functionality with unpredictable URL | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User role controlled by request parameter | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User role can be modified in user profile | ✅ | Repeater, Match & Replace |  |  |
@@ -274,7 +274,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | User ID controlled by request parameter with data leakage in redirect | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User ID controlled by request parameter with password disclosure | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | Insecure direct object references | ✅ | Repeater, Match & Replace |  |  |
-| Practitioner | URL-based access control can be circumvented | ✅ | Repeater, Match & Replace |  |  ◆ |
+| Practitioner | URL-based access control can be circumvented | ✅ | Repeater, Match & Replace |  | 2026-12-05 ◆ |
 | Practitioner | Method-based access control can be circumvented | ✅ | Repeater, Match & Replace |  |  |
 | Practitioner | Multi-step process with no access control on one step | ✅ | Repeater, Match & Replace |  |  |
 | Practitioner | Referer-based access control | ✅ | Repeater, Match & Replace |  |  |
