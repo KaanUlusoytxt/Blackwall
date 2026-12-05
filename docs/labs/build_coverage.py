@@ -156,6 +156,10 @@ SOLVED: dict[str, str] = {
     "Basic SSRF against the local server": "2026-12-05",
     "Blind SSRF with out-of-band detection": "2026-12-05",
     "Blind SSRF with Shellshock exploitation": "2026-12-05",
+    "HTTP request smuggling, confirming a CL.TE vulnerability via differential responses": "2026-12-05",
+    "OS command injection, simple case": "2026-12-05",
+    "Blind OS command injection with time delays": "2026-12-05",
+    "Basic server-side template injection": "2026-12-05",
 }
 
 

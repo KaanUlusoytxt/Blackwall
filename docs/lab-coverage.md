@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **26**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **30**
 
-**Field sample (Faz 17):** 26 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 30 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -205,7 +205,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  ◆ |
+| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  | 2026-12-05 ◆ |
 | Practitioner | HTTP request smuggling, confirming a TE.CL vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
@@ -232,8 +232,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | OS command injection, simple case | ✅ | Repeater, OAST |  |  ◆ |
-| Practitioner | Blind OS command injection with time delays | ✅ | Repeater, OAST |  |  ◆ |
+| Apprentice | OS command injection, simple case | ✅ | Repeater, OAST |  | 2026-12-05 ◆ |
+| Practitioner | Blind OS command injection with time delays | ✅ | Repeater, OAST |  | 2026-12-05 ◆ |
 | Practitioner | Blind OS command injection with output redirection | ✅ | Repeater, OAST |  |  |
 | Practitioner | Blind OS command injection with out-of-band interaction | ✅ | Repeater, OAST |  |  |
 | Practitioner | Blind OS command injection with out-of-band data exfiltration | ✅ | Repeater, OAST |  |  |
@@ -242,7 +242,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Basic server-side template injection | ✅ | Repeater |  |  ◆ |
+| Practitioner | Basic server-side template injection | ✅ | Repeater |  | 2026-12-05 ◆ |
 | Practitioner | Basic server-side template injection (code context) | ✅ | Repeater |  |  |
 | Practitioner | Server-side template injection using documentation | ✅ | Repeater |  |  |
 | Practitioner | Server-side template injection in an unknown language with a documented exploit | ✅ | Repeater |  |  |
