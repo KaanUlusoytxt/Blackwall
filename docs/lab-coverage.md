@@ -6,6 +6,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 **279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **13**
 
+**Field sample (Faz 17):** 13 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
 - ❌ a feature the lab needs is missing
@@ -73,9 +75,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | SQL injection vulnerability in WHERE clause allowing retrieval of hidden data | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
+| Apprentice | SQL injection vulnerability in WHERE clause allowing retrieval of hidden data | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  ◆ |
 | Apprentice | SQL injection vulnerability allowing login bypass | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
-| Practitioner | SQL injection attack, querying the database type and version on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
+| Practitioner | SQL injection attack, querying the database type and version on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  ◆ |
 | Practitioner | SQL injection attack, querying the database type and version on MySQL and Microsoft | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | SQL injection attack, listing the database contents on non-Oracle databases | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | SQL injection attack, listing the database contents on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
@@ -96,7 +98,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Reflected XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  |
+| Apprentice | Reflected XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  ◆ |
 | Apprentice | Stored XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | DOM XSS in document.write sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Apprentice | DOM XSS in innerHTML sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
@@ -105,7 +107,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | Reflected XSS into attribute with angle brackets HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Stored XSS into anchor href attribute with double quotes HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Reflected XSS into a JavaScript string with angle brackets HTML encoded | ✅ | Repeater, exploit server |  |  |
-| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  |  ◆ |
 | Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Reflected DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Stored DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
@@ -120,7 +122,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Exploiting cross-site scripting to steal cookies | ✅ | Repeater, OAST (Collaborator) |  |  |
 | Practitioner | Exploiting cross-site scripting to capture passwords | ✅ | Repeater, OAST (Collaborator) |  |  |
 | Practitioner | Exploiting XSS to bypass CSRF defenses | ✅ | Repeater, exploit server |  |  |
-| Expert | Reflected XSS with AngularJS sandbox escape without strings | ✅ | Repeater, exploit server |  |  |
+| Expert | Reflected XSS with AngularJS sandbox escape without strings | ✅ | Repeater, exploit server |  |  ◆ |
 | Expert | Reflected XSS with AngularJS sandbox escape and CSP | ✅ | Repeater, exploit server |  |  |
 | Expert | Reflected XSS with event handlers and href attributes blocked | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
 | Expert | Reflected XSS in a JavaScript URL with some characters blocked | ✅ | Repeater, exploit server |  |  |
@@ -131,25 +133,25 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | CSRF vulnerability with no defenses | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-04 |
-| Practitioner | CSRF where token validation depends on request method | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | CSRF where token validation depends on token being present | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | CSRF where token is not tied to user session | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | CSRF where token is tied to non-session cookie | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | CSRF where token is duplicated in cookie | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | SameSite Lax bypass via method override | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | SameSite Strict bypass via client-side redirect | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
+| Apprentice | CSRF vulnerability with no defenses | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-04 ◆ |
+| Practitioner | CSRF where token validation depends on request method | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | CSRF where token validation depends on token being present | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | CSRF where token is not tied to user session | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | CSRF where token is tied to non-session cookie | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | CSRF where token is duplicated in cookie | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | SameSite Lax bypass via method override | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | SameSite Strict bypass via client-side redirect | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
 | Practitioner | SameSite Strict bypass via sibling domain | 🟡 | CSRF PoC (navigation), Repeater, exploit server | G15 |  |
-| Practitioner | CSRF where Referer validation depends on header being present | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
-| Practitioner | CSRF with broken Referer validation | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 |
+| Practitioner | CSRF where Referer validation depends on header being present | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
+| Practitioner | CSRF with broken Referer validation | ✅ | CSRF PoC, Repeater, exploit server |  | 2026-12-05 ◆ |
 
 ### clickjacking
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic clickjacking with CSRF token protection | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
-| Apprentice | Clickjacking with form input data prefilled from a URL parameter | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
-| Apprentice | Clickjacking with a frame buster script | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 |
+| Apprentice | Basic clickjacking with CSRF token protection | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 ◆ |
+| Apprentice | Clickjacking with form input data prefilled from a URL parameter | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 ◆ |
+| Apprentice | Clickjacking with a frame buster script | ✅ | Clickjacking generator, exploit server |  | 2026-12-05 ◆ |
 | Practitioner | Exploiting clickjacking vulnerability to trigger DOM-based XSS | ✅ | Clickjacking generator, exploit server |  |  |
 | Practitioner | Multistep clickjacking | ✅ | Clickjacking generator, exploit server |  |  |
 
@@ -157,53 +159,53 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | DOM XSS using web messages | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
+| Practitioner | DOM XSS using web messages | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  ◆ |
 | Practitioner | DOM XSS using web messages and a JavaScript URL | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM XSS using web messages and JSON.parse | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM-based open redirection | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM-based cookie manipulation | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
-| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  |
+| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  ◆ |
 | Expert | Clobbering DOM attributes to bypass HTML filters | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  |
 
 ### cors
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | CORS vulnerability with basic origin reflection | ✅ | Repeater, exploit server |  |  |
+| Apprentice | CORS vulnerability with basic origin reflection | ✅ | Repeater, exploit server |  |  ◆ |
 | Apprentice | CORS vulnerability with trusted null origin | ✅ | Repeater, exploit server |  |  |
-| Practitioner | CORS vulnerability with trusted insecure protocols | ✅ | Repeater, exploit server |  |  |
+| Practitioner | CORS vulnerability with trusted insecure protocols | ✅ | Repeater, exploit server |  |  ◆ |
 
 ### xxe
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting XXE using external entities to retrieve files | ✅ | Repeater, OAST, exploit server |  |  |
+| Apprentice | Exploiting XXE using external entities to retrieve files | ✅ | Repeater, OAST, exploit server |  |  ◆ |
 | Apprentice | Exploiting XXE to perform SSRF attacks | ✅ | Repeater, OAST, exploit server |  |  |
-| Practitioner | Blind XXE with out-of-band interaction | ✅ | Repeater, OAST, exploit server |  |  |
+| Practitioner | Blind XXE with out-of-band interaction | ✅ | Repeater, OAST, exploit server |  |  ◆ |
 | Practitioner | Blind XXE with out-of-band interaction via XML parameter entities | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting blind XXE to exfiltrate data using a malicious external DTD | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting blind XXE to retrieve data via error messages | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting XInclude to retrieve files | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting XXE via image file upload | ✅ | Repeater, OAST, exploit server |  |  |
-| Expert | Exploiting XXE to retrieve data by repurposing a local DTD | ✅ | Repeater, OAST, exploit server |  |  |
+| Expert | Exploiting XXE to retrieve data by repurposing a local DTD | ✅ | Repeater, OAST, exploit server |  |  ◆ |
 
 ### ssrf
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic SSRF against the local server | ✅ | Repeater, Intruder, OAST |  |  |
+| Apprentice | Basic SSRF against the local server | ✅ | Repeater, Intruder, OAST |  |  ◆ |
 | Apprentice | Basic SSRF against another back-end system | ✅ | Repeater, Intruder, OAST |  |  |
-| Practitioner | Blind SSRF with out-of-band detection | ✅ | Repeater, Intruder, OAST |  |  |
+| Practitioner | Blind SSRF with out-of-band detection | ✅ | Repeater, Intruder, OAST |  |  ◆ |
 | Practitioner | SSRF with blacklist-based input filter | ✅ | Repeater, Intruder, OAST |  |  |
 | Practitioner | SSRF with filter bypass via open redirection vulnerability | ✅ | Repeater, Intruder, OAST |  |  |
-| Expert | Blind SSRF with Shellshock exploitation | ✅ | Repeater, Intruder, OAST |  |  |
+| Expert | Blind SSRF with Shellshock exploitation | ✅ | Repeater, Intruder, OAST |  |  ◆ |
 | Expert | SSRF with whitelist-based input filter | ✅ | Repeater, Intruder, OAST |  |  |
 
 ### request-smuggling
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
+| Practitioner | HTTP request smuggling, confirming a CL.TE vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  ◆ |
 | Practitioner | HTTP request smuggling, confirming a TE.CL vulnerability via differential responses | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | Exploiting HTTP request smuggling to bypass front-end security controls, TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
@@ -214,7 +216,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | H2.CL request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request smuggling via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request splitting via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
-| Expert | 0.CL request smuggling | ❓ | Raw (sequential, pause), Repeater (verbatim) |  |  |
+| Expert | 0.CL request smuggling | ❓ | Raw (sequential, pause), Repeater (verbatim) |  |  ◆ |
 | Practitioner | CL.0 request smuggling | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
@@ -230,8 +232,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | OS command injection, simple case | ✅ | Repeater, OAST |  |  |
-| Practitioner | Blind OS command injection with time delays | ✅ | Repeater, OAST |  |  |
+| Apprentice | OS command injection, simple case | ✅ | Repeater, OAST |  |  ◆ |
+| Practitioner | Blind OS command injection with time delays | ✅ | Repeater, OAST |  |  ◆ |
 | Practitioner | Blind OS command injection with output redirection | ✅ | Repeater, OAST |  |  |
 | Practitioner | Blind OS command injection with out-of-band interaction | ✅ | Repeater, OAST |  |  |
 | Practitioner | Blind OS command injection with out-of-band data exfiltration | ✅ | Repeater, OAST |  |  |
@@ -240,20 +242,20 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Basic server-side template injection | ✅ | Repeater |  |  |
+| Practitioner | Basic server-side template injection | ✅ | Repeater |  |  ◆ |
 | Practitioner | Basic server-side template injection (code context) | ✅ | Repeater |  |  |
 | Practitioner | Server-side template injection using documentation | ✅ | Repeater |  |  |
 | Practitioner | Server-side template injection in an unknown language with a documented exploit | ✅ | Repeater |  |  |
 | Practitioner | Server-side template injection with information disclosure via user-supplied objects | ✅ | Repeater |  |  |
-| Expert | Server-side template injection in a sandboxed environment | ✅ | Repeater |  |  |
+| Expert | Server-side template injection in a sandboxed environment | ✅ | Repeater |  |  ◆ |
 | Expert | Server-side template injection with a custom exploit | ✅ | Repeater |  |  |
 
 ### file-path-traversal
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | File path traversal, simple case | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
-| Practitioner | File path traversal, traversal sequences blocked with absolute path bypass | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
+| Apprentice | File path traversal, simple case | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
+| Practitioner | File path traversal, traversal sequences blocked with absolute path bypass | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
 | Practitioner | File path traversal, traversal sequences stripped non-recursively | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | File path traversal, traversal sequences stripped with superfluous URL-decode | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | File path traversal, validation of start of path | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
@@ -263,7 +265,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Unprotected admin functionality | ✅ | Repeater, Match & Replace |  |  |
+| Apprentice | Unprotected admin functionality | ✅ | Repeater, Match & Replace |  |  ◆ |
 | Apprentice | Unprotected admin functionality with unpredictable URL | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User role controlled by request parameter | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User role can be modified in user profile | ✅ | Repeater, Match & Replace |  |  |
@@ -272,7 +274,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | User ID controlled by request parameter with data leakage in redirect | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | User ID controlled by request parameter with password disclosure | ✅ | Repeater, Match & Replace |  |  |
 | Apprentice | Insecure direct object references | ✅ | Repeater, Match & Replace |  |  |
-| Practitioner | URL-based access control can be circumvented | ✅ | Repeater, Match & Replace |  |  |
+| Practitioner | URL-based access control can be circumvented | ✅ | Repeater, Match & Replace |  |  ◆ |
 | Practitioner | Method-based access control can be circumvented | ✅ | Repeater, Match & Replace |  |  |
 | Practitioner | Multi-step process with no access control on one step | ✅ | Repeater, Match & Replace |  |  |
 | Practitioner | Referer-based access control | ✅ | Repeater, Match & Replace |  |  |
@@ -281,10 +283,10 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Username enumeration via different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
+| Apprentice | Username enumeration via different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
 | Apprentice | 2FA simple bypass | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Apprentice | Password reset broken logic | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
-| Practitioner | Username enumeration via subtly different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
+| Practitioner | Username enumeration via subtly different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
 | Practitioner | Username enumeration via response timing | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Broken brute-force protection, IP block | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Username enumeration via account lock | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
@@ -293,22 +295,22 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Offline password cracking | 🟡 | Repeater, OAST | EXT |  |
 | Practitioner | Password reset poisoning via middleware | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Password brute-force via password change | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
-| Expert | Broken brute-force protection, multiple credentials per request | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
+| Expert | Broken brute-force protection, multiple credentials per request | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
 | Expert | 2FA bypass using a brute-force attack | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 
 ### websockets
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Manipulating WebSocket messages to exploit vulnerabilities | ✅ | WebSocket history + inject, exploit server, OAST |  |  |
-| Practitioner | Cross-site WebSocket hijacking | ✅ | WebSocket history + inject, exploit server, OAST |  |  |
+| Apprentice | Manipulating WebSocket messages to exploit vulnerabilities | ✅ | WebSocket history + inject, exploit server, OAST |  |  ◆ |
+| Practitioner | Cross-site WebSocket hijacking | ✅ | WebSocket history + inject, exploit server, OAST |  |  ◆ |
 | Practitioner | Manipulating the WebSocket handshake to exploit vulnerabilities | ✅ | WebSocket Repeater (edited handshake) |  |  |
 
 ### web-cache-poisoning
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Web cache poisoning with an unkeyed header | ✅ | Repeater, Param Miner |  |  |
+| Practitioner | Web cache poisoning with an unkeyed header | ✅ | Repeater, Param Miner |  |  ◆ |
 | Practitioner | Web cache poisoning with an unkeyed cookie | ✅ | Repeater, Param Miner |  |  |
 | Practitioner | Web cache poisoning with multiple headers | ✅ | Repeater, Param Miner |  |  |
 | Practitioner | Targeted web cache poisoning using an unknown header | ✅ | Repeater, Param Miner |  |  |
@@ -317,7 +319,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Parameter cloaking | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | Web cache poisoning via a fat GET request | ✅ | Repeater, Param Miner |  |  |
 | Practitioner | URL normalization | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
-| Expert | Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria | ✅ | Repeater, Param Miner |  |  |
+| Expert | Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria | ✅ | Repeater, Param Miner |  |  ◆ |
 | Expert | Combining web cache poisoning vulnerabilities | ✅ | Repeater, Param Miner |  |  |
 | Expert | Cache key injection | ✅ | Repeater, Param Miner |  |  |
 | Expert | Internal cache poisoning | ✅ | Repeater, Param Miner |  |  |
@@ -326,14 +328,14 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Modifying serialized objects | ✅ | Decoder, Repeater |  |  |
-| Practitioner | Modifying serialized data types | ✅ | Decoder, Repeater |  |  |
+| Apprentice | Modifying serialized objects | ✅ | Decoder, Repeater |  |  ◆ |
+| Practitioner | Modifying serialized data types | ✅ | Decoder, Repeater |  |  ◆ |
 | Practitioner | Using application functionality to exploit insecure deserialization | ✅ | Decoder, Repeater |  |  |
 | Practitioner | Arbitrary object injection in PHP | ✅ | Decoder, Repeater |  |  |
 | Practitioner | Exploiting Java deserialization with Apache Commons | 🟡 | Decoder, Repeater | EXT |  |
 | Practitioner | Exploiting PHP deserialization with a pre-built gadget chain | 🟡 | Decoder, Repeater | EXT |  |
 | Practitioner | Exploiting Ruby deserialization using a documented gadget chain | 🟡 | Decoder, Repeater | EXT |  |
-| Expert | Developing a custom gadget chain for Java deserialization | 🟡 | Decoder, Repeater | EXT |  |
+| Expert | Developing a custom gadget chain for Java deserialization | 🟡 | Decoder, Repeater | EXT |  ◆ |
 | Expert | Developing a custom gadget chain for PHP deserialization | 🟡 | Decoder, Repeater | EXT |  |
 | Expert | Using PHAR deserialization to deploy a custom gadget chain | 🟡 | Decoder, Repeater | EXT |  |
 
@@ -341,89 +343,89 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Information disclosure in error messages | ✅ | Repeater, content discovery, find comments |  |  |
+| Apprentice | Information disclosure in error messages | ✅ | Repeater, content discovery, find comments |  |  ◆ |
 | Apprentice | Information disclosure on debug page | ✅ | Repeater, content discovery, find comments |  |  |
 | Apprentice | Source code disclosure via backup files | ✅ | Repeater, content discovery, find comments |  |  |
 | Apprentice | Authentication bypass via information disclosure | ✅ | Repeater, content discovery, find comments |  |  |
-| Practitioner | Information disclosure in version control history | 🟡 | Content discovery | EXT |  |
+| Practitioner | Information disclosure in version control history | 🟡 | Content discovery | EXT |  ◆ |
 
 ### logic-flaws
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Excessive trust in client-side controls | ✅ | Repeater, Intruder, session macros |  |  |
+| Apprentice | Excessive trust in client-side controls | ✅ | Repeater, Intruder, session macros |  |  ◆ |
 | Apprentice | High-level logic vulnerability | ✅ | Repeater, Intruder, session macros |  |  |
 | Apprentice | Inconsistent security controls | ✅ | Repeater, Intruder, session macros |  |  |
 | Apprentice | Flawed enforcement of business rules | ✅ | Repeater, Intruder, session macros |  |  |
-| Practitioner | Low-level logic flaw | ✅ | Repeater, Intruder, session macros |  |  |
+| Practitioner | Low-level logic flaw | ✅ | Repeater, Intruder, session macros |  |  ◆ |
 | Practitioner | Inconsistent handling of exceptional input | ✅ | Repeater, Intruder, session macros |  |  |
 | Practitioner | Weak isolation on dual-use endpoint | ✅ | Repeater, Intruder, session macros |  |  |
 | Practitioner | Insufficient workflow validation | ✅ | Repeater, Intruder, session macros |  |  |
 | Practitioner | Authentication bypass via flawed state machine | ✅ | Repeater, Intruder, session macros |  |  |
 | Practitioner | Infinite money logic flaw | ✅ | Repeater, Intruder, session macros |  |  |
 | Practitioner | Authentication bypass via encryption oracle | ✅ | Repeater, Intruder, session macros |  |  |
-| Expert | Bypassing access controls using email address parsing discrepancies | ✅ | Repeater, Intruder, session macros |  |  |
+| Expert | Bypassing access controls using email address parsing discrepancies | ✅ | Repeater, Intruder, session macros |  |  ◆ |
 
 ### host-header
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic password reset poisoning | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
+| Apprentice | Basic password reset poisoning | ✅ | Repeater, Intruder (Host payloads), OAST |  |  ◆ |
 | Apprentice | Host header authentication bypass | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
-| Practitioner | Web cache poisoning via ambiguous requests | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
+| Practitioner | Web cache poisoning via ambiguous requests | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  ◆ |
 | Practitioner | Routing-based SSRF | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 | Practitioner | SSRF via flawed request parsing | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
 | Practitioner | Host validation bypass via connection state attack | ✅ | Raw (two requests on one connection, sequential) |  |  |
-| Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
+| Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  |  ◆ |
 
 ### oauth
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Authentication bypass via OAuth implicit flow | ✅ | Proxy, Repeater, exploit server |  |  |
-| Practitioner | SSRF via OpenID dynamic client registration | ✅ | Proxy, Repeater, exploit server |  |  |
+| Apprentice | Authentication bypass via OAuth implicit flow | ✅ | Proxy, Repeater, exploit server |  |  ◆ |
+| Practitioner | SSRF via OpenID dynamic client registration | ✅ | Proxy, Repeater, exploit server |  |  ◆ |
 | Practitioner | Forced OAuth profile linking | ✅ | Proxy, Repeater, exploit server |  |  |
 | Practitioner | OAuth account hijacking via redirect_uri | ✅ | Proxy, Repeater, exploit server |  |  |
 | Practitioner | Stealing OAuth access tokens via an open redirect | ✅ | Proxy, Repeater, exploit server |  |  |
-| Expert | Stealing OAuth access tokens via a proxy page | ✅ | Proxy, Repeater, exploit server |  |  |
+| Expert | Stealing OAuth access tokens via a proxy page | ✅ | Proxy, Repeater, exploit server |  |  ◆ |
 
 ### file-upload
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Remote code execution via web shell upload | ✅ | Repeater (multipart) |  |  |
+| Apprentice | Remote code execution via web shell upload | ✅ | Repeater (multipart) |  |  ◆ |
 | Apprentice | Web shell upload via Content-Type restriction bypass | ✅ | Repeater (multipart) |  |  |
-| Practitioner | Web shell upload via path traversal | ✅ | Repeater (multipart) |  |  |
+| Practitioner | Web shell upload via path traversal | ✅ | Repeater (multipart) |  |  ◆ |
 | Practitioner | Web shell upload via extension blacklist bypass | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Web shell upload via obfuscated file extension | ✅ | Repeater (multipart) |  |  |
 | Practitioner | Remote code execution via polyglot web shell upload | ✅ | Repeater (binary markers / insert file) |  |  |
-| Expert | Web shell upload via race condition | ✅ | Race (request group: upload + fetch) |  |  |
+| Expert | Web shell upload via race condition | ✅ | Race (request group: upload + fetch) |  |  ◆ |
 
 ### jwt
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | JWT authentication bypass via unverified signature | ✅ | JWT tab |  |  |
+| Apprentice | JWT authentication bypass via unverified signature | ✅ | JWT tab |  |  ◆ |
 | Apprentice | JWT authentication bypass via flawed signature verification | ✅ | JWT tab |  |  |
-| Practitioner | JWT authentication bypass via weak signing key | ✅ | JWT tab (secret search) |  |  |
+| Practitioner | JWT authentication bypass via weak signing key | ✅ | JWT tab (secret search) |  |  ◆ |
 | Practitioner | JWT authentication bypass via jwk header injection | ✅ | JWT tab |  |  |
 | Practitioner | JWT authentication bypass via jku header injection | ✅ | JWT tab |  |  |
 | Practitioner | JWT authentication bypass via kid header path traversal | ✅ | JWT tab |  |  |
-| Expert | JWT authentication bypass via algorithm confusion | ✅ | JWT tab |  |  |
+| Expert | JWT authentication bypass via algorithm confusion | ✅ | JWT tab |  |  ◆ |
 | Expert | JWT authentication bypass via algorithm confusion with no exposed key | ✅ | JWT tab |  |  |
 
 ### essential-skills
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Discovering vulnerabilities quickly with targeted scanning | ✅ | Active scanner (XInclude) |  |  |
-| Practitioner | Scanning non-standard data structures | ✅ | Active scanner (nested insertion points), OAST |  |  |
+| Practitioner | Discovering vulnerabilities quickly with targeted scanning | ✅ | Active scanner (XInclude) |  |  ◆ |
+| Practitioner | Scanning non-standard data structures | ✅ | Active scanner (nested insertion points), OAST |  |  ◆ |
 
 ### prototype-pollution
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Client-side prototype pollution via browser APIs | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
+| Practitioner | Client-side prototype pollution via browser APIs | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  ◆ |
 | Practitioner | DOM XSS via client-side prototype pollution | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
 | Practitioner | DOM XSS via an alternative prototype pollution vector | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
 | Practitioner | Client-side prototype pollution via flawed sanitization | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
@@ -432,14 +434,14 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Detecting server-side prototype pollution without polluted property reflection | ✅ | Repeater, OAST |  |  |
 | Practitioner | Bypassing flawed input filters for server-side prototype pollution | ✅ | Repeater, OAST |  |  |
 | Practitioner | Remote code execution via server-side prototype pollution | ✅ | Repeater, OAST |  |  |
-| Expert | Exfiltrating sensitive data via server-side prototype pollution | ✅ | Repeater, OAST |  |  |
+| Expert | Exfiltrating sensitive data via server-side prototype pollution | ✅ | Repeater, OAST |  |  ◆ |
 
 ### graphql
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Accessing private GraphQL posts | ✅ | Repeater, Intruder |  |  |
-| Practitioner | Accidental exposure of private GraphQL fields | ✅ | Repeater, Intruder |  |  |
+| Apprentice | Accessing private GraphQL posts | ✅ | Repeater, Intruder |  |  ◆ |
+| Practitioner | Accidental exposure of private GraphQL fields | ✅ | Repeater, Intruder |  |  ◆ |
 | Practitioner | Finding a hidden GraphQL endpoint | ✅ | Repeater, Intruder |  |  |
 | Practitioner | Bypassing GraphQL brute force protections | ✅ | Repeater, Intruder |  |  |
 | Practitioner | Performing CSRF exploits over GraphQL | ✅ | Repeater, Intruder |  |  |
@@ -448,40 +450,40 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Limit overrun race conditions | ✅ | Race (single-packet) |  |  |
-| Practitioner | Bypassing rate limits via race conditions | ✅ | Race (payload list) |  |  |
+| Apprentice | Limit overrun race conditions | ✅ | Race (single-packet) |  |  ◆ |
+| Practitioner | Bypassing rate limits via race conditions | ✅ | Race (payload list) |  |  ◆ |
 | Practitioner | Multi-endpoint race conditions | ✅ | Race (request groups) |  |  |
 | Practitioner | Single-endpoint race conditions | ✅ | Race (request groups) |  |  |
 | Practitioner | Exploiting time-sensitive vulnerabilities | ✅ | Race (request groups) |  |  |
-| Expert | Partial construction race conditions | ✅ | Race (request groups) |  |  |
+| Expert | Partial construction race conditions | ✅ | Race (request groups) |  |  ◆ |
 
 ### nosql-injection
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Detecting NoSQL injection | ✅ | Repeater, Intruder |  |  |
+| Apprentice | Detecting NoSQL injection | ✅ | Repeater, Intruder |  |  ◆ |
 | Apprentice | Exploiting NoSQL operator injection to bypass authentication | ✅ | Repeater, Intruder |  |  |
-| Practitioner | Exploiting NoSQL injection to extract data | ✅ | Repeater, Intruder |  |  |
+| Practitioner | Exploiting NoSQL injection to extract data | ✅ | Repeater, Intruder |  |  ◆ |
 | Practitioner | Exploiting NoSQL operator injection to extract unknown fields | ✅ | Repeater, Intruder |  |  |
 
 ### api-testing
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting an API endpoint using documentation | ✅ | Repeater, content discovery |  |  |
-| Practitioner | Exploiting server-side parameter pollution in a query string | ✅ | Repeater, content discovery |  |  |
+| Apprentice | Exploiting an API endpoint using documentation | ✅ | Repeater, content discovery |  |  ◆ |
+| Practitioner | Exploiting server-side parameter pollution in a query string | ✅ | Repeater, content discovery |  |  ◆ |
 | Practitioner | Finding and exploiting an unused API endpoint | ✅ | Repeater, content discovery |  |  |
 | Practitioner | Exploiting a mass assignment vulnerability | ✅ | Repeater, content discovery |  |  |
-| Expert | Exploiting server-side parameter pollution in a REST URL | ✅ | Repeater, content discovery |  |  |
+| Expert | Exploiting server-side parameter pollution in a REST URL | ✅ | Repeater, content discovery |  |  ◆ |
 
 ### llm-attacks
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting LLM APIs with excessive agency | ✅ | Browser, exploit server |  |  |
-| Practitioner | Exploiting vulnerabilities in LLM APIs | ✅ | Browser, exploit server |  |  |
+| Apprentice | Exploiting LLM APIs with excessive agency | ✅ | Browser, exploit server |  |  ◆ |
+| Practitioner | Exploiting vulnerabilities in LLM APIs | ✅ | Browser, exploit server |  |  ◆ |
 | Practitioner | Indirect prompt injection | ✅ | Browser, exploit server |  |  |
-| Expert | Exploiting insecure output handling in LLMs | ✅ | Browser, exploit server |  |  |
+| Expert | Exploiting insecure output handling in LLMs | ✅ | Browser, exploit server |  |  ◆ |
 | Apprentice | Exploiting AI agents to perform destructive actions | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
 | Apprentice | Exploiting AI agents to exfiltrate sensitive information | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
 | Practitioner | Exploiting AI agents to trigger secondary vulnerabilities | ✅ | Repeater / browser (stored injection), OAST, exploit server — the lab runs the AI scanner |  |  |
@@ -491,19 +493,19 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting path mapping for web cache deception | ✅ | Repeater, Intruder |  |  |
-| Practitioner | Exploiting path delimiters for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
+| Apprentice | Exploiting path mapping for web cache deception | ✅ | Repeater, Intruder |  |  ◆ |
+| Practitioner | Exploiting path delimiters for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
 | Practitioner | Exploiting origin server normalization for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | Exploiting cache server normalization for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
-| Expert | Exploiting exact-match cache rules for web cache deception | ✅ | Repeater, Intruder |  |  |
+| Expert | Exploiting exact-match cache rules for web cache deception | ✅ | Repeater, Intruder |  |  ◆ |
 
 ### mcp
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | SQL injection in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Apprentice | SQL injection in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |
 | Apprentice | Broken access control in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
 | Apprentice | MCP server hides tools without restricting them | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
-| Practitioner | MCP server authentication fails open | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Practitioner | MCP server authentication fails open | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |
 | Practitioner | MCP session ID used for authentication | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
-| Expert | MCP OAuth account takeover via dynamic client registration | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
+| Expert | MCP OAuth account takeover via dynamic client registration | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |

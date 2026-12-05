@@ -166,8 +166,16 @@ def classify(lab: dict) -> tuple[str, str, list[str]]:
     raise ValueError(f"no rule for {lab}")
 
 
+# Faz 17 field sample: 2-3 labs per topic (Apprentice, Practitioner, Expert where there is
+# one), chosen 2026-12-05. One title per line in field-sample.txt.
+SAMPLE = {t.strip() for t in (Path(__file__).with_name("field-sample.txt")).read_text("utf-8").splitlines() if t.strip()}
+
+
 def main() -> None:
     labs = load()
+    unknown = SAMPLE - {l["title"] for l in labs}
+    if unknown:
+        raise ValueError(f"field-sample.txt names labs not in the list: {sorted(unknown)}")
     for lab in labs:
         lab["status"], lab["tools"], lab["gaps"] = classify(lab)
     count = Counter(l["status"] for l in labs)
@@ -189,6 +197,9 @@ def main() -> None:
          f"{ICON[MISSING]} blocked by a missing feature: **{count[MISSING]}** · {ICON[CHECK]} needs checking: **{count[CHECK]}** · "
          f"solved: **{len(SOLVED)}**",
          "",
+         f"**Field sample (Faz 17):** {len(SAMPLE & set(SOLVED))} of {len(SAMPLE)} solved — 2–3 labs per topic, "
+         "marked ◆ below (`docs/labs/field-sample.txt`).",
+         "",
          "- ✅ every feature the lab needs exists",
          "- 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)",
          "- ❌ a feature the lab needs is missing",
@@ -208,7 +219,7 @@ def main() -> None:
         o += ["", f"### {t}", "", "| Level | Lab | Status | Blackwall | Gap | Solved |", "|---|---|---|---|---|---|"]
         for l in ls:
             o.append(f"| {LEVEL[l['level']]} | {l['title']} | {ICON[l['status']]} | {l['tools']} | "
-                     f"{', '.join(l['gaps'])} | {SOLVED.get(l['title'], '')} |")
+                     f"{', '.join(l['gaps'])} | {SOLVED.get(l['title'], '')}{' ◆' if l['title'] in SAMPLE else ''} |")
     OUT.write_text("\n".join(o) + "\n", "utf-8")
     print(f"{len(labs)} labs: " + ", ".join(f"{k}={v}" for k, v in count.items()))
     print("gaps: " + ", ".join(f"{k}={v}" for k, v in gap_labs.most_common()))
