@@ -147,6 +147,8 @@ SOLVED: dict[str, str] = {
     "SQL injection attack, querying the database type and version on Oracle": "2026-12-05",
     "Reflected XSS into HTML context with nothing encoded": "2026-12-05",
     "DOM XSS in document.write sink using source location.search inside a select element": "2026-12-05",
+    "DOM XSS using web messages": "2026-12-05",
+    "Exploiting DOM clobbering to enable XSS": "2026-12-05",
 }
 
 

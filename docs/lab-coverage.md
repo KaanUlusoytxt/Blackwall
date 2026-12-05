@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **17**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **19**
 
-**Field sample (Faz 17):** 17 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 19 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -159,12 +159,12 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | DOM XSS using web messages | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  ◆ |
+| Practitioner | DOM XSS using web messages | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  | 2026-12-05 ◆ |
 | Practitioner | DOM XSS using web messages and a JavaScript URL | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM XSS using web messages and JSON.parse | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM-based open redirection | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
 | Practitioner | DOM-based cookie manipulation | ✅ | DOM scanner (web messages, open redirect, cookie sinks; confirmed payloads), exploit server |  |  |
-| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  ◆ |
+| Expert | Exploiting DOM clobbering to enable XSS | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 | 2026-12-05 ◆ |
 | Expert | Clobbering DOM attributes to bypass HTML filters | 🟡 | DOM scanner (clobbering candidates), Repeater, exploit server | G14 |  |
 
 ### cors
