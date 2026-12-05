@@ -81,7 +81,8 @@ def results(proxy, lab):
     try:
         with TestClient(app, base_url="http://127.0.0.1:8000") as c:
             c.headers["X-Blackwall-Token"] = "test-token"
-            r = c.post("/api/tools/domscan", json={"urls": [lab + p for p in domlab.PAGES], "timeout": 10})
+            r = c.post("/api/tools/domscan", json={"urls": [lab + p + (("?" + domlab.START_QUERY[p]) if p in domlab.START_QUERY else "")
+                                                       for p in domlab.PAGES], "timeout": 10})
             assert r.status_code == 200, r.text
             jid = r.json()["job_id"]
             deadline = time.time() + 400
@@ -106,6 +107,7 @@ def _found(results, path, kind=None):
 @pytest.mark.parametrize("path,source,sink", [
     ("/innerhtml", "query:search", "innerHTML"),
     ("/docwrite-select", "query:storeId", "document.write"),     # needs the </select> breakout
+    ("/product", "query:storeId", "document.write"),             # page 400s without its own productId
     ("/hash-jq", "location.hash (hashchange)", "jQuery()"),
     ("/webmsg", "postMessage (string)", "innerHTML"),
     ("/webmsg-js", "postMessage (string)", "navigation"),        # javascript: URL with "https:" in it

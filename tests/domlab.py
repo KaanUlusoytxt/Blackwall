@@ -110,7 +110,18 @@ var term = new URLSearchParams(location.search).get("search") || "";
 document.getElementById("out").innerHTML = term.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 </script>""",
     "/clobber": """<script>var appConfig = window.appConfig || { avatar: "/a.png" };</script>""",
+    # Like PortSwigger's product page: without a valid productId the server answers 400 and
+    # no script runs, so the scanner must keep the page's own parameters while probing.
+    "/product": """<form><script>
+var store = new URLSearchParams(location.search).get("storeId");
+document.write("<select name=s>");
+if (store) document.write("<option selected>" + store + "</option>");
+document.write("<option>London</option></select>");
+</script></form>""",
 }
+
+# Query strings the scan starts from (the page's own parameters).
+START_QUERY = {"/product": "productId=1"}
 
 
 class _H(BaseHTTPRequestHandler):
@@ -118,8 +129,17 @@ class _H(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        u = urlsplit(self.path)
+        path = u.path
         body = PAGES.get(path)
+        if path == "/product" and "productId=1" not in u.query.split("&"):
+            body, status = '"Invalid product ID"', 400
+            data = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if body is None:
             self.send_response(404)
             self.send_header("Content-Length", "0")

@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **13**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **17**
 
-**Field sample (Faz 17):** 13 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 17 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -75,9 +75,9 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | SQL injection vulnerability in WHERE clause allowing retrieval of hidden data | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  ◆ |
+| Apprentice | SQL injection vulnerability in WHERE clause allowing retrieval of hidden data | ✅ | Repeater, Intruder, OAST (Collaborator) |  | 2026-12-05 ◆ |
 | Apprentice | SQL injection vulnerability allowing login bypass | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
-| Practitioner | SQL injection attack, querying the database type and version on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  ◆ |
+| Practitioner | SQL injection attack, querying the database type and version on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  | 2026-12-05 ◆ |
 | Practitioner | SQL injection attack, querying the database type and version on MySQL and Microsoft | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | SQL injection attack, listing the database contents on non-Oracle databases | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
 | Practitioner | SQL injection attack, listing the database contents on Oracle | ✅ | Repeater, Intruder, OAST (Collaborator) |  |  |
@@ -98,7 +98,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Reflected XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  ◆ |
+| Apprentice | Reflected XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  | 2026-12-05 ◆ |
 | Apprentice | Stored XSS into HTML context with nothing encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | DOM XSS in document.write sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Apprentice | DOM XSS in innerHTML sink using source location.search | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
@@ -107,7 +107,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | Reflected XSS into attribute with angle brackets HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Stored XSS into anchor href attribute with double quotes HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Reflected XSS into a JavaScript string with angle brackets HTML encoded | ✅ | Repeater, exploit server |  |  |
-| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  |  ◆ |
+| Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  | 2026-12-05 ◆ |
 | Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Reflected DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Stored DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |

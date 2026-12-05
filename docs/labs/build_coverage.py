@@ -143,6 +143,10 @@ SOLVED: dict[str, str] = {
     "Basic clickjacking with CSRF token protection": "2026-12-05",
     "Clickjacking with form input data prefilled from a URL parameter": "2026-12-05",
     "Clickjacking with a frame buster script": "2026-12-05",
+    "SQL injection vulnerability in WHERE clause allowing retrieval of hidden data": "2026-12-05",
+    "SQL injection attack, querying the database type and version on Oracle": "2026-12-05",
+    "Reflected XSS into HTML context with nothing encoded": "2026-12-05",
+    "DOM XSS in document.write sink using source location.search inside a select element": "2026-12-05",
 }
 
 

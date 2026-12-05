@@ -215,6 +215,8 @@ CLICK_PAYLOAD_LINKS_JS = r"""
   if (a.getAttribute("href").indexOf("__bwFire") >= 0) { try { a.click(); n++; } catch (e) {} } return n; })()
 """
 
+MAX_OWN_PARAMS = 10          # the page's own query parameters, one load each
+
 EXTRA_PARAMS = ("q", "search", "query", "s", "keyword", "id", "url", "redirect", "redirect_uri", "return",
                 "returnUrl", "returnPath", "next", "goto", "dest", "target", "callback", "page", "name",
                 "lang", "ref", "productId", "storeId", "message", "msg", "error", "path", "file", "view")
@@ -541,19 +543,30 @@ class DomScanner:
         if "url" in checks and self.running():
             job["current"] = f"{url} · URL sources"
             tokens: dict[str, dict] = {}
-            pairs = []
             existing = parse_qsl(urlsplit(url).query, keep_blank_values=True)
-            names = [k for k, _ in existing] + [p for p in EXTRA_PARAMS if p not in dict(existing)]
-            for n in names:
+            # The page's own parameters keep their values here: a page often needs them to
+            # render at all (productId=1 → a canary there gives "Invalid product ID" and no
+            # script runs). Extra names get canaries alongside; each existing parameter is
+            # then tried on its own, the others untouched.
+            pairs = []
+            for n in [p for p in EXTRA_PARAMS if p not in dict(existing)]:
                 t = new_token()
                 tokens[t] = {"source": f"query:{n}", "src": ("query", n)}
                 pairs.append((n, canary_url(t)))
-            qurl = with_params(url, pairs, keep=False)
+            qurl = with_params(url, pairs)
             note(self.load(qurl), tokens)
             for i in range(min(clickable, 6)):
                 if not self.running():
                     break
                 note(self.load(qurl, click=i), tokens, click=i)
+            for name in list(dict(existing))[:MAX_OWN_PARAMS]:
+                if not self.running():
+                    break
+                t = new_token()
+                one = {t: {"source": f"query:{name}", "src": ("query", name)}}
+                tokens.update(one)
+                note(self.load(with_params(url, [(k, canary_url(t) if k == name else v) for k, v in existing],
+                                           keep=False)), one)
             # fragment on load, then a hashchange
             t1, t2 = new_token(), new_token()
             tokens[t1] = {"source": "location.hash", "src": ("hash", None)}
