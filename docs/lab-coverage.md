@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **20**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **24**
 
-**Field sample (Faz 17):** 20 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 24 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -179,21 +179,21 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting XXE using external entities to retrieve files | ✅ | Repeater, OAST, exploit server |  |  ◆ |
+| Apprentice | Exploiting XXE using external entities to retrieve files | ✅ | Repeater, OAST, exploit server |  | 2026-12-05 ◆ |
 | Apprentice | Exploiting XXE to perform SSRF attacks | ✅ | Repeater, OAST, exploit server |  |  |
-| Practitioner | Blind XXE with out-of-band interaction | ✅ | Repeater, OAST, exploit server |  |  ◆ |
+| Practitioner | Blind XXE with out-of-band interaction | ✅ | Repeater, OAST, exploit server |  | 2026-12-05 ◆ |
 | Practitioner | Blind XXE with out-of-band interaction via XML parameter entities | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting blind XXE to exfiltrate data using a malicious external DTD | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting blind XXE to retrieve data via error messages | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting XInclude to retrieve files | ✅ | Repeater, OAST, exploit server |  |  |
 | Practitioner | Exploiting XXE via image file upload | ✅ | Repeater, OAST, exploit server |  |  |
-| Expert | Exploiting XXE to retrieve data by repurposing a local DTD | ✅ | Repeater, OAST, exploit server |  |  ◆ |
+| Expert | Exploiting XXE to retrieve data by repurposing a local DTD | ✅ | Repeater, OAST, exploit server |  | 2026-12-05 ◆ |
 
 ### ssrf
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic SSRF against the local server | ✅ | Repeater, Intruder, OAST |  |  ◆ |
+| Apprentice | Basic SSRF against the local server | ✅ | Repeater, Intruder, OAST |  | 2026-12-05 ◆ |
 | Apprentice | Basic SSRF against another back-end system | ✅ | Repeater, Intruder, OAST |  |  |
 | Practitioner | Blind SSRF with out-of-band detection | ✅ | Repeater, Intruder, OAST |  |  ◆ |
 | Practitioner | SSRF with blacklist-based input filter | ✅ | Repeater, Intruder, OAST |  |  |

@@ -150,6 +150,10 @@ SOLVED: dict[str, str] = {
     "DOM XSS using web messages": "2026-12-05",
     "Exploiting DOM clobbering to enable XSS": "2026-12-05",
     "CORS vulnerability with basic origin reflection": "2026-12-05",
+    "Exploiting XXE using external entities to retrieve files": "2026-12-05",
+    "Blind XXE with out-of-band interaction": "2026-12-05",
+    "Exploiting XXE to retrieve data by repurposing a local DTD": "2026-12-05",
+    "Basic SSRF against the local server": "2026-12-05",
 }
 
 

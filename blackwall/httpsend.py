@@ -241,6 +241,23 @@ def _finish(resp: httpx.Response, chunks: list, note: Optional[str]) -> None:
         resp.extensions["bw_stream_note"] = note
 
 
+def _set_body(resp: httpx.Response, raw: bytes) -> None:
+    """Decode the body as Content-Encoding says; if that fails, keep the raw bytes.
+
+    A server may send ``Content-Encoding: gzip`` over a body that is not gzip (seen on a
+    real lab's SSRF stock check). httpx would raise and the whole response would be
+    lost; a proxy tool must show what arrived instead.
+    """
+    try:
+        decoder = resp._get_content_decoder()
+        body = decoder.decode(raw) + decoder.flush()
+    except Exception as exc:  # noqa: BLE001 — any decoder error: show the wire bytes
+        body = raw
+        enc = resp.headers.get("content-encoding", "")
+        resp.extensions["bw_stream_note"] = f"Content-Encoding: {enc} could not be decoded ({type(exc).__name__}); raw body shown"
+    resp._content = body
+
+
 def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
     """client.send that reads event streams up to the JSON-RPC response.
 
@@ -251,7 +268,7 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
     resp = client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):
-            resp.read()
+            _set_body(resp, b"".join(resp.iter_raw()))
             return resp
         rpc_id, chunks, note = _rpc_id(req.content), [], None
         try:
@@ -275,7 +292,7 @@ async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redir
     resp = await client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):
-            await resp.aread()
+            _set_body(resp, b"".join([c async for c in resp.aiter_raw()]))
             return resp
         rpc_id, chunks, note = _rpc_id(req.content), [], None
         try:
