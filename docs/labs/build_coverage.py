@@ -154,6 +154,8 @@ SOLVED: dict[str, str] = {
     "Blind XXE with out-of-band interaction": "2026-12-05",
     "Exploiting XXE to retrieve data by repurposing a local DTD": "2026-12-05",
     "Basic SSRF against the local server": "2026-12-05",
+    "Blind SSRF with out-of-band detection": "2026-12-05",
+    "Blind SSRF with Shellshock exploitation": "2026-12-05",
 }
 
 
