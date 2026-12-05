@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **19**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **20**
 
-**Field sample (Faz 17):** 19 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 20 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -171,7 +171,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | CORS vulnerability with basic origin reflection | ✅ | Repeater, exploit server |  |  ◆ |
+| Apprentice | CORS vulnerability with basic origin reflection | ✅ | Repeater, exploit server |  | 2026-12-05 ◆ |
 | Apprentice | CORS vulnerability with trusted null origin | ✅ | Repeater, exploit server |  |  |
 | Practitioner | CORS vulnerability with trusted insecure protocols | ✅ | Repeater, exploit server |  |  ◆ |
 
