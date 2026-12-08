@@ -187,6 +187,9 @@ SOLVED: dict[str, str] = {
     "Remote code execution via web shell upload": "2026-12-08",
     "Web shell upload via path traversal": "2026-12-08",
     "Web shell upload via race condition": "2026-12-08",
+    "JWT authentication bypass via unverified signature": "2026-12-08",
+    "JWT authentication bypass via weak signing key": "2026-12-08",
+    "JWT authentication bypass via algorithm confusion": "2026-12-08",
 }
 
 
