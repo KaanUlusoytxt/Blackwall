@@ -171,6 +171,8 @@ SOLVED: dict[str, str] = {
     "Cross-site WebSocket hijacking": "2026-12-08",
     "Web cache poisoning with an unkeyed header": "2026-12-08",
     "Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria": "2026-12-08",
+    "Modifying serialized objects": "2026-12-08",
+    "Modifying serialized data types": "2026-12-08",
 }
 
 

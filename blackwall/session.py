@@ -176,8 +176,16 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
     return [(n, v) for n, (_, v) in picked.items()]
 
 
-def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Merge cookies into the Cookie header: same names are replaced, new ones added."""
+# Tools whose request the user writes by hand: the jar fills in missing cookies but
+# never overwrites one the user typed (an edited session cookie, a §payload§ in a
+# cookie). Scanners and crawlers replay old requests, so there the jar wins.
+USER_AUTHORED_TOOLS = {"repeater", "intruder"}
+
+
+def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]],
+                  keep_existing: bool = False) -> list[tuple[str, str]]:
+    """Merge cookies into the Cookie header: same names are replaced (kept when
+    ``keep_existing``), new ones added."""
     if not cookies:
         return headers
     existing: list[tuple[str, str]] = []
@@ -188,6 +196,11 @@ def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]]
                 if sep and n:
                     existing.append((n, val))
     new = {n: v for n, v in cookies}
+    if keep_existing:
+        for n, _v in existing:
+            new.pop(n, None)
+        if not new:
+            return headers
     merged = [(n, new.pop(n)) if n in new else (n, v) for n, v in existing]
     merged += list(new.items())
     out = [(k, v) for k, v in headers if k.lower() != "cookie"]
@@ -385,8 +398,16 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
         finally:
             conn.close()
         if cookies and tool in jar_cfg["tools"]:
-            headers = merge_cookies(headers, cookies)
-            notes.append(f"cookie jar: {', '.join(n for n, _ in cookies)}")
+            mine = tool in USER_AUTHORED_TOOLS
+            typed = {n for k, v in headers if k.lower() == "cookie"
+                     for n, sep, _ in (p.strip().partition("=") for p in v.split(";")) if sep}
+            headers = merge_cookies(headers, cookies, keep_existing=mine)
+            used = [n for n, _ in cookies if not (mine and n in typed)]
+            kept = [n for n, _ in cookies if mine and n in typed]
+            if used:
+                notes.append(f"cookie jar: {', '.join(used)}")
+            if kept:
+                notes.append(f"cookie jar: kept your {', '.join(kept)}")
     for res in macro_results:
         if res["cookies"]:
             headers = merge_cookies(headers, list(res["cookies"].items()))
