@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **50**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **51**
 
-**Field sample (Faz 17):** 50 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 51 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -376,7 +376,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Routing-based SSRF | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 | Practitioner | SSRF via flawed request parsing | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  |
 | Practitioner | Host validation bypass via connection state attack | ✅ | Raw (two requests on one connection, sequential) |  |  |
-| Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  |  ◆ |
+| Expert | Password reset poisoning via dangling markup | ✅ | Repeater, Intruder (Host payloads), OAST |  | 2026-12-08 ◆ |
 
 ### oauth
 

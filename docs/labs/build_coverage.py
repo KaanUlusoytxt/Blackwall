@@ -180,6 +180,7 @@ SOLVED: dict[str, str] = {
     "Low-level logic flaw": "2026-12-08",
     "Bypassing access controls using email address parsing discrepancies": "2026-12-08",
     "Basic password reset poisoning": "2026-12-08",
+    "Password reset poisoning via dangling markup": "2026-12-08",
 }
 
 
