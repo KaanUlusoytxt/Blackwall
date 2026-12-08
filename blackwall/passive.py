@@ -85,7 +85,8 @@ CATALOG: dict[str, dict] = {
                  "The response contains a stack trace or detailed error, leaking internals."),
         "fix": ("Üretimde genel hata sayfası kullanın.", "Use a generic error page in production.")},
     "version-disclosure": {"sev": "info", "name": ("Yazılım sürümü açığa çıkıyor", "Software version disclosed"),
-        "desc": ("Server / X-Powered-By başlığı sürüm bilgisi veriyor.", "Server / X-Powered-By headers reveal versions."),
+        "desc": ("Server / X-Powered-By başlığı ya da sayfadaki hata/banner metni sürüm bilgisi veriyor.",
+                 "Server / X-Powered-By headers or an error page / banner in the body reveal versions."),
         "fix": ("Sürüm bilgisini başlıklardan kaldırın.", "Remove version details from headers.")},
     "secret-in-response": {"sev": "high", "name": ("Yanıtta gizli anahtar", "Secret in response"),
         "desc": ("Yanıtta özel anahtar ya da bulut erişim anahtarına benzeyen bir değer var.",
@@ -165,7 +166,10 @@ SQL_ERRORS = re.compile(
     r"Unclosed quotation mark after the character string|quoted string not properly terminated|"
     r"syntax error at or near|Warning: mysqli?_)", re.I)
 STACK = re.compile(
-    r"(Traceback \(most recent call last\)|at [a-zA-Z0-9_$.]+\([A-Za-z0-9_]+\.java:\d+\)|"
+    r"(Traceback \(most recent call last\)|"
+    # Java frames, incl. module prefixes (java.base/java.lang.X) and obfuscated
+    # frames without line numbers: "(Unknown Source)", "(Native Method)"
+    r"at [a-zA-Z0-9_$./]+\((?:[A-Za-z0-9_$]+\.java:\d+|Unknown Source|Native Method)\)|"
     r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
     r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]+:\d+:\d+)")
 SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
@@ -175,6 +179,12 @@ PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d
                         r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|dev|test|local|co|edu|gov|[a-z]{2})\b")
 VERSION = re.compile(r"\d+\.\d+")
+# Framework / server banners that error pages print in the body (headers are checked separately).
+BODY_VERSION = re.compile(
+    r"(Apache Struts(?: 2)? \d+\.\d+(?:\.\d+)*|Apache Tomcat/\d+\.\d+(?:\.\d+)*|Jetty\(?\d+\.\d+[\w.-]*|"
+    r"Spring Boot v?\d+\.\d+(?:\.\d+)*|PHP Version \d+\.\d+(?:\.\d+)*|Werkzeug/\d+\.\d+(?:\.\d+)*|"
+    r"Django(?: version)? \d+\.\d+(?:\.\d+)*|ASP\.NET Version:\s*\d+\.\d+(?:\.\d+)*)")
+BODY_VERSION_HINTS = ("struts", "tomcat", "jetty", "spring boot", "php version", "werkzeug", "django", "asp.net version")
 # Cheap substring pre-checks (on the lower-cased body) before the slower patterns:
 # a pattern can only match when one of its literals is present.
 SQL_HINTS = ("sql", "ora-", "postgres", "pg_query", "unterminated quoted", "ole db", "unclosed quotation",
@@ -304,6 +314,9 @@ def check_flow(f: dict) -> list[dict]:
         m = STACK.search(sample)
         if m and not (f.get("source") == "discovery"):
             add("stack-trace", path, sample[max(0, m.start() - 60): m.end() + 200])
+        m = BODY_VERSION.search(sample) if any(h in low for h in BODY_VERSION_HINTS) else None
+        if m:
+            add("version-disclosure", f"body|{m.group(0)}", m.group(0), url, where=path)
         m = SECRETS.search(sample)
         if m:
             add("secret-in-response", f"{path}|{m.group(0)[:20]}", m.group(0)[:60] + "…")
