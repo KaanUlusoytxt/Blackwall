@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **34**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **37**
 
-**Field sample (Faz 17):** 34 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 37 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -283,10 +283,10 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Username enumeration via different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
+| Apprentice | Username enumeration via different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  | 2026-12-08 ◆ |
 | Apprentice | 2FA simple bypass | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Apprentice | Password reset broken logic | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
-| Practitioner | Username enumeration via subtly different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
+| Practitioner | Username enumeration via subtly different responses | ✅ | Intruder (pitchfork, grep, timing), session macros |  | 2026-12-08 ◆ |
 | Practitioner | Username enumeration via response timing | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Broken brute-force protection, IP block | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Username enumeration via account lock | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
@@ -295,7 +295,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Offline password cracking | 🟡 | Repeater, OAST | EXT |  |
 | Practitioner | Password reset poisoning via middleware | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 | Practitioner | Password brute-force via password change | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
-| Expert | Broken brute-force protection, multiple credentials per request | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  ◆ |
+| Expert | Broken brute-force protection, multiple credentials per request | ✅ | Intruder (pitchfork, grep, timing), session macros |  | 2026-12-08 ◆ |
 | Expert | 2FA bypass using a brute-force attack | ✅ | Intruder (pitchfork, grep, timing), session macros |  |  |
 
 ### websockets

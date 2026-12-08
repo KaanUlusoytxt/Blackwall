@@ -164,6 +164,9 @@ SOLVED: dict[str, str] = {
     "File path traversal, traversal sequences blocked with absolute path bypass": "2026-12-05",
     "Unprotected admin functionality": "2026-12-05",
     "URL-based access control can be circumvented": "2026-12-05",
+    "Username enumeration via different responses": "2026-12-08",
+    "Username enumeration via subtly different responses": "2026-12-08",
+    "Broken brute-force protection, multiple credentials per request": "2026-12-08",
 }
 
 
