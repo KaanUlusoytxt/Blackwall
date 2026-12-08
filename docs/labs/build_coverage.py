@@ -170,6 +170,7 @@ SOLVED: dict[str, str] = {
     "Manipulating WebSocket messages to exploit vulnerabilities": "2026-12-08",
     "Cross-site WebSocket hijacking": "2026-12-08",
     "Web cache poisoning with an unkeyed header": "2026-12-08",
+    "Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria": "2026-12-08",
 }
 
 

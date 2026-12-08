@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **40**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **41**
 
-**Field sample (Faz 17):** 40 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 41 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -319,7 +319,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Parameter cloaking | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | Web cache poisoning via a fat GET request | ✅ | Repeater, Param Miner |  |  |
 | Practitioner | URL normalization | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
-| Expert | Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria | ✅ | Repeater, Param Miner |  |  ◆ |
+| Expert | Web cache poisoning to exploit a DOM vulnerability via a cache with strict cacheability criteria | ✅ | Repeater, Param Miner |  | 2026-12-08 ◆ |
 | Expert | Combining web cache poisoning vulnerabilities | ✅ | Repeater, Param Miner |  |  |
 | Expert | Cache key injection | ✅ | Repeater, Param Miner |  |  |
 | Expert | Internal cache poisoning | ✅ | Repeater, Param Miner |  |  |
