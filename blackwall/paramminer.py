@@ -49,6 +49,15 @@ IP_HEADERS = {"x-forwarded-for", "x-real-ip", "x-client-ip", "x-remote-ip", "x-r
 URL_HEADERS = {"x-original-url", "x-rewrite-url", "x-override-url"}
 
 
+def _bust(url: str) -> str:
+    """Add a unique cache-buster query parameter, so a cached response never hides
+    a guess (a cache keyed on the URL would otherwise answer every header probe
+    with the first response it stored)."""
+    sp = urlsplit(url)
+    cb = "bwcb=" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query + ("&" if sp.query else "") + cb, sp.fragment))
+
+
 def _canary() -> str:
     return "bw" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(7))
 
@@ -65,8 +74,8 @@ def _with_params(base: active.Base, pairs: list[tuple[str, str]], where: str) ->
 
 async def mine(job: dict, base: active.Base, send: Callable[..., Awaitable[active.Resp]],
                report: Callable[..., None]) -> None:
-    b1 = await send(base.url, base.headers, base.body)
-    b2 = await send(base.url, base.headers, base.body)
+    b1 = await send(_bust(base.url), base.headers, base.body)
+    b2 = await send(_bust(base.url), base.headers, base.body)
     if b1.error:
         job["log"].append(f"baseline failed: {b1.error}")
         return
@@ -90,6 +99,7 @@ async def mine(job: dict, base: active.Base, send: Callable[..., Awaitable[activ
                 return
             vals = {n: _canary() for n in group}
             url, headers, body = _with_params(base, list(vals.items()), where)
+            url = _bust(url)
             r = await send(url, headers, body)
             hits = [n for n, v in vals.items() if v in r.text]
             for n in hits:
@@ -134,7 +144,7 @@ async def mine(job: dict, base: active.Base, send: Callable[..., Awaitable[activ
             else:
                 value = c
             headers = [(k, v) for k, v in base.headers if k.lower() != low] + [(name, value)]
-            r = await send(base.url, headers, base.body)
+            r = await send(_bust(base.url), headers, base.body)
             if r.error:
                 continue
             if c in r.text or c in " ".join(v for _k, v in r.headers):

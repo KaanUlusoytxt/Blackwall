@@ -169,6 +169,7 @@ SOLVED: dict[str, str] = {
     "Broken brute-force protection, multiple credentials per request": "2026-12-08",
     "Manipulating WebSocket messages to exploit vulnerabilities": "2026-12-08",
     "Cross-site WebSocket hijacking": "2026-12-08",
+    "Web cache poisoning with an unkeyed header": "2026-12-08",
 }
 
 
