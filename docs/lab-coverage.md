@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **49**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **50**
 
-**Field sample (Faz 17):** 49 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 50 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -370,7 +370,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Basic password reset poisoning | ✅ | Repeater, Intruder (Host payloads), OAST |  |  ◆ |
+| Apprentice | Basic password reset poisoning | ✅ | Repeater, Intruder (Host payloads), OAST |  | 2026-12-08 ◆ |
 | Apprentice | Host header authentication bypass | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
 | Practitioner | Web cache poisoning via ambiguous requests | ✅ | Repeater (verbatim: duplicate Host / absolute-form) |  |  ◆ |
 | Practitioner | Routing-based SSRF | ✅ | Repeater, Intruder (Host payloads), OAST |  |  |
