@@ -184,6 +184,9 @@ SOLVED: dict[str, str] = {
     "Authentication bypass via OAuth implicit flow": "2026-12-08",
     "SSRF via OpenID dynamic client registration": "2026-12-08",
     "Stealing OAuth access tokens via a proxy page": "2026-12-08",
+    "Remote code execution via web shell upload": "2026-12-08",
+    "Web shell upload via path traversal": "2026-12-08",
+    "Web shell upload via race condition": "2026-12-08",
 }
 
 
