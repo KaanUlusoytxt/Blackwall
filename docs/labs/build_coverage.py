@@ -181,6 +181,9 @@ SOLVED: dict[str, str] = {
     "Bypassing access controls using email address parsing discrepancies": "2026-12-08",
     "Basic password reset poisoning": "2026-12-08",
     "Password reset poisoning via dangling markup": "2026-12-08",
+    "Authentication bypass via OAuth implicit flow": "2026-12-08",
+    "SSRF via OpenID dynamic client registration": "2026-12-08",
+    "Stealing OAuth access tokens via a proxy page": "2026-12-08",
 }
 
 
