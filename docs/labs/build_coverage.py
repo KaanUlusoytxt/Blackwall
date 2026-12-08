@@ -178,6 +178,7 @@ SOLVED: dict[str, str] = {
     "Information disclosure in version control history": "2026-12-08",
     "Excessive trust in client-side controls": "2026-12-08",
     "Low-level logic flaw": "2026-12-08",
+    "Bypassing access controls using email address parsing discrepancies": "2026-12-08",
 }
 
 
