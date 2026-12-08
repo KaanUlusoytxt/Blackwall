@@ -167,6 +167,8 @@ SOLVED: dict[str, str] = {
     "Username enumeration via different responses": "2026-12-08",
     "Username enumeration via subtly different responses": "2026-12-08",
     "Broken brute-force protection, multiple credentials per request": "2026-12-08",
+    "Manipulating WebSocket messages to exploit vulnerabilities": "2026-12-08",
+    "Cross-site WebSocket hijacking": "2026-12-08",
 }
 
 
