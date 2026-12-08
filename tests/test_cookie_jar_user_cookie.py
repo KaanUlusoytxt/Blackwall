@@ -42,3 +42,76 @@ def test_macro_relogin_cookie_still_wins_in_repeater(monkeypatch):
     res = [{"cookies": {"session": "NEWLOGIN"}, "values": {}}]
     cookie, _ = _prep(monkeypatch, "repeater", [("Cookie", "session=EXPIRED")], res)
     assert "session=NEWLOGIN" in cookie
+
+
+# Real case (PortSwigger "Scanning non-standard data structures"): the active
+# scanner put its payloads into the session cookie, and the jar put the real
+# session value back before every request: cookie insertion points were never tested.
+def test_scanner_payload_cookie_survives_jar(monkeypatch):
+    cookie, notes = _prep(monkeypatch, "scanner", [("Cookie", "session=PAYLOAD; lang=fr")])
+    assert cookie == "session=JAR; lang=en"            # unmarked: the jar still refreshes all
+    h, keep = session.pop_keep_cookies([("Cookie", "session=PAYLOAD"), ("X-Blackwall-Keep-Cookie", "session")])
+    assert keep == {"session"} and all(k.lower() != "x-blackwall-keep-cookie" for k, _ in h)
+    monkeypatch.setattr(session, "jar_cookies_for", lambda conn, host, path: [("session", "JAR"), ("lang", "en")])
+    _u, h2, _b = session._prepare(CFG, "scanner", "https://lab.example/", h, None, [], [], keep)
+    assert dict(h2)["Cookie"] == "session=PAYLOAD; lang=en"
+
+
+def test_marked_cookie_survives_macro_relogin(monkeypatch):
+    monkeypatch.setattr(session, "jar_cookies_for", lambda conn, host, path: [])
+    res = [{"cookies": {"session": "NEWLOGIN", "other": "x"}, "values": {}}]
+    _u, h, _b = session._prepare(CFG, "scanner", "https://lab.example/", [("Cookie", "session=PAYLOAD")], None,
+                                 res, [], frozenset({"session"}))
+    assert dict(h)["Cookie"] == "session=PAYLOAD; other=x"
+
+
+def test_cookie_insertion_point_marks_its_cookie():
+    from blackwall import active
+    base = active.Base(method="GET", url="https://lab.example/", headers=[("Cookie", "a=1; session=wiener:tok")], body=b"")
+    ip = next(p for p in active.insertion_points(base) if p.kind == "cookie" and p.name == "session") \
+        if hasattr(active, "insertion_points") else active.InsertionPoint("cookie", "session", "wiener:tok", 1)
+    _url, headers, _body = active.build(base, ip, "PAYLOAD")
+    assert ("X-Blackwall-Keep-Cookie", "session") in headers
+    assert "session=PAYLOAD" in dict(headers)["Cookie"]
+
+
+def test_tampered_cookie_probe_never_triggers_relogin(monkeypatch):
+    """Scanning the session cookie: a probe gets "session invalid" on purpose. A macro
+    re-login there rotated the token and every later probe of the scan used a dead one."""
+    import httpx
+    rule = {"name": "lab", "enabled": True, "tools": ["scanner"], "hosts": [], "macro_id": 1,
+            "when": "invalid", "invalid_where": "location", "invalid_regex": "/login"}
+    from blackwall import config
+    cfg = dict(config.load(), session={"cookie_jar": {"enabled": True, "from_proxy": True, "tools": ["scanner"]},
+                                       "rules": [rule]})
+    monkeypatch.setattr(config, "load", lambda *a, **k: cfg)
+    monkeypatch.setattr(session, "jar_cookies_for", lambda conn, host, path: [("session", "JAR")])
+    observed = []
+    monkeypatch.setattr(session, "_observe", lambda resp, cfg: observed.append(resp))
+    calls = []
+
+    def macro(*a, **k):
+        calls.append(a)
+        raise RuntimeError("macro ran")
+    monkeypatch.setattr(session, "_run_rule_macros", macro)
+    seen = []
+    from blackwall import httpsend
+
+    def fake_send(client, req, follow_redirects):
+        seen.append(req.headers.get("cookie"))
+        return httpx.Response(302, headers={"Location": "/login"}, request=req)
+    monkeypatch.setattr(httpsend, "send_sync", fake_send)
+    monkeypatch.setattr(session, "_plugin_response", lambda *a, **k: None)
+    with httpx.Client() as client:
+        session.send_sync(client, tool="scanner", method="GET", url="https://lab.example/my-account",
+                          headers=[("Cookie", "session=PAYLOAD"), ("X-Blackwall-Keep-Cookie", "session")],
+                          body=None, follow_redirects=False)
+        assert calls == [] and seen == ["session=PAYLOAD"]
+        # its Set-Cookie (here the server re-issued ":token" with no user) must not reach the jar
+        assert observed == []
+        # an ordinary scanner request still re-logs in when the session expires
+        import pytest
+        with pytest.raises(RuntimeError, match="macro ran"):
+            session.send_sync(client, tool="scanner", method="GET", url="https://lab.example/my-account",
+                              headers=[("Cookie", "session=OLD")], body=None, follow_redirects=False)
+        assert len(calls) == 1

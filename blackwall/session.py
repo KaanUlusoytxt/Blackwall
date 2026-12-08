@@ -182,10 +182,23 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
 USER_AUTHORED_TOOLS = {"repeater", "intruder"}
 
 
+# Internal marker a tool adds to say "this cookie carries my payload": the jar and
+# macro re-logins must not overwrite it (the active scanner's cookie insertion
+# points). Stripped before sending; never reaches the wire.
+KEEP_COOKIE_HEADER = "x-blackwall-keep-cookie"
+
+
+def pop_keep_cookies(headers: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], frozenset]:
+    keep = frozenset(v.strip() for k, v in headers if k.lower() == KEEP_COOKIE_HEADER and v.strip())
+    if not keep:
+        return headers, keep
+    return [(k, v) for k, v in headers if k.lower() != KEEP_COOKIE_HEADER], keep
+
+
 def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]],
-                  keep_existing: bool = False) -> list[tuple[str, str]]:
+                  keep_existing: bool = False, keep_names: frozenset | set = frozenset()) -> list[tuple[str, str]]:
     """Merge cookies into the Cookie header: same names are replaced (kept when
-    ``keep_existing``), new ones added."""
+    ``keep_existing``, or when listed in ``keep_names``), new ones added."""
     if not cookies:
         return headers
     existing: list[tuple[str, str]] = []
@@ -196,11 +209,11 @@ def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]]
                 if sep and n:
                     existing.append((n, val))
     new = {n: v for n, v in cookies}
-    if keep_existing:
-        for n, _v in existing:
+    for n, _v in existing:
+        if keep_existing or n in keep_names:
             new.pop(n, None)
-        if not new:
-            return headers
+    if not new:
+        return headers
     merged = [(n, new.pop(n)) if n in new else (n, v) for n, v in existing]
     merged += list(new.items())
     out = [(k, v) for k, v in headers if k.lower() != "cookie"]
@@ -387,7 +400,8 @@ def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
             if r["enabled"] and tool in r["tools"] and host_match(host, r["hosts"])]
 
 
-def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: list[str]):
+def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: list[str],
+             keep: frozenset = frozenset()):
     from blackwall import db
     u = httpx.URL(url)
     jar_cfg = cfg["session"]["cookie_jar"]
@@ -401,16 +415,16 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
             mine = tool in USER_AUTHORED_TOOLS
             typed = {n for k, v in headers if k.lower() == "cookie"
                      for n, sep, _ in (p.strip().partition("=") for p in v.split(";")) if sep}
-            headers = merge_cookies(headers, cookies, keep_existing=mine)
-            used = [n for n, _ in cookies if not (mine and n in typed)]
-            kept = [n for n, _ in cookies if mine and n in typed]
+            headers = merge_cookies(headers, cookies, keep_existing=mine, keep_names=keep)
+            used = [n for n, _ in cookies if not ((mine or n in keep) and n in typed)]
+            kept = [n for n, _ in cookies if (mine or n in keep) and n in typed]
             if used:
                 notes.append(f"cookie jar: {', '.join(used)}")
             if kept:
                 notes.append(f"cookie jar: kept your {', '.join(kept)}")
     for res in macro_results:
         if res["cookies"]:
-            headers = merge_cookies(headers, list(res["cookies"].items()))
+            headers = merge_cookies(headers, list(res["cookies"].items()), keep_names=keep)
         vals = res["values"]
         if vals:
             if res.get("update_params", True):
@@ -494,18 +508,23 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     cfg = config.load()
     host = httpx.URL(url).host
     target = _target_of(url)
-    rules = active_rules(cfg, tool, host)
+    headers, keep = pop_keep_cookies(headers)
+    # A probe that tampers with a cookie on purpose (scanner payload in the session
+    # cookie) makes the session look invalid by design. Re-logging in would rotate
+    # the token and break every later probe of the same scan, so no macros run.
+    rules = [] if keep else active_rules(cfg, tool, host)
     notes: list[str] = []
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
     results = _run_rule_macros(always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
-        u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [])
+        u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [], keep)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
         resp = httpsend.send_sync(client, req, follow_redirects)
-        _observe(resp, cfg)
+        if not keep:   # a deliberately broken cookie: its Set-Cookie must not replace the real session
+            _observe(resp, cfg)
         _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:
@@ -524,14 +543,18 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     cfg = config.load()
     host = httpx.URL(url).host
     target = _target_of(url)
-    rules = active_rules(cfg, tool, host)
+    headers, keep = pop_keep_cookies(headers)
+    # A probe that tampers with a cookie on purpose (scanner payload in the session
+    # cookie) makes the session look invalid by design. Re-logging in would rotate
+    # the token and break every later probe of the same scan, so no macros run.
+    rules = [] if keep else active_rules(cfg, tool, host)
     notes: list[str] = []
     if not rules and tool not in cfg["session"]["cookie_jar"]["tools"]:
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
         if req.extensions.get("bw_plugins_changed"):
             notes.append("plugins: request modified")
         resp = await httpsend.send_async(client, req, follow_redirects)
-        if cfg["session"]["cookie_jar"]["enabled"]:
+        if cfg["session"]["cookie_jar"]["enabled"] and not keep:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
         return resp, req, sent_raw, notes
@@ -540,12 +563,13 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
-                                          notes if attempt == 0 else [])
+                                          notes if attempt == 0 else [], keep)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
         resp = await httpsend.send_async(client, req, follow_redirects)
-        await asyncio.to_thread(_observe, resp, cfg)
+        if not keep:
+            await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp)]
         if attempt == 0 and bad:

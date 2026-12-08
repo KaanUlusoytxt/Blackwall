@@ -190,6 +190,8 @@ SOLVED: dict[str, str] = {
     "JWT authentication bypass via unverified signature": "2026-12-08",
     "JWT authentication bypass via weak signing key": "2026-12-08",
     "JWT authentication bypass via algorithm confusion": "2026-12-08",
+    "Discovering vulnerabilities quickly with targeted scanning": "2026-12-08",
+    "Scanning non-standard data structures": "2026-12-08",
 }
 
 

@@ -1280,6 +1280,7 @@ class ScanIn(BaseModel):
     oast_wait: int = 20                     # seconds to wait for late OAST hits at the end
     verify_tls: bool = False
     max_requests: int = 50                  # distinct requests (endpoints) per scan
+    points: list[str] = Field(default_factory=list)   # only these insertion points (labels); empty = all
 
 
 def _scan_bases(conn, body: ScanIn) -> list[tuple[int, active.Base]]:
@@ -1403,7 +1404,7 @@ async def _run_scan(job: dict, bases: list) -> None:
             if o["rec"]["hits"] > 0:
                 label = o["note"].split(" ", 1)
                 check, point = label[0], (label[1] if len(label) > 1 else "")
-                itype = "ssrf" if check == "ssrf" else ("xxe" if check == "xxe" else "oob-interaction")
+                itype = {"ssrf": "ssrf", "xxe": "xxe", "bxss": "xss-blind"}.get(check, "oob-interaction")
                 conn = db.connect()
                 try:
                     sp = urlsplit(o["url"])
@@ -1462,7 +1463,7 @@ async def api_scan_start(body: ScanIn):
             if SCAN_JOBS[jid]["state"] != "running":
                 SCAN_JOBS.pop(jid, None)
     job = {"id": job_id, "created": time.time(), "finished": None, "state": "running",
-           "checks": body.checks, "insertion_points": body.insertion_points,
+           "checks": body.checks, "insertion_points": body.insertion_points, "points": body.points,
            "headers": header_names, "scope": scope, "blocked": 0, "timing_skipped": 0,
            "concurrency": max(1, min(body.concurrency, 20)), "delay_ms": max(0, body.delay_ms),
            "time_checks": body.time_checks, "sleep_s": max(2, min(body.sleep_s, 20)),

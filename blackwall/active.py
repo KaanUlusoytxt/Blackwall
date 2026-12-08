@@ -93,6 +93,11 @@ passive.CATALOG.update({
                  "The server made a DNS/HTTP request to the injected domain (OAST)."),
         "fix": ("Sunucu taraflı istek hedeflerini izin listesine göre doğrulayın, iç ağa erişimi engelleyin.",
                 "Validate server-side request targets against an allow-list and block internal destinations.")},
+    "xss-blind": {"sev": "high", "name": ("Kör / kayıtlı XSS (OAST)", "Blind / stored cross-site scripting (OAST)"),
+        "desc": ("Enjekte edilen HTML daha sonra bir tarayıcıda (ör. yönetici paneli) çalıştı ve OAST alan adından kaynak yükledi.",
+                 "Injected HTML later ran in a browser (e.g. an admin view) and loaded a resource from the OAST domain."),
+        "fix": ("Girdiyi saklarken değil gösterirken bağlamına göre kodlayın; CSP ekleyin.",
+                "Encode the value for its context wherever it is displayed; add a CSP.")},
     "oob-interaction": {"sev": "high", "name": ("Bant dışı etkileşim (OAST)", "Out-of-band interaction (OAST)"),
         "desc": ("Enjekte edilen payload sunucunun dış bir alan adına bağlanmasına yol açtı; kör enjeksiyon kanıtı.",
                  "An injected payload made the server contact an external domain: evidence of blind injection."),
@@ -106,7 +111,7 @@ passive.CATALOG.update({
         "fix": ("Header değerlerinden CR/LF karakterlerini temizleyin.", "Strip CR/LF from header values.")},
 })
 
-CHECKS = ("sqli", "xss", "ssti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf")
+CHECKS = ("sqli", "xss", "bxss", "ssti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf")
 IP_KINDS = ("query", "body", "cookie", "header", "path", "nested")
 URLISH_NAMES = re.compile(r"(?i)(url|uri|link|href|src|dest|redirect|redir|next|return|goto|target|feed|host|"
                           r"site|domain|callback|webhook|image|img|path|file|stockapi|api)")
@@ -382,6 +387,8 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
                         parts[i] = f"{ip.name}={value if raw else safe}"
                 v = "; ".join(parts)
             new.append((k, v))
+        # the cookie jar / a macro re-login must not put the real value back
+        new.append(("X-Blackwall-Keep-Cookie", ip.name))
         headers = new
     elif ip.kind == "header":
         headers = [(k, v) for k, v in headers if k.lower() != ip.name.lower()] + [(ip.name, value.replace("\r", "").replace("\n", ""))]
@@ -835,6 +842,24 @@ async def check_ssrf(c: Ctx, ip: InsertionPoint) -> None:
             await c.attack(ip, dom)
 
 
+async def check_bxss(c: Ctx, ip: InsertionPoint) -> None:
+    """Blind / stored XSS: the payload may only run later, in someone else's browser
+    (an admin panel, a log viewer). Each payload loads a resource from a unique OAST
+    domain; an interaction at the end of the scan is the proof (Burp: stored/blind XSS
+    via Collaborator)."""
+    if ip.kind == "path":
+        return
+    dom = c.oast_new(f"bxss {ip.label}")
+    if not dom:
+        return
+    # One request carrying both tags: a stored value is often overwritten by the next
+    # probe (last write wins), and a <script> added via innerHTML never loads, so the
+    # <img> must travel in the same payload.
+    # Protocol-relative URLs: no ':' in the payload, which is a common separator inside
+    # values (``user:token`` cookies) and would split the payload apart.
+    await c.attack(ip, f"'\"><img src=//{dom}/i><script src=//{dom}/s></script>")
+
+
 async def check_redirect(c: Ctx, ip: InsertionPoint) -> None:
     if ip.kind == "header":
         return
@@ -861,7 +886,7 @@ async def check_crlf(c: Ctx, ip: InsertionPoint) -> None:
 
 CHECK_FUNCS = {
     "sqli": check_sqli, "xss": check_xss, "ssti": check_ssti, "cmdi": check_cmdi,
-    "traversal": check_traversal, "ssrf": check_ssrf, "redirect": check_redirect, "crlf": check_crlf,
+    "traversal": check_traversal, "ssrf": check_ssrf, "bxss": check_bxss, "redirect": check_redirect, "crlf": check_crlf,
 }
 
 
@@ -885,6 +910,13 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
     if not ctx.stable:
         job["log"].append(f"unstable response (boolean checks skipped): {base.url}")
     points = insertion_points(base, tuple(job["insertion_points"]), job.get("headers") or ())
+    if job.get("points"):
+        # Burp "Scan selected insertion point": only the chosen points (by label). Probing
+        # neighbouring points too can overwrite a stored value before it is rendered.
+        wanted = set(job["points"])
+        points = [p for p in points if p.label in wanted]
+        if not points:
+            job["log"].append(f"none of the selected insertion points exist in {base.url}")
     job["points_total"] += len(points)
     sem = asyncio.Semaphore(job["concurrency"])
 

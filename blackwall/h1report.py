@@ -28,6 +28,7 @@ CWE = {
     "reflected-input": (79, "Cross-site Scripting (XSS) - Reflected"),
     "reflected-xss": (79, "Cross-site Scripting (XSS) - Reflected"),
     "xss": (79, "Cross-site Scripting (XSS) - Reflected"),
+    "xss-blind": (79, "Cross-site Scripting (XSS) - Stored"),
     "cors-reflect": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
     "cors-null": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
     "cors-wildcard": (942, "Permissive Cross-domain Policy with Untrusted Domains"),
@@ -112,7 +113,7 @@ IMPACT = {
                   "A missing defence-in-depth layer; most programs rate it informational unless an exploit is shown."),
 }
 _IMPACT_KEY = {
-    "reflected-input": "xss", "reflected-xss": "xss", "xss": "xss", "dom-xss": "xss", "dom-flow": "xss",
+    "reflected-input": "xss", "reflected-xss": "xss", "xss": "xss", "xss-blind": "xss", "dom-xss": "xss", "dom-flow": "xss",
     "dom-clobbering": "xss", "sqli": "sqli", "ssti": "ssti", "cmdi": "cmdi", "path-traversal": "path-traversal",
     "xxe": "xxe", "xinclude": "xxe", "ssrf": "ssrf", "oob-interaction": "ssrf", "open-redirect": "open-redirect",
     "open-redirect-active": "open-redirect", "dom-open-redirect": "open-redirect", "cors-reflect": "cors",
