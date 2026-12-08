@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **45**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **46**
 
-**Field sample (Faz 17):** 45 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 46 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -347,7 +347,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | Information disclosure on debug page | ✅ | Repeater, content discovery, find comments |  |  |
 | Apprentice | Source code disclosure via backup files | ✅ | Repeater, content discovery, find comments |  |  |
 | Apprentice | Authentication bypass via information disclosure | ✅ | Repeater, content discovery, find comments |  |  |
-| Practitioner | Information disclosure in version control history | 🟡 | Content discovery | EXT |  ◆ |
+| Practitioner | Information disclosure in version control history | 🟡 | Content discovery | EXT | 2026-12-08 ◆ |
 
 ### logic-flaws
 

@@ -175,6 +175,7 @@ SOLVED: dict[str, str] = {
     "Modifying serialized data types": "2026-12-08",
     "Developing a custom gadget chain for Java deserialization": "2026-12-08",
     "Information disclosure in error messages": "2026-12-08",
+    "Information disclosure in version control history": "2026-12-08",
 }
 
 
