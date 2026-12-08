@@ -176,6 +176,8 @@ SOLVED: dict[str, str] = {
     "Developing a custom gadget chain for Java deserialization": "2026-12-08",
     "Information disclosure in error messages": "2026-12-08",
     "Information disclosure in version control history": "2026-12-08",
+    "Excessive trust in client-side controls": "2026-12-08",
+    "Low-level logic flaw": "2026-12-08",
 }
 
 
