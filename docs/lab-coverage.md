@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **62**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **64**
 
-**Field sample (Faz 17):** 62 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 64 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -425,7 +425,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Practitioner | Client-side prototype pollution via browser APIs | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  ◆ |
+| Practitioner | Client-side prototype pollution via browser APIs | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  | 2026-12-08 ◆ |
 | Practitioner | DOM XSS via client-side prototype pollution | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
 | Practitioner | DOM XSS via an alternative prototype pollution vector | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
 | Practitioner | Client-side prototype pollution via flawed sanitization | ✅ | DOM scanner (pollution sources, gadget scan, confirmed payloads), exploit server |  |  |
@@ -434,7 +434,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | Detecting server-side prototype pollution without polluted property reflection | ✅ | Repeater, OAST |  |  |
 | Practitioner | Bypassing flawed input filters for server-side prototype pollution | ✅ | Repeater, OAST |  |  |
 | Practitioner | Remote code execution via server-side prototype pollution | ✅ | Repeater, OAST |  |  |
-| Expert | Exfiltrating sensitive data via server-side prototype pollution | ✅ | Repeater, OAST |  |  ◆ |
+| Expert | Exfiltrating sensitive data via server-side prototype pollution | ✅ | Repeater, OAST |  | 2026-12-08 ◆ |
 
 ### graphql
 

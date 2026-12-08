@@ -116,6 +116,7 @@ def _found(results, path, kind=None):
     ("/pp", "loaderUrl", "script.src"),                         # gadget read from the page's script
     ("/pp-sanitized", "counterStart", "eval"),                   # __pro__proto__to__ bypass
     ("/pp-api", "→ value", "script.src"),                        # defineProperty descriptor gadget
+    ("/pp-api-short", "→ value", "script.src"),                  # gadget batch split after a 400
     ("/pp-hash", "onDone", "setTimeout"),                        # pollution through the fragment
 ])
 def test_confirmed_dom_xss(results, path, source, sink):

@@ -192,6 +192,8 @@ SOLVED: dict[str, str] = {
     "JWT authentication bypass via algorithm confusion": "2026-12-08",
     "Discovering vulnerabilities quickly with targeted scanning": "2026-12-08",
     "Scanning non-standard data structures": "2026-12-08",
+    "Client-side prototype pollution via browser APIs": "2026-12-08",
+    "Exfiltrating sensitive data via server-side prototype pollution": "2026-12-08",
 }
 
 

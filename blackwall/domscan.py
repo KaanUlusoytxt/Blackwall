@@ -402,6 +402,7 @@ class Obs:
         self.fires: set[str] = set()
         self.listeners: list[str] = []
         self.navs: list[str] = []
+        self.status: Optional[int] = None    # HTTP status of the first document response
 
 
 class DomScanner:
@@ -427,6 +428,9 @@ class DomScanner:
                     obs.fires.add(d.get("id", ""))
                 elif d.get("t") == "listener" and d.get("src") and d["src"] not in obs.listeners:
                     obs.listeners.append(d["src"])
+            elif m == "Network.responseReceived":
+                if p.get("type") == "Document" and obs.status is None:
+                    obs.status = (p.get("response") or {}).get("status")
             elif m in ("Network.requestWillBeSent", "Page.frameRequestedNavigation"):
                 if m == "Network.requestWillBeSent" and p.get("type") != "Document":
                     continue                     # a script/image load is not a navigation
@@ -646,17 +650,28 @@ class DomScanner:
                 where, label, tmpl = techniques[0]
                 names = gadget_names(scripts)
                 job["current"] = f"{url} · gadget scan ({len(names)} names)"
-                for i in range(0, len(names), PP_BATCH):
-                    if not self.running():
-                        break
+                def gadget_batch(batch: list[str]) -> None:
+                    if not self.running() or not batch:
+                        return
                     tokens = {}
                     parts = []
-                    for n in names[i:i + PP_BATCH]:
+                    for n in batch:
                         t = new_token()
                         tokens[t] = {"source": f"prototype pollution ({where}: {label}) → {n}",
                                      "src": ("pp", (where, tmpl, n))}
                         parts.append((tmpl.format(p=n), canary_url(t)))
-                    note(self.load(self._pp_url(url, where, parts)), tokens)
+                    obs = self.load(self._pp_url(url, where, parts))
+                    if obs.status and obs.status >= 400 and len(batch) > 1:
+                        # The server refused the whole page (URL too long, a name it rejects):
+                        # nothing ran, so split the batch instead of losing every name in it.
+                        mid = len(batch) // 2
+                        gadget_batch(batch[:mid])
+                        gadget_batch(batch[mid:])
+                        return
+                    note(obs, tokens)
+
+                for i in range(0, len(names), PP_BATCH):
+                    gadget_batch(names[i:i + PP_BATCH])
 
         # 4. DOM clobbering candidates (static) ---------------------------------------------------
         if "clobbering" in checks:

@@ -119,6 +119,10 @@ if (store) document.write("<option selected>" + store + "</option>");
 document.write("<option>London</option></select>");
 </script></form>""",
 }
+# Same gadget page behind a server that refuses long URLs (PortSwigger "browser APIs" lab:
+# a 45-name gadget batch in the query string came back 400 and nothing ran).
+PAGES["/pp-api-short"] = PAGES["/pp-api"]
+MAX_QUERY = 1500
 
 # Query strings the scan starts from (the page's own parameters).
 START_QUERY = {"/product": "productId=1"}
@@ -139,6 +143,12 @@ class _H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+        if path == "/pp-api-short" and len(u.query) > MAX_QUERY:
+            body = None
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
             return
         if body is None:
             self.send_response(404)

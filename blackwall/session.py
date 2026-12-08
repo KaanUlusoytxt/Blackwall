@@ -24,7 +24,7 @@ import json
 import re
 import time
 from typing import Any, Optional
-from urllib.parse import quote, unquote_plus
+from urllib.parse import parse_qsl, quote, unquote_plus
 
 import httpx
 
@@ -317,6 +317,9 @@ def normalize_macro(m: dict) -> dict:
             "port": int(s.get("port") or 0),
             "request_text": str(s["request_text"]),
             "follow_redirects": bool(s.get("follow_redirects", False)),
+            # A urlencoded form step that the server rejects (status >= 400) is sent again
+            # with the same fields as a JSON object (login forms posted by JS, jsonSubmit).
+            "json_fallback": bool(s.get("json_fallback", False)),
             "extracts": extracts,
         })
     return {"name": str((m or {}).get("name") or "macro").strip() or "macro", "steps": steps}
@@ -363,6 +366,16 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     req, _ = httpsend.build_request(client, method=method, url=url,
                                                     headers=headers, body=body, tool="macro")
                     resp = client.send(req, follow_redirects=step["follow_redirects"])
+                    if (step.get("json_fallback") and resp.status_code >= 400 and body
+                            and "x-www-form-urlencoded" in next((v for k, v in headers if k.lower() == "content-type"), "").lower()):
+                        as_json = json.dumps(dict(parse_qsl(body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body),
+                                                     keep_blank_values=True)))
+                        jheaders = [(k, v) for k, v in headers if k.lower() not in ("content-type", "content-length")]
+                        jheaders.append(("Content-Type", "application/json"))
+                        req, _ = httpsend.build_request(client, method=method, url=url, headers=jheaders,
+                                                        body=as_json.encode(), tool="macro")
+                        resp = client.send(req, follow_redirects=step["follow_redirects"])
+                        info["json_fallback"] = True
                     for r in list(resp.history) + [resp]:
                         sc = r.headers.get_list("set-cookie")
                         if sc:

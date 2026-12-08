@@ -2252,6 +2252,7 @@ function macroStepBox(step, i) {
       el("input", { type: "text", class: "st-host", value: step.host, placeholder: t("ss.hostFromHeader") }),
       el("input", { type: "text", class: "st-port ss-narrow", value: step.port ? String(step.port) : "", placeholder: "port" }),
       el("label", { class: "inline" }, el("input", { type: "checkbox", class: "st-follow", checked: !!step.follow_redirects }), " " + t("ss.follow")),
+      el("label", { class: "inline", title: t("ss.jsonFallbackHint") }, el("input", { type: "checkbox", class: "st-jsonfb", checked: !!step.json_fallback }), " " + t("ss.jsonFallback")),
       el("button", { class: "mini danger", text: t("ss.removeStep"), onclick: () => { box.remove(); macroRenumber(); } })),
     el("textarea", { class: "st-req", rows: "7", spellcheck: "false", value: step.request_text.replace(/\r\n/g, "\n"),
       placeholder: "POST /login HTTP/1.1\nHost: target\n\ncsrf={{csrf}}&username=wiener&password=peter" }),
@@ -2285,6 +2286,7 @@ function macroFromDom() {
       port: parseInt(s.querySelector(".st-port").value, 10) || 0,
       request_text: s.querySelector(".st-req").value.replace(/\n/g, "\r\n"),
       follow_redirects: s.querySelector(".st-follow").checked,
+      json_fallback: s.querySelector(".st-jsonfb").checked,
       extracts: [...s.querySelectorAll(".ss-rows .ss-row")].map((r) => ({
         name: r.querySelector(".ex-name").value.trim(), regex: r.querySelector(".ex-regex").value,
       })).filter((e) => e.name && e.regex),
