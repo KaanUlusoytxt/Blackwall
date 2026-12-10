@@ -273,3 +273,15 @@ def test_oast_attribute_falls_back_to_unique_id_and_misses(oast_urls):
     assert webapp._oast_attribute("zzz.other", "abc123xyz456")[2] is True
     assert webapp._oast_attribute("zzz.other", "") == ("", "", False)
     assert webapp._oast_attribute("", "") == ("", "", False)
+
+
+def test_parse_access_log_real_portswigger_lines():
+    # Lines as the real exploit server prints them (time zone, double-space padding).
+    page = ('<pre class="container">88.234.226.199  2026-12-10 23:28:51 +0000 &quot;GET /deliver-to-victim HTTP/1.1&quot; 302 \n'
+            '10.0.3.101      2026-12-10 23:28:51 +0000 &quot;GET /exploit/ HTTP/1.1&quot; 200 '
+            '&quot;user-agent: Mozilla/5.0 (Victim) AppleWebKit/537.36&quot;\n</pre>')
+    _text, rows = pocgen.parse_access_log(page)
+    assert [r["ip"] for r in rows] == ["88.234.226.199", "10.0.3.101"]
+    assert rows[0]["time"] == "2026-12-10 23:28:51 +0000"
+    assert rows[1]["request"] == "GET /exploit/ HTTP/1.1" and rows[1]["status"] == "200"
+    assert "Victim" in rows[1]["ua"]

@@ -232,7 +232,7 @@ def exploit_form(path: str, head: str, body: str, action: str, https: bool) -> b
 
 
 _ACTION_PATH = {"DELIVER_TO_VICTIM": "/deliver-to-victim", "ACCESS_LOG": "/log"}
-_LOG_LINE = re.compile(r'^(?P<ip>\S+)\s+(?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)?\s*"(?P<request>[^"]*)"\s+(?P<status>\d{3})(?:\s+"(?P<ua>.*)")?')
+_LOG_LINE = re.compile(r'^(?P<ip>\S+)\s+(?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?: [+-]\d{4})?)?\s*"(?P<request>[^"]*)"\s+(?P<status>\d{3})(?:\s+"(?P<ua>.*)")?')
 
 
 def parse_access_log(page: str) -> tuple[str, list[dict]]:
