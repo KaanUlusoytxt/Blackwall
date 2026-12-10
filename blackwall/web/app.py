@@ -3099,9 +3099,9 @@ async def api_raw_send(reqdata: RawSendRequest):
     _require_scope(host)
     sni = reqdata.sni.strip() if reqdata.sni else None
     # Add the configured global (researcher) headers to the raw request text too.
-    reqdata.request1 = config.inject_into_raw_text(reqdata.request1)
+    reqdata.request1 = config.inject_into_raw_text(reqdata.request1, mode=reqdata.mode)
     if reqdata.request2:
-        reqdata.request2 = config.inject_into_raw_text(reqdata.request2)
+        reqdata.request2 = config.inject_into_raw_text(reqdata.request2, mode=reqdata.mode)
 
     def _h2_req(text: str) -> dict:
         # Pseudo-header lines (":path: ...") override the request line (HTTP/2 only).

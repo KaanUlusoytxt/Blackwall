@@ -285,3 +285,18 @@ def test_parse_access_log_real_portswigger_lines():
     assert rows[0]["time"] == "2026-12-10 23:28:51 +0000"
     assert rows[1]["request"] == "GET /exploit/ HTTP/1.1" and rows[1]["status"] == "200"
     assert "Victim" in rows[1]["ua"]
+
+
+def test_global_header_goes_into_escaped_raw_header_block():
+    # Raw escape mode: CRLFs are typed as text. The researcher header used to be
+    # appended after the request (into the body), breaking smuggling payloads.
+    from blackwall import config, raw
+    data = {"global_headers": [{"name": "X-Research", "value": "me", "enabled": True}]}
+    text = "POST / HTTP/1.1\\r\\nHost: a\\r\\nContent-Length: 3\\r\\n\\r\\nabc"
+    out = config.inject_into_raw_text(text, data, mode="escape")
+    assert raw._decode_escapes(out) == b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nX-Research: me\r\n\r\nabc"
+    # no recognizable header end: left as typed
+    partial = "GET / HTTP/1.1\\r\\nHost: a\\r\\n"
+    assert config.inject_into_raw_text(partial, data, mode="escape") == partial
+    # crlf mode is unchanged
+    assert "X-Research: me\n\nabc" in config.inject_into_raw_text("POST / HTTP/1.1\nHost: a\n\nabc", data)

@@ -232,16 +232,23 @@ def apply_to_pairs(headers: list[tuple[str, str]], data: dict | None = None) -> 
     return out
 
 
-def inject_into_raw_text(text: str, data: dict | None = None) -> str:
+def inject_into_raw_text(text: str, data: dict | None = None, mode: str = "crlf") -> str:
     """Insert active global headers into an HTTP request's header block (text).
 
     Overwrites same-named headers in the first (request-line) block. Preserves the
     body and the original line ending. Best-effort: returns the text unchanged if
     it has no recognizable header block.
+
+    ``mode="escape"`` (Raw tool): line breaks are written as ``\\r\\n`` escapes and
+    real newlines are ignored, so the header goes in before the first escaped blank
+    line; with no escaped header end the text is left untouched — appending would put
+    the header into the body and break smuggling payloads.
     """
     active = active_headers(data)
     if not active or not text.strip():
         return text
+    if mode == "escape":
+        return _inject_escaped(text, active)
     eol = "\r\n" if "\r\n" in text else "\n"
     lines = text.split(eol)
     if len(lines) < 1 or not lines[0].strip():
@@ -257,3 +264,17 @@ def inject_into_raw_text(text: str, data: dict | None = None) -> str:
     injected = [f"{name}: {value}" for name, value in active]
     new_lines = [lines[0]] + kept + injected + lines[blank:]
     return eol.join(new_lines)
+
+
+def _inject_escaped(text: str, active: list[tuple[str, str]]) -> str:
+    """inject_into_raw_text for Raw's escape syntax (``\\r\\n`` typed as text)."""
+    flat = text.replace("\r", "").replace("\n", "")          # real newlines are ignored there
+    for end in ("\\r\\n\\r\\n", "\\n\\n"):
+        i = flat.find(end)
+        if i != -1:
+            eol = end[: len(end) // 2]
+            esc = lambda v: v.replace("\\", "\\\\")
+            added = "".join(f"{eol}{esc(n)}: {esc(v)}" for n, v in active)
+            return flat[:i] + added + flat[i:]
+    return text
+
