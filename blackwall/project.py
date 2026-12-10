@@ -132,6 +132,8 @@ def open_project(name: str) -> dict:
                 cols = [c for c in live_cols if c in src_cols]
                 cl = ", ".join(cols)
                 conn.execute(f"INSERT INTO main.{t} ({cl}) SELECT {cl} FROM p.{t}")
+                if t == "cookie_jar" and "path_default" not in src_cols:
+                    db.jar_flag_legacy_defaults(conn, "main")   # project saved before path_default existed
                 counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
             meta = dict(conn.execute("SELECT key, value FROM p.project_meta").fetchall())
             conn.execute("COMMIT")

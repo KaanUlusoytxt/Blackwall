@@ -28,7 +28,7 @@ from urllib.parse import parse_qsl, quote, unquote_plus
 
 import httpx
 
-TOOLS = ("repeater", "intruder", "crawler", "discovery", "scanner")
+TOOLS = ("repeater", "intruder", "race", "crawler", "discovery", "scanner")
 WHEN = ("always", "invalid")
 INVALID_WHERE = ("any", "body", "status", "location")
 
@@ -108,7 +108,7 @@ def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict
         return None
     host = (req_host or "").lower()
     cookie = {"name": name, "value": value.strip(), "domain": host, "host_only": True,
-              "path": None, "expires": None, "delete": False}
+              "path": None, "path_default": False, "expires": None, "delete": False}
     for attr in parts[1:]:
         k, _, v = attr.partition("=")
         k, v = k.strip().lower(), v.strip()
@@ -134,8 +134,12 @@ def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict
             except (TypeError, ValueError):
                 pass
     if cookie["path"] is None:
-        p = (req_path or "/").split("?", 1)[0]
-        cookie["path"] = p[: p.rfind("/")] or "/" if "/" in p[1:] else "/"
+        # No Path attribute. RFC 6265 says "default-path" (the request path's directory),
+        # but a pentest proxy sends the same name from many attack paths (/a/../b,
+        # traversal, payload paths): one jar row per path piled up and the stale ones
+        # won on specificity. Such a cookie is kept as ONE row per domain+name at "/"
+        # (flagged path_default; newest wins) -- a superset of what a browser would send.
+        cookie["path"], cookie["path_default"] = "/", True
     return cookie
 
 
@@ -146,7 +150,7 @@ def jar_store(conn, host: str, path: str, set_cookies: list[str]) -> None:
         if c is None:
             continue
         if c["delete"]:
-            db.jar_delete_cookie(conn, c["domain"], c["path"], c["name"])
+            db.jar_delete_cookie(conn, c["domain"], c["path"], c["name"], c["path_default"])
         else:
             db.jar_upsert(conn, c)
 
@@ -161,7 +165,7 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
     from blackwall import db
     host = (host or "").lower()
     now = time.time()
-    picked: dict[str, tuple[int, str]] = {}
+    picked: dict[str, tuple[float, int, str]] = {}
     for c in db.jar_list(conn):
         if c["expires"] is not None and c["expires"] <= now:
             continue
@@ -169,17 +173,19 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
         ok = host == dom if c["host_only"] else (host == dom or host.endswith("." + dom))
         if not ok or not _path_match(c["path"], path):
             continue
-        # Most specific path wins for the same name.
-        spec = len(c["path"] or "/")
-        if c["name"] not in picked or spec > picked[c["name"]][0]:
-            picked[c["name"]] = (spec, c["value"])
-    return [(n, v) for n, (_, v) in picked.items()]
+        # Same name matched by several rows: the newest Set-Cookie wins (a stale row left by an
+        # older version, e.g. "/my-account" from a Path-less cookie, must not shadow the fresh
+        # one); on a tie the most specific path wins.
+        key = (c.get("updated_at") or 0.0, len(c["path"] or "/"))
+        if c["name"] not in picked or key > picked[c["name"]][:2]:
+            picked[c["name"]] = (*key, c["value"])
+    return [(n, v) for n, (_, _, v) in picked.items()]
 
 
 # Tools whose request the user writes by hand: the jar fills in missing cookies but
 # never overwrites one the user typed (an edited session cookie, a §payload§ in a
 # cookie). Scanners and crawlers replay old requests, so there the jar wins.
-USER_AUTHORED_TOOLS = {"repeater", "intruder"}
+USER_AUTHORED_TOOLS = {"repeater", "intruder", "race"}
 
 
 # Internal marker a tool adds to say "this cookie carries my payload": the jar and
@@ -413,18 +419,32 @@ def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
             if r["enabled"] and tool in r["tools"] and host_match(host, r["hosts"])]
 
 
+def jar_applies(cfg: dict, tool: str, jar: Optional[bool] = None) -> bool:
+    """Does the jar add cookies to this request? ``jar`` is the per-request choice
+    (Repeater tab / Intruder checkbox); None falls back to the global tool list."""
+    return tool in cfg["session"]["cookie_jar"]["tools"] if jar is None else bool(jar)
+
+
+def apply_jar(cfg: dict, tool: str, url: str, headers: list[tuple[str, str]], jar: Optional[bool] = None):
+    """Jar cookies only (no macros): missing cookies are added, typed ones are kept.
+    Returns (headers, notes). Used by tools that bypass send_sync (Race)."""
+    notes: list[str] = []
+    _u, headers, _b = _prepare(cfg, tool, url, headers, None, [], notes, jar=jar)
+    return headers, notes
+
+
 def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: list[str],
-             keep: frozenset = frozenset()):
+             keep: frozenset = frozenset(), jar: Optional[bool] = None):
     from blackwall import db
     u = httpx.URL(url)
-    jar_cfg = cfg["session"]["cookie_jar"]
-    if tool in jar_cfg["tools"] or macro_results:
+    use_jar = jar_applies(cfg, tool, jar)
+    if use_jar or macro_results:
         conn = db.connect()
         try:
             cookies = jar_cookies_for(conn, u.host, u.path)
         finally:
             conn.close()
-        if cookies and tool in jar_cfg["tools"]:
+        if cookies and use_jar:
             mine = tool in USER_AUTHORED_TOOLS
             typed = {n for k, v in headers if k.lower() == "cookie"
                      for n, sep, _ in (p.strip().partition("=") for p in v.split(";")) if sep}
@@ -515,7 +535,7 @@ def _plugin_response(tool: str, req: httpx.Request, resp: httpx.Response) -> Non
 
 def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
               headers: list[tuple[str, str]], body: Optional[bytes],
-              follow_redirects: bool, verify_tls: bool = False):
+              follow_redirects: bool, verify_tls: bool = False, jar: Optional[bool] = None):
     """Send with session handling. Returns (resp, req, sent_raw, notes)."""
     from blackwall import config, httpsend
     cfg = config.load()
@@ -531,7 +551,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     on_invalid = [r for r in rules if r["when"] == "invalid"]
     results = _run_rule_macros(always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
-        u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [], keep)
+        u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [], keep, jar)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
@@ -550,7 +570,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
 
 async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: str,
                      headers: list[tuple[str, str]], body: Optional[bytes],
-                     follow_redirects: bool, verify_tls: bool = False):
+                     follow_redirects: bool, verify_tls: bool = False, jar: Optional[bool] = None):
     """Async twin of send_sync (macros run in a worker thread)."""
     from blackwall import config, httpsend
     cfg = config.load()
@@ -562,7 +582,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     # the token and break every later probe of the same scan, so no macros run.
     rules = [] if keep else active_rules(cfg, tool, host)
     notes: list[str] = []
-    if not rules and tool not in cfg["session"]["cookie_jar"]["tools"]:
+    if not rules and not jar_applies(cfg, tool, jar):
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
         if req.extensions.get("bw_plugins_changed"):
             notes.append("plugins: request modified")
@@ -576,7 +596,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
-                                          notes if attempt == 0 else [], keep)
+                                          notes if attempt == 0 else [], keep, jar)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")

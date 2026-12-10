@@ -231,6 +231,31 @@ def exploit_form(path: str, head: str, body: str, action: str, https: bool) -> b
     return urlencode(fields).encode()
 
 
+_ACTION_PATH = {"DELIVER_TO_VICTIM": "/deliver-to-victim", "ACCESS_LOG": "/log"}
+_LOG_LINE = re.compile(r'^(?P<ip>\S+)\s+(?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)?\s*"(?P<request>[^"]*)"\s+(?P<status>\d{3})(?:\s+"(?P<ua>.*)")?')
+
+
+def parse_access_log(page: str) -> tuple[str, list[dict]]:
+    """The exploit server's log page: the text of its <pre> block and one dict per line."""
+    pres = re.findall(r"<pre[^>]*>(.*?)</pre>", page, re.S | re.I)
+    text = html.unescape("\n".join(re.sub(r"<[^>]+>", "", p) for p in pres)) if pres else \
+        html.unescape(re.sub(r"<[^>]+>", "", page)).strip()
+    rows = []
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        m = _LOG_LINE.match(ln.strip())
+        rows.append({"line": ln, **({k: v for k, v in m.groupdict().items() if v} if m else {})})
+    return text, rows
+
+
+def _get(client, session, url, verify_tls):
+    resp, req, _raw, _notes = session.send_sync(
+        client, tool="exploit", method="GET", url=str(url), headers=[], body=None,
+        follow_redirects=False, verify_tls=verify_tls)
+    return resp, req
+
+
 def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_HEAD,
                            path: str = "/exploit", action: str = "STORE",
                            verify_tls: bool = False, timeout: float = 20.0) -> dict:
@@ -244,32 +269,63 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
         raise ValueError("exploit server must be an http(s) URL")
     if not path.startswith("/"):
         path = "/" + path
+    if action in ("STORE", "DELIVER_TO_VICTIM") and not html_body.strip():
+        raise ValueError(f"{action} needs a non-empty html body")
     base = str(u.copy_with(path="/", query=None, fragment=None))
     body = exploit_form(path, head, html_body, action, u.scheme == "https")
     hdrs = [("Content-Type", "application/x-www-form-urlencoded")]
     conn = db.connect()
+    flow_ids: list[int] = []
+    location = None
+    error = None
     try:
         with httpx.Client(verify=verify_tls, timeout=timeout,
                           event_hooks={"request": [lambda r: config.enforce_scope(r.url.host)]}) as client:
-            started = time.time()
-            resp, req, _raw, _notes = session.send_sync(
-                client, tool="exploit", method="POST", url=base, headers=hdrs, body=body,
-                follow_redirects=False, verify_tls=verify_tls)
-            flow_id = target._store(conn, "exploit", req, resp, started)
-            flow_ids = [flow_id]
-            location = resp.headers.get("location")
-            # PortSwigger's server answers "deliver" (and "view", "log") with a redirect,
-            # and the delivery itself happens on that GET: follow one hop on the same host.
-            if resp.is_redirect and location and action != "STORE":
-                nxt = httpx.URL(base).join(location)
-                if nxt.host == u.host:
-                    started = time.time()
-                    resp, req, _raw, _notes = session.send_sync(
-                        client, tool="exploit", method="GET", url=str(nxt), headers=[],
-                        body=None, follow_redirects=False, verify_tls=verify_tls)
-                    flow_ids.append(target._store(conn, "exploit", req, resp, started))
+            need = _ACTION_PATH.get(action)
+            if action == "ACCESS_LOG":
+                # Read the log directly: a form POST would overwrite the stored exploit.
+                resp, req = _get(client, session, httpx.URL(base).copy_with(path=need), verify_tls)
+                flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+            else:
+                started = time.time()
+                resp, req, _raw, _notes = session.send_sync(
+                    client, tool="exploit", method="POST", url=base, headers=hdrs, body=body,
+                    follow_redirects=False, verify_tls=verify_tls)
+                flow_ids.append(target._store(conn, "exploit", req, resp, started))
+                location = resp.headers.get("location")
+                post_ok = resp.status_code < 400
+                # PortSwigger's server answers "deliver" / "view" with a 302 and does the
+                # work on the GET it points at (/deliver-to-victim). Follow up to three hops
+                # on the same host (the scheme/port of the address the user gave is kept: the
+                # lab's proxy may emit http:// Locations), then make sure the action's own
+                # endpoint was really requested, so one call always completes the action.
+                hit = False
+                hops = 0
+                while action != "STORE" and resp.is_redirect and resp.headers.get("location") and hops < 3:
+                    nxt = httpx.URL(base).join(resp.headers["location"])
+                    if nxt.host != u.host:
+                        break
+                    nxt = httpx.URL(base).copy_with(path=nxt.path, query=nxt.query or None)
+                    resp, req = _get(client, session, nxt, verify_tls)
+                    flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+                    hit = hit or (need is not None and nxt.path == need)
+                    hops += 1
+                if need and not hit:
+                    if post_ok:
+                        nxt = httpx.URL(base).copy_with(path=need)
+                        resp, req = _get(client, session, nxt, verify_tls)
+                        flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+                    else:
+                        error = f"exploit server rejected the POST (HTTP {resp.status_code}); {need} was not requested"
     finally:
         conn.close()
     ok = resp.status_code < 400
-    return {"ok": ok, "status": resp.status_code, "flow_id": flow_ids[-1], "flow_ids": flow_ids,
-            "exploit_url": base.rstrip("/") + path, "action": action, "location": location}
+    out = {"ok": ok, "status": resp.status_code, "flow_id": flow_ids[-1], "flow_ids": flow_ids,
+           "exploit_url": base.rstrip("/") + path, "action": action, "location": location}
+    if error:
+        out["error"] = error
+    if action == "DELIVER_TO_VICTIM":
+        out["delivered"] = ok and not error
+    if action == "ACCESS_LOG":
+        out["log_text"], out["log"] = parse_access_log(resp.text if resp.content else "")
+    return out

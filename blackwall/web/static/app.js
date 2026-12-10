@@ -121,6 +121,18 @@ function renderDetail(f) {
   }
 }
 
+// Global cookie-jar tool list (Session settings): the default of every per-request jar checkbox.
+const jarGlobal = { repeater: false, intruder: false, race: false };
+function jarGlobalSet(tools) {
+  for (const k of Object.keys(jarGlobal)) jarGlobal[k] = (tools || []).includes(k);
+  // untouched checkboxes follow the global setting
+  if (!$("#intr-jar").dataset.touched) $("#intr-jar").checked = jarGlobal.intruder;
+  if (!$("#race-jar").dataset.touched) $("#race-jar").checked = jarGlobal.race;
+  const a = repActive();
+  if (a && typeof a.useJar !== "boolean") $("#rep-jar").checked = jarGlobal.repeater;
+}
+fetch("/api/session").then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) jarGlobalSet(d.cookie_jar.tools); }).catch(() => {});
+
 // ---- Repeater (tabbed) -------------------------------------------------
 const rep = { tabs: [], activeId: null, seq: 0 };
 
@@ -173,6 +185,8 @@ function repFieldsToDom(t) {
   $("#rep-follow").checked = !!t.follow;
   $("#rep-h2").checked = !!t.http2;
   $("#rep-updcl").checked = t.updateCl !== false;
+  // useJar unset = the tab never chose: follow the global cookie-jar setting
+  $("#rep-jar").checked = typeof t.useJar === "boolean" ? t.useJar : jarGlobal.repeater;
   $("#rep-resp").textContent = t.resp || "";
   $("#rep-sent").textContent = t.sent || "";
 }
@@ -332,6 +346,7 @@ async function sendRepeater() {
       follow_redirects: $("#rep-follow").checked,
       http2: $("#rep-h2").checked,
       update_content_length: $("#rep-updcl").checked,
+      use_jar: $("#rep-jar").checked,
     };
     const res = await fetch("/api/repeater/send", {
       method: "POST",
@@ -832,7 +847,19 @@ async function builtinListsFill(sel, onItems) {
     sel.value = "";
     if (!name) return;
     const r = await fetch("/api/payload-lists/" + encodeURIComponent(name));
-    if (r.ok) onItems((await r.json()).items || []);
+    if (!r.ok) return;
+    let items = (await r.json()).items || [];
+    if (items.some((i) => i.includes("{{collab}}"))) {     // fill the OAST host when a session is running
+      try {
+        const g = await fetch("/api/oast/generate", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ note: "payload list " + name }) });
+        if (g.ok) {
+          const host = (await g.json()).url.replace(/^[a-z]+:\/\//i, "").split("/")[0];
+          items = items.map((i) => i.split("{{collab}}").join(host));
+        }
+      } catch { /* keep the placeholder */ }
+    }
+    onItems(items);
   };
 }
 
@@ -1138,6 +1165,8 @@ async function intruderStart() {
     follow_redirects: $("#intr-follow").checked,
     http2: $("#intr-h2").checked,
     grep: linesOf($("#intr-grep").value),
+    use_jar: $("#intr-jar").checked,
+    save_history: $("#intr-hist").checked,
   };
   const res = await fetch("/api/intruder/start", {
     method: "POST", headers: { "Content-Type": "application/json" },
@@ -1702,6 +1731,7 @@ async function raceRun() {
     read_idle: parseFloat($("#race-idle").value) || 1,
     prefix_delay_ms: parseInt($("#race-prefix").value, 10) || 0,
     sni: $("#race-sni").value.trim() || null,
+    use_jar: $("#race-jar").checked,
   };
   try {
     const res = await fetch("/api/race/run", {
@@ -1933,6 +1963,10 @@ oastStatus().then(() => { if ($("#oast-stop").disabled === false) startOastPolli
 repLoadTabs();
 for (const id of ["#rep-raw", "#rep-target"]) $(id).addEventListener("input", repPersist);
 for (const id of ["#rep-verify", "#rep-follow", "#rep-h2", "#rep-updcl"]) $(id).addEventListener("change", repPersist);
+// The jar checkbox is stored on the tab only once the user chooses (until then it follows the global setting).
+$("#rep-jar").addEventListener("change", () => { const a = repActive(); if (a) a.useJar = $("#rep-jar").checked; repPersist(); });
+$("#intr-jar").addEventListener("change", () => { $("#intr-jar").dataset.touched = "1"; });
+$("#race-jar").addEventListener("change", () => { $("#race-jar").dataset.touched = "1"; });
 
 // Load the scope / global-header config on startup.
 loadScope();
@@ -2191,16 +2225,20 @@ async function ssLoadSettings() {
   $("#jar-proxy").checked = j.from_proxy;
   $("#jar-repeater").checked = j.tools.includes("repeater");
   $("#jar-intruder").checked = j.tools.includes("intruder");
+  $("#jar-race").checked = j.tools.includes("race");
+  jarGlobalSet(j.tools);
   srRender();
 }
 $("#jar-save").onclick = async () => {
   const tools = [];
   if ($("#jar-repeater").checked) tools.push("repeater");
   if ($("#jar-intruder").checked) tools.push("intruder");
+  if ($("#jar-race").checked) tools.push("race");
   const { ok, data } = await ssJson("/api/session", "POST", {
     cookie_jar: { enabled: $("#jar-enabled").checked, from_proxy: $("#jar-proxy").checked, tools },
   });
   ssMsg("#jar-state", ok, data);
+  if (ok) jarGlobalSet(tools);
 };
 async function jarLoad() {
   const { ok, data } = await ssJson("/api/cookies");
@@ -2839,6 +2877,7 @@ function scSettings() {
   const num = (sel, d) => { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; };
   return {
     checks: [...document.querySelectorAll(".sc-chk:checked")].map((x) => x.value),
+    check_kinds: [...document.querySelectorAll(".sc-chk")].map((x) => x.value),
     insertion_points: [...document.querySelectorAll(".sc-ip:checked")].map((x) => x.value),
     ip_kinds: [...document.querySelectorAll(".sc-ip")].map((x) => x.value),
     headers: $("#sc-headers").value.split(/[\s,]+/).filter(Boolean),
@@ -2851,7 +2890,11 @@ function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings
   let s = null;
   try { s = JSON.parse(localStorage.getItem(SC_KEY) || "null"); } catch {}
   if (!s) return;
-  document.querySelectorAll(".sc-chk").forEach((x) => { x.checked = s.checks.includes(x.value); });
+  // Settings saved before a check existed keep that check at its default.
+  const knownChecks = s.check_kinds || ["sqli", "xss", "bxss", "ssti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf"];
+  document.querySelectorAll(".sc-chk").forEach((x) => {
+    x.checked = knownChecks.includes(x.value) ? s.checks.includes(x.value) : x.checked;
+  });
   // Settings saved before a kind existed keep that kind on (its default).
   const known = s.ip_kinds || ["query", "body", "cookie", "header", "path"];
   document.querySelectorAll(".sc-ip").forEach((x) => {
@@ -3616,6 +3659,9 @@ async function exSend(action) {
     server, html: $("#ex-html").value, head: $("#ex-head").value, path: $("#ex-path").value.trim() || "/exploit", action });
   if (!ok) { $("#ex-state").textContent = "⚠ " + (data.detail || ""); return null; }
   $("#ex-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
+  const logBox = $("#ex-log");
+  logBox.hidden = action !== "ACCESS_LOG";
+  if (action === "ACCESS_LOG") logBox.textContent = data.log_text || t("ex.logEmpty");
   loadFlows();
   return data;
 }
@@ -3624,7 +3670,8 @@ $("#ex-view").onclick = async () => {
   const d = await exSend("STORE");
   if (d && d.ok) window.open(d.exploit_url, "_blank", "noopener");
 };
-$("#ex-deliver").onclick = async () => { const d = await exSend("STORE"); if (d && d.ok) await exSend("DELIVER_TO_VICTIM"); };
+$("#ex-deliver").onclick = () => exSend("DELIVER_TO_VICTIM");   // the POST carries the page; the server hop is followed in one call
+$("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
 $("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#ex-state").textContent = t("ex.copied"); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------

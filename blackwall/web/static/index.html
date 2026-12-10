@@ -217,6 +217,9 @@
             <label class="inline"><input type="checkbox" class="sc-chk" value="xss" checked />XSS</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="bxss" checked />blind XSS (OAST)</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="ssti" checked />SSTI</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="nosqli" checked />NoSQLi</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="sspp" />server-side prototype pollution</label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="csti" checked />AngularJS CSTI</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="cmdi" checked /><span data-i18n="sc.cmdi">komut</span></label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="traversal" checked />path traversal</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="xxe" checked />XXE/XInclude</label>
@@ -415,6 +418,7 @@
           <label><input id="rep-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
           <label><input id="rep-h2" type="checkbox" /> <span lang="en">HTTP/2</span></label>
           <label data-i18n-title="rep.updateClTitle" title="Kapalıysa Content-Length yazdığın gibi gider (smuggling). Çift Host, mutlak URL, Transfer-Encoding ya da bozuk header satırı olan istekler bayt bayt gönderilir."><input id="rep-updcl" type="checkbox" checked /> <span data-i18n="rep.updateCl">Content-Length güncelle</span></label>
+          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="rep-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
         </div>
         <label class="lbl" data-i18n="rep.request">İstek (istek satırı, başlıklar, boş satır, gövde — yazdığın gibi gider; Content-Length otomatik)</label>
         <textarea id="rep-raw" spellcheck="false" rows="16"></textarea>
@@ -468,6 +472,8 @@
           <label><input id="intr-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
           <label><input id="intr-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
           <label><input id="intr-h2" type="checkbox" /> <span lang="en">HTTP/2</span></label>
+          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="intr-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
+          <label data-i18n-title="intr.histTitle" title="Her isteği History'ye 'intruder' kaynağıyla yazar (toplu yazım). Çok büyük saldırılarda kapatabilirsin."><input id="intr-hist" type="checkbox" checked /> <span data-i18n="intr.hist">History'ye kaydet</span></label>
           <span class="hint"><span data-i18n="intr.posCount">Konum sayısı:</span> <b id="intr-poscount">0</b> · <span data-i18n="intr.estimate">tahmini istek:</span> <b id="intr-estimate">0</b></span>
         </div>
 
@@ -567,6 +573,7 @@
           <label class="inline"><span data-i18n="race.host">host</span> <input id="race-host" type="text" data-i18n-ph="race.hostPh" placeholder="(yüklenince otomatik)" /></label>
           <label class="inline"><span data-i18n="race.port">port</span> <input id="race-port" type="number" value="443" min="1" max="65535" /></label>
           <label class="inline"><input id="race-tls" type="checkbox" checked /> TLS</label>
+          <label class="inline" data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="race-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
           <label class="inline"><span data-i18n="race.sni">SNI</span> <input id="race-sni" type="text" data-i18n-ph="race.sniPh" placeholder="(host)" /></label>
         </div>
         <div class="rep-row">
@@ -791,6 +798,7 @@
             <button id="ex-store" data-i18n="ex.store">Kaydet</button>
             <button id="ex-view" class="mini" data-i18n="ex.view">Görüntüle</button>
             <button id="ex-deliver" data-i18n="ex.deliver">Kurbana gönder</button>
+            <button id="ex-log-btn" class="mini" data-i18n="ex.log">Erişim günlüğü</button>
             <button id="ex-copy" class="mini" data-i18n="ex.copy">HTML'i kopyala</button>
             <span id="ex-state" class="hint"></span>
           </div>
@@ -799,6 +807,7 @@
 Content-Type: text/html; charset=utf-8</textarea>
           <label class="lbl" data-i18n="ex.body">Gövde (HTML)</label>
           <textarea id="ex-html" rows="10" spellcheck="false"></textarea>
+          <pre id="ex-log" class="mono" hidden style="max-height:240px;overflow:auto;white-space:pre-wrap"></pre>
           <div id="ex-notes" class="hint"></div>
         </details>
 
@@ -1104,6 +1113,7 @@ Content-Type: text/html; charset=utf-8</textarea>
             <span class="hint" data-i18n="ss.jarUse">gönderirken ekle:</span>
             <label class="inline"><input type="checkbox" id="jar-repeater" /> Repeater</label>
             <label class="inline"><input type="checkbox" id="jar-intruder" /> Intruder</label>
+            <label class="inline"><input type="checkbox" id="jar-race" /> Race</label>
             <button id="jar-save" class="mini" data-i18n="ss.save">Kaydet</button>
             <button id="jar-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
             <button id="jar-clear" class="mini danger" data-i18n="ss.clear">temizle</button>

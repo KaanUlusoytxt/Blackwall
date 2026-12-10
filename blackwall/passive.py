@@ -445,7 +445,7 @@ def scan_new(conn, batch: int = 300) -> int:
     upto = int(row["value"]) if row else 0
     rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
     for r in rows:
-        if r["source"] in ("blocked", "scanner"):   # attack traffic would only add noise
+        if r["source"] in ("blocked", "scanner", "intruder"):   # attack traffic would only add noise
             upto = r["id"]
             continue
         f = flow_for_check(r)

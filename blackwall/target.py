@@ -174,7 +174,7 @@ def analyze_new(conn, batch: int = 500) -> int:
     upto = int(row["value"]) if row else 0
     rows = conn.execute(
         "SELECT id, url, resp_headers, resp_body FROM flows WHERE id > ? AND resp_body IS NOT NULL"
-        " ORDER BY id LIMIT ?", (upto, batch)).fetchall()
+        " AND source<>'intruder' ORDER BY id LIMIT ?", (upto, batch)).fetchall()
     for r in rows:
         ctype, text = _flow_text(r)
         if text:
@@ -204,7 +204,7 @@ def sitemap(conn, host: Optional[str] = None) -> dict:
     init(conn)
     analyze_new(conn)
     hosts: dict[str, dict] = {}
-    for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows GROUP BY host"):
+    for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows WHERE source<>'intruder' GROUP BY host"):
         hosts[r["host"]] = {"host": r["host"], "requests": r["n"], "discovered": 0}
     for r in conn.execute("SELECT host, COUNT(*) AS n FROM discovered GROUP BY host"):
         hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] = r["n"]
@@ -213,7 +213,7 @@ def sitemap(conn, host: Optional[str] = None) -> dict:
         return out
     nodes: dict[str, dict] = {}
     for r in conn.execute("SELECT id, method, scheme, port, path, status_code FROM flows WHERE host=?"
-                          " ORDER BY id", (host,)):
+                          " AND source<>'intruder' ORDER BY id", (host,)):
         p, _, query = (r["path"] or "/").partition("?")
         n = nodes.setdefault(p, {"path": p, "requested": True, "methods": [], "statuses": [],
                                  "params": [], "count": 0, "last_id": None, "scheme": r["scheme"],
@@ -338,6 +338,52 @@ async def _pace(job: dict, lock: asyncio.Lock) -> None:
 
 
 # -- crawler ------------------------------------------------------------------------
+# -- robots.txt -----------------------------------------------------------------------
+def parse_robots(text: str) -> list[str]:
+    """Paths named by Disallow / Allow lines, made fetchable: ``$`` anchors are dropped,
+    a wildcard keeps only its literal directory prefix (``/a/*/b`` -> ``/a/``; a leading or
+    non-directory wildcard like ``/*.json`` is skipped), bare ``/`` is ignored."""
+    out: list[str] = []
+    for ln in text.splitlines():
+        ln = ln.split("#", 1)[0].strip()
+        key, _, val = ln.partition(":")
+        if key.strip().lower() not in ("disallow", "allow"):
+            continue
+        val = val.strip()
+        if not val.startswith("/"):
+            continue
+        if val.endswith("$"):
+            val = val[:-1]
+        if "*" in val:
+            val = val[:val.index("*")]
+            val = val[:val.rfind("/") + 1]
+        if val in ("", "/") or "$" in val or val in out:
+            continue
+        out.append(val)
+    return out
+
+
+async def robots_urls(client, job: dict, origin: str, tool: str) -> list[str]:
+    """Fetch /robots.txt (it lands in History) and return the absolute URLs it lists."""
+    from blackwall import db
+    if not job.get("robots", True):
+        return []
+    url = origin.rstrip("/") + "/robots.txt"
+    try:
+        started = time.time()
+        resp, req = await _fetch(client, tool, url, job["verify_tls"])
+    except Exception:  # noqa: BLE001
+        return []
+    conn = db.connect()
+    try:
+        _store(conn, tool, req, resp, started)
+    finally:
+        conn.close()
+    if resp.status_code != 200 or "html" in resp.headers.get("content-type", "").lower():
+        return []
+    return [origin.rstrip("/") + p for p in parse_robots(resp.text)]
+
+
 async def crawl(job: dict) -> None:
     """BFS crawl. ``job`` holds the settings and receives progress/results."""
     from blackwall import db
@@ -409,6 +455,13 @@ async def crawl(job: dict) -> None:
 
     try:
         async with _client(job) as client:
+            sp0 = urlsplit(start)
+            # depth 0 = the start page only: robots.txt paths would be depth-1 pages
+            for ru in (await robots_urls(client, job, f"{sp0.scheme}://{sp0.netloc}", "crawler")
+                       if job["max_depth"] > 0 else []):
+                if ru not in seen and not (exclude and exclude.search(ru)):
+                    seen.add(ru)
+                    await queue.put((ru, 1))
             await asyncio.gather(*(worker(client) for _ in range(job["concurrency"])))
     finally:
         conn.close()
@@ -481,6 +534,26 @@ async def discover(job: dict) -> None:
                     found_dirs.append(url.rstrip("/") + "/")
 
         await asyncio.gather(*(one(w, e) for w in job["words"] for e in exts))
+        if depth == 0:
+            sp = urlsplit(base)
+            for ru in await robots_urls(client, job, f"{sp.scheme}://{sp.netloc}", "discovery"):
+                if job["state"] != "running":
+                    break
+                await _pace(job, lock)
+                started = time.time()
+                try:
+                    resp, req = await _fetch(client, "discovery", ru, job["verify_tls"])
+                except Exception as exc:  # noqa: BLE001
+                    job["errors"].append(f"{ru}: {type(exc).__name__}")
+                    continue
+                if resp.status_code == 404 or any(h["url"] == ru for h in job["hits"]):
+                    continue
+                fid = _store(conn, "discovery", req, resp, started)
+                job["hits"].append({"url": ru, "status": resp.status_code, "length": len(resp.content),
+                                    "location": resp.headers.get("location", ""), "flow_id": fid,
+                                    "depth": 0, "via": "robots.txt"})
+                if ru.endswith("/") and resp.status_code < 400:
+                    found_dirs.append(ru)
         if depth < job["recursion"]:
             for d in found_dirs:
                 if job["state"] != "running":

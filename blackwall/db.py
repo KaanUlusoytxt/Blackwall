@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS cookie_jar (
     value      TEXT NOT NULL,
     expires    REAL,
     updated_at REAL NOT NULL,
+    path_default INTEGER NOT NULL DEFAULT 0,   -- Set-Cookie had no Path (stored at "/")
     UNIQUE (domain, path, name)
 );
 
@@ -160,11 +161,24 @@ def init_db() -> None:
             conn.execute("ALTER TABLE flows ADD COLUMN highlight TEXT")
         if "note" not in cols:
             conn.execute("ALTER TABLE flows ADD COLUMN note TEXT")
+        jcols = {r["name"] for r in conn.execute("PRAGMA table_info(cookie_jar)")}
+        if jcols and "path_default" not in jcols:
+            conn.execute("ALTER TABLE cookie_jar ADD COLUMN path_default INTEGER NOT NULL DEFAULT 0")
+            jar_flag_legacy_defaults(conn)
         if "resp_plain" not in cols:
             # decoded copy of a compressed response body, for History body search
             conn.execute("ALTER TABLE flows ADD COLUMN resp_plain BLOB")
     finally:
         conn.close()
+
+
+def jar_flag_legacy_defaults(conn: sqlite3.Connection, schema: str = "main") -> None:
+    """One-time cleanup: a name stored under several paths is the old per-request-path
+    pile-up. Flag those rows so the next Path-less Set-Cookie collapses them. (A lone stale
+    row cannot be told apart; jar_cookies_for lets the newest row win instead.)"""
+    t = f"{schema}.cookie_jar"
+    conn.execute(f"UPDATE {t} SET path_default=1 WHERE EXISTS (SELECT 1 FROM {t} j2"
+                 f" WHERE j2.domain={t}.domain AND j2.name={t}.name AND j2.id<>{t}.id)")
 
 
 def _dumps(headers: Any) -> str:
@@ -223,6 +237,33 @@ def insert_flow(
         ),
     )
     return int(cur.lastrowid)
+
+
+def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
+    """Bulk insert_flow (same kwargs per row) in ONE transaction: big Intruder attacks
+    write hundreds of flows per commit instead of one fsync each."""
+    if not rows:
+        return 0
+    data = []
+    for r in rows:
+        resp_headers = r.get("resp_headers")
+        data.append((
+            r.get("created_at") if r.get("created_at") is not None else time.time(), r["source"], r["method"],
+            r["scheme"], r["host"], r["port"], r["path"], r["url"], r.get("http_version"),
+            _dumps(r["req_headers"]), r.get("req_body"), r.get("status_code"), r.get("reason"),
+            _dumps(resp_headers) if resp_headers is not None else None, r.get("resp_body"),
+            r.get("duration_ms"), r.get("error"), _plain(r.get("resp_body"), resp_headers)))
+    conn.execute("BEGIN")
+    try:
+        conn.executemany(
+            "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
+            " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
+            " resp_plain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return len(data)
 
 
 def _plain(body: Optional[bytes], headers) -> Optional[bytes]:
@@ -617,17 +658,28 @@ def intercept_expire_stale(conn: sqlite3.Connection) -> None:
 
 # -- Cookie jar ------------------------------------------------------------------
 def jar_upsert(conn: sqlite3.Connection, c: dict) -> None:
+    default = 1 if c.get("path_default") else 0
+    if default:
+        # a Path-less cookie is one row per domain+name: drop rows older versions
+        # of Blackwall piled up per request path
+        conn.execute("DELETE FROM cookie_jar WHERE domain=? AND name=? AND path_default=1 AND path<>'/'",
+                     (c["domain"], c["name"]))
     conn.execute(
-        "INSERT INTO cookie_jar (domain, host_only, path, name, value, expires, updated_at)"
-        " VALUES (?,?,?,?,?,?,?) ON CONFLICT(domain, path, name) DO UPDATE SET"
+        "INSERT INTO cookie_jar (domain, host_only, path, name, value, expires, updated_at, path_default)"
+        " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(domain, path, name) DO UPDATE SET"
         " value=excluded.value, host_only=excluded.host_only, expires=excluded.expires,"
-        " updated_at=excluded.updated_at",
+        " updated_at=excluded.updated_at, path_default=excluded.path_default",
         (c["domain"], 1 if c.get("host_only", True) else 0, c.get("path") or "/", c["name"],
-         c["value"], c.get("expires"), time.time()),
+         c["value"], c.get("expires"), time.time(), default),
     )
 
 
-def jar_delete_cookie(conn: sqlite3.Connection, domain: str, path: str, name: str) -> None:
+def jar_delete_cookie(conn: sqlite3.Connection, domain: str, path: str, name: str,
+                      path_default: bool = False) -> None:
+    if path_default:   # expiry without Path: removes the Path-less cookie, whatever path it was stored at
+        conn.execute("DELETE FROM cookie_jar WHERE domain=? AND name=? AND (path_default=1 OR path='/')",
+                     (domain, name))
+        return
     conn.execute("DELETE FROM cookie_jar WHERE domain=? AND path=? AND name=?",
                  (domain, path or "/", name))
 

@@ -748,10 +748,16 @@ def _h2_headers(method, path, authority, headers, malformed, pseudo_override=Non
                 break
         else:
             pseudo.append((name, value))
+    # An explicit ":authority:" line means the author wants :authority and Host to differ
+    # (Burp Inspector style): the Host header then goes out as its own regular "host" header.
+    # Without one, Host only supplies :authority (it is dropped as a header).
+    split_host = any(k == ":authority" for k, _ in pseudo_override or [])
     if malformed:
-        reg = [(_decode_escapes(k), _decode_escapes(v)) for k, v in headers if k.lower() != "host"]
+        reg = [(_decode_escapes(k), _decode_escapes(v)) for k, v in headers
+               if k.lower() != "host" or split_host]
     else:
-        reg = [(k.lower(), v) for k, v in headers if k.lower() not in _H2_FORBIDDEN]
+        reg = [(k.lower(), v) for k, v in headers
+               if k.lower() not in _H2_FORBIDDEN or (split_host and k.lower() == "host")]
     return pseudo, reg
 
 
@@ -824,7 +830,11 @@ def h2_send(
                 split_outbound_cookies=False,
             )
         else:
-            cfg = h2.config.H2Configuration(client_side=True)
+            cfg = h2.config.H2Configuration(
+                client_side=True,
+                # a "host" header next to :authority is deliberate (Host/:authority mismatch tests)
+                validate_outbound_headers=not any(
+                    k == ":authority" for rq in requests for k, _ in rq.get("pseudo") or []))
         conn = h2.connection.H2Connection(config=cfg)
         conn.initiate_connection()
         tsock.sendall(conn.data_to_send())

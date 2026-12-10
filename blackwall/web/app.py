@@ -9,6 +9,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 import os
 import time
 import uuid
@@ -402,6 +403,8 @@ class RepeaterRequest(BaseModel):
     http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
     # Burp's "Update Content-Length". Off: the Content-Length header is sent as written.
     update_content_length: bool = True
+    # Apply the cookie jar to this request. None: follow the global setting (Session > Cookie jar).
+    use_jar: Optional[bool] = None
     timeout: float = 30.0
 
 
@@ -481,6 +484,24 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
     return method, url, headers, (body or None)
 
 
+def _structured_as_raw(method: str, url: str, headers: list, body: Optional[bytes]) -> Optional[str]:
+    """Editor text for a structured Repeater call (None: not representable, e.g. binary body
+    or an unusable URL), so rawrequest.raw_reasons can judge it like a hand-typed request."""
+    try:
+        u = httpx.URL(url)
+        text = (body or b"").decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+    if u.scheme not in ("http", "https") or not u.host:
+        return None
+    target = u.raw_path.decode("ascii") or "/"
+    lines = [f"{method.upper()} {target} HTTP/1.1"]
+    if not any(k.lower() == "host" for k, _ in headers):
+        lines.append(f"Host: {u.netloc.decode('ascii')}")
+    lines += [f"{k}: {v}" for k, v in headers]
+    return "\n".join(lines) + "\n\n" + text
+
+
 @app.post("/api/repeater/send")
 def api_repeater_send(reqdata: RepeaterRequest):
     if reqdata.raw is not None:
@@ -505,6 +526,19 @@ def api_repeater_send(reqdata: RepeaterRequest):
         else:
             body = None
         headers = list(reqdata.headers)
+        # Same decision as the raw editor: whatever h11 would refuse or rewrite (double Host,
+        # absolute-form target, Transfer-Encoding, ...) goes down the byte-for-byte path.
+        raw_text = _structured_as_raw(method, url, headers, body)
+        if raw_text is not None:
+            reasons = rawrequest.raw_reasons(raw_text, reqdata.update_content_length)
+            if reasons and reqdata.http2:
+                raise HTTPException(400, "HTTP/2 cannot carry this request as written ("
+                                    + "; ".join(reasons) + "). Use the Raw tab (HTTP/2, malformed) instead.")
+            if reasons:
+                pu = httpx.URL(url)
+                origin = f"{pu.scheme}://{pu.netloc.decode('ascii')}"
+                return _repeater_send_verbatim(
+                    reqdata.model_copy(update={"raw": raw_text, "target": origin}), reasons)
 
     parsed = httpx.URL(url)
     _require_scope(parsed.host or "")
@@ -533,7 +567,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
             resp, sent_req, sent_raw, send_notes = session.send_sync(
                 client, tool="repeater", method=method, url=url,
                 headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
-                verify_tls=reqdata.verify_tls,
+                verify_tls=reqdata.verify_tls, jar=reqdata.use_jar,
             )
             notes += send_notes
             if resp.extensions.get("bw_stream_note"):
@@ -686,9 +720,14 @@ def api_payload_lists():
 
 
 @app.get("/api/payload-lists/{name}")
-def api_payload_list(name: str):
+def api_payload_list(name: str, collab: str = "", domain: str = ""):
+    """``collab`` / ``domain`` fill the ``{{collab}}`` / ``{{domain}}`` placeholders of a list."""
     try:
-        return {"name": name, "items": payloads.builtin_list(name)}
+        items = payloads.builtin_list(name)
+        if collab or domain:
+            items = [i.replace("{{collab}}", collab or "{{collab}}").replace("{{domain}}", domain or "{{domain}}")
+                     for i in items]
+        return {"name": name, "items": items}
     except ValueError as exc:
         raise HTTPException(404, str(exc))
 
@@ -1025,6 +1064,7 @@ class CrawlIn(BaseModel):
     timeout: float = 15.0
     verify_tls: bool = False
     exclude: str = target.DEFAULT_EXCLUDE
+    robots: bool = True                   # also queue the paths robots.txt lists (never at max_depth 0)
     fetch_resources: bool = False
     submit_get_forms: bool = False
     # Browser-powered crawl (headless Chromium through Blackwall's proxy).
@@ -1047,6 +1087,7 @@ class DiscoverIn(BaseModel):
     delay_ms: int = 0
     timeout: float = 15.0
     verify_tls: bool = False
+    robots: bool = True                   # fetch robots.txt and probe the paths it lists
 
 
 def _target_url(url: str) -> httpx.URL:
@@ -1092,7 +1133,7 @@ async def api_crawl(c: CrawlIn):
         "crawl", start_url=str(u), max_pages=max(1, min(c.max_pages, 5000)),
         max_depth=max(0, min(c.max_depth, 20)), concurrency=max(1, min(c.concurrency, 20)),
         delay_ms=max(0, c.delay_ms), timeout=c.timeout, verify_tls=c.verify_tls, exclude=c.exclude,
-        fetch_resources=c.fetch_resources, submit_get_forms=c.submit_get_forms,
+        robots=c.robots, fetch_resources=c.fetch_resources, submit_get_forms=c.submit_get_forms,
         pages=[], queued=0, skipped=0)
     job = TARGET_JOBS[job_id]
     asyncio.create_task(_run_target_job(job, target.crawl(job)))
@@ -1153,7 +1194,7 @@ async def api_discover(d: DiscoverIn):
     job_id = _new_job(
         "discover", base_url=base, words=words, extensions=exts, recursion=max(0, min(d.recursion, 3)),
         concurrency=max(1, min(d.concurrency, 50)), delay_ms=max(0, d.delay_ms), timeout=d.timeout,
-        verify_tls=d.verify_tls, total=total, hits=[], errors=[], baselines={})
+        verify_tls=d.verify_tls, robots=d.robots, total=total, hits=[], errors=[], baselines={})
     job = TARGET_JOBS[job_id]
     asyncio.create_task(_run_target_job(job, target.discover(job)))
     return {"job_id": job_id, "total": total}
@@ -1270,7 +1311,8 @@ class ScanIn(BaseModel):
     flow_ids: list[int] = Field(default_factory=list)
     host: Optional[str] = None             # or: every request under host (+ path_prefix)
     path_prefix: Optional[str] = None
-    checks: list[str] = Field(default_factory=lambda: list(active.CHECKS))
+    # sspp changes server state (poisons Object.prototype), so it runs only when asked for by name
+    checks: list[str] = Field(default_factory=lambda: [c for c in active.CHECKS if c != "sspp"])
     insertion_points: list[str] = Field(default_factory=lambda: list(active.IP_KINDS))
     headers: list[str] = Field(default_factory=list)   # extra header names to inject into
     concurrency: int = 4
@@ -1299,7 +1341,7 @@ def _scan_bases(conn, body: ScanIn) -> list[tuple[int, active.Base]]:
         rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
     out, seen = [], set()
     for r in rows:
-        if r["source"] in ("blocked", "scanner"):
+        if r["source"] in ("blocked", "scanner", "intruder"):
             continue
         headers = json.loads(r["req_headers"]) if r["req_headers"] else []
         b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers],
@@ -2432,6 +2474,35 @@ class IntruderStart(BaseModel):
     follow_redirects: bool = False
     http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
     grep: list[str] = Field(default_factory=list)   # strings to search in the response body
+    use_jar: Optional[bool] = None        # cookie jar for this attack; None = global setting
+    save_history: bool = True             # write every request to History (source "intruder")
+
+
+INTRUDER_HISTORY_BATCH = 100   # flows per History write (one transaction)
+
+
+def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> dict:
+    """History row (db.insert_flows kwargs) for one Intruder request, as really sent."""
+    u = req.url
+    body = resp.content
+    if len(body) > MAX_STORED_BODY:
+        body = body[:MAX_STORED_BODY]
+    return dict(
+        source="intruder", method=req.method, scheme=u.scheme, host=u.host,
+        port=u.port or (443 if u.scheme == "https" else 80),
+        path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u), http_version=resp.http_version,
+        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
+        resp_headers=list(resp.headers.multi_items()), resp_body=body, duration_ms=duration_ms,
+        created_at=started)
+
+
+def _intruder_flush(rows: list[dict]) -> None:
+    conn = db.connect()
+    try:
+        db.insert_flows(conn, rows)
+    finally:
+        conn.close()
 
 
 def _prune_jobs() -> None:
@@ -2462,6 +2533,19 @@ async def _run_intruder(job_id: str) -> None:
                 await asyncio.sleep(pace["next"] - now)
             gap = job["delay_ms"] + (random.randint(0, job["jitter_ms"]) if job["jitter_ms"] else 0)
             pace["next"] = time.monotonic() + gap / 1000.0
+
+    history: list[dict] = []
+
+    async def flush_history() -> None:
+        # swap first: other tasks keep appending while the (threaded) write runs
+        batch, history[:] = list(history), []
+        if batch:
+            try:
+                await asyncio.to_thread(_intruder_flush, batch)
+            except Exception as exc:  # noqa: BLE001 — History is a convenience; the attack results stand
+                job["history_lost"] = job.get("history_lost", 0) + len(batch)
+                logging.getLogger("blackwall.intruder").warning(
+                    "intruder %s: %d History rows lost: %s: %s", job_id, len(batch), type(exc).__name__, exc)
 
     async with httpx.AsyncClient(
         verify=job["verify_tls"],
@@ -2508,7 +2592,7 @@ async def _run_intruder(job_id: str) -> None:
                     resp, _req, sent_raw, notes = await session.send_async(
                         client, tool="intruder", method=method, url=url, headers=headers,
                         body=body, follow_redirects=job["follow_redirects"],
-                        verify_tls=job["verify_tls"],
+                        verify_tls=job["verify_tls"], jar=job["use_jar"],
                     )
                     if notes:
                         result["session"] = notes
@@ -2539,6 +2623,10 @@ async def _run_intruder(job_id: str) -> None:
                         + ("\n\n[... truncated ...]" if truncated else "")
                     )
                     job["requests"][index] = sent_raw
+                    if job["save_history"]:
+                        history.append(_intruder_flow(_req, resp, time.time() - dur / 1000.0, dur))
+                        if len(history) >= INTRUDER_HISTORY_BATCH:
+                            await flush_history()
                 except Exception as exc:
                     result["error"] = f"{type(exc).__name__}: {exc}"
                     result["duration_ms"] = (time.perf_counter() - started) * 1000.0
@@ -2548,22 +2636,25 @@ async def _run_intruder(job_id: str) -> None:
                     job["results"].append(result)
                     job["done"] += 1
 
-        if job["recursive"]:
-            # Recursive grep: each payload is extracted from the previous response.
-            value = job["recursive"].get("initial") or ""
-            for i in range(job["total"]):
-                if job["state"] == "cancelled":
-                    break
-                job["last_extract"] = None
-                vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
-                await one(i, vals)
-                if job["last_extract"] is None:
-                    job["stopped"] = f"no match for the recursive grep regex after request {i}"
-                    job["total"] = i + 1
-                    break
-                value = job["last_extract"]
-        else:
-            await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
+        try:
+            if job["recursive"]:
+                # Recursive grep: each payload is extracted from the previous response.
+                value = job["recursive"].get("initial") or ""
+                for i in range(job["total"]):
+                    if job["state"] == "cancelled":
+                        break
+                    job["last_extract"] = None
+                    vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
+                    await one(i, vals)
+                    if job["last_extract"] is None:
+                        job["stopped"] = f"no match for the recursive grep regex after request {i}"
+                        job["total"] = i + 1
+                        break
+                    value = job["last_extract"]
+            else:
+                await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
+        finally:
+            await flush_history()      # also on cancel: the rest of the batch is not lost
 
     if job["state"] != "cancelled":
         job["state"] = "done"
@@ -2635,6 +2726,8 @@ async def api_intruder_start(cfg: IntruderStart):
         "verify_tls": cfg.verify_tls,
         "follow_redirects": cfg.follow_redirects,
         "http2": cfg.http2,
+        "use_jar": cfg.use_jar,
+        "save_history": cfg.save_history,
         "total": len(cases),
         "done": 0,
         "results": [],
@@ -2736,14 +2829,19 @@ def _oast_url_record(client: Any, note: str = "") -> dict:
     }
 
 
-def _oast_attribute(full_id: str) -> "tuple[str, str, bool]":
-    """Match an interaction's full-id to a generated URL -> (token, note, matched)."""
-    if full_id:
-        for u in OAST_STATE["urls"]:
-            label = u["label"]
-            if full_id == label or full_id.endswith("." + label) or full_id.endswith(label):
-                u["hits"] += 1
-                return u["nonce"], u["note"], True
+def _oast_attribute(full_id: str, unique_id: str = "") -> "tuple[str, str, bool]":
+    """Match an interaction's full-id to a generated URL -> (token, note, matched).
+
+    interactsh's full-id is everything left of the server domain, so it may carry a
+    sub-domain prefix (``abc.<label>``, or glued ``abc<label>``); DNS is case-insensitive and
+    resolvers may randomise case (0x20), so both sides are lower-cased. Labels are 26-33
+    random characters, hence a containment test cannot collide in practice."""
+    hay = [x.lower() for x in (full_id, unique_id) if x]
+    for u in OAST_STATE["urls"]:
+        label = u["label"].lower()
+        if label and any(label in h for h in hay):
+            u["hits"] += 1
+            return u["nonce"], u["note"], True
     return "", "", False
 
 
@@ -2757,7 +2855,7 @@ async def _oast_loop() -> None:
                 n = normalize(raw)
                 n["index"] = len(OAST_STATE["interactions"])
                 n["received_at"] = time.time()
-                token, note, matched = _oast_attribute(n["full_id"])
+                token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""))
                 n["token"] = token
                 n["note"] = note
                 n["matched"] = matched
@@ -3091,6 +3189,7 @@ class RaceRequest(BaseModel):
     read_idle: float = 1.0
     prefix_delay_ms: int = 100
     sni: Optional[str] = None
+    use_jar: Optional[bool] = None      # cookie jar for the burst; None = global setting (Session)
 
 
 _GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
@@ -3137,6 +3236,19 @@ async def api_race_run(reqdata: RaceRequest):
     labels = [f"{m} {p}" for m, p, _, _ in parsed]
     copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
     sni = reqdata.sni.strip() if reqdata.sni else None
+    # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).
+    # Resolved once per request template, before the burst, so the jar lookup costs no wire time.
+    jar_cfg = config.load()
+    jar_scheme = "https" if (reqdata.tls or reqdata.sync_mode == "single-packet") else "http"
+    jar_notes: list[str] = []
+    if session.jar_applies(jar_cfg, "race", reqdata.use_jar):
+        applied = []
+        for method, path, headers, body in parsed:
+            h, n = await asyncio.to_thread(
+                session.apply_jar, jar_cfg, "race", tools.resolve_url(jar_scheme, host, port, path), headers, True)
+            applied.append((method, path, h, body))
+            jar_notes += n
+        parsed = applied
 
     if reqdata.sync_mode == "single-packet":
         # HTTP/2 single-packet attack (ALPN h2 → TLS zorunlu).
@@ -3176,6 +3288,7 @@ async def api_race_run(reqdata: RaceRequest):
         r["label"] = labels[0] if single else labels[r["index"]]
     sep = "\r\n\r\n--- next request ---\r\n\r\n"
     result["group_size"] = len(texts)
+    result["session_notes"] = jar_notes
     result["sent_request"] = sep.join(shown)
     result["sent_request_hex"] = raw.hexdump(result["sent_request"].encode("latin-1", "replace"))
     return result
