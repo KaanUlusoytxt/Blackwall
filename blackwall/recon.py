@@ -213,6 +213,31 @@ def _short_error(exc: BaseException) -> str:
     return msg[:200]
 
 
+def host_allowed(host: str, patterns) -> bool:
+    """``host`` matches an allow-list entry: exact, or ``*.suffix`` (same rule as the MCP server)."""
+    host = (host or "").lower()
+    for entry in (str(p).strip().lower() for p in patterns or ()):
+        if host and (entry == host or (entry.startswith("*.") and host.endswith(entry[1:]))):
+            return True
+    return False
+
+
+def _store_all(req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str]) -> None:
+    """Every hop of a followed redirect chain goes to History as its own row (blocking DB work)."""
+    from blackwall import db
+    conn = db.connect()
+    try:
+        hops = [(h.request, h) for h in (resp.history if resp is not None else [])]
+        if resp is not None:
+            hops.append((resp.request, resp))
+        else:
+            hops.append((req, None))
+        for rq, rs in hops:
+            _store(conn, rq, rs, started, error if rs is resp else None)
+    finally:
+        conn.close()
+
+
 def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str]) -> int:
     from blackwall import db, httpsend
     u = req.url
@@ -253,7 +278,7 @@ def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps
 
 async def probe(job: dict) -> None:
     """Run a probe job built from ``new_probe_fields`` (mutates ``job`` as it goes)."""
-    from blackwall import config, db, session
+    from blackwall import config, session
 
     entries: list[str] = job["entries"]
     job["total"] = len(entries)
@@ -262,6 +287,8 @@ async def probe(job: dict) -> None:
 
     async def scope_hook(request: httpx.Request) -> None:
         config.enforce_scope(request.url.host)       # also guards every redirect hop
+        if job.get("allowed_hosts") is not None and not host_allowed(request.url.host, job["allowed_hosts"]):
+            raise httpx.RequestError(f"host '{request.url.host}' is not in the allow-list", request=request)
 
     in_scope: list[str] = []
     for e in entries:
@@ -323,11 +350,7 @@ async def probe(job: dict) -> None:
                             except Exception:  # noqa: BLE001
                                 req = None
                         if req is not None:
-                            conn = db.connect()
-                            try:
-                                _store(conn, req, resp, started, err)
-                            finally:
-                                conn.close()
+                            await asyncio.to_thread(_store_all, req, resp, started, err)
                         job["requests"] += 1
                         if resp is not None:
                             body = resp.content

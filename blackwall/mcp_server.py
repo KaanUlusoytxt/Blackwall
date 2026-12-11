@@ -444,6 +444,8 @@ def run_authz(
     replace: Optional[list[dict]] = None,
     swap_with_privileged: bool = False,
     enforce_regex: Optional[str] = None,
+    low_header_names: Optional[list[str]] = None,
+    csrf_patterns: Optional[list[str]] = None,
     max_requests: int = 50,
     max_wait: float = 120.0,
 ) -> dict:
@@ -464,8 +466,11 @@ def run_authz(
         applied to path, query and body; Content-Length is fixed). With low_from_flow_id the
         low-privileged replay uses them; swap_with_privileged=True adds a replay with the
         ORIGINAL session and the swapped ids.
-    A replay with swapped ids is "bypassed" when it returns 2xx with different content
-    (another object's data), "unknown" when identical to the original (ids may be ignored).
+    A replay with swapped ids is "bypassed" only when it returns a substantial 2xx body that
+    differs from the original and from the same replay with the original ids (echoed ids are
+    ignored); empty/tiny/much smaller/error-shaped bodies and identical ones are "unknown".
+    low_from_flow_id must be on the SAME host as every tested flow (a session is never sent to
+    another host) and in the allow-list.
 
     SECURITY: targets must be in BLACKWALL_ALLOWED_HOSTS (and in Blackwall's scope); refused if empty.
 
@@ -479,6 +484,9 @@ def run_authz(
         replace: list of {"from": str, "to": str} literal substitutions.
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
         enforce_regex: response text that means "denied" (e.g. "(?i)access denied").
+        low_header_names: header names lifted from low_from_flow_id and stripped from the replays
+            (default Cookie, Authorization), e.g. ["cookie", "x-api-key"].
+        csrf_patterns: header-name regexes treated as CSRF/XSRF headers (default csrf, xsrf).
         max_requests: cap on tested flows.
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
     """
@@ -494,6 +502,10 @@ def run_authz(
             fr = c.get(f"/api/flows/{fid}")
             _raise_for(fr)
             _require_allowed(_url_host(fr.json().get("url", "")))
+        if low_from_flow_id is not None:     # its Cookie/Authorization travel to the targets
+            lr = c.get(f"/api/flows/{low_from_flow_id}")
+            _raise_for(lr)
+            _require_allowed(_url_host(lr.json().get("url", "")))
         payload: dict[str, Any] = {
             "flow_ids": flow_ids or [], "host": host, "path_prefix": path_prefix,
             "low_headers": low_headers or "", "low_from_flow_id": low_from_flow_id, "unauth": unauth,
@@ -501,6 +513,10 @@ def run_authz(
             "swap_with_privileged": swap_with_privileged, "enforce_regex": enforce_regex or "",
             "max_requests": max_requests,
         }
+        if low_header_names is not None:
+            payload["low_header_names"] = [str(n) for n in low_header_names]
+        if csrf_patterns is not None:
+            payload["csrf_patterns"] = [str(n) for n in csrf_patterns]
         r = c.post("/api/authz", json=payload)
         _raise_for(r)
         job_id = r.json()["job_id"]
@@ -850,7 +866,8 @@ def probe_hosts(
     with _client() as c:
         r = c.post("/api/recon/probe", json={
             "hosts": hosts, "schemes": schemes or ["https", "http"], "follow_redirects": follow_redirects,
-            "max_hosts": max_hosts, "rps": rps})
+            "max_hosts": max_hosts, "rps": rps,
+            "allowed_hosts": _allowed_hosts()})       # re-checked on every redirect hop
         _raise_for(r)
         job = _poll_job(c, f"/api/recon/probe/{r.json()['job_id']}", timeout)
     rows = [{k: row.get(k) for k in ("host", "scheme", "status", "server", "title", "location", "length", "error")}

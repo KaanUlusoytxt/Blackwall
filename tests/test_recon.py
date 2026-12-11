@@ -259,3 +259,58 @@ def test_mcp_tools(api, wire, probe_scope, monkeypatch):
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "")
     with pytest.raises(ValueError):
         mcp_server.probe_hosts(hosts=[f"127.0.0.1:{wire.port}"])
+
+
+def test_probe_follow_redirects_stores_every_hop(api, wire, probe_scope):
+    wire.responses[b"GET / "] = _resp(b"", "302 Found", "Location: /landing\r\n")
+    wire.responses[b"GET /landing"] = _resp(b"<title>Landing</title>")
+    before = {f["id"] for f in _history(api)}
+    _probe(api, [f"127.0.0.1:{wire.port}"], follow_redirects=True, schemes=["http"])
+    new = [f for f in _history(api) if f["id"] not in before]
+    got = sorted((f["url"].rsplit(":", 1)[-1].split("/", 1)[1], f["status_code"]) for f in new)
+    assert got == [("", 302), ("landing", 200)]           # each hop with its own response
+
+
+def _two_host_scope():
+    from blackwall import config
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1", "localhost"], excluded_hosts=[],
+                     global_headers=[]))
+    return before
+
+
+def test_probe_redirect_hop_outside_the_allow_list_is_not_followed(api, wire):
+    from blackwall import config
+    before = _two_host_scope()
+    try:
+        wire.responses[b"GET / "] = _resp(b"", "302 Found", f"Location: http://localhost:{wire.port}/secret\r\n")
+        wire.responses[b"GET /secret"] = _resp(b"<title>Secret</title>")
+        host = f"127.0.0.1:{wire.port}"
+        st = _probe(api, [host], follow_redirects=True, schemes=["http"], allowed_hosts=["127.0.0.1"])
+        row = st["rows"][0]
+        assert row["status"] is None and "allow-list" in row["error"]
+        assert not any(b"GET /secret" in q for q in wire.requests)       # the hop was never requested
+        st = _probe(api, [host], follow_redirects=True, schemes=["http"], allowed_hosts=["127.0.0.1", "localhost"])
+        assert st["rows"][0]["status"] == 200                              # allowed: followed
+        st = _probe(api, [host], follow_redirects=True, schemes=["http"])  # no allow-list: scope only (old behaviour)
+        assert st["rows"][0]["status"] == 200
+    finally:
+        config.save(before)
+
+
+def test_mcp_probe_hosts_passes_the_allow_list_to_the_job(api, wire, monkeypatch):
+    import contextlib
+    from blackwall import config, mcp_server
+
+    before = _two_host_scope()
+    try:
+        monkeypatch.setattr(mcp_server, "_client", lambda: contextlib.nullcontext(api))
+        monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+        monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
+        wire.responses[b"GET / "] = _resp(b"", "302 Found", f"Location: http://localhost:{wire.port}/secret\r\n")
+        wire.responses[b"GET /secret"] = _resp(b"<title>Secret</title>")
+        out = mcp_server.probe_hosts(hosts=[f"127.0.0.1:{wire.port}"], rps=0, schemes=["http"], follow_redirects=True)
+        assert out["live"] == 0 and "allow-list" in out["rows"][0]["error"]
+        assert not any(b"GET /secret" in q for q in wire.requests)
+    finally:
+        config.save(before)
