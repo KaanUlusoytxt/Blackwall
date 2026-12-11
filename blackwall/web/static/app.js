@@ -2853,6 +2853,77 @@ $("#fd-run").onclick = async () => {
   }
 };
 
+// -- Recon: subdomains + host probe
+const rc = { rows: [], poll: null, job: null };
+function rcRender() {
+  const tb = $("#rc-rows");
+  tb.innerHTML = "";
+  const rows = rc.rows.filter((r) => !$("#rc-live").checked || r.status != null);
+  for (const r of rows) {
+    const err = r.skipped ? t("rc.skipped") : r.error;
+    tb.appendChild(el("tr", {}, el("td", { text: r.host }), el("td", { text: r.status == null ? "" : String(r.status) }),
+      el("td", { text: r.server || "" }), el("td", { text: r.title || "" }), el("td", { text: r.location || "" }),
+      el("td", { text: err || "" })));
+  }
+}
+function rcCsvCell(v) {
+  let s = v == null ? "" : String(v);
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;          // keep spreadsheets from running a formula
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function rcCsv() {
+  const cols = ["host", "scheme", "status", "server", "title", "location", "length", "time_ms", "error", "skipped", "ips"];
+  const lines = [cols.join(",")];
+  for (const r of rc.rows) lines.push(cols.map((c) => rcCsvCell(c === "ips" ? (r.ips || []).join(" ") : r[c])).join(","));
+  const a = el("a", { href: URL.createObjectURL(new Blob([lines.join("\n") + "\n"], { type: "text/csv" })), download: "probe.csv" });
+  document.body.appendChild(a); a.click(); a.remove();
+}
+async function rcPollFind(id) {
+  const { ok, data } = await ssJson("/api/recon/subdomains/" + id);
+  if (!ok) return;
+  if (data.state === "running") { setTimeout(() => rcPollFind(id), 800); return; }
+  $("#rc-find").disabled = false;
+  if (data.state === "error") { $("#rc-find-state").textContent = "⚠ " + (data.log.slice(-1)[0] || t("js.errorWord")); return; }
+  $("#rc-hosts").value = data.hosts.join("\n");
+  $("#rc-find-state").textContent = t("rc.found", { n: data.hosts.length });
+}
+async function rcPollProbe() {
+  if (!rc.job) return;
+  const { ok, data } = await ssJson("/api/recon/probe/" + rc.job);
+  if (!ok) return;
+  rc.rows = data.rows;
+  $("#rc-state").textContent = `${t("istate." + data.state, null, data.state)} — ` +
+    t("rc.progress", { done: data.done, total: data.total, live: data.rows.filter((r) => r.status != null).length, skipped: data.skipped.length }) +
+    (data.truncated ? " " + t("rc.truncated", { n: data.truncated }) : "") + (data.state === "error" ? " ⚠ " + (data.log.slice(-1)[0] || "") : "");
+  rcRender();
+  if (data.state === "running") rc.poll = setTimeout(rcPollProbe, 700);
+  else { $("#rc-probe").disabled = false; $("#rc-cancel").disabled = true; tgLoadHosts(); }
+}
+$("#rc-find").onclick = async () => {
+  const { ok, data } = await ssJson("/api/recon/subdomains", "POST", { domain: $("#rc-domain").value.trim() });
+  if (!ok) { $("#rc-find-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  $("#rc-find").disabled = true; $("#rc-find-state").textContent = t("rc.running");
+  rcPollFind(data.job_id);
+};
+$("#rc-probe").onclick = async () => {
+  const hosts = linesOf($("#rc-hosts").value).map((x) => x.trim()).filter(Boolean);
+  const domain = $("#rc-domain").value.trim();
+  if (!hosts.length && !domain) { $("#rc-state").textContent = t("rc.noHosts"); return; }
+  const schemes = [$("#rc-https").checked && "https", $("#rc-http").checked && "http"].filter(Boolean);
+  const { ok, data } = await ssJson("/api/recon/probe", "POST", {
+    hosts, domain: hosts.length ? null : domain, schemes, follow_redirects: $("#rc-follow").checked,
+    max_hosts: tgNum("#rc-max", 500), rps: parseFloat($("#rc-rps").value) || 0,
+  });
+  if (!ok) { $("#rc-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  rc.job = data.job_id; rc.rows = [];
+  $("#rc-probe").disabled = true; $("#rc-cancel").disabled = false;
+  clearTimeout(rc.poll);
+  rcPollProbe();
+};
+$("#rc-cancel").onclick = () => rc.job && ssJson(`/api/recon/probe/${rc.job}/cancel`, "POST", {});
+$("#rc-csv").onclick = rcCsv;
+$("#rc-live").onchange = rcRender;
+
 async function tgInit() {
   const { ok, data } = await ssJson("/api/target/wordlists");
   const sel = $("#ds-wordlist");
