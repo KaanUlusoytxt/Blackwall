@@ -1800,6 +1800,7 @@ class ProbeIn(BaseModel):
     rps: float = recon.DEFAULT_RPS          # probe-wide requests per second (0 = only the global rate limit)
     concurrency: int = 10
     timeout: float = 10.0
+    allowed_hosts: Optional[list[str]] = None   # extra allow-list (MCP): every request/redirect hop must match
 
 
 def _recon_job_out(job: dict) -> dict:
@@ -1865,7 +1866,7 @@ async def api_recon_probe(body: ProbeIn):
                                         body.concurrency, body.timeout, allow_empty=bool(domain))
     except recon.ReconError as exc:
         raise HTTPException(400, str(exc))
-    job = _new_tool_job("probe", phase="probe", live=0, **fields)
+    job = _new_tool_job("probe", phase="probe", live=0, allowed_hosts=body.allowed_hosts, **fields)
     job["total"] = len(fields["entries"])
     asyncio.create_task(_run_tool(job, _run_probe(job, domain)))
     return {"job_id": job["id"]}
@@ -2067,8 +2068,11 @@ class AuthzIn(BaseModel):
 @app.post("/api/authz")
 async def api_authz(body: AuthzIn):
     low = authz.parse_header_lines(body.low_headers)
-    strip: list[str] = []
-    strip_rx = ""
+    low_host = ""
+    try:
+        csrf_rx = authz.csrf_regex(body.csrf_patterns)
+    except re.error as exc:
+        raise HTTPException(400, f"Geçersiz CSRF deseni: {exc}")
     if body.low_from_flow_id is not None:
         conn = db.connect()
         try:
@@ -2077,18 +2081,18 @@ async def api_authz(body: AuthzIn):
             conn.close()
         if r is None:
             raise HTTPException(404, "Akış bulunamadı")
-        try:
-            authz.csrf_regex(body.csrf_patterns)
-        except re.error as exc:
-            raise HTTPException(400, f"Geçersiz CSRF deseni: {exc}")
+        low_host = (httpx.URL(r["url"]).host or "").lower()
+        _require_scope(low_host)
         fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
         got = authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
-        if not got:
+        if not got and not low:
             raise HTTPException(400, "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
         typed = {k.lower() for k, _ in low}      # typed lines win over the flow's
         low = [(k, v) for k, v in got if k.lower() not in typed] + low
-        strip = sorted({*authz.AUTH_HEADERS, *(k.lower() for k, _ in low)})
-        strip_rx = authz.csrf_regex(body.csrf_patterns).pattern
+    # Headers removed from every replay before the low session is added (and from the
+    # unauthenticated one): the privileged credentials must never leak into either.
+    strip = sorted({*authz.AUTH_HEADERS, *(n.lower() for n in body.low_header_names), *(k.lower() for k, _ in low)})
+    strip_rx = csrf_rx.pattern
     repl = [(x.from_, x.to) for x in body.replace if x.from_]
     if not low and not body.unauth and not (body.swap_with_privileged and repl):
         raise HTTPException(400, "Düşük yetkili header'lar ya da kimliksiz test gerekli")
@@ -2110,6 +2114,9 @@ async def api_authz(body: AuthzIn):
         raise HTTPException(400, "Taranacak istek bulunamadı")
     for _f, b in bases:
         _require_scope(httpx.URL(b.url).host)
+        if low_host and (httpx.URL(b.url).host or "").lower() != low_host:
+            raise HTTPException(400, f"low_from_flow_id host '{low_host}' differs from the tested request host "
+                                     f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, low_strip=strip, low_strip_rx=strip_rx,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])

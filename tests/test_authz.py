@@ -14,6 +14,10 @@ from blackwall import active, authz, db
 
 OWNERS = {"sessA": "100", "sessB": "200"}      # session cookie -> portal it owns
 CSRF = "X-HubSpot-CSRF-hubspotapi"
+NOTES = {"100": "alpha record of the first tenant, quite long text to look different",
+         "200": "completely other content that belongs to the second tenant and is not similar at all"}
+DATA_OF = {"100": [{"id": 1, "name": "Alice Example", "mail": "alice@example.test"}, {"id": 2, "name": "Bob Example"}],
+           "200": [{"id": 9, "name": "Carol Other", "mail": "carol@other.test"}, {"id": 8, "name": "Dave Other"}]}
 
 
 class _App(BaseHTTPRequestHandler):
@@ -50,7 +54,15 @@ class _App(BaseHTTPRequestHandler):
                 return self._reply(403, '{"err":"not yours"}')
             return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid}))
         if path.startswith("/leaky/"):
-            return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid}))
+            return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid, "notes": NOTES.get(pid, "n/a")}))
+        if path.startswith("/ignore/"):      # ignores the id: always the caller's own object
+            return self._reply(200, json.dumps({"portal": me, "secret": "data-of-" + me, "notes": NOTES[me]}))
+        if path.startswith("/empty/"):       # 200 with an empty list for somebody else's tenant
+            return self._reply(200, json.dumps(DATA_OF[pid] if pid == me else []))
+        if path.startswith("/soft404/"):
+            return self._reply(200, json.dumps(DATA_OF[pid] if pid == me else {"error": "not found", "code": 404}))
+        if path.startswith("/echo/"):        # same page for any id, only echoing it
+            return self._reply(200, "<html><body>" + "Welcome to the portal page. " * 12 + f"You asked for {pid}.</body></html>")
         if path == "/api/contact":
             cid = json.loads(body or b"{}").get("contactId", "")
             return self._reply(200, json.dumps({"contact": cid, "owner": "x" * (len(cid) + 40)}))
@@ -224,6 +236,8 @@ def test_mcp_run_authz_payload_mapping(monkeypatch):
     sent = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/api/flows/"):
+            return httpx.Response(200, json={"url": "http://a.example.com/x"})
         if req.url.path == "/api/authz":
             sent.update(json.loads(req.content))
             return httpx.Response(200, json={"job_id": "j1"})
@@ -233,7 +247,138 @@ def test_mcp_run_authz_payload_mapping(monkeypatch):
     monkeypatch.setattr(mcp_server, "_client", lambda: httpx.Client(base_url="http://bw.test", transport=httpx.MockTransport(handler)))
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "*.example.com")
     mcp_server.run_authz(host="a.example.com", path_prefix="/api", low_from_flow_id=7, unauth=False,
-                         replace=[{"from": "1", "to": "2"}], swap_with_privileged=True, enforce_regex="denied", max_requests=9)
+                         replace=[{"from": "1", "to": "2"}], swap_with_privileged=True, enforce_regex="denied", max_requests=9,
+                         low_header_names=["cookie", "x-api-key"], csrf_patterns=["^x-csrf"])
+    assert sent["low_header_names"] == ["cookie", "x-api-key"] and sent["csrf_patterns"] == ["^x-csrf"]
     assert sent["host"] == "a.example.com" and sent["low_from_flow_id"] == 7 and sent["unauth"] is False
     assert sent["replace"] == [{"from": "1", "to": "2"}] and sent["swap_with_privileged"] is True
     assert sent["enforce_regex"] == "denied" and sent["max_requests"] == 9 and sent["path_prefix"] == "/api"
+
+
+# -- review fixes ------------------------------------------------------------------------
+def _other_host_flow(port, host="127.0.0.2"):
+    conn = db.connect()
+    try:
+        return db.insert_flow(conn, source="proxy", method="GET", scheme="http", host=host, port=port, path="/me",
+                              url=f"http://{host}:{port}/me", http_version="HTTP/1.1",
+                              req_headers=[("Host", host), ("Cookie", "s=sessB"), (CSRF, "csrf-sessB")],
+                              req_body=None, status_code=200)
+    finally:
+        conn.close()
+
+
+def test_low_session_from_another_host_is_refused_and_never_sent(api, app_server):
+    from blackwall import config
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1", "127.0.0.2"]))
+    try:
+        a = _flow(app_server, "sessA", "/leaky/100")
+        foreign = _other_host_flow(app_server)
+        r = api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": foreign})
+        assert r.status_code == 400 and "another host" in r.text
+        assert not _App.seen                                    # nothing was sent at all
+        config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+        assert api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": foreign}).status_code == 403
+        assert not _App.seen
+    finally:
+        config.save(before)
+
+
+def test_mcp_run_authz_low_flow_host_must_be_allowed(api, scan_scope, mcp, app_server, monkeypatch):
+    a = _flow(app_server, "sessA", "/leaky/100")
+    foreign = _other_host_flow(app_server, "evil.example")
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp.run_authz(flow_ids=[a], low_from_flow_id=foreign)
+    assert not _App.seen
+
+
+def test_low_replay_strips_privileged_headers_the_low_flow_lacks(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/leaky/100", extra=[("X-Api-Key", "PRIV-KEY"), ("X-Custom-CSRF-Id", "priv-c")])
+    b = _flow(app_server, "sessB", "/own/200")            # B has no x-api-key
+    r = api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "low_header_names": ["cookie", "x-api-key"]})
+    assert r.status_code == 200, r.text
+    _wait(api, r.json()["job_id"])
+    low = [s for s in _App.seen if s["headers"].get("Cookie") == "s=sessB" and s["path"] == "/leaky/100"]
+    assert low
+    names = {k.lower() for k in low[0]["headers"]}
+    assert "x-api-key" not in names and "x-custom-csrf-id" not in names
+    assert "PRIV-KEY" not in json.dumps(low[0]["headers"])
+    assert low[0]["headers"]["X-Other"] == "keep-me-sessA"
+
+
+def test_unauth_replay_drops_csrf_and_configured_headers(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/leaky/100", extra=[("X-Api-Key", "PRIV-KEY")])
+    r = api.post("/api/authz", json={"flow_ids": [a], "unauth": True, "low_header_names": ["cookie", "x-api-key"]})
+    assert r.status_code == 200, r.text
+    _wait(api, r.json()["job_id"])
+    anon = [s for s in _App.seen if "Cookie" not in s["headers"]]
+    assert anon
+    names = {k.lower() for k in anon[0]["headers"]}
+    assert CSRF.lower() not in names and "x-api-key" not in names and "authorization" not in names
+    assert anon[0]["headers"]["X-Other"] == "keep-me-sessA"
+
+
+def test_low_from_flow_with_typed_headers_when_flow_has_no_session(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/own/100")
+    nosess = _flow(app_server, "sessA", "/leaky/1")
+    conn = db.connect()
+    conn.execute("UPDATE flows SET req_headers = '[[\"Host\",\"x\"]]' WHERE id = ?", (nosess,))
+    conn.close()
+    r = api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": nosess,
+                                     "low_headers": f"Cookie: s=sessB\n{CSRF}: csrf-sessB"})
+    assert r.status_code == 200, r.text
+    assert _wait(api, r.json()["job_id"])["rows"][0]["low"]["verdict"] == "enforced"
+
+
+def _swap_job(api, fid, **kw):
+    r = api.post("/api/authz", json={"flow_ids": [fid], "unauth": False, "replace": [{"from": "100", "to": "200"}], **kw})
+    assert r.status_code == 200, r.text
+    return _wait(api, r.json()["job_id"])
+
+
+@pytest.mark.parametrize("path,why", [
+    ("/ignore/100", "same response"),       # id ignored: the caller's own object
+    ("/empty/100", "tiny body"),         # 200 [] for another tenant
+    ("/soft404/100", "much smaller"),       # 200 {"error": "not found"}
+    ("/echo/100", "same response"),         # page that only echoes the id
+])
+def test_swapped_ids_false_positives_are_unknown_and_raise_no_issue(api, scan_scope, app_server, path, why):
+    f = _flow(app_server, "sessA", path)
+    job = _swap_job(api, f, swap_with_privileged=True)
+    sw = job["rows"][0]["swap"]
+    assert sw["verdict"] == "unknown" and why.replace("tiny body", "tiny") in sw["reason"], sw
+    assert job["found"] == []
+
+
+def test_low_replay_with_swapped_ids_uses_an_unswapped_low_baseline(api, scan_scope, app_server):
+    f = _flow(app_server, "sessA", "/ignore/100")
+    b = _flow(app_server, "sessB", "/own/200")
+    job = _swap_job(api, f, low_from_flow_id=b)
+    row = job["rows"][0]
+    assert row["low_baseline"]["status"] == 200
+    assert row["low"]["verdict"] == "unknown" and "original ids" in row["low"]["reason"]
+    assert job["found"] == []
+    # the baseline went out with B's session and the ORIGINAL id
+    assert any(s["path"] == "/ignore/100" and s["headers"].get("Cookie") == "s=sessB" for s in _App.seen)
+
+
+def test_truly_leaky_endpoint_is_still_a_confident_bypass(api, scan_scope, app_server):
+    f = _flow(app_server, "sessA", "/leaky/100")
+    job = _swap_job(api, f, swap_with_privileged=True)
+    assert job["rows"][0]["swap"]["verdict"] == "bypassed"
+    assert [x["type"] for x in job["found"]] == ["authz-idor"]
+
+
+def test_error_shaped_bodies():
+    for t in ('{"error":"not found"}', "[]", "{}", '{"success": false, "message": "x"}', '{"data": [], "total": 0}',
+              "<html>404 Not Found</html>", '{"status":"error"}'):
+        assert authz.error_shaped(t), t
+    for t in ('{"id": 5, "name": "Carol"}', '[{"id":1}]', "<html>" + "welcome " * 200 + "</html>"):
+        assert not authz.error_shaped(t), t
+
+
+def test_judge_tiny_body_is_unknown():
+    mk = lambda t: active.Resp(200, t, [], 0.0, None)
+    big = mk("x" * 300)
+    assert authz.judge(big, mk("ok"), None, swapped=True)[0] == "unknown"
+    assert authz.judge(big, mk("y" * 300 + "z"), None, swapped=True)[0] == "bypassed"

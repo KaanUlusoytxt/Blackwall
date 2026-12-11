@@ -27,6 +27,7 @@ Extras:
 """
 from __future__ import annotations
 
+import json
 import re
 from urllib.parse import urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
@@ -126,10 +127,47 @@ def snippet(text: str, n: int = SNIPPET_LEN) -> str:
     return t[:n] + ("…" if len(t) > n else "")
 
 
-def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False) -> tuple[str, str]:
+ERROR_KEYS = ("error", "errors", "err", "exception", "detail", "fault")
+ERROR_TEXT = re.compile(r"(?i)\b(not found|no such|does not exist|doesn't exist|forbidden|access denied|"
+                        r"unauthori[sz]ed|permission denied|not allowed|invalid (?:id|token|session))\b")
+MIN_BODY = 20          # a 2xx body shorter than this proves nothing
+MIN_RATIO = 0.5        # ... and neither does one much smaller than the original
+
+
+def error_shaped(text: str) -> bool:
+    """A 2xx body that is really an error / empty result: ``{"error": ...}``, ``[]``, ``{}``,
+    ``{"success": false}``, or a short page saying "not found"."""
+    t = (text or "").strip()
+    try:
+        data = json.loads(t)
+    except ValueError:
+        return len(t) < 1000 and bool(ERROR_TEXT.search(t))
+    if data in (None, [], {}, "", 0, False):
+        return True
+    if isinstance(data, dict):
+        low = {str(k).lower(): v for k, v in data.items()}
+        if any(low.get(k) for k in ERROR_KEYS):
+            return True
+        if low.get("success") is False or low.get("ok") is False:
+            return True
+        if str(low.get("status", "")).lower() in ("error", "fail", "failed", "not_found", "forbidden", "denied"):
+            return True
+        # a wrapper around nothing: {"data": [], "total": 0}
+        payload = [v for k, v in low.items() if k in ("data", "result", "results", "items", "records", "rows")]
+        if payload and all(v in (None, [], {}, "") for v in payload):
+            return True
+    return False
+
+
+def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
+          payloads=(), baseline: Optional[active.Resp] = None) -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
-    body is the *expected* sign of access to another object (bypassed), and an identical one
-    only means the ids may be ignored (unknown)."""
+    body is the sign of access to another object (bypassed), and an identical one only means
+    the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
+    bodies before comparing, so a page echoing the id is not "different data". ``baseline`` is the
+    same replay with the original ids and the same session: the swapped reply must differ from it
+    too. A bypass needs a confident answer: tiny, much smaller or error-shaped 2xx bodies stay
+    "unknown"."""
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
@@ -140,8 +178,18 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     if rep.status >= 400 or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
         return "enforced", f"denied ({rep.status})"
     if 200 <= rep.status < 300:
-        if active.similar(orig, rep):
+        if active.similar(orig, rep, payloads):
             return "unknown", "same response as the original: the replaced ids may be ignored by the server"
+        if baseline is not None and not baseline.error and baseline.status is not None \
+                and active.similar(baseline, rep, payloads):
+            return "unknown", "same response as with the original ids: the replaced ids may be ignored by the server"
+        body = rep.text.strip()
+        if len(body) < MIN_BODY:
+            return "unknown", "2xx with an empty/tiny body: no evidence of another object's data"
+        if len(orig.text) and len(rep.text) < MIN_RATIO * len(orig.text):
+            return "unknown", "2xx body much smaller than the original: probably empty or error content"
+        if error_shaped(rep.text) and not error_shaped(orig.text):
+            return "unknown", "2xx with an error/empty-shaped body: the object was probably not returned"
         return "bypassed", "2xx with different content: another object's data returned"
     return "unknown", f"status {rep.status}, check manually"
 
@@ -151,8 +199,15 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     enforce_rx = re.compile(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
     repl = [tuple(x) for x in job.get("replace") or []]
-    strip = set(job.get("low_strip") or ()) or {k.lower() for k, _ in low_headers} or set(AUTH_HEADERS)
-    strip_rx = re.compile(job["low_strip_rx"], re.I) if job.get("low_strip_rx") else None
+    payloads = [v for a, b in repl for v in (a, b) if v]
+    # every replay drops the privileged credentials: Cookie/Authorization, the configured names,
+    # the names the low session sets, and anything matching the CSRF patterns
+    strip = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()), *(k.lower() for k, _ in low_headers)}
+    strip_rx = re.compile(job["low_strip_rx"], re.I) if job.get("low_strip_rx") else csrf_regex()
+
+    def cleaned(headers):
+        return [(k, v) for k, v in headers if k.lower() not in strip and not strip_rx.search(k)]
+
     row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None,
            "low": None, "unauth": None, "swap": None}
     if not any(k.lower() in AUTH_HEADERS for k, _ in base.headers):
@@ -166,20 +221,22 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
     rbase, changed = apply_replacements(base, repl)
 
-    def cell(r, swapped):
-        v, why = judge(orig, r, enforce_rx, swapped)
+    def cell(r, swapped, baseline=None):
+        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
     if low_headers:
-        h = [(k, v) for k, v in rbase.headers if k.lower() not in strip and not (strip_rx and strip_rx.search(k))] + low_headers
-        r = await send(rbase.url, h, rbase.body)
-        v, row["low"] = cell(r, bool(changed))
+        baseline = None
+        if changed:         # the low session asking for the original ids: what "ids ignored" looks like
+            baseline = await send(base.url, cleaned(base.headers) + low_headers, base.body)
+            row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text)}
+        r = await send(rbase.url, cleaned(rbase.headers) + low_headers, rbase.body)
+        v, row["low"] = cell(r, bool(changed), baseline)
         if v == "bypassed" and not trivial:
             report("authz-bypass", base, f"{row['low']['reason']}: {r.status}, {len(r.text)} B", r)
     if job["unauth"]:
-        h = [(k, v) for k, v in base.headers if k.lower() not in AUTH_HEADERS]
-        r = await send(base.url, h, base.body)
+        r = await send(base.url, cleaned(base.headers), base.body)
         v, row["unauth"] = cell(r, False)
         if v == "bypassed" and not trivial:
             report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials", r)
