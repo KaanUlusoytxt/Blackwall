@@ -327,6 +327,8 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 
 /* Raw / Race */
 #raw-host { width: 180px; } #raw-sni { width: 120px; }
+#raw-results table tr.hit td { color: var(--accent); }
+#raw-stop-regex, #raw-check-url, #raw-check-regex { width: 220px; }
 .raw-result { margin: 12px 0; }
 .raw-result .rhead { padding: 5px 10px; font-size: 12px; display: flex; gap: 14px; flex-wrap: wrap; align-items: center; background: var(--seep); color: var(--fg); }
 .raw-result .rhead .err { color: var(--err); }

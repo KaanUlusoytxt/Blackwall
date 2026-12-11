@@ -3087,6 +3087,179 @@ class RawSendRequest(BaseModel):
     pause_marker: str = ""
     # HTTP/1.1: send request 2 only after reading response 1 (same connection).
     sequential: bool = False
+    # HTTP/1.1 repeat (repeat > 1 starts a background job; see /api/raw/jobs/{id}).
+    repeat: int = 1                  # 1..RAW_MAX_REPEAT; every round opens a new connection
+    repeat_delay_ms: int = 0         # pause between rounds
+    stop_regex: str = ""             # searched in the raw response (headers + body, latin-1)
+    stop_on: str = "last"            # response1 | response2 | any | last (default: last response)
+    stop_ignore_case: bool = False
+    stop_negate: bool = False        # stop when the regex does NOT match
+    after_match_wait_ms: int = 0     # send nothing for this long after a match
+    continue_after_match: bool = False
+    max_seconds: float = 0           # total time limit (0 = none)
+    check_url: str = ""              # GET this after a match (+ wait); check_regex decides "solved"
+    check_regex: str = ""
+
+
+RAW_MAX_REPEAT = 500
+RAW_MAX_MATCHES = 20                 # matched rounds whose full responses are kept
+RAW_JOBS: dict[str, dict] = {}
+
+
+def _raw_prune_jobs() -> None:
+    if len(RAW_JOBS) <= MAX_JOBS:
+        return
+    oldest = sorted(((k, v) for k, v in RAW_JOBS.items() if v["state"] != "running"),
+                    key=lambda kv: kv[1]["created"])
+    for jid, _ in oldest[: len(RAW_JOBS) - MAX_JOBS]:
+        RAW_JOBS.pop(jid, None)
+
+
+def _raw_response_info(resp: bytes) -> dict:
+    head = resp.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    lines = head.split("\r\n")
+    ctype = ""
+    for ln in lines[1:]:
+        k, _, v = ln.partition(":")
+        if k.strip().lower() == "content-type":
+            ctype = v.strip()
+            break
+    return {"status_line": lines[0][:200], "size": len(resp), "content_type": ctype[:200]}
+
+
+async def _raw_sleep(job: dict, seconds: float) -> None:
+    """Cancel-aware sleep."""
+    end = time.monotonic() + seconds
+    while job["state"] == "running":
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, 0.2))
+
+
+async def _raw_check(job: dict) -> None:
+    """GET check_url through the shared send path (scope hook, rate limit, plugins)."""
+    async with httpx.AsyncClient(
+        verify=bool(config.load().get("verify_tls", False)), follow_redirects=True,
+        timeout=job["params"]["timeout"], event_hooks={"request": [_ascope_hook]},
+    ) as client:
+        resp, _req, _raw, _n = await session.send_async(
+            client, tool="raw", method="GET", url=job["check_url"], headers=[], body=None,
+            follow_redirects=True, verify_tls=False, jar=False)
+    text = session.response_text(resp)
+    job["check_status"] = resp.status_code
+    job["check_matched"] = bool(job["check_rx"].search(text))
+
+
+async def _run_raw_repeat(job_id: str) -> None:
+    job = RAW_JOBS[job_id]
+    prm = job["params"]
+    started = time.monotonic()
+    rx = job["stop_rx"]
+    try:
+        for rnd in range(1, job["repeat"] + 1):
+            if job["state"] != "running":
+                break
+            if job["max_seconds"] and time.monotonic() - started >= job["max_seconds"]:
+                job["stopped"] = "max_seconds"
+                break
+            job["round"] = rnd
+            result = await asyncio.to_thread(raw.send_raw, **prm)
+            entries = result.get("requests", [])
+            resps = [base64.b64decode(e.get("response_base64") or "") for e in entries]
+            info = [_raw_response_info(r) | {"index": i + 1, "duration_ms": round(e.get("duration_ms", 0))}
+                    for i, (r, e) in enumerate(zip(resps, entries))]
+            row = {"round": rnd, "error": result.get("error"), "responses": info, "matched": False}
+            for e in entries:
+                if e.get("send_error") or e.get("recv_error"):
+                    row["error"] = row["error"] or e.get("send_error") or e.get("recv_error")
+            trigger = False
+            if rx is not None:
+                on = job["stop_on"]
+                if on == "response1":
+                    pool = resps[:1]
+                elif on == "response2":
+                    pool = resps[1:2]
+                elif on == "any":
+                    pool = resps
+                else:
+                    pool = resps[-1:]
+                found = [bool(rx.search(r.decode("latin-1"))) for r in pool]
+                hit = (not any(found)) if job["stop_negate"] else any(found)
+                # no response to test (error round): a negated pattern must not "match" on nothing
+                trigger = hit and bool(pool)
+            row["matched"] = trigger
+            job["rows"].append(row)
+            job["last_responses"] = info
+            if trigger:
+                job["matches"] += 1
+                if len(job["match_results"]) < RAW_MAX_MATCHES:
+                    job["match_results"].append({
+                        "round": rnd, "responses": info,
+                        "responses_base64": [base64.b64encode(r[:raw.RACE_BODY_CAP]).decode("ascii") for r in resps]})
+                if job["after_match_wait_ms"]:
+                    job["waiting"] = True
+                    await _raw_sleep(job, job["after_match_wait_ms"] / 1000.0)
+                    job["waiting"] = False
+                    if job["state"] != "running":
+                        break
+                if job["check_url"]:
+                    try:
+                        await _raw_check(job)
+                    except Exception as exc:  # noqa: BLE001 — surfaced in the job, loop decides below
+                        job["check_error"] = f"{type(exc).__name__}: {exc}"
+                    if job.get("check_matched"):
+                        job["solved"] = True
+                        job["stopped"] = "solved"
+                        break
+                if not job["continue_after_match"]:
+                    job["stopped"] = "matched"
+                    break
+            if rnd < job["repeat"] and job["repeat_delay_ms"]:
+                await _raw_sleep(job, job["repeat_delay_ms"] / 1000.0)
+        else:
+            job["stopped"] = job["stopped"] or "repeat_exhausted"
+        if job["stopped"] is None and job["state"] == "running":
+            job["stopped"] = "repeat_exhausted"
+    except Exception as exc:  # noqa: BLE001
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["stopped"] = "error"
+    finally:
+        job["elapsed"] = time.monotonic() - started
+        if job["state"] == "running":
+            job["state"] = "error" if job["error"] else "done"
+        elif job["state"] == "cancelled":
+            job["stopped"] = "cancelled"
+
+
+def _raw_job_view(job: dict, full: bool = False) -> dict:
+    out = {k: job[k] for k in (
+        "job_id", "state", "stopped", "repeat", "round", "matches", "solved", "error", "waiting",
+        "check_url", "check_matched", "check_status", "check_error")}
+    out["elapsed"] = job["elapsed"] if job["elapsed"] is not None else time.monotonic() - job["t0"]
+    out["last_responses"] = job["last_responses"]
+    out["rows"] = job["rows"] if full else job["rows"][-10:]
+    out["match_results"] = job["match_results"]
+    return out
+
+
+@app.get("/api/raw/jobs/{job_id}")
+def api_raw_job(job_id: str, full: bool = False):
+    job = RAW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    return _raw_job_view(job, full=full)
+
+
+@app.post("/api/raw/jobs/{job_id}/cancel")
+def api_raw_job_cancel(job_id: str):
+    job = RAW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    if job["state"] == "running":
+        job["stopped"] = "cancelled"
+        job["state"] = "cancelled"
+    return {"ok": True, "state": job["state"]}
 
 
 @app.post("/api/raw/send")
@@ -3153,8 +3326,7 @@ async def api_raw_send(reqdata: RawSendRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
-    result = await asyncio.to_thread(
-        raw.send_raw,
+    send_args = dict(
         host=host,
         port=reqdata.port,
         use_tls=reqdata.tls,
@@ -3167,7 +3339,45 @@ async def api_raw_send(reqdata: RawSendRequest):
         pause_ms=max(0, min(reqdata.pause_ms, 600_000)),
         sequential=reqdata.sequential,
     )
-    return result
+    if reqdata.repeat <= 1:
+        return await asyncio.to_thread(raw.send_raw, **send_args)
+
+    # repeat > 1: background job (raw bytes are encoded once, so injected headers stay the same).
+    if reqdata.repeat > RAW_MAX_REPEAT:
+        raise HTTPException(400, f"repeat en çok {RAW_MAX_REPEAT} olabilir")
+    if reqdata.stop_on not in ("response1", "response2", "any", "last"):
+        raise HTTPException(400, "stop_on response1 | response2 | any | last olmalı")
+    flags = re.IGNORECASE if reqdata.stop_ignore_case else 0
+    try:
+        stop_rx = re.compile(reqdata.stop_regex, flags) if reqdata.stop_regex else None
+        check_rx = re.compile(reqdata.check_regex, re.IGNORECASE) if reqdata.check_regex else None
+    except re.error as exc:
+        raise HTTPException(400, f"geçersiz regex: {exc}")
+    check_url = reqdata.check_url.strip()
+    if check_url:
+        cu = httpx.URL(check_url) if check_url.startswith(("http://", "https://")) else None
+        if cu is None or not cu.host:
+            raise HTTPException(400, "check_url http(s) olmalı")
+        _require_scope(cu.host)
+        if check_rx is None:
+            raise HTTPException(400, "check_url için check_regex gerekli")
+    job_id = uuid.uuid4().hex[:12]
+    RAW_JOBS[job_id] = {
+        "job_id": job_id, "created": time.time(), "t0": time.monotonic(), "elapsed": None,
+        "state": "running", "stopped": None, "error": None, "waiting": False,
+        "repeat": reqdata.repeat, "round": 0, "matches": 0, "solved": False,
+        "repeat_delay_ms": max(0, min(reqdata.repeat_delay_ms, 600_000)),
+        "stop_rx": stop_rx, "stop_on": reqdata.stop_on, "stop_negate": reqdata.stop_negate,
+        "after_match_wait_ms": max(0, min(reqdata.after_match_wait_ms, 600_000)),
+        "continue_after_match": reqdata.continue_after_match,
+        "max_seconds": max(0.0, reqdata.max_seconds),
+        "check_url": check_url, "check_rx": check_rx,
+        "check_matched": None, "check_status": None, "check_error": None,
+        "params": send_args, "rows": [], "last_responses": [], "match_results": [],
+    }
+    _raw_prune_jobs()
+    asyncio.create_task(_run_raw_repeat(job_id))
+    return {"job_id": job_id, "state": "running", "repeat": reqdata.repeat}
 
 
 # ---------------------------------------------------------------------------

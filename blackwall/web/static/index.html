@@ -550,6 +550,30 @@
           <label class="inline" data-i18n-title="raw.pauseTitle" title="İstek 1 işaretten sonra bu kadar bekletilir, kalanı sonra gönderilir (pause-based desync)."><span data-i18n="raw.pause">İstek 1'de bekle (ms)</span> <input id="raw-pause" type="number" value="0" min="0" step="1000" /></label>
           <label class="inline"><span data-i18n="raw.pauseMarker">şundan sonra</span> <input id="raw-pause-marker" type="text" placeholder="\r\n\r\n" data-i18n-ph="raw.pauseMarkerPh" /></label>
         </div>
+        <div id="raw-repeat-opts">
+          <div class="rep-row">
+            <label class="inline" data-i18n-title="raw.repeatTitle" title="Her tur yeni bağlantı açar. 1'den büyükse arka plan işi olarak çalışır."><span data-i18n="raw.repeat">tekrarla</span> <input id="raw-repeat" type="number" value="1" min="1" max="500" style="width:70px" /></label>
+            <label class="inline"><span data-i18n="raw.repeatDelay">turlar arası (ms)</span> <input id="raw-repeat-delay" type="number" value="0" min="0" style="width:80px" /></label>
+            <label class="inline"><span data-i18n="raw.maxSeconds">toplam süre (s)</span> <input id="raw-max-seconds" type="number" value="0" min="0" style="width:70px" /></label>
+            <label class="inline"><span data-i18n="raw.stopRegex">durma regex</span> <input id="raw-stop-regex" type="text" placeholder="Content-Type: application/javascript" /></label>
+            <label class="inline"><span data-i18n="raw.stopOn">hedef yanıt</span>
+              <select id="raw-stop-on">
+                <option value="last" data-i18n="raw.stopOn.last">son yanıt</option>
+                <option value="response1" data-i18n="raw.stopOn.r1">yanıt 1</option>
+                <option value="response2" data-i18n="raw.stopOn.r2">yanıt 2</option>
+                <option value="any" data-i18n="raw.stopOn.any">herhangi</option>
+              </select>
+            </label>
+            <label class="inline"><input id="raw-stop-icase" type="checkbox" /> <span data-i18n="raw.stopIcase">büyük/küçük duyarsız</span></label>
+            <label class="inline"><input id="raw-stop-negate" type="checkbox" /> <span data-i18n="raw.stopNegate">eşleşmezse dur</span></label>
+          </div>
+          <div class="rep-row">
+            <label class="inline" data-i18n-title="raw.afterWaitTitle" title="Eşleşince bu süre hiçbir şey gönderilmez (ör. kurbanın kaçırılan öneki alması için)."><span data-i18n="raw.afterWait">eşleşince bekle (ms)</span> <input id="raw-after-wait" type="number" value="0" min="0" step="1000" style="width:80px" /></label>
+            <label class="inline"><input id="raw-continue" type="checkbox" /> <span data-i18n="raw.continue">eşleşmeden sonra devam et</span></label>
+            <label class="inline"><span data-i18n="raw.checkUrl">kontrol URL</span> <input id="raw-check-url" type="text" placeholder="https://lab.example/" /></label>
+            <label class="inline"><span data-i18n="raw.checkRegex">kontrol regex</span> <input id="raw-check-regex" type="text" placeholder="is-solved" /></label>
+          </div>
+        </div>
         <span class="hint" id="raw-mode-hint"></span>
 
         <label class="lbl" data-i18n="raw.req1">İstek 1</label>
@@ -559,6 +583,7 @@
 
         <div class="rep-row">
           <button id="raw-send" data-i18n="raw.send">Gönder</button>
+          <button id="raw-cancel" data-i18n="raw.cancel" hidden>İptal</button>
           <label class="inline"><input id="raw-hex" type="checkbox" /> <span data-i18n="raw.hex">hex dump</span></label>
           <span id="raw-state" class="hint"></span>
         </div>

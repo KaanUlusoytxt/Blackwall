@@ -1603,6 +1603,23 @@ async function rawSend() {
     pause_ms: parseInt($("#raw-pause").value, 10) || 0,
     pause_marker: $("#raw-pause-marker").value,
   };
+  const repeat = $("#raw-httpver").value === "2" || $("#raw-smuggle").checked
+    ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
+  if (repeat > 1) {
+    Object.assign(payload, {
+      repeat,
+      repeat_delay_ms: parseInt($("#raw-repeat-delay").value, 10) || 0,
+      max_seconds: parseFloat($("#raw-max-seconds").value) || 0,
+      stop_regex: $("#raw-stop-regex").value,
+      stop_on: $("#raw-stop-on").value,
+      stop_ignore_case: $("#raw-stop-icase").checked,
+      stop_negate: $("#raw-stop-negate").checked,
+      after_match_wait_ms: parseInt($("#raw-after-wait").value, 10) || 0,
+      continue_after_match: $("#raw-continue").checked,
+      check_url: $("#raw-check-url").value.trim(),
+      check_regex: $("#raw-check-regex").value,
+    });
+  }
   try {
     const res = await fetch("/api/raw/send", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -1610,6 +1627,7 @@ async function rawSend() {
     });
     const data = await res.json();
     if (!res.ok) { $("#raw-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+    if (data.job_id) { await rawFollowJob(data.job_id); return; }
     renderRawResult(data);
     $("#raw-state").textContent = data.error ? "⚠ " + data.error
       : t("js.rawConnOk", { tls: data.tls_version ? " · " + data.tls_version : "", n: data.requests.length });
@@ -1617,6 +1635,82 @@ async function rawSend() {
     btn.disabled = false;
   }
 }
+
+let rawJobId = null;
+async function rawFollowJob(jobId) {
+  rawJobId = jobId;
+  const cancel = $("#raw-cancel");
+  cancel.hidden = false; cancel.disabled = false;
+  let j = null;
+  try {
+    for (;;) {
+      const res = await fetch("/api/raw/jobs/" + encodeURIComponent(jobId));
+      j = await res.json();
+      if (!res.ok) { $("#raw-state").textContent = "⚠ " + (j.detail || t("js.errorWord")); return; }
+      $("#raw-state").textContent = t("js.rawRunning", {
+        round: j.round, repeat: j.repeat, matches: j.matches, sec: Math.round(j.elapsed),
+        wait: j.waiting ? t("js.rawWaiting") : "" });
+      renderRawJob(j);
+      if (j.state !== "running") break;
+      await new Promise((r) => setTimeout(r, 700));
+    }
+  } finally {
+    cancel.hidden = true; rawJobId = null;
+  }
+  const key = j.error ? "js.rawDoneError" : j.solved ? "js.rawDoneSolved"
+    : j.stopped === "matched" ? "js.rawDoneMatched" : j.stopped === "cancelled" ? "js.rawDoneCancelled"
+    : j.stopped === "max_seconds" ? "js.rawDoneMax" : "js.rawDoneExhausted";
+  let msg = t(key, { round: j.round, matches: j.matches });
+  if (j.error) msg += ": " + j.error;
+  if (j.check_url && j.check_matched === false) msg += " · " + t("js.rawCheckNo");
+  if (j.check_error) msg += " · " + t("js.rawCheckErr") + ": " + j.check_error;
+  $("#raw-state").textContent = (j.error ? "⚠ " : "") + msg;
+  // final: full round table
+  try {
+    const full = await (await fetch("/api/raw/jobs/" + encodeURIComponent(jobId) + "?full=true")).json();
+    renderRawJob(full);
+  } catch (e) { /* keep the last render */ }
+}
+
+// Repeat job view: round table (textContent only) + the matched responses.
+function renderRawJob(j) {
+  const box = $("#raw-results");
+  box.textContent = "";
+  const tbl = document.createElement("table");
+  const hr = tbl.insertRow();
+  for (const h of [t("js.rawRoundsHead"), "#", t("js.respLabel"), "Content-Type", "B", "ms", t("js.rawMatchedWord")]) {
+    const th = document.createElement("th"); th.textContent = h; hr.appendChild(th);
+  }
+  for (const row of j.rows) {
+    const infos = row.responses.length ? row.responses : [null];
+    for (const r of infos) {
+      const tr = tbl.insertRow();
+      const cells = [row.round, r ? r.index : "", r ? r.status_line : (row.error || ""), r ? r.content_type : "",
+        r ? r.size : "", r ? r.duration_ms : "", row.matched ? "✓" : ""];
+      for (const c of cells) { const td = tr.insertCell(); td.textContent = String(c); }
+      if (row.matched) tr.className = "hit";
+    }
+  }
+  box.appendChild(tbl);
+  for (const m of j.match_results) {
+    const div = document.createElement("div"); div.className = "raw-result";
+    const h = document.createElement("div"); h.className = "rhead";
+    h.textContent = t("js.rawMatchedWord") + " · " + t("js.rawRoundsHead") + " " + m.round;
+    div.appendChild(h);
+    m.responses_base64.forEach((b64, i) => {
+      const pre = document.createElement("pre");
+      pre.textContent = "# " + (i + 1) + "\n" + renderBytes(b64);
+      div.appendChild(pre);
+    });
+    box.appendChild(div);
+  }
+}
+
+$("#raw-cancel").onclick = async () => {
+  if (!rawJobId) return;
+  $("#raw-cancel").disabled = true;
+  try { await fetch("/api/raw/jobs/" + encodeURIComponent(rawJobId) + "/cancel", { method: "POST" }); } catch (e) { /* ignore */ }
+};
 
 let lastRawData = null;
 function renderRawResult(data) {
@@ -1662,6 +1756,7 @@ $("#raw-httpver").onchange = () => {
   $("#raw-rounds-wrap").style.display = (h2 && $("#raw-smuggle").checked) ? "" : "none";
   $("#raw-state").textContent = h2 ? t("js.rawH2State") : "";
   $("#raw-h1-opts").style.display = h2 ? "none" : "";   // pause / sequential: HTTP/1.1 only
+  $("#raw-repeat-opts").style.display = h2 ? "none" : "";   // repeat: HTTP/1.1 only
 };
 $("#raw-malformed").onchange = () => {
   $("#raw-state").textContent = $("#raw-malformed").checked

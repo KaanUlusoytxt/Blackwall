@@ -141,3 +141,140 @@ def test_tls_to_plain_port_reports_the_real_error(api, wire):
     # not "Bad file descriptor" from retrying on a dead socket
     assert "handshake" in err.lower() or "ssl" in err.lower(), err
     assert "Bad file descriptor" not in err
+
+
+# ---- repeat jobs (HTTP/1.1) ---------------------------------------------------------
+class SeqServer:
+    """Every connection gets the next entry of `ctypes` as Content-Type (then the last one)."""
+
+    def __init__(self, ctypes: list[str]):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.ctypes = ctypes
+        self.n = 0
+        self.times: list[float] = []
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            ct = self.ctypes[min(self.n, len(self.ctypes) - 1)]
+            self.n += 1
+            self.times.append(time.monotonic())
+            try:
+                c.settimeout(2)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = c.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                body = b"hello"
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: " + ct.encode() +
+                          b"\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" + body)
+            except OSError:
+                pass
+            finally:
+                c.close()
+
+
+def _wait_job(api, jid, timeout=15.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        j = api.get(f"/api/raw/jobs/{jid}").json()
+        if j["state"] != "running":
+            return j
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def _repeat_body(port, **kw):
+    body = {"host": "127.0.0.1", "port": port, "request1": "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            "mode": "crlf", "timeout": 3, "read_idle": 0.2, "repeat": 10}
+    body.update(kw)
+    return body
+
+
+def test_repeat_stops_on_match(api):
+    srv = SeqServer(["text/html", "text/html", "application/javascript"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="content-type: application/javascript",
+                                                    stop_ignore_case=True))
+    assert r.status_code == 200 and "job_id" in r.json()
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["state"] == "done" and j["stopped"] == "matched"
+    assert j["round"] == 3 and j["matches"] == 1 and srv.n == 3
+    assert j["rows"][-1]["matched"] and not j["rows"][0]["matched"]
+    assert j["rows"][0]["responses"][0]["content_type"] == "text/html"
+    assert j["match_results"][0]["round"] == 3 and j["match_results"][0]["responses_base64"]
+
+
+def test_repeat_negate_and_stop_on(api):
+    srv = SeqServer(["application/javascript", "application/javascript", "text/html"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="application/javascript", stop_negate=True,
+                                                    stop_on="response1"))
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["round"] == 3 and j["stopped"] == "matched"
+    # response2 selected but only one response exists -> never matches, runs all rounds
+    srv2 = SeqServer(["text/html"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv2.port, repeat=3, stop_regex="html", stop_on="response2"))
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["round"] == 3 and j["matches"] == 0 and j["stopped"] == "repeat_exhausted"
+
+
+def test_repeat_after_match_wait_and_continue(api):
+    srv = SeqServer(["a", "b", "b"])
+    t0 = time.monotonic()
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, repeat=3, stop_regex="Content-Type: b",
+                                                    after_match_wait_ms=600, continue_after_match=True))
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["round"] == 3 and j["matches"] == 2 and j["stopped"] == "repeat_exhausted"
+    # two matches, each followed by a 0.6 s silence before the next connection
+    assert srv.times[2] - srv.times[1] >= 0.55
+    assert time.monotonic() - t0 >= 1.1
+
+
+def test_repeat_cancel(api):
+    srv = SeqServer(["a"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, repeat=100, repeat_delay_ms=300))
+    jid = r.json()["job_id"]
+    time.sleep(0.5)
+    assert api.post(f"/api/raw/jobs/{jid}/cancel").json()["ok"]
+    j = _wait_job(api, jid)
+    assert j["state"] == "cancelled" and j["stopped"] == "cancelled" and j["round"] < 100
+
+
+def test_repeat_check_url(api, wire):
+    wire.responses[b"GET /solved"] = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nis-solved"
+    srv = SeqServer(["a", "hit"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="Content-Type: hit",
+                                                    check_url=wire.origin + "/solved", check_regex="is-solved"))
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["solved"] is True and j["check_matched"] is True and j["stopped"] == "solved"
+    # check not matching: stops as "matched" (no continue_after_match)
+    srv = SeqServer(["hit"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="hit",
+                                                    check_url=wire.origin + "/other", check_regex="is-solved"))
+    j = _wait_job(api, r.json()["job_id"])
+    assert j["check_matched"] is False and not j["solved"] and j["stopped"] == "matched"
+
+
+def test_repeat_check_url_out_of_scope(api, scan_scope):
+    srv = SeqServer(["a"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="a", check_url="http://example.org/",
+                                                    check_regex="x"))
+    assert r.status_code == 403
+
+
+def test_repeat_validation_and_single_unchanged(api):
+    srv = SeqServer(["a"])
+    assert api.post("/api/raw/send", json=_repeat_body(srv.port, repeat=501)).status_code == 400
+    assert api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="(")).status_code == 400
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, repeat=1, stop_regex="a"))
+    d = r.json()
+    assert r.status_code == 200 and "job_id" not in d and len(d["requests"]) == 1
+    assert d["requests"][0]["response_size"] > 0 and d["error"] is None
