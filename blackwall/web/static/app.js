@@ -3167,10 +3167,16 @@ $("#ds-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/c
 // Authorization tester
 function azCell(x) {
   if (!x) return el("td", { text: "—" });
-  return el("td", { class: "az-" + x.verdict, text: `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
+  return el("td", { class: "az-" + x.verdict, title: (x.reason || "") + (x.snippet ? "\n" + x.snippet : ""),
+    text: `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
 }
 $("#az-start").onclick = async () => {
-  const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim() };
+  const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
+    swap_with_privileged: $("#az-swap").checked,
+    replace: $("#az-repl").value.split("\n").map((l) => l.split("=>")).filter((p) => p.length >= 2 && p[0].trim())
+      .map((p) => ({ from: p[0].trim(), to: p.slice(1).join("=>").trim() })) };
+  const lf = $("#az-lowflow").value.trim();
+  if (lf) { body.low_from_flow_id = parseInt(lf, 10); if (!(body.low_from_flow_id > 0)) { $("#az-state").textContent = t("az.needFlow"); return; } }
   if ($("#az-target").value === "flow") {
     if (selectedId == null) { $("#az-state").textContent = t("js.selectFlowFirst"); return; }
     body.flow_ids = [selectedId];
@@ -3188,7 +3194,7 @@ $("#az-start").onclick = async () => {
     tb.innerHTML = "";
     for (const r of j.rows) {
       const tr = el("tr", {}, el("td", { text: String(r.flow_id) }), el("td", { text: `${r.method} ${r.url}` }),
-        el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth));
+        el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth), azCell(r.swap));
       tr.onclick = () => tgOpenFlow(r.flow_id);
       tb.appendChild(tr);
     }

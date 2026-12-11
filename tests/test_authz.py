@@ -1,0 +1,239 @@
+"""Authz tester: session headers from a flow, id replacements, the swapped-id replay, MCP tools."""
+from __future__ import annotations
+
+import contextlib
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx
+import pytest
+
+from blackwall import active, authz, db
+
+OWNERS = {"sessA": "100", "sessB": "200"}      # session cookie -> portal it owns
+CSRF = "X-HubSpot-CSRF-hubspotapi"
+
+
+class _App(BaseHTTPRequestHandler):
+    """Tiny multi-tenant app. /own/<id> checks ownership, /leaky/<id> does not, POST /api/contact reads JSON."""
+    protocol_version = "HTTP/1.1"
+    seen: list[dict] = []
+
+    def log_message(self, *a):
+        pass
+
+    def _reply(self, status, text):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n) if n else b""
+        _App.seen.append({"path": self.path, "headers": dict(self.headers), "body": body, "raw_len": n})
+        cookie = self.headers.get("Cookie", "")
+        sess = cookie.split("=", 1)[1] if cookie.startswith("s=") else ""
+        me = OWNERS.get(sess)
+        if not me:
+            return self._reply(401, '{"err":"login"}')
+        if self.headers.get(CSRF) != "csrf-" + sess:
+            return self._reply(403, '{"err":"csrf"}')
+        path = self.path.split("?")[0]
+        pid = path.rsplit("/", 1)[-1]
+        if path.startswith("/own/"):
+            if pid != me:
+                return self._reply(403, '{"err":"not yours"}')
+            return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid}))
+        if path.startswith("/leaky/"):
+            return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid}))
+        if path == "/api/contact":
+            cid = json.loads(body or b"{}").get("contactId", "")
+            return self._reply(200, json.dumps({"contact": cid, "owner": "x" * (len(cid) + 40)}))
+        self._reply(404, "{}")
+
+    do_GET = do_POST = _handle
+
+
+@pytest.fixture
+def app_server():
+    _App.seen = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _App)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+def _flow(port, sess, path, method="GET", body=b"", extra=()):
+    hdrs = [("Host", f"127.0.0.1:{port}"), ("Cookie", "s=" + sess), (CSRF, "csrf-" + sess),
+            ("X-Other", "keep-me-" + sess), *extra]
+    if body:
+        hdrs += [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
+    conn = db.connect()
+    try:
+        fid = db.insert_flow(conn, source="proxy", method=method, scheme="http", host="127.0.0.1", port=port,
+                             path=path.split("?")[0], url=f"http://127.0.0.1:{port}{path}", http_version="HTTP/1.1",
+                             req_headers=hdrs, req_body=body or None, status_code=200)
+    finally:
+        conn.close()
+    return fid
+
+
+def _wait(api, jid):
+    for _ in range(100):
+        j = api.get(f"/api/tools/job/{jid}").json()
+        if j["state"] != "running":
+            return j
+        time.sleep(0.1)
+    raise AssertionError("authz job did not finish")
+
+
+# -- units -----------------------------------------------------------------------------
+def test_extract_session_headers_picks_cookie_and_csrf_only():
+    hs = [("Host", "x"), ("cookie", "a=1"), ("Authorization", "Bearer t"), ("X-HubSpot-CSRF-hubspotapi", "c"),
+          ("X-XSRF-TOKEN", "d"), ("User-Agent", "ua"), ("Accept", "*/*")]
+    assert authz.extract_session_headers(hs) == [("cookie", "a=1"), ("Authorization", "Bearer t"),
+                                                 ("X-HubSpot-CSRF-hubspotapi", "c"), ("X-XSRF-TOKEN", "d")]
+    assert authz.extract_session_headers(hs, names=["cookie"], csrf_patterns=["^x-xsrf"]) == \
+        [("cookie", "a=1"), ("X-XSRF-TOKEN", "d")]
+    assert authz.extract_session_headers(hs, names=[], csrf_patterns=[]) == []
+
+
+def test_replacements_path_query_json_body_and_content_length():
+    b = active.Base("POST", "https://h.test/portal/149971790/c?portalId=149971790&x=1#f",
+                    [("Host", "h.test"), ("Content-Length", "47"), ("Content-Type", "application/json")],
+                    b'{"portalId":149971790,"contactId":"951283581161"}')
+    out, n = authz.apply_replacements(b, [("149971790", "149971836"), ("951283581161", "7")])
+    assert n == 3
+    assert out.url == "https://h.test/portal/149971836/c?portalId=149971836&x=1#f"
+    assert out.body == b'{"portalId":149971836,"contactId":"7"}'
+    assert dict(out.headers)["Content-Length"] == str(len(out.body)) != "47"
+    # the host is never rewritten, and nothing matching -> unchanged, 0
+    same, k = authz.apply_replacements(b, [("h.test", "evil.test")])
+    assert k == 0 and same.url == b.url and same.body == b.body
+
+
+# -- API end to end --------------------------------------------------------------------
+def test_low_session_from_flow_lifts_cookie_and_csrf(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/own/100")
+    b = _flow(app_server, "sessB", "/own/200")        # user B's own request: the session source
+    r = api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True})
+    assert r.status_code == 200, r.text
+    job = _wait(api, r.json()["job_id"])
+    row = job["rows"][0]
+    assert row["orig_status"] == 200
+    assert row["low"]["verdict"] == "enforced" and row["low"]["status"] == 403     # B may not read A's portal
+    assert row["unauth"]["status"] == 401 and row["unauth"]["verdict"] == "enforced"
+    low_req = next(s for s in _App.seen if s["headers"].get("Cookie") == "s=sessB" and s["path"] == "/own/100")
+    assert low_req["headers"][CSRF] == "csrf-sessB"            # B's CSRF travelled with B's cookie
+    assert low_req["headers"]["X-Other"] == "keep-me-sessA"    # other headers are the original's
+    assert row["low"]["snippet"] and "not yours" in row["low"]["snippet"]
+
+
+def test_swapped_ids_privileged_replay_detects_idor(api, scan_scope, app_server):
+    leaky = _flow(app_server, "sessA", "/leaky/100?portalId=100")
+    safe = _flow(app_server, "sessA", "/own/100?portalId=100")
+    r = api.post("/api/authz", json={"flow_ids": [leaky, safe], "unauth": False, "swap_with_privileged": True,
+                                     "replace": [{"from": "100", "to": "200"}]})
+    assert r.status_code == 200, r.text
+    job = _wait(api, r.json()["job_id"])
+    rows = {x["flow_id"]: x for x in job["rows"]}
+    assert rows[leaky]["swap"]["verdict"] == "bypassed" and rows[leaky]["swap"]["replaced"] == 2
+    assert "data-of-200" in rows[leaky]["swap"]["snippet"]
+    assert rows[safe]["swap"]["verdict"] == "enforced" and rows[safe]["swap"]["status"] == 403
+    assert [f["type"] for f in job["found"]] == ["authz-idor"]
+    # the wire: ORIGINAL session (A), swapped id in path and query
+    assert any(s["path"] == "/leaky/200?portalId=200" and s["headers"]["Cookie"] == "s=sessA" for s in _App.seen)
+
+
+def test_replace_in_json_body_keeps_content_length(api, scan_scope, app_server):
+    body = b'{"contactId":"951283581161","portalId":100}'
+    f = _flow(app_server, "sessA", "/api/contact", "POST", body)
+    r = api.post("/api/authz", json={"flow_ids": [f], "unauth": False, "swap_with_privileged": True,
+                                     "replace": [{"from": "951283581161", "to": "42"}]})
+    job = _wait(api, r.json()["job_id"])
+    sent = [s for s in _App.seen if s["body"] == b'{"contactId":"42","portalId":100}']
+    assert sent and sent[0]["raw_len"] == len(sent[0]["body"])
+    assert job["rows"][0]["swap"]["verdict"] == "bypassed"          # different contact data came back 200
+
+
+def test_swap_needs_replace_and_unknown_flow(api, scan_scope, app_server):
+    f = _flow(app_server, "sessA", "/leaky/100")
+    assert api.post("/api/authz", json={"flow_ids": [f], "swap_with_privileged": True}).status_code == 400
+    assert api.post("/api/authz", json={"flow_ids": [f], "low_from_flow_id": 99999999}).status_code == 404
+    nosess = _flow(app_server, "sessA", "/leaky/1")
+    conn = db.connect()
+    conn.execute("UPDATE flows SET req_headers = '[[\"Host\",\"x\"]]' WHERE id = ?", (nosess,))
+    conn.close()
+    assert api.post("/api/authz", json={"flow_ids": [f], "low_from_flow_id": nosess}).status_code == 400
+
+
+def test_old_style_low_headers_still_work(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/own/100")
+    r = api.post("/api/authz", json={"flow_ids": [a], "low_headers": f"Cookie: s=sessB\n{CSRF}: csrf-sessB"})
+    job = _wait(api, r.json()["job_id"])
+    assert job["rows"][0]["low"]["verdict"] == "enforced" and "swap" in job["rows"][0]
+
+
+# -- MCP tools -------------------------------------------------------------------------
+@pytest.fixture
+def mcp(api, monkeypatch, app_server):
+    from blackwall import mcp_server
+    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_server, "_client", lambda: contextlib.nullcontext(api))   # the real API, in-process
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
+    return mcp_server
+
+
+def test_mcp_run_authz_returns_compact_rows(api, scan_scope, mcp, app_server):
+    a = _flow(app_server, "sessA", "/leaky/100?portalId=100")
+    b = _flow(app_server, "sessB", "/own/200")
+    out = mcp.run_authz(flow_ids=[a], low_from_flow_id=b, swap_with_privileged=True,
+                        replace=[{"from": "100", "to": "200"}], max_wait=20)
+    assert out["state"] == "done" and out["total"] == 1
+    row = out["rows"][0]
+    assert row["method"] == "GET" and row["path"] == "/leaky/100?portalId=100" and row["orig"]["status"] == 200
+    assert set(row["low"]) >= {"status", "len", "verdict", "reason", "snippet"}
+    assert row["swap"]["verdict"] == "bypassed"
+    assert out["summary"]["swap"] == {"bypassed": 1} and out["summary"]["requests"] == 1
+    assert "sessA" not in json.dumps(out) and "sessB" not in json.dumps(out)      # no credentials echoed
+    again = mcp.get_authz_job(out["job_id"])
+    assert again["summary"] == out["summary"]
+
+
+def test_mcp_run_authz_respects_allow_list(mcp, monkeypatch, app_server):
+    a = _flow(app_server, "sessA", "/leaky/100")
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "other.example")
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp.run_authz(flow_ids=[a])
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp.run_authz(host="127.0.0.1")
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "")
+    with pytest.raises(ValueError, match="BLACKWALL_ALLOWED_HOSTS"):
+        mcp.run_authz(host="127.0.0.1")
+    with pytest.raises(ValueError, match="flow_ids or host"):
+        mcp.run_authz()
+
+
+def test_mcp_run_authz_payload_mapping(monkeypatch):
+    from blackwall import mcp_server
+    sent = {}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/authz":
+            sent.update(json.loads(req.content))
+            return httpx.Response(200, json={"job_id": "j1"})
+        return httpx.Response(200, json={"id": "j1", "kind": "authz", "state": "done", "done": 0, "total": 0, "rows": [], "found": []})
+
+    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_server, "_client", lambda: httpx.Client(base_url="http://bw.test", transport=httpx.MockTransport(handler)))
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "*.example.com")
+    mcp_server.run_authz(host="a.example.com", path_prefix="/api", low_from_flow_id=7, unauth=False,
+                         replace=[{"from": "1", "to": "2"}], swap_with_privileged=True, enforce_regex="denied", max_requests=9)
+    assert sent["host"] == "a.example.com" and sent["low_from_flow_id"] == 7 and sent["unauth"] is False
+    assert sent["replace"] == [{"from": "1", "to": "2"}] and sent["swap_with_privileged"] is True
+    assert sent["enforce_regex"] == "denied" and sent["max_requests"] == 9 and sent["path_prefix"] == "/api"

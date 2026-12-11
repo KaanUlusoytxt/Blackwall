@@ -1819,11 +1819,22 @@ async def api_paramminer(body: MinerIn):
 
 
 # -- Authorization tester
+class AuthzReplace(BaseModel):
+    model_config = {"populate_by_name": True}
+    from_: str = Field(alias="from")
+    to: str = ""
+
+
 class AuthzIn(BaseModel):
     flow_ids: list[int] = Field(default_factory=list)
     host: Optional[str] = None
     path_prefix: Optional[str] = None
     low_headers: str = ""          # "Cookie: session=..." lines for the low-privileged user
+    low_from_flow_id: Optional[int] = None   # take the low-privileged session from this History flow
+    low_header_names: list[str] = Field(default_factory=lambda: list(authz.AUTH_HEADERS))
+    csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
+    replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
+    swap_with_privileged: bool = False   # 3rd replay: privileged session + replaced ids (IDOR)
     unauth: bool = True
     enforce_regex: str = ""
     delay_ms: int = 0
@@ -1833,8 +1844,33 @@ class AuthzIn(BaseModel):
 @app.post("/api/authz")
 async def api_authz(body: AuthzIn):
     low = authz.parse_header_lines(body.low_headers)
-    if not low and not body.unauth:
+    strip: list[str] = []
+    strip_rx = ""
+    if body.low_from_flow_id is not None:
+        conn = db.connect()
+        try:
+            r = db.get_flow_raw(conn, body.low_from_flow_id)
+        finally:
+            conn.close()
+        if r is None:
+            raise HTTPException(404, "Akış bulunamadı")
+        try:
+            authz.csrf_regex(body.csrf_patterns)
+        except re.error as exc:
+            raise HTTPException(400, f"Geçersiz CSRF deseni: {exc}")
+        fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
+        got = authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
+        if not got:
+            raise HTTPException(400, "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
+        typed = {k.lower() for k, _ in low}      # typed lines win over the flow's
+        low = [(k, v) for k, v in got if k.lower() not in typed] + low
+        strip = sorted({*authz.AUTH_HEADERS, *(k.lower() for k, _ in low)})
+        strip_rx = authz.csrf_regex(body.csrf_patterns).pattern
+    repl = [(x.from_, x.to) for x in body.replace if x.from_]
+    if not low and not body.unauth and not (body.swap_with_privileged and repl):
         raise HTTPException(400, "Düşük yetkili header'lar ya da kimliksiz test gerekli")
+    if body.swap_with_privileged and not repl:
+        raise HTTPException(400, "swap_with_privileged için replace gerekli")
     if body.enforce_regex:
         try:
             re.compile(body.enforce_regex)
@@ -1852,6 +1888,7 @@ async def api_authz(body: AuthzIn):
     for _f, b in bases:
         _require_scope(httpx.URL(b.url).host)
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
+                        replace=repl, swap=body.swap_with_privileged, low_strip=strip, low_strip_rx=strip_rx,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
 
     async def run():
