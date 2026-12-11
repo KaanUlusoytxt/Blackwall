@@ -25,7 +25,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from blackwall import (active, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
+from blackwall import cdp
+from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
 from blackwall import dommon, domscan, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
@@ -141,6 +142,7 @@ async def _guard(request: Request, call_next):
 def _shutdown() -> None:
     # On app shutdown, also close browsers launched via "Open Browser".
     browser.close_all()
+    agentbrowser.manager.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +245,131 @@ def api_browser_open():
         return browser.open_browser(proxy_port=port)
     except browser.BrowserNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except browser.BrowserLaunchError as e:
+        raise HTTPException(status_code=500, detail=f"Tarayıcı başlatılamadı: {e}")
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"Tarayıcı başlatılamadı: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Agent browser: a visible Chromium window shared by the user and an AI agent
+# ---------------------------------------------------------------------------
+class AgentOpenIn(BaseModel):
+    name: str = "A"
+    url: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+
+
+class AgentNameIn(BaseModel):
+    name: str = "A"
+
+
+class AgentNavIn(AgentNameIn):
+    url: str
+
+
+class AgentEvalIn(AgentNameIn):
+    expression: str
+
+
+class AgentClickIn(AgentNameIn):
+    selector: Optional[str] = None
+    text: Optional[str] = None
+    x: Optional[float] = None
+    y: Optional[float] = None
+    double: bool = False
+
+
+class AgentTypeIn(AgentNameIn):
+    text: str
+    selector: Optional[str] = None
+    clear: bool = False
+    submit: bool = False
+
+
+class AgentKeyIn(AgentNameIn):
+    key: str
+
+
+class AgentShotIn(AgentNameIn):
+    width: Optional[int] = None
+    height: Optional[int] = None
+    full_page: bool = False
+
+
+class AgentTextIn(AgentNameIn):
+    selector: Optional[str] = None
+    max_chars: int = 20000
+
+
+def _agent(fn):
+    """Run an agent-browser action, mapping its failures to HTTP errors."""
+    try:
+        return fn()
+    except browser.BrowserNotFound as e:
+        raise HTTPException(404, str(e))
+    except agentbrowser.AgentBrowserError as e:
+        raise HTTPException(409, str(e))
+    except cdp.CDPError as e:
+        raise HTTPException(502, f"Browser error: {e}")
+
+
+@app.get("/api/agent-browser")
+def api_agent_browser_list():
+    return {"sessions": agentbrowser.manager.list(), "browser": browser.find_browser()}
+
+
+@app.post("/api/agent-browser/open")
+def api_agent_browser_open(b: AgentOpenIn):
+    port = int(os.environ.get("PROXY_PORT", "8080"))
+    if not _proxy_listening(port):
+        raise HTTPException(409, f"The agent browser runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+    if b.url:
+        _target_url(b.url)   # validates scheme and scope
+    vp = (b.width, b.height) if b.width and b.height else None
+    return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
+
+
+@app.post("/api/agent-browser/nav")
+def api_agent_browser_nav(b: AgentNavIn):
+    _target_url(b.url)   # validates scheme and scope
+    return _agent(lambda: agentbrowser.manager.get(b.name).nav(b.url))
+
+
+@app.post("/api/agent-browser/eval")
+def api_agent_browser_eval(b: AgentEvalIn):
+    return {"value": _agent(lambda: agentbrowser.manager.get(b.name).evaluate(b.expression))}
+
+
+@app.post("/api/agent-browser/click")
+def api_agent_browser_click(b: AgentClickIn):
+    return _agent(lambda: agentbrowser.manager.get(b.name).click(b.selector, b.text, b.x, b.y, b.double))
+
+
+@app.post("/api/agent-browser/type")
+def api_agent_browser_type(b: AgentTypeIn):
+    return _agent(lambda: agentbrowser.manager.get(b.name).type(b.text, b.selector, b.clear, b.submit))
+
+
+@app.post("/api/agent-browser/key")
+def api_agent_browser_key(b: AgentKeyIn):
+    return _agent(lambda: agentbrowser.manager.get(b.name).key(b.key))
+
+
+@app.post("/api/agent-browser/screenshot")
+def api_agent_browser_screenshot(b: AgentShotIn):
+    return _agent(lambda: agentbrowser.manager.get(b.name).screenshot(b.width, b.height, b.full_page))
+
+
+@app.post("/api/agent-browser/text")
+def api_agent_browser_text(b: AgentTextIn):
+    return _agent(lambda: agentbrowser.manager.get(b.name).text(b.selector, b.max_chars))
+
+
+@app.post("/api/agent-browser/close")
+def api_agent_browser_close(b: AgentNameIn):
+    return {"closed": agentbrowser.manager.close(b.name)}
 
 
 # ---------------------------------------------------------------------------

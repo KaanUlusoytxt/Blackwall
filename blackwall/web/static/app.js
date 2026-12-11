@@ -419,7 +419,7 @@ $("#open-browser").onclick = async () => {
       return;
     }
     const name = (data.browser || "").split("/").pop();
-    const cert = data.cert_method === "nss"
+    const cert = data.cert_method === "spki"
       ? t("js.browserCertNss")
       : t("js.browserCertIgnore");
     alert(t("js.browserOpened", { name, cert }));
