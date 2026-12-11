@@ -1,0 +1,350 @@
+"""Recon: passive subdomain discovery and bulk host probing (httpx-like).
+
+* ``subdomains(domain)`` asks PASSIVE third-party sources (crt.sh, HackerTarget) for
+  names under a domain. Those requests go to the source, never to the target, and
+  never through the proxy / scope check.
+* ``resolve(hosts)`` resolves names to IPs concurrently.
+* ``probe(job, hosts)`` sends one GET ``/`` per resolved host through Blackwall's normal
+  outgoing path (``session.send_async`` -> ``httpsend``): scope is enforced (out-of-scope
+  hosts are skipped and reported, never contacted), global headers are added, the per-host
+  rate limit applies, a probe-wide requests-per-second pace is kept, and every request is
+  stored in History with source ``probe``.
+"""
+from __future__ import annotations
+
+import asyncio
+import html
+import ipaddress
+import re
+import socket
+import time
+from typing import Optional
+from urllib.parse import urlsplit
+
+import httpx
+
+SOURCE_TAG = "probe"
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_NAME_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*$")
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.I | re.S)
+MAX_STORED_BODY = 200_000
+DEFAULT_RPS = 5.0
+MAX_HOSTS = 2000
+
+
+class ReconError(ValueError):
+    pass
+
+
+def clean_domain(domain: str) -> str:
+    d = (domain or "").strip().lower()
+    if "://" in d:
+        d = urlsplit(d).hostname or ""
+    d = d.strip().strip("/").lstrip("*.").rstrip(".")
+    if not DOMAIN_RE.match(d):
+        raise ReconError(f"not a valid domain: {domain!r}")
+    try:
+        ipaddress.ip_address(d)
+    except ValueError:
+        return d
+    raise ReconError("an IP address is not a domain")
+
+
+# ---------------------------------------------------------------------------
+# Subdomain discovery (passive)
+# ---------------------------------------------------------------------------
+def normalize_names(names, domain: str) -> list[str]:
+    """Lowercase, strip ``*.``, keep only names under ``domain``, dedupe, sort."""
+    out: set[str] = set()
+    for raw in names:
+        for n in str(raw).replace(",", "\n").split():
+            n = n.strip().lower().rstrip(".")
+            while n.startswith("*."):
+                n = n[2:]
+            if not n or "@" in n or not _NAME_RE.match(n):
+                continue
+            if n == domain or n.endswith("." + domain):
+                out.add(n)
+    return sorted(out)
+
+
+async def _get_with_retry(client: httpx.AsyncClient, url: str, retries: int, backoff: float,
+                          validate) -> object:
+    """GET with retry + exponential backoff; ``validate(resp)`` returns data or raises."""
+    last: Exception = RuntimeError("no attempt")
+    for attempt in range(max(1, retries)):
+        try:
+            resp = await client.get(url)
+            return validate(resp)
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+            last = exc
+        if attempt + 1 < retries:
+            await asyncio.sleep(backoff * (2 ** attempt))
+    raise RuntimeError(f"{type(last).__name__}: {last}"[:200])
+
+
+def _crtsh_names(resp: httpx.Response) -> list[str]:
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    try:
+        data = resp.json()          # crt.sh answers with an HTML error page when overloaded
+    except ValueError:
+        raise RuntimeError("not JSON (crt.sh overloaded?)")
+    if not isinstance(data, list):
+        raise RuntimeError("unexpected JSON")
+    names: list[str] = []
+    for row in data:
+        if isinstance(row, dict):
+            for key in ("name_value", "common_name"):
+                if row.get(key):
+                    names.append(str(row[key]))
+    return names
+
+
+def _hackertarget_names(resp: httpx.Response) -> list[str]:
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    text = resp.text.strip()
+    if text.lower().startswith(("error", "api count exceeded")) or "<html" in text[:200].lower():
+        raise RuntimeError(text[:80])
+    return [ln.split(",", 1)[0] for ln in text.splitlines() if ln.strip()]
+
+
+async def subdomains(domain: str, *, client: Optional[httpx.AsyncClient] = None, retries: int = 3,
+                     backoff: float = 1.0, timeout: float = 25.0, sources=("crtsh", "hackertarget")) -> dict:
+    """Passive subdomain lookup. Returns {domain, hosts, sources: {name: {count|error}}}.
+
+    A failing source is reported, not fatal; the call raises only for a bad domain."""
+    domain = clean_domain(domain)
+    own = client is None
+    if own:
+        # trust_env=False: never through an environment/Blackwall proxy; no scope hook.
+        client = httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=True,
+                                   headers={"User-Agent": "Blackwall-recon"})
+    urls = {
+        "crtsh": (f"https://crt.sh/?q=%25.{domain}&output=json", _crtsh_names),
+        "hackertarget": (f"https://api.hackertarget.com/hostsearch/?q={domain}", _hackertarget_names),
+    }
+    found: set[str] = set()
+    report: dict[str, dict] = {}
+    try:
+        for name in sources:
+            url, parse = urls[name]
+            try:
+                raw = await _get_with_retry(client, url, retries, backoff, parse)
+            except RuntimeError as exc:
+                report[name] = {"error": str(exc)}
+                continue
+            names = normalize_names(raw, domain)
+            report[name] = {"count": len(names)}
+            found.update(names)
+    finally:
+        if own:
+            await client.aclose()
+    return {"domain": domain, "hosts": sorted(found), "sources": report}
+
+
+# ---------------------------------------------------------------------------
+# DNS
+# ---------------------------------------------------------------------------
+def split_host(entry: str) -> tuple[str, Optional[int]]:
+    """'Host', 'host:8443' or 'https://host/x' -> (bare host, port or None)."""
+    e = (entry or "").strip()
+    if not e:
+        return "", None
+    if "://" in e:
+        u = urlsplit(e)
+        return (u.hostname or "").lower(), u.port
+    try:
+        u = urlsplit("//" + e.split("/", 1)[0])
+        return (u.hostname or "").lower().rstrip("."), u.port
+    except ValueError:
+        return "", None
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+async def resolve(hosts, *, concurrency: int = 20, timeout: float = 5.0) -> dict[str, list[str]]:
+    """host -> sorted IPs ([] when unresolved). IP literals resolve to themselves."""
+    loop = asyncio.get_running_loop()
+    sem = asyncio.Semaphore(max(1, concurrency))
+    out: dict[str, list[str]] = {}
+
+    async def one(h: str) -> None:
+        if _is_ip(h):
+            out[h] = [h]
+            return
+        async with sem:
+            try:
+                infos = await asyncio.wait_for(loop.getaddrinfo(h, None, type=socket.SOCK_STREAM), timeout)
+                out[h] = sorted({i[4][0] for i in infos})
+            except (OSError, asyncio.TimeoutError, UnicodeError):
+                out[h] = []
+
+    await asyncio.gather(*(one(h) for h in set(hosts)))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Probe
+# ---------------------------------------------------------------------------
+def extract_title(body: bytes, content_type: str = "") -> str:
+    if b"<" not in body[:200_000]:
+        return ""
+    text = body[:200_000].decode("utf-8", "replace")
+    m = _TITLE_RE.search(text)
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:200]
+
+
+def _short_error(exc: BaseException) -> str:
+    msg = str(exc) or type(exc).__name__
+    if isinstance(exc, httpx.TimeoutException):
+        msg = f"timeout ({type(exc).__name__})"
+    elif "CERTIFICATE" in msg.upper() or "SSL" in msg.upper() or "TLS" in msg.upper():
+        msg = f"TLS: {msg}"
+    return msg[:200]
+
+
+def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str]) -> int:
+    from blackwall import db, httpsend
+    u = req.url
+    body = resp.content[:MAX_STORED_BODY] if resp is not None else None
+    return db.insert_flow(
+        conn, source=SOURCE_TAG, method=req.method, scheme=u.scheme, host=u.host,
+        port=u.port or (443 if u.scheme == "https" else 80),
+        path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u),
+        http_version=resp.http_version if resp is not None else None,
+        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_body=None,
+        status_code=resp.status_code if resp is not None else None,
+        reason=resp.reason_phrase if resp is not None else None,
+        resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
+        resp_body=body, duration_ms=(time.time() - started) * 1000.0, error=error, created_at=started)
+
+
+def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps: float,
+                     concurrency: int, timeout: float, allow_empty: bool = False) -> dict:
+    """Normalise a probe request into job fields (raises ReconError on bad input)."""
+    sch = [s for s in (str(x).lower() for x in schemes) if s in ("https", "http")]
+    sch = list(dict.fromkeys(sch)) or ["https", "http"]
+    seen: dict[str, None] = {}
+    for h in hosts:
+        host, port = split_host(h)
+        if host:
+            seen[f"{host}:{port}" if port else host] = None
+    entries = list(seen)
+    if not entries and not allow_empty:
+        raise ReconError("no hosts to probe")
+    max_hosts = max(1, min(int(max_hosts), MAX_HOSTS))
+    truncated = max(0, len(entries) - max_hosts)
+    return dict(entries=entries[:max_hosts], truncated=truncated, schemes=sch,
+                follow_redirects=bool(follow_redirects), max_hosts=max_hosts,
+                rps=max(0.0, min(float(rps), 1000.0)), concurrency=max(1, min(int(concurrency), 50)),
+                timeout=max(2.0, min(float(timeout), 60.0)), rows=[], skipped=[])
+
+
+async def probe(job: dict) -> None:
+    """Run a probe job built from ``new_probe_fields`` (mutates ``job`` as it goes)."""
+    from blackwall import config, db, session
+
+    entries: list[str] = job["entries"]
+    job["total"] = len(entries)
+    cfg = config.load()
+    rows: list[dict] = job["rows"]
+
+    async def scope_hook(request: httpx.Request) -> None:
+        config.enforce_scope(request.url.host)       # also guards every redirect hop
+
+    in_scope: list[str] = []
+    for e in entries:
+        host, _ = split_host(e)
+        if config.host_in_scope(host, cfg):
+            in_scope.append(e)
+        else:
+            job["skipped"].append(e)
+            rows.append({"host": e, "status": None, "skipped": "out of scope", "error": "", "server": "",
+                         "location": "", "title": "", "length": None, "time_ms": None, "scheme": "", "ips": []})
+            job["done"] += 1
+
+    ips = await resolve([split_host(e)[0] for e in in_scope])
+    pace = {"next": 0.0}
+    pace_lock = asyncio.Lock()
+    sem = asyncio.Semaphore(job["concurrency"])
+
+    async def wait_turn() -> None:
+        if not job["rps"]:
+            return
+        async with pace_lock:
+            wait = pace["next"] - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            pace["next"] = max(time.monotonic(), pace["next"]) + 1.0 / job["rps"]
+
+    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], event_hooks={"request": [scope_hook]}) as client:
+        async def one(entry: str) -> None:
+            host, port = split_host(entry)
+            row = {"host": entry, "status": None, "skipped": "", "error": "", "server": "", "location": "",
+                   "title": "", "length": None, "time_ms": None, "scheme": "", "ips": ips.get(host, [])}
+            async with sem:
+                if job["state"] != "running":
+                    return
+                if not row["ips"]:
+                    row["error"] = "DNS: no address"
+                else:
+                    errors = []
+                    for scheme in job["schemes"]:
+                        if job["state"] != "running":
+                            break
+                        await wait_turn()
+                        url = f"{scheme}://{host if ':' not in host else '[' + host + ']'}{':' + str(port) if port else ''}/"
+                        started, t0 = time.time(), time.perf_counter()
+                        req = resp = None
+                        err = None
+                        try:
+                            resp, req, _raw, _n = await session.send_async(
+                                client, tool=SOURCE_TAG, method="GET", url=url, headers=[],
+                                body=None, follow_redirects=job["follow_redirects"], verify_tls=False)
+                        except Exception as exc:  # noqa: BLE001 — every failure becomes a row
+                            err = _short_error(exc)
+                            rq = getattr(exc, "request", None)
+                            req = rq if isinstance(rq, httpx.Request) else None
+                        took = (time.perf_counter() - t0) * 1000.0
+                        if req is None:
+                            try:
+                                req = client.build_request("GET", url)
+                            except Exception:  # noqa: BLE001
+                                req = None
+                        if req is not None:
+                            conn = db.connect()
+                            try:
+                                _store(conn, req, resp, started, err)
+                            finally:
+                                conn.close()
+                        job["requests"] += 1
+                        if resp is not None:
+                            body = resp.content
+                            row.update(
+                                scheme=scheme, status=resp.status_code, error="",
+                                server=resp.headers.get("server", ""), location=resp.headers.get("location", ""),
+                                title=extract_title(body), time_ms=round(took, 1),
+                                length=int(resp.headers["content-length"]) if resp.headers.get("content-length", "").isdigit() else len(body))
+                            if job["follow_redirects"] and resp.history:
+                                row["url"] = str(resp.url)
+                            break
+                        errors.append(f"{scheme}: {err}")
+                        row["scheme"], row["time_ms"] = scheme, round(took, 1)
+                    else:
+                        row["error"] = "; ".join(errors)
+            rows.append(row)
+            job["done"] += 1
+
+        await asyncio.gather(*(one(e) for e in in_scope))
+    job["live"] = sum(1 for r in rows if r["status"] is not None)

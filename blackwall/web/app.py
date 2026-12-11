@@ -29,7 +29,7 @@ from blackwall import cdp
 from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
-from blackwall import dommon, domscan, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
+from blackwall import dommon, domscan, recon, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -1784,6 +1784,104 @@ def api_tool_cancel(job_id: str):
     if job["state"] == "running":
         job["state"] = "cancelled"
     return {"state": job["state"]}
+
+
+# -- Recon: passive subdomain discovery + bulk host probing
+class SubdomainsIn(BaseModel):
+    domain: str
+
+
+class ProbeIn(BaseModel):
+    hosts: list[str] = Field(default_factory=list)
+    domain: Optional[str] = None            # no hosts given: find subdomains first, then probe them
+    schemes: list[str] = Field(default_factory=lambda: ["https", "http"])
+    follow_redirects: bool = False
+    max_hosts: int = 500
+    rps: float = recon.DEFAULT_RPS          # probe-wide requests per second (0 = only the global rate limit)
+    concurrency: int = 10
+    timeout: float = 10.0
+
+
+def _recon_job_out(job: dict) -> dict:
+    out = {k: v for k, v in job.items() if k != "entries"}
+    out["log"] = job["log"][-30:]
+    return out
+
+
+async def _run_subdomains(job: dict) -> None:
+    res = await recon.subdomains(job["domain"])
+    job["hosts"], job["sources"] = res["hosts"], res["sources"]
+    job["total"] = job["done"] = len(res["hosts"])
+    if not res["hosts"] and all("error" in s for s in res["sources"].values()):
+        job["state"] = "error"
+        job["log"].append("; ".join(f"{k}: {v['error']}" for k, v in res["sources"].items()))
+
+
+@app.post("/api/recon/subdomains")
+async def api_recon_subdomains(body: SubdomainsIn):
+    try:
+        domain = recon.clean_domain(body.domain)
+    except recon.ReconError as exc:
+        raise HTTPException(400, str(exc))
+    job = _new_tool_job("subdomains", domain=domain, hosts=[], sources={})
+    asyncio.create_task(_run_tool(job, _run_subdomains(job)))
+    return {"job_id": job["id"]}
+
+
+@app.get("/api/recon/subdomains/{job_id}")
+def api_recon_subdomains_job(job_id: str):
+    job = TOOL_JOBS.get(job_id)
+    if job is None or job["kind"] != "subdomains":
+        raise HTTPException(404, "İş bulunamadı")
+    return _recon_job_out(job)
+
+
+async def _run_probe(job: dict, domain: Optional[str]) -> None:
+    if domain:
+        job["phase"] = "subdomains"
+        res = await recon.subdomains(domain)
+        hosts = res["hosts"][:job["max_hosts"]]
+        job["truncated"] = max(0, len(res["hosts"]) - len(hosts))
+        job["entries"], job["found_hosts"] = hosts, res["hosts"]
+        if not hosts:
+            job["log"].append("no subdomains found: " + "; ".join(f"{k}: {v.get('error', 'none')}" for k, v in res["sources"].items()))
+            return
+    job["phase"] = "probe"
+    await recon.probe(job)
+
+
+@app.post("/api/recon/probe")
+async def api_recon_probe(body: ProbeIn):
+    domain = None
+    if not body.hosts:
+        if not body.domain:
+            raise HTTPException(400, "hosts or domain required")
+        try:
+            domain = recon.clean_domain(body.domain)
+        except recon.ReconError as exc:
+            raise HTTPException(400, str(exc))
+    try:
+        fields = recon.new_probe_fields(body.hosts, body.schemes, body.follow_redirects, body.max_hosts, body.rps,
+                                        body.concurrency, body.timeout, allow_empty=bool(domain))
+    except recon.ReconError as exc:
+        raise HTTPException(400, str(exc))
+    job = _new_tool_job("probe", phase="probe", live=0, **fields)
+    job["total"] = len(fields["entries"])
+    asyncio.create_task(_run_tool(job, _run_probe(job, domain)))
+    return {"job_id": job["id"]}
+
+
+@app.get("/api/recon/probe/{job_id}")
+def api_recon_probe_job(job_id: str):
+    job = TOOL_JOBS.get(job_id)
+    if job is None or job["kind"] != "probe":
+        raise HTTPException(404, "İş bulunamadı")
+    return _recon_job_out(job)
+
+
+@app.post("/api/recon/probe/{job_id}/cancel")
+def api_recon_probe_cancel(job_id: str):
+    return api_tool_cancel(job_id)
 
 
 # -- DOM scanner (DOM Invader-like, headless Chromium through the proxy)
