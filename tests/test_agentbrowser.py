@@ -28,6 +28,11 @@ class FakeBrowser:
     def mark(self):
         return 0
 
+    def wait_events(self, mark, timeout):
+        import time
+        time.sleep(min(timeout, 0.05))
+        return [], mark
+
     def wait_event(self, *a, **k):
         return {"method": "Page.loadEventFired"}
 
@@ -75,12 +80,16 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
     monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    from blackwall import config
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["target.test"]))
     yield FakeBrowser
     agentbrowser.manager.close_all()
+    config.save(before)
 
 
 def test_open_is_headed_persistent_and_proxied(api, fake, tmp_path):
-    r = api.post("/api/agent-browser/open", json={"name": "A", "url": "http://127.0.0.1:9/"})
+    r = api.post("/api/agent-browser/open", json={"name": "A", "url": "http://target.test/"})
     assert r.status_code == 200, r.text
     fb = fake.instances[0]
     assert fb.proxy == "127.0.0.1:8080" and fb.kw["headless"] is False
@@ -98,9 +107,9 @@ def test_open_is_headed_persistent_and_proxied(api, fake, tmp_path):
     assert names == {"A", "B"}
 
 
-def test_bad_name_unknown_session_and_scope(api, fake, scan_scope):
+def test_bad_name_unknown_session_and_scope(api, fake):
     assert api.post("/api/agent-browser/open", json={"name": "../x"}).status_code == 409
-    assert api.post("/api/agent-browser/nav", json={"name": "Z", "url": "http://127.0.0.1/"}).status_code == 409
+    assert api.post("/api/agent-browser/nav", json={"name": "Z", "url": "http://target.test/"}).status_code == 409
     api.post("/api/agent-browser/open", json={"name": "A"})
     assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://evil.example/"}).status_code == 403
     assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "file:///etc/passwd"}).status_code == 400
@@ -116,8 +125,8 @@ def test_requires_token(api, fake):
 def test_nav_eval_text_and_js_error(api, fake):
     api.post("/api/agent-browser/open", json={"name": "A"})
     fb = fake.instances[0]
-    assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://127.0.0.1/p"}).json()["title"] == "T"
-    assert ("Page.navigate", {"url": "http://127.0.0.1/p"}) in fb.calls
+    assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://target.test/p"}).json()["title"] == "T"
+    assert ("Page.navigate", {"url": "http://target.test/p"}) in fb.calls
     fake.eval_result = {"a": [1, 2]}
     assert api.post("/api/agent-browser/eval", json={"name": "A", "expression": "x"}).json() == {"value": {"a": [1, 2]}}
     fake.eval_result = "hello world"
@@ -187,7 +196,7 @@ def test_close_keeps_profile_and_removes_session(api, fake):
 def test_dead_window_gives_a_clear_error_and_reopens(api, fake):
     api.post("/api/agent-browser/open", json={"name": "A"})
     fake.instances[0].open = False   # user closed the window
-    assert "Open it first" in api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://127.0.0.1/"}).json()["detail"]
+    assert "Open it first" in api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://target.test/"}).json()["detail"]
     api.post("/api/agent-browser/open", json={"name": "A"})
     assert len(fake.instances) == 2
 

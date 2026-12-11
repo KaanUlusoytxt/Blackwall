@@ -188,6 +188,43 @@ def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
     return bool(h) and host_in_scope(h, data)
 
 
+# Marker header the agent browser puts on every request (see addon.py); the proxy strips it.
+AGENT_HEADER = "x-blackwall-agent"
+
+
+def is_loopback_host(host: str) -> bool:
+    """localhost, *.localhost, 127.0.0.0/8, ::1, 0.0.0.0 (any spelling of them)."""
+    h = bare_host(host)
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or ip.is_unspecified
+
+
+def ui_hosts() -> list[str]:
+    """Extra host names Blackwall's own UI/API is reachable under (BLACKWALL_UI_HOSTS)."""
+    return [bare_host(h) for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
+
+
+def agent_block_reason(host: str, data: dict | None = None) -> str | None:
+    """Why a request made by the agent browser must not leave: loopback / Blackwall's own UI
+    are never reachable from it, and it needs a STRICT scope (nothing in scope when scope is
+    off or empty). None = allowed."""
+    h = bare_host(host)
+    if is_loopback_host(h) or h in ui_hosts():
+        return "agent browser may not reach loopback or Blackwall's own UI"
+    if not host_in_strict_scope(h, data):
+        return "agent browser needs a defined scope and the host in it"
+    return None
+
+
 def _is_glob(entry: str) -> bool:
     """A pattern with ``*`` somewhere other than a leading ``*.`` (``*test*.example.com``)."""
     return "*" in (entry[2:] if entry.startswith("*.") else entry)

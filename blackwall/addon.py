@@ -32,6 +32,10 @@ DROPPED_REASON = "DROPPED (intercept)"
 # stored under their tool's name; the header is removed before the request goes out.
 SOURCE_HEADER = "x-blackwall-source"
 TOOL_SOURCES = {"crawler-js", "dom-scan"}
+# Every request of the agent browser (the AI-driven window) carries this header, added by
+# CDP on every tab/frame/worker. It is stripped here and such requests are contained: never
+# loopback or Blackwall's own UI, and only hosts of a defined scope (fail closed).
+AGENT_HEADER = config.AGENT_HEADER
 
 
 class BlackwallAddon:
@@ -58,6 +62,7 @@ class BlackwallAddon:
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
+        agent = flow.request.headers.pop(AGENT_HEADER, None) is not None
         if tag in TOOL_SOURCES:
             flow.metadata["bw_source"] = tag
         if flow.request.host == dommon.REPORT_HOST:
@@ -71,13 +76,15 @@ class BlackwallAddon:
             flow.response = http.Response.make(204, b"", {"Access-Control-Allow-Origin": "*"})
             return
         cfg = config.load()
-        if not config.host_in_scope(flow.request.host, cfg):
+        agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
+        if agent_reason or not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
             # and mark it so it is stored visibly as BLOCKED (not silently dropped).
             flow.metadata["blackwall_blocked"] = True
             flow.response = http.Response.make(
                 403,
-                b"Blocked by Blackwall: host is out of scope.\n",
+                (f"Blocked by Blackwall: {agent_reason}.\n" if agent_reason
+                 else "Blocked by Blackwall: host is out of scope.\n").encode(),
                 {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"},
             )
             return
