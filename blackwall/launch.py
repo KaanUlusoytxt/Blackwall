@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from blackwall import paths
+from blackwall import config, paths
 
 ADDON_PATH = Path(__file__).resolve().parent / "addon.py"
 
@@ -42,16 +42,27 @@ def connect_host(listen_host: str) -> str:
     return "127.0.0.1" if listen_host in ("0.0.0.0", "::", "") else listen_host
 
 
-def start_proxy(proxy_port: int, listen_host: str = "127.0.0.1") -> subprocess.Popen:
-    """Start mitmdump with the Blackwall addon as a separate process."""
+def start_proxy(proxy_port: int, listen_host: str = "127.0.0.1",
+                agent_port: int | None = None) -> subprocess.Popen:
+    """Start mitmdump with the Blackwall addon as a separate process.
+
+    Two listeners: the normal one on ``proxy_port`` and the agent browser's on ``agent_port``
+    (default: config.agent_proxy_port). The addon classifies flows by the listener they came in on.
+    """
+    agent_port = agent_port or config.agent_proxy_port(proxy_port)
+    if agent_port == proxy_port:
+        raise ValueError("The agent proxy port must differ from the proxy port (AGENT_PROXY_PORT).")
     env = dict(os.environ)
+    env["AGENT_PROXY_PORT"] = str(agent_port)
     # The addon imports `blackwall`; make sure the child finds the same copy.
     root = str(paths.SOURCE_ROOT)
     env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else root
     cmd = [sys.executable, "-c", _MITMDUMP_CODE,
            "-s", str(ADDON_PATH),
            "--listen-host", listen_host,
-           "--listen-port", str(proxy_port)]
+           "--listen-port", str(proxy_port),
+           "--mode", "regular", "--mode", f"regular@{agent_port}",
+           "--set", "connection_strategy=lazy"]   # no connection to a target the addon has not allowed
     return subprocess.Popen(
         cmd, env=env, cwd=str(paths.data_dir() if paths.data_dir().is_dir() else paths.SOURCE_ROOT),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

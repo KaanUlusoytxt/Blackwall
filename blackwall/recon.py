@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import html
 import ipaddress
 import re
@@ -222,16 +223,20 @@ def host_allowed(host: str, patterns) -> bool:
     return False
 
 
-def _store_all(req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str]) -> None:
-    """Every hop of a followed redirect chain goes to History as its own row (blocking DB work)."""
+def _store_all(req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str],
+               sent: Optional[list] = None, refused: Optional[httpx.Request] = None) -> None:
+    """Every hop of a followed redirect chain goes to History as its own row (blocking DB work).
+    ``sent``: hops that really went out before the chain failed (a later hop refused by the
+    allow-list/scope raises, and httpx drops the history with it) - stored ahead of the refused
+    request itself (``refused``), which carries the error."""
     from blackwall import db
     conn = db.connect()
     try:
-        hops = [(h.request, h) for h in (resp.history if resp is not None else [])]
+        hops = [(h.request, h) for h in (resp.history if resp is not None else (sent or []))]
         if resp is not None:
             hops.append((resp.request, resp))
         else:
-            hops.append((req, None))
+            hops.append((refused or req, None))
         for rq, rs in hops:
             _store(conn, rq, rs, started, error if rs is resp else None)
     finally:
@@ -241,7 +246,12 @@ def _store_all(req: httpx.Request, resp: Optional[httpx.Response], started: floa
 def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: float, error: Optional[str]) -> int:
     from blackwall import db, httpsend
     u = req.url
-    body = resp.content[:MAX_STORED_BODY] if resp is not None else None
+    body = None
+    if resp is not None:
+        try:
+            body = resp.content[:MAX_STORED_BODY]
+        except httpx.ResponseNotRead:
+            pass
     return db.insert_flow(
         conn, source=SOURCE_TAG, method=req.method, scheme=u.scheme, host=u.host,
         port=u.port or (443 if u.scheme == "https" else 80),
@@ -285,10 +295,25 @@ async def probe(job: dict) -> None:
     cfg = config.load()
     rows: list[dict] = job["rows"]
 
+    # Per probe attempt: the responses that came back and the request the hooks refused. A refused
+    # redirect hop raises and httpx drops the earlier hops with it; History must still show them.
+    trace: contextvars.ContextVar = contextvars.ContextVar("recon_trace", default=None)
+
+    async def record_hop(response: httpx.Response) -> None:
+        t = trace.get()
+        if t is not None:             # redirect hops are read by httpx itself before it follows them
+            t["hops"].append(response)
+
     async def scope_hook(request: httpx.Request) -> None:
-        config.enforce_scope(request.url.host)       # also guards every redirect hop
-        if job.get("allowed_hosts") is not None and not host_allowed(request.url.host, job["allowed_hosts"]):
-            raise httpx.RequestError(f"host '{request.url.host}' is not in the allow-list", request=request)
+        t = trace.get()
+        try:
+            config.enforce_scope(request.url.host)       # also guards every redirect hop
+            if job.get("allowed_hosts") is not None and not host_allowed(request.url.host, job["allowed_hosts"]):
+                raise httpx.RequestError(f"host '{request.url.host}' is not in the allow-list", request=request)
+        except Exception:
+            if t is not None:
+                t["refused"] = request
+            raise
 
     in_scope: list[str] = []
     for e in entries:
@@ -315,7 +340,7 @@ async def probe(job: dict) -> None:
                 await asyncio.sleep(wait)
             pace["next"] = max(time.monotonic(), pace["next"]) + 1.0 / job["rps"]
 
-    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], event_hooks={"request": [scope_hook]}) as client:
+    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], event_hooks={"request": [scope_hook], "response": [record_hop]}) as client:
         async def one(entry: str) -> None:
             host, port = split_host(entry)
             row = {"host": entry, "status": None, "skipped": "", "error": "", "server": "", "location": "",
@@ -335,6 +360,8 @@ async def probe(job: dict) -> None:
                         started, t0 = time.time(), time.perf_counter()
                         req = resp = None
                         err = None
+                        tr = {"hops": [], "refused": None}
+                        trace.set(tr)
                         try:
                             resp, req, _raw, _n = await session.send_async(
                                 client, tool=SOURCE_TAG, method="GET", url=url, headers=[],
@@ -350,7 +377,7 @@ async def probe(job: dict) -> None:
                             except Exception:  # noqa: BLE001
                                 req = None
                         if req is not None:
-                            await asyncio.to_thread(_store_all, req, resp, started, err)
+                            await asyncio.to_thread(_store_all, req, resp, started, err, tr["hops"], tr["refused"])
                         job["requests"] += 1
                         if resp is not None:
                             body = resp.content

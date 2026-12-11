@@ -240,32 +240,43 @@ def _free_port() -> int:
     return port
 
 
-@pytest.fixture(scope="session")
-def proxy(tmp_path_factory):
-    """mitmdump with Blackwall's addon, writing to the test DB."""
-    port = _free_port()
-    confdir = tmp_path_factory.mktemp("mitm")
+def start_mitm(confdir, port: int, agent_port: int):
+    """mitmdump with Blackwall's addon: the normal listener on ``port`` and the agent browser's
+    on ``agent_port`` (the addon learns it from AGENT_PROXY_PORT, as in launch.start_proxy)."""
     mitmdump = Path(sys.executable).with_name("mitmdump")
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    env = dict(os.environ, PYTHONPATH=str(ROOT), AGENT_PROXY_PORT=str(agent_port))
     proc = subprocess.Popen([str(mitmdump), "-q", "-s", str(ROOT / "blackwall" / "addon.py"),
                              "--listen-host", "127.0.0.1", "--listen-port", str(port),
+                             "--mode", "regular", "--mode", f"regular@{agent_port}",
+                             "--set", "connection_strategy=lazy",
                              "--set", f"confdir={confdir}"], cwd=ROOT, env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(100):
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-            break
-        except OSError:
-            time.sleep(0.1)
-    else:
-        proc.kill()
-        pytest.skip("mitmdump did not start")
-    old = os.environ.get("PROXY_PORT")
+    for p in (port, agent_port):
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", p), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            proc.kill()
+            pytest.skip("mitmdump did not start")
+    return proc
+
+
+@pytest.fixture(scope="session")
+def proxy(tmp_path_factory):
+    """mitmdump with Blackwall's addon (normal + agent listener), writing to the test DB."""
+    port, agent_port = _free_port(), _free_port()
+    proc = start_mitm(tmp_path_factory.mktemp("mitm"), port, agent_port)
+    old = {k: os.environ.get(k) for k in ("PROXY_PORT", "AGENT_PROXY_PORT")}
     os.environ["PROXY_PORT"] = str(port)
+    os.environ["AGENT_PROXY_PORT"] = str(agent_port)
     yield port
     proc.terminate()
     proc.wait(timeout=10)
-    if old is None:
-        os.environ.pop("PROXY_PORT", None)
-    else:
-        os.environ["PROXY_PORT"] = old
+    for k, v in old.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v

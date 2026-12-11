@@ -132,6 +132,21 @@ ERROR_TEXT = re.compile(r"(?i)\b(not found|no such|does not exist|doesn't exist|
                         r"unauthori[sz]ed|permission denied|not allowed|invalid (?:id|token|session))\b")
 MIN_BODY = 20          # a 2xx body shorter than this proves nothing
 MIN_RATIO = 0.5        # ... and neither does one much smaller than the original
+SAFE_METHODS = ("GET", "HEAD")   # the unannounced low baseline is sent for these only (see test_request)
+
+
+def same_shape_list(a: str, b: str) -> bool:
+    """Both bodies are non-empty JSON arrays whose elements look alike (same type, same keys for
+    objects): a leaked LIST endpoint with fewer rows (20 vs 5) is still the same kind of data."""
+    try:
+        x, y = json.loads((a or "").strip()), json.loads((b or "").strip())
+    except ValueError:
+        return False
+    if not (isinstance(x, list) and isinstance(y, list) and x and y):
+        return False
+    if isinstance(x[0], dict) and isinstance(y[0], dict):
+        return set(x[0]) == set(y[0])
+    return type(x[0]) is type(y[0])
 
 
 def error_shaped(text: str) -> bool:
@@ -146,8 +161,14 @@ def error_shaped(text: str) -> bool:
         return True
     if isinstance(data, dict):
         low = {str(k).lower(): v for k, v in data.items()}
-        if any(low.get(k) for k in ERROR_KEYS):
-            return True
+        errs = [k for k in ERROR_KEYS if low.get(k)]
+        if errs:
+            # A real object may carry a "detail"/"error" field ({"id": 7, "name": ..., "detail":
+            # "VIP customer"}): it is an error body only when it is small, or the error text is
+            # most of the body.
+            err_len = sum(len(json.dumps(low[k], ensure_ascii=False)) for k in errs)
+            if len(low) <= 3 or err_len >= 0.5 * len(t):
+                return True
         if low.get("success") is False or low.get("ok") is False:
             return True
         if str(low.get("status", "")).lower() in ("error", "fail", "failed", "not_found", "forbidden", "denied"):
@@ -186,7 +207,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         body = rep.text.strip()
         if len(body) < MIN_BODY:
             return "unknown", "2xx with an empty/tiny body: no evidence of another object's data"
-        if len(orig.text) and len(rep.text) < MIN_RATIO * len(orig.text):
+        if len(orig.text) and len(rep.text) < MIN_RATIO * len(orig.text) and not same_shape_list(orig.text, rep.text):
             return "unknown", "2xx body much smaller than the original: probably empty or error content"
         if error_shaped(rep.text) and not error_shaped(orig.text):
             return "unknown", "2xx with an error/empty-shaped body: the object was probably not returned"
@@ -229,8 +250,16 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     if low_headers:
         baseline = None
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
-            baseline = await send(base.url, cleaned(base.headers) + low_headers, base.body)
-            row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text)}
+            if base.method.upper() in SAFE_METHODS or job.get("baseline_unsafe"):
+                baseline = await send(base.url, cleaned(base.headers) + low_headers, base.body)
+                bv, bwhy = judge(orig, baseline, enforce_rx)
+                row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy}
+                if bv == "bypassed" and not trivial:
+                    report("authz-bypass", base,
+                           f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B", baseline)
+            else:           # a state-changing request must not be sent unannounced with the original ids
+                row["low_baseline_skipped"] = (f"{base.method} may change the privileged user's object: "
+                                               "no baseline sent (baseline_unsafe_methods=true to allow it)")
         r = await send(rbase.url, cleaned(rbase.headers) + low_headers, rbase.body)
         v, row["low"] = cell(r, bool(changed), baseline)
         if v == "bypassed" and not trivial:
