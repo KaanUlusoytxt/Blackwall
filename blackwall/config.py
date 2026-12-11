@@ -33,10 +33,12 @@ import os
 import threading
 from pathlib import Path
 
+from blackwall import paths
+
 # Shown in history (as the flow's `error`) for an out-of-scope request.
 BLOCKED_REASON = "BLOCKED (out of scope)"
 
-_DB_PATH = Path(os.environ.get("BLACKWALL_DB", Path(__file__).resolve().parent.parent / "blackwall.db"))
+_DB_PATH = paths.default_db()
 CONFIG_PATH = Path(os.environ.get("BLACKWALL_CONFIG", _DB_PATH.parent / "blackwall_config.json"))
 
 _lock = threading.RLock()

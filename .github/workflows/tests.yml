@@ -16,9 +16,8 @@ jobs:
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q libgmp-dev libmpfr-dev libmpc-dev
           python -m pip install --upgrade pip
-          # The desktop window (pywebview[qt]) is not needed to test the engine.
-          grep -v '^pywebview' requirements.txt > /tmp/req.txt
-          pip install -r /tmp/req.txt "pytest>=8"
+          # The desktop window (pywebview[qt]) is an optional extra and not needed to test the engine.
+          pip install -e ".[dev]"
       - name: Test
         env:
           # The runner cannot create Chrome's sandbox (unprivileged user namespaces are restricted).

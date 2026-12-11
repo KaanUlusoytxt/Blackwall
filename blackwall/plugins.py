@@ -26,7 +26,7 @@ from blackwall import config
 from blackwall.plugin_api import Context, Issue, Plugin, Request, Response
 
 PLUGIN_DIR = Path(os.environ.get("BLACKWALL_PLUGINS", config.CONFIG_PATH.parent / "plugins"))
-EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples" / "plugins"
+EXAMPLES_DIR = Path(__file__).resolve().parent / "examples" / "plugins"
 HOOKS = ("on_request", "on_response", "passive_check", "active_check", "run")
 _lock = threading.RLock()
 _state: dict[str, Any] = {"loaded": {}, "sig": None, "checked": 0.0, "errors": {}}

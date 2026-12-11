@@ -109,7 +109,7 @@ def test_parse_access_log_without_pre():
 
 
 def test_mcp_exploit_server_tool_exists():
-    import mcp_server
+    from blackwall import mcp_server
     assert callable(mcp_server.exploit_server)
 
 

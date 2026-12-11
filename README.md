@@ -18,6 +18,52 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
   <img src="docs/screenshot.png" alt="Blackwall UI" width="900" />
 </p>
 
+## Install
+
+Pick one. All three give you the same Blackwall.
+
+**1. pipx (recommended)** — one command, isolated, upgradable:
+
+```bash
+pipx install git+https://github.com/KaanUlusoytxt/Blackwall.git            # headless: UI in your browser
+pipx install 'blackwall[desktop] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'   # + native window (pulls Qt WebEngine, large)
+blackwall                  # desktop window (falls back to headless if the extra is missing)
+blackwall --headless       # proxy + web UI, open http://127.0.0.1:8000 in your browser
+blackwall-mcp              # MCP server for Claude / AI agents (see below)
+```
+
+Options: `--proxy-port 8080`, `--web-port 8000`, `--db PATH`, `--version`. Installed this way, your data (database, config, token, projects, plugins) lives in the per-user data directory — `~/.local/share/blackwall` on Linux, `~/Library/Application Support/Blackwall` on macOS, `%LOCALAPPDATA%\Blackwall` on Windows — or wherever `BLACKWALL_HOME` / `--db` point.
+
+**2. Docker** — headless, with Chromium for the DOM scanner / JS crawl / CSTI checks:
+
+```bash
+git clone https://github.com/KaanUlusoytxt/Blackwall.git && cd Blackwall
+docker build -t blackwall .
+docker run --rm -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 -v blackwall-data:/data blackwall
+# or: docker compose up --build
+```
+
+Open <http://localhost:8000>. The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
+
+**3. From source** — for hacking on Blackwall:
+
+```bash
+git clone https://github.com/KaanUlusoytxt/Blackwall.git && cd Blackwall
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt     # editable install, desktop window included
+.venv/bin/python app.py                       # desktop window   (or: ./run.sh for headless)
+```
+
+From a checkout, the database, config and token stay in the repo directory, as before.
+
+### First 5 minutes
+
+1. **Open the UI** (the desktop window, or <http://127.0.0.1:8000> in headless mode).
+2. **Click "Open Browser"** in the top bar (the UI starts in Turkish; switch the language in the top bar if you prefer English). A throwaway Chromium starts, already pointed at the proxy with the CA trusted; your own browser profile is untouched.
+3. **Browse a target you are allowed to test.** Requests appear live in **History**; click one to read the request and response.
+4. **Send it to Repeater** with the "→ Repeater" button in the request panel, edit the raw request and send it again — what you write is what goes out.
+5. **Set the scope** in the **Scope** tab: add the target host (`*.example.com` works), and Blackwall blocks anything else — including its own scanners, which will not start without one.
+
 ## Features
 
 - **Intercepting proxy + HTTP history** — all HTTP(S) flows captured to SQLite, searchable/filterable history table.
@@ -33,7 +79,7 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
   - **Export / import**: History as HAR 1.2 or JSON, issues as JSON, HAR import into History. Exports can also be written straight to `exports/` (handy in the desktop window).
   - **HTML report**: a self-contained, printable report of the issues (severity summary and index, then description, evidence, remediation and the evidence request/response), filtered by minimum severity and host, in TR or EN.
   - **Network**: upstream proxy (with credentials) for the proxy *and* the tools, client TLS certificate, reverse listeners for clients that cannot use a proxy (`https://api.target.com@8081`), TLS pass-through for pinned hosts, upstream certificate verification. Applied live; the tab shows what the proxy actually applied.
-- **Plugins** — Python plugins in `plugins/` (next to the database, or `BLACKWALL_PLUGINS`). A plugin subclasses `blackwall.plugin_api.Plugin` and implements any of: `on_request` / `on_response` (proxy and every tool), `passive_check` (findings in Issues), `async active_check` (runs for every insertion point of an active scan), and `fields` + `run()` (a form in the Plugins tab). Plugins are found statically and **only imported once you enable them**; every hook call is isolated (an exception is logged, traffic continues), and errors from the proxy process show up in the tab's log too. Examples in [`examples/plugins/`](examples/plugins/) (HMAC request signer, JWT audit, GraphQL introspection) can be copied in from the tab. Plugins run with your user rights: only add files you trust.
+- **Plugins** — Python plugins in `plugins/` (next to the database, or `BLACKWALL_PLUGINS`). A plugin subclasses `blackwall.plugin_api.Plugin` and implements any of: `on_request` / `on_response` (proxy and every tool), `passive_check` (findings in Issues), `async active_check` (runs for every insertion point of an active scan), and `fields` + `run()` (a form in the Plugins tab). Plugins are found statically and **only imported once you enable them**; every hook call is isolated (an exception is logged, traffic continues), and errors from the proxy process show up in the tab's log too. Examples in [`examples/plugins/`](blackwall/examples/plugins/) (HMAC request signer, JWT audit, GraphQL introspection) can be copied in from the tab. Plugins run with your user rights: only add files you trust.
 - **Tools tab**
   - **Sequencer** — collect tokens live from a request (Set-Cookie, header or regex; the captured cookie is dropped so the server issues fresh ones) or paste them; per-position entropy with an effective-entropy estimate, FIPS 140-2 bit tests (monobit, poker, runs, long run), duplicates and a verdict.
   - **Param Miner** — guesses hidden parameters in batches (reflection pinpoints a name, response changes are bisected down to the responsible name) and request headers one by one: host-type headers reflected (cache poisoning / host header injection), URL override headers (`X-Original-URL`), client-IP headers trusted (`X-Forwarded-For: 127.0.0.1`).
@@ -68,7 +114,7 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
 ## Tests
 
 ```bash
-.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/pip install -e ".[dev]"
 .venv/bin/python -m pytest -q tests
 ```
 
@@ -80,39 +126,9 @@ The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes
 - **Python 3.11+**
 - Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
 
-## Installation
-
-Clone the repo, create a virtual environment, and install the dependencies — nothing is hard-coded to a specific machine or path:
-
-```bash
-git clone https://github.com/KaanUlusoytxt/blackwall.git
-cd blackwall
-
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-```
-
-That's it. The SQLite database is created automatically on first run, next to the project (override with `BLACKWALL_DB`).
-
 ## Running
 
-### Desktop app (recommended)
-
-Starts the proxy, the web server, and the application window together. Closing the window shuts everything down cleanly.
-
-```bash
-.venv/bin/python app.py
-```
-
-### Headless (in your browser)
-
-For servers without a display, or if you prefer a browser tab:
-
-```bash
-./run.sh
-```
-
-Then open the web UI yourself.
+See [Install](#install) above. `blackwall` and `python app.py` start the desktop window; `blackwall --headless` and `./run.sh` start proxy + web UI for your browser. Closing the window (or Ctrl-C) shuts everything down cleanly.
 
 ### Endpoints & configuration
 
@@ -122,11 +138,12 @@ Both modes expose the same services:
 |------|---------|-------|
 | Proxy | `http://127.0.0.1:8080` | Point your browser/device proxy here (or use the one-click browser) |
 | Web UI | `http://127.0.0.1:8000` | Opened automatically in the desktop app |
-| Database | `./blackwall.db` | SQLite (WAL mode) |
+| Data directory | per-user data dir (installed) / repo root (checkout) | `blackwall.db` (SQLite, WAL), `blackwall_config.json`, `blackwall_token`, `projects/`, `plugins/`, `exports/` |
 
-Override ports and DB path via environment variables (work with both `app.py` and `run.sh`):
+The data directory is picked in this order: `BLACKWALL_DB` (its folder) → `BLACKWALL_HOME` → the repo root when you run from a source checkout (a `.git`, `run.sh` or `blackwall.db` next to the package) → the per-user data directory. Override ports and DB path with flags or environment variables (all entry points):
 
 ```bash
+blackwall --headless --proxy-port 9090 --web-port 9000 --db /tmp/run1.db
 PROXY_PORT=9090 WEB_PORT=9000 BLACKWALL_DB=/tmp/run1.db .venv/bin/python app.py
 ```
 
@@ -153,7 +170,7 @@ To decrypt HTTPS, the client must trust the mitmproxy CA.
 ## MCP server (use Blackwall from Claude / AI agents)
 
 Blackwall is also an [MCP](https://modelcontextprotocol.io/) (Model Context
-Protocol) server ([`mcp_server.py`](mcp_server.py)), so an AI assistant — **Claude
+Protocol) server (`blackwall-mcp`, or [`mcp_server.py`](mcp_server.py) from a checkout), so an AI assistant — **Claude
 Code**, **Claude Desktop**, or any MCP client — can drive Blackwall's tools as
 first-class tool calls and help you work a target end to end:
 
@@ -184,7 +201,7 @@ are in **[MCP_README.md](MCP_README.md)**.
 
 ## Dependencies
 
-All installed from `requirements.txt`. Blackwall itself is MIT-licensed; the libraries it builds on keep their own licenses:
+All declared in `pyproject.toml`. Blackwall itself is MIT-licensed; the libraries it builds on keep their own licenses:
 
 | Library | Role | License |
 |---------|------|---------|

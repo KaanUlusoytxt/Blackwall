@@ -12,8 +12,10 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+from blackwall import paths
+
 # The DB path can be overridden via an env var (addon and web must use the same value).
-DB_PATH = Path(os.environ.get("BLACKWALL_DB", Path(__file__).resolve().parent.parent / "blackwall.db"))
+DB_PATH = paths.default_db()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS flows (

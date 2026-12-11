@@ -1,0 +1,14 @@
+services:
+  blackwall:
+    build: .
+    image: blackwall
+    ports:
+      # Loopback only: the proxy and UI have no login beyond the local token.
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - blackwall-data:/data
+    restart: unless-stopped
+
+volumes:
+  blackwall-data:
