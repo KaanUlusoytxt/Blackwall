@@ -878,6 +878,11 @@ Content-Type: text/html; charset=utf-8</textarea>
           <p class="hint" data-i18n="az.hint">Yetkili kullanıcıyla yapılmış istekler, düşük yetkili kullanıcının header'larıyla ve kimlik bilgisi olmadan tekrarlanır; yanıtlar karşılaştırılır.</p>
           <textarea id="az-low" rows="2" spellcheck="false" data-i18n-ph="az.lowPh" placeholder="düşük yetkili kullanıcı header'ları, örn. Cookie: session=..."></textarea>
           <div class="ss-row">
+            <span class="hint" data-i18n="az.lowFlow">oturumu şu akıştan al (#)</span><input id="az-lowflow" type="number" min="1" style="width:90px" />
+            <label class="inline"><input type="checkbox" id="az-swap" /> <span data-i18n="az.swap">yetkili oturum + değişen ID'ler de dene (IDOR)</span></label>
+          </div>
+          <textarea id="az-repl" rows="2" spellcheck="false" data-i18n-ph="az.replPh" placeholder="ID değişimi, satır başına: eski => yeni (yol, sorgu ve gövdede)"></textarea>
+          <div class="ss-row">
             <label class="inline"><input type="checkbox" id="az-unauth" checked /> <span data-i18n="az.unauth">kimliksiz de dene</span></label>
             <span class="hint" data-i18n="az.enforce">engellendi regex'i</span><input id="az-rx" type="text" placeholder="(?i)unauthori[sz]ed|access denied|please log in" />
             <select id="az-target">
@@ -888,7 +893,7 @@ Content-Type: text/html; charset=utf-8</textarea>
             <button id="az-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
             <span id="az-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th>#</th><th>url</th><th data-i18n="az.orig">orijinal</th><th data-i18n="az.low">düşük yetki</th><th data-i18n="az.none">kimliksiz</th></tr></thead><tbody id="az-rows"></tbody></table>
+          <table class="ss-table"><thead><tr><th>#</th><th>url</th><th data-i18n="az.orig">orijinal</th><th data-i18n="az.low">düşük yetki</th><th data-i18n="az.none">kimliksiz</th><th data-i18n="az.swapCol">ID değişimi</th></tr></thead><tbody id="az-rows"></tbody></table>
         </details>
 
         <details class="ss-sec" open>

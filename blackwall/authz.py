@@ -14,10 +14,21 @@ Each replay is compared with the original response:
 * ``unknown``    — same status but different content (needs a human look).
 
 A ``bypassed`` result on a non-trivial original response becomes an issue.
+
+Extras:
+
+* the low-privileged session can be lifted from a History flow
+  (:func:`extract_session_headers`: Cookie, Authorization and CSRF/XSRF headers);
+* ``replace`` — literal ``from -> to`` substitutions in path, query and body
+  (:func:`apply_replacements`), e.g. swapping a tenant/object id. They apply to the
+  low-privileged replay and to an optional third replay with the privileged session
+  and the swapped ids (IDOR test, ``swap``). A replaced request is judged differently:
+  other data coming back with a 2xx is the finding, not "identical response".
 """
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, passive
@@ -31,9 +42,15 @@ passive.CATALOG.update({
         "desc": ("Cookie ve Authorization olmadan tekrarlanan istek, yetkili kullanıcıyla aynı yanıtı aldı.",
                  "Replayed without Cookie and Authorization, the request got the same response as the privileged user."),
         "fix": ("Uç noktayı kimlik doğrulaması arkasına alın.", "Put the endpoint behind authentication.")},
+    "authz-idor": {"sev": "high", "name": ("Nesne/kiracı kimliği değiştirilince erişim (IDOR)", "Access with swapped object/tenant IDs (IDOR)"),
+        "desc": ("Yetkili oturumla, istekteki kimlikler değiştirilerek tekrarlanan istek başarılı yanıt aldı.",
+                 "Replayed with the privileged session and swapped object/tenant IDs, the request succeeded."),
+        "fix": ("Her nesne erişiminde sahiplik/kiracı kontrolü yapın.", "Check ownership/tenant on every object access.")},
 })
 
 AUTH_HEADERS = ("cookie", "authorization")
+CSRF_PATTERNS = ("csrf", "xsrf")
+SNIPPET_LEN = 200
 LOGIN_HINT = re.compile(r"(?i)/(login|signin|sign-in|auth|account/login)")
 
 
@@ -65,34 +82,113 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
     return "unknown"
 
 
+def csrf_regex(patterns=None) -> re.Pattern:
+    """Header-name matcher for the CSRF/XSRF header(s) of a session (case-insensitive substrings/regexes)."""
+    pats = [p for p in (patterns if patterns is not None else CSRF_PATTERNS) if p]
+    return re.compile("|".join(f"(?:{p})" for p in pats) or r"(?!x)x", re.I)
+
+
+def extract_session_headers(headers, names=None, csrf_patterns=None) -> list[tuple[str, str]]:
+    """The session headers of a recorded request: ``names`` (default Cookie + Authorization)
+    plus every header whose name matches a CSRF/XSRF pattern. Everything else is left out."""
+    want = {n.lower() for n in (names if names is not None else AUTH_HEADERS)}
+    rx = csrf_regex(csrf_patterns)
+    return [(k, v) for k, v in headers if k.lower() in want or rx.search(k)]
+
+
+def _swap(text: str, repl: list[tuple[str, str]]) -> str:
+    for a, b in repl:
+        if a:
+            text = text.replace(a, b)
+    return text
+
+
+def apply_replacements(base: active.Base, repl: list[tuple[str, str]]) -> tuple[active.Base, int]:
+    """``base`` with the literal substitutions applied to path, query and body (host untouched).
+    Returns (new base, number of places changed). Content-Length is recomputed."""
+    if not repl:
+        return base, 0
+    sp = urlsplit(base.url)
+    path, query = _swap(sp.path, repl), _swap(sp.query, repl)
+    body = base.body or b""
+    for a, b in repl:
+        if a:
+            body = body.replace(a.encode(), b.encode())
+    changed = (path != sp.path) + (query != sp.query) + (body != (base.body or b""))
+    headers = list(base.headers)
+    if body != (base.body or b"") or any(k.lower() == "content-length" for k, _ in headers):
+        headers = [(k, str(len(body)) if k.lower() == "content-length" else v) for k, v in headers]
+    return active.Base(base.method, urlunsplit((sp.scheme, sp.netloc, path, query, sp.fragment)), headers, body), changed
+
+
+def snippet(text: str, n: int = SNIPPET_LEN) -> str:
+    t = " ".join((text or "").split())
+    return t[:n] + ("…" if len(t) > n else "")
+
+
+def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False) -> tuple[str, str]:
+    """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
+    body is the *expected* sign of access to another object (bypassed), and an identical one
+    only means the ids may be ignored (unknown)."""
+    if rep.error or rep.status is None:
+        return "error", rep.error or "no response"
+    if not swapped:
+        v = verdict(orig, rep, enforce_rx)
+        return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
+                   "unknown": "same status, different content"}[v]
+    login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
+    if rep.status >= 400 or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
+        return "enforced", f"denied ({rep.status})"
+    if 200 <= rep.status < 300:
+        if active.similar(orig, rep):
+            return "unknown", "same response as the original: the replaced ids may be ignored by the server"
+        return "bypassed", "2xx with different content: another object's data returned"
+    return "unknown", f"status {rep.status}, check manually"
+
+
 async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitable[active.Resp]],
                        report: Callable[..., None]) -> dict:
     enforce_rx = re.compile(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
-    replace = {k.lower() for k, _ in low_headers} or set(AUTH_HEADERS)
+    repl = [tuple(x) for x in job.get("replace") or []]
+    strip = set(job.get("low_strip") or ()) or {k.lower() for k, _ in low_headers} or set(AUTH_HEADERS)
+    strip_rx = re.compile(job["low_strip_rx"], re.I) if job.get("low_strip_rx") else None
     row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None,
-           "low": None, "unauth": None}
+           "low": None, "unauth": None, "swap": None}
     if not any(k.lower() in AUTH_HEADERS for k, _ in base.headers):
         row["skipped"] = "original request carries no Cookie/Authorization"
         return row
     orig = await send(base.url, base.headers, base.body)
-    row.update(orig_status=orig.status, orig_len=len(orig.text))
+    row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, 120))
     if orig.error:
         row["error"] = orig.error
         return row
     trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
+    rbase, changed = apply_replacements(base, repl)
+
+    def cell(r, swapped):
+        v, why = judge(orig, r, enforce_rx, swapped)
+        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
+                   **({"replaced": changed} if swapped else {})}
+
     if low_headers:
-        h = [(k, v) for k, v in base.headers if k.lower() not in replace] + low_headers
-        r = await send(base.url, h, base.body)
-        v = verdict(orig, r, enforce_rx)
-        row["low"] = {"status": r.status, "len": len(r.text), "verdict": v}
+        h = [(k, v) for k, v in rbase.headers if k.lower() not in strip and not (strip_rx and strip_rx.search(k))] + low_headers
+        r = await send(rbase.url, h, rbase.body)
+        v, row["low"] = cell(r, bool(changed))
         if v == "bypassed" and not trivial:
-            report("authz-bypass", base, f"same {r.status} response ({len(r.text)} B) as the privileged user", r)
+            report("authz-bypass", base, f"{row['low']['reason']}: {r.status}, {len(r.text)} B", r)
     if job["unauth"]:
         h = [(k, v) for k, v in base.headers if k.lower() not in AUTH_HEADERS]
         r = await send(base.url, h, base.body)
-        v = verdict(orig, r, enforce_rx)
-        row["unauth"] = {"status": r.status, "len": len(r.text), "verdict": v}
+        v, row["unauth"] = cell(r, False)
         if v == "bypassed" and not trivial:
             report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials", r)
+    if job.get("swap"):
+        if not changed:
+            row["swap_skipped"] = "no replacement matched this request"
+        else:
+            r = await send(rbase.url, rbase.headers, rbase.body)
+            v, row["swap"] = cell(r, True)
+            if v == "bypassed" and not trivial:
+                report("authz-idor", rbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r)
     return row
