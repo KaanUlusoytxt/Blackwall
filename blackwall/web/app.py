@@ -333,9 +333,10 @@ def api_agent_browser_list():
 
 @app.post("/api/agent-browser/open")
 def api_agent_browser_open(b: AgentOpenIn):
-    port = int(os.environ.get("PROXY_PORT", "8080"))
+    port = config.agent_proxy_port()
     if not _proxy_listening(port):
-        raise HTTPException(409, f"The agent browser runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+        raise HTTPException(409, f"The agent browser runs through Blackwall's own agent proxy listener (AGENT_PROXY_PORT, "
+                                 f"default proxy port + 1), but nothing listens on 127.0.0.1:{port}.")
     if b.url:
         _agent_url(b.url)    # validates scheme, scope, loopback / own UI
     vp = (b.width, b.height) if b.width and b.height else None
@@ -2083,6 +2084,7 @@ class AuthzIn(BaseModel):
     csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
     replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
     swap_with_privileged: bool = False   # 3rd replay: privileged session + replaced ids (IDOR)
+    baseline_unsafe_methods: bool = False   # also send the low-session baseline (original ids) for POST/PUT/PATCH/DELETE
     unauth: bool = True
     enforce_regex: str = ""
     delay_ms: int = 0
@@ -2142,7 +2144,7 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, f"low_from_flow_id host '{low_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
-                        replace=repl, swap=body.swap_with_privileged, low_strip=strip, low_strip_rx=strip_rx,
+                        replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, low_strip=strip, low_strip_rx=strip_rx,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
 
     async def run():

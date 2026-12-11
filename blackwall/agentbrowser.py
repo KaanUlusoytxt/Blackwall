@@ -6,11 +6,22 @@ headed mode of ``cdp.Browser`` (``--remote-debugging-pipe``, no debugging port),
 traffic goes through Blackwall's proxy, and every named session ("A", "B", ...) has its
 own persistent profile under the data dir, so logins survive restarts.
 
+Containment: the window is started with ``--proxy-server`` pointing at Blackwall's dedicated
+AGENT proxy listener (``AGENT_PROXY_PORT``, default proxy port + 1; mitmproxy ``regular@<port>``).
+The proxy classifies by listener, not by a header: everything this browser loads on that port
+- navigations, fetch/XHR, iframes, workers, service-worker scripts, CORS preflights, restored
+tabs - is refused for loopback / Blackwall's own UI and needs a STRICT scope (no scope = nothing
+goes out). No header is added, so pages see no extra CORS preflight and no fingerprint.
+Consequence of the strict scope: out-of-scope third parties (captcha, SSO / identity provider,
+CDNs, analytics) are blocked too and show as BLOCKED in History; add the hosts a login really
+needs to the scope first. The window refuses to open when the agent listener is not up.
+
 Sessions live in this (web) process; ``AgentSession`` methods are serialized per session.
 """
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import re
 import shutil
@@ -19,7 +30,7 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from blackwall import browser, cdp, config, paths
+from blackwall import browser, cdp, launch, paths
 
 DEFAULT_VIEWPORT = (1400, 900)
 NAV_TIMEOUT = 30.0
@@ -28,6 +39,7 @@ MAX_SIDE = 4000            # viewport / full-page screenshot width limit (px)
 MAX_FULL_HEIGHT = 12000    # full-page screenshot height limit (px)
 CLIP = 200                 # page-controlled url/title/dialog text is clipped to this
 LIST_LOCK_WAIT = 2.0       # Manager.list does not wait longer than this behind a running action
+DIALOG_GRACE = 3.0         # JS dialogs are auto-handled during an agent action and this long after it
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
@@ -96,6 +108,15 @@ _FOCUS_JS = r"""
 """
 
 
+def _listening(proxy: str) -> bool:
+    """Is something accepting connections on ``host:port``?"""
+    host, _, port = (proxy or "").rpartition(":")
+    try:
+        return launch.port_open(host or "127.0.0.1", int(port))
+    except ValueError:
+        return False
+
+
 def sessions_root() -> Path:
     return paths.data_dir() / "agent-browser"
 
@@ -119,8 +140,10 @@ def _check_name(name: str) -> str:
 
 
 class AgentSession:
-    def __init__(self, name: str, proxy: Optional[str], viewport: tuple[int, int] = DEFAULT_VIEWPORT,
+    def __init__(self, name: str, proxy: str, viewport: tuple[int, int] = DEFAULT_VIEWPORT,
                  profile: Optional[Path] = None) -> None:
+        if not proxy:
+            raise AgentBrowserError("The agent browser only runs through Blackwall's agent proxy listener.")
         self.name = name
         self.proxy = proxy
         self.viewport = viewport
@@ -134,35 +157,43 @@ class AgentSession:
         self.target: Optional[str] = None
         self.sid: Optional[str] = None
         self._recent: list[str] = []          # page targets, oldest -> newest attached/created
-        self._dialogs: list[dict] = []        # JS dialogs auto-handled since the last report
-        self._dlock = threading.Lock()
+        self._tlock = threading.Lock()        # guards _recent (watcher thread + action threads)
+        self._dialogs: list[dict] = []        # JS dialogs seen since the last report
+        self._dlock = threading.Lock()        # guards _dialogs and the action window below
+        self._acting_n = 0                    # agent actions in progress
+        self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
         try:
-            self._tag_all()
+            self._track_targets()
             self._attach_first()
         except Exception:
             self.b.close()
             raise
         threading.Thread(target=self._watch, daemon=True, name=f"agentbrowser-{name}").start()
 
-    # -- containment: tag every request of this browser ------------------------------
-    def _tag(self, sid: str) -> None:
-        """Make every request of this target carry the marker header: the proxy then keeps
-        it off loopback / Blackwall's UI and requires a strict scope (see addon.py)."""
-        for method, params in (("Network.enable", {}),
-                               ("Network.setBypassServiceWorker", {"bypass": True}),
-                               ("Network.setExtraHTTPHeaders", {"headers": {config.AGENT_HEADER: "1"}})):
-            try:
-                self.b.call(method, params, sid)
-            except cdp.CDPError:
-                if method == "Network.setExtraHTTPHeaders":
-                    raise
+    @contextlib.contextmanager
+    def _acting(self):
+        """Marks an agent action: JS dialogs that open now (or shortly after) are the agent's."""
+        with self._dlock:
+            self._acting_n += 1
+        try:
+            yield
+        finally:
+            with self._dlock:
+                self._acting_n -= 1
+                self._grace_until = time.monotonic() + DIALOG_GRACE
 
-    def _tag_all(self) -> None:
-        """Auto-attach to every new tab, frame and worker (paused until tagged)."""
-        self.b.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
+    def _agent_is_acting(self) -> bool:
+        with self._dlock:
+            return self._acting_n > 0 or time.monotonic() < self._grace_until
+
+    # -- tab tracking (containment is done by the proxy listener, not here) ----------
+    def _track_targets(self) -> None:
+        """Auto-attach (browser level, once) to new tabs so their JS dialogs and the newest-tab
+        order are seen. No Network domain, no per-target recursion: nobody reads those events."""
+        self.b.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
 
     def _watch(self) -> None:
-        """Tag auto-attached targets (new tabs, iframes, workers) and auto-handle JS dialogs."""
+        """Follow auto-attached tabs and handle JS dialogs."""
         mark = 0
         while self.b.alive():
             try:
@@ -181,23 +212,22 @@ class AgentSession:
             sid = params["sessionId"]
             info = params.get("targetInfo") or {}
             try:
-                try:
-                    self._tag(sid)
-                    self.b.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True,
-                                                         "flatten": True}, sid)
-                    if info.get("type") == "page":
-                        self.b.call("Page.enable", {}, sid)
-                        self._note_page(info.get("targetId", ""))
-                except cdp.CDPError:
-                    pass
-            finally:
-                if params.get("waitingForDebugger"):
-                    try:
-                        self.b.call("Runtime.runIfWaitingForDebugger", {}, sid)
-                    except cdp.CDPError:
-                        pass
+                if info.get("type") == "page":
+                    self.b.call("Page.enable", {}, sid)
+                    self._note_page(info.get("targetId", ""))
+                else:
+                    self.b.call("Target.detachFromTarget", {"sessionId": sid})   # workers/frames: nothing to read
+            except cdp.CDPError:
+                pass
         elif method == "Page.javascriptDialogOpening":
             kind = params.get("type", "alert")
+            rec = {"type": kind, "message": _clip(params.get("message", ""))}
+            if not self._agent_is_acting():
+                # The user triggered it (or it has nothing to do with the agent): theirs to answer.
+                with self._dlock:
+                    self._dialogs.append({**rec, "action": "left open for the user"})
+                    del self._dialogs[:-10]
+                return
             # alert/beforeunload are accepted (they only inform / allow leaving); confirm and
             # prompt are dismissed so a page cannot make the agent "agree" to something.
             accept = kind in ("alert", "beforeunload")
@@ -206,8 +236,7 @@ class AgentSession:
             except cdp.CDPError:
                 return    # already handled through another session of the same tab
             with self._dlock:
-                self._dialogs.append({"type": kind, "message": _clip(params.get("message", "")),
-                                      "action": "accepted" if accept else "dismissed"})
+                self._dialogs.append({**rec, "action": "accepted" if accept else "dismissed"})
                 del self._dialogs[:-10]
 
     def take_dialogs(self) -> list[dict]:
@@ -217,9 +246,10 @@ class AgentSession:
 
     def _note_page(self, target: str) -> None:
         if target:
-            if target in self._recent:
-                self._recent.remove(target)
-            self._recent.append(target)
+            with self._tlock:
+                if target in self._recent:
+                    self._recent.remove(target)
+                self._recent.append(target)
 
     # -- tabs ----------------------------------------------------------------------
     def _pages(self) -> list[dict]:
@@ -230,7 +260,6 @@ class AgentSession:
         self.sid = self.b.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         self.target = target
         self._note_page(target)
-        self._tag(self.sid)
         for domain in ("Page", "Runtime"):
             self.b.call(f"{domain}.enable", {}, self.sid)
         self._apply_viewport()
@@ -253,7 +282,8 @@ class AgentSession:
         pages = {t["targetId"] for t in self._pages()}
         if self.target not in pages:
             if pages:
-                newest = [t for t in self._recent if t in pages]
+                with self._tlock:
+                    newest = [t for t in self._recent if t in pages]
                 self._attach(newest[-1] if newest else sorted(pages)[-1])
             else:
                 self._attach(self.b.call("Target.createTarget", {"url": "about:blank"})["targetId"])
@@ -306,7 +336,7 @@ class AgentSession:
 
     # -- actions -------------------------------------------------------------------
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             sid = self._ensure_page()
             mark = self.b.mark()
             res = self.b.call("Page.navigate", {"url": url}, sid)
@@ -317,12 +347,12 @@ class AgentSession:
             return self.info()
 
     def evaluate(self, expression: str) -> Any:
-        with self.lock:
+        with self.lock, self._acting():
             return self._eval(expression)
 
     def click(self, selector: Optional[str] = None, text: Optional[str] = None,
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             sid = self._ensure_page()
             if selector or text:
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
@@ -342,7 +372,7 @@ class AgentSession:
 
     def type(self, text: str, selector: Optional[str] = None, clear: bool = False,
              submit: bool = False) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             sid = self._ensure_page()
             if selector:
                 if not self._eval(_FOCUS_JS % (json.dumps(selector), "true" if clear else "false")):
@@ -361,7 +391,7 @@ class AgentSession:
             return {"typed": len(text), **self.info()}
 
     def key(self, name: str) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             sid = self._ensure_page()
             spec = _KEYS.get(name.lower())
             if spec is None:
@@ -377,7 +407,7 @@ class AgentSession:
 
     def screenshot(self, width: Optional[int] = None, height: Optional[int] = None,
                    full_page: bool = False) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             sid = self._ensure_page()
             if width or height:
                 w = int(width or self.viewport[0])
@@ -395,7 +425,7 @@ class AgentSession:
             return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data))}
 
     def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT) -> dict:
-        with self.lock:
+        with self.lock, self._acting():
             expr = ("(document.querySelector(%s)||{}).innerText" % json.dumps(selector)
                     if selector else "document.body ? document.body.innerText : ''")
             value = self._eval(expr)
@@ -416,9 +446,14 @@ class Manager:
         self._sessions: dict[str, AgentSession] = {}
         self._lock = threading.Lock()
 
-    def open(self, name: str, url: Optional[str], proxy: Optional[str],
+    def open(self, name: str, url: Optional[str], proxy: str,
              viewport: Optional[tuple[int, int]] = None) -> dict:
         _check_name(name)
+        if not _listening(proxy):
+            raise AgentBrowserError(
+                f"The agent proxy listener {proxy} is not up: the agent browser refuses to run without it "
+                "(it is what blocks loopback and out-of-scope hosts). Start Blackwall normally "
+                "(AGENT_PROXY_PORT, default proxy port + 1).")
         if not browser.find_browser():
             raise browser.BrowserNotFound("No Chromium/Chrome found on the system (install chromium or google-chrome).")
         with self._lock:
@@ -466,21 +501,27 @@ class Manager:
 
     def close(self, name: str) -> bool:
         with self._lock:
-            s = self._sessions.pop(name, None)
+            return self._close_locked(name)
+
+    def _close_locked(self, name: str) -> bool:
+        s = self._sessions.pop(name, None)
         if s is None:
             return False
         s.close()
         return True
 
     def forget(self, name: str) -> dict:
-        """Close the session and delete its persistent profile (logins, cookies, history)."""
+        """Close the session and delete its persistent profile (logins, cookies, history).
+        Under the manager lock, so a concurrent ``open`` cannot start a browser on the profile
+        while it is being removed."""
         _check_name(name)
-        closed = self.close(name)
-        prof = sessions_root() / name
-        existed = prof.exists()
-        if existed:
-            shutil.rmtree(prof, ignore_errors=True)
-        return {"closed": closed, "profile_deleted": existed and not prof.exists()}
+        with self._lock:
+            closed = self._close_locked(name)
+            prof = sessions_root() / name
+            existed = prof.exists()
+            if existed:
+                shutil.rmtree(prof, ignore_errors=True)
+            return {"closed": closed, "profile_deleted": existed and not prof.exists()}
 
     def close_all(self) -> None:
         for name in list(self._sessions):

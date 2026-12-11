@@ -314,3 +314,20 @@ def test_mcp_probe_hosts_passes_the_allow_list_to_the_job(api, wire, monkeypatch
         assert not any(b"GET /secret" in q for q in wire.requests)
     finally:
         config.save(before)
+
+
+def test_refused_redirect_hop_keeps_the_hops_that_were_sent(api, wire, probe_scope):
+    wire.responses[b"GET / "] = _resp(b"", "302 Found", f"Location: http://127.0.0.1:{wire.port}/step2\r\n")
+    wire.responses[b"GET /step2"] = _resp(b"", "302 Found", f"Location: http://localhost:{wire.port}/out\r\n")
+    host = f"127.0.0.1:{wire.port}"
+    before = {f["id"] for f in _history(api)}
+    st = _probe(api, [host], schemes=["http"], follow_redirects=True)
+    row = st["rows"][0]
+    assert row["status"] is None and row["error"]            # the chain failed at the refused hop
+    assert not any(b"localhost" in q or b"/out" in q for q in wire.requests)
+    new = [f for f in _history(api) if f["id"] not in before]
+    by_path = {f["path"]: f for f in new}
+    assert by_path["/"]["status_code"] == 302 and by_path["/step2"]["status_code"] == 302   # sent hops kept
+    refused = [f for f in new if "localhost" in f["url"]]
+    assert len(refused) == 1 and refused[0]["status_code"] is None and refused[0]["error"]  # plus the refusal
+    assert len(new) == 3 and [f["path"] for f in new if "127.0.0.1" in f["url"]].count("/") == 1

@@ -68,7 +68,7 @@ class _App(BaseHTTPRequestHandler):
             return self._reply(200, json.dumps({"contact": cid, "owner": "x" * (len(cid) + 40)}))
         self._reply(404, "{}")
 
-    do_GET = do_POST = _handle
+    do_GET = do_POST = do_DELETE = do_PUT = do_PATCH = _handle
 
 
 @pytest.fixture
@@ -382,3 +382,59 @@ def test_judge_tiny_body_is_unknown():
     big = mk("x" * 300)
     assert authz.judge(big, mk("ok"), None, swapped=True)[0] == "unknown"
     assert authz.judge(big, mk("y" * 300 + "z"), None, swapped=True)[0] == "bypassed"
+
+
+def test_error_key_inside_a_real_object_is_not_an_error_body():
+    leaked = json.dumps({"id": 7, "name": "Carol Other", "mail": "carol@other.test", "plan": "gold",
+                         "detail": "VIP customer", "credit": 1200})
+    assert not authz.error_shaped(leaked)
+    mk = lambda t: active.Resp(200, t, [], 0.0, None)
+    orig = mk(json.dumps({"id": 1, "name": "Alice Example", "mail": "alice@example.test", "plan": "free",
+                          "detail": "regular", "credit": 3}))
+    v, why = authz.judge(orig, mk(leaked), None, swapped=True)
+    assert v == "bypassed", why
+    # small / error-dominated bodies are still errors
+    assert authz.error_shaped('{"error": "boom"}') and authz.error_shaped('{"detail": "Not found", "code": 404}')
+    assert authz.error_shaped(json.dumps({"a": 1, "b": 2, "c": 3, "d": 4, "error": "x" * 400}))
+
+
+def test_leaked_list_endpoint_with_fewer_rows_is_a_bypass():
+    mk = lambda t: active.Resp(200, t, [], 0.0, None)
+    rows = lambda n, who: json.dumps([{"id": i, "name": f"{who} {i}", "mail": f"{who}{i}@x.test"} for i in range(n)])
+    v, why = authz.judge(mk(rows(20, "alice")), mk(rows(5, "carol")), None, swapped=True)
+    assert v == "bypassed", why
+    # the size rule still protects against non-list / differently shaped replies
+    assert authz.judge(mk(rows(20, "alice")), mk('{"error": "not found", "code": 404, "hint": "' + "x" * 50 + '"}'),
+                       None, swapped=True)[0] == "unknown"
+    other = json.dumps([{"foo": "bar"}])
+    assert authz.judge(mk(rows(20, "alice")), mk(other + " " * 30), None, swapped=True)[0] == "unknown"
+    assert authz.judge(mk(rows(20, "alice")), mk("[]"), None, swapped=True)[0] == "unknown"
+
+
+def test_baseline_is_not_sent_for_state_changing_methods(api, scan_scope, app_server):
+    f = _flow(app_server, "sessA", "/leaky/100", method="DELETE")
+    b = _flow(app_server, "sessB", "/leaky/200")
+    job = _swap_job(api, f, low_from_flow_id=b)
+    row = job["rows"][0]
+    assert "low_baseline" not in row and "DELETE" in row["low_baseline_skipped"]
+    # nothing went out with the low session and the ORIGINAL id; the swapped low replay did
+    sent = [(s["path"], s["headers"].get("Cookie")) for s in _App.seen]
+    assert ("/leaky/100", "s=sessB") not in sent and ("/leaky/200", "s=sessB") in sent
+    # opt-in sends it
+    _App.seen.clear()
+    job = _swap_job(api, f, low_from_flow_id=b, baseline_unsafe_methods=True)
+    assert ("/leaky/100", "s=sessB") in [(s["path"], s["headers"].get("Cookie")) for s in _App.seen]
+    assert job["rows"][0]["low_baseline"]["verdict"] == "bypassed"
+
+
+def test_get_baseline_is_judged_and_reported(api, scan_scope, app_server):
+    f = _flow(app_server, "sessA", "/leaky/100")
+    b = _flow(app_server, "sessB", "/leaky/200")
+    job = _swap_job(api, f, low_from_flow_id=b)
+    row = job["rows"][0]
+    assert row["low_baseline"]["verdict"] == "bypassed" and "same status and content" in row["low_baseline"]["reason"]
+    assert "authz-bypass" in [x["type"] for x in job["found"]]
+    # a non-bypassing baseline raises nothing
+    f = _flow(app_server, "sessA", "/own/100")
+    job = _swap_job(api, f, low_from_flow_id=b)
+    assert job["rows"][0]["low_baseline"]["verdict"] == "enforced" and job["found"] == []

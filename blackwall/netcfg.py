@@ -66,16 +66,24 @@ def host_pattern(h: str) -> str:
     return r"^(.+\.)?" + re.escape(h) + r"(:\d+)?$"
 
 
-def mitm_options(settings: dict) -> dict:
-    """mitmproxy option values for these settings."""
+def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
+    """mitmproxy option values for these settings. ``agent_port`` adds the agent browser's own
+    listener (same upstream), which the addon recognises by its port and contains."""
     main = f"upstream:{settings['upstream']}" if settings["upstream"] else "regular"
     modes = [main]
+    if agent_port:
+        modes.append(f"upstream:{settings['upstream']}@{agent_port}" if settings["upstream"]
+                     else f"regular@{agent_port}")
     for r in settings["reverse"]:
         m = _REVERSE.match(r)
         if m:
             modes.append(f"reverse:{m.group(1)}://{m.group(2)}@{m.group(3)}")
     return {
         "mode": modes,
+        # Never dial the target before the addon has judged the request: the default ("eager")
+        # connects at CONNECT/TLS time, i.e. even a blocked out-of-scope or loopback host would
+        # get a TCP connection and a TLS ClientHello.
+        "connection_strategy": "lazy",
         "upstream_auth": settings["upstream_auth"] or None,
         "client_certs": os.path.expanduser(settings["client_cert"]) if settings["client_cert"] else None,
         "ignore_hosts": [host_pattern(h) for h in settings["passthrough"]],

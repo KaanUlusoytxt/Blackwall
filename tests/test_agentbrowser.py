@@ -80,6 +80,9 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
     monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: True)
+    monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
+    monkeypatch.setenv("PROXY_PORT", "8080")
     from blackwall import config
     before = dict(config.load())
     config.save(dict(before, scope_enabled=True, allowed_hosts=["target.test"]))
@@ -92,7 +95,7 @@ def test_open_is_headed_persistent_and_proxied(api, fake, tmp_path):
     r = api.post("/api/agent-browser/open", json={"name": "A", "url": "http://target.test/"})
     assert r.status_code == 200, r.text
     fb = fake.instances[0]
-    assert fb.proxy == "127.0.0.1:8080" and fb.kw["headless"] is False
+    assert fb.proxy == "127.0.0.1:8081" and fb.kw["headless"] is False
     assert fb.kw["profile_dir"] == str(tmp_path / "ab" / "A")
     # the 1400x900 viewport is set via CDP (window resize does not work on Wayland)
     m = [p for n, p in fb.calls if n == "Emulation.setDeviceMetricsOverride"][0]
@@ -235,6 +238,9 @@ def test_cdp_headed_args(monkeypatch, tmp_path):
 def test_real_browser_roundtrip(api, tmp_path, monkeypatch, wire):
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
     monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: True)
+    monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
+    monkeypatch.setenv("PROXY_PORT", "8080")
     wire.responses[b"GET /p"] = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
                                  b"<title>wire</title><input id=q><button onclick=\"document.title=document.getElementById('q').value\">go</button>")
     try:

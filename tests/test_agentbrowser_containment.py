@@ -98,13 +98,20 @@ def test_mcp_browser_tools_refuse_with_empty_allow_list(mcp, monkeypatch):
     calls = [lambda: mcp_server.browser_open("A", "http://a.test/"), lambda: mcp_server.browser_nav("http://a.test/"),
              lambda: mcp_server.browser_eval("1"), lambda: mcp_server.browser_click(selector="a"),
              lambda: mcp_server.browser_type("x"), lambda: mcp_server.browser_key("Enter"),
-             lambda: mcp_server.browser_text(), lambda: mcp_server.browser_list(),
-             lambda: mcp_server.browser_close(), lambda: mcp_server.browser_forget(),
-             lambda: mcp_server.browser_screenshot()]
+             lambda: mcp_server.browser_text(), lambda: mcp_server.browser_screenshot()]
     for c in calls:
         with pytest.raises(ValueError, match="BLACKWALL_ALLOWED_HOSTS"):
             c()
     assert mcp.calls == []   # nothing reached the API
+
+
+def test_mcp_housekeeping_works_without_an_allow_list(mcp, monkeypatch):
+    """list / close / forget send nothing to a target: they must still work to clean up (N3)."""
+    monkeypatch.delenv("BLACKWALL_ALLOWED_HOSTS", raising=False)
+    mcp_server.browser_list()
+    mcp_server.browser_close("A")
+    mcp_server.browser_forget("A")
+    assert [c[0] for c in mcp.calls] == ["/api/agent-browser", "/api/agent-browser/close", "/api/agent-browser/forget"]
 
 
 def test_mcp_open_and_nav_check_the_allow_list(mcp, monkeypatch):
@@ -123,15 +130,24 @@ def test_mcp_open_and_nav_check_the_allow_list(mcp, monkeypatch):
     assert mcp.calls[-1][0] == "/api/agent-browser/forget"
 
 
-# -- proxy layer (the addon) -----------------------------------------------------------------
-def _run_request(host: str, tagged: bool, cfg: dict):
+# -- proxy layer (the addon): classification by LISTENER ------------------------------------------
+AGENT_PORT = 18081
+
+
+def _run_request(host: str, agent: bool, cfg: dict, *, how: str = "mode", extra_headers=None):
+    from mitmproxy.proxy.mode_specs import ProxyMode
     from mitmproxy.test import tflow
     from blackwall import addon
     flow = tflow.tflow()
     flow.request.host = host
     flow.request.headers["Host"] = host
-    if tagged:
-        flow.request.headers[config.AGENT_HEADER] = "1"
+    for k, v in (extra_headers or {}).items():
+        flow.request.headers[k] = v
+    port = AGENT_PORT if agent else 8080
+    if how == "mode":
+        flow.client_conn.proxy_mode = ProxyMode.parse("regular" if not agent else f"regular@{port}")
+    else:
+        flow.client_conn.sockname = ("127.0.0.1", port)
     before = dict(config.load())
     config.save(cfg)
     try:
@@ -143,53 +159,137 @@ def _run_request(host: str, tagged: bool, cfg: dict):
     return flow
 
 
-def test_addon_blocks_tagged_requests_and_strips_the_marker():
+@pytest.fixture
+def agent_port_env(monkeypatch):
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(AGENT_PORT))
+
+
+@pytest.mark.parametrize("how", ["mode", "sockname"])
+def test_addon_contains_flows_of_the_agent_listener(agent_port_env, how):
     on = _cfg(scope_enabled=True, allowed_hosts=["target.test", "127.0.0.1"])
-    # loopback is blocked even when it is "in scope"
-    f = _run_request("127.0.0.1", True, on)
+    # loopback is blocked even when it is "in scope"; a BLOCKED row is stored (blackwall_blocked)
+    f = _run_request("127.0.0.1", True, on, how=how)
     assert f.response.status_code == 403 and f.metadata["blackwall_blocked"] and "loopback" in f.response.text
-    assert config.AGENT_HEADER not in f.request.headers
-    # strict scope: off / empty -> blocked; in scope -> goes out (no synthetic response)
-    assert _run_request("target.test", True, _cfg(scope_enabled=False)).response.status_code == 403
-    assert _run_request("target.test", True, _cfg(scope_enabled=True, allowed_hosts=[])).response.status_code == 403
-    assert _run_request("other.test", True, on).response.status_code == 403
-    ok = _run_request("target.test", True, on)
-    assert ok.response is None and config.AGENT_HEADER not in ok.request.headers
-    # untagged traffic (the user's normal browser, tools) keeps the old semantics
-    assert _run_request("anything.test", False, _cfg(scope_enabled=False)).response is None
-    assert _run_request("127.0.0.1", False, on).response is None
+    # strict scope: off / empty -> blocked; out of scope -> blocked; in scope -> goes out
+    assert _run_request("target.test", True, _cfg(scope_enabled=False), how=how).response.status_code == 403
+    assert _run_request("target.test", True, _cfg(scope_enabled=True, allowed_hosts=[]), how=how).response.status_code == 403
+    assert _run_request("other.test", True, on, how=how).response.status_code == 403
+    assert "scope" in _run_request("other.test", True, on, how=how).response.text
+    assert _run_request("target.test", True, on, how=how).response is None
+    # the regular listener keeps the old semantics (the user's browser, tools)
+    assert _run_request("anything.test", False, _cfg(scope_enabled=False), how=how).response is None
+    assert _run_request("127.0.0.1", False, on, how=how).response is None
 
 
-# -- tagging in the session -------------------------------------------------------------------
-def test_every_page_and_new_target_is_tagged(api, fake):   # noqa: F811
-    api.post("/api/agent-browser/open", json={"name": "A"})
+def test_addon_ui_hosts_blocked_for_the_agent_listener(agent_port_env, monkeypatch):
+    monkeypatch.setenv("BLACKWALL_UI_HOSTS", "bw.lan")
+    on = _cfg(scope_enabled=True, allowed_hosts=["bw.lan"])
+    assert _run_request("bw.lan", True, on).response.status_code == 403
+    assert _run_request("bw.lan", False, on).response is None
+
+
+def test_without_a_configured_agent_port_nothing_is_agent_traffic(monkeypatch):
+    monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
+    assert _run_request("127.0.0.1", True, _cfg(scope_enabled=False)).response is None
+
+
+def test_no_marker_header_is_involved():
+    """The old header scheme is gone: nothing in the code path adds or reads one."""
+    import inspect
+    from blackwall import addon
+    assert not hasattr(config, "AGENT_HEADER") and not hasattr(addon, "AGENT_HEADER")
+    assert "setExtraHTTPHeaders" not in inspect.getsource(agentbrowser)
+    # and a request that happens to carry a header of that name on the regular listener is not "agent"
+    f = _run_request("127.0.0.1", False, _cfg(scope_enabled=False), extra_headers={"x-blackwall-agent": "1"})
+    assert f.response is None
+
+
+def test_agent_port_config(monkeypatch):
+    monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
+    assert config.agent_proxy_port(9090) == 9091 and config.agent_listener_port() is None
+    monkeypatch.setenv("AGENT_PROXY_PORT", "9500")
+    assert config.agent_proxy_port(9090) == 9500 and config.agent_listener_port() == 9500
+    monkeypatch.setenv("AGENT_PROXY_PORT", "junk")
+    assert config.agent_proxy_port(9090) == 9091
+
+
+def test_network_modes_include_the_agent_listener():
+    from blackwall import netcfg
+    base = netcfg.normalize_settings({})
+    assert netcfg.mitm_options(base)["mode"] == ["regular"]
+    assert netcfg.mitm_options(base)["connection_strategy"] == "lazy"
+    assert netcfg.mitm_options(base, 8081)["mode"] == ["regular", "regular@8081"]
+    up = netcfg.normalize_settings({"upstream": "http://10.0.0.1:3128", "reverse": ["https://a.test@9001"]})
+    assert netcfg.mitm_options(up, 8081)["mode"] == [
+        "upstream:http://10.0.0.1:3128", "upstream:http://10.0.0.1:3128@8081", "reverse:https://a.test@9001"]
+
+
+def test_start_proxy_command_has_both_listeners(monkeypatch):
+    from blackwall import launch
+    seen = {}
+    monkeypatch.setattr(launch.subprocess, "Popen", lambda cmd, **k: seen.update(cmd=cmd, env=k["env"]))
+    launch.start_proxy(9090, "127.0.0.1")
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("--listen-port") + 1] == "9090"
+    modes = [cmd[i + 1] for i, c in enumerate(cmd) if c == "--mode"]
+    assert modes == ["regular", "regular@9091"] and seen["env"]["AGENT_PROXY_PORT"] == "9091"
+    assert "connection_strategy=lazy" in cmd
+    with pytest.raises(ValueError):
+        launch.start_proxy(9090, "127.0.0.1", agent_port=9090)
+
+
+# -- the session: no header, no Network domain, listener required -----------------------------------
+def test_session_uses_the_agent_listener_and_sets_no_headers(api, fake):   # noqa: F811
+    assert api.post("/api/agent-browser/open", json={"name": "A"}).status_code == 200
     fb = fake.instances[0]
-    hdr = {"headers": {config.AGENT_HEADER: "1"}}
-    assert ("Network.setExtraHTTPHeaders", hdr) in fb.calls
-    assert any(m == "Target.setAutoAttach" and p["waitForDebuggerOnStart"] for m, p in fb.calls)
+    assert fb.proxy == "127.0.0.1:8081"
+    assert not any(m.startswith("Network.") for m in fb.names())
+    # auto-attach is set once, at the browser level, without pausing targets
+    assert [p for m, p in fb.calls if m == "Target.setAutoAttach"] == [
+        {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True}]
     s = agentbrowser.manager.get("A")
     fb.calls.clear()
-    s._on_event({"method": "Target.attachedToTarget", "params": {
-        "sessionId": "CH", "waitingForDebugger": True, "targetInfo": {"type": "iframe", "targetId": "F1"}}})
-    names = fb.names()
-    assert "Network.setExtraHTTPHeaders" in names and names[-1] == "Runtime.runIfWaitingForDebugger"
-    # a new tab opened by the page/user is tagged and becomes the newest tab
-    fb.calls.clear()
+    # a new tab opened by the page/user is followed (newest tab) and its dialogs are watched
     s._on_event({"method": "Target.attachedToTarget", "params": {
         "sessionId": "CH2", "waitingForDebugger": False, "targetInfo": {"type": "page", "targetId": "T7"}}})
-    assert ("Network.setExtraHTTPHeaders", hdr) in fb.calls and s._recent[-1] == "T7"
+    assert ("Page.enable", {}) in fb.calls and s._recent[-1] == "T7"
+    # workers / frames are not kept attached (nobody reads them) and are never resumed or tagged
+    fb.calls.clear()
+    s._on_event({"method": "Target.attachedToTarget", "params": {
+        "sessionId": "W1", "waitingForDebugger": False, "targetInfo": {"type": "worker", "targetId": "W"}}})
+    assert fb.names() == ["Target.detachFromTarget"]
+    assert not any(m.startswith("Network.") for m in fb.names())
 
 
-def test_tagging_failure_is_fatal(api, fake, monkeypatch):   # noqa: F811
-    orig = FakeBrowser.call
+def test_agent_browser_refuses_without_the_agent_listener(api, fake, monkeypatch):   # noqa: F811
+    monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: False)
+    with pytest.raises(agentbrowser.AgentBrowserError, match="agent proxy listener"):
+        agentbrowser.manager.open("A", None, "127.0.0.1:8081")
+    assert fake.instances == []
+    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: False)
+    r = api.post("/api/agent-browser/open", json={"name": "A"})
+    assert r.status_code == 409 and "agent proxy listener" in r.json()["detail"]
+    with pytest.raises(agentbrowser.AgentBrowserError):
+        agentbrowser.AgentSession("Z", "")
 
-    def call(self, method, params=None, session=None, timeout=None):
-        if method == "Network.setExtraHTTPHeaders":
-            raise cdp.CDPError("nope")
-        return orig(self, method, params, session, timeout)
-    monkeypatch.setattr(FakeBrowser, "call", call)
-    assert api.post("/api/agent-browser/open", json={"name": "A"}).status_code in (409, 502)
-    assert fake.instances[-1].open is False   # the half-started browser is closed
+
+def test_chromium_does_not_bypass_the_proxy_for_loopback(monkeypatch, tmp_path):
+    import subprocess
+    seen = {}
+
+    class P:
+        returncode = None
+        def poll(self): return None
+        def wait(self, timeout=None): ...
+        def kill(self): ...
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **k: seen.setdefault("args", args) and P())
+    monkeypatch.setattr(cdp.Browser, "call", lambda self, *a, **k: {})
+    monkeypatch.setattr(cdp.Browser, "_reader", lambda self: None)
+    cdp.Browser("127.0.0.1:8081", binary="/x", profile_dir=str(tmp_path / "p"), headless=False, isolate_services=False).close()
+    a = seen["args"]
+    assert "--proxy-server=127.0.0.1:8081" in a
+    bypass = [x for x in a if x.startswith("--proxy-bypass-list=")][0]
+    assert "<-loopback>" in bypass       # loopback is NOT bypassed: it reaches the listener and is blocked
 
 
 # -- S1: event marks survive trimming ------------------------------------------------------------
@@ -252,12 +352,18 @@ def test_agent_session_pins_the_ca(api, fake, monkeypatch):   # noqa: F811
 
 
 # -- S2: JS dialogs ------------------------------------------------------------------------------
+def _dialog(s, kind, msg, sid=None):
+    s._on_event({"method": "Page.javascriptDialogOpening", "sessionId": sid or s.sid,
+                 "params": {"type": kind, "message": msg}})
+
+
 def test_js_dialogs_are_handled_and_reported(api, fake):   # noqa: F811
     api.post("/api/agent-browser/open", json={"name": "A"})
     fb = fake.instances[0]
     s = agentbrowser.manager.get("A")
-    for kind, msg in (("alert", "hi"), ("confirm", "Delete everything?"), ("beforeunload", "x" * 500)):
-        s._on_event({"method": "Page.javascriptDialogOpening", "sessionId": s.sid, "params": {"type": kind, "message": msg}})
+    with s._acting():       # a dialog that opens during an agent action is the agent's
+        for kind, msg in (("alert", "hi"), ("confirm", "Delete everything?"), ("beforeunload", "x" * 500)):
+            _dialog(s, kind, msg)
     handled = [p["accept"] for m, p in fb.calls if m == "Page.handleJavaScriptDialog"]
     assert handled == [True, False, True]      # confirm is dismissed, never "agreed" to
     r = api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://target.test/"}).json()
@@ -266,8 +372,30 @@ def test_js_dialogs_are_handled_and_reported(api, fake):   # noqa: F811
     # reported once
     assert "dialogs" not in api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://target.test/"}).json()
     # eval reports them too
-    s._on_event({"method": "Page.javascriptDialogOpening", "sessionId": s.sid, "params": {"type": "alert", "message": "m"}})
+    with s._acting():
+        _dialog(s, "alert", "m")
     assert api.post("/api/agent-browser/eval", json={"name": "A", "expression": "1"}).json()["dialogs"][0]["message"] == "m"
+
+
+def test_dialog_of_the_user_is_left_to_the_user(api, fake, monkeypatch):   # noqa: F811
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    s = agentbrowser.manager.get("A")
+    s._grace_until = 0.0
+    fb.calls.clear()
+    _dialog(s, "confirm", "Really log out?")     # no agent action running, grace window over
+    assert not any(m == "Page.handleJavaScriptDialog" for m, _ in fb.calls)
+    d = s.take_dialogs()
+    assert len(d) == 1 and d[0]["type"] == "confirm" and "user" in d[0]["action"]
+    # right after an action it is still treated as the agent's (the action may have caused it)
+    s.evaluate("1")
+    _dialog(s, "confirm", "from the click")
+    assert [p["accept"] for m, p in fb.calls if m == "Page.handleJavaScriptDialog"] == [False]
+    monkeypatch.setattr(agentbrowser, "DIALOG_GRACE", 0.0)
+    s.evaluate("1")
+    fb.calls.clear()
+    _dialog(s, "alert", "later")
+    assert not any(m == "Page.handleJavaScriptDialog" for m, _ in fb.calls)
 
 
 def test_dialog_handled_twice_is_reported_once(api, fake, monkeypatch):   # noqa: F811
@@ -280,8 +408,53 @@ def test_dialog_handled_twice_is_reported_once(api, fake, monkeypatch):   # noqa
             raise cdp.CDPError("No dialog is showing")
         return orig(self, method, params, session, timeout)
     monkeypatch.setattr(FakeBrowser, "call", call)
-    s._on_event({"method": "Page.javascriptDialogOpening", "sessionId": "x", "params": {"type": "alert", "message": "m"}})
+    with s._acting():
+        _dialog(s, "alert", "m", "x")
     assert s.take_dialogs() == []
+
+
+def test_recent_and_forget_are_thread_safe(api, fake, tmp_path):   # noqa: F811
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    s = agentbrowser.manager.get("A")
+    assert hasattr(s, "_tlock")
+    errs = []
+
+    def churn(i):
+        try:
+            for n in range(300):
+                s._note_page(f"T{i}-{n % 5}")
+                with s._tlock:
+                    list(s._recent)
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+    ts = [threading.Thread(target=churn, args=(i,)) for i in range(4)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert errs == []
+    # forget holds the manager lock: a concurrent open() waits for it instead of racing the rmtree
+    prof = tmp_path / "ab" / "A"
+    prof.mkdir(parents=True, exist_ok=True)
+    order = []
+    orig = agentbrowser.shutil.rmtree
+
+    def slow_rmtree(*a, **k):
+        order.append("rm-start")
+        import time as _t
+        _t.sleep(0.3)
+        orig(*a, **k)
+        order.append("rm-end")
+    agentbrowser.shutil.rmtree = slow_rmtree
+    try:
+        t = threading.Thread(target=lambda: agentbrowser.manager.forget("A"))
+        t.start()
+        import time as _t
+        _t.sleep(0.1)
+        agentbrowser.manager.open("B", None, "127.0.0.1:8081")
+        order.append("open-done")
+        t.join()
+    finally:
+        agentbrowser.shutil.rmtree = orig
+    assert order == ["rm-start", "rm-end", "open-done"]
 
 
 # -- N1/N4/N5/N6/N7 -------------------------------------------------------------------------------
@@ -378,40 +551,162 @@ def test_browser_log_rotates(tmp_path):
     assert not log.exists() and (tmp_path / "browser.log.1").stat().st_size == 2000
 
 
-# -- the real thing: Chromium + the real proxy + the addon ------------------------------------------
-@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
-def test_real_proxy_blocks_everything_the_agent_page_loads(proxy, wire, tmp_path, monkeypatch):
-    """Navigation, fetch() from the page and iframes all carry the marker, so the proxy refuses
-    loopback even though the host is "in scope"; an untagged browser still reaches it."""
+# -- the real thing: Chromium + a real proxy with the agent listener + the addon ----------------------
+def _wait_until(pred, timeout=20.0):
     import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_real_agent_listener_end_to_end(wire, tmp_path, tmp_path_factory, monkeypatch):
+    """Headless Chromium through a real mitmdump (normal + agent listener) whose upstream is the
+    wire server (so in-scope fake hosts need no DNS). Navigation, fetch, iframe and a worker to
+    loopback never leave; in-scope hosts do; a simple cross-origin GET is NOT preflighted; and
+    no marker header exists anywhere on the wire."""
+    import socket
+    import subprocess  # noqa: F401
+    import time
+    from conftest import _free_port, start_mitm
     from blackwall import db
-    wire.responses[b"GET /p"] = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>wire</title>ok")
+    port, agent_port = _free_port(), _free_port()
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
+    W = wire.port
+    page = ("<title>agent</title><script>"
+            "fetch('http://other.test/simple').catch(()=>{});"
+            "fetch('http://other.test/custom',{headers:{'X-Custom':'1'}}).catch(()=>{});"
+            f"fetch('http://127.0.0.1:{W}/secret').catch(()=>{{}});"
+            f"new Worker(URL.createObjectURL(new Blob([\"fetch('http://127.0.0.1:{W}/worker').catch(()=>{{}})\"])));"
+            f"</script><iframe src='http://127.0.0.1:{W}/frame'></iframe><iframe src='http://target.test/inner'></iframe>")
+    hdr = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: %d\r\n\r\n"
+    wire.responses[b"GET http://target.test/p "] = hdr % len(page.encode()) + page.encode()
+    wire.responses[b"OPTIONS http://other.test/custom"] = (
+        b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: x-custom\r\n"
+        b"Connection: close\r\n\r\n")
     before = dict(config.load())
-    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1", "target.test", "other.test"],
+                     excluded_hosts=[], network=dict(before["network"], upstream=f"http://127.0.0.1:{W}")))
+    proc = start_mitm(tmp_path_factory.mktemp("mitm2"), port, agent_port)
     real = cdp.Browser
     monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True}))
     try:
-        with real(f"127.0.0.1:{proxy}") as ctl:        # control: an untagged browser gets through
+        def ready(p):    # the addon applies the upstream (and keeps both listeners) within ~1 s
+            try:
+                with socket.create_connection(("127.0.0.1", p), timeout=2) as c:
+                    c.sendall(b"GET http://target.test/ready HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n")
+                    c.settimeout(3)
+                    return c.recv(100).startswith(b"HTTP/1.1 200")
+            except OSError:
+                return False
+        assert _wait_until(lambda: ready(agent_port)) and _wait_until(lambda: ready(port))
+        # control: the normal listener lets loopback through (in scope)
+        wire.requests.clear()
+        with real(f"127.0.0.1:{port}") as ctl:
             sid = ctl.new_page()
             mark = ctl.mark()
-            ctl.call("Page.navigate", {"url": wire.origin + "/p"}, sid)
+            ctl.call("Page.navigate", {"url": f"http://127.0.0.1:{W}/control"}, sid)
             assert ctl.wait_event("Page.loadEventFired", sid, mark, 20)
-        assert any(r.startswith(b"GET /p") for r in wire.requests)
+        assert any(b"/control" in r.split(b"\r\n", 1)[0] for r in wire.requests)
         wire.requests.clear()
-        s = agentbrowser.AgentSession("R", f"127.0.0.1:{proxy}", profile=tmp_path / "prof")
+
+        s = agentbrowser.AgentSession("R", f"127.0.0.1:{agent_port}", profile=tmp_path / "prof")
         try:
-            s.nav(wire.origin + "/p")
-            s.evaluate(f"fetch({wire.origin!r} + '/secret', {{mode: 'no-cors'}}).then(() => 'sent', () => 'failed')")
-            s.evaluate(f"(() => {{ var f = document.createElement('iframe'); f.src = {wire.origin!r} + '/frame'; document.body.append(f); return 1 }})()")
+            s.nav(f"http://127.0.0.1:{W}/nav")                     # top-level navigation to loopback
+            s.nav("http://target.test/p")
+            time.sleep(2.0)
+            assert _wait_until(lambda: any(b"/inner" in r for r in wire.requests), 5)
+        finally:
+            s.close()
+        lines = [r.split(b"\r\n", 1)[0].decode("latin1") for r in wire.requests]
+        assert not any(f"127.0.0.1:{W}" in ln for ln in lines), f"loopback reached the target: {lines}"
+        assert any(ln.startswith("GET http://other.test/simple ") for ln in lines)
+        assert not any(ln.startswith("OPTIONS http://other.test/simple") for ln in lines), "simple GET was preflighted"
+        pre = [r for r in wire.requests if r.startswith(b"OPTIONS http://other.test/custom")]
+        assert pre and b"access-control-request-headers: x-custom" in pre[0].lower()   # only the page's own header
+        assert not any(b"x-blackwall" in r.lower() for r in wire.requests), "a marker header reached the target"
+        conn = db.connect()
+        try:
+            rows = conn.execute("SELECT path, error FROM flows WHERE source='blocked' AND host='127.0.0.1'").fetchall()
+        finally:
+            conn.close()
+        assert any(r[0] == "/nav" for r in rows) and all(config.BLOCKED_REASON in (r[1] or "") for r in rows)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        config.save(before)
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_real_agent_listener_blocks_everything_without_scope(wire, tmp_path, tmp_path_factory, monkeypatch):
+    """No scope defined: the agent listener lets nothing out, not even a fake in-scope-looking host."""
+    from conftest import _free_port, start_mitm
+    port, agent_port = _free_port(), _free_port()
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=False, network=dict(before["network"], upstream=f"http://127.0.0.1:{wire.port}")))
+    proc = start_mitm(tmp_path_factory.mktemp("mitm3"), port, agent_port)
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True}))
+    try:
+        import time
+        time.sleep(2.5)    # let the addon apply the network settings
+        s = agentbrowser.AgentSession("N", f"127.0.0.1:{agent_port}", profile=tmp_path / "prof")
+        try:
+            s.nav("http://target.test/p")
+            s.evaluate("fetch('http://other.test/x').then(() => 1, () => 0)")
+        finally:
+            s.close()
+        assert wire.requests == [], [r[:60] for r in wire.requests]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        config.save(before)
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_blocked_https_target_gets_no_connection_at_all(tmp_path, tmp_path_factory, monkeypatch):
+    """mitmproxy's default (eager) connection strategy dials the target at CONNECT time, before
+    the addon can refuse the request: a blocked host would still receive a TLS ClientHello."""
+    import socket
+    import threading
+    import time
+    from conftest import _free_port, start_mitm
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    hits = []
+
+    def accept():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            hits.append(c.recv(50))
+            c.close()
+    threading.Thread(target=accept, daemon=True).start()
+    port, agent_port = _free_port(), _free_port()
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"], excluded_hosts=[]))
+    proc = start_mitm(tmp_path_factory.mktemp("mitm4"), port, agent_port)
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True}))
+    try:
+        time.sleep(1.5)
+        s = agentbrowser.AgentSession("H", f"127.0.0.1:{agent_port}", profile=tmp_path / "prof")
+        try:
+            s.nav(f"https://127.0.0.1:{srv.getsockname()[1]}/x")
             time.sleep(1.0)
         finally:
             s.close()
-        assert wire.requests == [], "nothing may reach loopback from the agent browser"
-        conn = db.connect()
-        try:
-            blocked = conn.execute("SELECT COUNT(*) FROM flows WHERE path LIKE '/secret%' OR path LIKE '/frame%' OR path='/p'").fetchone()[0]
-        finally:
-            conn.close()
-        assert blocked >= 2
+        assert hits == []
     finally:
+        srv.close()
+        proc.terminate()
+        proc.wait(timeout=10)
         config.save(before)

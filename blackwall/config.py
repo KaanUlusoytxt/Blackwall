@@ -188,8 +188,20 @@ def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
     return bool(h) and host_in_scope(h, data)
 
 
-# Marker header the agent browser puts on every request (see addon.py); the proxy strips it.
-AGENT_HEADER = "x-blackwall-agent"
+def agent_listener_port() -> int | None:
+    """AGENT_PROXY_PORT when set and valid (the proxy process gets it from ``launch``)."""
+    raw = os.environ.get("AGENT_PROXY_PORT", "").strip()
+    return int(raw) if raw.isdigit() and 1 <= int(raw) <= 65535 else None
+
+
+def agent_proxy_port(proxy_port: int | None = None) -> int:
+    """Port of the proxy listener reserved for the agent browser (env AGENT_PROXY_PORT, default
+    proxy port + 1). The addon treats every flow that arrives on it as agent traffic."""
+    port = agent_listener_port()
+    if port:
+        return port
+    base = proxy_port if proxy_port is not None else int(os.environ.get("PROXY_PORT", "8080") or 8080)
+    return base + 1
 
 
 def is_loopback_host(host: str) -> bool:
@@ -216,7 +228,8 @@ def ui_hosts() -> list[str]:
 def agent_block_reason(host: str, data: dict | None = None) -> str | None:
     """Why a request made by the agent browser must not leave: loopback / Blackwall's own UI
     are never reachable from it, and it needs a STRICT scope (nothing in scope when scope is
-    off or empty). None = allowed."""
+    off or empty), so out-of-scope third parties (captcha, SSO, CDNs) are blocked as well.
+    None = allowed."""
     h = bare_host(host)
     if is_loopback_host(h) or h in ui_hosts():
         return "agent browser may not reach loopback or Blackwall's own UI"

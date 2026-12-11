@@ -100,7 +100,7 @@ def run(args: argparse.Namespace) -> int:
     import webview
 
     web_host = launch.connect_host(args.listen_host)
-    proxy = launch.start_proxy(args.proxy_port, args.listen_host)
+    proxy = launch.start_proxy(args.proxy_port, args.listen_host, args.agent_proxy_port)
     web = launch.WebServer(args.listen_host, args.web_port)
     web.start()
 

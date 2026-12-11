@@ -32,10 +32,9 @@ DROPPED_REASON = "DROPPED (intercept)"
 # stored under their tool's name; the header is removed before the request goes out.
 SOURCE_HEADER = "x-blackwall-source"
 TOOL_SOURCES = {"crawler-js", "dom-scan"}
-# Every request of the agent browser (the AI-driven window) carries this header, added by
-# CDP on every tab/frame/worker. It is stripped here and such requests are contained: never
-# loopback or Blackwall's own UI, and only hosts of a defined scope (fail closed).
-AGENT_HEADER = config.AGENT_HEADER
+# The agent browser (the AI-driven window) has its own proxy listener (AGENT_PROXY_PORT). Every
+# flow that arrives on it is contained: never loopback or Blackwall's own UI, and only hosts of
+# a defined strict scope (fail closed). No header is involved, so nothing can be missed.
 
 
 class BlackwallAddon:
@@ -59,10 +58,22 @@ class BlackwallAddon:
             ctx.log.warn(f"Blackwall: intercept cleanup failed: {exc}")
 
     # -- HTTP ---------------------------------------------------------------
+    @staticmethod
+    def is_agent_flow(flow: http.HTTPFlow) -> bool:
+        """Did the request come in on the agent browser's listener? (mode spec or local port)"""
+        port = config.agent_listener_port()
+        if port is None:
+            return False
+        conn = flow.client_conn
+        if getattr(getattr(conn, "proxy_mode", None), "custom_listen_port", None) == port:
+            return True
+        sockname = getattr(conn, "sockname", None)
+        return bool(sockname) and len(sockname) > 1 and sockname[1] == port
+
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
-        agent = flow.request.headers.pop(AGENT_HEADER, None) is not None
+        agent = self.is_agent_flow(flow)
         if tag in TOOL_SOURCES:
             flow.metadata["bw_source"] = tag
         if flow.request.host == dommon.REPORT_HOST:
@@ -438,7 +449,7 @@ class BlackwallAddon:
         applied = None
         while self._running:
             try:
-                wanted = netcfg.mitm_options(config.load()["network"])
+                wanted = netcfg.mitm_options(config.load()["network"], config.agent_listener_port())
                 if wanted != applied:
                     self._apply_network(wanted)
                     applied = wanted

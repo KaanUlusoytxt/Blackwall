@@ -28,6 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="proxy + web UI only, open the UI in your browser (no desktop window)")
     p.add_argument("--proxy-port", type=int, default=_env_int("PROXY_PORT", 8080),
                    help="proxy port (default 8080, env PROXY_PORT)")
+    p.add_argument("--agent-proxy-port", type=int, default=_env_int("AGENT_PROXY_PORT", 0) or None,
+                   help="proxy listener of the AI agent browser (default: proxy port + 1, env AGENT_PROXY_PORT); "
+                        "it blocks loopback and everything outside a strict scope")
     p.add_argument("--web-port", type=int, default=_env_int("WEB_PORT", 8000),
                    help="web UI port (default 8000, env WEB_PORT)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (env BLACKWALL_DB); "
@@ -49,6 +52,13 @@ def configure_env(args: argparse.Namespace) -> None:
         d.mkdir(parents=True, exist_ok=True)
         os.environ["BLACKWALL_DB"] = str(d / "blackwall.db")
     os.environ["PROXY_PORT"] = str(args.proxy_port)   # "Open Browser" uses it
+    from blackwall import config
+    if not args.agent_proxy_port:
+        os.environ.pop("AGENT_PROXY_PORT", None)   # not given: proxy port + 1
+        args.agent_proxy_port = config.agent_proxy_port(args.proxy_port)
+    if args.agent_proxy_port == args.proxy_port or args.agent_proxy_port == args.web_port:
+        raise SystemExit("The agent proxy port must differ from the proxy and web ports (--agent-proxy-port).")
+    os.environ["AGENT_PROXY_PORT"] = str(args.agent_proxy_port)   # the agent browser + the proxy child use it
     os.environ["WEB_PORT"] = str(args.web_port)
 
 
@@ -56,7 +66,7 @@ def run_headless(args: argparse.Namespace) -> int:
     from blackwall import launch
 
     host = args.listen_host
-    proxy = launch.start_proxy(args.proxy_port, host)
+    proxy = launch.start_proxy(args.proxy_port, host, args.agent_proxy_port)
     web = launch.WebServer(host, args.web_port)
     web.start()
 
@@ -89,7 +99,12 @@ def run_headless(args: argparse.Namespace) -> int:
         print(f"Warning: proxy not visible on port {args.proxy_port} (is it in use?).",
               file=sys.stderr)
 
+    if not launch.wait_port(dial, args.agent_proxy_port, timeout=5.0):
+        print(f"Warning: agent proxy listener not visible on port {args.agent_proxy_port}; "
+              "the agent browser will refuse to open.", file=sys.stderr)
+
     print(f"Proxy  : http://{dial}:{args.proxy_port}  (browser/device proxy setting)")
+    print(f"Agent  : http://{dial}:{args.agent_proxy_port}  (AI agent browser only; scope-strict, never loopback)")
     print(f"Web UI : http://{dial}:{args.web_port}")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
     if host not in ("127.0.0.1", "localhost", "::1"):

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Starts Blackwall headless from a source checkout: proxy (mitmdump) + web UI (uvicorn).
 # Same as the installed `blackwall --headless`. Ctrl-C stops both.
-# Env: PROXY_PORT (8080), WEB_PORT (8000), BLACKWALL_DB (default: ./blackwall.db).
+# Env: PROXY_PORT (8080), AGENT_PROXY_PORT (PROXY_PORT+1, the AI agent browser's own listener), WEB_PORT (8000), BLACKWALL_DB (default: ./blackwall.db).
 set -euo pipefail
 cd "$(dirname "$0")"
 
