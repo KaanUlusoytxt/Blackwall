@@ -1,0 +1,240 @@
+"""Agent browser: API + session logic against a fake CDP browser (no real window), plus an
+opt-in real-browser test (BLACKWALL_REAL_BROWSER=1; it opens a visible window)."""
+from __future__ import annotations
+
+import base64
+import os
+
+import pytest
+
+from blackwall import agentbrowser, browser, cdp
+
+
+class FakeBrowser:
+    """Stands in for cdp.Browser; records every CDP call."""
+    instances: list["FakeBrowser"] = []
+    eval_result: object = None
+
+    def __init__(self, proxy=None, **kw):
+        self.proxy, self.kw = proxy, kw
+        self.calls: list[tuple[str, dict]] = []
+        self.pages = [{"targetId": "T1", "type": "page", "url": "about:blank"}]
+        self.open = True
+        FakeBrowser.instances.append(self)
+
+    def alive(self):
+        return self.open
+
+    def mark(self):
+        return 0
+
+    def wait_event(self, *a, **k):
+        return {"method": "Page.loadEventFired"}
+
+    def call(self, method, params=None, session=None, timeout=None):
+        params = params or {}
+        self.calls.append((method, params))
+        if method == "Target.getTargets":
+            return {"targetInfos": list(self.pages)}
+        if method == "Target.attachToTarget":
+            return {"sessionId": "S-" + params["targetId"]}
+        if method == "Target.createTarget":
+            self.pages.append({"targetId": "T2", "type": "page", "url": "about:blank"})
+            return {"targetId": "T2"}
+        if method == "Page.navigate":
+            return {"loaderId": "L"}
+        if method == "Runtime.evaluate":
+            e = params["expression"]
+            if e == "location.href":
+                return {"result": {"value": "http://127.0.0.1/x"}}
+            if e == "document.title":
+                return {"result": {"value": "T"}}
+            if "getBoundingClientRect" in e:
+                return {"result": {"value": {"x": 10.0, "y": 20.0, "tag": "a", "visible": True}}}
+            if "el.focus()" in e:
+                return {"result": {"value": True}}
+            if e == "BOOM":
+                return {"result": {}, "exceptionDetails": {"text": "x", "exception": {"description": "ReferenceError: BOOM"}}}
+            return {"result": {"value": FakeBrowser.eval_result}}
+        if method == "Page.captureScreenshot":
+            return {"data": base64.b64encode(b"\x89PNGfake").decode()}
+        return {}
+
+    def close(self):
+        self.open = False
+
+    def names(self):
+        return [m for m, _ in self.calls]
+
+
+@pytest.fixture
+def fake(monkeypatch, tmp_path):
+    FakeBrowser.instances.clear()
+    FakeBrowser.eval_result = None
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", FakeBrowser)
+    monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
+    monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
+    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    yield FakeBrowser
+    agentbrowser.manager.close_all()
+
+
+def test_open_is_headed_persistent_and_proxied(api, fake, tmp_path):
+    r = api.post("/api/agent-browser/open", json={"name": "A", "url": "http://127.0.0.1:9/"})
+    assert r.status_code == 200, r.text
+    fb = fake.instances[0]
+    assert fb.proxy == "127.0.0.1:8080" and fb.kw["headless"] is False
+    assert fb.kw["profile_dir"] == str(tmp_path / "ab" / "A")
+    # the 1400x900 viewport is set via CDP (window resize does not work on Wayland)
+    m = [p for n, p in fb.calls if n == "Emulation.setDeviceMetricsOverride"][0]
+    assert (m["width"], m["height"]) == (1400, 900)
+    assert r.json()["url"] == "http://127.0.0.1/x"
+    # reopening the same name reuses the session
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    assert len(fake.instances) == 1
+    api.post("/api/agent-browser/open", json={"name": "B"})
+    assert len(fake.instances) == 2
+    names = {s["name"] for s in api.get("/api/agent-browser").json()["sessions"]}
+    assert names == {"A", "B"}
+
+
+def test_bad_name_unknown_session_and_scope(api, fake, scan_scope):
+    assert api.post("/api/agent-browser/open", json={"name": "../x"}).status_code == 409
+    assert api.post("/api/agent-browser/nav", json={"name": "Z", "url": "http://127.0.0.1/"}).status_code == 409
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://evil.example/"}).status_code == 403
+    assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "file:///etc/passwd"}).status_code == 400
+
+
+def test_requires_token(api, fake):
+    from fastapi.testclient import TestClient
+    from blackwall.web.app import app
+    with TestClient(app, base_url="http://127.0.0.1:8000") as c:
+        assert c.get("/api/agent-browser").status_code in (401, 403)
+
+
+def test_nav_eval_text_and_js_error(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    assert api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://127.0.0.1/p"}).json()["title"] == "T"
+    assert ("Page.navigate", {"url": "http://127.0.0.1/p"}) in fb.calls
+    fake.eval_result = {"a": [1, 2]}
+    assert api.post("/api/agent-browser/eval", json={"name": "A", "expression": "x"}).json() == {"value": {"a": [1, 2]}}
+    fake.eval_result = "hello world"
+    t = api.post("/api/agent-browser/text", json={"name": "A", "max_chars": 5}).json()
+    assert t["text"] == "hello" and t["truncated"] is True and t["chars"] == 11
+    r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "BOOM"})
+    assert r.status_code == 409 and "ReferenceError" in r.json()["detail"]
+
+
+def test_click_sends_real_mouse_events(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    r = api.post("/api/agent-browser/click", json={"name": "A", "selector": "#go"})
+    assert r.status_code == 200 and r.json()["clicked"] == {"x": 10.0, "y": 20.0}
+    ev = [p for n, p in fb.calls if n == "Input.dispatchMouseEvent"]
+    assert [e["type"] for e in ev] == ["mouseMoved", "mousePressed", "mouseReleased"]
+    assert all((e["x"], e["y"]) == (10.0, 20.0) for e in ev)
+    api.post("/api/agent-browser/click", json={"name": "A", "x": 5, "y": 6})
+    assert api.post("/api/agent-browser/click", json={"name": "A"}).status_code == 409
+
+
+def test_click_follows_a_new_tab(api, fake, monkeypatch):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    orig = fb.call
+
+    def call(method, params=None, session=None, timeout=None):
+        if method == "Input.dispatchMouseEvent" and params["type"] == "mouseReleased":
+            fb.pages.append({"targetId": "T9", "type": "page", "url": "http://127.0.0.1/new"})
+        return orig(method, params, session, timeout)
+    fb.call = call
+    api.post("/api/agent-browser/click", json={"name": "A", "text": "open"})
+    assert ("Target.attachToTarget", {"targetId": "T9", "flatten": True}) in fb.calls
+
+
+def test_type_uses_insert_text_and_key_events(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    r = api.post("/api/agent-browser/type", json={"name": "A", "text": "hi there", "selector": "#q", "clear": True, "submit": True})
+    assert r.status_code == 200 and r.json()["typed"] == 8
+    assert ("Input.insertText", {"text": "hi there"}) in fb.calls
+    keys = [p for n, p in fb.calls if n == "Input.dispatchKeyEvent"]
+    assert [k["type"] for k in keys] == ["keyDown", "keyUp"] and keys[0]["key"] == "Enter" and keys[0]["text"] == "\r"
+    assert api.post("/api/agent-browser/key", json={"name": "A", "key": "Tab"}).json()["key"] == "Tab"
+    assert api.post("/api/agent-browser/key", json={"name": "A", "key": "nonsense"}).status_code == 409
+
+
+def test_screenshot_sets_a_persistent_viewport(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    r = api.post("/api/agent-browser/screenshot", json={"name": "A", "width": 1000, "height": 700}).json()
+    assert base64.b64decode(r["png_base64"]).startswith(b"\x89PNG") and r["viewport"] == [1000, 700]
+    last = [p for n, p in fb.calls if n == "Emulation.setDeviceMetricsOverride"][-1]
+    assert (last["width"], last["height"]) == (1000, 700)
+    # a later screenshot keeps it, a tab switch re-applies it
+    assert api.post("/api/agent-browser/screenshot", json={"name": "A"}).json()["viewport"] == [1000, 700]
+    assert api.post("/api/agent-browser/screenshot", json={"name": "A", "width": 50, "height": 50}).status_code == 409
+
+
+def test_close_keeps_profile_and_removes_session(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    assert api.post("/api/agent-browser/close", json={"name": "A"}).json() == {"closed": True}
+    assert api.get("/api/agent-browser").json()["sessions"] == []
+    assert api.post("/api/agent-browser/close", json={"name": "A"}).json() == {"closed": False}
+
+
+def test_dead_window_gives_a_clear_error_and_reopens(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fake.instances[0].open = False   # user closed the window
+    assert "Open it first" in api.post("/api/agent-browser/nav", json={"name": "A", "url": "http://127.0.0.1/"}).json()["detail"]
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    assert len(fake.instances) == 2
+
+
+def test_cdp_headed_args(monkeypatch, tmp_path):
+    """cdp.Browser(headless=False) builds a windowed, persistent command line (Popen mocked)."""
+    import subprocess
+
+    seen = {}
+
+    class P:
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None): ...
+        def kill(self): ...
+
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **k: seen.setdefault("args", args) and P())
+    monkeypatch.setattr(cdp.Browser, "call", lambda self, *a, **k: {})
+    monkeypatch.setattr(cdp.Browser, "_reader", lambda self: None)
+    prof = tmp_path / "prof"
+    b = cdp.Browser("127.0.0.1:8080", binary="/usr/bin/chromium", headless=False, profile_dir=str(prof),
+                    isolate_services=False)
+    a = seen["args"]
+    assert "--headless=new" not in a and "--disable-gpu" not in a and "--remote-debugging-pipe" in a
+    assert f"--user-data-dir={prof}" in a and "--proxy-server=127.0.0.1:8080" in a
+    assert not any("accounts.google.com" in x for x in a)
+    b.close()
+    assert prof.exists()   # a persistent profile survives close
+
+
+@pytest.mark.skipif(os.environ.get("BLACKWALL_REAL_BROWSER") != "1" or browser.find_browser() is None,
+                    reason="opens a visible window: set BLACKWALL_REAL_BROWSER=1 (needs Chromium + a display)")
+def test_real_browser_roundtrip(api, tmp_path, monkeypatch, wire):
+    monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
+    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    wire.responses[b"GET /p"] = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                                 b"<title>wire</title><input id=q><button onclick=\"document.title=document.getElementById('q').value\">go</button>")
+    try:
+        r = api.post("/api/agent-browser/open", json={"name": "R", "url": wire.origin + "/p"})
+        assert r.status_code == 200, r.text
+        api.post("/api/agent-browser/type", json={"name": "R", "selector": "#q", "text": "hello"})
+        api.post("/api/agent-browser/click", json={"name": "R", "text": "go"})
+        assert api.post("/api/agent-browser/eval", json={"name": "R", "expression": "document.title"}).json()["value"] == "hello"
+        shot = api.post("/api/agent-browser/screenshot", json={"name": "R", "width": 800, "height": 600}).json()
+        assert base64.b64decode(shot["png_base64"]).startswith(b"\x89PNG")
+    finally:
+        api.post("/api/agent-browser/close", json={"name": "R"})

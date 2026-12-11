@@ -57,12 +57,22 @@ _DISABLED_FEATURES = (
 
 class Browser:
     def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
-                 extra_args: Optional[list[str]] = None, timeout: float = 20.0) -> None:
+                 extra_args: Optional[list[str]] = None, timeout: float = 20.0,
+                 headless: bool = True, profile_dir: Optional[str] = None,
+                 isolate_services: bool = True) -> None:
+        """``headless=False`` opens a visible window (user and agent share it); ``profile_dir``
+        makes the profile persistent (kept on close); ``isolate_services=False`` sends the
+        browser's Google service hosts through the proxy too instead of blocking them."""
         self.binary = binary or browser.find_browser()
         if not self.binary:
             raise CDPError("No Chromium/Chrome found on the system (install chromium or google-chrome).")
         self.timeout = timeout
-        self.profile = tempfile.mkdtemp(prefix="blackwall-crawl-")
+        self.persistent = profile_dir is not None
+        if profile_dir:
+            os.makedirs(profile_dir, exist_ok=True)
+            self.profile = str(profile_dir)
+        else:
+            self.profile = tempfile.mkdtemp(prefix="blackwall-crawl-")
         args = [
             self.binary, "--headless=new", "--remote-debugging-pipe",
             f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check",
@@ -83,13 +93,18 @@ class Browser:
             # browser's own Google service endpoints, sent to a closed port (they never
             # leave the machine even if a flag above stops working).
             # They bypass the proxy and their names cannot be resolved, so they fail locally.
-            unresolved = _SERVICE_HOSTS + (f"*.{CANARY_DOMAIN}",)
+            unresolved = (_SERVICE_HOSTS if isolate_services else ()) + (f"*.{CANARY_DOMAIN}",)
             args[1:1] = [f"--proxy-server={proxy}",
                          "--proxy-bypass-list=" + ";".join(("<-loopback>",) + unresolved),
                          "--host-resolver-rules=" + ", ".join(f"MAP {h} ~NOTFOUND" for h in unresolved)]
         else:
             args[1:1] = ["--host-resolver-rules=" + ", ".join(
-                f"MAP {h} ~NOTFOUND" for h in _SERVICE_HOSTS + (f"*.{CANARY_DOMAIN}",))]
+                f"MAP {h} ~NOTFOUND" for h in (_SERVICE_HOSTS if isolate_services else ()) + (f"*.{CANARY_DOMAIN}",))]
+        if not headless:
+            # A real window: no headless flag, keep the GPU, hide the "unsupported flag" bar.
+            args.remove("--headless=new")
+            args.remove("--disable-gpu")
+            args.insert(1, "--test-type")
         # Chromium refuses to run as root with its sandbox; some CI machines cannot
         # create the sandbox either (BLACKWALL_CHROME_NO_SANDBOX=1). Otherwise it stays on.
         if os.geteuid() == 0 or os.environ.get("BLACKWALL_CHROME_NO_SANDBOX") == "1":
@@ -246,7 +261,11 @@ class Browser:
                 f.close()
             except OSError:
                 pass
-        shutil.rmtree(self.profile, ignore_errors=True)
+        if not self.persistent:
+            shutil.rmtree(self.profile, ignore_errors=True)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None and not self._closed
 
     def __enter__(self) -> "Browser":
         return self

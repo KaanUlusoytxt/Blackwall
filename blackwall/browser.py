@@ -3,10 +3,9 @@
 Equivalent to Burp's "Open Browser" feature:
   * `--proxy-server=127.0.0.1:8080` routes all traffic through the Blackwall proxy.
   * `--user-data-dir=<temp>` leaves the user's normal browser profile untouched.
-  * The mitmproxy CA certificate is loaded into this throwaway profile (an isolated
-    NSS DB), so the user can browse HTTPS sites with no setup and the traffic shows
-    up in History. If certutil or the CA is missing, it falls back to
-    `--ignore-certificate-errors`.
+  * The mitmproxy CA is trusted via `--ignore-certificate-errors-spki-list` (no HOME
+    override, no NSS DB), so HTTPS browsing works with no setup and the traffic shows
+    up in History. If the CA is missing, it falls back to `--ignore-certificate-errors`.
 
 Launched processes are tracked; `close_all()` (on app shutdown) closes them all
 and deletes the temporary profiles.
@@ -19,6 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 # Browser binaries to look for (Chromium-based). The first one found is used.
@@ -47,6 +47,10 @@ class BrowserNotFound(Exception):
     """No Chromium/Chrome found on the system."""
 
 
+class BrowserLaunchError(Exception):
+    """Chromium started but died right away."""
+
+
 def find_browser() -> str | None:
     """Return the path of the first Chromium-based browser found on PATH."""
     for name in _CANDIDATES:
@@ -62,38 +66,79 @@ def _mitm_ca() -> Path | None:
     return ca if ca.exists() else None
 
 
-def _install_ca(profile_dir: Path, ca_path: Path | None) -> bool:
-    """Install the CA into the profile's isolated NSS DB.
-
-    Chromium (Linux) reads its certificate store from `$HOME/.pki/nssdb`. Since we
-    launch the browser with HOME=profile_dir, we install the DB under
-    profile_dir/.pki/nssdb — the user's real NSS store is never touched.
-    """
-    certutil = shutil.which("certutil")
-    if not certutil or ca_path is None:
-        return False
-    nssdb = profile_dir / ".pki" / "nssdb"
-    nssdb.mkdir(parents=True, exist_ok=True)
-    db = f"sql:{nssdb}"
+def _ca_spki_hash(ca_path: Path | None) -> str | None:
+    """Base64 SHA-256 of the CA's SubjectPublicKeyInfo (for --ignore-certificate-errors-spki-list)."""
+    if ca_path is None:
+        return None
     try:
-        # New DB with empty password (-N errors if it already exists, so ignore).
-        subprocess.run(
-            [certutil, "-N", "--empty-password", "-d", db],
-            check=False, capture_output=True,
-        )
-        res = subprocess.run(
-            [certutil, "-A", "-n", "mitmproxy", "-t", "C,,", "-i", str(ca_path), "-d", db],
-            check=False, capture_output=True,
-        )
-        return res.returncode == 0
+        import base64
+        import hashlib
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        cert = x509.load_pem_x509_certificate(ca_path.read_bytes())
+        spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        return base64.b64encode(hashlib.sha256(spki).digest()).decode()
+    except Exception:  # noqa: BLE001 - unreadable/odd CA: caller falls back to ignoring errors
+        return None
+
+
+def build_args(binary: str, user_data: Path, proxy_host: str, proxy_port: int,
+               spki: str | None) -> tuple[list[str], str]:
+    """Chromium command line for "Open Browser" and how its HTTPS trust is arranged.
+
+    The mitmproxy CA is trusted through `--ignore-certificate-errors-spki-list` (a
+    chain containing that CA key is accepted), so neither HOME nor the NSS store is
+    touched and the desktop environment (Wayland, dbus, fontconfig, XDG dirs) stays
+    intact. Without a CA, all certificate errors are ignored. Returns (args, cert_method).
+    """
+    args = [
+        binary,
+        f"--proxy-server={proxy_host}:{proxy_port}",
+        # route everything through the proxy including loopback (Burp behavior; localhost captured too).
+        "--proxy-bypass-list=<-loopback>",
+        f"--user-data-dir={user_data}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--no-service-autorun",
+        "--password-store=basic",
+    ]
+    if spki:
+        args += [f"--ignore-certificate-errors-spki-list={spki}", "--test-type"]
+        method = "spki"
+    else:
+        args += ["--ignore-certificate-errors", "--test-type"]
+        method = "ignore"
+    args.append("about:blank")
+    return args, method
+
+
+def log_path() -> Path:
+    from blackwall import paths
+    d = paths.data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "browser.log"
+
+
+def _log_tail(path: Path, n: int = 1500) -> str:
+    try:
+        return path.read_bytes()[-n:].decode("utf-8", "replace").strip().replace("\n", " | ")
     except OSError:
-        return False
+        return ""
 
 
-def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080) -> dict:
+def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
+                 settle: float = 1.5) -> dict:
     """Launch a browser pre-configured with the proxy and a throwaway profile.
 
-    Returns: {browser, pid, cert_method, ca_found, profile}
+    The environment is passed through unchanged. Chromium's output goes to
+    `browser.log` in the data dir; if the process dies within `settle` seconds a
+    BrowserLaunchError carries the reason instead of a fake success.
+
+    Returns: {browser, pid, cert_method, ca_found, profile, log}
     Raises BrowserNotFound if no browser is available.
     """
     binary = find_browser()
@@ -108,39 +153,31 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080) -> dict:
     user_data.mkdir(parents=True, exist_ok=True)
 
     ca = _mitm_ca()
-    cert_ok = _install_ca(profile_dir, ca)
+    args, cert_method = build_args(binary, user_data, proxy_host, proxy_port, _ca_spki_hash(ca))
 
-    args = [
-        binary,
-        f"--proxy-server={proxy_host}:{proxy_port}",
-        # route everything through the proxy including loopback (Burp behavior; localhost captured too).
-        "--proxy-bypass-list=<-loopback>",
-        f"--user-data-dir={user_data}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-sync",
-        "--disable-background-networking",
-        "--no-service-autorun",
-        "--password-store=basic",
-    ]
+    logf = log_path()
+    with open(logf, "ab") as out:
+        out.write(f"\n--- {time.strftime('%F %T')} launching {' '.join(args)}\n".encode())
+        out.flush()
+        proc = subprocess.Popen(
+            args,
+            env=dict(os.environ),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            start_new_session=True,
+        )
 
-    env = dict(os.environ)
-    if cert_ok:
-        # The NSS DB is at profile_dir/.pki/nssdb; point HOME there.
-        env["HOME"] = str(profile_dir)
-    else:
-        # CA could not be installed: ignore certificate errors (traffic still captured).
-        args += ["--ignore-certificate-errors", "--test-type"]
-
-    args.append("about:blank")
-
-    proc = subprocess.Popen(
-        args,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    deadline = time.monotonic() + settle
+    while time.monotonic() < deadline:
+        code = proc.poll()
+        if code is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            tail = _log_tail(logf)
+            raise BrowserLaunchError(
+                f"{os.path.basename(binary)} exited immediately (code {code}); see {logf}"
+                + (f" — {tail}" if tail else ""))
+        time.sleep(0.05)
 
     with _lock:
         _procs.append((proc, profile_dir))
@@ -148,9 +185,10 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080) -> dict:
     return {
         "browser": binary,
         "pid": proc.pid,
-        "cert_method": "nss" if cert_ok else "ignore",
+        "cert_method": cert_method,
         "ca_found": ca is not None,
         "profile": str(profile_dir),
+        "log": str(logf),
     }
 
 
