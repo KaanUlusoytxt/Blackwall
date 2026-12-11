@@ -60,6 +60,18 @@ def to_pattern(identifier: str) -> tuple[str | None, str]:
     return s, ""
 
 
+_GLOB_RE = re.compile(r"^[a-z0-9*_.-]+$")
+
+
+def to_glob(identifier: str) -> str | None:
+    """An exclusion pattern with ``*`` anywhere (``*test*.example.com``), or None."""
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", identifier.strip().lower())
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rstrip(".")
+    if "*" not in s or not _GLOB_RE.match(s) or "." not in s or not s.strip("*."):
+        return None
+    return s
+
+
 def _truthy(v: Any) -> bool:
     if isinstance(v, bool):
         return v
@@ -115,6 +127,8 @@ def parse(text: str) -> dict:
             skipped.append({"identifier": ident, "type": r["type"], "reason": "not a web asset"})
             continue
         pat, why = to_pattern(ident)
+        if pat is None and not r["eligible"]:
+            pat = to_glob(ident)             # out-of-scope host families: *test*.example.com
         if pat is None:
             skipped.append({"identifier": ident, "type": r["type"], "reason": why})
             continue

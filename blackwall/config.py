@@ -27,6 +27,7 @@ Repeater, Intruder, Raw), overwriting any existing header with the same name.
 """
 from __future__ import annotations
 
+import fnmatch
 import ipaddress
 import json
 import os
@@ -187,10 +188,19 @@ def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
     return bool(h) and host_in_scope(h, data)
 
 
+def _is_glob(entry: str) -> bool:
+    """A pattern with ``*`` somewhere other than a leading ``*.`` (``*test*.example.com``)."""
+    return "*" in (entry[2:] if entry.startswith("*.") else entry)
+
+
 def host_matches(host: str, entry: str) -> bool:
-    """One scope entry: exact host, ``*.domain`` (subdomains + apex) or an IP network."""
+    """One scope entry: exact host, ``*.domain`` (subdomains + apex), an IP network, or a
+    glob with ``*`` anywhere (``*test*.example.com``, ``*api-v3*.example.*``) — programs
+    use those for out-of-scope host families; ``*`` there also matches dots."""
     if entry == host:
         return True
+    if _is_glob(entry):
+        return fnmatch.fnmatchcase(host, entry)
     if entry.startswith("*."):
         suffix = entry[1:]                    # ".example.com"
         return host == suffix[1:] or host.endswith(suffix)
@@ -210,8 +220,12 @@ def host_in_scope(host: str, data: dict | None = None) -> bool:
     host = (host or "").lower()
     if not host:
         return False
-    if any(host_matches(host, e) for e in data.get("excluded_hosts") or ()):
-        return False
+    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e)]
+    if hits:
+        # exclusions win — except that a host the program lists by name stays in scope
+        # under a pattern exclusion (e.g. tokenizertest.example.com vs *test*.example.com)
+        if not (host in data["allowed_hosts"] and all("*" in e for e in hits)):
+            return False
     return any(host_matches(host, e) for e in data["allowed_hosts"])
 
 

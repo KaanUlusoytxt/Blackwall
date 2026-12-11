@@ -113,3 +113,32 @@ def test_api_preview_apply_and_enforce(api, scope_restore):
     assert api.post("/api/scope/import", json={"text": "  "}).status_code == 400
     assert api.post("/api/scope/import", json={"text": "identifier,asset_type\ncom.app,GOOGLE_PLAY_APP_ID\n", "apply": True}).status_code == 400
     assert api.post("/api/scope/import", json={"text": "{not json"}).status_code == 400
+
+
+def test_mid_wildcard_exclusions_are_kept_and_enforced():
+    # Corporate Tools style scope: *.domain allowed, *test* / *api-v3* families out,
+    # one test host listed by name as an exception. Before, the patterns were skipped
+    # and *.corporatetools.com let every test/staging host through.
+    from blackwall import config
+    csv_text = (
+        "identifier,asset_type,instruction,eligible_for_bounty,eligible_for_submission\n"
+        "*.corporatetools.com,WILDCARD,,true,true\n"
+        "tokenizertest.corporatetools.com,URL,,true,true\n"
+        "*test*.corporatetools.com,WILDCARD,,false,false\n"
+        "*api-v3*.onlineaccount.*,WILDCARD,,false,false\n"
+        "*.at.corporatetools.com,WILDCARD,,false,false\n"
+        "*.onlineaccount.net,WILDCARD,,true,true\n"
+    )
+    parsed = h1scope.parse(csv_text)
+    assert "*test*.corporatetools.com" in parsed["excluded"]
+    assert "*api-v3*.onlineaccount.*" in parsed["excluded"]
+    assert not [s for s in parsed["skipped"] if "test" in s["identifier"]]
+    cfg = h1scope.merge({"scope_enabled": False}, parsed, replace=True)
+    ok = lambda h: config.host_in_scope(h, cfg)  # noqa: E731
+    assert ok("www.corporatetools.com") and ok("id.corporatetools.com")
+    assert not ok("test3.corporatetools.com") and not ok("app-test.corporatetools.com")
+    assert not ok("a.test.b.corporatetools.com")
+    assert ok("tokenizertest.corporatetools.com")        # listed by name: exception
+    assert not ok("x.at.corporatetools.com")
+    assert not ok("my-api-v3.onlineaccount.net") and ok("www.onlineaccount.net")
+    assert config.host_in_strict_scope("staging-test.corporatetools.com", cfg) is False
