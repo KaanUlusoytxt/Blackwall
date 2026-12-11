@@ -116,6 +116,18 @@ def build_args(binary: str, user_data: Path, proxy_host: str, proxy_port: int,
     return args, method
 
 
+LOG_MAX_BYTES = 512 * 1024
+
+
+def _rotate_log(path: Path, limit: int = LOG_MAX_BYTES) -> None:
+    """Keep one previous generation (browser.log.1) once the log passes ``limit`` bytes."""
+    try:
+        if path.exists() and path.stat().st_size > limit:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
 def log_path() -> Path:
     from blackwall import paths
     d = paths.data_dir()
@@ -156,6 +168,7 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
     args, cert_method = build_args(binary, user_data, proxy_host, proxy_port, _ca_spki_hash(ca))
 
     logf = log_path()
+    _rotate_log(logf)
     with open(logf, "ab") as out:
         out.write(f"\n--- {time.strftime('%F %T')} launching {' '.join(args)}\n".encode())
         out.flush()

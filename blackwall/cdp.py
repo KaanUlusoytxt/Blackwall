@@ -23,6 +23,7 @@ from typing import Any, Optional
 from blackwall import browser
 
 
+MAX_EVENTS = 5000             # kept events; marks are absolute sequence numbers, so trimming is safe
 COLD_START_TIMEOUT = 90.0     # seconds the first answer may take (cold start)
 
 
@@ -59,10 +60,12 @@ class Browser:
     def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
                  extra_args: Optional[list[str]] = None, timeout: float = 20.0,
                  headless: bool = True, profile_dir: Optional[str] = None,
-                 isolate_services: bool = True) -> None:
+                 isolate_services: bool = True, spki: Optional[str] = None) -> None:
         """``headless=False`` opens a visible window (user and agent share it); ``profile_dir``
         makes the profile persistent (kept on close); ``isolate_services=False`` sends the
-        browser's Google service hosts through the proxy too instead of blocking them."""
+        browser's Google service hosts through the proxy too instead of blocking them.
+        ``spki`` (base64 SHA-256 of the mitmproxy CA's public key) trusts only that CA instead
+        of ignoring every certificate error."""
         self.binary = binary or browser.find_browser()
         if not self.binary:
             raise CDPError("No Chromium/Chrome found on the system (install chromium or google-chrome).")
@@ -85,9 +88,13 @@ class Browser:
             "--disable-default-apps", "--disable-breakpad", "--no-pings", "--no-service-autorun",
             "--password-store=basic", "--use-mock-keychain", "--disable-search-engine-choice-screen",
             "--allow-browser-signin=false",
+            # No UDP (WebRTC/STUN) to hosts outside the proxy.
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-features=" + ",".join(_DISABLED_FEATURES),
             "about:blank",
         ]
+        if spki:
+            args[args.index("--ignore-certificate-errors")] = f"--ignore-certificate-errors-spki-list={spki}"
         if proxy:
             # Everything, localhost included, goes through Blackwall's proxy — except the
             # browser's own Google service endpoints, sent to a closed port (they never
@@ -137,6 +144,7 @@ class Browser:
         self._lock = threading.Lock()
         self._pending: dict[int, dict] = {}
         self._events: list[dict] = []
+        self._base = 0      # absolute sequence number of _events[0]: marks stay valid after trimming
         self._cond = threading.Condition()
         self._closed = False
         threading.Thread(target=self._reader, daemon=True).start()
@@ -174,13 +182,19 @@ class Browser:
                     msg = json.loads(raw)
                 except ValueError:
                     continue
-                with self._cond:
-                    if "id" in msg:
-                        self._pending[msg["id"]] = msg
-                    else:
-                        self._events.append(msg)
-                        del self._events[:-5000]
-                    self._cond.notify_all()
+                self._push(msg)
+
+    def _push(self, msg: dict) -> None:
+        with self._cond:
+            if "id" in msg:
+                self._pending[msg["id"]] = msg
+            else:
+                self._events.append(msg)
+                if len(self._events) > MAX_EVENTS:
+                    drop = len(self._events) - MAX_EVENTS
+                    del self._events[:drop]
+                    self._base += drop
+            self._cond.notify_all()
 
     def call(self, method: str, params: Optional[dict] = None, session: Optional[str] = None,
              timeout: Optional[float] = None) -> dict:
@@ -208,21 +222,33 @@ class Browser:
     def events_since(self, mark: int, session: Optional[str] = None) -> tuple[list[dict], int]:
         """Events received after position ``mark`` (optionally for one session)."""
         with self._cond:
-            evs = self._events[mark:]
-            new_mark = len(self._events)
+            evs = self._events[max(mark - self._base, 0):]
+            new_mark = self._base + len(self._events)
         if session:
             evs = [e for e in evs if e.get("sessionId") == session]
         return evs, new_mark
 
+    def wait_events(self, mark: int, timeout: float) -> tuple[list[dict], int]:
+        """Block until events newer than ``mark`` exist (or ``timeout``); returns (events, new mark)."""
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._base + len(self._events) <= mark and not self._closed:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self._cond.wait(left)
+            evs = self._events[max(mark - self._base, 0):]
+            return evs, self._base + len(self._events)
+
     def mark(self) -> int:
         with self._cond:
-            return len(self._events)
+            return self._base + len(self._events)
 
     def wait_event(self, method: str, session: Optional[str], mark: int, timeout: float) -> Optional[dict]:
         deadline = time.monotonic() + timeout
         with self._cond:
             while True:
-                for e in self._events[mark:]:
+                for e in self._events[max(mark - self._base, 0):]:
                     if e.get("method") == method and (session is None or e.get("sessionId") == session):
                         return e
                 left = deadline - time.monotonic()

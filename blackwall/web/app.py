@@ -315,6 +315,17 @@ def _agent(fn):
         raise HTTPException(502, f"Browser error: {e}")
 
 
+def _agent_url(url: str) -> httpx.URL:
+    """URL the agent browser may open: http(s), never loopback or Blackwall's own UI/API
+    (it would get the UI's auth cookie), and only a host of a DEFINED scope (fail closed).
+    The proxy enforces the same for everything the page loads afterwards (addon.py)."""
+    u = _target_url(url)
+    reason = config.agent_block_reason(u.host)
+    if reason:
+        raise HTTPException(403, f"Refused: {reason}.")
+    return u
+
+
 @app.get("/api/agent-browser")
 def api_agent_browser_list():
     return {"sessions": agentbrowser.manager.list(), "browser": browser.find_browser()}
@@ -326,20 +337,27 @@ def api_agent_browser_open(b: AgentOpenIn):
     if not _proxy_listening(port):
         raise HTTPException(409, f"The agent browser runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
     if b.url:
-        _target_url(b.url)   # validates scheme and scope
+        _agent_url(b.url)    # validates scheme, scope, loopback / own UI
     vp = (b.width, b.height) if b.width and b.height else None
     return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
 
 
 @app.post("/api/agent-browser/nav")
 def api_agent_browser_nav(b: AgentNavIn):
-    _target_url(b.url)   # validates scheme and scope
+    _agent_url(b.url)    # validates scheme, scope, loopback / own UI
     return _agent(lambda: agentbrowser.manager.get(b.name).nav(b.url))
 
 
 @app.post("/api/agent-browser/eval")
 def api_agent_browser_eval(b: AgentEvalIn):
-    return {"value": _agent(lambda: agentbrowser.manager.get(b.name).evaluate(b.expression))}
+    def run():
+        s = agentbrowser.manager.get(b.name)
+        out = {"value": s.evaluate(b.expression)}
+        dialogs = s.take_dialogs()
+        if dialogs:
+            out["dialogs"] = dialogs
+        return out
+    return _agent(run)
 
 
 @app.post("/api/agent-browser/click")
@@ -365,6 +383,12 @@ def api_agent_browser_screenshot(b: AgentShotIn):
 @app.post("/api/agent-browser/text")
 def api_agent_browser_text(b: AgentTextIn):
     return _agent(lambda: agentbrowser.manager.get(b.name).text(b.selector, b.max_chars))
+
+
+@app.post("/api/agent-browser/forget")
+def api_agent_browser_forget(b: AgentNameIn):
+    """Close the session AND delete its persistent profile (saved logins/cookies)."""
+    return _agent(lambda: agentbrowser.manager.forget(b.name))
 
 
 @app.post("/api/agent-browser/close")
