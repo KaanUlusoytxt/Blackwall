@@ -4,10 +4,15 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
-- Installable package: `pipx install git+https://github.com/KaanUlusoytxt/Blackwall.git`, commands `blackwall` (desktop window; `--headless`, `--proxy-port`, `--web-port`, `--db`, `--version`) and `blackwall-mcp`. `pyproject.toml` is the single source of dependencies; the desktop window is the optional `desktop` extra.
-- Per-user data directory when installed (`~/.local/share/blackwall` on Linux); a source checkout keeps using the repo root, so `./run.sh` / `python app.py` see the same DB and config as before.
-- Dockerfile (headless, non-root, Chromium included) and `docker-compose.yml`.
-- Example plugins moved to `blackwall/examples/plugins/` (shipped inside the package).
+
+## 0.15.0 — 2026-12-12
+Field-driven release: everything here was missing during a real bug-bounty session.
+- **Agent browser:** a visible Chromium window the AI agent drives over MCP (`browser_open/nav/eval/click/type/key/screenshot/text/list/close/forget`) while the user types passwords, captchas and mail codes. Named sessions with persistent profiles. It has its own proxy listener (`AGENT_PROXY_PORT`, default proxy port + 1) where strict scope is enforced fail-closed and loopback / Blackwall's own UI are always blocked — page JavaScript, links, iframes and workers included. JS dialogs are auto-handled only during agent actions.
+- **Recon:** passive subdomain discovery (crt.sh, HackerTarget) and bulk host probing through scope, rate limit and History; Target → Recon panel with CSV export; MCP `find_subdomains`, `probe_hosts`.
+- **Authorization tester over MCP** (`run_authz`, `get_authz_job`): take the second user's session (cookie, authorization, CSRF headers) from a History flow, swap object / tenant ids in path, query and body, and an IDOR replay with the privileged session. Sessions are only replayed to the host they came from; verdicts avoid common false positives.
+- **Fixes:** Open Browser no longer dies on Wayland (no HOME override; mitmproxy CA trusted by SPKI pin; early-exit detection and `browser.log`). mitmproxy now connects upstream lazily, so a blocked request never opens a connection to the target. CDP event marks stay valid on long sessions.
+- Packaging from the previous Unreleased section: pipx install, `blackwall` / `blackwall-mcp` commands, per-user data dir, Dockerfile.
+- 418 tests.
 
 ## 0.14.0 — 2026-12-11
 - Raw: repeat-until — run an HTTP/1.1 send or the two-request group as a background job with a stop regex, quiet wait after a match and a solved check.
