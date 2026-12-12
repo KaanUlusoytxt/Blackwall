@@ -30,6 +30,13 @@ accidentally attacking the wrong host, they are gated by an allow-list:
   target hosts. Wildcards like `*.web-security-academy.net` are supported.
 - If the variable is **empty or unset, both tools refuse every target** and tell
   you to configure it.
+- Special value **`@scope`** (exactly that, opt-in): follow the *running engine's*
+  scope instead of a fixed list — handy when the server is registered globally
+  (user level) and every program has a different scope. At each call Blackwall's
+  Scope tab is read (`GET /api/scope`); a host is allowed only if scope is enabled,
+  its allow-list is non-empty and the host is in scope by the engine's rules
+  (`excluded_hosts` win). Engine unreachable, or scope off/empty: everything is
+  refused.
 - The read-only / offline tools (`get_history`, `get_flow`, `decode`,
   `jwt_decode`, `jwt_sign`, `check_oast`) are not gated.
 
@@ -161,4 +168,5 @@ npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 
 - **"Blackwall is not running"** — start Blackwall first; check `BLACKWALL_URL`.
 - **"No allowed hosts configured"** — set `BLACKWALL_ALLOWED_HOSTS`.
-- **"Host not in the allow-list"** — add the target host to `BLACKWALL_ALLOWED_HOSTS`.
+- **"Host not in the allow-list"** — add the target host to `BLACKWALL_ALLOWED_HOSTS` (or use `@scope` and define the scope in Blackwall).
+- **Captcha / SSO does not load in the agent browser** — add those hosts (e.g. `www.google.com`, `www.gstatic.com`, `www.recaptcha.net`) to Blackwall's Network → TLS pass-through; they are tunnelled untouched for the agent browser too.

@@ -95,7 +95,8 @@ class BlackwallAddon:
             flow.response = http.Response.make(
                 403,
                 (f"Blocked by Blackwall: {agent_reason}.\n" if agent_reason
-                 else "Blocked by Blackwall: host is out of scope.\n").encode(),
+                 else f"Blocked by Blackwall: host is out of scope"
+                      f"{config.out_of_scope_note(flow.request.host, cfg)}.\n").encode(),
                 {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"},
             )
             return

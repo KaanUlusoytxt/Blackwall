@@ -322,7 +322,8 @@ async def probe(job: dict) -> None:
             in_scope.append(e)
         else:
             job["skipped"].append(e)
-            rows.append({"host": e, "status": None, "skipped": "out of scope", "error": "", "server": "",
+            rows.append({"host": e, "status": None, "skipped": "out of scope",
+                         "excluded_by": config.excluded_by(host, cfg), "error": "", "server": "",
                          "location": "", "title": "", "length": None, "time_ms": None, "scheme": "", "ips": []})
             job["done"] += 1
 

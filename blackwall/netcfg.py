@@ -7,7 +7,11 @@ addon while it runs (mitmproxy rebuilds its listeners when ``mode`` changes):
 * client TLS certificate (PEM file, or a directory of ``<host>.pem`` files);
 * reverse listeners — a fixed target on an extra local port, for clients that
   cannot be configured to use a proxy (``https://api.target.com@8081``);
-* TLS pass-through — hosts whose TLS is not intercepted (certificate pinning);
+* TLS pass-through — hosts whose TLS is not intercepted (certificate pinning; also the way to
+  let the agent browser reach captcha / SSO third parties). It covers HTTPS tunnels (CONNECT):
+  a tunnelled host is never seen by the addon (no scope check, headers, History or match/replace).
+  The tools do not use it: they follow scope. Entries reaching loopback / the UI are not applied
+  while the agent listener runs;
 * verify upstream TLS certificates or not.
 """
 from __future__ import annotations
@@ -66,9 +70,22 @@ def host_pattern(h: str) -> str:
     return r"^(.+\.)?" + re.escape(h) + r"(:\d+)?$"
 
 
+def reaches_loopback(entry: str) -> bool:
+    """Would this pass-through entry also tunnel loopback / Blackwall's own UI (localhost, 127.x,
+    ::1, BLACKWALL_UI_HOSTS, or a regex broad enough to match them)? mitmproxy applies
+    ``ignore_hosts`` to every listener and a tunnelled connection never reaches the addon, so
+    such an entry would let the agent browser out to the UI."""
+    from blackwall import config
+    rex = re.compile(host_pattern(entry), re.IGNORECASE)
+    samples = ["127.0.0.1", "127.1.2.3", "localhost", "x.localhost", "::1", "[::1]", "0.0.0.0",
+               "::ffff:127.0.0.1", *config.ui_hosts()]
+    return any(rex.search(f"{h}:{p}") for h in samples for p in (80, 443, 8000))
+
+
 def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
     """mitmproxy option values for these settings. ``agent_port`` adds the agent browser's own
-    listener (same upstream), which the addon recognises by its port and contains."""
+    listener (same upstream), which the addon recognises by its port and contains. With that
+    listener present, pass-through entries that would reach loopback / the UI are not applied."""
     main = f"upstream:{settings['upstream']}" if settings["upstream"] else "regular"
     modes = [main]
     if agent_port:
@@ -86,7 +103,8 @@ def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
         "connection_strategy": "lazy",
         "upstream_auth": settings["upstream_auth"] or None,
         "client_certs": os.path.expanduser(settings["client_cert"]) if settings["client_cert"] else None,
-        "ignore_hosts": [host_pattern(h) for h in settings["passthrough"]],
+        "ignore_hosts": [host_pattern(h) for h in settings["passthrough"]
+                         if not (agent_port and reaches_loopback(h))],
         "ssl_insecure": not settings["verify_upstream_tls"],
     }
 

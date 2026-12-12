@@ -47,7 +47,7 @@ app = FastAPI(title="Blackwall", version=__version__)
 def _require_scope(host: str) -> None:
     """HTTP 403 if the host is outside the configured scope (no-op when scope is off)."""
     if not config.host_in_scope(host):
-        raise HTTPException(403, f"Kapsam dışı host: {host}")
+        raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
 
 
 def _scope_hook(request: httpx.Request) -> None:
@@ -1648,7 +1648,7 @@ async def api_scan_start(body: ScanIn):
     for _fid, b in bases:
         host = httpx.URL(b.url).host
         if not config.host_in_strict_scope(host, scope):
-            raise HTTPException(403, f"Kapsam dışı host: {host}")
+            raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
     job_id = uuid.uuid4().hex[:10]
     if len(SCAN_JOBS) > 20:
         for jid, _ in sorted(SCAN_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
@@ -1936,7 +1936,7 @@ async def api_domscan(body: DomScanIn):
             raise HTTPException(400, f"http(s) URL olmalı: {u[:100]}")
         host = httpx.URL(u).host
         if not config.host_in_strict_scope(host, cfg):
-            raise HTTPException(403, f"Kapsam dışı host: {host}")
+            raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
     port = int(os.environ.get("PROXY_PORT", "8080"))
     if not _proxy_listening(port):
         raise HTTPException(409, f"The DOM scan runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")

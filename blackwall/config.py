@@ -98,8 +98,10 @@ def _normalize(data: dict) -> dict:
 
 
 def _seed() -> dict:
+    seed = os.environ.get("BLACKWALL_ALLOWED_HOSTS", "")
     return _normalize({
-        "allowed_hosts": os.environ.get("BLACKWALL_ALLOWED_HOSTS", ""),
+        # "@scope" is the MCP server's "follow the engine's scope" switch, not a host
+        "allowed_hosts": "" if seed.strip() == "@scope" else seed,
         "global_headers": [],  # none by default; add yours in the Scope tab
     })
 
@@ -158,7 +160,7 @@ class OutOfScope(Exception):
 def enforce_scope(host: str, data: dict | None = None) -> None:
     """Single scope gate for every send path (proxy, Repeater, Intruder, Raw, Race, WS)."""
     if not host_in_scope(host, data):
-        raise OutOfScope(f"{BLOCKED_REASON}: {host}")
+        raise OutOfScope(f"{BLOCKED_REASON}: {host}{out_of_scope_note(host, data)}")
 
 
 def scope_defined(data: dict | None = None) -> bool:
@@ -262,21 +264,35 @@ def host_matches(host: str, entry: str) -> bool:
     return False
 
 
+def excluded_by(host: str, data: dict | None = None) -> str | None:
+    """The ``excluded_hosts`` entry that keeps this host out of scope (the first match), else None.
+    Exclusions win over the allow-list — except that a host the program lists by name stays in scope
+    under a pattern exclusion (e.g. tokenizertest.example.com vs *test*.example.com)."""
+    data = data if data is not None else load()
+    if not data.get("scope_enabled") or not data.get("allowed_hosts"):
+        return None
+    host = (host or "").lower()
+    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e)]
+    if hits and not (host in data["allowed_hosts"] and all("*" in e for e in hits)):
+        return hits[0]
+    return None
+
+
 def host_in_scope(host: str, data: dict | None = None) -> bool:
     """True if the host is in scope (or scope is disabled); exclusions win."""
     data = data if data is not None else load()
     if not data.get("scope_enabled") or not data.get("allowed_hosts"):
         return True
     host = (host or "").lower()
-    if not host:
+    if not host or excluded_by(host, data) is not None:
         return False
-    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e)]
-    if hits:
-        # exclusions win — except that a host the program lists by name stays in scope
-        # under a pattern exclusion (e.g. tokenizertest.example.com vs *test*.example.com)
-        if not (host in data["allowed_hosts"] and all("*" in e for e in hits)):
-            return False
     return any(host_matches(host, e) for e in data["allowed_hosts"])
+
+
+def out_of_scope_note(host: str, data: dict | None = None) -> str:
+    """`` (excluded by 'entry')`` when an exclusion is why the host is out of scope, else ''."""
+    e = excluded_by(host, data)
+    return f" (excluded by '{e}')" if e else ""
 
 
 # -- global headers ----------------------------------------------------------
