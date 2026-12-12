@@ -5,6 +5,14 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-12
+Second field round (Krisp): gaps that blocked the agent tools.
+- **MCP `@scope`:** `BLACKWALL_ALLOWED_HOSTS=@scope` makes the MCP allow-list follow the running engine's scope (exclusions win; engine down or scope empty = refuse all), so one user-level MCP registration fits every program.
+- **Agent browser and captcha/SSO:** hosts on `network.passthrough` are tunnelled untouched on the agent listener too (no interception, headers or History), so reCAPTCHA / SSO pages work. The active tools never use passthrough. Passthrough entries that would reach loopback or the UI are dropped while the agent listener runs (closes a hole where such an entry let the agent browser tunnel to loopback).
+- **`send_request`:** headers as a dict or `[name, value]` pairs (duplicates kept); new `body_base64` for binary bodies such as file uploads.
+- **`excluded_by`:** out-of-scope refusals and `probe_hosts` name the exclusion entry that matched, so broad globs are visible.
+- 435 tests.
+
 ## 0.15.0 — 2026-12-12
 Field-driven release: everything here was missing during a real bug-bounty session.
 - **Agent browser:** a visible Chromium window the AI agent drives over MCP (`browser_open/nav/eval/click/type/key/screenshot/text/list/close/forget`) while the user types passwords, captchas and mail codes. Named sessions with persistent profiles. It has its own proxy listener (`AGENT_PROXY_PORT`, default proxy port + 1) where strict scope is enforced fail-closed and loopback / Blackwall's own UI are always blocked — page JavaScript, links, iframes and workers included. JS dialogs are auto-handled only during agent actions.
