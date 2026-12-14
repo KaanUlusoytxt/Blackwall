@@ -23,6 +23,7 @@ from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 
 import json
+import re
 
 from blackwall import config, db, dommon, intercept, matchreplace, netcfg, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
@@ -46,6 +47,9 @@ class BlackwallAddon:
         self.live_ws: dict[str, http.HTTPFlow] = {}
         self._running = False
         self._task: asyncio.Task | None = None
+        # Intercepted client connections seen so far: client conn id -> "host:port" (for dropping the
+        # ones whose host is added to the pass-through list while they are open, see _drop_tunnels)
+        self.tunnels: dict[str, str] = {}
         # Held intercepts: row id -> (flow, phase, original head, original body, encoding, decoded_ok)
         self.held: dict[int, tuple] = {}
         self._itask: asyncio.Task | None = None
@@ -74,6 +78,7 @@ class BlackwallAddon:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
         agent = self.is_agent_flow(flow)
+        self.__dict__.setdefault("tunnels", {})[flow.client_conn.id] = f"{flow.request.host}:{flow.request.port}"
         if tag in TOOL_SOURCES:
             flow.metadata["bw_source"] = tag
         if flow.request.host == dommon.REPORT_HOST:
@@ -445,6 +450,9 @@ class BlackwallAddon:
             self._task = asyncio.ensure_future(self._inject_loop())
             self._ntask = asyncio.ensure_future(self._network_loop())
 
+    def client_disconnected(self, client) -> None:
+        self.__dict__.setdefault("tunnels", {}).pop(client.id, None)
+
     # -- Network settings (upstream proxy, client cert, listeners, pass-through) --
     async def _network_loop(self) -> None:
         applied = None
@@ -453,10 +461,28 @@ class BlackwallAddon:
                 wanted = netcfg.mitm_options(config.load()["network"], config.agent_listener_port())
                 if wanted != applied:
                     self._apply_network(wanted)
+                    if applied is not None:
+                        self._drop_tunnels(applied.get("ignore_hosts") or [], wanted.get("ignore_hosts") or [])
                     applied = wanted
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: network settings loop: {exc}")
             await asyncio.sleep(1.0)
+
+    def _drop_tunnels(self, old: list, new: list) -> None:
+        """ignore_hosts only decides for NEW connections. A browser that already holds an intercepted
+        keep-alive tunnel to a host just added to the pass-through list would keep getting answers from
+        this addon (BLOCKED) until a restart; close those connections so its next CONNECT is tunnelled."""
+        added = [re.compile(x, re.IGNORECASE) for x in new if x not in old]
+        if not added or not self.__dict__.get("tunnels"):
+            return
+        proxyserver = ctx.master.addons.get("proxyserver")
+        for handler in list(getattr(proxyserver, "connections", {}).values()):
+            hostport = self.tunnels.get(handler.client.id)
+            if hostport and any(rx.search(hostport) for rx in added):
+                try:
+                    handler.transports[handler.client].writer.close()
+                except Exception as exc:  # noqa: BLE001
+                    ctx.log.warn(f"Blackwall: could not close tunnel to {hostport}: {exc}")
 
     def _apply_network(self, wanted: dict) -> None:
         status = {"applied_at": time.time(), "options": wanted, "error": None,
