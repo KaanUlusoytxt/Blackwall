@@ -556,6 +556,10 @@ def run_authz(
     header). Also "unknown": a low reply carrying a different e-mail address than the original (the
     low user's own identity), and one about a different object id than the requested one (an
     upsert that created the object in the low user's own account).
+    Empty responses prove nothing: when the privileged original's JSON body carries no data (every
+    value is [], {}, null or "", e.g. {"d_1": []}) and the low/unauth reply is identical, the verdict
+    is "unknown" ("empty response, carries no data") and no issue is reported. A non-empty identical
+    body is still "bypassed".
     The original is re-sent (as the privileged user) only for GET/HEAD/OPTIONS. For POST/PUT/PATCH/
     DELETE the response recorded in History is used instead (a re-send would change the target's
     state and skew the comparison); without a recorded response the flow is "skipped". Row

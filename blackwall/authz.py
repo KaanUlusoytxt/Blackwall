@@ -262,6 +262,26 @@ def error_shaped(text: str) -> bool:
     return False
 
 
+EMPTY_WHY = "empty response, carries no data: the same reply for every caller proves nothing"
+
+
+def carries_no_data(text: str) -> bool:
+    """A JSON body whose every leaf is empty (``[]``, ``{}``, null, ``""``): ``{"d_1": []}``,
+    ``{"data": {"files": {}, "template": null}}``. Replaying it as another user shows no access."""
+    try:
+        data = json.loads((text or "").strip())
+    except ValueError:
+        return False
+
+    def empty(x) -> bool:
+        if isinstance(x, dict):
+            return all(empty(v) for v in x.values())
+        if isinstance(x, list):
+            return all(empty(v) for v in x)
+        return x is None or x == ""
+    return isinstance(data, (dict, list)) and empty(data)
+
+
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
           payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None,
           url: str = "") -> tuple[str, str]:
@@ -278,6 +298,8 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         return "error", rep.error or "no response"
     if not swapped:
         v = verdict(orig, rep, enforce_rx)
+        if v == "bypassed" and carries_no_data(orig.text):
+            return "unknown", EMPTY_WHY
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
                 and active.similar(own, rep):
             return "unknown", OWN_RECORD_WHY

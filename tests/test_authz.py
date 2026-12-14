@@ -640,3 +640,80 @@ def test_issue_replays_are_not_rewritten_as_scanner(api, scan_scope, app_server)
         conn.close()
     assert job["found"], job
     assert "scanner" not in srcs and srcs and set(srcs) == {"authz"}
+
+
+# -- cookies never leak between replays ------------------------------------------------
+class _SetCookieApp(_App):
+    """Same app, but every response sets cookies (as a real login-aware server would)."""
+
+    def _reply(self, status, text):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Set-Cookie", "s=sessLEAK; Path=/")
+        self.send_header("Set-Cookie", "csrf-token=leaked; Path=/")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture
+def cookie_server():
+    _App.seen = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SetCookieApp)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv.server_address[1]
+    srv.shutdown()
+
+
+def test_unauth_and_low_replays_never_carry_cookies_the_client_remembered(api, scan_scope, cookie_server):
+    a = _flow(cookie_server, "sessA", "/leaky/100")
+    b = _flow(cookie_server, "sessB", "/own/200")
+    r = api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True})
+    assert r.status_code == 200, r.text
+    _wait(api, r.json()["job_id"])
+    seen = [s for s in _App.seen if s["path"] == "/leaky/100"]
+    assert len(seen) >= 3
+    cookies = [s["headers"].get("Cookie") for s in seen]
+    assert cookies.count("s=sessA") == 1                       # the privileged original, as recorded
+    assert cookies.count("s=sessB") == 1                       # the low replay: only the low cookie
+    assert cookies.count(None) == 1                            # unauth: no Cookie header at all
+    assert not any("LEAK" in (c or "") or "csrf-token" in (c or "") for c in cookies)
+
+
+def test_session_jar_never_applies_to_authz_replays():
+    from blackwall import session
+    cfg = {"session": {"cookie_jar": {"enabled": True, "tools": ["repeater", "authz"]}}}
+    assert session.jar_applies(cfg, "repeater")
+    assert not session.jar_applies(cfg, "authz")
+    assert not session.jar_applies(cfg, "authz", True)
+
+
+# -- empty identical responses are not a bypass ---------------------------------------
+@pytest.mark.parametrize("body", [
+    '{"d_447198174758":[]}',
+    '{"data":{"files":{},"folders":{},"metadataTemplate":null,"metadataTemplateUniqueKey":null}}',
+    '[]', '{"a":{"b":[{}, null, ""]}}',
+])
+def test_identical_empty_body_is_unknown_not_bypassed(body):
+    mk = lambda t: active.Resp(200, t, [], 0.0, None)
+    v, why = authz.judge(mk(body), mk(body), None)
+    assert v == "unknown" and "empty response" in why and "no data" in why
+
+
+@pytest.mark.parametrize("body", ['{"d_1":[{"id":5}]}', '{"data":{"files":{"a":1}}}', '{"ok":true}', '{"n":0,"on":false}'])
+def test_identical_non_empty_body_is_still_bypassed(body):
+    mk = lambda t: active.Resp(200, t, [], 0.0, None)
+    assert authz.judge(mk(body), mk(body), None)[0] == "bypassed"
+    assert not authz.carries_no_data("not json at all") and not authz.carries_no_data("")
+
+
+def test_tool_client_drops_cookies_it_was_given_or_learned():
+    from blackwall import httpsend
+    client = httpx.AsyncClient()
+    client.cookies.set("z", "remembered", domain="127.0.0.1")
+    req, _raw = httpsend.build_request(client, method="GET", url="http://127.0.0.1:1/x", headers=[("Host", "x")], body=None)
+    assert "cookie" not in req.headers
+    req, _raw = httpsend.build_request(client, method="GET", url="http://127.0.0.1:1/x",
+                                       headers=[("Cookie", "mine=1")], body=None)
+    assert req.headers["cookie"] == "mine=1"

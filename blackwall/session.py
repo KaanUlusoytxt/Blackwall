@@ -185,6 +185,9 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
 # Tools whose request the user writes by hand: the jar fills in missing cookies but
 # never overwrites one the user typed (an edited session cookie, a §payload§ in a
 # cookie). Scanners and crawlers replay old requests, so there the jar wins.
+# Replays that must test exactly the credentials they were given: the jar neither adds cookies to
+# them nor learns from their responses (a low user's Set-Cookie would otherwise reach other tools).
+NO_JAR_TOOLS = frozenset({"authz"})
 USER_AUTHORED_TOOLS = {"repeater", "intruder", "race"}
 
 
@@ -422,6 +425,8 @@ def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
 def jar_applies(cfg: dict, tool: str, jar: Optional[bool] = None) -> bool:
     """Does the jar add cookies to this request? ``jar`` is the per-request choice
     (Repeater tab / Intruder checkbox); None falls back to the global tool list."""
+    if tool in NO_JAR_TOOLS:
+        return False
     return tool in cfg["session"]["cookie_jar"]["tools"] if jar is None else bool(jar)
 
 
@@ -587,7 +592,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         if req.extensions.get("bw_plugins_changed"):
             notes.append("plugins: request modified")
         resp = await httpsend.send_async(client, req, follow_redirects)
-        if cfg["session"]["cookie_jar"]["enabled"] and not keep:
+        if cfg["session"]["cookie_jar"]["enabled"] and not keep and tool not in NO_JAR_TOOLS:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
         return resp, req, sent_raw, notes
