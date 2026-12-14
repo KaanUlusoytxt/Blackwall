@@ -438,6 +438,7 @@ class Resp:
     error: Optional[str] = None
     req: Optional[httpx.Request] = None
     raw: Optional[httpx.Response] = field(default=None, repr=False)
+    hist_id: Optional[int] = None      # History id when the sender already stored this exchange
 
     def header(self, name: str) -> str:
         n = name.lower()

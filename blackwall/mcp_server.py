@@ -552,7 +552,10 @@ def run_authz(
     set, "status": "error"/"denied"/"forbidden", ...) while the original's does not is "enforced".
     A low replay equal to the low user's OWN earlier response for the same method + path in
     History (identity-free paths such as /me or /.../self return each caller their own record) is
-    "unknown", never "bypassed".
+    "unknown", never "bypassed" (the record is found by cookie overlap, not an identical Cookie
+    header). Also "unknown": a low reply carrying a different e-mail address than the original (the
+    low user's own identity), and one about a different object id than the requested one (an
+    upsert that created the object in the low user's own account).
     The original is re-sent (as the privileged user) only for GET/HEAD/OPTIONS. For POST/PUT/PATCH/
     DELETE the response recorded in History is used instead (a re-send would change the target's
     state and skew the comparison); without a recorded response the flow is "skipped". Row

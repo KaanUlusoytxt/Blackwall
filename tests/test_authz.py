@@ -551,3 +551,92 @@ def test_non_negative_2xx_bodies_are_not_enforced_by_the_body_rule(body):
 def test_negative_body_already_in_the_original_does_not_count():
     neg = '{"success": false}'
     assert authz.judge(active.Resp(200, neg, [], 0.0), active.Resp(200, neg, [], 0.0), None)[0] == "bypassed"
+
+
+# -- false positives, field round 5 (Kayak) ---------------------------------------------------
+def _hist_flow(host, sess_cookie, path, body, method="GET", source="proxy", extra=()):
+    conn = db.connect()
+    try:
+        return db.insert_flow(conn, source=source, method=method, scheme="https", host=host, port=443, path=path,
+                              url=f"https://{host}{path}", http_version="HTTP/1.1",
+                              req_headers=[("Cookie", sess_cookie), *extra], req_body=None, status_code=200,
+                              resp_headers=[("Content-Type", "application/json")], resp_body=body.encode())
+    finally:
+        conn.close()
+
+
+def test_own_record_matches_when_session_cookies_rotate(api):
+    """Kayak renews mst_*/forterToken on every response: the low session's own earlier request never has the
+    identical Cookie header, but most of its cookies keep their values (>= OWN_COOKIE_RATIO)."""
+    from blackwall.web import app as webapp
+    host, path = "own-rot.example.test", "/api/me/self"
+    _hist_flow(host, "sid=B1; pref=en; mst_1=old1; forterToken=old2; consent=1; cluster=c1", path, '{"who":"B"}')
+    _hist_flow(host, "sid=A1; pref=tr; mst_1=a1; forterToken=a2; consent=1; cluster=c9", path, '{"who":"A"}')
+    base = active.Base("GET", f"https://{host}{path}", [("Cookie", "sid=A1")], b"")
+    # B's current Cookie: forterToken rotated, the other five values are unchanged (5/6)
+    _stored, own = webapp._authz_history(0, base, [("Cookie", "sid=B1; pref=en; mst_1=old1; forterToken=new2; consent=1; cluster=c1")])
+    assert own is not None and '"B"' in own.text
+    # A's record must never count as B's: only the session-less cookie (consent) is shared
+    _stored, own = webapp._authz_history(0, base, [("Cookie", "sid=Bx; pref=en; mst_1=n; forterToken=m; consent=1; cluster=c2")])
+    assert own is None
+
+
+def test_same_session_ratio_and_authorization():
+    ss = authz.same_session
+    low = [("Cookie", "a=1; b=2; c=3; d=4; e=5")]
+    assert ss(low, [("Cookie", "a=1; b=2; c=3; x=9")])            # 3/5 = 60%
+    assert not ss(low, [("Cookie", "a=1; b=2; x=9")])             # 2/5
+    assert not ss(low, [("Cookie", "a=9; b=9; c=9; d=9; e=9")])   # same names, other values
+    assert ss([("Authorization", "Bearer t1")], [("Authorization", "Bearer t1")])
+    assert not ss([("Authorization", "Bearer t1")], [("Authorization", "Bearer t2")])
+    # Authorization present on the low side must be equal even when the cookies match
+    assert not ss([("Cookie", "a=1; b=2"), ("Authorization", "Bearer t1")],
+                  [("Cookie", "a=1; b=2"), ("Authorization", "Bearer t2")])
+    assert not ss([], [("Cookie", "a=1")])
+
+
+def test_low_response_with_the_low_users_own_email_is_unknown():
+    mk = lambda t, st=200: active.Resp(st, t, [], 0.0)
+    pad = ',"plan":"premium","name":"' + "n" * 60 + '"}'
+    orig = mk('{"userEmail":"a@x.com"' + pad)
+    low = mk('{"userEmail":"b@x.com"' + pad)
+    v, why = authz.judge(orig, low, None)
+    assert v == "unknown" and "low user's own identity" in why
+    # identical, identity-free body keeps the old behaviour
+    same = mk('{"allowDataSharing":true,"flag":"' + "z" * 60 + '"}')
+    assert authz.judge(same, same, None)[0] == "bypassed"
+    # the same e-mail in both is not "own identity"
+    assert authz.judge(orig, orig, None)[0] == "bypassed"
+
+
+def test_upsert_into_the_low_users_own_account_is_unknown():
+    mk = lambda t, st=200: active.Resp(st, t, [], 0.0)
+    tail = ',"name":"Traveler","country":"TR","passport":"' + "p" * 40 + '"}'
+    orig = mk('{"travelerId":4481003' + tail)
+    low = mk('{"travelerId":4481005' + tail)
+    url = "https://www.example.test/i/api/account/traveler/v1/4481003"
+    v, why = authz.judge(orig, low, None, url=url)
+    assert v == "unknown" and "different object id" in why
+    # id echoed unchanged: still a bypass; id absent from the original: untouched
+    assert authz.judge(orig, orig, None, url=url)[0] == "bypassed"
+    assert authz.judge(mk('{"x":1' + tail), mk('{"x":1' + tail), None, url=url)[0] == "bypassed"
+    # query values count too
+    assert authz.judge(orig, low, None, url="https://e.test/t?id=4481003")[0] == "unknown"
+
+
+def test_issue_replays_are_not_rewritten_as_scanner(api, scan_scope, app_server):
+    """A reported finding used to re-store the replay with source 'scanner' next to the 'authz' copy."""
+    a = _flow(app_server, "sessA", "/leaky/100")
+    b = _flow(app_server, "sessB", "/own/200")
+    conn = db.connect()
+    conn.execute("DELETE FROM flows WHERE source IN ('authz', 'scanner')")
+    conn.close()
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True,
+                                                  "replace": [{"from": "100", "to": "200"}]}).json()["job_id"])
+    conn = db.connect()
+    try:
+        srcs = [r["source"] for r in conn.execute("SELECT source FROM flows WHERE id > ?", (b,))]
+    finally:
+        conn.close()
+    assert job["found"], job
+    assert "scanner" not in srcs and srcs and set(srcs) == {"authz"}

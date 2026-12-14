@@ -1743,11 +1743,12 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
                 client, tool=tool, method=method, url=url, headers=headers, body=body_bytes or None,
                 follow_redirects=False, verify_tls=False)
             job["requests"] += 1
+            hist_id = None
             if history:         # every request the tool really sent is visible in History (source = tool)
                 try:
                     conn = db.connect()
                     try:
-                        target._store(conn, tool, req, resp, time.time() - (time.perf_counter() - started))
+                        hist_id = target._store(conn, tool, req, resp, time.time() - (time.perf_counter() - started))
                     finally:
                         conn.close()
                 except Exception as exc:  # noqa: BLE001 — History is a record, never a reason to fail a replay
@@ -1755,7 +1756,7 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
             # leave the rate-limit wait out: time-based checks compare response times
             took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
-                               took, None, req, resp)
+                               took, None, req, resp, hist_id)
         except Exception as exc:  # noqa: BLE001
             job["requests"] += 1
             return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
@@ -1772,7 +1773,9 @@ def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidenc
     conn = db.connect()
     try:
         fid = flow_id
-        if r is not None and r.req is not None and r.raw is not None:
+        if r is not None and r.hist_id:      # the sender already put this exchange in History (authz): link it
+            fid = r.hist_id
+        elif r is not None and r.req is not None and r.raw is not None:
             fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
         sp = urlsplit(base_url)
         passive.init(conn)
@@ -2127,8 +2130,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
         for r in rows:
             if urlsplit(r["url"]).path != sp.path:
                 continue
-            have = {k.lower(): v for k, v in json.loads(r["req_headers"] or "[]") if k.lower() in authz.AUTH_HEADERS}
-            if all(have.get(k) == v for k, v in creds.items()):
+            if authz.same_session(low, json.loads(r["req_headers"] or "[]")):
                 return stored, _resp_of_row(r)
         return stored, None
     finally:
