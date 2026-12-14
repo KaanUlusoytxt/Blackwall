@@ -297,6 +297,7 @@ def send_request(
     follow_redirects: bool = False,
     max_body_chars: int = MAX_BODY_CHARS,
     body_base64: Optional[str] = None,
+    use_jar: bool = False,
 ) -> dict:
     """Send a single HTTP request (Blackwall Repeater) and return the response.
 
@@ -317,6 +318,11 @@ def send_request(
         max_body_chars: clip the returned body (0 = full).
         body_base64: request body as base64 — for binary bodies such as file uploads
             (optional). Mutually exclusive with body. A 301/302/303 hop drops the body.
+        use_jar: default False = the request carries exactly the headers you give (no cookies
+            are added from Blackwall's shared cookie jar). True = Repeater's jar behaviour:
+            missing cookies are added from the jar (cookies you typed are kept). Session rules
+            (macros) configured for Repeater still apply either way. Anything the jar or a rule
+            added is reported in the result (cookies_added_by_jar, session_notes).
     """
     if body is not None and body_base64 is not None:
         raise ValueError("give body or body_base64, not both")
@@ -339,6 +345,7 @@ def send_request(
                 "body_text": cur_body,
                 "body_base64": cur_b64,
                 "verify_tls": verify_tls,
+                "use_jar": bool(use_jar),
                 # Redirects are followed here, hop by hop, so every hop is
                 # checked against the allow-list before it is requested.
                 "follow_redirects": False,
@@ -356,9 +363,14 @@ def send_request(
             if f.get("status_code") in (301, 302, 303) and cur_method.upper() != "HEAD":
                 cur_method, cur_body, cur_b64 = "GET", None, None
     body_obj = f.get("resp_body") or {}
+    notes = [n for n in (f.get("session_notes") or []) if isinstance(n, str)]
+    jar_added = [n.strip() for note in notes if note.startswith("cookie jar: ") and not note.startswith("cookie jar: kept")
+                 for n in note[len("cookie jar: "):].split(",") if n.strip()]
     return {
         "flow_id": f.get("id"),
         "redirects": redirects,
+        "session_notes": notes,
+        "cookies_added_by_jar": jar_added,
         "status": f.get("status_code"),
         "reason": f.get("reason"),
         "error": f.get("error"),
@@ -380,6 +392,7 @@ def run_intruder(
     verify_tls: bool = False,
     follow_redirects: bool = False,
     max_wait: float = 60.0,
+    use_jar: bool = False,
 ) -> dict:
     """Replay a raw request with payloads (Blackwall Intruder) and return the result table.
 
@@ -401,6 +414,8 @@ def run_intruder(
         verify_tls: TLS verification.
         follow_redirects: ignored — redirects are never followed via MCP (allow-list safety).
         max_wait: maximum wait for results (s).
+        use_jar: default False = requests carry only the cookies in request_text (the shared
+            cookie jar adds nothing). True = Intruder's jar behaviour (missing cookies added).
     """
     import time as _time
 
@@ -425,6 +440,7 @@ def run_intruder(
         # A redirect could leave the allow-list; Intruder does not follow them via MCP.
         "follow_redirects": False,
         "grep": grep or [],
+        "use_jar": bool(use_jar),
     }
     with _client() as c:
         r = c.post("/api/intruder/start", json=payload)
@@ -456,6 +472,8 @@ def run_intruder(
         }
         if grep_terms:
             item["grep"] = {term: bool(hit) for term, hit in zip(grep_terms, row.get("grep", []))}
+        if row.get("session"):
+            item["session_notes"] = row["session"]
         results.append(item)
 
     return {

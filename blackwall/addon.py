@@ -333,6 +333,10 @@ class BlackwallAddon:
         jar = cfg.get("session", {}).get("cookie_jar", {})
         if not (jar.get("enabled") and jar.get("from_proxy")) or flow.response is None:
             return
+        if self.is_agent_flow(flow):
+            # Agent browser profiles keep their own cookies; several personas feeding one
+            # shared jar would mix their sessions (newest wins per name).
+            return
         set_cookies = flow.response.headers.get_all("set-cookie")
         if set_cookies:
             try:
