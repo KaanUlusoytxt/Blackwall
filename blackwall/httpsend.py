@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from http.cookiejar import DefaultCookiePolicy
 from typing import Optional, Union
 
 import httpx
@@ -149,6 +150,19 @@ def render_sent(req: httpx.Request) -> str:
         return wire.decode("latin-1")
 
 
+def stateless(client: Union[httpx.Client, httpx.AsyncClient]) -> None:
+    """Make the client forget cookies: it neither stores Set-Cookie nor adds remembered cookies.
+    A tool client is shared by many requests (authz low / unauth replays, intruder payloads), so a
+    cookie one response set must never ride on a later request. Cookies are only what the request
+    itself carries (Blackwall's own session jar merges into the headers, not into the client)."""
+    jar = client.cookies.jar
+    if getattr(jar, "_bw_stateless", False):
+        return
+    jar.set_policy(DefaultCookiePolicy(allowed_domains=[]))
+    jar.clear()
+    jar._bw_stateless = True
+
+
 def build_request(
     client: Union[httpx.Client, httpx.AsyncClient],
     *,
@@ -163,6 +177,7 @@ def build_request(
     Returns (request, sent_raw). Sending (sync/async) is up to the caller, but the
     prepared Request is byte-identical for both tools.
     """
+    stateless(client)
     final_headers = recompute_headers(headers, body)
     # Add the configured global (researcher) headers to every outgoing request,
     # overwriting any existing header with the same name.
