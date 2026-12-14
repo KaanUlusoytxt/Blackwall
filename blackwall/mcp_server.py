@@ -483,7 +483,8 @@ def _authz_compact(job: dict) -> dict:
         sp = urlsplit(r.get("url", ""))
         row = {"flow_id": r.get("flow_id"), "method": r.get("method"),
                "path": _clip(sp.path + (f"?{sp.query}" if sp.query else ""), 200),
-               "orig": {"status": r.get("orig_status"), "len": r.get("orig_len")}}
+               "orig": {"status": r.get("orig_status"), "len": r.get("orig_len"),
+                        **({"source": r["orig_source"]} if r.get("orig_source") else {})}}
         if r.get("skipped"):
             row["skipped"] = r["skipped"]
             summary["skipped"] += 1
@@ -520,6 +521,7 @@ def run_authz(
     unauth: bool = True,
     replace: Optional[list[dict]] = None,
     swap_with_privileged: bool = False,
+    resend_original: bool = False,
     enforce_regex: Optional[str] = None,
     low_header_names: Optional[list[str]] = None,
     csrf_patterns: Optional[list[str]] = None,
@@ -546,6 +548,16 @@ def run_authz(
     A replay with swapped ids is "bypassed" only when it returns a substantial 2xx body that
     differs from the original and from the same replay with the original ids (echoed ids are
     ignored); empty/tiny/much smaller/error-shaped bodies and identical ones are "unknown".
+    A 2xx reply whose JSON body refuses ({"deleted": false}, {"success": false}, "error"/"errors"
+    set, "status": "error"/"denied"/"forbidden", ...) while the original's does not is "enforced".
+    A low replay equal to the low user's OWN earlier response for the same method + path in
+    History (identity-free paths such as /me or /.../self return each caller their own record) is
+    "unknown", never "bypassed".
+    The original is re-sent (as the privileged user) only for GET/HEAD/OPTIONS. For POST/PUT/PATCH/
+    DELETE the response recorded in History is used instead (a re-send would change the target's
+    state and skew the comparison); without a recorded response the flow is "skipped". Row
+    orig.source says "resent" or "history". Every request the tool sends is written to History
+    with source "authz".
     low_from_flow_id must be on the SAME host as every tested flow (a session is never sent to
     another host) and in the allow-list.
 
@@ -560,6 +572,8 @@ def run_authz(
         unauth: also replay without Cookie/Authorization.
         replace: list of {"from": str, "to": str} literal substitutions.
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
+        resend_original: also re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of
+            using History's response. DANGEROUS: it repeats the privileged action on the target.
         enforce_regex: response text that means "denied" (e.g. "(?i)access denied").
         low_header_names: header names lifted from low_from_flow_id and stripped from the replays
             (default Cookie, Authorization), e.g. ["cookie", "x-api-key"].
@@ -587,7 +601,7 @@ def run_authz(
             "flow_ids": flow_ids or [], "host": host, "path_prefix": path_prefix,
             "low_headers": low_headers or "", "low_from_flow_id": low_from_flow_id, "unauth": unauth,
             "replace": [{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (replace or [])],
-            "swap_with_privileged": swap_with_privileged, "enforce_regex": enforce_regex or "",
+            "swap_with_privileged": swap_with_privileged, "resend_original": resend_original, "enforce_regex": enforce_regex or "",
             "max_requests": max_requests,
         }
         if low_header_names is not None:

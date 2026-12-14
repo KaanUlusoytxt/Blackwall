@@ -309,3 +309,47 @@ def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_facto
         proc.terminate()
         proc.wait(timeout=10)
         config.save(before)
+
+
+def test_passthrough_added_live_drops_established_intercepted_tunnel(wire, tmp_path_factory, monkeypatch):
+    """A host added to the passthrough list while the engine runs must take effect for a browser that
+    already holds an intercepted keep-alive tunnel to it: that connection is closed so the next CONNECT
+    is tunnelled (before, only a restart helped: the old tunnel kept answering BLOCKED)."""
+    import ssl
+    from conftest import _free_port, start_mitm
+    port, agent_port = _free_port(), _free_port()
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["target.test"], excluded_hosts=[], match_replace=[],
+                     network=dict(before["network"], upstream=f"http://127.0.0.1:{wire.port}", passthrough=[])))
+    proc = start_mitm(tmp_path_factory.mktemp("mitm-live"), port, agent_port)
+    try:
+        s = socket.create_connection(("127.0.0.1", agent_port), timeout=3)
+        s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
+        assert s.recv(200).startswith(b"HTTP/1.1 200")
+        ctxt = ssl.create_default_context()
+        ctxt.check_hostname, ctxt.verify_mode = False, ssl.CERT_NONE
+        t = ctxt.wrap_socket(s, server_hostname="www.google.com")
+        t.sendall(b"GET /x HTTP/1.1\r\nHost: www.google.com\r\n\r\n")
+        assert t.recv(400).startswith(b"HTTP/1.1 403")          # intercepted and out of scope
+        config.save(dict(config.load(), network=dict(config.load()["network"], passthrough=["www.google.com"])))
+        t.settimeout(1.0)
+        closed = _wait_for(lambda: _closed(t), 10)
+        assert closed, "the established intercepted tunnel stayed open after the passthrough change"
+        wire.requests.clear()
+        _talk(agent_port, b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\nGARBAGE")
+        assert any(r.startswith(b"CONNECT www.google.com:443") for r in wire.requests)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        config.save(before)
+
+
+def _closed(sock) -> bool:
+    try:
+        sock.sendall(b"GET /x HTTP/1.1\r\nHost: www.google.com\r\n\r\n")
+        return sock.recv(400) == b""
+    except socket.timeout:
+        return False
+    except OSError:
+        return True
