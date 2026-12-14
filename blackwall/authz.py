@@ -168,6 +168,55 @@ ORIG_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the original is re-sent for t
 OWN_RECORD_WHY = "low session's own record at an identity-free path"
 
 
+OWN_COOKIE_RATIO = 0.6   # share of the low session's cookies that must keep their value in a History record
+OWN_IDENTITY_WHY = "low response carries the low user's own identity"
+OTHER_OBJECT_WHY = ("response is about a different object id than the one requested (likely created/upserted "
+                    "in the low user's own account)")
+EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+ID_RX = re.compile(r"\d{3,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def _cookie_pairs(headers) -> dict[str, str]:
+    out = {}
+    for k, v in headers:
+        if k.lower() == "cookie":
+            for part in v.split(";"):
+                n, sep, val = part.strip().partition("=")
+                if sep and n:
+                    out[n] = val
+    return out
+
+
+def same_session(low, rec) -> bool:
+    """A History record was made by the low session: Authorization (if the low session has one) is equal and
+    at least ``OWN_COOKIE_RATIO`` of the low cookies hold the same value in the record. Exact Cookie equality is
+    useless: sites renew tracking cookies on every response, while session-less cookies (consent...) are shared by
+    every user and only the ratio keeps another user's record out."""
+    la = next((v for k, v in low if k.lower() == "authorization"), None)
+    ra = next((v for k, v in rec if k.lower() == "authorization"), None)
+    if la is not None and la != ra:
+        return False
+    lc, rc = _cookie_pairs(low), _cookie_pairs(rec)
+    if not lc:
+        return la is not None
+    return sum(1 for n, v in lc.items() if rc.get(n) == v) / len(lc) >= OWN_COOKIE_RATIO
+
+
+def other_object(url: str, orig_text: str, rep_text: str) -> bool:
+    """An id (3+ digits / UUID) from the request path or query sits in the original body under a JSON key, and the
+    reply holds a different value under that key: the server answered about another object."""
+    sp = urlsplit(url)
+    toks = {t for t in ID_RX.findall(re.sub(r"[/=&]", " ", sp.path + " " + sp.query)) if t in orig_text}
+    for t in toks:
+        if t in rep_text:
+            continue
+        for key in re.findall(r'"([^"]+)"\s*:\s*"?' + re.escape(t) + r'\b', orig_text):
+            m = re.search(r'"' + re.escape(key) + r'"\s*:\s*"?([^",}\s]+)', rep_text)
+            if m and m.group(1) != t:
+                return True
+    return False
+
+
 def same_shape_list(a: str, b: str) -> bool:
     """Both bodies are non-empty JSON arrays whose elements look alike (same type, same keys for
     objects): a leaked LIST endpoint with fewer rows (20 vs 5) is still the same kind of data."""
@@ -214,7 +263,8 @@ def error_shaped(text: str) -> bool:
 
 
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
-          payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None) -> tuple[str, str]:
+          payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None,
+          url: str = "") -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
     body is the sign of access to another object (bypassed), and an identical one only means
     the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
@@ -231,6 +281,12 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
                 and active.similar(own, rep):
             return "unknown", OWN_RECORD_WHY
+        if v == "bypassed":
+            mine, theirs = set(EMAIL_RX.findall(rep.text)), set(EMAIL_RX.findall(orig.text))
+            if mine - theirs and theirs - mine:
+                return "unknown", OWN_IDENTITY_WHY
+            if url and other_object(url, orig.text, rep.text):
+                return "unknown", OTHER_OBJECT_WHY
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -293,7 +349,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     rbase, changed = apply_replacements(base, repl)
 
     def cell(r, swapped, baseline=None, own=None):
-        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline, own)
+        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
