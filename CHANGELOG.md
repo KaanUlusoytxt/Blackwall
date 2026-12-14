@@ -3,6 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## 0.16.4 — 2026-12-14
+Seventh field round (Box): the shared cookie jar mixed two test accounts.
+- **Agent browsers do not feed the cookie jar:** Set-Cookie seen on the agent browser's listener is no longer stored in the shared session jar. Each agent browser profile keeps its own cookies; two personas (A and B) through one jar produced a mixed Cookie header (one user's session cookie, the other's id).
+- **MCP `send_request` / `run_intruder`, `use_jar` (default off):** requests carry exactly the headers given; `use_jar=true` restores Repeater/Intruder jar behaviour. Cookies the jar added are reported (`cookies_added_by_jar`, `session_notes`). Session rules (macros) configured for Repeater still apply and are reported.
+- 485 tests.
+
 ## 0.16.3 — 2026-12-14
 Sixth field round (Box): `run_authz` replays.
 - **Tool requests carry no remembered cookies:** the shared HTTP client of the tools kept `Set-Cookie` from earlier responses and added it to later requests, so `run_authz`'s unauthenticated replay went out with the low user's session (and other tools could mix sessions the same way). Tool clients now neither store nor add cookies; a request carries only the cookies it was given. Blackwall's session cookie jar never applies to `authz` replays and does not learn from them. Side effect: cookies set inside a redirect chain are no longer carried to the next hop.
