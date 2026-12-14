@@ -3,6 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## 0.16.3 — 2026-12-14
+Sixth field round (Box): `run_authz` replays.
+- **Tool requests carry no remembered cookies:** the shared HTTP client of the tools kept `Set-Cookie` from earlier responses and added it to later requests, so `run_authz`'s unauthenticated replay went out with the low user's session (and other tools could mix sessions the same way). Tool clients now neither store nor add cookies; a request carries only the cookies it was given. Blackwall's session cookie jar never applies to `authz` replays and does not learn from them. Side effect: cookies set inside a redirect chain are no longer carried to the next hop.
+- **`run_authz`, empty responses:** a low/unauth reply equal to an original that carries no data (JSON whose values are all `[]`, `{}`, `null` or `""`) is `unknown`, not `bypassed`.
+- 479 tests.
+
 ## 0.16.2 — 2026-12-14
 Fifth field round (Kayak): three `run_authz` false positives.
 - **`run_authz`, own record:** the low session's own History record is now matched by cookie overlap (at least 60% of the low cookies keep their value, Authorization equal when present) instead of an identical Cookie header, which never held once a site renews tracking cookies on every response. A low response carrying a different e-mail address than the original (the low user's own identity) is `unknown`.
