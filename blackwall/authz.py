@@ -64,6 +64,35 @@ def parse_header_lines(text: str) -> list[tuple[str, str]]:
     return out
 
 
+# 2xx JSON bodies that say "no": narrow on purpose (a false "enforced" hides a real finding)
+DENY_FLAGS = ("success", "ok", "deleted", "updated", "allowed", "authorized", "authorised", "result")
+DENY_STATUS = ("error", "denied", "forbidden", "unauthorized", "unauthorised", "failed", "failure", "fail")
+
+
+def negative_body(text: str) -> Optional[str]:
+    """Why a 2xx JSON body is really a refusal (``{"deleted": false}``, ``{"success": false}``,
+    ``{"error": "..."}``, ``{"status": "denied"}``), or None. Top level only (plus one ``data`` /
+    ``result`` / ``response`` object); a falsy ``error`` (null, "", [], {}) never counts."""
+    try:
+        data = json.loads((text or "").strip())
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    for obj in [data, *(data[k] for k in ("data", "result", "response") if isinstance(data.get(k), dict))]:
+        low = {str(k).lower(): v for k, v in obj.items()}
+        for k in DENY_FLAGS:
+            if low.get(k) is False:
+                return f'"{k}": false'
+        for k in ("error", "errors"):
+            if low.get(k):
+                return f'"{k}" is set'
+        st = low.get("status")
+        if isinstance(st, str) and st.strip().lower() in DENY_STATUS:
+            return f'"status": "{st}"'
+    return None
+
+
 def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern]) -> str:
     if rep.error or rep.status is None:
         return "error"
@@ -74,6 +103,8 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
         return "enforced"
     if enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text):
         return "enforced"
+    if 200 <= rep.status < 300 and negative_body(rep.text) and not negative_body(orig.text):
+        return "enforced"       # 200 OK, but the body says it was refused
     if rep.status != orig.status:
         return "enforced" if rep.status >= 400 else "unknown"
     if active.similar(orig, rep):
@@ -133,6 +164,8 @@ ERROR_TEXT = re.compile(r"(?i)\b(not found|no such|does not exist|doesn't exist|
 MIN_BODY = 20          # a 2xx body shorter than this proves nothing
 MIN_RATIO = 0.5        # ... and neither does one much smaller than the original
 SAFE_METHODS = ("GET", "HEAD")   # the unannounced low baseline is sent for these only (see test_request)
+ORIG_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")   # the original is re-sent for these only (else History's copy)
+OWN_RECORD_WHY = "low session's own record at an identity-free path"
 
 
 def same_shape_list(a: str, b: str) -> bool:
@@ -181,18 +214,23 @@ def error_shaped(text: str) -> bool:
 
 
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
-          payloads=(), baseline: Optional[active.Resp] = None) -> tuple[str, str]:
+          payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None) -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
     body is the sign of access to another object (bypassed), and an identical one only means
     the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
     bodies before comparing, so a page echoing the id is not "different data". ``baseline`` is the
     same replay with the original ids and the same session: the swapped reply must differ from it
-    too. A bypass needs a confident answer: tiny, much smaller or error-shaped 2xx bodies stay
+    too. ``own`` is the low session's own earlier response to the same method + path (History):
+    an identity-free path (``/me``, ``/…/self``) hands every caller their own record, so a replay
+    equal to it is the low user's data, not a bypass ("unknown"). A bypass needs a confident answer: tiny, much smaller or error-shaped 2xx bodies stay
     "unknown"."""
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
         v = verdict(orig, rep, enforce_rx)
+        if v == "bypassed" and own is not None and not own.error and own.status is not None \
+                and active.similar(own, rep):
+            return "unknown", OWN_RECORD_WHY
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -216,7 +254,10 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
 
 
 async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitable[active.Resp]],
-                       report: Callable[..., None]) -> dict:
+                       report: Callable[..., None], stored: Optional[active.Resp] = None,
+                       own: Optional[active.Resp] = None) -> dict:
+    """``stored``: the original response as History recorded it (used instead of re-sending a
+    state-changing original). ``own``: the low session's own response to this method + path."""
     enforce_rx = re.compile(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
     repl = [tuple(x) for x in job.get("replace") or []]
@@ -234,7 +275,16 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     if not any(k.lower() in AUTH_HEADERS for k, _ in base.headers):
         row["skipped"] = "original request carries no Cookie/Authorization"
         return row
-    orig = await send(base.url, base.headers, base.body)
+    if base.method.upper() in ORIG_SAFE_METHODS or job.get("resend_original"):
+        orig, row["orig_source"] = await send(base.url, base.headers, base.body), "resent"
+    elif stored is not None and not stored.error and stored.status is not None:
+        # re-sending a POST/PUT/DELETE as the privileged user would change the target's state (a second
+        # "grant" fails, a second "delete" finds nothing) and make the comparison meaningless
+        orig, row["orig_source"] = stored, "history"
+    else:
+        row["skipped"] = (f"{base.method} may change state and History has no response for it: the original was not "
+                          "re-sent (resend_original=true to allow it)")
+        return row
     row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, 120))
     if orig.error:
         row["error"] = orig.error
@@ -242,8 +292,8 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
     rbase, changed = apply_replacements(base, repl)
 
-    def cell(r, swapped, baseline=None):
-        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline)
+    def cell(r, swapped, baseline=None, own=None):
+        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline, own)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
@@ -261,7 +311,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                 row["low_baseline_skipped"] = (f"{base.method} may change the privileged user's object: "
                                                "no baseline sent (baseline_unsafe_methods=true to allow it)")
         r = await send(rbase.url, cleaned(rbase.headers) + low_headers, rbase.body)
-        v, row["low"] = cell(r, bool(changed), baseline)
+        v, row["low"] = cell(r, bool(changed), baseline, own)
         if v == "bypassed" and not trivial:
             report("authz-bypass", base, f"{row['low']['reason']}: {r.status}, {len(r.text)} B", r)
     if job["unauth"]:

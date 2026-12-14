@@ -4,6 +4,11 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+Fourth field round (Krisp, Kayak).
+- **Passthrough live:** a host added to `network.passthrough` while the engine runs now also takes effect for a browser that already holds an intercepted keep-alive tunnel to it (that connection is closed so the next CONNECT is tunnelled); before, only a restart helped. Loopback / UI stay blocked.
+- **`run_authz`, `/self` paths:** a low replay equal to the low session's own earlier response to the same method + path (identity-free `/me`, `/…/self`) is `unknown`, not `bypassed`.
+- **`run_authz`, state-changing originals:** POST/PUT/PATCH/DELETE originals are no longer re-sent; History's recorded response is the baseline (no response: row skipped). New `resend_original` parameter opts in. Every request `run_authz` sends is now written to History with source `authz`.
+- **`run_authz`, 200 with a refusing body:** `{"deleted": false}`, `{"success": false}`, set `error`/`errors`, `"status": "error"/"denied"/"forbidden"` count as `enforced`.
 
 ## 0.16.0 — 2026-12-12
 Second field round (Krisp): gaps that blocked the agent tools.

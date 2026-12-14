@@ -1491,7 +1491,7 @@ def _scan_bases(conn, body: ScanIn) -> list[tuple[int, active.Base]]:
         rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
     out, seen = [], set()
     for r in rows:
-        if r["source"] in ("blocked", "scanner", "intruder"):
+        if r["source"] in ("blocked", "scanner", "intruder", "authz"):
             continue
         headers = json.loads(r["req_headers"]) if r["req_headers"] else []
         b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers],
@@ -1724,7 +1724,7 @@ def _new_tool_job(kind: str, **fields) -> dict:
     return job
 
 
-def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str):
+def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, history: bool = False):
     pace = {"next": 0.0}
     lock = asyncio.Lock()
 
@@ -1743,6 +1743,15 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str):
                 client, tool=tool, method=method, url=url, headers=headers, body=body_bytes or None,
                 follow_redirects=False, verify_tls=False)
             job["requests"] += 1
+            if history:         # every request the tool really sent is visible in History (source = tool)
+                try:
+                    conn = db.connect()
+                    try:
+                        target._store(conn, tool, req, resp, time.time() - (time.perf_counter() - started))
+                    finally:
+                        conn.close()
+                except Exception as exc:  # noqa: BLE001 — History is a record, never a reason to fail a replay
+                    logging.getLogger("blackwall.authz").warning("request not written to History: %s", exc)
             # leave the rate-limit wait out: time-based checks compare response times
             took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
@@ -2084,11 +2093,46 @@ class AuthzIn(BaseModel):
     csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
     replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
     swap_with_privileged: bool = False   # 3rd replay: privileged session + replaced ids (IDOR)
+    resend_original: bool = False   # re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of using History's response
     baseline_unsafe_methods: bool = False   # also send the low-session baseline (original ids) for POST/PUT/PATCH/DELETE
     unauth: bool = True
     enforce_regex: str = ""
     delay_ms: int = 0
     max_requests: int = 200
+
+
+def _resp_of_row(r) -> Optional[active.Resp]:
+    if r is None or r["status_code"] is None or r["resp_body"] is None:
+        return None
+    raw = r["resp_plain"] if "resp_plain" in r.keys() and r["resp_plain"] is not None else r["resp_body"]
+    hdrs = [(k, v) for k, v in json.loads(r["resp_headers"] or "[]")]
+    return active.Resp(r["status_code"], (raw or b"").decode("utf-8", "replace")[:400_000], hdrs, 0.0)
+
+
+def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
+    """(stored, own) for one authz request: ``stored`` is the response History recorded for the original
+    flow; ``own`` the response to the low-privileged session's own request for the same method + path
+    (a recorded flow whose Cookie/Authorization are the low session's), if any."""
+    conn = db.connect()
+    try:
+        stored = _resp_of_row(db.get_flow_raw(conn, fid))
+        creds = {k.lower(): v for k, v in low if k.lower() in authz.AUTH_HEADERS}
+        if not creds:
+            return stored, None
+        sp = urlsplit(base.url)
+        host = (sp.hostname or "").lower()
+        rows = conn.execute("SELECT * FROM flows WHERE host = ? AND method = ? AND id != ? AND status_code IS NOT NULL"
+                            " AND source NOT IN ('blocked', 'scanner', 'intruder', 'authz') ORDER BY id DESC LIMIT 400",
+                            (host, base.method.upper(), fid)).fetchall()
+        for r in rows:
+            if urlsplit(r["url"]).path != sp.path:
+                continue
+            have = {k.lower(): v for k, v in json.loads(r["req_headers"] or "[]") if k.lower() in authz.AUTH_HEADERS}
+            if all(have.get(k) == v for k, v in creds.items()):
+                return stored, _resp_of_row(r)
+        return stored, None
+    finally:
+        conn.close()
 
 
 @app.post("/api/authz")
@@ -2144,7 +2188,7 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, f"low_from_flow_id host '{low_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
-                        replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, low_strip=strip, low_strip_rx=strip_rx,
+                        replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
 
     async def run():
@@ -2152,11 +2196,12 @@ async def api_authz(body: AuthzIn):
             for fid, base in bases:
                 if job["state"] != "running":
                     break
-                send = _sender(job, client, "authz", base.method)
+                send = _sender(job, client, "authz", base.method, history=True)
 
                 def report(itype, b, evidence, r, _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid)
-                row = await authz.test_request(job, base, send, report)
+                stored, own = _authz_history(fid, base, low)
+                row = await authz.test_request(job, base, send, report, stored, own)
                 row["flow_id"] = fid
                 job["rows"].append(row)
                 job["done"] += 1

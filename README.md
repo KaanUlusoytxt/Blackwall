@@ -181,7 +181,7 @@ first-class tool calls and help you work a target end to end:
 | `get_history` / `get_flow` | Browse captured traffic and read a full request/response |
 | `send_request` | Replay/tamper a single request (Repeater) |
 | `run_intruder` | Fuzz a `§...§`-marked request with payload sets + grep |
-| `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows |
+| `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows. State-changing originals are not re-sent (History's response is used unless `resend_original`); replays are written to History as `authz`; refusing 2xx bodies count as enforced |
 | `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
 | `check_oast` | Read out-of-band (interactsh) interactions |
 

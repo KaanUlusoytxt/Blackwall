@@ -24,6 +24,7 @@ class _App(BaseHTTPRequestHandler):
     """Tiny multi-tenant app. /own/<id> checks ownership, /leaky/<id> does not, POST /api/contact reads JSON."""
     protocol_version = "HTTP/1.1"
     seen: list[dict] = []
+    grants = 0
 
     def log_message(self, *a):
         pass
@@ -63,6 +64,13 @@ class _App(BaseHTTPRequestHandler):
             return self._reply(200, json.dumps(DATA_OF[pid] if pid == me else {"error": "not found", "code": 404}))
         if path.startswith("/echo/"):        # same page for any id, only echoing it
             return self._reply(200, "<html><body>" + "Welcome to the portal page. " * 12 + f"You asked for {pid}.</body></html>")
+        if path == "/api/me/self":          # identity-free: every caller gets THEIR OWN record, same shape
+            return self._reply(200, json.dumps({"id": me, "name": "User " + me, "role": "member", "plan": "free", "bio": "x" * 300}))
+        if path.startswith("/api/files/delete"):   # 200 whatever happens; the body tells
+            return self._reply(200, '{"deleted": true}' if me == "100" else '{"deleted": false}')
+        if path == "/api/grant":           # state-changing: the 2nd grant by the owner fails
+            _App.grants += 1
+            return self._reply(200, json.dumps({"success": _App.grants == 1, "n": "x" * 40}))
         if path == "/api/contact":
             cid = json.loads(body or b"{}").get("contactId", "")
             return self._reply(200, json.dumps({"contact": cid, "owner": "x" * (len(cid) + 40)}))
@@ -74,6 +82,7 @@ class _App(BaseHTTPRequestHandler):
 @pytest.fixture
 def app_server():
     _App.seen = []
+    _App.grants = 0
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _App)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv.server_address[1]
@@ -165,7 +174,7 @@ def test_swapped_ids_privileged_replay_detects_idor(api, scan_scope, app_server)
 def test_replace_in_json_body_keeps_content_length(api, scan_scope, app_server):
     body = b'{"contactId":"951283581161","portalId":100}'
     f = _flow(app_server, "sessA", "/api/contact", "POST", body)
-    r = api.post("/api/authz", json={"flow_ids": [f], "unauth": False, "swap_with_privileged": True,
+    r = api.post("/api/authz", json={"flow_ids": [f], "unauth": False, "swap_with_privileged": True, "resend_original": True,
                                      "replace": [{"from": "951283581161", "to": "42"}]})
     job = _wait(api, r.json()["job_id"])
     sent = [s for s in _App.seen if s["body"] == b'{"contactId":"42","portalId":100}']
@@ -414,7 +423,7 @@ def test_leaked_list_endpoint_with_fewer_rows_is_a_bypass():
 def test_baseline_is_not_sent_for_state_changing_methods(api, scan_scope, app_server):
     f = _flow(app_server, "sessA", "/leaky/100", method="DELETE")
     b = _flow(app_server, "sessB", "/leaky/200")
-    job = _swap_job(api, f, low_from_flow_id=b)
+    job = _swap_job(api, f, low_from_flow_id=b, resend_original=True)
     row = job["rows"][0]
     assert "low_baseline" not in row and "DELETE" in row["low_baseline_skipped"]
     # nothing went out with the low session and the ORIGINAL id; the swapped low replay did
@@ -422,7 +431,7 @@ def test_baseline_is_not_sent_for_state_changing_methods(api, scan_scope, app_se
     assert ("/leaky/100", "s=sessB") not in sent and ("/leaky/200", "s=sessB") in sent
     # opt-in sends it
     _App.seen.clear()
-    job = _swap_job(api, f, low_from_flow_id=b, baseline_unsafe_methods=True)
+    job = _swap_job(api, f, low_from_flow_id=b, baseline_unsafe_methods=True, resend_original=True)
     assert ("/leaky/100", "s=sessB") in [(s["path"], s["headers"].get("Cookie")) for s in _App.seen]
     assert job["rows"][0]["low_baseline"]["verdict"] == "bypassed"
 
@@ -438,3 +447,107 @@ def test_get_baseline_is_judged_and_reported(api, scan_scope, app_server):
     f = _flow(app_server, "sessA", "/own/100")
     job = _swap_job(api, f, low_from_flow_id=b)
     assert job["rows"][0]["low_baseline"]["verdict"] == "enforced" and job["found"] == []
+
+
+# -- field round 4 -------------------------------------------------------------------------
+def _flow_resp(fid, body: str, status=200):
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE flows SET resp_body = ?, status_code = ?, resp_headers = ? WHERE id = ?",
+                     (body.encode(), status, '[["Content-Type","application/json"]]', fid))
+    finally:
+        conn.close()
+
+
+def test_identity_free_self_path_is_not_a_bypass(api, scan_scope, app_server):
+    """/self returns each caller's OWN record: the low replay looks identical to the original but is
+    the low user's own data. With the low user's own request in History it is "unknown"."""
+    a = _flow(app_server, "sessA", "/api/me/self")
+    b = _flow(app_server, "sessB", "/api/me/self")          # B's own request, the session source
+    _flow_resp(b, json.dumps({"id": "200", "name": "User 200", "role": "member", "plan": "free", "bio": "x" * 300}))
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": False,
+                                                  "resend_original": True}).json()["job_id"])
+    low = job["rows"][0]["low"]
+    assert low["verdict"] == "unknown" and "own record at an identity-free path" in low["reason"]
+    assert job["found"] == []
+
+
+def test_judge_own_record_only_downgrades_a_bypass():
+    mk = lambda t, st=200: active.Resp(st, t, [], 0.0)
+    rec = json.dumps({"id": "200", "role": "member", "name": "x" * 40})
+    assert authz.judge(mk(rec), mk(rec), None, own=mk(rec))[0] == "unknown"
+    assert authz.judge(mk(rec), mk(rec), None, own=mk('{"other": "own record of somebody else, long enough"}'))[0] == "bypassed"
+    assert authz.judge(mk(rec), mk(rec), None)[0] == "bypassed"
+
+
+def test_state_changing_original_is_not_resent(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/api/grant", "POST", b'{"user":"7"}')
+    _flow_resp(a, '{"success": true, "n": "' + "x" * 40 + '"}')
+    low = _flow(app_server, "sessB", "/own/200")
+    _App.grants = 1                     # the owner's grant already happened (that is what History recorded)
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": low, "unauth": False}).json()["job_id"])
+    row = job["rows"][0]
+    assert row["orig_status"] == 200 and row["orig_source"] == "history"
+    # the original was NOT sent again: only the low replay (and nothing as session A)
+    sent = [(s["path"], s["headers"].get("Cookie")) for s in _App.seen]
+    assert sent == [("/api/grant", "s=sessB")]
+    assert _App.grants == 2
+    # the owner's grant had succeeded once; the low replay's {"success": false} is "enforced", not "bypassed"
+    assert row["low"]["verdict"] == "enforced" and job["found"] == []
+
+
+def test_state_changing_original_without_stored_response_is_skipped_unless_opted_in(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/api/grant", "POST", b'{"user":"7"}')       # no response stored
+    low = _flow(app_server, "sessB", "/own/200")
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": low}).json()["job_id"])
+    row = job["rows"][0]
+    assert "resend_original" in row["skipped"] and row["low"] is None
+    assert _App.seen == []
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": low, "unauth": False,
+                                                  "resend_original": True}).json()["job_id"])
+    assert job["rows"][0]["orig_source"] == "resent" and _App.grants == 2       # the opt-in resends it
+
+
+def test_every_authz_request_is_written_to_history_as_authz(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/own/100")
+    b = _flow(app_server, "sessB", "/own/200")
+    conn = db.connect()
+    conn.execute("DELETE FROM flows WHERE source = 'authz'")
+    conn.close()
+    _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True}).json()["job_id"])
+    conn = db.connect()
+    try:
+        rows = conn.execute("SELECT id, path, status_code FROM flows WHERE source = 'authz' AND id > ? ORDER BY id",
+                            (b,)).fetchall()
+    finally:
+        conn.close()
+    assert [(r["path"], r["status_code"]) for r in rows] == [("/own/100", 200), ("/own/100", 403), ("/own/100", 401)]
+    # and a second authz run never takes its own replays as originals
+    job = _wait(api, api.post("/api/authz", json={"host": "127.0.0.1", "low_from_flow_id": b}).json()["job_id"])
+    assert not {r["id"] for r in rows} & {x["flow_id"] for x in job["rows"]}
+
+
+NEG = ['{"deleted": false}', '{"success": false}', '{"ok": false, "n": 1, "m": 2, "k": 3}', '{"updated": false}',
+       '{"allowed": false}', '{"authorized": false}', '{"result": false}', '{"error": "no permission"}',
+       '{"errors": [{"message": "denied"}]}', '{"status": "error", "message": "x"}', '{"status": "Forbidden"}',
+       '{"status": "denied"}']
+POS = ['{"deleted": true}', '{"success": true}', '{"error": null, "items": [1, 2, 3], "n": 3, "m": 4}',
+       '{"errors": [], "data": {"id": 1}}', '{"status": "ok"}', '{"result": {"id": 3}}', 'plain text', '[]',
+       '{"id": 7, "name": "Alice", "email": "a@x.test", "role": "admin", "error_count": 0}']
+
+
+@pytest.mark.parametrize("body", NEG)
+def test_2xx_with_negative_result_body_is_enforced(body):
+    ok = '{"deleted": true, "success": true, "result": "yes", "status": "ok"}'
+    v, why = authz.judge(active.Resp(200, ok, [], 0.0), active.Resp(200, body, [], 0.0), None)
+    assert v == "enforced", (body, why)
+
+
+@pytest.mark.parametrize("body", POS)
+def test_non_negative_2xx_bodies_are_not_enforced_by_the_body_rule(body):
+    assert authz.negative_body(body) is None
+
+
+def test_negative_body_already_in_the_original_does_not_count():
+    neg = '{"success": false}'
+    assert authz.judge(active.Resp(200, neg, [], 0.0), active.Resp(200, neg, [], 0.0), None)[0] == "bypassed"
