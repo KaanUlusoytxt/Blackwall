@@ -3,11 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## 0.16.2 — 2026-12-14
 Fifth field round (Kayak): three `run_authz` false positives.
 - **`run_authz`, own record:** the low session's own History record is now matched by cookie overlap (at least 60% of the low cookies keep their value, Authorization equal when present) instead of an identical Cookie header, which never held once a site renews tracking cookies on every response. A low response carrying a different e-mail address than the original (the low user's own identity) is `unknown`.
 - **`run_authz`, upsert:** a request-path/query id that the original body returns, but the low reply answers with a different id under the same key (an object created in the low user's account), is `unknown`, not `bypassed`.
 - **`run_authz`, History source:** a reported finding re-stored the replay as `scanner`; it now links the `authz` row that was already written.
+- 468 tests.
 
 ## 0.16.1 — 2026-12-14
 Fourth field round (Krisp, Kayak).
