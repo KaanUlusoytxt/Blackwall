@@ -3,7 +3,7 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## v0.17.0 — 2026-12-17
 Agent policy, `blackwall cage`, internal-address guard, one-time login link.
 
 **Read this first:** the request budget and the approvals cover **MCP tool calls (the engine API) only**. They are
