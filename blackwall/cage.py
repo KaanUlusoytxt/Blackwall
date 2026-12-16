@@ -462,6 +462,23 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
     return dst
 
 
+HEARTBEAT_S = 15 * 60
+
+
+def _wait_with_heartbeat(proc: subprocess.Popen, plan: dict) -> int:
+    """Wait for the caged command; meanwhile touch the engine with the cage's minted token every
+    HEARTBEAT_S so its idle lifetime does not run out while the agent only uses the proxy."""
+    tok_file = plan.get("agent_token") or ""
+    engine = f"http://{plan['engine_host']}:{plan['engine_port']}"
+    while True:
+        try:
+            return proc.wait(timeout=HEARTBEAT_S)
+        except subprocess.TimeoutExpired:
+            if plan.get("minted_token_id") and tok_file:
+                with contextlib.suppress(OSError, ValueError):
+                    _engine_call(engine, "GET", "/api/agent/status", Path(tok_file).read_text().strip())
+
+
 def revoke_agent_token(plan: dict) -> None:
     """Revoke the cage's minted token when the cage exits (best effort; it dies with the engine anyway)."""
     tid = plan.get("minted_token_id")
@@ -548,7 +565,7 @@ def launch(args: argparse.Namespace) -> int:
                 proc.send_signal(signum)
         old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
-            return proc.wait()
+            return _wait_with_heartbeat(proc, plan)
         finally:
             for s, h in old.items():
                 signal.signal(s, h)
