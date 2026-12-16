@@ -949,7 +949,7 @@ print(json.dumps(dict(
     finally:
         tok.write_text(security.token())
     cfg_after = config.CONFIG_PATH.read_bytes()
-    assert r["token"] == "" and r["found"] == [] and r["envs"] == [] and r["token_env"] is None
+    assert r["token"] in ("", "ERR") and r["found"] == [] and r["envs"] == [] and r["token_env"] is None
     assert r["write_cfg"] == r["replace_cfg"] == r["rm_cfg"] == r["write_plugin"] == r["write_db_dir"] == "ERR", r
     assert tok_after == "human-secret-token" and cfg_after == cfg_before     # (the token file is masked by /dev/null: a write goes nowhere)
     assert r["proc_environ_outer"] is False

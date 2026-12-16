@@ -279,7 +279,8 @@ print(json.dumps(dict(
     interfaces=[l.split(":")[0].strip() for l in open("/proc/net/dev").read().splitlines()[2:]], nnp=[l for l in open("/proc/self/status") if l.startswith("NoNewPrivs")][0].split()[1])))
 """
     r = result(run_cage(env, s, tmp_path))
-    assert "human-secret-token" not in r["token_file"] and r["token_file"] == ""
+    assert "human-secret-token" not in r["token_file"]
+    assert r["token_file"] == "" or r["token_file"].startswith("ERR FileNotFound")   # masked or not even visible
     assert r["env_token"] is None
     assert r["cfg_write"] == "ERR" and r["plugin_dir_write"] == "ERR"       # scope and plugins are read-only
     assert r["api"] in (401, 403)                                           # engine reachable, human token absent
@@ -308,23 +309,24 @@ def test_exit_code_and_fail_closed(env, tmp_path):
     base = [sys.executable, "-m", "blackwall", "cage", "--proxy-port", str(env["proxy_port"]),
             "--agent-proxy-port", str(env["agent_port"]), "--engine", env["engine"]]
     e = dict(os.environ, PYTHONPATH=ROOT)
-    assert subprocess.run(base + ["--", "sh", "-c", "exit 7"], env=e, capture_output=True).returncode == 7
-    assert subprocess.run(base + ["--", "sh", "-c", "kill -TERM $$"], env=e, capture_output=True).returncode == 143
+    cw = str(tmp_path)          # the work dir must not contain Blackwall itself
+    assert subprocess.run(base + ["--", "sh", "-c", "exit 7"], env=e, cwd=cw, capture_output=True).returncode == 7
+    assert subprocess.run(base + ["--", "sh", "-c", "kill -TERM $$"], env=e, cwd=cw, capture_output=True).returncode == 143
     # no scope -> refuses, the command never runs
     set_scope([])
-    p = subprocess.run(base + ["--", "sh", "-c", "echo RAN"], env=e, capture_output=True, text=True)
+    p = subprocess.run(base + ["--", "sh", "-c", "echo RAN"], env=e, cwd=cw, capture_output=True, text=True)
     assert p.returncode == cage.EXIT_REFUSED and "scope" in p.stderr and "RAN" not in p.stdout
     set_scope([env["ips"][0]])
     # engine not running
-    p = subprocess.run([*base[:-1], f"http://127.0.0.1:{_free_port()}", "--", "echo", "RAN"], env=e,
+    p = subprocess.run([*base[:-1], f"http://127.0.0.1:{_free_port()}", "--", "echo", "RAN"], env=e, cwd=cw,
                        capture_output=True, text=True)
     assert p.returncode == cage.EXIT_REFUSED and "engine" in p.stderr and "RAN" not in p.stdout
     # agent listener not running
-    p = subprocess.run([*base[:7], str(_free_port()), *base[8:], "--", "echo", "RAN"], env=e,
+    p = subprocess.run([*base[:7], str(_free_port()), *base[8:], "--", "echo", "RAN"], env=e, cwd=cw,
                        capture_output=True, text=True)
     assert p.returncode == cage.EXIT_REFUSED and "listener" in p.stderr and "RAN" not in p.stdout
     # no command
-    p = subprocess.run(base, env=e, capture_output=True, text=True)
+    p = subprocess.run(base, env=e, cwd=cw, capture_output=True, text=True)
     assert p.returncode == cage.EXIT_REFUSED and "no command" in p.stderr
 
 

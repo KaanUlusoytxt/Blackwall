@@ -12,10 +12,17 @@ Two things are bridged back in over UNIX sockets (filesystem objects cross netwo
 Hardening done by the in-cage helper before the command starts (all fail closed):
 * the human API token file is masked (``/dev/null`` bound over it) and BLACKWALL_API_TOKEN scrubbed;
   a ``blackwall_agent_token`` file next to it, if present, is what the cage sees as its token;
-* Blackwall's data dir (config = scope, DB, plugins), the config dir and mitmproxy's CA dir are
-  read-only, so the agent cannot edit the scope or plant a plugin the engine would run outside;
-* a fresh /proc (pid namespace: no host processes to read or ptrace), a private /run, and every
-  UNIX socket under /tmp (X11, tmux, ssh-agent, ...) neutralised: they are other ways out;
+* the filesystem is INVERTED (bubblewrap model): the whole tree is read-only, with exactly one
+  writable directory (``--workdir``, default the current dir) and private tmpfs mounts on /tmp,
+  /var/tmp, /run, /dev/shm and $HOME. Nothing the agent writes outlives the cage except inside the
+  work dir, and no parent of Blackwall's data/config/plugin/CA dirs can be renamed or replaced
+  (everything outside the work dir is read-only; the cage refuses a work dir that contains them).
+  Tools living under $HOME (the agent CLI, the Blackwall venv) are bound read-only; ``--home-from``
+  COPIES agent-CLI config (~/.claude ...) into the private home, so writes there die with the cage;
+* a fresh /proc (pid namespace: no host processes to read or ptrace) and no host /tmp, /run or
+  $HOME: X11, tmux, ssh-agent, dbus and docker sockets are simply not there;
+* the command gets its own session (no controlling terminal: no TIOCSTI keystroke injection into
+  the caller's shell) unless ``--tty`` is given;
 * the command runs as the caller's own uid in a nested user namespace with no capabilities over
   the cage, and ``no_new_privs`` set.
 
@@ -28,8 +35,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import ipaddress
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -218,6 +227,11 @@ def build_plan(args: argparse.Namespace) -> dict:
     engine_port = eu.port or (443 if eu.scheme == "https" else 80)
     if eu.scheme == "https":
         raise CageError("--engine must be a plain http:// URL (the cage relays raw TCP to it)")
+    if not _is_loopback_host(engine_host) and not args.unsafe_remote_engine:
+        raise CageError(f"--engine {engine_host} is not a loopback address. The engine tells a caged peer "
+                        "from the human by the cage's 127.0.0.2 source address, which a remote engine "
+                        "cannot see: a leaked human token would then work from inside the cage. Run the "
+                        "engine locally, or pass --unsafe-remote-engine if you accept that.")
 
     agent_port = args.agent_proxy_port or config.agent_proxy_port(args.proxy_port)
     agent_host = args.proxy_host
@@ -234,17 +248,26 @@ def build_plan(args: argparse.Namespace) -> dict:
 
     token_path = Path(security.TOKEN_PATH)
     agent_token = token_path.with_name("blackwall_agent_token")
-    protect = []
-    for p in (paths.data_dir(), config.CONFIG_PATH.parent, Path(os.environ.get("BLACKWALL_PLUGINS", "")
-              or config.CONFIG_PATH.parent / "plugins"), ca.parent, Path(os.environ.get("BLACKWALL_DB", "")
-              or paths.default_db()).parent):
-        with contextlib.suppress(OSError):
-            rp = p.expanduser().resolve()
-            if rp.is_dir() and str(rp) not in protect and str(rp) != "/":
-                protect.append(str(rp))
+    db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
+    plugins_dir = Path(os.environ.get("BLACKWALL_PLUGINS", "") or config.CONFIG_PATH.parent / "plugins")
+    # Directories whose contents Blackwall (or the human) executes or trusts later: the work dir may
+    # neither be nor contain any of them (the agent could then replace them from inside).
+    protect = _resolved_dirs(paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, ca.parent,
+                             db_path.parent, paths.PACKAGE_DIR, Path(sys.prefix))
+    home = _home_dir()
+    workdir = _resolve_workdir(args.workdir, home, protect)
+    home_src = None
+    if args.home_from:
+        home_src = Path(args.home_from).expanduser().resolve()
+        if not home_src.is_dir():
+            raise CageError(f"--home-from {args.home_from} is not a directory")
+    ro_extra = [str(Path(p).expanduser().resolve()) for p in (args.ro or [])]
+    for p in ro_extra:
+        if not os.path.exists(p):
+            raise CageError(f"--ro {p} does not exist")
     hide = []
     if not args.share_token:
-        for p in (token_path,):
+        for p in (token_path, db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
             with contextlib.suppress(OSError):
                 if p.is_file():
                     hide.append(str(p.resolve()))
@@ -255,13 +278,92 @@ def build_plan(args: argparse.Namespace) -> dict:
         "token_path": str(token_path.resolve()) if token_path.exists() else str(token_path),
         "agent_token": str(agent_token.resolve()) if agent_token.is_file() and not args.share_token else "",
         "share_token": bool(args.share_token),
-        "protect_ro": protect, "hide_files": hide,
+        "hide_files": hide,
+        "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
+        "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
+        "ro_paths": _tool_paths(args.cmd, ro_extra),
     }
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolved_dirs(*dirs: Path) -> list[str]:
+    out: list[str] = []
+    for p in dirs:
+        with contextlib.suppress(OSError, RuntimeError):
+            rp = p.expanduser().resolve()
+            if rp.is_dir() and str(rp) not in out and str(rp) != "/":
+                out.append(str(rp))
+    return out
+
+
+def _home_dir() -> Path:
+    h = os.environ.get("HOME") or ""
+    return Path(os.path.realpath(h)) if h and os.path.isdir(h) else Path("/nonexistent-home")
+
+
+def _within(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip("/") + "/")
+
+
+def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
+    wd = Path(arg).expanduser() if arg else Path.cwd()
+    try:
+        wd = wd.resolve(strict=True)
+    except OSError as exc:
+        raise CageError(f"--workdir {wd}: {exc.strerror or exc}") from exc
+    if not wd.is_dir():
+        raise CageError(f"--workdir {wd} is not a directory")
+    w = str(wd)
+    if w == "/" or _within(str(home), w):
+        raise CageError(f"work dir {w} is the filesystem root, your home directory or a parent of it: "
+                        "the agent could then rewrite ~/.bashrc and the like. Run the cage from (or "
+                        "pass --workdir) a project directory.")
+    for p in protect:
+        if _within(p, w):
+            raise CageError(f"work dir {w} is, or contains, {p} (Blackwall's data, config, plugin, CA or "
+                            "DB directory, or its code). The agent could rename or replace it from "
+                            "inside, and Blackwall would run what it planted. Use a project directory "
+                            "that does not contain it (--workdir).")
+    return wd
+
+
+def _tool_paths(cmd: list[str], extra: list[str]) -> list[str]:
+    """Read-only bind list: the Blackwall code and venv, the command's own install dir and --ro paths.
+    Only needed where $HOME/tmp would otherwise hide them; the rest of / is visible anyway."""
+    from blackwall import paths
+    cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix), *extra]
+    exe = shutil.which(cmd[0]) if cmd else None
+    if exe:
+        cand += [os.path.dirname(exe), os.path.dirname(os.path.realpath(exe))]
+    out: list[str] = []
+    for c in cand:
+        c = os.path.realpath(c)
+        if c != "/" and os.path.exists(c) and c not in out:
+            out.append(c)
+    return out
+
+
+HOME_KEEP = (".claude", ".claude.json", ".gitconfig")
+# Big or per-machine state the agent CLI does not need to start; never copied.
+HOME_SKIP = {"projects", "file-history", "shell-snapshots", "todos", "debug", "telemetry", "statsig",
+             "cache", "paste-cache", "session-env", "ide", "transcripts", "history.jsonl", "backups"}
+HOME_COPY_LIMIT = 200 * 1024 * 1024
 
 
 def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     env = {k: v for k, v in os.environ.items()
-           if k not in ("BLACKWALL_API_TOKEN", "BLACKWALL_MCP_TOKEN", "PYTHONPATH_BLACKWALL_CAGE")}
+           if k not in ("BLACKWALL_API_TOKEN", "BLACKWALL_MCP_TOKEN", "PYTHONPATH_BLACKWALL_CAGE",
+                        "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "TMUX", "TMUX_PANE",
+                        "DISPLAY", "WAYLAND_DISPLAY", "GPG_AGENT_INFO", "GNUPGHOME")}
+    env["TMPDIR"] = "/tmp"
     proxy = f"http://127.0.0.1:{plan['agent_port']}"
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env[k] = proxy
@@ -279,10 +381,22 @@ def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     return env
 
 
+def stage_agent_token(plan: dict, sockdir: str) -> str:
+    """The ONE place that decides what the caged command authenticates with: returns the path the cage
+    sees as its token file ("" = none). Today: a copy of ``blackwall_agent_token`` (the data dir is not
+    visible inside); a per-cage token minted through the engine API would be written here instead."""
+    if plan["agent_token"] and not plan["share_token"]:
+        dst = os.path.join(sockdir, "blackwall_agent_token")
+        shutil.copyfile(plan["agent_token"], dst)
+        os.chmod(dst, 0o600)
+        return dst
+    return ""
+
+
 def launch(args: argparse.Namespace) -> int:
     from blackwall import security
     plan = build_plan(args)
-    sockdir = tempfile.mkdtemp(prefix="bw-cage-", dir="/tmp")
+    sockdir = os.path.realpath(tempfile.mkdtemp(prefix="bw-cage-", dir="/tmp"))
     os.chmod(sockdir, 0o700)
     servers: list[socket.socket] = []
     try:
@@ -296,9 +410,10 @@ def launch(args: argparse.Namespace) -> int:
         # cage_allow_hosts tunnel (the model API) is verified against the real chain, not by mitmproxy.
         bundle = os.path.join(sockdir, "ca-bundle.pem")
         Path(bundle).write_text(_system_ca_bundle() + "\n" + Path(plan["ca"]).read_text())
+        plan["agent_token"] = stage_agent_token(plan, sockdir)
         spec = dict(plan, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
                     env=child_env(plan, sockdir, bundle), cmd=list(args.cmd),
-                    uid=os.getuid(), gid=os.getgid(), cwd=os.getcwd())
+                    uid=os.getuid(), gid=os.getgid(), cwd=plan["workdir"])
         root = str(Path(__file__).resolve().parent.parent)
         henv = dict(os.environ)
         henv[SPEC_ENV] = json.dumps(spec)
@@ -336,6 +451,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="agent listener port (default: proxy port + 1, env AGENT_PROXY_PORT)")
     p.add_argument("--proxy-host", default="127.0.0.1", help="where the agent listener runs (default 127.0.0.1)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
+    p.add_argument("--workdir", metavar="DIR",
+                   help="the ONE writable directory (default: the current directory). Refused when it is "
+                        "or contains Blackwall's data/config/plugin/CA/DB dirs or code, or is / or $HOME")
+    p.add_argument("--home-from", metavar="DIR",
+                   help="copy agent-CLI config (default: .claude, .claude.json, .gitconfig) from this home "
+                        "directory into the cage's private $HOME; writes there are lost at exit")
+    p.add_argument("--home-keep", action="append", metavar="NAME",
+                   help="entry of --home-from to copy (repeatable; replaces the default list)")
+    p.add_argument("--ro", action="append", metavar="PATH",
+                   help="make this path visible read-only inside (repeatable; e.g. a tool installed under $HOME)")
+    p.add_argument("--tty", action="store_true",
+                   help="keep the caller's controlling terminal (job control, raw-mode TUIs). Weaker: where "
+                        "dev.tty.legacy_tiocsti=1 a caged process could inject keystrokes into your shell")
+    p.add_argument("--unsafe-remote-engine", action="store_true",
+                   help="UNSAFE: allow a non-loopback --engine (the engine cannot recognise the cage there)")
     p.add_argument("--share-token", action="store_true",
                    help="UNSAFE: leave the human API token readable inside (the agent could then change "
                         "the scope through the API and widen its own cage)")
@@ -363,6 +493,7 @@ def main(argv: list[str] | None = None) -> int:
 # Inside (pid 1 of the new namespaces)
 # ============================================================================================
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 1, 2, 4, 8
+MS_REC, MS_PRIVATE = 16384, 1 << 18
 MS_REMOUNT, MS_BIND, MS_NOATIME, MS_NODIRATIME, MS_RELATIME = 32, 4096, 1024, 2048, 2097152
 _ST_TO_MS = ((os.ST_NOSUID, MS_NOSUID), (os.ST_NODEV, MS_NODEV), (os.ST_NOEXEC, MS_NOEXEC),
              (os.ST_NOATIME, MS_NOATIME), (os.ST_NODIRATIME, MS_NODIRATIME), (os.ST_RELATIME, MS_RELATIME))
@@ -380,8 +511,7 @@ def _mount(src, target, fstype, flags, data=None) -> None:
         raise OSError(err, f"mount {src or fstype} on {target}: {os.strerror(err)}")
 
 
-def _bind_readonly(path: str) -> None:
-    _mount(path, path, None, MS_BIND)
+def _remount_ro(path: str) -> None:
     # A remount must keep the locked flags of the original mount (nosuid, nodev, ...) or it is refused.
     keep = 0
     flags = os.statvfs(path).f_flag
@@ -389,6 +519,140 @@ def _bind_readonly(path: str) -> None:
         if flags & st_flag:
             keep |= ms_flag
     _mount(None, path, None, MS_REMOUNT | MS_BIND | MS_RDONLY | keep)
+
+
+def _umount_lazy(path: str) -> None:
+    if _libc.umount2(path.encode(), 2) != 0:                       # MNT_DETACH
+        err = ctypes.get_errno()
+        raise OSError(err, f"umount {path}: {os.strerror(err)}")
+
+
+def _mountinfo() -> list[tuple[str, str]]:
+    """(mount point, fs type) for every mount in this namespace."""
+    out = []
+    with open("/proc/self/mountinfo") as fh:
+        for line in fh:
+            f = line.split()
+            sep = f.index("-")
+            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+            out.append((mp, f[sep + 1]))
+    return out
+
+
+_SKIP_RO_FS = {"proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2", "securityfs", "debugfs",
+               "tracefs", "bpf", "pstore", "configfs", "fusectl", "binfmt_misc", "autofs"}
+
+
+def _make_readonly(rw_exact: set[str], rw_tree: str) -> None:
+    """Remount every mount read-only except the writable ones: the mounts listed in ``rw_exact`` (our
+    private tmpfs mounts) and everything at or under ``rw_tree`` (the work dir). Fails closed."""
+    for mp, fstype in _mountinfo():
+        if fstype in _SKIP_RO_FS or mp in rw_exact or _within(mp, rw_tree):
+            continue
+        if mp == "/proc" or mp.startswith("/proc/") or mp == "/sys" or mp.startswith("/sys/"):
+            continue
+        try:
+            _remount_ro(mp)
+        except FileNotFoundError:
+            continue                    # covered by one of our tmpfs mounts: not visible any more
+        except OSError as exc:
+            raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}") from exc
+
+
+def _copy_home(src: str, dst: str, names: list[str]) -> None:
+    """Copy the named entries of the real home into the private one (best effort, size-capped)."""
+    total = 0
+    for name in names:
+        s_, d_ = os.path.join(src, name), os.path.join(dst, name)
+        if name in HOME_SKIP or not os.path.lexists(s_):
+            continue
+        os.makedirs(os.path.dirname(d_), exist_ok=True)
+
+        def ignore(d, entries, _top=s_):
+            return [e for e in entries if d == _top and e in HOME_SKIP]
+        try:
+            if os.path.isdir(s_) and not os.path.islink(s_):
+                shutil.copytree(s_, d_, symlinks=True, ignore=ignore, dirs_exist_ok=True)
+                total += sum(f.stat().st_size for f in Path(d_).rglob("*") if f.is_file() and not f.is_symlink())
+            else:
+                shutil.copy2(s_, d_, follow_symlinks=False)
+                total += os.lstat(d_).st_size
+        except (OSError, shutil.Error) as exc:
+            print(f"blackwall cage: warning: could not copy {name} into the private home: {exc}",
+                  file=sys.stderr)
+        if total > HOME_COPY_LIMIT:
+            raise OSError(0, f"--home-from copy exceeds {HOME_COPY_LIMIT // 2**20} MB; narrow it with --home-keep")
+
+
+def _build_filesystem(spec: dict) -> None:
+    """Inside the mount namespace: everything read-only, one writable work dir, private tmpfs scratch."""
+    workdir, home = spec["workdir"], spec["home"]
+    sockdir = spec["sockdir"]
+    _mount("none", "/", None, MS_REC | MS_PRIVATE)
+    _mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    with contextlib.suppress(OSError):    # so /sys/class/net shows the cage's interfaces, not the host's
+        _mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+    _mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=755")
+
+    # 1. Stage what must survive the tmpfs mounts below (the work dir, the cage's socket dir, tools and
+    #    config living under $HOME or /tmp) on /run, where nothing hides it.
+    stage_root = "/run/.bw"
+    os.makedirs(stage_root)
+    binds: list[tuple[str, str]] = []                 # (staged source, final target)
+    wanted = [workdir, sockdir, *spec["ro_paths"]]
+    for i, src in enumerate(dict.fromkeys(wanted)):
+        st = f"{stage_root}/{i}"
+        if os.path.isdir(src):
+            os.makedirs(st)
+        else:
+            Path(st).touch()
+        _mount(src, st, None, MS_BIND | MS_REC)
+        binds.append((st, src))
+    home_stage = ""
+    if spec["home_from"]:
+        home_stage = f"{stage_root}/home-src"
+        os.makedirs(home_stage)
+        _mount(spec["home_from"], home_stage, None, MS_BIND)
+
+    # 2. Private scratch: a fresh tmpfs on /tmp, /var/tmp, /dev/shm and $HOME (parents first).
+    home_mount = home if os.path.isdir(home) else "/tmp/home"
+    spec["home"] = home_mount
+    scratch = [("/tmp", "mode=1777,size=1g"), ("/var/tmp", "mode=1777,size=512m"),
+               ("/dev/shm", "mode=1777,size=512m")]
+    for target, opts in sorted(scratch, key=lambda t: len(t[0])):
+        if os.path.isdir(target):
+            _mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, opts)
+    os.makedirs(home_mount, exist_ok=True)
+    if home_mount != "/tmp/home":
+        _mount("tmpfs", home_mount, "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=512m")
+    os.chmod(home_mount, 0o700)
+    if home_stage:
+        _copy_home(home_stage, home_mount, spec["home_keep"])
+
+    # 3. Put the staged paths back where they were, shallowest first.
+    for st, target in sorted(binds, key=lambda b: len(b[1])):
+        if os.path.isdir(st):
+            os.makedirs(target, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if not os.path.lexists(target):
+                Path(target).touch()
+        _mount(st, target, None, MS_BIND | MS_REC)
+    for st, _t in binds:
+        _umount_lazy(st)
+    if home_stage:
+        _umount_lazy(home_stage)
+    shutil.rmtree(stage_root, ignore_errors=True)
+
+    # 4. Mask files that must not be readable (the human token, the DB).
+    for f in spec["hide_files"]:
+        if os.path.lexists(f):
+            _mount("/dev/null", f, None, MS_BIND)
+
+    # 5. Everything read-only, except the work dir and the private scratch mounts.
+    rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}
+    _make_readonly(rw, workdir)
+    # the sockdir and tool binds are read-only on purpose: connect() to a socket needs no write access.
 
 
 def _loopback_up() -> None:
@@ -401,26 +665,6 @@ def _loopback_up() -> None:
         fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", cur | 0x1 | 0x40))     # SIOCSIFFLAGS: UP|RUNNING
     finally:
         s.close()
-
-
-def _neutralise_sockets(root: str, keep: str, depth: int = 3) -> int:
-    """Bind /dev/null over every UNIX socket below root (not under keep). Returns how many."""
-    n = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        if dirpath == keep or dirpath.startswith(keep + os.sep):
-            dirnames[:] = []
-            continue
-        if dirpath[len(root):].count(os.sep) >= depth:
-            dirnames[:] = []
-        for name in filenames + list(dirnames):
-            p = os.path.join(dirpath, name)
-            try:
-                if stat.S_ISSOCK(os.lstat(p).st_mode):
-                    _mount("/dev/null", p, None, MS_BIND)
-                    n += 1
-            except OSError as exc:
-                print(f"blackwall cage: warning: could not neutralise socket {p}: {exc}", file=sys.stderr)
-    return n
 
 
 def _lock_down_helper() -> None:
@@ -436,15 +680,7 @@ def inner_main() -> int:
     spec = json.loads(os.environ.pop(SPEC_ENV))
     try:
         _loopback_up()
-        _mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
-        with contextlib.suppress(OSError):    # so /sys/class/net shows the cage's interfaces, not the host's
-            _mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC)
-        _mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=755")
-        for d in spec["protect_ro"]:
-            _bind_readonly(d)
-        for f in spec["hide_files"]:
-            _mount("/dev/null", f, None, MS_BIND)
-        _neutralise_sockets("/tmp", spec["sockdir"])
+        _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).
         agent_srv = listen_tcp(spec["agent_port"])
         engine_srv = listen_tcp(spec["engine_port"]) if spec["engine_port"] != spec["agent_port"] else None
@@ -460,7 +696,9 @@ def inner_main() -> int:
     # Back to the caller's own uid/gid in a nested user namespace: no capabilities over this cage.
     cmd = [unshare, "--user", f"--map-user={spec['uid']}", f"--map-group={spec['gid']}", "--", *spec["cmd"]]
     try:
-        child = subprocess.Popen(cmd, env=spec["env"], cwd=spec["cwd"])
+        env = dict(spec["env"], HOME=spec["home"])
+        # New session = no controlling terminal (TIOCSTI on the caller's tty is refused) unless --tty.
+        child = subprocess.Popen(cmd, env=env, cwd=spec["cwd"], start_new_session=not spec.get("tty"))
     except OSError as exc:
         print(f"blackwall cage: cannot run {spec['cmd'][0]!r}: {exc}", file=sys.stderr)
         return 127

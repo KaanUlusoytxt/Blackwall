@@ -30,6 +30,7 @@ EXAMPLES_DIR = Path(__file__).resolve().parent / "examples" / "plugins"
 HOOKS = ("on_request", "on_response", "passive_check", "active_check", "run")
 _lock = threading.RLock()
 _state: dict[str, Any] = {"loaded": {}, "sig": None, "checked": 0.0, "errors": {}}
+config.dir_pin_ok(PLUGIN_DIR, "plugin")      # pin the directory seen at startup (see config.dir_pin_ok)
 _sink = None          # callable(plugin_id, level, message) — set by each process
 PROCESS = "web"
 
@@ -111,6 +112,8 @@ def _signature(enabled: list[str]) -> tuple:
 
 
 def _load_file(name: str) -> list[Plugin]:
+    if not config.dir_pin_ok(PLUGIN_DIR, "plugin"):
+        raise RuntimeError("plugin directory identity changed since startup")
     path = PLUGIN_DIR / f"{name}.py"
     modname = f"blackwall_plugin_{name}_{int(time.time() * 1000)}"
     spec = importlib.util.spec_from_file_location(modname, path)
@@ -137,6 +140,8 @@ def current() -> list[Plugin]:
         if now - _state["checked"] < 1.0 and _state["sig"] is not None:
             return [p for ps in _state["loaded"].values() for p in ps]
         _state["checked"] = now
+        if not config.dir_pin_ok(PLUGIN_DIR, "plugin"):
+            return [p for ps in _state["loaded"].values() for p in ps]     # keep what is loaded
         enabled = config.load()["plugins"]["enabled"]
         sig = _signature(enabled)
         if sig != _state["sig"]:
