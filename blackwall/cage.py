@@ -23,6 +23,10 @@ Hardening done by the in-cage helper before the command starts (all fail closed)
   $HOME: X11, tmux, ssh-agent, dbus and docker sockets are simply not there;
 * the command gets its own session (no controlling terminal: no TIOCSTI keystroke injection into
   the caller's shell) unless ``--tty`` is given;
+* a private /dev (tmpfs with null, zero, full, random, urandom, tty, a NEW devpts instance and
+  /dev/shm): no host input, audio, kvm, dri or fuse nodes and no host terminals; fresh IPC, UTS and
+  cgroup namespaces and a new session keyring (no host SysV shm, no keyring secrets);
+* the launcher's death takes the cage down (PR_SET_PDEATHSIG);
 * the command runs as the caller's own uid in a nested user namespace with no capabilities over
   the cage, and ``no_new_privs`` set.
 
@@ -150,7 +154,7 @@ def unshare_available() -> str | None:
     if not sys.platform.startswith("linux"):
         return "the cage needs Linux namespaces"
     try:
-        r = subprocess.run([exe, "--user", "--map-root-user", "--net", "--mount", "--pid", "--fork",
+        r = subprocess.run([exe, "--user", "--map-root-user", "--net", "--mount", "--pid", "--ipc", "--uts", "--cgroup", "--fork",
                             "true"], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"could not run unshare: {exc}"
@@ -267,9 +271,11 @@ def build_plan(args: argparse.Namespace) -> dict:
             raise CageError(f"--ro {p} does not exist")
     hide = []
     if not args.share_token:
-        for p in (token_path, db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
+        # human token, the launch's agent token (a second budget identity), the config, the DB
+        for p in (token_path, security.AGENT_TOKEN_PATH, agent_token, config.CONFIG_PATH, db_path,
+                  Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
             with contextlib.suppress(OSError):
-                if p.is_file():
+                if p.is_file() and str(p.resolve()) not in hide:
                     hide.append(str(p.resolve()))
     return {
         "engine_host": engine_host, "engine_port": engine_port,
@@ -281,7 +287,8 @@ def build_plan(args: argparse.Namespace) -> dict:
         "hide_files": hide,
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
-        "ro_paths": _tool_paths(args.cmd, ro_extra),
+        "ro_paths": _tool_paths(args.cmd, ro_extra, home),
+        "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
     }
 
 
@@ -332,22 +339,51 @@ def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
                             "DB directory, or its code). The agent could rename or replace it from "
                             "inside, and Blackwall would run what it planted. Use a project directory "
                             "that does not contain it (--workdir).")
+        if _within(w, p):
+            raise CageError(f"work dir {w} is inside {p} (Blackwall's data, config, plugin, CA or DB "
+                            "directory, its code or the Python install). The agent could rewrite what "
+                            "Blackwall serves or runs there. Use a project directory elsewhere (--workdir).")
+    h = str(home)
+    if h != "/nonexistent-home" and w != h and _within(w, h):
+        top = w[len(h.rstrip("/")) + 1:].split("/", 1)[0]
+        if top.startswith("."):
+            print(f"blackwall cage: warning: the work dir {w} is inside ~/{top}, a dot-directory that "
+                  "usually holds credentials or tool config; the agent can rewrite everything in it.",
+                  file=sys.stderr)
     return wd
 
 
-def _tool_paths(cmd: list[str], extra: list[str]) -> list[str]:
+def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> list[str]:
     """Read-only bind list: the Blackwall code and venv, the command's own install dir and --ro paths.
-    Only needed where $HOME/tmp would otherwise hide them; the rest of / is visible anyway."""
+    Only needed where $HOME/tmp would otherwise hide them; the rest of / is visible anyway.
+    A directory that IS $HOME or an ancestor of it is never bound whole (it would bring the real home,
+    ~/.ssh and all, into the cage): for the command only the executable file (and its resolved target)
+    is bound; for anything else the cage refuses and names ``--ro``."""
     from blackwall import paths
-    cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix), *extra]
-    exe = shutil.which(cmd[0]) if cmd else None
-    if exe:
-        cand += [os.path.dirname(exe), os.path.dirname(os.path.realpath(exe))]
+    h = os.path.realpath(str(home)) if home and str(home) != "/nonexistent-home" else ""
+    cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
     out: list[str] = []
-    for c in cand:
+
+    def add(c: str) -> None:
         c = os.path.realpath(c)
         if c != "/" and os.path.exists(c) and c not in out:
             out.append(c)
+    for c in cand:
+        if h and _within(h, os.path.realpath(c)) and os.path.realpath(c) != "/":
+            raise CageError(f"{c} (Blackwall's code or its Python install) is your home directory or a "
+                            "parent of it; binding it would expose your real home. Install Blackwall "
+                            "in a subdirectory, or bind just what you need with --ro PATH.")
+        add(c)
+    for c in extra:
+        add(c)
+    exe = shutil.which(cmd[0]) if cmd else None
+    if exe:
+        for f in (exe, os.path.realpath(exe)):
+            d = os.path.dirname(f)
+            if h and _within(h, os.path.realpath(d)):
+                add(f)                    # the file only; its siblings (and the real home) stay hidden
+            else:
+                add(d)
     return out
 
 
@@ -358,11 +394,23 @@ HOME_SKIP = {"projects", "file-history", "shell-snapshots", "todos", "debug", "t
 HOME_COPY_LIMIT = 200 * 1024 * 1024
 
 
+# Always removed from the command's environment (human/agent credentials, host session channels).
+ENV_SCRUB = ("BLACKWALL_API_TOKEN", "BLACKWALL_AGENT_TOKEN", "BLACKWALL_AGENT_TOKEN_FILE", "BLACKWALL_MCP_TOKEN",
+             "PYTHONPATH_BLACKWALL_CAGE", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+             "TMUX", "TMUX_PANE", "DISPLAY", "WAYLAND_DISPLAY", "GPG_AGENT_INFO", "GNUPGHOME")
+# --clean-env / --env-keep: the only inherited variables (plus the proxy/CA/token ones set below).
+ENV_BASE = ("PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM", "TZ", "USER", "LOGNAME")
+
+
 def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
-    env = {k: v for k, v in os.environ.items()
-           if k not in ("BLACKWALL_API_TOKEN", "BLACKWALL_MCP_TOKEN", "PYTHONPATH_BLACKWALL_CAGE",
-                        "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "TMUX", "TMUX_PANE",
-                        "DISPLAY", "WAYLAND_DISPLAY", "GPG_AGENT_INFO", "GNUPGHOME")}
+    """The command's environment. DEFAULT: the caller's whole environment minus ``ENV_SCRUB`` (a model
+    API key must reach the agent; so would any ``GH_TOKEN`` or cloud key in your shell: use
+    ``--clean-env`` / ``--env-keep NAME``, an allow-list). The proxy, CA and token variables are set after."""
+    if plan.get("clean_env"):
+        keep = set(ENV_BASE) | set(plan.get("env_keep") or [])
+        env = {k: v for k, v in os.environ.items() if k in keep and k not in ENV_SCRUB}
+    else:
+        env = {k: v for k, v in os.environ.items() if k not in ENV_SCRUB}
     env["TMPDIR"] = "/tmp"
     proxy = f"http://127.0.0.1:{plan['agent_port']}"
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
@@ -425,10 +473,49 @@ def revoke_agent_token(plan: dict) -> None:
                      f"/api/agent/tokens/{tid}", security.read_token_file())
 
 
+# Runs in the child before exec: the whole cage (unshare -> helper -> command) must die with the
+# launcher, also when the launcher is SIGKILLed (its ``finally`` then never runs). PDEATHSIG survives
+# the exec; ``--kill-child`` carries it on to the namespace's pid 1, whose death ends the pid namespace.
+_PDEATHSIG_EXEC = (
+    "import ctypes,os,signal,sys\n"
+    "ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"       # PR_SET_PDEATHSIG
+    "if os.getppid() != int(sys.argv[1]): os._exit(1)\n"               # the launcher is already gone
+    "os.execv(sys.argv[2], sys.argv[2:])\n")
+
+
+def reap_stale_sockdirs(tmp: str = "/tmp") -> int:
+    """Best effort: remove ``bw-cage-<pid>-*`` socket dirs of ours whose launcher is gone (SIGKILL,
+    power loss). Only real directories owned by this uid with a dead pid are touched."""
+    n = 0
+    try:
+        names = os.listdir(tmp)
+    except OSError:
+        return 0
+    for name in names:
+        m = re.fullmatch(r"bw-cage-(\d+)-.+", name)
+        if not m:
+            continue
+        pid, path = int(m.group(1)), os.path.join(tmp, name)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+                continue
+            os.kill(pid, 0)
+            continue                        # launcher alive (or not ours to signal): leave it
+        except ProcessLookupError:
+            pass
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        n += not os.path.exists(path)
+    return n
+
+
 def launch(args: argparse.Namespace) -> int:
     from blackwall import security
     plan = build_plan(args)
-    sockdir = os.path.realpath(tempfile.mkdtemp(prefix="bw-cage-", dir="/tmp"))
+    reap_stale_sockdirs()
+    sockdir = os.path.realpath(tempfile.mkdtemp(prefix=f"bw-cage-{os.getpid()}-", dir="/tmp"))
     os.chmod(sockdir, 0o700)
     servers: list[socket.socket] = []
     try:
@@ -450,8 +537,9 @@ def launch(args: argparse.Namespace) -> int:
         henv = dict(os.environ)
         henv[SPEC_ENV] = json.dumps(spec)
         henv["PYTHONPATH"] = root + (os.pathsep + henv["PYTHONPATH"] if henv.get("PYTHONPATH") else "")
-        cmd = [shutil.which("unshare"), "--user", "--map-root-user", "--net", "--mount", "--pid",
-               "--fork", "--kill-child", "--",
+        cmd = [sys.executable, "-c", _PDEATHSIG_EXEC, str(os.getpid()),
+               shutil.which("unshare"), "--user", "--map-root-user", "--net", "--mount", "--pid",
+               "--ipc", "--uts", "--cgroup", "--fork", "--kill-child", "--",
                sys.executable, "-m", "blackwall.cage", "--inner"]
         proc = subprocess.Popen(cmd, env=henv)
 
@@ -502,6 +590,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--share-token", action="store_true",
                    help="UNSAFE: leave the human API token readable inside (the agent could then change "
                         "the scope through the API and widen its own cage)")
+    p.add_argument("--env-keep", action="append", metavar="NAME",
+                   help="allow-list mode: pass ONLY PATH, HOME, LANG, TERM (and friends), the proxy/CA/token "
+                        "variables and the variables named here (repeatable; e.g. ANTHROPIC_API_KEY)")
+    p.add_argument("--clean-env", action="store_true",
+                   help="allow-list mode with no extra variables (implied by --env-keep). Default: the "
+                        "caller's whole environment is passed, minus Blackwall tokens and session sockets")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run")
     return p
 
@@ -617,6 +711,39 @@ def _copy_home(src: str, dst: str, names: list[str]) -> None:
             raise OSError(0, f"--home-from copy exceeds {HOME_COPY_LIMIT // 2**20} MB; narrow it with --home-keep")
 
 
+DEV_NODES = ("null", "zero", "full", "random", "urandom", "tty")
+
+
+def _private_dev(stage_root: str) -> None:
+    """Replace the host's /dev by a tmpfs holding only DEV_NODES (bound from the host: device nodes
+    cannot be created in a user namespace), a new devpts instance (own ptys, none of the host's),
+    /dev/ptmx -> pts/ptmx, /dev/shm and the /dev/fd, stdin, stdout, stderr links. The host's
+    uinput, snd, kvm, dri, fuse, input nodes and terminals are simply not there. Descriptors the
+    caller passed in (stdio) keep working: they are open files, not paths."""
+    stage = f"{stage_root}/dev"
+    os.makedirs(stage)
+    staged = []
+    for name in DEV_NODES:
+        src = f"/dev/{name}"
+        if not os.path.exists(src):
+            continue
+        st = f"{stage}/{name}"
+        Path(st).touch()
+        _mount(src, st, None, MS_BIND)
+        staged.append((st, f"/dev/{name}"))
+    _mount("tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_NOEXEC, "mode=755,size=1m")
+    for st, target in staged:
+        Path(target).touch()
+        _mount(st, target, None, MS_BIND)
+        _umount_lazy(st)
+    os.makedirs("/dev/pts")
+    os.makedirs("/dev/shm")
+    _mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=620")
+    for link, target in (("ptmx", "pts/ptmx"), ("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"),
+                         ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")):
+        os.symlink(target, f"/dev/{link}")
+
+
 def _build_filesystem(spec: dict) -> None:
     """Inside the mount namespace: everything read-only, one writable work dir, private tmpfs scratch."""
     workdir, home = spec["workdir"], spec["home"]
@@ -646,6 +773,9 @@ def _build_filesystem(spec: dict) -> None:
         home_stage = f"{stage_root}/home-src"
         os.makedirs(home_stage)
         _mount(spec["home_from"], home_stage, None, MS_BIND)
+
+    # 1b. A private /dev (the bubblewrap --dev model): only the harmless nodes, a NEW devpts instance.
+    _private_dev(stage_root)
 
     # 2. Private scratch: a fresh tmpfs on /tmp, /var/tmp, /dev/shm and $HOME (parents first).
     home_mount = home if os.path.isdir(home) else "/tmp/home"
@@ -683,7 +813,7 @@ def _build_filesystem(spec: dict) -> None:
             _mount("/dev/null", f, None, MS_BIND)
 
     # 5. Everything read-only, except the work dir and the private scratch mounts.
-    rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}
+    rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}     # (/dev/pts is its own devpts instance)
     _make_readonly(rw, workdir)
     # the sockdir and tool binds are read-only on purpose: connect() to a socket needs no write access.
 
@@ -709,6 +839,24 @@ def _lock_down_helper() -> None:
     libc.prctl(4, 0, 0, 0, 0)                     # PR_SET_DUMPABLE 0
 
 
+_SYS_KEYCTL = {"x86_64": 250, "aarch64": 219, "armv7l": 311, "i686": 288, "riscv64": 219, "ppc64le": 271,
+               "s390x": 280}
+
+
+def _new_session_keyring() -> None:
+    """keyctl(KEYCTL_JOIN_SESSION_KEYRING): the command gets a fresh, empty session keyring instead of
+    the caller's (which links the user keyring: Kerberos caches, fscrypt keys, other secrets)."""
+    import platform
+    nr = _SYS_KEYCTL.get(platform.machine())
+    if nr is None:
+        raise OSError(0, f"no keyctl syscall number known for {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(nr, 1, None) == -1:                  # KEYCTL_JOIN_SESSION_KEYRING, anonymous
+        err = ctypes.get_errno()
+        if err != 38:                                    # ENOSYS: kernel without keyrings, nothing to leak
+            raise OSError(err, f"cannot start a new session keyring: {os.strerror(err)}")
+
+
 def inner_main() -> int:
     spec = json.loads(os.environ.pop(SPEC_ENV))
     try:
@@ -720,6 +868,7 @@ def inner_main() -> int:
         serve_tcp_to_unix(agent_srv, spec["agent_sock"])
         if engine_srv:
             serve_tcp_to_unix(engine_srv, spec["engine_sock"])
+        _new_session_keyring()
         _lock_down_helper()
     except OSError as exc:
         print(f"blackwall cage: refusing to start: could not set up the cage: {exc}", file=sys.stderr)

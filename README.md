@@ -236,9 +236,10 @@ An AI agent with a shell can ignore any proxy setting (`curl --noproxy '*'`, a r
 blackwall --headless &                       # engine + strict scope defined
 blackwall cage -- claude                     # or any command; exit code = the command's
 # options: --engine URL  --proxy-port N  --agent-proxy-port N  --db PATH
+#          --workdir DIR  --home-from DIR  --ro PATH  --env-keep NAME  --clean-env  --tty
 ```
 
-The command runs in new user + network + mount + pid namespaces: only loopback exists, no
+The command runs in new user + network + mount + pid + IPC + UTS + cgroup namespaces: only loopback exists, no
 route, no DNS. Two endpoints are relayed in over UNIX sockets: Blackwall's **agent proxy
 listener** (strict scope, loopback and the UI always refused; `HTTP(S)_PROXY`, `ALL_PROXY` and
 the CA variables point at it) and the **engine API** (so the MCP server works). Out-of-scope
@@ -256,8 +257,8 @@ Hardening inside:
   current directory), plus private tmpfs mounts on `/tmp`, `/var/tmp`, `/run`, `/dev/shm` and `$HOME`
   that vanish at exit. Nothing outside the work dir persists, and no parent of Blackwall's
   data/config/plugin/CA/DB dirs can be renamed or replaced. The cage **refuses to start** when the
-  work dir is, or contains, one of those dirs or the Blackwall code/venv, or is `/` or `$HOME` or a
-  parent of it. Host `/tmp`, `/run` and `$HOME` are not visible at all: X11, tmux, ssh-agent, dbus and
+  work dir is, **contains or is inside** one of those dirs, the Blackwall code or the Python install
+  (venv), or is `/` or `$HOME` or a parent of it; inside a dot-directory of `$HOME` (`~/.ssh`...) it warns. Host `/tmp`, `/run` and `$HOME` are not visible at all: X11, tmux, ssh-agent, dbus and
   docker sockets simply do not exist inside (abstract sockets die with the network namespace).
 - **Tools under `$HOME`**: the Blackwall package and its venv, the directory of the command you run
   (and its symlink target) are bound read-only at their real paths; add more with `--ro PATH`.
@@ -268,10 +269,34 @@ Hardening inside:
   trade-off: the agent can read those credentials (they reach only `cage_allow_hosts`) and a token
   refresh is not saved back, so re-login on the host when it expires. Claude Code needs only its
   config, a writable `$HOME` and the model API: `blackwall cage --home-from ~ -- claude`.
-- The human API token file and the SQLite DB are masked (`/dev/null`); `BLACKWALL_API_TOKEN` is scrubbed.
-  The cage's token is the `blackwall_agent_token` file next to the human token, if present, copied
-  to the cage's socket dir (`--share-token` leaves the human token readable, which lets the agent
-  rewrite its own scope: unsafe).
+- **Private `/dev`**: a tmpfs with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, a **new**
+  devpts instance (`/dev/ptmx` -> `pts/ptmx`), a private `/dev/shm` and the `fd`/`stdin`/`stdout`/`stderr`
+  links. The host's `uinput`, sound, `kvm`, `dri`, `fuse` and input nodes and your other terminals' ptys are
+  not there. Stdio you pass in keeps working; `ttyname()` on it fails, as the pty is not in the cage's devpts.
+  **IPC, UTS and cgroup namespaces** are fresh (no host SysV shared memory) and the command gets a new,
+  empty **session keyring** (the host's keyring secrets are not linked in).
+- The human API token file, the launch's `blackwall_agent_token`, the config file and the SQLite DB are
+  masked (`/dev/null`); `BLACKWALL_API_TOKEN` and `BLACKWALL_AGENT_TOKEN` are scrubbed. The cage's token is
+  **minted per cage** through `POST /api/agent/tokens` (label `cage-<pid>`) with its own budget and
+  approvals, written to the cage's private socket dir and **revoked when the cage exits**. The tokens are
+  in memory in the engine (at most 32 live; they also have a lifetime there). `--share-token` leaves the
+  human token readable, which lets the agent rewrite its own scope: unsafe.
+- **Environment**: by default the command inherits **your whole environment** (minus the Blackwall tokens,
+  `SSH_AUTH_SOCK`, `DBUS_*`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `TMUX*`, GPG variables),
+  because the agent needs its model API key. That also hands it any `GH_TOKEN`, cloud key or similar
+  in your shell, and it can send them to the `cage_allow_hosts` hosts. To pass only what it needs, use an
+  allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
+  `PATH`, `HOME`, `LANG`/`LC_*`, `TERM`, `TZ`, `USER`, the proxy/CA/token variables it sets itself, and
+  the names given.
+- **Budget and approvals cover MCP/engine tool calls only (H2)**: they do not apply to the agent's browser
+  or to proxy traffic from the cage. That traffic is held to the strict **scope**, is recorded in History,
+  and `unsafe_methods: deny` is enforced on the agent listener by the addon, but it is not counted against
+  the budget and never asks for approval. See [Agent policy](#agent-policy).
+- **Dies with the launcher**: the cage is killed if `blackwall cage` is (even by SIGKILL; PR_SET_PDEATHSIG).
+  Socket dirs left by a hard-killed launcher (`/tmp/bw-cage-<pid>-*`) are removed at the next start.
+- **Command in `$HOME`**: when the command's own directory is `$HOME` or a parent of it, only the
+  executable file (and its resolved target) is bound, not the directory; the real home stays hidden. Add
+  what else it needs with `--ro PATH`.
 - The command runs in its **own session** (no controlling terminal), so a caged process cannot
   inject keystrokes (TIOCSTI) into your shell; `--tty` keeps the terminal (needed for some raw-mode
   TUIs; weaker). A fresh `/proc`; your uid, no capabilities, `no_new_privs`.
