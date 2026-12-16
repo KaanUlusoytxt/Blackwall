@@ -129,7 +129,7 @@ def run(args: argparse.Namespace) -> int:
 
     window = webview.create_window(
         "Blackwall",
-        url=f"http://{web_host}:{args.web_port}/",
+        url=launch.login_url(args.listen_host, args.web_port),   # one-time secret -> UI cookie, then redirects to /
         width=1400,
         height=900,
         min_size=(900, 600),

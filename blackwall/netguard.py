@@ -17,6 +17,17 @@ One implementation per send path:
 * the proxy's agent listener (mitmproxy addon): ``guard_loop()`` filters the event loop's resolver
   while the contextvar is set by the ``server_connect`` hook, and the hook checks IP literals.
 
+Two more rules hold for every agent connection on those paths, whatever the scope says:
+
+* Blackwall itself is never a target: a connection to the engine's own listen address + port or to
+  either proxy listener port (loopback, the wildcard address, the listen address, this machine's own
+  addresses) is refused even when 127.0.0.1 is listed in the scope. Address AND port are checked, so
+  a local lab on another port keeps working. (Otherwise ``GET /`` of the engine, or its API, is an
+  in-scope "target".)
+* the engine send paths (httpx / raw sockets) need the host in a STRICT scope (nothing in scope when
+  the scope is off or empty); only the named third-party lookups (``allow_unscoped()``: subdomain
+  sources) are exempt.
+
 Who is "agent" is the ``agent_ctx`` ContextVar: the engine's HTTP middleware sets it for agent-token /
 run-header calls (the flag follows tasks and ``to_thread``); the addon sets it for agent-listener
 connections.
@@ -33,6 +44,12 @@ from typing import Any, Optional
 agent_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("blackwall_agent_ctx", default=False)
 
 REASON = "Blocked by Blackwall: agent traffic may not reach internal addresses"
+OWN_REASON = "Blocked by Blackwall: agent traffic may not connect to Blackwall itself (engine / proxy ports)"
+SCOPE_REASON = "Blocked by Blackwall: agent traffic needs a defined scope that contains the host"
+
+# True while a named third-party lookup (crt.sh ...) runs: it may leave the scope, never the internal-address rules.
+_unscoped: contextvars.ContextVar[bool] = contextvars.ContextVar("blackwall_unscoped", default=False)
+_own_registered: set[tuple[str, int]] = set()      # (listen host, port) registered by the launcher
 
 # Embedded-IPv4 IPv6 forms that must be judged by the IPv4 inside.
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -74,6 +91,52 @@ def unwrap(ip):
         if ip.sixtofour:
             return ip.sixtofour
     return ip
+
+
+def register_own(host: str, port: int) -> None:
+    """The launcher tells the engine where it listens (also used when env vars are not set)."""
+    _own_registered.add((str(host or "127.0.0.1"), int(port)))
+
+
+def own_ports() -> set[int]:
+    """Ports of Blackwall's own listeners: web UI / API, proxy, agent proxy listener."""
+    ports = {p for _h, p in _own_registered}
+    for var, default in (("WEB_PORT", 8000), ("PROXY_PORT", 8080)):
+        raw = os.environ.get(var, "").strip()
+        ports.add(int(raw) if raw.isdigit() else default)
+    raw = os.environ.get("AGENT_PROXY_PORT", "").strip()
+    if raw.isdigit():
+        ports.add(int(raw))
+    else:
+        proxy = os.environ.get("PROXY_PORT", "").strip()
+        ports.add((int(proxy) if proxy.isdigit() else 8080) + 1)
+    return {p for p in ports if 1 <= p <= 65535}
+
+
+def _own_addresses() -> set:
+    """Addresses that reach this process: loopback and wildcard are matched by type; these are the listen
+    hosts and this machine's own interface addresses."""
+    out = set()
+    hosts = {h for h, _p in _own_registered} | {os.environ.get("BLACKWALL_LISTEN_HOST", "")}
+    try:
+        hosts.add(socket.gethostname())
+        hosts.update(i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None))
+    except OSError:
+        pass
+    for h in hosts:
+        try:
+            out.add(unwrap(ipaddress.ip_address(h.split("%", 1)[0])))
+        except ValueError:
+            continue
+    return out
+
+
+def is_own_endpoint(ip, port: Optional[int]) -> bool:
+    """Is (ip, port) Blackwall's own engine / proxy listener?"""
+    if port is None or int(port) not in own_ports():
+        return False
+    ip = unwrap(ip)
+    return ip.is_loopback or ip.is_unspecified or ip in _own_addresses()
 
 
 def _listed_in_scope(ip, data: dict) -> bool:
@@ -120,27 +183,48 @@ def blocked_reason(ip, data: Optional[dict] = None) -> Optional[str]:
     return f"{why} {ip}; list the IP/network in the scope to allow it"
 
 
-def check_ip(ip, host: str = "", data: Optional[dict] = None) -> None:
+def check_ip(ip, host: str = "", data: Optional[dict] = None, port: Optional[int] = None) -> None:
+    if is_own_endpoint(ip, port):
+        raise AgentBlocked(f"{OWN_REASON} ({host or ip}:{port})")
     why = blocked_reason(ip, data)
     if why:
         raise AgentBlocked(f"{REASON} ({host or ip} -> {why})")
 
 
-def check_literal(host: str, data: Optional[dict] = None) -> bool:
+def check_literal(host: str, data: Optional[dict] = None, port: Optional[int] = None) -> bool:
     """Judge a host that IS an IP in some spelling; True when it was one (and was allowed)."""
     ip = parse_ip(host)
     if ip is None:
         return False
-    check_ip(ip, host, data)
+    check_ip(ip, host, data, port)
     return True
 
 
-def _safe(infos, host: str, data: dict) -> list[tuple]:
+class allow_unscoped:
+    """``with netguard.allow_unscoped():`` third-party lookups (subdomain sources) may leave the scope."""
+
+    def __enter__(self):
+        self._tok = _unscoped.set(True)
+
+    def __exit__(self, *exc):
+        _unscoped.reset(self._tok)
+
+
+def check_scope(host: str, data: Optional[dict] = None) -> None:
+    """Engine send paths: the host must be in a defined scope (strict). AgentBlocked otherwise."""
+    if _unscoped.get():
+        return
+    from blackwall import config
+    if not config.host_in_strict_scope(host, data):
+        raise AgentBlocked(f"{SCOPE_REASON} ({host})")
+
+
+def _safe(infos, host: str, data: dict, port: Optional[int] = None) -> list[tuple]:
     """The resolved getaddrinfo entries an agent may use; AgentBlocked if there is none."""
     ok, first_err = [], None
     for info in infos:
         try:
-            check_ip(ipaddress.ip_address(info[4][0].split("%", 1)[0]), host, data)
+            check_ip(ipaddress.ip_address(info[4][0].split("%", 1)[0]), host, data, port)
         except AgentBlocked as exc:
             first_err = first_err or exc
         else:
@@ -178,11 +262,12 @@ def _exempt(host: str, port: int) -> bool:
 def resolve_sync(host: str, port: int) -> list[tuple]:
     from blackwall import config
     data = config.load()
+    check_scope(host, data)
     ip = parse_ip(host)
     if ip is not None:
-        check_ip(ip, host, data)
+        check_ip(ip, host, data, port)
         return [(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, (str(ip), port))]
-    return [(i[0], i[4]) for i in _safe(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM), host, data)]
+    return [(i[0], i[4]) for i in _safe(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM), host, data, port)]
 
 
 def connect_sync(host: str, port: int, timeout: Optional[float] = None, source: Optional[tuple] = None) -> socket.socket:
@@ -202,12 +287,13 @@ def connect_sync(host: str, port: int, timeout: Optional[float] = None, source: 
 async def resolve_async(host: str, port: int) -> list[tuple]:
     from blackwall import config
     data = config.load()
+    check_scope(host, data)
     ip = parse_ip(host)
     if ip is not None:
-        check_ip(ip, host, data)
+        check_ip(ip, host, data, port)
         return [(socket.AF_INET6 if ip.version == 6 else socket.AF_INET, (str(ip), port))]
     infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    return [(i[0], i[4]) for i in _safe(infos, host, data)]
+    return [(i[0], i[4]) for i in _safe(infos, host, data, port)]
 
 
 # -- install: httpcore (engine) ----------------------------------------------------------------
@@ -275,6 +361,6 @@ def guard_loop(loop: asyncio.AbstractEventLoop) -> None:
         if not agent_ctx.get() or not isinstance(host, str):
             return infos
         from blackwall import config
-        return _safe(infos, host, config.load())
+        return _safe(infos, host, config.load(), int(port) if isinstance(port, int) or str(port).isdigit() else None)
 
     loop.getaddrinfo = getaddrinfo
