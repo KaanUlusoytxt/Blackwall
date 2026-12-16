@@ -154,6 +154,17 @@ def test_tool_paths_binds_file_not_home_dir(tmp_path):
     assert str(sub) in got                              # a subdirectory is still bound whole
 
 
+
+def test_tool_paths_binds_checkout_mcp_shim_file_only(tmp_path):
+    # The MCP config of a source checkout runs <repo>/mcp_server.py; without it the caged agent's
+    # Blackwall MCP server dies at start. Only the file is bound, not the repo dir.
+    shim = paths.PACKAGE_DIR.parent / "mcp_server.py"
+    if not shim.is_file():
+        pytest.skip("installed package, no checkout shim")
+    got = cage._tool_paths(["/bin/sh"], [], tmp_path)
+    assert os.path.realpath(shim) in got
+    assert os.path.realpath(paths.PACKAGE_DIR.parent) not in got
+
 # ---------------------------------------------------------------------------------------------
 # C4: work dir INSIDE a protected dir
 def test_workdir_inside_protected_dirs_refused(tmp_path, monkeypatch, capsys):

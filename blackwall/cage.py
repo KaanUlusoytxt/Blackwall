@@ -375,6 +375,11 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> l
                             "parent of it; binding it would expose your real home. Install Blackwall "
                             "in a subdirectory, or bind just what you need with --ro PATH.")
         add(c)
+    # A source checkout's MCP shim (`mcp_server.py` beside the package) is what `claude mcp add` was
+    # told to run; bind the file alone (its directory may hold the DB, tokens and config).
+    shim = paths.PACKAGE_DIR.parent / "mcp_server.py"
+    if shim.is_file():
+        add(str(shim))
     for c in extra:
         add(c)
     exe = shutil.which(cmd[0]) if cmd else None
