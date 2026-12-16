@@ -123,7 +123,7 @@ def test_duration_budget(agent_api, scope):
 def test_concurrent_jobs_budget(agent_api, scope):
     _set_policy(agent_api, budget={"max_concurrent_jobs": 1})
     body = {"request_text": f"GET /§a§ HTTP/1.1\nHost: 127.0.0.1:{scope.port}\n\n", "scheme": "http",
-            "host": "127.0.0.1", "port": scope.port, "payload_sets": [["1"]], "delay_ms": 3000}
+            "host": "127.0.0.1", "port": scope.port, "payload_sets": [["1", "2", "3"]], "delay_ms": 3000}
     r1 = agent_api.post("/api/intruder/start", json=body)
     assert r1.status_code == 200
     r2 = agent_api.post("/api/intruder/start", json=body)
