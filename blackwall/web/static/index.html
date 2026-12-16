@@ -79,6 +79,7 @@
         <button class="tab" lang="en" data-pane="decoder">Decoder</button>
         <button class="tab" lang="en" data-pane="jwt">JWT</button>
         <button class="tab" lang="en" data-pane="scope">Scope</button>
+        <button class="tab" lang="en" data-pane="agent">Agent <span id="ag-badge" class="ic-badge" hidden></span></button>
         <button class="tab" data-pane="session" data-i18n="tab.session">Oturum</button>
         <button class="tab" data-pane="project" data-i18n="tab.project">Proje</button>
         <button class="tab" data-pane="plugins" data-i18n="tab.plugins">Eklentiler</button>
@@ -1089,6 +1090,45 @@ Content-Type: text/html; charset=utf-8</textarea>
             <div id="jwt-mr-results"></div>
           </div>
         </details>
+      </div>
+
+      <!-- Agent policy: budget, approvals, audit -->
+      <div class="pane" id="pane-agent" lang="en">
+        <p class="hint">An AI agent (MCP) is limited by the engine, not by its own obedience: its calls carry the agent token, count against the budget below and need your approval where the policy says <code>ask</code>. The agent cannot change this tab. Calls made with the UI token (this page) are never limited.</p>
+
+        <label class="lbl">Budget per agent run (0 = unlimited)</label>
+        <div class="ss-row">
+          <span class="hint">target requests</span><input id="ag-max-requests" class="ss-narrow" type="text" />
+          <span class="hint">seconds</span><input id="ag-max-duration" class="ss-narrow" type="text" />
+          <span class="hint">concurrent jobs</span><input id="ag-max-jobs" class="ss-narrow" type="text" />
+        </div>
+        <label class="lbl">Approval (allow = run and log, ask = a human decides, deny = refuse)</label>
+        <div class="ss-row">
+          <span class="hint">large job above</span><input id="ag-thr" class="ss-narrow" type="text" /><span class="hint">requests</span>
+          <select id="ag-large_job"></select>
+        </div>
+        <div class="ss-row">
+          <span class="hint">DELETE / PUT / PATCH</span><select id="ag-unsafe_methods"></select>
+          <span class="hint">race / turbo</span><select id="ag-race"></select>
+          <span class="hint">exploit server write</span><select id="ag-exploit_write"></select>
+        </div>
+        <div class="rep-row">
+          <button id="ag-save">Save policy</button>
+          <span id="ag-state" class="hint"></span>
+        </div>
+
+        <label class="lbl">Pending approvals <span id="ag-pend-count" class="hint"></span></label>
+        <table class="ss-table"><thead><tr><th>id</th><th>run</th><th>what</th><th>why</th><th>status</th><th></th></tr></thead><tbody id="ag-approvals"></tbody></table>
+
+        <label class="lbl">Runs</label>
+        <table class="ss-table"><thead><tr><th>run</th><th>requests</th><th>seconds</th><th>jobs</th><th>blocked</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table>
+
+        <label class="lbl">Audit log</label>
+        <div class="rep-row">
+          <button id="ag-refresh" class="mini">refresh</button>
+          <a id="ag-export" class="mini" href="/api/agent/audit?format=jsonl&limit=10000" download>export JSONL</a>
+        </div>
+        <table class="ss-table"><thead><tr><th>time</th><th>run</th><th>tool</th><th>summary</th><th>decision</th><th>req</th></tr></thead><tbody id="ag-audit"></tbody></table>
       </div>
 
       <!-- Scope & global headers -->

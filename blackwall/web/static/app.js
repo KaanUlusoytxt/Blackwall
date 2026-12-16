@@ -393,6 +393,7 @@ for (const tab of document.querySelectorAll(".tab")) {
     if (tab.dataset.pane === "websocket") { wsLoadFlows(); startWsPolling(); }
     else stopWsPolling();
     if (tab.dataset.pane === "scope") loadScope();
+    if (tab.dataset.pane === "agent") agLoad();
   };
 }
 
@@ -3875,3 +3876,117 @@ $("#h1-download").onclick = () => {
   const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked, download: true });
   window.open(`/api/issues/${h1.id}/h1-report?${q}`, "_blank");
 };
+
+
+// ---- Agent policy: budget, approvals, audit -------------------------------------------
+const AG_MODES = ["allow", "ask", "deny"];
+for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) {
+  $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}">${m}</option>`).join("");
+}
+
+function agCell(tr, text, cls) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  tr.appendChild(td);
+  return td;
+}
+
+function agBtn(label, cls, fn) {
+  const b = document.createElement("button");
+  b.className = "mini " + (cls || "");
+  b.textContent = label;
+  b.onclick = fn;
+  return b;
+}
+
+async function agDecide(id, verb) {
+  await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" });
+  agLoad();
+}
+
+async function agLoadApprovals() {
+  const res = await fetch("/api/agent/approvals");
+  if (!res.ok) return [];
+  const list = (await res.json()).approvals || [];
+  const pending = list.filter((a) => a.status === "pending");
+  const badge = $("#ag-badge");
+  badge.hidden = !pending.length;
+  badge.textContent = pending.length;
+  $("#ag-pend-count").textContent = pending.length ? `(${pending.length})` : "";
+  const tb = $("#ag-approvals");
+  tb.innerHTML = "";
+  for (const a of list.slice(0, 50)) {
+    const tr = document.createElement("tr");
+    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what); agCell(tr, a.why); agCell(tr, a.status);
+    const td = document.createElement("td");
+    if (a.status === "pending") {
+      td.appendChild(agBtn("approve", "", () => agDecide(a.id, "approve")));
+      td.appendChild(agBtn("deny", "danger", () => agDecide(a.id, "deny")));
+    }
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+  return list;
+}
+
+async function agLoad() {
+  const pr = await fetch("/api/agent/policy");
+  if (pr.ok) {
+    const p = await pr.json();
+    $("#ag-max-requests").value = p.budget.max_requests;
+    $("#ag-max-duration").value = p.budget.max_duration_s;
+    $("#ag-max-jobs").value = p.budget.max_concurrent_jobs;
+    $("#ag-thr").value = p.approval.large_job_threshold;
+    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) $("#ag-" + k).value = p.approval[k];
+  }
+  await agLoadApprovals();
+  const rr = await fetch("/api/agent/runs");
+  if (rr.ok) {
+    const tb = $("#ag-runs");
+    tb.innerHTML = "";
+    for (const r of (await rr.json()).runs) {
+      const lim = (x) => `${x.used}/${x.limit ?? "unlimited"}`;
+      const tr = document.createElement("tr");
+      agCell(tr, r.run_id); agCell(tr, lim(r.requests)); agCell(tr, lim(r.duration_s));
+      agCell(tr, lim(r.concurrent_jobs)); agCell(tr, r.blocked);
+      const td = document.createElement("td");
+      td.appendChild(agBtn("reset budget", "", async () => {
+        await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
+        agLoad();
+      }));
+      tr.appendChild(td);
+      tb.appendChild(tr);
+    }
+  }
+  const ar = await fetch("/api/agent/audit?limit=200");
+  if (ar.ok) {
+    const tb = $("#ag-audit");
+    tb.innerHTML = "";
+    for (const a of (await ar.json()).audit) {
+      const tr = document.createElement("tr");
+      agCell(tr, new Date(a.ts * 1000).toLocaleTimeString());
+      agCell(tr, a.run_id); agCell(tr, a.tool);
+      agCell(tr, JSON.stringify(a.summary) + (a.reason ? " - " + a.reason : ""));
+      agCell(tr, a.decision, a.decision === "allowed" ? "" : "bad");
+      agCell(tr, a.requests);
+      tb.appendChild(tr);
+    }
+  }
+}
+
+$("#ag-save").onclick = async () => {
+  const num = (id) => Math.max(0, parseInt($(id).value, 10) || 0);
+  const body = {
+    budget: { max_requests: num("#ag-max-requests"), max_duration_s: num("#ag-max-duration"),
+              max_concurrent_jobs: num("#ag-max-jobs") },
+    approval: { large_job_threshold: Math.max(1, num("#ag-thr")) },
+  };
+  for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) body.approval[k] = $("#ag-" + k).value;
+  const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
+                                                  body: JSON.stringify(body) });
+  $("#ag-state").textContent = res.ok ? "saved" : "error " + res.status;
+  agLoad();
+};
+$("#ag-refresh").onclick = agLoad;
+setInterval(() => { if (!document.hidden) agLoadApprovals(); }, 4000);

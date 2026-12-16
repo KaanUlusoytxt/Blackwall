@@ -526,3 +526,4 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 #wsr-messages { max-height: 30vh; }
 #cr-login-url { flex: 1; min-width: 180px; }
 .ss-narrow-wide { width: 130px; }
+.ss-table td.bad { color: var(--err); }

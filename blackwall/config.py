@@ -80,7 +80,7 @@ def _normalize(data: dict) -> dict:
     hosts = _norm_hosts(data.get("allowed_hosts"))
     excluded = _norm_hosts(data.get("excluded_hosts"))
     # local imports: these modules have no config dependency
-    from blackwall import dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
+    from blackwall import agentpolicy, dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
@@ -94,6 +94,7 @@ def _normalize(data: dict) -> dict:
         "network": netcfg.normalize_settings(data.get("network")),
         "plugins": plugins.normalize_settings(data.get("plugins")),
         "rate_limit": ratelimit.normalize(data.get("rate_limit")),
+        "agent_policy": agentpolicy.normalize(data.get("agent_policy")),
     }
 
 

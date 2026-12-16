@@ -12,6 +12,12 @@ can still reach it (DNS rebinding, cross-site form posts). Three layers stop tha
 The token is regenerated at every launch and written next to the DB in
 ``blackwall_token`` (mode 0600) so local clients like the MCP server can read it;
 ``BLACKWALL_API_TOKEN`` overrides it.
+
+A second, per-launch AGENT token (``blackwall_agent_token``, 0600; ``BLACKWALL_AGENT_TOKEN``
+overrides) is what the MCP server uses. Calls made with it are always subject to the agent
+policy (blackwall/agentpolicy.py) and may only reach the endpoints an agent needs: it can
+neither change scope/policy nor approve anything. It is accepted in the header only, never as
+the UI cookie.
 """
 from __future__ import annotations
 
@@ -26,6 +32,8 @@ from blackwall import config
 TOKEN_COOKIE = "bw_token"
 TOKEN_HEADER = "x-blackwall-token"
 TOKEN_PATH = Path(os.environ.get("BLACKWALL_TOKEN_FILE", config.CONFIG_PATH.parent / "blackwall_token"))
+
+AGENT_TOKEN_PATH = Path(os.environ.get("BLACKWALL_AGENT_TOKEN_FILE", config.CONFIG_PATH.parent / "blackwall_agent_token"))
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -43,6 +51,7 @@ SECURITY_HEADERS = {
 }
 
 _token: Optional[str] = None
+_agent_token: Optional[str] = None
 
 
 def init_token() -> str:
@@ -62,6 +71,36 @@ def init_token() -> str:
 
 def token() -> str:
     return _token or init_token()
+
+
+def init_agent_token() -> str:
+    """Create this launch's agent token (or take it from the environment) and publish it."""
+    global _agent_token
+    _agent_token = os.environ.get("BLACKWALL_AGENT_TOKEN") or secrets.token_urlsafe(32)
+    try:
+        AGENT_TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(AGENT_TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(_agent_token)
+        os.chmod(AGENT_TOKEN_PATH, 0o600)
+    except OSError:
+        pass
+    return _agent_token
+
+
+def agent_token() -> str:
+    return _agent_token or init_agent_token()
+
+
+def read_agent_token_file() -> str:
+    """For the MCP server: the running instance's agent token ('' when there is none)."""
+    env = os.environ.get("BLACKWALL_AGENT_TOKEN")
+    if env:
+        return env
+    try:
+        return AGENT_TOKEN_PATH.read_text().strip()
+    except OSError:
+        return ""
 
 
 def read_token_file() -> str:
@@ -100,6 +139,26 @@ def token_ok(supplied: str) -> bool:
     return bool(supplied) and hmac.compare_digest(supplied.encode(), token().encode())
 
 
+def agent_token_ok(supplied: str) -> bool:
+    return bool(supplied) and hmac.compare_digest(supplied.encode(), agent_token().encode())
+
+
+def principal(headers: dict, cookies: dict) -> str:
+    """'agent' | 'human' | '' (unauthenticated). ``headers`` keys lower-case.
+
+    Agent = the agent token, or any token plus the ``X-Blackwall-Agent-Run`` header (the run id
+    marks a call as made by an agent). A human token without that header is a human (UI) call.
+    """
+    supplied = headers.get(TOKEN_HEADER)
+    if supplied:
+        if agent_token_ok(supplied):
+            return "agent"
+        if token_ok(supplied):
+            return "agent" if headers.get("x-blackwall-agent-run") else "human"
+        return ""
+    return "human" if token_ok(cookies.get(TOKEN_COOKIE, "")) else ""
+
+
 def check_request(method: str, path: str, headers: dict, cookies: dict,
                   extra_hosts: Iterable[str] = (), require_token_prefix: str = "/api") -> Optional[tuple[int, str]]:
     """Return (status, reason) when the request must be refused, else None.
@@ -115,7 +174,6 @@ def check_request(method: str, path: str, headers: dict, cookies: dict,
         if origin is not None and not origin_allowed(origin, extra_hosts):
             return 403, "Origin not allowed"
     if require_token_prefix and path.startswith(require_token_prefix):
-        supplied = headers.get(TOKEN_HEADER) or cookies.get(TOKEN_COOKIE, "")
-        if not token_ok(supplied):
+        if not principal(headers, cookies):
             return 401, "Missing or invalid Blackwall API token"
     return None

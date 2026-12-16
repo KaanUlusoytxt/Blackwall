@@ -162,6 +162,23 @@ other web pages in your browser could forge:
 The scope allow-list (when enabled) is enforced on **every** send path — proxy,
 Repeater, Intruder, Raw, Race and WebSocket injection — and re-checked on each redirect hop.
 
+### Agent policy
+
+When an AI agent drives Blackwall through MCP, its limits are enforced by the **engine** (the
+web app), not by the MCP process or the model's obedience. The MCP server authenticates with a
+separate per-launch **agent token** (`blackwall_agent_token` next to the DB, mode 0600, or
+`BLACKWALL_AGENT_TOKEN`) and sends a run id (`X-Blackwall-Agent-Run`, random per MCP process,
+override with `BLACKWALL_AGENT_RUN`). Every call made with the agent token (or carrying the run
+header) goes through the policy; the agent token can only reach the endpoints an agent needs and
+can **not** change scope, the policy or approvals. Configure it in the **Agent** tab
+(config key `agent_policy` in `blackwall_config.json`; the agent can never modify it):
+
+- **Budget per run** (`0` = unlimited): target requests (default 5000; counts Repeater, every Intruder payload, authz replays, probe hosts, exploit-server calls and agent-browser navigations), wall-clock seconds (default 7200) and concurrent jobs (default 4). Requests are charged when a call is admitted (an upper bound for jobs; calls rejected before sending are refunded). Over the limit the engine answers `429` naming the limit and how to raise it, and records it. `get_agent_status` (MCP) shows used/limit.
+- **Approval** per category, `allow` / `ask` / `deny`: large Intruder / probe / authz job above N requests (default `ask`, N = 1000), `DELETE`/`PUT`/`PATCH` (default `allow`, logged), race attacks (default `ask`), exploit-server writes (default `allow`). With `ask` the engine creates a pending approval and sends nothing; the tool answers "pending approval <id>". A human approves or denies in the Agent tab or via `POST /api/agent/approvals/<id>/approve|deny`; the agent then repeats the same call and it runs once. An approval covers exactly that call; a denied call stays denied. There is no MCP tool to approve.
+- **Audit log**: every agent action (tool, argument summary without header/cookie/body values and query values, decision `allowed` / `blocked-scope` / `blocked-budget` / `pending` / `denied`, request count, time, run id) goes to the `agent_audit` table. `GET /api/agent/audit` (JSON) or `?format=jsonl` (export), also shown in the Agent tab. Status polling is not logged unless blocked.
+
+**Limitation:** the policy binds whoever uses the agent token or sends the run header. A local client that holds the human token (`blackwall_token`) and omits the header is a human UI call and is not limited. Keeping the agent away from that token and from the engine except through the restricted path is the job of the sandbox around the agent; `agentpolicy.classify()` is the single place deciding agent vs human. Budgets and approvals live in memory and reset when the engine restarts; agent-browser sub-resource traffic is not counted (only navigations).
+
 ### HTTPS capture (certificate)
 
 To decrypt HTTPS, the client must trust the mitmproxy CA.
@@ -184,6 +201,7 @@ first-class tool calls and help you work a target end to end:
 | `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows. State-changing originals are not re-sent (History's response is used unless `resend_original`); replays are written to History as `authz`; refusing 2xx bodies count as enforced |
 | `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
 | `check_oast` | Read out-of-band (interactsh) interactions |
+| `get_agent_status` | Your run's budget usage, approvals and policy (see [Agent policy](#agent-policy)) |
 
 The MCP server is a thin client over the running Blackwall HTTP API; it runs over
 **stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).

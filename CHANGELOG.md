@@ -3,6 +3,13 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+Agent policy: limits enforced by the engine for AI agents (MCP).
+- **Agent token + run id:** the MCP server uses a separate per-launch agent token (`blackwall_agent_token`) and a run id; calls with it always pass the policy and cannot change scope, policy or approvals.
+- **Budget per run:** target requests, wall-clock time, concurrent jobs (HTTP 429 with the limit and how to raise it). `get_agent_status` MCP tool.
+- **Approval:** `allow`/`ask`/`deny` for large jobs, DELETE/PUT/PATCH, race attacks, exploit-server writes; pending approvals are decided in the new Agent tab or API.
+- **Audit log:** every agent action in `agent_audit`, `/api/agent/audit` (JSON / JSONL), secrets redacted.
+
 ## 0.16.4 — 2026-12-14
 Seventh field round (Box): the shared cookie jar mixed two test accounts.
 - **Agent browsers do not feed the cookie jar:** Set-Cookie seen on the agent browser's listener is no longer stored in the shared session jar. Each agent browser profile keeps its own cookies; two personas (A and B) through one jar produced a mixed Cookie header (one user's session cookie, the other's id).
