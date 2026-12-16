@@ -119,7 +119,7 @@ From a checkout, the database, config and token stay in the repo directory, as b
 .venv/bin/python -m pytest -q tests
 ```
 
-The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes Blackwall puts on the wire. They also run on every push (GitHub Actions).
+The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes Blackwall puts on the wire. They also run on every push (GitHub Actions). `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits.
 
 ## Requirements
 
@@ -176,6 +176,8 @@ can **not** change scope, the policy or approvals. Configure it in the **Agent**
 - **Budget per run** (`0` = unlimited): target requests (default 5000; counts Repeater, every Intruder payload, authz replays, probe hosts, exploit-server calls and agent-browser navigations), wall-clock seconds (default 7200) and concurrent jobs (default 4). Requests are charged when a call is admitted (an upper bound for jobs; calls rejected before sending are refunded). Over the limit the engine answers `429` naming the limit and how to raise it, and records it. `get_agent_status` (MCP) shows used/limit.
 - **Approval** per category, `allow` / `ask` / `deny`: large Intruder / probe / authz job above N requests (default `ask`, N = 1000), `DELETE`/`PUT`/`PATCH` (default `allow`, logged), race attacks (default `ask`), exploit-server writes (default `allow`). With `ask` the engine creates a pending approval and sends nothing; the tool answers "pending approval <id>". A human approves or denies in the Agent tab or via `POST /api/agent/approvals/<id>/approve|deny`; the agent then repeats the same call and it runs once. An approval covers exactly that call; a denied call stays denied. There is no MCP tool to approve.
 - **Audit log**: every agent action (tool, argument summary without header/cookie/body values and query values, decision `allowed` / `blocked-scope` / `blocked-budget` / `pending` / `denied`, request count, time, run id) goes to the `agent_audit` table. `GET /api/agent/audit` (JSON) or `?format=jsonl` (export), also shown in the Agent tab. Status polling is not logged unless blocked.
+
+- **Internal-address guard** (`blackwall/netguard.py`): scope is decided by host *name*, so for agent traffic only (agent token / run header through the engine, and the agent proxy listener) the address actually dialled is checked at connect time. Loopback, link-local, private (RFC 1918, ULA, CGNAT), unspecified, multicast, reserved and the cloud metadata addresses are refused, in any spelling (`2130706433`, `0x7f.1`, `0177.0.0.1`, `::ffff:127.0.0.1`, NAT64/6to4 forms), including a scoped name that resolves to one (DNS rebinding). The name is resolved once, checked, and that IP is the one connected to. **Exception:** an IP or network listed explicitly in the scope (`172.17.0.1`, `10.10.0.0/16`) is allowed, so local labs still work; a glob such as `10.*` or `*` is not an explicit entry, and exclusions still win. Covers Repeater, Intruder, authz, probe, Race and raw sockets in the engine, and the listener's resolver. Human UI traffic is unchanged. With an upstream proxy configured, the hop to the proxy is exempt (the proxy resolves the target; only the name is scope-checked). `find_subdomains` / `probe_hosts` with a `domain` need that domain in a defined scope. The agent token gets no UI cookie and `GET /api/scope` hides the upstream proxy credentials.
 
 **Limitation:** the policy binds whoever uses the agent token or sends the run header. A local client that holds the human token (`blackwall_token`) and omits the header is a human UI call and is not limited. Keeping the agent away from that token and from the engine except through the restricted path is the job of the sandbox around the agent; `agentpolicy.classify()` is the single place deciding agent vs human. Budgets and approvals live in memory and reset when the engine restarts; agent-browser sub-resource traffic is not counted (only navigations).
 
@@ -252,10 +254,17 @@ masked; the command runs as your uid with no capabilities and `no_new_privs`.
 It refuses to start (exit 125, nothing runs) when user namespaces are unavailable, the engine or
 agent listener is down, or no strict scope is defined.
 
+The engine relays the cage's connections from the source address `127.0.0.2` (`security.CAGE_SOURCE_IP`)
+and treats such a peer as caged: only the agent token works (the human token and the UI cookie are
+refused), even if the human token leaked into the cage. The agent listener refuses connections to
+internal addresses (see [Agent policy](#agent-policy), internal-address guard) at the resolver, so a
+scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
+listed in the scope.
+
 Known limits: UNIX sockets elsewhere on disk (outside `/run`, `/tmp`) stay reachable; whatever
 the command writes outside the read-only dirs (`$HOME`, dotfiles) persists after it exits; the
-`cage_allow_hosts` hosts are a data channel to those hosts by nature; the proxy resolves names,
-so a name that resolves to an internal address is not filtered beyond loopback.
+`cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
+trusted as written; names there still go through the internal-address guard).
 
 ## Dependencies
 

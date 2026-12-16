@@ -35,6 +35,10 @@ TOKEN_PATH = Path(os.environ.get("BLACKWALL_TOKEN_FILE", config.CONFIG_PATH.pare
 
 AGENT_TOKEN_PATH = Path(os.environ.get("BLACKWALL_AGENT_TOKEN_FILE", config.CONFIG_PATH.parent / "blackwall_agent_token"))
 
+# The cage relays the caged process's engine connections from this source address (Linux loopback is
+# 127.0.0.0/8). The engine treats such a peer as caged: agent token only, never the UI token cookie.
+CAGE_SOURCE_IP = "127.0.0.2"
+
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -141,6 +145,10 @@ def token_ok(supplied: str) -> bool:
 
 def agent_token_ok(supplied: str) -> bool:
     return bool(supplied) and hmac.compare_digest(supplied.encode(), agent_token().encode())
+
+
+def is_caged(client_host: Optional[str]) -> bool:
+    return client_host == CAGE_SOURCE_IP
 
 
 def principal(headers: dict, cookies: dict) -> str:

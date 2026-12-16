@@ -17,12 +17,15 @@ Line-ending modes (since a literal CR cannot be typed in a textarea):
 from __future__ import annotations
 
 import base64
+import contextvars
 import socket
 import ssl
 import threading
 import time
 from collections import Counter
 from typing import Optional
+
+from blackwall import netguard
 
 MAX_RACE = 255          # max number of concurrent connections
 RACE_BODY_CAP = 65536   # max stored response body (bytes)
@@ -72,6 +75,13 @@ def encode_payload(text: str, mode: str) -> bytes:
     raise ValueError(f"unknown mode: {mode}")
 
 
+def _dial(host: str, port: int, timeout: float) -> socket.socket:
+    """TCP connect; for agent traffic only to checked, non-internal addresses (netguard)."""
+    if netguard.agent_ctx.get():
+        return netguard.connect_sync(host, port, timeout)
+    return socket.create_connection((host, port), timeout=timeout)
+
+
 def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
                  sni: Optional[str] = None) -> ssl.SSLSocket:
     """TCP + TLS (no certificate checks). If the handshake fails with SNI, it is
@@ -86,7 +96,7 @@ def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
         pass
 
     def attempt(server_hostname: Optional[str]) -> ssl.SSLSocket:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = _dial(host, port, timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             return ctx.wrap_socket(sock, server_hostname=server_hostname)
@@ -116,7 +126,7 @@ def open_connection(
         sock = _tls_connect(host, port, timeout, ["http/1.1"], sni)
         tls_version = sock.version()
     else:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = _dial(host, port, timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock, tls_version
 
@@ -486,7 +496,9 @@ def race_last_byte(
                 pass
         results[idx] = entry
 
-    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(count)]
+    # (each thread runs in a copy of this context: the agent flag of netguard must follow it)
+    threads = [threading.Thread(target=contextvars.copy_context().run, args=(worker, i), daemon=True)
+               for i in range(count)]
     for t in threads:
         t.start()
     for t in threads:

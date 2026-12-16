@@ -100,14 +100,16 @@ def _accept_loop(server: socket.socket, connect) -> None:
         threading.Thread(target=handle, daemon=True).start()
 
 
-def serve_unix_to_tcp(path: str, host: str, port: int) -> socket.socket:
-    """Outside: a UNIX socket whose connections are relayed to host:port."""
+def serve_unix_to_tcp(path: str, host: str, port: int, source: str | None = None) -> socket.socket:
+    """Outside: a UNIX socket whose connections are relayed to host:port (from ``source`` if given:
+    the engine recognises that peer address as the cage, see security.CAGE_SOURCE_IP)."""
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(path)
     os.chmod(path, 0o600)
     srv.listen(64)
     threading.Thread(target=_accept_loop, daemon=True,
-                     args=(srv, lambda: socket.create_connection((host, port), timeout=10))).start()
+                     args=(srv, lambda: socket.create_connection((host, port), timeout=10,
+                                                               source_address=(source, 0) if source else None))).start()
     return srv
 
 
@@ -278,6 +280,7 @@ def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
 
 
 def launch(args: argparse.Namespace) -> int:
+    from blackwall import security
     plan = build_plan(args)
     sockdir = tempfile.mkdtemp(prefix="bw-cage-", dir="/tmp")
     os.chmod(sockdir, 0o700)
@@ -286,7 +289,9 @@ def launch(args: argparse.Namespace) -> int:
         agent_sock = os.path.join(sockdir, "agent.sock")
         engine_sock = os.path.join(sockdir, "engine.sock")
         servers.append(serve_unix_to_tcp(agent_sock, plan["agent_host"], plan["agent_port"]))
-        servers.append(serve_unix_to_tcp(engine_sock, plan["engine_host"], plan["engine_port"]))
+        loop4 = plan["engine_host"] == "localhost" or plan["engine_host"].startswith("127.")
+        servers.append(serve_unix_to_tcp(engine_sock, "127.0.0.1" if plan["engine_host"] == "localhost" else plan["engine_host"], plan["engine_port"],
+                                         security.CAGE_SOURCE_IP if loop4 else None))
         # CA bundle: the system roots PLUS mitmproxy's CA. SSL_CERT_FILE replaces the roots, and the
         # cage_allow_hosts tunnel (the model API) is verified against the real chain, not by mitmproxy.
         bundle = os.path.join(sockdir, "ca-bundle.pem")

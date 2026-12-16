@@ -232,13 +232,9 @@ def is_loopback_host(host: str) -> bool:
         return False
     if h == "localhost" or h.endswith(".localhost"):
         return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return False
-    if getattr(ip, "ipv4_mapped", None):
-        ip = ip.ipv4_mapped
-    return ip.is_loopback or ip.is_unspecified
+    from blackwall import netguard
+    ip = netguard.parse_ip(h)       # also 2130706433 / 0x7f.1 / 0177.0.0.1 / ::ffff:127.0.0.1
+    return ip is not None and (ip.is_loopback or ip.is_unspecified)
 
 
 def ui_hosts() -> list[str]:
@@ -256,6 +252,10 @@ def agent_block_reason(host: str, data: dict | None = None) -> str | None:
         return "agent browser may not reach loopback or Blackwall's own UI"
     if not host_in_strict_scope(h, data):
         return "agent browser needs a defined scope and the host in it"
+    from blackwall import netguard
+    ip = netguard.parse_ip(h)          # a private / link-local / metadata IP must be listed as an IP, not matched by a glob
+    if ip is not None and netguard.blocked_reason(ip, data if data is not None else load()):
+        return "agent browser may not reach internal addresses (list the IP in the scope to allow it)"
     return None
 
 

@@ -26,7 +26,7 @@ from mitmproxy.proxy import layers
 import json
 import re
 
-from blackwall import config, db, dommon, intercept, matchreplace, netcfg, plugins, session
+from blackwall import config, db, dommon, intercept, matchreplace, netcfg, netguard, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
@@ -91,6 +91,29 @@ class BlackwallAddon:
         if config.cage_tunnel_allowed(addr[0], addr[1]):
             ctx.log.info(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} (cage_allow_hosts)")
             nextlayer.layer = layers.TCPLayer(context, ignore=True)
+
+    def server_connect(self, data) -> None:
+        """Internal-address guard (blackwall/netguard.py) for the agent listener: runs in the task that
+        is about to dial, so the flag it sets makes the event loop's resolver drop loopback / private /
+        link-local / metadata answers for THIS connection (the address actually used, so DNS rebinding
+        cannot slip past a name check). IP literals and spellings of them are judged here, because
+        asyncio does not resolve those."""
+        agent = self._is_agent_conn(data.client)
+        netguard.agent_ctx.set(agent)
+        if not agent or not data.server.address:
+            return
+        host, port = data.server.address[0], data.server.address[1]
+        if netguard._exempt(host, port) or (netguard.parse_ip(host) is not None
+                                            and config.cage_tunnel_allowed(host, port)):
+            # the configured upstream proxy (it resolves the target itself), or an IP the user
+            # listed in cage_allow_hosts by hand
+            netguard.agent_ctx.set(False)
+            return
+        try:
+            netguard.check_literal(host)
+        except netguard.AgentBlocked as exc:
+            data.server.error = str(exc)
+            ctx.log.warn(f"Blackwall: {exc}")
 
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
@@ -467,6 +490,7 @@ class BlackwallAddon:
 
     # -- Injection queue ----------------------------------------------------
     def running(self) -> None:
+        netguard.guard_loop(asyncio.get_running_loop())
         if self._task is None:
             self._running = True
             self._task = asyncio.ensure_future(self._inject_loop())

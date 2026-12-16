@@ -29,7 +29,7 @@ from blackwall import cdp
 from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
-from blackwall import agentpolicy
+from blackwall import agentpolicy, netguard
 from blackwall.web import agent_routes
 from blackwall import dommon, domscan, recon, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
@@ -43,8 +43,14 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 from blackwall import __version__
 
+netguard.install()
 app = FastAPI(title="Blackwall", version=__version__)
 app.include_router(agent_routes.router)
+
+
+@app.exception_handler(httpx.InvalidURL)
+async def _invalid_url(request: Request, exc: httpx.InvalidURL):
+    return JSONResponse(status_code=400, content={"detail": f"invalid URL: {exc}"})
 
 
 def _require_scope(host: str) -> None:
@@ -130,15 +136,21 @@ async def _guard(request: Request, call_next):
     headers = {k.lower(): v for k, v in request.headers.items()}
     refused = security.check_request(request.method, request.url.path, headers,
                                      dict(request.cookies), _UI_HOSTS)
+    who, run_id = ("", "") if refused else agentpolicy.classify(headers, dict(request.cookies))
+    if not refused and security.is_caged(request.client.host if request.client else None) \
+            and request.url.path.startswith("/api") and who != "agent":
+        # A peer relayed by `blackwall cage` only ever acts as the agent: the human token (even if it
+        # leaked into the cage) and the UI cookie do not work for it.
+        refused = (403, "Caged clients may only use the agent token")
     if refused:
         resp = JSONResponse(status_code=refused[0], content={"detail": refused[1]})
+    elif who == "agent" and request.url.path.startswith("/api"):
+        # Agent calls (agent token / run header) go through budget, approval and audit, and every
+        # connection they cause is refused when it would reach an internal address (netguard).
+        netguard.agent_ctx.set(True)
+        resp = await agentpolicy.handle(request, call_next, run_id)
     else:
-        who, run_id = agentpolicy.classify(headers, dict(request.cookies))
-        if who == "agent" and request.url.path.startswith("/api"):
-            # Agent calls (agent token / run header) go through budget, approval and audit.
-            resp = await agentpolicy.handle(request, call_next, run_id)
-        else:
-            resp = await call_next(request)
+        resp = await call_next(request)
     for k, v in security.SECURITY_HEADERS.items():
         resp.headers.setdefault(k, v)
     if request.url.path.startswith("/static/"):
@@ -502,7 +514,10 @@ class ScopeConfig(BaseModel):
 
 @app.get("/api/scope")
 def api_scope_get():
-    return config.load()
+    cfg = config.load()
+    if netguard.agent_ctx.get():     # an agent reads scope, not the upstream proxy's credentials
+        cfg = dict(cfg, network=dict(cfg.get("network") or {}, upstream_auth="[hidden]"))
+    return cfg
 
 
 @app.post("/api/scope")
@@ -672,7 +687,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
             return _repeater_send_verbatim(reqdata, reasons)
         try:
             method, url, headers, body = _repeater_from_raw(reqdata.raw, reqdata.target)
-        except ValueError as exc:
+        except (ValueError, httpx.InvalidURL) as exc:
             raise HTTPException(400, str(exc))
     else:
         if not reqdata.url:
@@ -699,7 +714,10 @@ def api_repeater_send(reqdata: RepeaterRequest):
                 return _repeater_send_verbatim(
                     reqdata.model_copy(update={"raw": raw_text, "target": origin}), reasons)
 
-    parsed = httpx.URL(url)
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise HTTPException(400, f"invalid URL: {exc}")
     _require_scope(parsed.host or "")
 
     notes: list[str] = []
@@ -1855,6 +1873,13 @@ def _recon_job_out(job: dict) -> dict:
     return out
 
 
+def _agent_domain_in_scope(domain: str) -> None:
+    """An agent may only enumerate a domain that is in a defined scope: the lookup sends the name to
+    third-party services (crt.sh, hackertarget) and the found hosts are then probed."""
+    if netguard.agent_ctx.get() and not config.host_in_strict_scope(domain):
+        raise HTTPException(403, f"Kapsam dışı host: {domain} (agent needs the domain in a defined scope)")
+
+
 async def _run_subdomains(job: dict) -> None:
     res = await recon.subdomains(job["domain"])
     job["hosts"], job["sources"] = res["hosts"], res["sources"]
@@ -1870,6 +1895,7 @@ async def api_recon_subdomains(body: SubdomainsIn):
         domain = recon.clean_domain(body.domain)
     except recon.ReconError as exc:
         raise HTTPException(400, str(exc))
+    _agent_domain_in_scope(domain)
     job = _new_tool_job("subdomains", domain=domain, hosts=[], sources={})
     asyncio.create_task(_run_tool(job, _run_subdomains(job)))
     return {"job_id": job["id"]}
@@ -1907,6 +1933,7 @@ async def api_recon_probe(body: ProbeIn):
             domain = recon.clean_domain(body.domain)
         except recon.ReconError as exc:
             raise HTTPException(400, str(exc))
+        _agent_domain_in_scope(domain)
     try:
         fields = recon.new_probe_fields(body.hosts, body.schemes, body.follow_redirects, body.max_hosts, body.rps,
                                         body.concurrency, body.timeout, allow_empty=bool(domain))
@@ -3882,9 +3909,12 @@ def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) 
 # Statik UI
 # ---------------------------------------------------------------------------
 @app.get("/")
-def index():
+def index(request: Request):
     resp = FileResponse(STATIC_DIR / "index.html")
     resp.headers["cache-control"] = "no-store"
+    if (security.TOKEN_HEADER in request.headers or agentpolicy.RUN_HEADER in request.headers
+            or security.is_caged(request.client.host if request.client else None)):
+        return resp          # an agent (token / run header / caged peer) never gets the human token cookie
     resp.set_cookie(security.TOKEN_COOKIE, security.token(), httponly=True,
                     samesite="strict", path="/")
     return resp
