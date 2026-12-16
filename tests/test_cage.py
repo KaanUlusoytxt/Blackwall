@@ -188,6 +188,9 @@ print(json.dumps(dict(direct=direct, allowed=allowed, blocked_ip=blocked_ip, blo
     assert r["allowed"] == [200, "in-scope-target"] or r["allowed"] == [200, "in-scope-target".strip()]
     for key in ("blocked_name", "blocked_tls") + (("blocked_ip",) if other_ips else ()):
         status, body = r[key]
+        if key == "blocked_tls":   # refused at CONNECT time now: the client sees the tunnel failing with 403
+            assert status is None and "403" in body, (key, r[key])
+            continue
         assert status == 403 and "Blocked by Blackwall" in body, (key, r[key])
     assert env["outside"].hits == 0 and host_loop.hits == 0
     # History: the in-scope request and the blocked ones are recorded
