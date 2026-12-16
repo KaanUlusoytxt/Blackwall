@@ -30,6 +30,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import logging
 import os
 import threading
 from pathlib import Path
@@ -125,9 +126,51 @@ def _seed() -> dict:
     })
 
 
+# -- directory identity pin ----------------------------------------------------
+# The engine and the proxy read the config (and plugins) BY PATH. A confined process that can rename a
+# parent of that directory and create a new one at the same path could otherwise feed them its own
+# scope and code. So the (st_dev, st_ino) of the directory is recorded the first time it is seen
+# (at import when it exists) and every later read or write must find the same directory.
+_log = logging.getLogger("blackwall.config")
+_pins: dict[str, tuple[int, int]] = {}
+_pin_warned: set[str] = set()
+
+
+def dir_pin_ok(directory: Path, what: str = "config") -> bool:
+    """True when ``directory`` is the directory seen first (or has never been seen). False, with one
+    warning per path, when it was replaced, moved or removed since: the caller keeps its last good state."""
+    key = str(directory)
+    try:
+        st = os.stat(directory)
+        ident: tuple[int, int] | None = (st.st_dev, st.st_ino)
+    except OSError:
+        ident = None
+    with _lock:
+        pinned = _pins.get(key)
+        if pinned is None:
+            if ident is not None:
+                _pins[key] = ident
+            return True
+        if ident == pinned:
+            _pin_warned.discard(key)
+            return True
+        if key not in _pin_warned:
+            _pin_warned.add(key)
+            _log.warning("%s directory %s is not the directory seen at startup (identity changed: it was "
+                         "moved, replaced or removed); ignoring it and keeping the last good state. "
+                         "Restart Blackwall if this was intentional.", what, key)
+        return False
+
+
+dir_pin_ok(CONFIG_PATH.parent)
+
+
 # -- load / save -------------------------------------------------------------
 def load() -> dict:
     """Return the current config, re-reading the file when it has changed."""
+    if not dir_pin_ok(CONFIG_PATH.parent):
+        with _lock:
+            return _cache["data"] if _cache["data"] is not None else _seed()
     try:
         mtime = CONFIG_PATH.stat().st_mtime
     except OSError:
@@ -159,7 +202,10 @@ def load() -> dict:
 def save(data: dict) -> dict:
     """Write the config (normalized) and refresh the cache."""
     data = _normalize(data)
+    if not dir_pin_ok(CONFIG_PATH.parent):
+        raise OSError(f"config directory {CONFIG_PATH.parent} changed identity since startup; not writing")
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    dir_pin_ok(CONFIG_PATH.parent)                    # first sight of a directory we just created
     CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
     try:
         mtime = CONFIG_PATH.stat().st_mtime

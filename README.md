@@ -244,12 +244,38 @@ The model API must stay reachable: `cage_allow_hosts` (config, default `["api.an
 plain CONNECT, not intercepted, not in History, and **not** added to the scope (MCP tools,
 Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
 
-Hardening inside: the human API token file is masked and `BLACKWALL_API_TOKEN` scrubbed (a
-`blackwall_agent_token` file next to it, if present, is what the cage sees; `--share-token`
-leaves the human token readable, which lets the agent rewrite its own scope: unsafe); Blackwall's
-data/config/plugin dirs and `~/.mitmproxy` are read-only (no scope edits, no plugin planted for
-the engine to run); fresh `/proc` and `/run`; UNIX sockets under `/tmp` (X11, tmux, ssh-agent) are
-masked; the command runs as your uid with no capabilities and `no_new_privs`.
+Hardening inside:
+
+- **Filesystem, inverted** (the bubblewrap model, built from `unshare` + mounts; `bwrap` is not needed):
+  the whole tree is read-only with exactly **one writable directory**, `--workdir` (default: the
+  current directory), plus private tmpfs mounts on `/tmp`, `/var/tmp`, `/run`, `/dev/shm` and `$HOME`
+  that vanish at exit. Nothing outside the work dir persists, and no parent of Blackwall's
+  data/config/plugin/CA/DB dirs can be renamed or replaced. The cage **refuses to start** when the
+  work dir is, or contains, one of those dirs or the Blackwall code/venv, or is `/` or `$HOME` or a
+  parent of it. Host `/tmp`, `/run` and `$HOME` are not visible at all: X11, tmux, ssh-agent, dbus and
+  docker sockets simply do not exist inside (abstract sockets die with the network namespace).
+- **Tools under `$HOME`**: the Blackwall package and its venv, the directory of the command you run
+  (and its symlink target) are bound read-only at their real paths; add more with `--ro PATH`.
+- **Agent CLI config**: `--home-from ~` copies `.claude`, `.claude.json`, `.gitconfig` (override
+  with `--home-keep NAME`; caches, transcripts and history are skipped, 200 MB cap) into the private
+  home. It is a *copy*: the CLI can read its credentials and refresh them, but anything it writes
+  there (settings, hooks, MCP config) is lost at exit, so nothing planted runs outside later. The
+  trade-off: the agent can read those credentials (they reach only `cage_allow_hosts`) and a token
+  refresh is not saved back, so re-login on the host when it expires. Claude Code needs only its
+  config, a writable `$HOME` and the model API: `blackwall cage --home-from ~ -- claude`.
+- The human API token file and the SQLite DB are masked (`/dev/null`); `BLACKWALL_API_TOKEN` is scrubbed.
+  The cage's token is the `blackwall_agent_token` file next to the human token, if present, copied
+  to the cage's socket dir (`--share-token` leaves the human token readable, which lets the agent
+  rewrite its own scope: unsafe).
+- The command runs in its **own session** (no controlling terminal), so a caged process cannot
+  inject keystrokes (TIOCSTI) into your shell; `--tty` keeps the terminal (needed for some raw-mode
+  TUIs; weaker). A fresh `/proc`; your uid, no capabilities, `no_new_privs`.
+- **Remote engine**: `--engine` must be a loopback URL. A remote engine cannot see the cage's
+  `127.0.0.2` source address, so a leaked human token would work from inside; `--unsafe-remote-engine`
+  overrides that.
+- Defence in depth: the engine and the proxy pin the identity (device + inode) of their config and
+  plugin directories when they start; a read or write that finds a different directory is refused
+  (logged once) and the last good config / loaded plugins stay.
 
 It refuses to start (exit 125, nothing runs) when user namespaces are unavailable, the engine or
 agent listener is down, or no strict scope is defined.
@@ -261,9 +287,10 @@ internal addresses (see [Agent policy](#agent-policy), internal-address guard) a
 scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
 listed in the scope.
 
-Known limits: UNIX sockets elsewhere on disk (outside `/run`, `/tmp`) stay reachable; whatever
-the command writes outside the read-only dirs (`$HOME`, dotfiles) persists after it exits; the
-`cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
+Known limits: files readable by your uid outside `$HOME` (the whole read-only tree) can be read, and
+UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work dir stay reachable
+(connecting needs no write access); what the command writes in the work dir persists (that is its job:
+review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
 trusted as written; names there still go through the internal-address guard).
 
 ## Dependencies
