@@ -28,7 +28,7 @@ Pick one. All three give you the same Blackwall.
 pipx install git+https://github.com/KaanUlusoytxt/Blackwall.git            # headless: UI in your browser
 pipx install 'blackwall[desktop] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'   # + native window (pulls Qt WebEngine, large)
 blackwall                  # desktop window (falls back to headless if the extra is missing)
-blackwall --headless       # proxy + web UI, open http://127.0.0.1:8000 in your browser
+blackwall --headless       # proxy + web UI, open the one-time "Login" URL it prints
 blackwall-mcp              # MCP server for Claude / AI agents (see below)
 ```
 
@@ -43,7 +43,7 @@ docker run --rm -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 -v blackwall-data:
 # or: docker compose up --build
 ```
 
-Open <http://localhost:8000>. The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
+Open the one-time `Login  : http://127.0.0.1:8000/login?launch=...` URL from `docker compose logs` (it works once). The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
 
 **3. From source** — for hacking on Blackwall:
 
@@ -58,7 +58,7 @@ From a checkout, the database, config and token stay in the repo directory, as b
 
 ### First 5 minutes
 
-1. **Open the UI** (the desktop window, or <http://127.0.0.1:8000> in headless mode).
+1. **Open the UI** (the desktop window, or the printed one-time login URL in headless mode).
 2. **Click "Open Browser"** in the top bar (the UI starts in Turkish; switch the language in the top bar if you prefer English). A throwaway Chromium starts, already pointed at the proxy with the CA trusted; your own browser profile is untouched.
 3. **Browse a target you are allowed to test.** Requests appear live in **History**; click one to read the request and response.
 4. **Send it to Repeater** with the "→ Repeater" button in the request panel, edit the raw request and send it again — what you write is what goes out.
@@ -119,7 +119,7 @@ From a checkout, the database, config and token stay in the repo directory, as b
 .venv/bin/python -m pytest -q tests
 ```
 
-The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes Blackwall puts on the wire. They also run on every push (GitHub Actions).
+The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes Blackwall puts on the wire. They also run on every push (GitHub Actions). `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits.
 
 ## Requirements
 
@@ -156,11 +156,36 @@ other web pages in your browser could forge:
 
 - **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
 - **CSRF check:** state-changing calls from another origin are refused.
-- **Per-launch API token:** every `/api` call needs it. The UI receives it as an HttpOnly, SameSite=Strict cookie; local clients (the MCP server) read it from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`.
+- **Per-launch API token:** every `/api` call needs it. A plain `GET /` never hands it out. The launcher gets a **one-time login URL** (`/login?launch=<secret>`): the desktop window loads it by itself, `blackwall --headless` / `run.sh` / Docker print it as `Login  : http://127.0.0.1:8000/login?launch=...` (open it in your browser, like Jupyter's token URL). The secret is exchanged once for an HttpOnly, SameSite=Strict cookie and is then dead; a logged-in session can mint another with `POST /api/auth/launch-url`. Without the cookie `GET /` shows a hint (HTTP 401). Local clients (the MCP server) read the token from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`.
 - **Strict CSP** on the UI (`script-src 'self'`) and all captured data is HTML-escaped.
 
 The scope allow-list (when enabled) is enforced on **every** send path — proxy,
 Repeater, Intruder, Raw, Race and WebSocket injection — and re-checked on each redirect hop.
+
+### Agent policy
+
+When an AI agent drives Blackwall through MCP, its limits are enforced by the **engine** (the
+web app), not by the MCP process or the model's obedience. The MCP server authenticates with a
+separate per-launch **agent token** (`blackwall_agent_token` next to the DB, mode 0600, or
+`BLACKWALL_AGENT_TOKEN`) and sends a run id (`X-Blackwall-Agent-Run`, random per MCP process,
+override with `BLACKWALL_AGENT_RUN`). Every call made with the agent token (or carrying the run
+header) goes through the policy; the agent token can only reach the endpoints an agent needs and
+can **not** change scope, the policy or approvals. Configure it in the **Agent** tab
+(config key `agent_policy` in `blackwall_config.json`; the agent can never modify it):
+
+- **Budget per agent token** (`0` = unlimited): the budget and the approvals belong to the *token*, not to the run id: the `X-Blackwall-Agent-Run` header is only a label in the audit log (shown as `main:<id>`, so it can never pass for a minted token's `run-xxxxxxxx`), so rotating it gains nothing. Target requests (default 5000; counts Repeater, every Intruder payload, every Race request and copy, authz replays, probe hosts, exploit-server calls and agent-browser navigations), wall-clock seconds (default 7200) and concurrent jobs (default 4). **The cost is taken from the concrete requests the engine will send**, not re-derived: the policy validates the body with the engine's own request model, then builds the same Intruder case list (payload generation included), the same Race request list and copies, the same Repeater plan, and charges that. Redirects are charged too: with `follow_redirects` a send costs 1 + 5 and the agent's HTTP clients are limited to 5 hops (`netguard.AGENT_MAX_REDIRECTS`); an exploit-server `DELIVER_TO_VICTIM` / `VIEW_EXPLOIT` costs 5. Requests are charged when a call is admitted, as a conservative upper bound (authz: 5 per flow; calls rejected before sending are refunded). At most 25 approvals may be pending per token. To give a run its own budget, a human mints an extra token (below). Over the limit the engine answers `429` naming the limit and how to raise it, and records it. A wrong argument type is `400` and an audit row, never a `500`. `get_agent_status` (MCP) shows used/limit.
+- **Approval** per category, `allow` / `ask` / `deny`: large Intruder / probe / authz job above N requests (default `ask`, N = 1000), `DELETE`/`PUT`/`PATCH` (default `allow`, logged), race attacks (default `ask`), exploit-server writes (`STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM`; default `allow`). With `ask` the engine creates a pending approval and sends nothing; the tool answers "pending approval <id>". A human approves or denies in the Agent tab or via `POST /api/agent/approvals/<id>/approve|deny`; the agent then repeats the same call and it runs once. An approval covers exactly that call (identified by the validated request, so adding an unknown key or an explicit default changes nothing; a denied call stays denied for that token), only for the categories it was granted for, and **expires after 30 minutes**. The approval text is built from the concrete requests the engine will send: state-changing or non-standard requests **first and never cut** (identical ones folded into `[Nx]`), then the others; each line shows the request line, the real connect target (`resolve_url`, so an absolute-form request line is shown where it really goes), body size and the framing headers; control and bidi characters are removed. The method is read with the same parser the engine sends with (tabs and other whitespace, an Intruder position on the method, every race group, authz replays of recorded `DELETE`/`PUT`/`PATCH` flows). For agent calls any request that goes down Repeater's **verbatim** path (it could carry a second, pipelined request), carries `Transfer-Encoding`, or whose `Content-Length` is left as written counts as state-changing and is marked as such. There is no MCP tool to approve.
+- **Audit log**: every agent action (tool, argument summary without header/cookie/body values and query values, decision `allowed` / `blocked-scope` / `blocked-budget` / `pending` / `denied`, request count, time, run id) goes to the `agent_audit` table. `GET /api/agent/audit` (JSON) or `?format=jsonl` (export), also shown in the Agent tab. Status polling is not logged unless blocked.
+
+- **Internal-address guard** (`blackwall/netguard.py`): scope is decided by host *name*, so for agent traffic only (agent token / run header through the engine, and the agent proxy listener) the address actually dialled is checked at connect time. Loopback, link-local, private (RFC 1918, ULA, CGNAT), unspecified, multicast, reserved and the cloud metadata addresses are refused, in any spelling (`2130706433`, `0x7f.1`, `0177.0.0.1`, `::ffff:127.0.0.1`, NAT64/6to4 forms), including a scoped name that resolves to one (DNS rebinding). The name is resolved once, checked, and that IP is the one connected to. **Exception:** an IP or network listed explicitly in the scope (`172.17.0.1`, `10.10.0.0/16`) is allowed, so local labs still work; a glob such as `10.*` or `*` is not an explicit entry, and exclusions still win. Covers Repeater, Intruder, authz, probe, Race and raw sockets in the engine, and the listener's resolver. Human UI traffic is unchanged. With an upstream proxy configured, the hop to the proxy is exempt (the proxy resolves the target; only the name is scope-checked). `find_subdomains` / `probe_hosts` with a `domain` need that domain in a defined scope. The agent token gets no UI cookie and `GET /api/scope` hides the upstream proxy credentials.
+
+- **Strict scope for agent calls:** an agent call through the engine needs a *defined* scope that contains the host (scope off or empty means nothing is in scope for an agent; the human UI is unchanged). It is checked on every send path at connect time too, so redirect hops and jobs are covered. Agent calls can never connect to Blackwall itself: the engine's own listen address + port and both proxy listener ports are refused (address *and* port), even with `127.0.0.1` in the scope. An agent cannot keep Intruder traffic out of History (`save_history` is forced on).
+- **Agent jobs:** an agent token can cancel only the jobs it started itself; revoking (or the expiry of) a minted token cancels its running jobs.
+- **Per-run agent tokens (human only):** `POST /api/agent/tokens` with the human token and `{"label": "cage-1"}` returns `{"id": "run-ab12cd34", "run_id": "run-ab12cd34", "label": "cage-1", "token": "<secret, shown once>", "created": ...}`. Use the token as `X-Blackwall-Token`; it is an agent token with its own budget and approvals (status: `GET /api/agent/status`, human view `?run=<id>`). `GET /api/agent/tokens` lists them without secrets, `DELETE /api/agent/tokens/<id>` revokes one (and cancels its running jobs); at most 32 live, in memory only. A minted token **expires** after 2 hours without use (every call renews it) and after 24 hours at the latest (`security.MINT_IDLE_TTL` / `MINT_MAX_AGE`); an expired token answers `401` and frees its slot, so a killed launcher cannot leave one behind for long. The agent token itself cannot mint, list or revoke.
+
+**What the policy does not cover (H2) — limits apply to MCP tool calls only:** budget, approvals and the audit log apply to calls to the **engine API** (MCP tools, or `curl` against `/api`). They do **not** apply to the agent browser or to proxy traffic from a caged agent (`HTTP_PROXY`, or `browser_eval` running `fetch()` in a loop): that traffic is held to the **scope** by the addon and is recorded in History, but it is not counted against the budget, never asks for approval and writes no audit row. **One rule is enforced there too:** with `unsafe_methods = deny`, a `DELETE` / `PUT` / `PATCH` (or a method-override header asking for one; every value of the header is checked, form-field overrides such as `_method=DELETE` are **not** covered) on the agent proxy listener is refused by the addon. `ask` and the request budget need engine state and are *not* enforced on that path. Do not describe the budget or the method rules as a hard limit on what an agent can send; the scope, the cage and the internal-address guard are the hard boundaries. With a wildcard listen address (`0.0.0.0`) every address of the machine reaches Blackwall, so for agents "Blackwall itself" means any address the machine can bind, on the engine and proxy ports.
+
+**Limitation:** the policy binds whoever uses the agent token or sends the run header. A local client that holds the human token (`blackwall_token`) and omits the header is a human UI call and is not limited. Keeping the agent away from that token and from the engine except through the restricted path is the job of the sandbox around the agent; `agentpolicy.classify()` is the single place deciding agent vs human. Budgets and approvals live in memory and reset when the engine restarts; agent-browser sub-resource traffic is not counted (only navigations).
 
 ### HTTPS capture (certificate)
 
@@ -184,6 +209,7 @@ first-class tool calls and help you work a target end to end:
 | `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows. State-changing originals are not re-sent (History's response is used unless `resend_original`); replays are written to History as `authz`; refusing 2xx bodies count as enforced |
 | `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
 | `check_oast` | Read out-of-band (interactsh) interactions |
+| `get_agent_status` | Your run's budget usage, approvals and policy (see [Agent policy](#agent-policy)) |
 
 The MCP server is a thin client over the running Blackwall HTTP API; it runs over
 **stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
@@ -201,6 +227,107 @@ authorized to test.**
 
 Full setup, transport options, and the Claude Desktop / Claude Code configuration
 are in **[MCP_README.md](MCP_README.md)**.
+
+## Agent cage
+
+An AI agent with a shell can ignore any proxy setting (`curl --noproxy '*'`, a raw socket).
+`blackwall cage` takes the network away instead (Linux, no root):
+
+```bash
+blackwall --headless &                       # engine + strict scope defined
+blackwall cage -- claude                     # or any command; exit code = the command's
+# options: --engine URL  --proxy-port N  --agent-proxy-port N  --db PATH
+#          --workdir DIR  --home-from DIR  --ro PATH  --env-keep NAME  --clean-env  --tty
+```
+
+The command runs in new user + network + mount + pid + IPC + UTS + cgroup namespaces: only loopback exists, no
+route, no DNS. Two endpoints are relayed in over UNIX sockets: Blackwall's **agent proxy
+listener** (strict scope, loopback and the UI always refused; `HTTP(S)_PROXY`, `ALL_PROXY` and
+the CA variables point at it) and the **engine API** (so the MCP server works). Out-of-scope
+requests get Blackwall's blocked response and show as BLOCKED in History.
+
+The model API must stay reachable: `cage_allow_hosts` (config, default `["api.anthropic.com"]`;
+`host`, `host:port` or `*.domain`, port 443 unless given) is tunnelled by the agent listener as a
+plain CONNECT, not intercepted, not in History, and **not** added to the scope (MCP tools,
+Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
+
+
+A cage's MCP token is minted per cage and ends after 24 hours at the latest (`MINT_MAX_AGE`), heartbeat or not: a
+cage that runs longer loses its MCP token (calls answer `401`) and has to be restarted. `SIGTERM` / `SIGINT` sent
+to the launcher alone are forwarded and, after a few seconds, the cage is killed.
+
+Hardening inside:
+
+- **Filesystem, inverted** (the bubblewrap model, built from `unshare` + mounts; `bwrap` is not needed):
+  the whole tree is read-only with exactly **one writable directory**, `--workdir` (default: the
+  current directory), plus private tmpfs mounts on `/tmp`, `/var/tmp`, `/run`, `/dev/shm` and `$HOME`
+  that vanish at exit. Nothing outside the work dir persists, and no parent of Blackwall's
+  data/config/plugin/CA/DB dirs can be renamed or replaced. The cage **refuses to start** when the
+  work dir is, **contains or is inside** one of those dirs, the Blackwall code or the Python install
+  (venv), or is `/` or `$HOME` or a parent of it; inside a dot-directory of `$HOME` (`~/.ssh`...) it warns. Host `/tmp`, `/run` and `$HOME` are not visible at all: X11, tmux, ssh-agent, dbus and
+  docker sockets simply do not exist inside (abstract sockets die with the network namespace).
+- **Tools under `$HOME`**: the Blackwall package and its venv, the directory of the command you run
+  (and its symlink target) are bound read-only at their real paths; add more with `--ro PATH`.
+- **Agent CLI config**: `--home-from ~` copies `.claude`, `.claude.json`, `.gitconfig` (override
+  with `--home-keep NAME`; caches, transcripts and history are skipped, 200 MB cap) into the private
+  home. It is a *copy*: the CLI can read its credentials and refresh them, but anything it writes
+  there (settings, hooks, MCP config) is lost at exit, so nothing planted runs outside later. The
+  trade-off: the agent can read those credentials (they reach only `cage_allow_hosts`) and a token
+  refresh is not saved back, so re-login on the host when it expires. Claude Code needs only its
+  config, a writable `$HOME` and the model API: `blackwall cage --home-from ~ -- claude`.
+- **Private `/dev`**: a tmpfs with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, a **new**
+  devpts instance (`/dev/ptmx` -> `pts/ptmx`), a private `/dev/shm` and the `fd`/`stdin`/`stdout`/`stderr`
+  links. The host's `uinput`, sound, `kvm`, `dri`, `fuse` and input nodes and your other terminals' ptys are
+  not there. Stdio you pass in keeps working; `ttyname()` on it fails, as the pty is not in the cage's devpts.
+  **IPC, UTS and cgroup namespaces** are fresh (no host SysV shared memory) and the command gets a new,
+  empty **session keyring** (the host's keyring secrets are not linked in).
+- The human API token file, the launch's `blackwall_agent_token`, the config file and the SQLite DB are
+  masked (`/dev/null`); `BLACKWALL_API_TOKEN` and `BLACKWALL_AGENT_TOKEN` are scrubbed. The cage's token is
+  **minted per cage** through `POST /api/agent/tokens` (label `cage-<pid>`) with its own budget and
+  approvals, written to the cage's private socket dir and **revoked when the cage exits**. The tokens are
+  in memory in the engine (at most 32 live; they also have a lifetime there). `--share-token` leaves the
+  human token readable, which lets the agent rewrite its own scope: unsafe.
+- **Environment**: by default the command inherits **your whole environment** (minus the Blackwall tokens,
+  `SSH_AUTH_SOCK`, `DBUS_*`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `TMUX*`, GPG variables),
+  because the agent needs its model API key. That also hands it any `GH_TOKEN`, cloud key or similar
+  in your shell, and it can send them to the `cage_allow_hosts` hosts. To pass only what it needs, use an
+  allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
+  `PATH`, `HOME`, `LANG`/`LC_*`, `TERM`, `TZ`, `USER`, the proxy/CA/token variables it sets itself, and
+  the names given.
+- **Budget and approvals cover MCP/engine tool calls only (H2)**: they do not apply to the agent's browser
+  or to proxy traffic from the cage. That traffic is held to the strict **scope**, is recorded in History,
+  and `unsafe_methods: deny` is enforced on the agent listener by the addon, but it is not counted against
+  the budget and never asks for approval. See [Agent policy](#agent-policy).
+- **Dies with the launcher**: the cage is killed if `blackwall cage` is (even by SIGKILL; PR_SET_PDEATHSIG).
+  Socket dirs left by a hard-killed launcher (`/tmp/bw-cage-<pid>-*`) are removed at the next start.
+- **Command in `$HOME`**: when the command's own directory is `$HOME` or a parent of it, only the
+  executable file (and its resolved target) is bound, not the directory; the real home stays hidden. Add
+  what else it needs with `--ro PATH`.
+- The command runs in its **own session** (no controlling terminal), so a caged process cannot
+  inject keystrokes (TIOCSTI) into your shell; `--tty` keeps the terminal (needed for some raw-mode
+  TUIs; weaker). A fresh `/proc`; your uid, no capabilities, `no_new_privs`.
+- **Remote engine**: `--engine` must be a loopback URL. A remote engine cannot see the cage's
+  `127.0.0.2` source address, so a leaked human token would work from inside; `--unsafe-remote-engine`
+  overrides that.
+- Defence in depth: the engine and the proxy pin the identity (device + inode) of their config and
+  plugin directories when they start; a read or write that finds a different directory is refused
+  (logged once) and the last good config / loaded plugins stay.
+
+It refuses to start (exit 125, nothing runs) when user namespaces are unavailable, the engine or
+agent listener is down, or no strict scope is defined.
+
+The engine relays the cage's connections from the source address `127.0.0.2` (`security.CAGE_SOURCE_IP`)
+and treats such a peer as caged: only the agent token works (the human token and the UI cookie are
+refused), even if the human token leaked into the cage. The agent listener refuses connections to
+internal addresses (see [Agent policy](#agent-policy), internal-address guard) at the resolver, so a
+scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
+listed in the scope.
+
+Known limits: files readable by your uid outside `$HOME` (the whole read-only tree) can be read, and
+UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work dir stay reachable
+(connecting needs no write access); what the command writes in the work dir persists (that is its job:
+review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
+trusted as written; names there still go through the internal-address guard).
 
 ## Dependencies
 

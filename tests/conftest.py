@@ -280,3 +280,33 @@ def proxy(tmp_path_factory):
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+
+@pytest.fixture
+def agent_api():
+    """Client authenticated with the AGENT token (what the MCP server uses), run id 'test-run'.
+
+    Policy/budget/approval state is reset around each test."""
+    from fastapi.testclient import TestClient
+    from blackwall import agentpolicy, config, security
+    from blackwall.web.app import app
+
+    from blackwall import db
+    before = dict(config.load())
+    agentpolicy._runs.clear()
+    agentpolicy._approvals.clear()
+    security._minted.clear()
+    conn = db.connect()
+    conn.executescript(agentpolicy.AUDIT_SCHEMA)
+    conn.execute("DELETE FROM agent_audit")
+    conn.close()
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        client.headers["X-Blackwall-Token"] = security.agent_token()
+        client.headers["X-Blackwall-Agent-Run"] = "test-run"
+        client.human = TestClient(app, base_url="http://127.0.0.1:8000")
+        client.human.headers["X-Blackwall-Token"] = TOKEN
+        yield client
+    config.save(before)
+    agentpolicy._runs.clear()
+    agentpolicy._approvals.clear()
+    security._minted.clear()

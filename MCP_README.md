@@ -170,3 +170,13 @@ npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 - **"No allowed hosts configured"** — set `BLACKWALL_ALLOWED_HOSTS`.
 - **"Host not in the allow-list"** — add the target host to `BLACKWALL_ALLOWED_HOSTS` (or use `@scope` and define the scope in Blackwall).
 - **Captcha / SSO does not load in the agent browser** — add those hosts (e.g. `www.google.com`, `www.gstatic.com`, `www.recaptcha.net`) to Blackwall's Network → TLS pass-through; they are tunnelled untouched for the agent browser too.
+
+
+## Agent policy (budget, approvals, audit)
+
+The MCP server authenticates to the engine with the **agent token** (`blackwall_agent_token`, or
+`BLACKWALL_AGENT_TOKEN`) and a run id (`BLACKWALL_AGENT_RUN`, default random per process). The
+engine then enforces the budget, the approval policy and the audit log for the run; see
+"Agent policy" in the README. `get_agent_status` shows used/limit and approvals. A tool that
+answers "pending approval <id>" sent nothing: ask the user to approve it in Blackwall's Agent tab,
+then repeat the same call.

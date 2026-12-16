@@ -42,6 +42,13 @@ def connect_host(listen_host: str) -> str:
     return "127.0.0.1" if listen_host in ("0.0.0.0", "::", "") else listen_host
 
 
+def login_url(host: str, port: int) -> str:
+    """One-time URL that logs a browser / the desktop window into the UI (swapped for the cookie once).
+    The human token is not served to a plain ``GET /``."""
+    from blackwall import security
+    return security.login_url(f"http://{connect_host(host)}:{port}")
+
+
 def start_proxy(proxy_port: int, listen_host: str = "127.0.0.1",
                 agent_port: int | None = None) -> subprocess.Popen:
     """Start mitmdump with the Blackwall addon as a separate process.
@@ -98,8 +105,13 @@ class WebServer:
 
         from blackwall.web.app import app
 
+        from blackwall import netguard
+        netguard.register_own(host, port)     # agents may never target the engine itself (the raw listen host: a wildcard matters)
+        os.environ["WEB_PORT"] = str(port)
+        # proxy_headers off: X-Forwarded-For from a local client must not rewrite the peer address
+        # (the engine's caged-peer rule trusts the real source address only).
         self.server = uvicorn.Server(uvicorn.Config(
-            app, host=host, port=port, log_level="warning", access_log=False))
+            app, host=host, port=port, log_level="warning", access_log=False, proxy_headers=False))
         self.server.install_signal_handlers = lambda: None  # no signals in a thread
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 

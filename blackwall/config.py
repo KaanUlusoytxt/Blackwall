@@ -30,6 +30,7 @@ from __future__ import annotations
 import fnmatch
 import ipaddress
 import json
+import logging
 import os
 import threading
 from pathlib import Path
@@ -59,6 +60,22 @@ def _norm_hosts(value) -> list[str]:
     return out
 
 
+DEFAULT_CAGE_ALLOW_HOSTS = ["api.anthropic.com"]
+
+
+def _norm_cage_hosts(value) -> list[str]:
+    """``cage_allow_hosts`` entries: ``host``, ``host:port`` or ``*.domain`` (443 when no port).
+    Patterns that would be broad (a bare ``*``, ``*`` in the middle, IP networks) are dropped:
+    this list opens plain TCP tunnels out of the agent cage."""
+    out = []
+    for e in _norm_hosts(value):
+        host = e.rpartition(":")[0] if e.rpartition(":")[2].isdigit() else e
+        if not host or "/" in host or "*" in (host[2:] if host.startswith("*.") else host):
+            continue
+        out.append(e)
+    return out
+
+
 def _norm_headers(value) -> list[dict]:
     out = []
     for h in value or []:
@@ -80,11 +97,13 @@ def _normalize(data: dict) -> dict:
     hosts = _norm_hosts(data.get("allowed_hosts"))
     excluded = _norm_hosts(data.get("excluded_hosts"))
     # local imports: these modules have no config dependency
-    from blackwall import dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
+    from blackwall import agentpolicy, dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
     return {
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
         "excluded_hosts": excluded,
+        # Hosts the agent cage lets through as a plain CONNECT tunnel (the model API); never in scope.
+        "cage_allow_hosts": _norm_cage_hosts(data.get("cage_allow_hosts", DEFAULT_CAGE_ALLOW_HOSTS)),
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
@@ -94,6 +113,7 @@ def _normalize(data: dict) -> dict:
         "network": netcfg.normalize_settings(data.get("network")),
         "plugins": plugins.normalize_settings(data.get("plugins")),
         "rate_limit": ratelimit.normalize(data.get("rate_limit")),
+        "agent_policy": agentpolicy.normalize(data.get("agent_policy")),
     }
 
 
@@ -106,9 +126,51 @@ def _seed() -> dict:
     })
 
 
+# -- directory identity pin ----------------------------------------------------
+# The engine and the proxy read the config (and plugins) BY PATH. A confined process that can rename a
+# parent of that directory and create a new one at the same path could otherwise feed them its own
+# scope and code. So the (st_dev, st_ino) of the directory is recorded the first time it is seen
+# (at import when it exists) and every later read or write must find the same directory.
+_log = logging.getLogger("blackwall.config")
+_pins: dict[str, tuple[int, int]] = {}
+_pin_warned: set[str] = set()
+
+
+def dir_pin_ok(directory: Path, what: str = "config") -> bool:
+    """True when ``directory`` is the directory seen first (or has never been seen). False, with one
+    warning per path, when it was replaced, moved or removed since: the caller keeps its last good state."""
+    key = str(directory)
+    try:
+        st = os.stat(directory)
+        ident: tuple[int, int] | None = (st.st_dev, st.st_ino)
+    except OSError:
+        ident = None
+    with _lock:
+        pinned = _pins.get(key)
+        if pinned is None:
+            if ident is not None:
+                _pins[key] = ident
+            return True
+        if ident == pinned:
+            _pin_warned.discard(key)
+            return True
+        if key not in _pin_warned:
+            _pin_warned.add(key)
+            _log.warning("%s directory %s is not the directory seen at startup (identity changed: it was "
+                         "moved, replaced or removed); ignoring it and keeping the last good state. "
+                         "Restart Blackwall if this was intentional.", what, key)
+        return False
+
+
+dir_pin_ok(CONFIG_PATH.parent)
+
+
 # -- load / save -------------------------------------------------------------
 def load() -> dict:
     """Return the current config, re-reading the file when it has changed."""
+    if not dir_pin_ok(CONFIG_PATH.parent):
+        with _lock:
+            return _cache["data"] if _cache["data"] is not None else _seed()
     try:
         mtime = CONFIG_PATH.stat().st_mtime
     except OSError:
@@ -140,7 +202,10 @@ def load() -> dict:
 def save(data: dict) -> dict:
     """Write the config (normalized) and refresh the cache."""
     data = _normalize(data)
+    if not dir_pin_ok(CONFIG_PATH.parent):
+        raise OSError(f"config directory {CONFIG_PATH.parent} changed identity since startup; not writing")
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    dir_pin_ok(CONFIG_PATH.parent)                    # first sight of a directory we just created
     CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
     try:
         mtime = CONFIG_PATH.stat().st_mtime
@@ -213,13 +278,9 @@ def is_loopback_host(host: str) -> bool:
         return False
     if h == "localhost" or h.endswith(".localhost"):
         return True
-    try:
-        ip = ipaddress.ip_address(h)
-    except ValueError:
-        return False
-    if getattr(ip, "ipv4_mapped", None):
-        ip = ip.ipv4_mapped
-    return ip.is_loopback or ip.is_unspecified
+    from blackwall import netguard
+    ip = netguard.parse_ip(h)       # also 2130706433 / 0x7f.1 / 0177.0.0.1 / ::ffff:127.0.0.1
+    return ip is not None and (ip.is_loopback or ip.is_unspecified)
 
 
 def ui_hosts() -> list[str]:
@@ -237,7 +298,28 @@ def agent_block_reason(host: str, data: dict | None = None) -> str | None:
         return "agent browser may not reach loopback or Blackwall's own UI"
     if not host_in_strict_scope(h, data):
         return "agent browser needs a defined scope and the host in it"
+    from blackwall import netguard
+    ip = netguard.parse_ip(h)          # a private / link-local / metadata IP must be listed as an IP, not matched by a glob
+    if ip is not None and netguard.blocked_reason(ip, data if data is not None else load()):
+        return "agent browser may not reach internal addresses (list the IP in the scope to allow it)"
     return None
+
+
+def cage_tunnel_allowed(host: str, port: int | str = 443, data: dict | None = None) -> bool:
+    """May the agent listener open an uninspected CONNECT tunnel to host:port (``cage_allow_hosts``)?
+    Never for loopback / Blackwall's own UI. Says nothing about scope: these hosts stay out of it."""
+    data = data if data is not None else load()
+    h = bare_host(host)
+    if not h or is_loopback_host(h) or h in ui_hosts():
+        return False
+    port = int(port)
+    for entry in data.get("cage_allow_hosts") or ():
+        e_host, _, e_port = entry.rpartition(":")
+        if not e_port.isdigit():
+            e_host, e_port = entry, "443"
+        if int(e_port) == port and host_matches(h, e_host):
+            return True
+    return False
 
 
 def _is_glob(entry: str) -> bool:

@@ -18,14 +18,19 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from typing import Optional
 
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
+from mitmproxy.addons.next_layer import NeedsMoreData, NextLayer
+from mitmproxy.net.tls import starts_like_tls_record
+from mitmproxy.proxy import layers
+from mitmproxy.proxy.layers.http import HTTPMode
 
 import json
 import re
 
-from blackwall import config, db, dommon, intercept, matchreplace, netcfg, plugins, session
+from blackwall import agentpolicy, config, db, dommon, intercept, matchreplace, netcfg, netguard, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
@@ -65,14 +70,124 @@ class BlackwallAddon:
     @staticmethod
     def is_agent_flow(flow: http.HTTPFlow) -> bool:
         """Did the request come in on the agent browser's listener? (mode spec or local port)"""
+        return BlackwallAddon._is_agent_conn(flow.client_conn)
+
+    @staticmethod
+    def _is_agent_conn(conn) -> bool:
         port = config.agent_listener_port()
         if port is None:
             return False
-        conn = flow.client_conn
         if getattr(getattr(conn, "proxy_mode", None), "custom_listen_port", None) == port:
             return True
         sockname = getattr(conn, "sockname", None)
         return bool(sockname) and len(sockname) > 1 and sockname[1] == port
+
+    def http_connect(self, flow: http.HTTPFlow) -> None:
+        """Agent listener: decide at CONNECT time. Only a strict-scope host that passes the agent
+        block rules, or a ``cage_allow_hosts`` tunnel, gets its ``200 Connection established``.
+        Everything else is answered 403 before any byte can follow (otherwise non-HTTP bytes after
+        the CONNECT fall back to a raw TCP relay that never meets the scope check, and a
+        pass-through host (``ignore_hosts``) would be tunnelled unchecked)."""
+        if not self.is_agent_flow(flow):
+            return
+        host, port = flow.request.host, flow.request.port
+        cfg = config.load()
+        if config.cage_tunnel_allowed(host, port, cfg):
+            return
+        reason = config.agent_block_reason(host, cfg)
+        if reason is None:
+            return
+        flow.metadata["blackwall_blocked"] = True
+        flow.response = http.Response.make(
+            403, f"Blocked by Blackwall: {reason}.\n".encode(),
+            {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"})
+        ctx.log.warn(f"Blackwall: agent CONNECT to {host}:{port} refused: {reason}")
+
+    def tcp_start(self, flow) -> None:
+        """Backstop: a raw TCP flow on the agent listener is killed. (``kill`` alone does not stop
+        mitmproxy from dialling, so ``next_layer`` below makes sure none is created.)"""
+        if self._is_agent_conn(flow.client_conn):
+            ctx.log.warn("Blackwall: raw TCP flow on the agent listener killed")
+            flow.kill()
+
+    def next_layer(self, nextlayer) -> None:
+        """Agent listener, the layer right after a CONNECT:
+
+        * ``cage_allow_hosts`` entry (the model API): a plain TCP tunnel - no TLS interception, no
+          History, not in scope - but only when the TLS ClientHello names that same host (SNI), so
+          the tunnel cannot reach other sites behind the same address. Otherwise refused (an IP literal
+          listed by hand has no name and is tunnelled as is).
+        * anything else: never a raw TCP relay (``rawtcp`` is a global mitmproxy option, so the
+          fallback is cut here, per listener). Bytes that are not TLS get the HTTP layer, which
+          rejects non-HTTP and sends real requests through the strict-scope check in ``request``.
+        """
+        context = nextlayer.context
+        addr = context.server.address
+        if nextlayer.layer or not addr or not self._is_agent_conn(context.client):
+            return
+        if not any(isinstance(layer_, layers.HttpLayer) for layer_ in context.layers):
+            return   # only the layer right after a CONNECT
+        data = nextlayer.data_client()
+        if not data:
+            return
+        if not config.cage_tunnel_allowed(addr[0], addr[1]):
+            if not starts_like_tls_record(data):
+                nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)
+            return   # TLS: the default (intercepting) path, judged by ``request``
+        if netguard.parse_ip(addr[0]) is not None:
+            # an IP the user listed by hand: no name to confuse (a client sends no SNI for an IP)
+            ctx.log.info(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} (cage_allow_hosts, IP literal)")
+            nextlayer.layer = layers.TCPLayer(context, ignore=True)
+            return
+        try:
+            hello = NextLayer._get_client_hello(context, data)
+        except NeedsMoreData:
+            return   # decided again when the rest of the ClientHello has arrived
+        sni = ((hello.sni if hello else None) or "").lower().rstrip(".")
+        if sni != config.bare_host(addr[0]).lower():
+            ctx.log.warn(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} refused, "
+                         f"SNI {sni or '(none)'!r} does not match")
+            nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)
+            return
+        ctx.log.info(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} (cage_allow_hosts)")
+        nextlayer.layer = layers.TCPLayer(context, ignore=True)
+
+    def server_connect(self, data) -> None:
+        """Internal-address guard (blackwall/netguard.py) for the agent listener: runs in the task that
+        is about to dial, so the flag it sets makes the event loop's resolver drop loopback / private /
+        link-local / metadata answers for THIS connection (the address actually used, so DNS rebinding
+        cannot slip past a name check). IP literals and spellings of them are judged here, because
+        asyncio does not resolve those."""
+        agent = self._is_agent_conn(data.client)
+        netguard.agent_ctx.set(agent)
+        if not agent or not data.server.address:
+            return
+        host, port = data.server.address[0], data.server.address[1]
+        if netguard._exempt(host, port) or (netguard.parse_ip(host) is not None
+                                            and config.cage_tunnel_allowed(host, port)):
+            # the configured upstream proxy (it resolves the target itself), or an IP the user
+            # listed in cage_allow_hosts by hand
+            netguard.agent_ctx.set(False)
+            return
+        try:
+            netguard.check_literal(host, port=port)
+        except netguard.AgentBlocked as exc:
+            data.server.error = str(exc)
+            ctx.log.warn(f"Blackwall: {exc}")
+
+    @staticmethod
+    def _agent_unsafe_denied(req, cfg: dict) -> Optional[str]:
+        """The one agent-policy rule that needs no engine state: with ``unsafe_methods: deny`` an agent-listener
+        request (the agent browser, a caged agent's curl) may not use DELETE/PUT/PATCH, nor ask for one with a
+        method-override header. ``ask`` and the request budget are engine state and cover MCP tool calls only."""
+        if ((cfg.get("agent_policy") or {}).get("approval") or {}).get("unsafe_methods") != "deny":
+            return None
+        if agentpolicy.method_is_unsafe(req.method):
+            return f"agent policy denies state-changing methods ({req.method})"
+        ov = agentpolicy.override_unsafe(req.headers.items(multi=True))
+        if ov:
+            return f"agent policy denies state-changing methods ({ov})"
+        return None
 
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
@@ -93,6 +208,8 @@ class BlackwallAddon:
             return
         cfg = config.load()
         agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
+        if agent and not agent_reason:
+            agent_reason = self._agent_unsafe_denied(flow.request, cfg)
         if agent_reason or not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
             # and mark it so it is stored visibly as BLOCKED (not silently dropped).
@@ -449,6 +566,7 @@ class BlackwallAddon:
 
     # -- Injection queue ----------------------------------------------------
     def running(self) -> None:
+        netguard.guard_loop(asyncio.get_running_loop())
         if self._task is None:
             self._running = True
             self._task = asyncio.ensure_future(self._inject_loop())

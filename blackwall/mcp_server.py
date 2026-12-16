@@ -10,6 +10,12 @@ Run (usually started by the MCP client):
 
 Environment variables:
     BLACKWALL_URL            Blackwall HTTP API root (default http://127.0.0.1:8000)
+    BLACKWALL_AGENT_RUN      id of this agent run (default: random per MCP process). The engine
+                             keeps the run's budget (requests, time, concurrent jobs), approvals
+                             and audit log under it.
+    BLACKWALL_AGENT_TOKEN    agent token (default: the engine's blackwall_agent_token file). With
+                             it every call goes through the engine's agent policy and cannot touch
+                             scope, policy or approvals.
     BLACKWALL_ALLOWED_HOSTS  allowed target hosts for send_request/run_intruder/run_authz
                              (comma/space separated). If empty, both are refused.
                              Wildcards like "*.example.com" are supported.
@@ -27,6 +33,7 @@ import base64
 import hmac
 import json
 import os
+import secrets
 from typing import Any, Optional, Union
 
 import httpx
@@ -38,6 +45,8 @@ from blackwall import security
 BASE_URL = os.environ.get("BLACKWALL_URL", "http://127.0.0.1:8000").rstrip("/")
 HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "120"))
 MAX_BODY_CHARS = int(os.environ.get("BLACKWALL_MCP_MAX_BODY_CHARS", "3000"))
+# Identity of this agent run: the engine counts budget / approvals / audit per run id.
+RUN_ID = os.environ.get("BLACKWALL_AGENT_RUN", "").strip() or f"mcp-{secrets.token_hex(4)}"
 
 
 def _clip(text, limit):
@@ -185,9 +194,12 @@ def _host_from_request_text(request_text: str) -> str:
 
 def _client() -> httpx.Client:
     # lang=en cookie -> Blackwall returns English error messages (for the MCP client).
-    # The per-launch API token (blackwall_token file or BLACKWALL_API_TOKEN) is required.
+    # The per-launch AGENT token (blackwall_agent_token / BLACKWALL_AGENT_TOKEN) is used: the engine
+    # applies the agent policy (budget, approval, audit) to it and refuses scope/policy/approval
+    # endpoints. Only an engine without agent tokens (older version) falls back to the API token.
+    token = security.read_agent_token_file() or security.read_token_file()
     return httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT, cookies={"lang": "en"},
-                        headers={"X-Blackwall-Token": security.read_token_file()})
+                        headers={"X-Blackwall-Token": token, "X-Blackwall-Agent-Run": RUN_ID})
 
 
 def _raise_for(resp: httpx.Response) -> None:
@@ -195,7 +207,13 @@ def _raise_for(resp: httpx.Response) -> None:
         return
     detail = resp.text
     try:
-        detail = resp.json().get("detail", detail)
+        body = resp.json()
+        detail = body.get("detail", detail)
+        if body.get("status") == "pending" and body.get("approval_id"):
+            # engine agent policy: a human must approve; nothing was sent
+            raise RuntimeError(f"{detail} (approval_id={body['approval_id']})")
+    except RuntimeError:
+        raise
     except Exception:
         pass
     raise RuntimeError(f"Blackwall API {resp.status_code}: {detail}")
@@ -215,6 +233,24 @@ def _check_blackwall_running() -> None:
 # ---------------------------------------------------------------------------
 # Tools
 # ---------------------------------------------------------------------------
+@mcp.tool()
+def get_agent_status() -> dict:
+    """Your run's budget usage and approvals, as enforced by the Blackwall engine.
+
+    Shows used/limit for target requests, wall-clock seconds and concurrent jobs (limit null =
+    unlimited), your approvals (id, what, status: pending | approved | denied | used) and the
+    policy. When a tool answers "pending approval <id>", a human must approve it in Blackwall's
+    Agent tab; then call the same tool again with the same arguments. You cannot approve or
+    change limits yourself; when a limit is reached the engine refuses (HTTP 429) until a human
+    raises it.
+    """
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.get("/api/agent/status")
+    _raise_for(r)
+    return r.json()
+
+
 @mcp.tool()
 def get_history(q: Optional[str] = None, limit: int = 50) -> list[dict]:
     """List captured HTTP requests from the Blackwall proxy history (History).

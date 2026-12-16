@@ -291,10 +291,13 @@ def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_facto
             # (mitmproxy decides ignore / intercept once the client sent its first bytes)
             _talk(p, f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\nGARBAGE-NOT-TLS".encode())
             return [r for r in wire.requests if r.startswith(f"CONNECT {host}:443".encode())]
-        assert _wait_for(lambda: tunnelled(agent_port, "www.google.com"))     # settings applied
+        assert _wait_for(lambda: tunnelled(port, "www.google.com"))     # settings applied
         for name, p in (("normal", port), ("agent", agent_port)):
             got = tunnelled(p, "www.gstatic.com")
-            assert got and b"x-researcher" not in got[0].lower(), name        # untouched: no global header
+            if p == agent_port:
+                assert not got, name       # agent listener: a pass-through host outside scope is refused at CONNECT
+            else:
+                assert got and b"x-researcher" not in got[0].lower(), name    # untouched: no global header
             assert _flows_for("www.gstatic.com") == 0
             # plain HTTP is not a tunnel: the proxy still judges it (out of scope -> blocked)
             wire.requests.clear()
@@ -324,7 +327,7 @@ def test_passthrough_added_live_drops_established_intercepted_tunnel(wire, tmp_p
                      network=dict(before["network"], upstream=f"http://127.0.0.1:{wire.port}", passthrough=[])))
     proc = start_mitm(tmp_path_factory.mktemp("mitm-live"), port, agent_port)
     try:
-        s = socket.create_connection(("127.0.0.1", agent_port), timeout=3)
+        s = socket.create_connection(("127.0.0.1", port), timeout=3)
         s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
         assert s.recv(200).startswith(b"HTTP/1.1 200")
         ctxt = ssl.create_default_context()
@@ -337,7 +340,7 @@ def test_passthrough_added_live_drops_established_intercepted_tunnel(wire, tmp_p
         closed = _wait_for(lambda: _closed(t), 10)
         assert closed, "the established intercepted tunnel stayed open after the passthrough change"
         wire.requests.clear()
-        _talk(agent_port, b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\nGARBAGE")
+        _talk(port, b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\nGARBAGE")
         assert any(r.startswith(b"CONNECT www.google.com:443") for r in wire.requests)
     finally:
         proc.terminate()
