@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from typing import Optional
 
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
@@ -29,7 +30,7 @@ from mitmproxy.proxy.layers.http import HTTPMode
 import json
 import re
 
-from blackwall import config, db, dommon, intercept, matchreplace, netcfg, netguard, plugins, session
+from blackwall import agentpolicy, config, db, dommon, intercept, matchreplace, netcfg, netguard, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
@@ -174,6 +175,21 @@ class BlackwallAddon:
             data.server.error = str(exc)
             ctx.log.warn(f"Blackwall: {exc}")
 
+    @staticmethod
+    def _agent_unsafe_denied(req, cfg: dict) -> Optional[str]:
+        """The one agent-policy rule that needs no engine state: with ``unsafe_methods: deny`` an agent-listener
+        request (the agent browser, a caged agent's curl) may not use DELETE/PUT/PATCH, nor ask for one with a
+        method-override header. ``ask`` and the request budget are engine state and cover MCP tool calls only."""
+        if ((cfg.get("agent_policy") or {}).get("approval") or {}).get("unsafe_methods") != "deny":
+            return None
+        if agentpolicy.method_is_unsafe(req.method):
+            return f"agent policy denies state-changing methods ({req.method})"
+        for name in ("x-http-method-override", "x-method-override", "x-http-method"):
+            val = (req.headers.get(name) or "").split(",")[0]
+            if agentpolicy.method_is_unsafe(val):
+                return f"agent policy denies state-changing methods ({name}: {val.strip()[:20]})"
+        return None
+
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
@@ -193,6 +209,8 @@ class BlackwallAddon:
             return
         cfg = config.load()
         agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
+        if agent and not agent_reason:
+            agent_reason = self._agent_unsafe_denied(flow.request, cfg)
         if agent_reason or not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
             # and mark it so it is stored visibly as BLOCKED (not silently dropped).

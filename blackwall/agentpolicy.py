@@ -20,9 +20,15 @@ Budget and approvals belong to the TOKEN (``security.agent_identity``), never to
 client sends: that header is only a label shown in the audit log. A human mints one token per
 run (e.g. per ``blackwall cage``) to give it a budget of its own.
 
+COST AND APPROVAL TEXT come from the engine, not from a second implementation: the body is validated with
+the engine's own request model (``web.app.AGENT_MODELS``; a wrong type is a 400 + audit row), then the
+policy asks the engine for the concrete requests it will send (Repeater plan, Intruder cases, Race request
+list and copies, ``resolve_url`` for the connect target) and charges / shows exactly those.
+
 SCOPE OF THE POLICY: it covers calls to the engine API (MCP tools, curl against /api). Traffic a
 caged agent sends through the proxy listener gets scope enforcement in the addon, but no budget,
-approval or audit row from here.
+approval or audit row from here. The one rule the addon also enforces there is ``unsafe_methods: deny``
+(``method_is_unsafe``).
 
 LIMITATION: the policy binds whoever holds the agent token / sends the run header. A client
 that holds the human token (file ``blackwall_token``) and omits the run header is a human UI
@@ -42,11 +48,12 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
 
-from blackwall import config, db   # (fastapi is imported lazily: config loads this module in the proxy too)
+from blackwall import config, db, netguard   # (fastapi is imported lazily: config loads this module in the proxy too)
 
 RUN_HEADER = "x-blackwall-agent-run"
 DEFAULT_RUN = "default"
@@ -54,7 +61,7 @@ MODES = ("allow", "ask", "deny")
 MAX_RUNS = 64                 # budget states kept (one per token: bounded by the token count anyway)
 MAX_PENDING_PER_TOKEN = 25    # open approvals one token may leave for the human
 MAX_APPROVALS = 500           # approvals kept in memory (finished ones are dropped first; denied stay sticky)
-MAX_INTRUDER_REQUESTS = 10_000   # the engine's own cap, used when a cost cannot be worked out
+APPROVAL_TTL = 30 * 60        # an approval (pending or granted) is good for this long, then it must be asked again
 
 # category -> (policy key, human description)
 CATEGORIES = {
@@ -161,6 +168,7 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("GET", r"/api/agent/status", "get_agent_status", True),
     ]
 ]
+_CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/cancel|recon/probe/([\w-]+)/cancel)$")
 # Which routes start a background job (for max_concurrent_jobs) and where its id is returned.
 _JOB_TOOLS = {"run_intruder": "intruder", "run_authz": "tool", "probe_hosts": "tool"}
 
@@ -188,7 +196,9 @@ def classify(headers: dict, cookies: dict) -> tuple[str, str, str]:
         return who, "", ""
     key, label = security.agent_identity(headers)
     if label in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY):
-        label = clean_run_id(headers.get(RUN_HEADER, ""))
+        # The run header is chosen by the agent: it is shown only behind a prefix of ours, so it can never
+        # pass for a minted token's own label / id (``run-1a2b3c4d``).
+        label = f"{'main' if label == security.MAIN_AGENT_KEY else 'human-token'}:{clean_run_id(headers.get(RUN_HEADER, ''))}"
     return who, key, label
 
 
@@ -205,7 +215,8 @@ class Run:
         self.started = time.time()
         self.requests = 0
         self.starting = 0                       # job-starting calls admitted, id not known yet
-        self.jobs: list[tuple[str, str]] = []   # (kind, job_id)
+        self.jobs: list[tuple[str, str]] = []   # (kind, job_id) of the jobs still running
+        self.owned: dict[str, str] = {}         # every job id this token started -> kind (an agent may cancel only these)
         self.blocked = 0
 
 
@@ -213,12 +224,33 @@ _lock = threading.RLock()
 _runs: dict[str, Run] = {}
 _approvals: dict[str, dict] = {}
 _job_state: Callable[[str, str], Optional[str]] = lambda kind, job_id: None
+_job_cancel: Callable[[str, str], None] = lambda kind, job_id: None
+MAX_OWNED = 2000
 
 
 def set_job_lookup(fn: Callable[[str, str], Optional[str]]) -> None:
     """The app registers how to read a job's state ('running', ...) by (kind, id)."""
     global _job_state
     _job_state = fn
+
+
+def set_job_canceller(fn: Callable[[str, str], None]) -> None:
+    """The app registers how to stop a running job by (kind, id)."""
+    global _job_cancel
+    _job_cancel = fn
+
+
+def cancel_jobs(key: str) -> int:
+    """Stop every job the token started (its token was revoked or expired). Returns how many were running."""
+    with _lock:
+        run = _runs.get(key)
+        owned = dict(run.owned) if run else {}
+    n = 0
+    for jid, kind in owned.items():
+        if _job_state(kind, jid) == "running":
+            _job_cancel(kind, jid)
+            n += 1
+    return n
 
 
 def get_run(key: str, label: str = "") -> Run:
@@ -235,6 +267,17 @@ def get_run(key: str, label: str = "") -> Run:
 
 
 def reset_run(key: str) -> bool:
+    """Start the token's budget (requests, clock) from zero. The jobs it started stay its own."""
+    with _lock:
+        run = _runs.get(key)
+        if run is None:
+            return False
+        run.requests, run.started, run.blocked = 0, time.time(), 0
+        return True
+
+
+def drop_run(key: str) -> bool:
+    """Forget the token's run altogether (the token ended)."""
     with _lock:
         return _runs.pop(key, None) is not None
 
@@ -245,6 +288,7 @@ def _running_jobs(run: Run) -> int:
 
 
 def status(key: str) -> dict:
+    _sweep()
     p = policy()["budget"]
     run = get_run(key)
     with _lock:
@@ -268,8 +312,17 @@ def all_runs() -> list[dict]:
 
 
 # -- cost / category estimation -------------------------------------------------------
+# The policy does NOT re-derive what a call will send. Every cost and every line of the approval text
+# comes from the same objects the engine builds from the same validated request model: the Repeater plan,
+# Intruder's case list (payload generation included), Race's request list and copies, ``resolve_url`` for
+# the connect target. So a charge can only drift from the wire if the engine itself changes.
 class BadArgs(ValueError):
-    """A numeric / structural argument that cannot be read: the call is refused with HTTP 400."""
+    """An argument that cannot be read (wrong type, bad number, a request the engine refuses): HTTP 400, audited."""
+
+
+def _engine():
+    from blackwall.web import app as eng            # lazy: the web app imports this module
+    return eng
 
 
 def _json(body: bytes) -> dict:
@@ -294,71 +347,75 @@ def _int(b: dict, key: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
     return max(lo, min(hi, n))
 
 
-def _list(b: dict, key: str) -> list:
-    v = b.get(key)
-    if v is None:
-        return []
-    if not isinstance(v, list):
-        raise BadArgs(f"'{key}' must be a list")
-    return v
+def _read_model(tool: str, body: bytes):
+    """(validated model or None, canonical dict). The body goes through the engine's own request model: a wrong
+    type is BadArgs here (400 + audit row), never a 500, and the canonical dict is what the engine will see
+    (defaults filled in, unknown keys gone)."""
+    raw = _json(body)
+    model = _engine().AGENT_MODELS.get(tool)
+    if model is None:
+        return None, raw
+    try:
+        m = model.model_validate(raw)
+    except Exception as exc:  # noqa: BLE001 — pydantic.ValidationError; never echo the values back
+        errs = getattr(exc, "errors", None)
+        if callable(errs):
+            msg = "; ".join(f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', 'invalid')}" for e in errs()[:5])
+        else:
+            msg = type(exc).__name__
+        raise BadArgs(msg or "invalid request")
+    return m, m.model_dump(mode="json")
 
 
 _METHOD_TOKEN = re.compile(r"[A-Za-z]+")
-_GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")      # the engine's race group separator
-_MAX_SHOWN = 40                                           # request lines listed in one approval
+_BAD_CHARS = ("Cc", "Cf", "Zl", "Zp")
 
 
-def _classify_request_text(text: str, markers: bool = False) -> tuple[str, bool, str]:
-    """(method, unsafe, request line) of a raw request, read with the SAME parser the engine
-    sends with (``tools.parse_request``: any whitespace separates the tokens). ``unsafe`` is True when
-    the method is DELETE/PUT/PATCH, is not a plain token, or (``markers``: Intruder / Race positions)
-    a position overlaps the method so a payload can turn it into one."""
+def clean_text(s: Any, limit: int = 0) -> str:
+    """Text for a human to read in an approval: control characters, bidi overrides / isolates and other
+    format characters removed (they could reorder or hide what is shown), optionally clipped."""
+    out = "".join(c for c in str(s if s is not None else "") if unicodedata.category(c) not in _BAD_CHARS)
+    return out if not limit or len(out) <= limit else out[:limit] + "..."
+
+
+def method_is_unsafe(method: str) -> bool:
+    """DELETE / PUT / PATCH, or a method that is not a plain token (it can hide one). The single rule used
+    by the engine's policy and by the proxy addon."""
+    m = (method or "").strip()
+    return bool(m) and (m.upper() in UNSAFE_METHODS or _METHOD_TOKEN.fullmatch(m) is None)
+
+
+_FRAMING = ("content-length", "transfer-encoding")
+
+
+def _fact(method: str, line: str, connect: str, body_len: int, headers, why=()) -> dict:
+    """One concrete request as the human will read it. ``unsafe``: a state-changing method, OR something that
+    can put more on the wire than its first line says (the verbatim path, Transfer-Encoding)."""
+    why = list(why)
+    framing = []
+    for k, v in headers or ():
+        n = str(k).strip().lower()
+        if n in _FRAMING:
+            framing.append(f"{clean_text(str(k).strip(), 40)}: {clean_text(str(v).strip(), 60)}")
+            if n == "transfer-encoding":
+                why.append("Transfer-Encoding header (the body can carry another request)")
+    m = (method or "").strip()
+    return {"method": clean_text(m.upper(), 40), "line": clean_text(redact(line, 300)), "connect": connect,
+            "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
+            "unsafe": method_is_unsafe(m) or bool(why)}
+
+
+def _fact_from_text(text: str, connect: str, why=()) -> dict:
+    """A concrete request text (Intruder / Race): read with the parser the engine sends with."""
     from blackwall import tools
     norm = (text or "").replace("\r\n", "\n").lstrip("\n")
     line = norm.split("\n", 1)[0]
-    overlap = False
-    concrete = norm
-    if markers:
-        segments, defaults = tools.parse_positions(norm)
-        concrete = tools.build_request(segments, defaults)
-        masked = list(norm)
-        for m in tools._MARKER_RE.finditer(norm):
-            for i in range(m.start(), m.end()):
-                masked[i] = "\x00"
-        i = 0
-        while i < len(masked) and masked[i].isspace():
-            i += 1
-        j = i
-        while j < len(masked) and not masked[j].isspace():
-            j += 1
-        overlap = "\x00" in masked[i:j]
     try:
-        method = tools.parse_request(concrete)[0]
+        method, _path, headers, body = tools.parse_request(text)
     except ValueError:
-        method = ""                                           # the engine refuses it itself
-    pref = _METHOD_TOKEN.match(method)
-    odd = bool(method) and (pref is None or pref.group() != method)
-    unsafe = overlap or odd or method.upper() in UNSAFE_METHODS
-    return method.upper(), unsafe, redact(line, 200)
-
-
-def _target_of_text(target: Optional[str], headers: list, default_scheme: str = "https") -> str:
-    """Where the engine connects for a raw request (same rule as Repeater / Intruder): the target
-    field, else the Host header. Shown to the human in an approval."""
-    from blackwall import tools
-    tgt = (target or "").strip()
-    try:
-        if tgt:
-            scheme = "http" if tgt.lower().startswith("http://") else "https"
-            host, port = tools.clean_host(tgt)
-        else:
-            scheme = default_scheme
-            host, port = tools.clean_host(tools.host_header(headers))
-    except Exception:  # noqa: BLE001
-        return "?"
-    if not host:
-        return "?"
-    return f"{scheme}://{host}:{port or (443 if scheme == 'https' else 80)}"
+        return _fact(line.split(None, 1)[0] if line.split() else "", line, connect, 0, [],
+                     list(why) + ["unparseable request (the engine refuses it)"])
+    return _fact(method, line, connect, len(body or b""), headers, why)
 
 
 def _url_target(url: str) -> str:
@@ -372,54 +429,60 @@ def _url_target(url: str) -> str:
         return "?"
 
 
-def _headers_of(text: str) -> list:
-    from blackwall import tools
-    try:
-        return tools.parse_request(text)[2]
-    except ValueError:
-        return []
+_MAX_SAFE_GROUPS = 40           # distinct harmless requests listed; the state-changing ones are always all listed
+_MAX_UNSAFE_GROUPS = 300        # (identical lines are folded into "[Nx]"; the per-method counts are never cut)
 
 
-def _intruder_cost(b: dict) -> int:
-    """Requests the attack will send. Anything that cannot be worked out is charged at the engine's
-    cap (the engine itself refuses bad input with a 400, which refunds the charge)."""
-    from blackwall import payloads, tools
-    try:
-        n = len(tools.parse_positions(b.get("request_text") or "")[1])
-        if b.get("payload_specs") is not None:
-            sizes = [payloads.count(dict(s)) for s in b["payload_specs"]]
-        else:
-            sizes = [len(x) for x in b.get("payload_sets") or []]
-        attack = b.get("attack", "sniper")
-        if not n or not sizes:
-            return 0
-        if attack == "sniper":
-            return n * sizes[0]
-        if attack == "battering":
-            return sizes[0]
-        if attack == "pitchfork":
-            return min(sizes[:n]) if len(sizes) >= n else 0
-        if attack == "cluster":
-            tot = 1
-            for s in sizes[:n]:
-                tot *= s
-            return tot if len(sizes) >= n else 0
-    except Exception:  # noqa: BLE001
-        return MAX_INTRUDER_REQUESTS
-    return 0
+def _render(facts: list[dict]) -> tuple[list[str], dict]:
+    """(approval text lines, summary counts). State-changing / non-standard requests come FIRST and are
+    never dropped silently; identical requests are folded into one line with a count."""
+    groups: dict[tuple, int] = {}
+    for f in facts:
+        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"])
+        groups[k] = groups.get(k, 0) + 1
+
+    def row(k, n):
+        _u, _m, line, connect, body, framing, why = k
+        extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in why]
+        return f"  [{n}x] {line}  ->  {connect}  | " + "; ".join(extra)
+
+    unsafe = [(k, n) for k, n in groups.items() if k[0]]
+    safe = [(k, n) for k, n in groups.items() if not k[0]]
+    lines: list[str] = []
+    if unsafe:
+        total = sum(n for _k, n in unsafe)
+        lines.append(f"STATE-CHANGING OR NON-STANDARD REQUESTS ({total}):")
+        lines += [row(k, n) for k, n in unsafe[:_MAX_UNSAFE_GROUPS]]
+        if len(unsafe) > _MAX_UNSAFE_GROUPS:
+            rest = sum(n for _k, n in unsafe[_MAX_UNSAFE_GROUPS:])
+            lines.append(f"  ... and {rest} more state-changing request(s) in {len(unsafe) - _MAX_UNSAFE_GROUPS} "
+                         f"further distinct forms (approve only if you accept all of them)")
+    if safe:
+        lines.append(f"OTHER REQUESTS ({sum(n for _k, n in safe)}):")
+        lines += [row(k, n) for k, n in safe[:_MAX_SAFE_GROUPS]]
+        if len(safe) > _MAX_SAFE_GROUPS:
+            lines.append(f"  ... and {sum(n for _k, n in safe[_MAX_SAFE_GROUPS:])} more harmless request(s)")
+    methods: dict[str, int] = {}
+    for f in facts:
+        methods[f["method"] or "?"] = methods.get(f["method"] or "?", 0) + 1
+    return lines, {"requests": len(facts), "methods": dict(sorted(methods.items())),
+                   "unsafe_requests": sum(1 for f in facts if f["unsafe"])}
+
+
+def _hops(follow: bool) -> int:
+    """Requests one send can cost: itself plus the redirect hops the agent clients are limited to
+    (``netguard.max_redirects``, which the engine applies to every agent client)."""
+    return 1 + (netguard.AGENT_MAX_REDIRECTS if follow else 0)
 
 
 def _authz_flows(b: dict, cap: int) -> tuple[int, set]:
     """(how many History flows the job will test at most, their methods), selected the way the
     engine selects them (flow ids, else host + path prefix)."""
-    ids = _list(b, "flow_ids")
+    ids = list(b.get("flow_ids") or [])
     conn = db.connect()
     try:
         if ids:
-            try:
-                ids = [int(i) for i in ids[:500]]
-            except (TypeError, ValueError):
-                raise BadArgs("'flow_ids' must be a list of numbers")
+            ids = [int(i) for i in ids[:500]]
             rows = conn.execute(f"SELECT method FROM flows WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
             return len(ids), {str(r[0]).upper() for r in rows}
         host = b.get("host")
@@ -436,49 +499,109 @@ def _authz_flows(b: dict, cap: int) -> tuple[int, set]:
     return cap, set()
 
 
-def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
-    """What the call would do: {"cost": target requests, "categories": [...], "summary": {...}, "job": bool}.
-    The summary is safe to store (no header/cookie/body values). Raises BadArgs on unreadable numbers."""
-    b = _json(body) if method != "GET" else {}
-    cost, cats, summ = 0, [], {}
+def _plan_send_request(m) -> tuple[int, list[dict], dict]:
+    """(cost, facts, summary) of a Repeater call, from the engine's own plan (verbatim path or httpx)."""
+    from fastapi import HTTPException
+    eng = _engine()
+    try:
+        plan = eng._repeater_plan(m)
+    except HTTPException as exc:
+        raise BadArgs(str(exc.detail))
+    cost = _hops(m.follow_redirects)
+    if plan["verbatim"]:
+        rq = plan["reqdata"]
+        norm = rq.raw.replace("\r\n", "\n").lstrip("\n")
+        line = norm.split("\n", 1)[0]
+        head, sep, body = norm.partition("\n\n")
+        loose = eng._raw_loose_headers(rq.raw)
+        try:
+            scheme, host, port = eng._repeater_target(rq.target, loose)
+            connect = f"{scheme}://{host}:{port}"
+        except ValueError:
+            connect = "?"
+        parts = line.split()
+        why = ["sent byte for byte (verbatim path): " + "; ".join(plan["reasons"][:4])]
+        fact = _fact(parts[0] if parts else "", line, connect, len((body if sep else "").encode("utf-8")),
+                     [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why)
+        fact["unsafe"] = True                          # whatever the method says: the wire may carry more
+        facts = [fact]
+        cost = 1                                       # the verbatim path never follows redirects
+    else:
+        headers = plan["headers"]
+        try:
+            from urllib.parse import urlsplit
+            u = urlsplit(plan["url"])
+            line = f"{plan['method']} {u.path or '/'}" + (f"?{u.query}" if u.query else "") + " HTTP/1.1"
+        except ValueError:
+            line = f"{plan['method']} ?"
+        facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), headers)]
+    f0 = facts[0]
+    summ = {"connect": f0["connect"], "method": f0["method"], "url": _url_summary(m.url or m.target or ""),
+            "headers": sorted({str(h[0]) for h in (m.headers or []) if h})[:20], "body_bytes": f0["body"],
+            "verbatim": bool(plan["verbatim"]), "follow_redirects": m.follow_redirects}
+    return cost, facts, summ
+
+
+def _plan_intruder(m) -> tuple[int, list[dict], dict]:
+    from blackwall import tools
+    eng = _engine()
+    try:
+        segments, defaults, _rec, cases = eng._intruder_cases(m)
+    except (ValueError, TypeError, AttributeError, re.error) as exc:
+        raise BadArgs(str(exc))
+    if not cases:
+        raise BadArgs("no requests to generate (the payload lists may be empty)")
+    if len(cases) > eng.MAX_REQUESTS:
+        raise BadArgs(f"{len(cases)} requests; the limit is {eng.MAX_REQUESTS}")
+    facts = []
+    for values in cases:
+        concrete = tools.build_request(segments, values)
+        connect = "?"
+        try:
+            _method, path, headers, _body = tools.parse_request(concrete)
+            connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
+        except ValueError:
+            pass
+        facts.append(_fact_from_text(concrete, connect))
+    per = _hops(m.follow_redirects)
+    cost = len(cases) * per
+    sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))
+    summ = {"attack": m.attack, "payload_count": len(cases), "payload_sets": sizes[:10], "concurrency":
+            max(1, min(m.concurrency, eng.MAX_CONCURRENCY)), "follow_redirects": m.follow_redirects}
+    return cost, facts, summ
+
+
+def _plan_race(m) -> tuple[int, list[dict], dict]:
+    from blackwall import tools
+    eng = _engine()
+    try:
+        texts, _parsed, single, copies = eng._race_plan(m)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise BadArgs(str(exc))
+    host, port = tools.clean_host(m.host, m.port)
+    scheme = "https" if (m.tls or m.sync_mode == "single-packet") else "http"
+    connect = f"{scheme}://{host or '?'}:{port or (443 if scheme == 'https' else 80)}"
+    facts = [_fact_from_text(t, connect) for t in texts]
+    cost = len(texts) * copies
+    if copies > 1:                                      # the single request is sent ``copies`` times
+        facts = [dict(f) for f in facts for _ in range(copies)]
+    summ = {"connect": connect, "groups": len(texts), "copies": copies, "sync_mode": m.sync_mode,
+            "payload_count": len([v for v in m.payloads if v != ""])}
+    return cost, facts, summ
+
+
+def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
+    m, b = (None, {}) if method == "GET" else _read_model(tool, body)
+    cost, cats, summ, facts = 0, [], {}, None
     if tool == "send_request":
-        cost = 1
-        if b.get("raw") is not None:
-            m, unsafe, line = _classify_request_text(str(b["raw"]))
-            summ = {"connect": _target_of_text(b.get("target"), _headers_of(str(b["raw"]))), "request_line": line,
-                    "method": m}
-        else:
-            raw_m = str(b.get("method") or "GET").strip()
-            pref = _METHOD_TOKEN.match(raw_m)
-            m = raw_m.upper()
-            unsafe = pref is None or pref.group() != raw_m or m in UNSAFE_METHODS
-            summ = {"connect": _url_target(b.get("url") or ""), "method": m,
-                    "url": _url_summary(b.get("url") or b.get("target") or "")}
-        summ["headers"] = sorted({str(h[0]) for h in b.get("headers") or [] if isinstance(h, (list, tuple)) and h})[:20]
-        summ["body_bytes"] = len(b.get("body_text") or "") or len(b.get("body_base64") or "")
-        if unsafe:
-            cats.append("unsafe_method")
+        cost, facts, summ = _plan_send_request(m)
     elif tool == "run_intruder":
-        text = str(b.get("request_text") or "")
-        cost = _intruder_cost(b)
-        m, unsafe, line = _classify_request_text(text, markers=True)
-        if b.get("host"):
-            scheme = str(b.get("scheme") or "https")
-            host = f"{scheme}://{str(b['host']).strip()}" + (f":{b['port']}" if b.get("port") else "")
-            connect = _target_of_text(host, [])
-        else:
-            connect = _target_of_text("", _headers_of(text), str(b.get("scheme") or "https"))
-            if any("§" in ln for ln in text.splitlines() if ln.lower().lstrip().startswith("host")):
-                connect += " (Host header is a payload position: the host varies)"
-        sizes = ([len(x) for x in b.get("payload_sets") or []] if b.get("payload_specs") is None
-                 else ["spec"] * len(b.get("payload_specs") or []))
-        summ = {"connect": connect, "request_line": line, "method": m, "attack": b.get("attack", "sniper"),
-                "payload_count": cost, "payload_sets": sizes[:10], "requests": cost,
-                "concurrency": _int(b, "concurrency", 10, 1, 100)}
-        if unsafe:
-            cats.append("unsafe_method")
+        cost, facts, summ = _plan_intruder(m)
+    elif tool == "race_run":
+        cost, facts, summ = _plan_race(m)
+        cats.append("race")
     elif tool == "run_authz":
-        cap = _int(b, "max_requests", 200, 1, 1000)
+        cap = max(1, min(int(b["max_requests"]), 1000))
         nflows, methods = _authz_flows(b, cap)
         flows = max(1, nflows)
         cost = flows * 5       # worst case per flow: original re-send + baseline + low + unauth + swapped replay
@@ -488,46 +611,24 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
             cats.append("unsafe_method")        # replays of DELETE/PUT/PATCH flows (low / no / privileged session)
     elif tool == "probe_hosts":
         from blackwall import recon
-        max_hosts = _int(b, "max_hosts", 500, 1, recon.MAX_HOSTS)
+        max_hosts = max(1, min(int(b["max_hosts"]), recon.MAX_HOSTS))
         try:
-            f = recon.new_probe_fields(_list(b, "hosts"), _list(b, "schemes") or ["https", "http"],
-                                       bool(b.get("follow_redirects")), max_hosts, recon.DEFAULT_RPS, 10, 10.0,
-                                       allow_empty=True)
+            f = recon.new_probe_fields(b["hosts"], b["schemes"] or ["https", "http"], bool(b["follow_redirects"]),
+                                       max_hosts, recon.DEFAULT_RPS, 10, 10.0, allow_empty=True)
         except (TypeError, ValueError, AttributeError):
             raise BadArgs("'hosts' / 'schemes' must be lists of strings")
         hosts = len(f["entries"]) or max_hosts
-        hops = 5 if b.get("follow_redirects") else 1          # a redirect hop is a request too (estimate)
-        cost = hosts * len(f["schemes"]) * hops
+        cost = hosts * len(f["schemes"]) * _hops(bool(b["follow_redirects"]))   # a redirect hop is a request too
         summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
     elif tool == "exploit_server":
-        action = str(b.get("action", "STORE")).upper()
-        cost = 2 if action == "DELIVER_TO_VICTIM" else 1
+        action = str(b.get("action", "STORE"))
+        # STORE / ACCESS_LOG: one request. VIEW_EXPLOIT / DELIVER_TO_VICTIM: the POST, up to 3 redirect hops
+        # (pocgen.send_to_exploit_server) and the action's own GET.
+        cost = 5 if action in ("DELIVER_TO_VICTIM", "VIEW_EXPLOIT") else 1
         summ = {"server": _url_summary(b.get("server") or ""), "action": action, "path": b.get("path"),
                 "html_bytes": len(b.get("html") or "")}
-        if action in ("STORE", "DELIVER_TO_VICTIM"):
+        if action in ("STORE", "DELIVER_TO_VICTIM", "VIEW_EXPLOIT"):     # VIEW_EXPLOIT posts the form too
             cats.append("exploit_write")
-    elif tool == "race_run":
-        from blackwall import raw, tools
-        values = [v for v in _list(b, "payloads") if v != ""]
-        parts = [p.strip("\r\n") for p in _GROUP_SPLIT.split(str(b.get("request") or "")) if p.strip()]
-        groups = len(parts) or 1
-        count = _int(b, "count", 20, 1, raw.MAX_RACE)
-        cost = len(values) if values else (count if groups == 1 else groups)
-        lines, unsafe = [], False
-        for p in parts:                                          # every group is judged; the list shown is capped
-            m, u, line = _classify_request_text(p, markers=True)
-            unsafe = unsafe or u
-            if len(lines) < _MAX_SHOWN:
-                lines.append(line)
-        port = _int(b, "port", 80, 0, 65535)
-        host, p2 = tools.clean_host(str(b.get("host") or ""), port or None)
-        scheme = "https" if (b.get("tls") or b.get("sync_mode") == "single-packet") else "http"
-        summ = {"connect": f"{scheme}://{host}:{p2 or (443 if scheme == 'https' else 80)}", "groups": groups,
-                "request_lines": lines + ([f"(+{len(parts) - _MAX_SHOWN} more)"] if len(parts) > _MAX_SHOWN else []),
-                "payload_count": len(values), "sync_mode": b.get("sync_mode"), "requests": cost}
-        cats.append("race")
-        if unsafe:
-            cats.append("unsafe_method")
     elif tool in ("browser_open", "browser_nav"):
         cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
         summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
@@ -545,26 +646,62 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
         summ = {"query": redact(query, 120)} if query else {}
     else:
         summ = {}
+    detail: list[str] = []
+    if facts is not None:
+        detail, counts = _render(facts)
+        lines_ = list(dict.fromkeys(f"{f['line']} -> {f['connect']}" for f in sorted(facts, key=lambda f: not f["unsafe"])))
+        summ = {**summ, **counts, "request_lines": lines_[:5]}
+        if counts["unsafe_requests"]:
+            cats.append("unsafe_method")
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
         cats.append("large_job")
-    return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS}
+    return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
+            "canon": b if m is not None else None}
+
+
+def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
+    """What the call would do: {"cost": target requests, "categories": [...], "summary": {...}, "job": bool,
+    "detail": approval text lines}. The summary is safe to store (no header/cookie/body values). The cost and the
+    text come from the concrete requests the engine will build. Raises BadArgs for anything unreadable (never
+    another exception: the caller answers HTTP 400)."""
+    try:
+        return _describe(tool, method, path, query, body)
+    except BadArgs:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a malformed argument must be a 400 + audit row, never a 500
+        raise BadArgs(f"the arguments could not be read ({type(exc).__name__}: {clean_text(exc, 120)})")
 
 
 # -- approvals ------------------------------------------------------------------------
-def fingerprint(method: str, path: str, body: bytes) -> str:
+def fingerprint(method: str, path: str, body: bytes, canon: Any = None) -> str:
+    """Identity of a call for approvals. ``canon`` is the VALIDATED request model (defaults filled in, unknown
+    keys dropped), so two bodies that are identical on the wire are the same call; without a model, the raw JSON."""
     try:
-        canon = json.dumps(json.loads(body), sort_keys=True, separators=(",", ":")).encode() if body else b""
+        data = canon if canon is not None else (json.loads(body) if body else None)
+        canon_b = b"" if data is None else json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     except ValueError:
-        canon = body or b""
-    return hashlib.sha256(method.encode() + b" " + path.encode() + b"\n" + canon).hexdigest()
+        canon_b = body or b""
+    return hashlib.sha256(method.encode() + b" " + path.encode() + b"\n" + canon_b).hexdigest()
 
 
 def _public(a: dict) -> dict:
-    return {k: a[k] for k in ("id", "key", "run_id", "tool", "what", "why", "status", "created", "decided") if k in a}
+    return {k: a[k] for k in ("id", "key", "run_id", "tool", "what", "why", "status", "created", "decided",
+                              "expires", "categories") if k in a}
+
+
+def _sweep(now: Optional[float] = None) -> None:
+    """Pending and granted approvals older than ``APPROVAL_TTL`` become 'expired'."""
+    now = now or time.time()
+    with _lock:
+        for a in _approvals.values():
+            if a["status"] in ("pending", "approved") and now > a.get("expires", now + 1):
+                a["status"] = "expired"
+                a["decided"] = a["decided"] or now
 
 
 def list_approvals(status_filter: Optional[str] = None) -> list[dict]:
+    _sweep()
     with _lock:
         rows = [_public(a) for a in _approvals.values() if not status_filter or a["status"] == status_filter]
     return sorted(rows, key=lambda r: r["created"], reverse=True)
@@ -572,6 +709,7 @@ def list_approvals(status_filter: Optional[str] = None) -> list[dict]:
 
 def decide(approval_id: str, approve: bool) -> Optional[dict]:
     """Human decision on a pending approval. None = unknown id; ValueError = not pending."""
+    _sweep()
     with _lock:
         a = _approvals.get(approval_id)
         if a is None:
@@ -580,6 +718,8 @@ def decide(approval_id: str, approve: bool) -> Optional[dict]:
             raise ValueError(f"approval {approval_id} is already {a['status']}")
         a["status"] = "approved" if approve else "denied"
         a["decided"] = time.time()
+        if approve:
+            a["expires"] = a["decided"] + APPROVAL_TTL      # the grant is good for 30 minutes, once
         return _public(a)
 
 
@@ -601,7 +741,7 @@ def _prune_approvals() -> None:
         extra = len(_approvals) - MAX_APPROVALS
         if extra <= 0:
             return
-        for want in ("used", "approved", "denied"):
+        for want in ("used", "expired", "approved", "denied"):
             for a in sorted((a for a in _approvals.values() if a["status"] == want), key=lambda a: a["created"]):
                 if extra <= 0:
                     return
@@ -703,6 +843,11 @@ def _refuse(status_code: int, detail: str, **extra):
     return JSONResponse(status_code=status_code, content={"detail": detail, **extra})
 
 
+def _short(text: str, n: int = 1200) -> str:
+    """The message an agent gets back is short; the human sees the whole text in the approvals table."""
+    return text if len(text) <= n else text[:n] + " ... (full text in the Agent tab)"
+
+
 def _limit_text(n: int) -> str:
     return str(n) if n else "unlimited"
 
@@ -747,8 +892,14 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             return "denied", _refuse(403, msg, categories=cats), msg, None
         approval_id = None
         if worst == "ask":
+            _sweep()
             existing = _approval_for(run.id, fp)       # run.id is the token's budget key
             cats = [c for c, m in modes.items() if m == "ask"]
+            if existing and existing["status"] == "approved" and not set(cats) <= set(existing.get("categories", ())):
+                # granted for a call that needed fewer approvals (e.g. host-mode authz, History has since gained
+                # DELETE flows): it does not cover this one
+                existing["status"] = "expired"
+                existing = _approval_for(run.id, fp)
             if existing and existing["status"] == "denied":
                 run.blocked += 1
                 msg = f"Approval {existing['id']} was denied by a human; this action stays denied."
@@ -757,7 +908,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 existing["status"] = "used"              # one execution per approval
                 approval_id = existing["id"]
             elif existing and existing["status"] == "pending":
-                msg = (f"pending approval {existing['id']}: {existing['what']}. A human must approve it in "
+                msg = (f"pending approval {existing['id']}: {_short(existing['what'])}. A human must approve it in "
                        f"Blackwall's Agent tab; then call the same tool again with the same arguments.")
                 return "pending", _refuse(428, msg, approval_id=existing["id"], status="pending"), msg, existing["id"]
             else:
@@ -770,11 +921,15 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 why = "; ".join(CATEGORIES[c][1] for c in cats)
                 aid = uuid.uuid4().hex[:8]
                 _prune_approvals()
-                # what the human sees: request line(s), the real connect target, payload count ...
+                # what the human sees: built from the concrete requests the engine will send (state-changing ones
+                # first, never cut), the real connect target, payload count ...
+                now = time.time()
+                what = f"{tool} {clean_text(json.dumps(d['summary'], ensure_ascii=False))}"
+                if d.get("detail"):
+                    what += "\n" + "\n".join(d["detail"])
                 _approvals[aid] = {"id": aid, "key": run.id, "run_id": run.label, "tool": tool, "fp": fp,
-                                   "status": "pending",
-                                   "what": f"{tool} {json.dumps(d['summary'], ensure_ascii=False)}"[:2000],
-                                   "why": why, "created": time.time(), "decided": None}
+                                   "status": "pending", "what": what, "why": why, "categories": cats,
+                                   "created": now, "decided": None, "expires": now + APPROVAL_TTL}
                 msg = (f"pending approval {aid}: {tool} needs human approval ({why}). Ask the user to approve it "
                        f"in Blackwall's Agent tab; then call the same tool again with the same arguments. "
                        f"Nothing was sent.")
@@ -805,8 +960,18 @@ async def handle(request, call_next, key: str, label: str = ""):
     tool, quiet = r
     quiet = quiet or (tool == "get_history" and request.url.query == "limit=1")   # MCP health check
     body = await request.body() if method not in ("GET", "HEAD") else b""
+    if tool.endswith("_cancel"):
+        m = _CANCEL_ID.match(path.rstrip("/"))
+        jid = next((g for g in (m.groups() if m else ()) if g), "")
+        if jid not in run.owned:                    # an agent stops only the jobs its own token started
+            run.blocked += 1
+            msg = "An agent token may cancel only the jobs it started itself. Nothing was cancelled."
+            row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
+                   "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
+            await asyncio.to_thread(_audit_insert, row)
+            return _refuse(403, msg)
     try:
-        d = describe(tool, method, path, request.url.query, body)
+        d = await asyncio.to_thread(describe, tool, method, path, request.url.query, body)
     except BadArgs as exc:
         run.blocked += 1
         msg = f"Invalid argument: {exc}. Nothing was sent."
@@ -814,7 +979,7 @@ async def handle(request, call_next, key: str, label: str = ""):
                "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 400}
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(400, msg)
-    fp = fingerprint(method, path, body)
+    fp = fingerprint(method, path, body, d.get("canon"))
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
            "summary": {**d["summary"], "token": key, **({"categories": d["categories"]} if d["categories"] else {})},
@@ -849,6 +1014,9 @@ async def handle(request, call_next, key: str, label: str = ""):
                 jid = _json(data).get("job_id")
                 if jid:
                     run.jobs.append((_JOB_TOOLS[tool], str(jid)))
+                    run.owned[str(jid)] = _JOB_TOOLS[tool]
+                    while len(run.owned) > MAX_OWNED:
+                        run.owned.pop(next(iter(run.owned)))
         if resp.status_code in (400, 403, 404, 422):       # rejected before anything was sent: refund
             run.requests -= d["cost"]
     if resp.status_code == 403:

@@ -64,11 +64,32 @@ def _int(spec: dict, key: str, default: int) -> int:
         raise ValueError(f"{key} must be an integer")
 
 
+def _charset(spec: dict) -> str:
+    """The brute-force alphabet: unique characters, order kept. ONE normalisation for ``count`` and
+    ``generate`` (a charset given as a list is the concatenation of its string items; anything that
+    is not a string is refused), so what is counted is exactly what is generated."""
+    cs = spec.get("charset") or ""
+    if isinstance(cs, (list, tuple)):
+        if not all(isinstance(c, str) for c in cs):
+            raise ValueError("charset must be a string (or a list of strings)")
+        cs = "".join(cs)
+    if not isinstance(cs, str):
+        raise ValueError("charset must be a string (or a list of strings)")
+    return "".join(dict.fromkeys(cs))
+
+
+def _items(spec: dict) -> list:
+    items = spec.get("items") or []
+    if not isinstance(items, (list, tuple)):
+        raise ValueError("items must be a list")
+    return list(items)
+
+
 def count(spec: dict) -> int:
     """Number of payloads the spec produces (before skip-if), without generating them."""
     t = spec.get("type", "list")
     if t == "list":
-        return len(spec.get("items") or [])
+        return len(_items(spec))
     if t == "numbers":
         a, b, step = _int(spec, "from", 0), _int(spec, "to", 0), _int(spec, "step", 1)
         if step == 0:
@@ -77,7 +98,7 @@ def count(spec: dict) -> int:
             return 0
         return abs(b - a) // abs(step) + 1
     if t == "brute":
-        cs = len(set(spec.get("charset") or ""))
+        cs = len(_charset(spec))
         lo, hi = _int(spec, "min_len", 1), _int(spec, "max_len", 1)
         if cs == 0 or lo < 0 or hi < lo:
             raise ValueError("brute forcer needs a charset and 0 <= min_len <= max_len")
@@ -96,7 +117,7 @@ def generate(spec: dict, limit: int) -> list[str]:
         raise ValueError(f"payload set produces {n} payloads, limit {limit}")
     t = spec.get("type", "list")
     if t == "list":
-        out = [str(x) for x in spec.get("items") or []]
+        out = [str(x) for x in _items(spec)]
     elif t == "numbers":
         a, b, step = _int(spec, "from", 0), _int(spec, "to", 0), _int(spec, "step", 1)
         pad = max(0, _int(spec, "pad", 0))
@@ -106,7 +127,7 @@ def generate(spec: dict, limit: int) -> list[str]:
                else "-" + (format(-i, "x") if hexa else str(-i)).zfill(pad)
                for i in range(a, stop, step)]
     elif t == "brute":
-        cs = "".join(dict.fromkeys(spec.get("charset") or ""))   # unique, order kept
+        cs = _charset(spec)
         lo, hi = _int(spec, "min_len", 1), _int(spec, "max_len", 1)
         out = ["".join(p) for n in range(lo, hi + 1) for p in itertools.product(cs, repeat=n)]
     elif t == "null":

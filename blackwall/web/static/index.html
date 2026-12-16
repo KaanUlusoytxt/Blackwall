@@ -1096,6 +1096,7 @@ Content-Type: text/html; charset=utf-8</textarea>
       <div class="pane" id="pane-agent" lang="en">
         <p class="hint">An AI agent (MCP) is limited by the engine, not by its own obedience: its calls carry the agent token, count against the budget below and need your approval where the policy says <code>ask</code>. The agent cannot change this tab. Calls made with the UI token (this page) are never limited.</p>
 
+        <p class="hint" id="ag-scope-note"><b>What these limits cover:</b> MCP tool calls (the engine API) only. The agent browser and any traffic a caged agent sends through the proxy are held to the scope and recorded in History, but they are <b>not</b> counted against the budget, never ask for approval and write no audit row. The one exception is <b>DELETE / PUT / PATCH = deny</b>: it is also enforced on the agent proxy listener (agent browser, caged agent), including method-override headers. <b>ask</b> and the budget are not a hard limit.</p>
         <label class="lbl">Budget per agent run (0 = unlimited)</label>
         <div class="ss-row">
           <span class="hint">target requests</span><input id="ag-max-requests" class="ss-narrow" type="text" />

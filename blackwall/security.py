@@ -66,8 +66,36 @@ _agent_token: Optional[str] = None
 MAIN_AGENT_KEY = "agent-token"        # the launch's own agent token (blackwall_agent_token)
 HUMAN_AS_AGENT_KEY = "human-token"    # the human token + run header (a tool acting for the human, but policed)
 MAX_MINTED = 32                       # per-run agent tokens alive at once
-_minted: dict[str, dict] = {}         # sha256(token) -> {id, label, created}
+MINT_IDLE_TTL = 2 * 3600              # a minted token unused this long expires (renewed on every use) ...
+MINT_MAX_AGE = 24 * 3600              # ... and none lives longer than this, however busy
+_minted: dict[str, dict] = {}         # sha256(token) -> {id, label, created, last_used}
 _minted_lock = threading.Lock()
+_token_ended: list = []               # callbacks(token_id) when a minted token is revoked or expires
+
+
+def on_token_end(fn) -> None:
+    """The app registers what to do when a minted token ends (cancel its jobs, drop its budget)."""
+    _token_ended.append(fn)
+
+
+def _ended(ids: list[str]) -> None:
+    for tid in ids:
+        for fn in _token_ended:
+            try:
+                fn(tid)
+            except Exception:  # noqa: BLE001 — cleanup must never break a request
+                pass
+
+
+def _expired(v: dict, now: float) -> bool:
+    return now - v["last_used"] > MINT_IDLE_TTL or now - v["created"] > MINT_MAX_AGE
+
+
+def _purge_expired() -> list[str]:
+    """Drop expired minted tokens (frees their slot). Returns their ids. Caller holds ``_minted_lock``."""
+    now = time.time()
+    gone = [h for h, v in _minted.items() if _expired(v, now)]
+    return [_minted.pop(h)["id"] for h in gone]
 
 
 def init_token() -> str:
@@ -206,7 +234,19 @@ def agent_token_ok(supplied: str) -> bool:
         return False
     if hmac.compare_digest(supplied.encode(), agent_token().encode()):
         return True
-    return _digest(supplied) in _minted
+    h = _digest(supplied)
+    with _minted_lock:
+        v = _minted.get(h)
+        if v is None:
+            return False
+        now = time.time()
+        if _expired(v, now):
+            gone = [_minted.pop(h)["id"]]
+        else:
+            v["last_used"] = now                 # idle TTL renews on use
+            return True
+    _ended(gone)
+    return False
 
 
 def mint_agent_token(label: str = "") -> dict:
@@ -214,26 +254,38 @@ def mint_agent_token(label: str = "") -> dict:
     {id, label, token, created}; the token is shown once and never stored in clear."""
     label = (label or "").strip()[:64]
     with _minted_lock:
+        gone = _purge_expired()
         if len(_minted) >= MAX_MINTED:
-            raise ValueError(f"at most {MAX_MINTED} per-run agent tokens at once; revoke one first")
-        tok = secrets.token_urlsafe(32)
-        tid = "run-" + secrets.token_hex(4)
-        _minted[_digest(tok)] = {"id": tid, "label": label or tid, "created": time.time()}
-    return {"id": tid, "label": label or tid, "token": tok, "created": _minted[_digest(tok)]["created"]}
+            full = True
+        else:
+            full = False
+            tok = secrets.token_urlsafe(32)
+            tid = "run-" + secrets.token_hex(4)
+            now = time.time()
+            _minted[_digest(tok)] = {"id": tid, "label": label or tid, "created": now, "last_used": now}
+    _ended(gone)
+    if full:
+        raise ValueError(f"at most {MAX_MINTED} per-run agent tokens at once; revoke one first")
+    return {"id": tid, "label": label or tid, "token": tok, "created": now,
+            "idle_ttl_s": MINT_IDLE_TTL, "max_age_s": MINT_MAX_AGE}
 
 
 def list_minted() -> list[dict]:
     with _minted_lock:
-        return sorted((dict(v) for v in _minted.values()), key=lambda v: v["created"])
+        gone = _purge_expired()
+        rows = sorted((dict(v) for v in _minted.values()), key=lambda v: v["created"])
+    _ended(gone)
+    return rows
 
 
 def revoke_minted(token_id: str) -> bool:
     with _minted_lock:
-        for h, v in list(_minted.items()):
-            if v["id"] == token_id:
-                del _minted[h]
-                return True
-    return False
+        hit = [h for h, v in _minted.items() if v["id"] == token_id]
+        for h in hit:
+            del _minted[h]
+    if hit:
+        _ended([token_id])
+    return bool(hit)
 
 
 def agent_identity(headers: dict) -> tuple[str, str]:
@@ -244,6 +296,7 @@ def agent_identity(headers: dict) -> tuple[str, str]:
     if supplied and not hmac.compare_digest(supplied.encode(), agent_token().encode()):
         with _minted_lock:
             m = _minted.get(_digest(supplied))
+            m = dict(m) if m else None
         if m:
             return m["id"], m["label"]
         if token_ok(supplied):

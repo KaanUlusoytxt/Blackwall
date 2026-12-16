@@ -612,6 +612,13 @@ def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, in
     return scheme, host, port or (443 if scheme == "https" else 80)
 
 
+def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
+    """The header lines of an editor text, parsed loosely (name: value), for the connect-target rule."""
+    return [(k.strip(), v.strip()) for k, c, v in
+            (h.partition(":") for h in raw_text.replace("\r\n", "\n").split("\n\n", 1)[0].split("\n")[1:])
+            if c]
+
+
 def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> dict:
     """Send the editor text byte for byte (rawrequest) and record it in History."""
     line = reqdata.raw.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
@@ -619,9 +626,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     if len(parts) < 2:
         raise HTTPException(400, f"invalid request line: {line!r} (expected 'METHOD target [HTTP/x]')")
     method, target = parts[0], parts[1]
-    loose = [(k.strip(), v.strip()) for k, c, v in
-             (h.partition(":") for h in reqdata.raw.replace("\r\n", "\n").split("\n\n", 1)[0].split("\n")[1:])
-             if c]
+    loose = _raw_loose_headers(reqdata.raw)
     try:
         scheme, host, port = _repeater_target(reqdata.target, loose)
     except ValueError as exc:
@@ -693,15 +698,17 @@ def _structured_as_raw(method: str, url: str, headers: list, body: Optional[byte
     return "\n".join(lines) + "\n\n" + text
 
 
-@app.post("/api/repeater/send")
-def api_repeater_send(reqdata: RepeaterRequest):
+def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
+    """How ``api_repeater_send`` will send this call (one decision, shared with the agent policy):
+    ``{"verbatim": True, "reasons": [...], "reqdata": <effective request>}`` for the byte-for-byte path, else
+    ``{"verbatim": False, "method", "url", "headers", "body"}``. Raises HTTPException(400) like the endpoint."""
     if reqdata.raw is not None:
         reasons = rawrequest.raw_reasons(reqdata.raw, reqdata.update_content_length)
         if reasons and reqdata.http2:
             raise HTTPException(400, "HTTP/2 cannot carry this request as written ("
                                 + "; ".join(reasons) + "). Use the Raw tab (HTTP/2, malformed) instead.")
         if reasons:
-            return _repeater_send_verbatim(reqdata, reasons)
+            return {"verbatim": True, "reasons": reasons, "reqdata": reqdata}
         try:
             method, url, headers, body = _repeater_from_raw(reqdata.raw, reqdata.target)
         except (ValueError, httpx.InvalidURL) as exc:
@@ -728,8 +735,17 @@ def api_repeater_send(reqdata: RepeaterRequest):
             if reasons:
                 pu = httpx.URL(url)
                 origin = f"{pu.scheme}://{pu.netloc.decode('ascii')}"
-                return _repeater_send_verbatim(
-                    reqdata.model_copy(update={"raw": raw_text, "target": origin}), reasons)
+                return {"verbatim": True, "reasons": reasons,
+                        "reqdata": reqdata.model_copy(update={"raw": raw_text, "target": origin})}
+    return {"verbatim": False, "method": method, "url": url, "headers": headers, "body": body}
+
+
+@app.post("/api/repeater/send")
+def api_repeater_send(reqdata: RepeaterRequest):
+    plan = _repeater_plan(reqdata)
+    if plan["verbatim"]:
+        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"])
+    method, url, headers, body = plan["method"], plan["url"], plan["headers"], plan["body"]
 
     try:
         parsed = httpx.URL(url)
@@ -752,6 +768,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
         with httpx.Client(
             verify=reqdata.verify_tls,
             follow_redirects=reqdata.follow_redirects,
+            max_redirects=netguard.max_redirects(),
             timeout=reqdata.timeout,
             http2=reqdata.http2,
             event_hooks={"request": [_scope_hook]},
@@ -2863,6 +2880,16 @@ def _agent_job_state(kind: str, job_id: str) -> Optional[str]:
 agentpolicy.set_job_lookup(_agent_job_state)
 
 
+def _agent_job_cancel(kind: str, job_id: str) -> None:
+    """Stop a job the agent policy says must end (its token was revoked or expired)."""
+    job = (INTRUDER_JOBS if kind == "intruder" else TOOL_JOBS).get(job_id)
+    if job and job["state"] == "running":
+        job["state"] = "cancelled"
+
+
+agentpolicy.set_job_canceller(_agent_job_cancel)
+
+
 class IntruderStart(BaseModel):
     request_text: str
     scheme: str = "https"
@@ -2959,6 +2986,7 @@ async def _run_intruder(job_id: str) -> None:
     async with httpx.AsyncClient(
         verify=job["verify_tls"],
         follow_redirects=job["follow_redirects"],
+        max_redirects=job["max_redirects"],
         timeout=job["timeout"],
         http2=job["http2"],
         event_hooks={"request": [_ascope_hook]},
@@ -2992,12 +3020,7 @@ async def _run_intruder(job_id: str) -> None:
                     body = httpsend.fix_multipart_crlf(headers, body)
                     if job["http2"]:
                         headers, _ = httpsend.strip_h2_headers(headers)
-                    url = tools.resolve_url(
-                        job["scheme"],
-                        job["host"] or tools.host_header(headers),
-                        job["port"],
-                        path,
-                    )
+                    url = _intruder_url(job["scheme"], job["host"], job["port"], headers, path)
                     resp, _req, sent_raw, notes = await session.send_async(
                         client, tool="intruder", method=method, url=url, headers=headers,
                         body=body, follow_redirects=job["follow_redirects"],
@@ -3069,36 +3092,49 @@ async def _run_intruder(job_id: str) -> None:
         job["state"] = "done"
 
 
-@app.post("/api/intruder/start")
-async def api_intruder_start(cfg: IntruderStart):
+def _intruder_url(scheme: str, host: str, port: int, headers: list, path: str) -> str:
+    """Where one Intruder request goes: the source flow's scheme/host/port (else the Host header), the request
+    line's path (an absolute URL in it wins). The one rule for the engine and for the agent policy."""
+    return tools.resolve_url(scheme, host or tools.host_header(headers), port, path)
+
+
+def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optional[dict], list[list[str]]]:
+    """(segments, defaults, recursive spec, cases): the attack's concrete payload combinations. Shared
+    with the agent policy, which charges and describes exactly this list. Raises ValueError / re.error."""
     segments, defaults = tools.parse_positions(cfg.request_text)
     recursive = None
+    for rx in cfg.grep_extract:
+        re.compile(rx)
+    sets = cfg.payload_sets
+    if cfg.payload_specs is not None:
+        rec = [s for s in cfg.payload_specs if s.get("type") == "recursive"]
+        if rec:
+            if cfg.attack != "sniper" or len(defaults) != 1 or len(cfg.payload_specs) != 1:
+                raise ValueError("recursive grep needs a sniper attack with exactly one position")
+            recursive = dict(rec[0])
+            if not recursive.get("regex"):
+                raise ValueError("recursive grep needs a regex")
+            re.compile(recursive["regex"])
+            recursive["processing"] = payloads.validate_rules(recursive.get("processing"))
+            sets = [[""] * min(payloads.count(recursive), MAX_REQUESTS)]
+        else:
+            sets = []
+            for spec in cfg.payload_specs:
+                spec = dict(spec)
+                spec["processing"] = payloads.validate_rules(spec.get("processing"))
+                sets.append(payloads.generate(spec, MAX_REQUESTS))
+    elif cfg.processing:
+        sets = [payloads.process(lst, payloads.validate_rules(cfg.processing[i]))
+                if i < len(cfg.processing) else lst for i, lst in enumerate(sets)]
+    cases = tools.build_cases(cfg.attack, defaults, sets, MAX_REQUESTS)
+    return segments, defaults, recursive, cases
+
+
+@app.post("/api/intruder/start")
+async def api_intruder_start(cfg: IntruderStart):
     try:
-        for rx in cfg.grep_extract:
-            re.compile(rx)
-        sets = cfg.payload_sets
-        if cfg.payload_specs is not None:
-            rec = [s for s in cfg.payload_specs if s.get("type") == "recursive"]
-            if rec:
-                if cfg.attack != "sniper" or len(defaults) != 1 or len(cfg.payload_specs) != 1:
-                    raise ValueError("recursive grep needs a sniper attack with exactly one position")
-                recursive = dict(rec[0])
-                if not recursive.get("regex"):
-                    raise ValueError("recursive grep needs a regex")
-                re.compile(recursive["regex"])
-                recursive["processing"] = payloads.validate_rules(recursive.get("processing"))
-                sets = [[""] * min(payloads.count(recursive), MAX_REQUESTS)]
-            else:
-                sets = []
-                for spec in cfg.payload_specs:
-                    spec = dict(spec)
-                    spec["processing"] = payloads.validate_rules(spec.get("processing"))
-                    sets.append(payloads.generate(spec, MAX_REQUESTS))
-        elif cfg.processing:
-            sets = [payloads.process(lst, payloads.validate_rules(cfg.processing[i]))
-                    if i < len(cfg.processing) else lst for i, lst in enumerate(sets)]
-        cases = tools.build_cases(cfg.attack, defaults, sets, MAX_REQUESTS)
-    except (ValueError, re.error) as exc:
+        segments, defaults, recursive, cases = _intruder_cases(cfg)
+    except (ValueError, re.error, TypeError, AttributeError) as exc:
         raise HTTPException(400, str(exc))
 
     if not cases:
@@ -3134,6 +3170,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "timeout": cfg.timeout,
         "verify_tls": cfg.verify_tls,
         "follow_redirects": cfg.follow_redirects,
+        "max_redirects": netguard.max_redirects(),
         "http2": cfg.http2,
         "use_jar": cfg.use_jar,
         "save_history": True if netguard.agent_ctx.get() else cfg.save_history,   # an agent cannot hide its traffic
@@ -3835,6 +3872,17 @@ def race_requests(text: str, payloads: list[str]) -> list[str]:
     return parts
 
 
+def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
+    """(request texts, parsed requests, single, copies): what a race sends. One request alone (also a
+    one-payload list) is sent ``count`` times; a group once each. The agent policy charges exactly
+    ``len(texts) * copies``. Raises ValueError."""
+    texts = race_requests(reqdata.request, reqdata.payloads)
+    parsed = [tools.parse_request(t) for t in texts]
+    single = len(parsed) == 1
+    copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
+    return texts, parsed, single, copies
+
+
 @app.post("/api/race/run")
 async def api_race_run(reqdata: RaceRequest):
     host, port = tools.clean_host(reqdata.host, reqdata.port)
@@ -3847,13 +3895,10 @@ async def api_race_run(reqdata: RaceRequest):
         raise HTTPException(400, "port 1-65535 arası olmalı")
 
     try:
-        texts = race_requests(reqdata.request, reqdata.payloads)
-        parsed = [tools.parse_request(t) for t in texts]
+        texts, parsed, single, copies = _race_plan(reqdata)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    single = len(parsed) == 1
     labels = [f"{m} {p}" for m, p, _, _ in parsed]
-    copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
     sni = reqdata.sni.strip() if reqdata.sni else None
     # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).
     # Resolved once per request template, before the burst, so the jar lookup costs no wire time.
@@ -3977,3 +4022,21 @@ def api_launch_url(request: Request):
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# What the agent policy reads (blackwall/agentpolicy.py): the request model of every agent-callable
+# endpoint (it validates the body with the SAME model FastAPI will, so a wrong type is a 400 + audit row
+# and the cost / approval text / fingerprint come from what the engine will really see), and a token that
+# ends (revoked / expired) takes its jobs and budget with it.
+# ---------------------------------------------------------------------------
+AGENT_MODELS: dict[str, type] = {
+    "send_request": RepeaterRequest, "run_intruder": IntruderStart, "run_authz": AuthzIn,
+    "probe_hosts": ProbeIn, "find_subdomains": SubdomainsIn, "exploit_server": ExploitIn,
+    "race_run": RaceRequest, "decode": DecoderRequest, "jwt_decode": JwtDecodeRequest,
+    "jwt_sign": JwtSignRequest, "browser_open": AgentOpenIn, "browser_nav": AgentNavIn,
+    "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
+    "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,
+    "browser_forget": AgentNameIn, "browser_close": AgentNameIn,
+}
+security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))

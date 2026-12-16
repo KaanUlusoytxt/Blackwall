@@ -113,6 +113,44 @@ def own_ports() -> set[int]:
     return {p for p in ports if 1 <= p <= 65535}
 
 
+AGENT_MAX_REDIRECTS = 5       # redirect hops an agent request may follow (the policy charges for exactly this)
+
+
+def max_redirects() -> int:
+    """``max_redirects`` for an httpx client: the agent limit inside an agent call, httpx's own 20 otherwise."""
+    return AGENT_MAX_REDIRECTS if agent_ctx.get() else 20
+
+
+_WILDCARDS = {"", "0.0.0.0", "::", "[::]", "*"}
+_bindable: dict[str, bool] = {}          # ip -> "this machine owns it" (cached)
+
+
+def _is_local_address(ip) -> bool:
+    """True when this machine owns ``ip``: ``bind((ip, 0))`` only succeeds for a local address. Cached."""
+    key = str(ip)
+    got = _bindable.get(key)
+    if got is None:
+        fam = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        try:
+            with socket.socket(fam, socket.SOCK_STREAM) as s:
+                s.bind((key, 0))
+            got = True
+        except OSError:
+            got = False
+        if len(_bindable) > 256:
+            _bindable.clear()
+        _bindable[key] = got
+    return got
+
+
+def _listens_on_wildcard() -> bool:
+    hosts = {h.strip() for h, _p in _own_registered}
+    env = os.environ.get("BLACKWALL_LISTEN_HOST", "").strip()
+    if env:
+        hosts.add(env)
+    return any(h in _WILDCARDS for h in hosts)
+
+
 def _own_addresses() -> set:
     """Addresses that reach this process: loopback and wildcard are matched by type; these are the listen
     hosts and this machine's own interface addresses."""
@@ -132,11 +170,15 @@ def _own_addresses() -> set:
 
 
 def is_own_endpoint(ip, port: Optional[int]) -> bool:
-    """Is (ip, port) Blackwall's own engine / proxy listener?"""
+    """Is (ip, port) Blackwall's own engine / proxy listener? With a wildcard listen address every address
+    of this machine (its LAN address too) reaches the listener, so "own" is decided by whether the machine
+    can bind that address."""
     if port is None or int(port) not in own_ports():
         return False
     ip = unwrap(ip)
-    return ip.is_loopback or ip.is_unspecified or ip in _own_addresses()
+    if ip.is_loopback or ip.is_unspecified or ip in _own_addresses():
+        return True
+    return _listens_on_wildcard() and _is_local_address(ip)
 
 
 def _listed_in_scope(ip, data: dict) -> bool:

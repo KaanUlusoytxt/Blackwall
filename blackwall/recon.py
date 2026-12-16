@@ -24,6 +24,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from blackwall import netguard
+
 SOURCE_TAG = "probe"
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _NAME_RE = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*$")
@@ -341,7 +343,8 @@ async def probe(job: dict) -> None:
                 await asyncio.sleep(wait)
             pace["next"] = max(time.monotonic(), pace["next"]) + 1.0 / job["rps"]
 
-    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], event_hooks={"request": [scope_hook], "response": [record_hop]}) as client:
+    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], max_redirects=netguard.max_redirects(),
+                                 event_hooks={"request": [scope_hook], "response": [record_hop]}) as client:
         async def one(entry: str) -> None:
             host, port = split_host(entry)
             row = {"host": entry, "status": None, "skipped": "", "error": "", "server": "", "location": "",

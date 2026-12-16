@@ -57,9 +57,7 @@ def api_agent_tokens():
 
 @router.delete("/api/agent/tokens/{token_id}")
 def api_agent_token_revoke(token_id: str):
-    ok = security.revoke_minted(token_id)
-    if ok:
-        agentpolicy.reset_run(token_id)
+    ok = security.revoke_minted(token_id)      # also cancels the token's running jobs and drops its budget
     return {"ok": ok}
 
 
