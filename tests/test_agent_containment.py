@@ -581,7 +581,7 @@ def test_agent_token_is_refused_and_audited(agent_api, method, path, body):
     assert config.load() == before_cfg
     assert agent_api.human.get("/api/flows", params={"limit": 5}).json() == flows
     rows = [a for a in _audit(agent_api) if a["tool"] == "forbidden" and a["path"] == path.split("?")[0]]
-    assert rows and rows[0]["decision"] == "denied" and rows[0]["run_id"] == "test-run"
+    assert rows and rows[0]["decision"] == "denied" and rows[0]["run_id"] == "main:test-run"
 
 
 def test_agent_cannot_approve_its_own_approval(agent_api, lab):

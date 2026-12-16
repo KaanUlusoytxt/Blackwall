@@ -3918,7 +3918,7 @@ async function agLoadApprovals() {
   tb.innerHTML = "";
   for (const a of list.slice(0, 50)) {
     const tr = document.createElement("tr");
-    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what); agCell(tr, a.why); agCell(tr, a.status);
+    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what, "ag-what"); agCell(tr, a.why); agCell(tr, a.status);
     const td = document.createElement("td");
     if (a.status === "pending") {
       td.appendChild(agBtn("approve", "", () => agDecide(a.id, "approve")));

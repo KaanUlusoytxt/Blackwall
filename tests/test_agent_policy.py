@@ -52,7 +52,7 @@ def test_agent_token_cannot_change_scope_policy_or_approve(agent_api, scope):
 def test_agent_can_read_scope_and_status(agent_api, scope):
     assert agent_api.get("/api/scope").status_code == 200
     s = agent_api.get("/api/agent/status").json()
-    assert s["label"] == "test-run" and s["run_id"] == "agent-token" and s["requests"]["limit"] == 5000
+    assert s["label"] == "main:test-run" and s["run_id"] == "agent-token" and s["requests"]["limit"] == 5000
 
 
 def test_run_header_with_human_token_is_still_policed(api, scope):
@@ -228,7 +228,7 @@ def test_audit_redacts_secrets_and_exports_jsonl(agent_api, scope):
     blob = json.dumps(rows)
     assert secret not in blob
     first = [r for r in rows if r["summary"].get("url", "").endswith("/a?token,x=*")]
-    assert first and first[0]["run_id"] == "test-run" and first[0]["tool"] == "send_request"
+    assert first and first[0]["run_id"] == "main:test-run" and first[0]["tool"] == "send_request"
     assert first[0]["requests"] == 1 and first[0]["status"] == 200 and first[0]["ts"] > 0
     assert "Cookie" in first[0]["summary"]["headers"]            # names only, never values
     jl = agent_api.human.get("/api/agent/audit", params={"format": "jsonl"})
@@ -246,7 +246,7 @@ def test_audit_table_in_db(agent_api, scope):
     _send(agent_api, scope)
     conn = db.connect()
     try:
-        n = conn.execute("SELECT COUNT(*) FROM agent_audit WHERE run_id='test-run'").fetchone()[0]
+        n = conn.execute("SELECT COUNT(*) FROM agent_audit WHERE run_id='main:test-run'").fetchone()[0]
     finally:
         conn.close()
     assert n == 1

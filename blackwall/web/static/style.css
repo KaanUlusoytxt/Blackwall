@@ -392,6 +392,7 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .ss-table { width: 100%; border-collapse: collapse; font: 12px var(--mono); margin: 6px 0; }
 .ss-table td, .ss-table th { padding: 3px 8px; white-space: normal; overflow-wrap: break-word; max-width: none; }
 .ss-table th { white-space: nowrap; }
+.ss-table td.ag-what { white-space: pre-wrap; word-break: break-word; }
 .ss-step { padding: 6px 0 6px 12px; margin: 10px 0; background: var(--seep-faint); }
 .ss-step textarea { width: 100%; background: #000; }
 .ss-step .ss-step-head { color: var(--fg-strong); font: 500 14px var(--serif); margin: 2px 0 4px; }

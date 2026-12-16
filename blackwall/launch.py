@@ -106,7 +106,7 @@ class WebServer:
         from blackwall.web.app import app
 
         from blackwall import netguard
-        netguard.register_own(connect_host(host), port)     # agents may never target the engine itself
+        netguard.register_own(host, port)     # agents may never target the engine itself (the raw listen host: a wildcard matters)
         os.environ["WEB_PORT"] = str(port)
         # proxy_headers off: X-Forwarded-For from a local client must not rewrite the peer address
         # (the engine's caged-peer rule trusts the real source address only).
