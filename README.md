@@ -202,6 +202,43 @@ authorized to test.**
 Full setup, transport options, and the Claude Desktop / Claude Code configuration
 are in **[MCP_README.md](MCP_README.md)**.
 
+## Agent cage
+
+An AI agent with a shell can ignore any proxy setting (`curl --noproxy '*'`, a raw socket).
+`blackwall cage` takes the network away instead (Linux, no root):
+
+```bash
+blackwall --headless &                       # engine + strict scope defined
+blackwall cage -- claude                     # or any command; exit code = the command's
+# options: --engine URL  --proxy-port N  --agent-proxy-port N  --db PATH
+```
+
+The command runs in new user + network + mount + pid namespaces: only loopback exists, no
+route, no DNS. Two endpoints are relayed in over UNIX sockets: Blackwall's **agent proxy
+listener** (strict scope, loopback and the UI always refused; `HTTP(S)_PROXY`, `ALL_PROXY` and
+the CA variables point at it) and the **engine API** (so the MCP server works). Out-of-scope
+requests get Blackwall's blocked response and show as BLOCKED in History.
+
+The model API must stay reachable: `cage_allow_hosts` (config, default `["api.anthropic.com"]`;
+`host`, `host:port` or `*.domain`, port 443 unless given) is tunnelled by the agent listener as a
+plain CONNECT, not intercepted, not in History, and **not** added to the scope (MCP tools,
+Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
+
+Hardening inside: the human API token file is masked and `BLACKWALL_API_TOKEN` scrubbed (a
+`blackwall_agent_token` file next to it, if present, is what the cage sees; `--share-token`
+leaves the human token readable, which lets the agent rewrite its own scope: unsafe); Blackwall's
+data/config/plugin dirs and `~/.mitmproxy` are read-only (no scope edits, no plugin planted for
+the engine to run); fresh `/proc` and `/run`; UNIX sockets under `/tmp` (X11, tmux, ssh-agent) are
+masked; the command runs as your uid with no capabilities and `no_new_privs`.
+
+It refuses to start (exit 125, nothing runs) when user namespaces are unavailable, the engine or
+agent listener is down, or no strict scope is defined.
+
+Known limits: UNIX sockets elsewhere on disk (outside `/run`, `/tmp`) stay reachable; whatever
+the command writes outside the read-only dirs (`$HOME`, dotfiles) persists after it exits; the
+`cage_allow_hosts` hosts are a data channel to those hosts by nature; the proxy resolves names,
+so a name that resolves to an internal address is not filtered beyond loopback.
+
 ## Dependencies
 
 All declared in `pyproject.toml`. Blackwall itself is MIT-licensed; the libraries it builds on keep their own licenses:

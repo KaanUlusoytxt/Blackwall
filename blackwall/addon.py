@@ -21,6 +21,7 @@ import time
 
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
+from mitmproxy.proxy import layers
 
 import json
 import re
@@ -65,14 +66,31 @@ class BlackwallAddon:
     @staticmethod
     def is_agent_flow(flow: http.HTTPFlow) -> bool:
         """Did the request come in on the agent browser's listener? (mode spec or local port)"""
+        return BlackwallAddon._is_agent_conn(flow.client_conn)
+
+    @staticmethod
+    def _is_agent_conn(conn) -> bool:
         port = config.agent_listener_port()
         if port is None:
             return False
-        conn = flow.client_conn
         if getattr(getattr(conn, "proxy_mode", None), "custom_listen_port", None) == port:
             return True
         sockname = getattr(conn, "sockname", None)
         return bool(sockname) and len(sockname) > 1 and sockname[1] == port
+
+    def next_layer(self, nextlayer) -> None:
+        """Agent cage: on the agent listener only, a CONNECT to a ``cage_allow_hosts`` entry (the
+        model API) becomes a plain TCP tunnel - no TLS interception, no History, not in scope.
+        Every other CONNECT and every plain request keeps the strict-scope path."""
+        context = nextlayer.context
+        addr = context.server.address
+        if not addr or not self._is_agent_conn(context.client):
+            return
+        if not any(isinstance(layer_, layers.HttpLayer) for layer_ in context.layers):
+            return   # only the layer right after a CONNECT
+        if config.cage_tunnel_allowed(addr[0], addr[1]):
+            ctx.log.info(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} (cage_allow_hosts)")
+            nextlayer.layer = layers.TCPLayer(context, ignore=True)
 
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
