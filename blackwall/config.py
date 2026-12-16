@@ -59,6 +59,22 @@ def _norm_hosts(value) -> list[str]:
     return out
 
 
+DEFAULT_CAGE_ALLOW_HOSTS = ["api.anthropic.com"]
+
+
+def _norm_cage_hosts(value) -> list[str]:
+    """``cage_allow_hosts`` entries: ``host``, ``host:port`` or ``*.domain`` (443 when no port).
+    Patterns that would be broad (a bare ``*``, ``*`` in the middle, IP networks) are dropped:
+    this list opens plain TCP tunnels out of the agent cage."""
+    out = []
+    for e in _norm_hosts(value):
+        host = e.rpartition(":")[0] if e.rpartition(":")[2].isdigit() else e
+        if not host or "/" in host or "*" in (host[2:] if host.startswith("*.") else host):
+            continue
+        out.append(e)
+    return out
+
+
 def _norm_headers(value) -> list[dict]:
     out = []
     for h in value or []:
@@ -85,6 +101,8 @@ def _normalize(data: dict) -> dict:
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
         "excluded_hosts": excluded,
+        # Hosts the agent cage lets through as a plain CONNECT tunnel (the model API); never in scope.
+        "cage_allow_hosts": _norm_cage_hosts(data.get("cage_allow_hosts", DEFAULT_CAGE_ALLOW_HOSTS)),
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),
@@ -239,6 +257,23 @@ def agent_block_reason(host: str, data: dict | None = None) -> str | None:
     if not host_in_strict_scope(h, data):
         return "agent browser needs a defined scope and the host in it"
     return None
+
+
+def cage_tunnel_allowed(host: str, port: int | str = 443, data: dict | None = None) -> bool:
+    """May the agent listener open an uninspected CONNECT tunnel to host:port (``cage_allow_hosts``)?
+    Never for loopback / Blackwall's own UI. Says nothing about scope: these hosts stay out of it."""
+    data = data if data is not None else load()
+    h = bare_host(host)
+    if not h or is_loopback_host(h) or h in ui_hosts():
+        return False
+    port = int(port)
+    for entry in data.get("cage_allow_hosts") or ():
+        e_host, _, e_port = entry.rpartition(":")
+        if not e_port.isdigit():
+            e_host, e_port = entry, "443"
+        if int(e_port) == port and host_matches(h, e_host):
+            return True
+    return False
 
 
 def _is_glob(entry: str) -> bool:

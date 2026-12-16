@@ -23,7 +23,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Blackwall — a mitmproxy-powered web pentesting tool. "
                     "Opens the desktop window; use --headless to serve the UI to your browser.")
     p.add_argument("command", nargs="?", choices=("serve", "desktop"),
-                   help="'serve' = headless (same as --headless); 'desktop' = window (default)")
+                   help="'serve' = headless (same as --headless); 'desktop' = window (default). "
+                        "Also: `blackwall cage -- <command...>` runs a command whose only way out is Blackwall")
     p.add_argument("--headless", action="store_true",
                    help="proxy + web UI only, open the UI in your browser (no desktop window)")
     p.add_argument("--proxy-port", type=int, default=_env_int("PROXY_PORT", 8080),
@@ -123,6 +124,10 @@ def run_headless(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["cage"]:   # `blackwall cage [options] -- <command...>`: own parser (the command is free-form)
+        from blackwall import cage
+        return cage.main(argv[1:])
     args = build_parser().parse_args(argv)
     configure_env(args)
     if args.headless or args.command == "serve":
