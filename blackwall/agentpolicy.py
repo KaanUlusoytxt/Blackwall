@@ -13,7 +13,16 @@ app's HTTP middleware) which
 
 Who is an agent (see ``security.principal``): a call authenticated with the per-launch
 AGENT token (file ``blackwall_agent_token``, env ``BLACKWALL_AGENT_TOKEN``), which the MCP
-server uses; or a call that carries the run header ``X-Blackwall-Agent-Run``.
+server uses; a per-run agent token minted by a human (``POST /api/agent/tokens``); or a call
+that carries the run header ``X-Blackwall-Agent-Run``.
+
+Budget and approvals belong to the TOKEN (``security.agent_identity``), never to the run id the
+client sends: that header is only a label shown in the audit log. A human mints one token per
+run (e.g. per ``blackwall cage``) to give it a budget of its own.
+
+SCOPE OF THE POLICY: it covers calls to the engine API (MCP tools, curl against /api). Traffic a
+caged agent sends through the proxy listener gets scope enforcement in the addon, but no budget,
+approval or audit row from here.
 
 LIMITATION: the policy binds whoever holds the agent token / sends the run header. A client
 that holds the human token (file ``blackwall_token``) and omits the run header is a human UI
@@ -30,6 +39,7 @@ import asyncio
 import hashlib
 import json
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -41,6 +51,10 @@ from blackwall import config, db   # (fastapi is imported lazily: config loads t
 RUN_HEADER = "x-blackwall-agent-run"
 DEFAULT_RUN = "default"
 MODES = ("allow", "ask", "deny")
+MAX_RUNS = 64                 # budget states kept (one per token: bounded by the token count anyway)
+MAX_PENDING_PER_TOKEN = 25    # open approvals one token may leave for the human
+MAX_APPROVALS = 500           # approvals kept in memory (finished ones are dropped first; denied stay sticky)
+MAX_INTRUDER_REQUESTS = 10_000   # the engine's own cap, used when a cost cannot be worked out
 
 # category -> (policy key, human description)
 CATEGORIES = {
@@ -163,12 +177,19 @@ def route(method: str, path: str) -> Optional[tuple[str, bool]]:
 
 
 # -- who is calling -------------------------------------------------------------------
-def classify(headers: dict, cookies: dict) -> tuple[str, str]:
-    """('human' | 'agent', run_id). The single decision point agent-vs-human (see module doc)."""
+def classify(headers: dict, cookies: dict) -> tuple[str, str, str]:
+    """('human' | 'agent' | '', budget key, label). The single decision point agent-vs-human.
+
+    The budget key comes from the TOKEN (``security.agent_identity``); the run header is only
+    the label (a minted token carries its own label)."""
     from blackwall import security
     who = security.principal(headers, cookies)
-    run = clean_run_id(headers.get(RUN_HEADER, ""))
-    return who, run
+    if who != "agent":
+        return who, "", ""
+    key, label = security.agent_identity(headers)
+    if label in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY):
+        label = clean_run_id(headers.get(RUN_HEADER, ""))
+    return who, key, label
 
 
 def clean_run_id(raw: str) -> str:
@@ -178,8 +199,9 @@ def clean_run_id(raw: str) -> str:
 
 # -- run state ------------------------------------------------------------------------
 class Run:
-    def __init__(self, run_id: str) -> None:
-        self.id = run_id
+    def __init__(self, key: str, label: str = "") -> None:
+        self.id = key                           # the budget key (token identity)
+        self.label = label or key               # last label the client sent (display only)
         self.started = time.time()
         self.requests = 0
         self.starting = 0                       # job-starting calls admitted, id not known yet
@@ -199,17 +221,22 @@ def set_job_lookup(fn: Callable[[str, str], Optional[str]]) -> None:
     _job_state = fn
 
 
-def get_run(run_id: str) -> Run:
+def get_run(key: str, label: str = "") -> Run:
     with _lock:
-        run = _runs.get(run_id)
+        run = _runs.get(key)
         if run is None:
-            run = _runs[run_id] = Run(run_id)
+            if len(_runs) >= MAX_RUNS:          # keep the table bounded: drop the idlest run
+                idle = min(_runs.values(), key=lambda r: (_running_jobs(r) > 0, r.requests, r.started))
+                _runs.pop(idle.id, None)
+            run = _runs[key] = Run(key, label)
+        if label:
+            run.label = label
         return run
 
 
-def reset_run(run_id: str) -> bool:
+def reset_run(key: str) -> bool:
     with _lock:
-        return _runs.pop(run_id, None) is not None
+        return _runs.pop(key, None) is not None
 
 
 def _running_jobs(run: Run) -> int:
@@ -217,19 +244,20 @@ def _running_jobs(run: Run) -> int:
     return len(run.jobs) + run.starting
 
 
-def status(run_id: str) -> dict:
+def status(key: str) -> dict:
     p = policy()["budget"]
-    run = get_run(run_id)
+    run = get_run(key)
     with _lock:
         elapsed = int(time.time() - run.started)
         out = {
             "run_id": run.id,
+            "label": run.label,
             "requests": {"used": run.requests, "limit": p["max_requests"] or None},
             "duration_s": {"used": elapsed, "limit": p["max_duration_s"] or None},
             "concurrent_jobs": {"used": _running_jobs(run), "limit": p["max_concurrent_jobs"] or None},
             "note": "limit null = unlimited. A human raises limits in Blackwall's Agent tab.",
         }
-    out["approvals"] = [_public(a) for a in _approvals.values() if a["run_id"] == run_id]
+        out["approvals"] = [_public(a) for a in _approvals.values() if a["key"] == key]
     return out
 
 
@@ -240,6 +268,10 @@ def all_runs() -> list[dict]:
 
 
 # -- cost / category estimation -------------------------------------------------------
+class BadArgs(ValueError):
+    """A numeric / structural argument that cannot be read: the call is refused with HTTP 400."""
+
+
 def _json(body: bytes) -> dict:
     try:
         d = json.loads(body or b"{}")
@@ -248,11 +280,109 @@ def _json(body: bytes) -> dict:
     return d if isinstance(d, dict) else {}
 
 
-def _first_line_method(raw: str) -> str:
-    return (raw or "").lstrip().split(" ", 1)[0].upper()
+def _int(b: dict, key: str, default: int, lo: int = 0, hi: int = 10**9) -> int:
+    """An integer argument, clamped like the engine does; anything unreadable is BadArgs (HTTP 400)."""
+    v = b.get(key)
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+        raise BadArgs(f"'{key}' must be a number")
+    try:
+        n = int(float(v))
+    except (ValueError, OverflowError):
+        raise BadArgs(f"'{key}' must be a number")
+    return max(lo, min(hi, n))
+
+
+def _list(b: dict, key: str) -> list:
+    v = b.get(key)
+    if v is None:
+        return []
+    if not isinstance(v, list):
+        raise BadArgs(f"'{key}' must be a list")
+    return v
+
+
+_METHOD_TOKEN = re.compile(r"[A-Za-z]+")
+_GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")      # the engine's race group separator
+_MAX_SHOWN = 40                                           # request lines listed in one approval
+
+
+def _classify_request_text(text: str, markers: bool = False) -> tuple[str, bool, str]:
+    """(method, unsafe, request line) of a raw request, read with the SAME parser the engine
+    sends with (``tools.parse_request``: any whitespace separates the tokens). ``unsafe`` is True when
+    the method is DELETE/PUT/PATCH, is not a plain token, or (``markers``: Intruder / Race positions)
+    a position overlaps the method so a payload can turn it into one."""
+    from blackwall import tools
+    norm = (text or "").replace("\r\n", "\n").lstrip("\n")
+    line = norm.split("\n", 1)[0]
+    overlap = False
+    concrete = norm
+    if markers:
+        segments, defaults = tools.parse_positions(norm)
+        concrete = tools.build_request(segments, defaults)
+        masked = list(norm)
+        for m in tools._MARKER_RE.finditer(norm):
+            for i in range(m.start(), m.end()):
+                masked[i] = "\x00"
+        i = 0
+        while i < len(masked) and masked[i].isspace():
+            i += 1
+        j = i
+        while j < len(masked) and not masked[j].isspace():
+            j += 1
+        overlap = "\x00" in masked[i:j]
+    try:
+        method = tools.parse_request(concrete)[0]
+    except ValueError:
+        method = ""                                           # the engine refuses it itself
+    pref = _METHOD_TOKEN.match(method)
+    odd = bool(method) and (pref is None or pref.group() != method)
+    unsafe = overlap or odd or method.upper() in UNSAFE_METHODS
+    return method.upper(), unsafe, redact(line, 200)
+
+
+def _target_of_text(target: Optional[str], headers: list, default_scheme: str = "https") -> str:
+    """Where the engine connects for a raw request (same rule as Repeater / Intruder): the target
+    field, else the Host header. Shown to the human in an approval."""
+    from blackwall import tools
+    tgt = (target or "").strip()
+    try:
+        if tgt:
+            scheme = "http" if tgt.lower().startswith("http://") else "https"
+            host, port = tools.clean_host(tgt)
+        else:
+            scheme = default_scheme
+            host, port = tools.clean_host(tools.host_header(headers))
+    except Exception:  # noqa: BLE001
+        return "?"
+    if not host:
+        return "?"
+    return f"{scheme}://{host}:{port or (443 if scheme == 'https' else 80)}"
+
+
+def _url_target(url: str) -> str:
+    import httpx
+    try:
+        u = httpx.URL(url or "")
+        if not u.host:
+            return "?"
+        return f"{u.scheme}://{u.host}:{u.port or (443 if u.scheme == 'https' else 80)}"
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def _headers_of(text: str) -> list:
+    from blackwall import tools
+    try:
+        return tools.parse_request(text)[2]
+    except ValueError:
+        return []
 
 
 def _intruder_cost(b: dict) -> int:
+    """Requests the attack will send. Anything that cannot be worked out is charged at the engine's
+    cap (the engine itself refuses bad input with a 400, which refunds the charge)."""
     from blackwall import payloads, tools
     try:
         n = len(tools.parse_positions(b.get("request_text") or "")[1])
@@ -274,46 +404,101 @@ def _intruder_cost(b: dict) -> int:
             for s in sizes[:n]:
                 tot *= s
             return tot if len(sizes) >= n else 0
-    except Exception:  # noqa: BLE001 — the endpoint rejects bad input itself
-        return 0
+    except Exception:  # noqa: BLE001
+        return MAX_INTRUDER_REQUESTS
     return 0
+
+
+def _authz_flows(b: dict, cap: int) -> tuple[int, set]:
+    """(how many History flows the job will test at most, their methods), selected the way the
+    engine selects them (flow ids, else host + path prefix)."""
+    ids = _list(b, "flow_ids")
+    conn = db.connect()
+    try:
+        if ids:
+            try:
+                ids = [int(i) for i in ids[:500]]
+            except (TypeError, ValueError):
+                raise BadArgs("'flow_ids' must be a list of numbers")
+            rows = conn.execute(f"SELECT method FROM flows WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+            return len(ids), {str(r[0]).upper() for r in rows}
+        host = b.get("host")
+        if host:
+            sql, args = "SELECT method FROM flows WHERE host = ?", [str(host)]
+            prefix = b.get("path_prefix")
+            if prefix and prefix != "/":
+                sql += " AND path LIKE ? ESCAPE '\\'"
+                args.append(str(prefix).replace("%", "\\%").replace("_", "\\_") + "%")
+            rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
+            return cap, {str(r[0]).upper() for r in rows}
+    finally:
+        conn.close()
+    return cap, set()
 
 
 def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     """What the call would do: {"cost": target requests, "categories": [...], "summary": {...}, "job": bool}.
-    The summary is safe to store (no header/cookie/body values)."""
+    The summary is safe to store (no header/cookie/body values). Raises BadArgs on unreadable numbers."""
     b = _json(body) if method != "GET" else {}
     cost, cats, summ = 0, [], {}
     if tool == "send_request":
-        m = (b.get("method") if b.get("raw") is None else _first_line_method(b["raw"])) or "GET"
         cost = 1
-        summ = {"method": m.upper(), "url": _url_summary(b.get("url") or b.get("target") or ""),
-                "headers": sorted({str(h[0]) for h in b.get("headers") or [] if isinstance(h, (list, tuple)) and h})[:20],
-                "body_bytes": len(b.get("body_text") or "") or len(b.get("body_base64") or "")}
-        if m.upper() in UNSAFE_METHODS:
+        if b.get("raw") is not None:
+            m, unsafe, line = _classify_request_text(str(b["raw"]))
+            summ = {"connect": _target_of_text(b.get("target"), _headers_of(str(b["raw"]))), "request_line": line,
+                    "method": m}
+        else:
+            raw_m = str(b.get("method") or "GET").strip()
+            pref = _METHOD_TOKEN.match(raw_m)
+            m = raw_m.upper()
+            unsafe = pref is None or pref.group() != raw_m or m in UNSAFE_METHODS
+            summ = {"connect": _url_target(b.get("url") or ""), "method": m,
+                    "url": _url_summary(b.get("url") or b.get("target") or "")}
+        summ["headers"] = sorted({str(h[0]) for h in b.get("headers") or [] if isinstance(h, (list, tuple)) and h})[:20]
+        summ["body_bytes"] = len(b.get("body_text") or "") or len(b.get("body_base64") or "")
+        if unsafe:
             cats.append("unsafe_method")
     elif tool == "run_intruder":
+        text = str(b.get("request_text") or "")
         cost = _intruder_cost(b)
-        m = _first_line_method(b.get("request_text") or "")
-        summ = {"method": m, "host": b.get("host"), "attack": b.get("attack", "sniper"), "requests": cost,
-                "concurrency": b.get("concurrency")}
-        if m in UNSAFE_METHODS:
+        m, unsafe, line = _classify_request_text(text, markers=True)
+        if b.get("host"):
+            scheme = str(b.get("scheme") or "https")
+            host = f"{scheme}://{str(b['host']).strip()}" + (f":{b['port']}" if b.get("port") else "")
+            connect = _target_of_text(host, [])
+        else:
+            connect = _target_of_text("", _headers_of(text), str(b.get("scheme") or "https"))
+            if any("§" in ln for ln in text.splitlines() if ln.lower().lstrip().startswith("host")):
+                connect += " (Host header is a payload position: the host varies)"
+        sizes = ([len(x) for x in b.get("payload_sets") or []] if b.get("payload_specs") is None
+                 else ["spec"] * len(b.get("payload_specs") or []))
+        summ = {"connect": connect, "request_line": line, "method": m, "attack": b.get("attack", "sniper"),
+                "payload_count": cost, "payload_sets": sizes[:10], "requests": cost,
+                "concurrency": _int(b, "concurrency", 10, 1, 100)}
+        if unsafe:
             cats.append("unsafe_method")
     elif tool == "run_authz":
-        flows = len(b.get("flow_ids") or []) or min(max(1, int(b.get("max_requests") or 200)), 1000)
-        flows = min(flows, 1000)
-        per = 1 + int(bool(b.get("unauth", True))) + int(bool(b.get("swap_with_privileged"))) \
-            + int(bool(b.get("resend_original"))) + int(bool(b.get("baseline_unsafe_methods")))
-        cost = flows * per
+        cap = _int(b, "max_requests", 200, 1, 1000)
+        nflows, methods = _authz_flows(b, cap)
+        flows = max(1, nflows)
+        cost = flows * 5       # worst case per flow: original re-send + baseline + low + unauth + swapped replay
         summ = {"host": b.get("host"), "flows": flows, "max_requests_est": cost,
-                "resend_original": bool(b.get("resend_original"))}
-        if b.get("resend_original"):
-            cats.append("unsafe_method")
+                "methods": sorted(methods)[:10], "resend_original": bool(b.get("resend_original"))}
+        if b.get("resend_original") or methods & UNSAFE_METHODS:
+            cats.append("unsafe_method")        # replays of DELETE/PUT/PATCH flows (low / no / privileged session)
     elif tool == "probe_hosts":
-        hosts = len(b.get("hosts") or []) or int(b.get("max_hosts") or 500)
-        hosts = min(hosts, int(b.get("max_hosts") or 500))
-        cost = hosts * max(1, len(b.get("schemes") or ["https", "http"]))
-        summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": b.get("schemes"), "max_requests_est": cost}
+        from blackwall import recon
+        max_hosts = _int(b, "max_hosts", 500, 1, recon.MAX_HOSTS)
+        try:
+            f = recon.new_probe_fields(_list(b, "hosts"), _list(b, "schemes") or ["https", "http"],
+                                       bool(b.get("follow_redirects")), max_hosts, recon.DEFAULT_RPS, 10, 10.0,
+                                       allow_empty=True)
+        except (TypeError, ValueError, AttributeError):
+            raise BadArgs("'hosts' / 'schemes' must be lists of strings")
+        hosts = len(f["entries"]) or max_hosts
+        hops = 5 if b.get("follow_redirects") else 1          # a redirect hop is a request too (estimate)
+        cost = hosts * len(f["schemes"]) * hops
+        summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
     elif tool == "exploit_server":
         action = str(b.get("action", "STORE")).upper()
         cost = 2 if action == "DELIVER_TO_VICTIM" else 1
@@ -322,13 +507,26 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
         if action in ("STORE", "DELIVER_TO_VICTIM"):
             cats.append("exploit_write")
     elif tool == "race_run":
-        from blackwall import raw
-        values = [v for v in b.get("payloads") or [] if v != ""]
-        groups = len([p for p in re.split(r"(?m)^---[ \t]*\r?$", b.get("request") or "") if p.strip()]) or 1
-        cost = len(values) if values else (max(1, min(int(b.get("count") or 20), raw.MAX_RACE)) if groups == 1 else groups)
-        summ = {"host": b.get("host"), "sync_mode": b.get("sync_mode"), "requests": cost}
+        from blackwall import raw, tools
+        values = [v for v in _list(b, "payloads") if v != ""]
+        parts = [p.strip("\r\n") for p in _GROUP_SPLIT.split(str(b.get("request") or "")) if p.strip()]
+        groups = len(parts) or 1
+        count = _int(b, "count", 20, 1, raw.MAX_RACE)
+        cost = len(values) if values else (count if groups == 1 else groups)
+        lines, unsafe = [], False
+        for p in parts:                                          # every group is judged; the list shown is capped
+            m, u, line = _classify_request_text(p, markers=True)
+            unsafe = unsafe or u
+            if len(lines) < _MAX_SHOWN:
+                lines.append(line)
+        port = _int(b, "port", 80, 0, 65535)
+        host, p2 = tools.clean_host(str(b.get("host") or ""), port or None)
+        scheme = "https" if (b.get("tls") or b.get("sync_mode") == "single-packet") else "http"
+        summ = {"connect": f"{scheme}://{host}:{p2 or (443 if scheme == 'https' else 80)}", "groups": groups,
+                "request_lines": lines + ([f"(+{len(parts) - _MAX_SHOWN} more)"] if len(parts) > _MAX_SHOWN else []),
+                "payload_count": len(values), "sync_mode": b.get("sync_mode"), "requests": cost}
         cats.append("race")
-        if _first_line_method(b.get("request") or "") in UNSAFE_METHODS:
+        if unsafe:
             cats.append("unsafe_method")
     elif tool in ("browser_open", "browser_nav"):
         cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
@@ -363,7 +561,7 @@ def fingerprint(method: str, path: str, body: bytes) -> str:
 
 
 def _public(a: dict) -> dict:
-    return {k: a[k] for k in ("id", "run_id", "tool", "what", "why", "status", "created", "decided") if k in a}
+    return {k: a[k] for k in ("id", "key", "run_id", "tool", "what", "why", "status", "created", "decided") if k in a}
 
 
 def list_approvals(status_filter: Optional[str] = None) -> list[dict]:
@@ -385,14 +583,30 @@ def decide(approval_id: str, approve: bool) -> Optional[dict]:
         return _public(a)
 
 
-def _approval_for(run_id: str, fp: str) -> Optional[dict]:
+def _approval_for(key: str, fp: str) -> Optional[dict]:
+    """The approval of this TOKEN for this exact call (denied is sticky per token + fingerprint)."""
     with _lock:
-        mine = [a for a in _approvals.values() if a["run_id"] == run_id and a["fp"] == fp]
+        mine = [a for a in _approvals.values() if a["key"] == key and a["fp"] == fp]
     for want in ("denied", "approved", "pending"):          # denied wins, then a usable approval
         for a in mine:
             if a["status"] == want:
                 return a
     return None
+
+
+def _prune_approvals() -> None:
+    """Keep the table bounded: finished approvals go first (oldest first), then approved-but-unused,
+    then the oldest denied; a pending one is never dropped here (it is capped per token instead)."""
+    with _lock:
+        extra = len(_approvals) - MAX_APPROVALS
+        if extra <= 0:
+            return
+        for want in ("used", "approved", "denied"):
+            for a in sorted((a for a in _approvals.values() if a["status"] == want), key=lambda a: a["created"]):
+                if extra <= 0:
+                    return
+                del _approvals[a["id"]]
+                extra -= 1
 
 
 # -- audit ----------------------------------------------------------------------------
@@ -415,19 +629,38 @@ CREATE INDEX IF NOT EXISTS idx_agent_audit_run ON agent_audit (run_id, id);
 """
 
 
+_schema_ready: set[str] = set()
+
+
+def _ensure_schema(conn, force: bool = False) -> None:
+    """Create the audit table once per database file (not on every insert)."""
+    key = str(db.DB_PATH)
+    if force or key not in _schema_ready:
+        conn.executescript(AUDIT_SCHEMA)
+        _schema_ready.add(key)
+
+
 def _audit_insert(row: dict) -> int:
     conn = db.connect()
     try:
-        conn.executescript(AUDIT_SCHEMA)
-        cur = conn.execute(
-            "INSERT INTO agent_audit (ts, run_id, tool, method, path, summary, decision, reason, requests,"
-            " approval_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (row["ts"], row["run_id"], row["tool"], row["method"], row["path"],
-             json.dumps(row["summary"], ensure_ascii=False), row["decision"], row.get("reason"),
-             row.get("requests", 0), row.get("approval_id"), row.get("status")))
-        return cur.lastrowid
+        try:
+            _ensure_schema(conn)
+            return _insert_row(conn, row)
+        except sqlite3.OperationalError:          # the table vanished (new / replaced database): create and retry
+            _ensure_schema(conn, force=True)
+            return _insert_row(conn, row)
     finally:
         conn.close()
+
+
+def _insert_row(conn, row: dict) -> int:
+    cur = conn.execute(
+        "INSERT INTO agent_audit (ts, run_id, tool, method, path, summary, decision, reason, requests,"
+        " approval_id, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (row["ts"], row["run_id"], row["tool"], row["method"], row["path"],
+         json.dumps(row["summary"], ensure_ascii=False), row["decision"], row.get("reason"),
+         row.get("requests", 0), row.get("approval_id"), row.get("status")))
+    return cur.lastrowid
 
 
 def _audit_update(row_id: int, decision: str, reason: Optional[str], status_code: int) -> None:
@@ -443,7 +676,7 @@ def audit_rows(limit: int = 200, run_id: Optional[str] = None, decision: Optiona
                after_id: int = 0) -> list[dict]:
     conn = db.connect()
     try:
-        conn.executescript(AUDIT_SCHEMA)
+        _ensure_schema(conn)
         q, args = "SELECT * FROM agent_audit WHERE id > ?", [after_id]
         if run_id:
             q += " AND run_id = ?"
@@ -514,7 +747,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             return "denied", _refuse(403, msg, categories=cats), msg, None
         approval_id = None
         if worst == "ask":
-            existing = _approval_for(run.id, fp)
+            existing = _approval_for(run.id, fp)       # run.id is the token's budget key
             cats = [c for c, m in modes.items() if m == "ask"]
             if existing and existing["status"] == "denied":
                 run.blocked += 1
@@ -528,10 +761,19 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                        f"Blackwall's Agent tab; then call the same tool again with the same arguments.")
                 return "pending", _refuse(428, msg, approval_id=existing["id"], status="pending"), msg, existing["id"]
             else:
+                if sum(1 for a in _approvals.values() if a["key"] == run.id and a["status"] == "pending") \
+                        >= MAX_PENDING_PER_TOKEN:
+                    run.blocked += 1
+                    msg = (f"Too many open approvals ({MAX_PENDING_PER_TOKEN}) for this agent token: a human must "
+                           f"decide some of them in Blackwall's Agent tab first. Nothing was sent.")
+                    return "denied", _refuse(429, msg, limit="pending_approvals"), msg, None
                 why = "; ".join(CATEGORIES[c][1] for c in cats)
                 aid = uuid.uuid4().hex[:8]
-                _approvals[aid] = {"id": aid, "run_id": run.id, "tool": tool, "fp": fp, "status": "pending",
-                                   "what": f"{tool} {json.dumps(d['summary'], ensure_ascii=False)}"[:400],
+                _prune_approvals()
+                # what the human sees: request line(s), the real connect target, payload count ...
+                _approvals[aid] = {"id": aid, "key": run.id, "run_id": run.label, "tool": tool, "fp": fp,
+                                   "status": "pending",
+                                   "what": f"{tool} {json.dumps(d['summary'], ensure_ascii=False)}"[:2000],
                                    "why": why, "created": time.time(), "decided": None}
                 msg = (f"pending approval {aid}: {tool} needs human approval ({why}). Ask the user to approve it "
                        f"in Blackwall's Agent tab; then call the same tool again with the same arguments. "
@@ -544,28 +786,38 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
         return "allowed", None, None, approval_id
 
 
-async def handle(request, call_next, run_id: str):
-    """Policy gate for one agent call; the app's middleware calls this instead of ``call_next``."""
+async def handle(request, call_next, key: str, label: str = ""):
+    """Policy gate for one agent call; the app's middleware calls this instead of ``call_next``.
+    ``key`` is the token's budget key; ``label`` (the run header) only names the call in the audit log."""
     from fastapi.responses import Response
     method, path = request.method.upper(), request.url.path
     t0 = time.time()
-    run = get_run(run_id)
+    label = label or key
+    run = get_run(key, label)
     r = route(method, path) if path.startswith("/api") else None
     if r is None:
         run.blocked += 1
         msg = f"The agent token may not call {method} {path} (agents cannot change scope, policy or approvals)."
-        row = {"ts": t0, "run_id": run_id, "tool": "forbidden", "method": method, "path": path, "summary": {},
-               "decision": "denied", "reason": msg, "status": 403}
+        row = {"ts": t0, "run_id": label, "tool": "forbidden", "method": method, "path": path,
+               "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(403, msg)
     tool, quiet = r
     quiet = quiet or (tool == "get_history" and request.url.query == "limit=1")   # MCP health check
     body = await request.body() if method not in ("GET", "HEAD") else b""
-    d = describe(tool, method, path, request.url.query, body)
+    try:
+        d = describe(tool, method, path, request.url.query, body)
+    except BadArgs as exc:
+        run.blocked += 1
+        msg = f"Invalid argument: {exc}. Nothing was sent."
+        row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
+               "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 400}
+        await asyncio.to_thread(_audit_insert, row)
+        return _refuse(400, msg)
     fp = fingerprint(method, path, body)
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
-    row = {"ts": t0, "run_id": run_id, "tool": tool, "method": method, "path": path,
-           "summary": {**d["summary"], **({"categories": d["categories"]} if d["categories"] else {})},
+    row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
+           "summary": {**d["summary"], "token": key, **({"categories": d["categories"]} if d["categories"] else {})},
            "decision": decision, "reason": reason, "approval_id": approval_id,
            "requests": d["cost"] if decision == "allowed" else 0}
     if refusal is not None:

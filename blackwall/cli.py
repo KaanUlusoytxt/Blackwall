@@ -107,6 +107,7 @@ def run_headless(args: argparse.Namespace) -> int:
     print(f"Proxy  : http://{dial}:{args.proxy_port}  (browser/device proxy setting)")
     print(f"Agent  : http://{dial}:{args.agent_proxy_port}  (AI agent browser only; scope-strict, never loopback)")
     print(f"Web UI : http://{dial}:{args.web_port}")
+    print(f"Login  : {launch.login_url(host, args.web_port)}   (one-time link: open it in your browser)")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
     if host not in ("127.0.0.1", "localhost", "::1"):
         print(f"Warning: listening on {host} — anyone who can reach these ports can use the "

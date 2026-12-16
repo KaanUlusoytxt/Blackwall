@@ -295,6 +295,7 @@ def agent_api():
     before = dict(config.load())
     agentpolicy._runs.clear()
     agentpolicy._approvals.clear()
+    security._minted.clear()
     conn = db.connect()
     conn.executescript(agentpolicy.AUDIT_SCHEMA)
     conn.execute("DELETE FROM agent_audit")
@@ -308,3 +309,4 @@ def agent_api():
     config.save(before)
     agentpolicy._runs.clear()
     agentpolicy._approvals.clear()
+    security._minted.clear()

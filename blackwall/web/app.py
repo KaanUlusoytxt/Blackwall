@@ -21,7 +21,7 @@ import re
 import httpx
 from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -53,19 +53,36 @@ async def _invalid_url(request: Request, exc: httpx.InvalidURL):
     return JSONResponse(status_code=400, content={"detail": f"invalid URL: {exc}"})
 
 
+def _in_scope(host: str) -> bool:
+    """Scope decision for an engine send. A human call follows the scope settings (scope off = everything);
+    an AGENT call is strict: no defined scope means nothing is in scope (fail closed)."""
+    if netguard.agent_ctx.get():
+        return config.host_in_strict_scope(host)
+    return config.host_in_scope(host)
+
+
+def _enforce_scope(host: str) -> None:
+    if not _in_scope(host):
+        raise config.OutOfScope(f"{config.BLOCKED_REASON}: {host}{config.out_of_scope_note(host)}"
+                                + (" (agent calls need a defined scope containing the host)"
+                                   if netguard.agent_ctx.get() and not config.scope_defined() else ""))
+
+
 def _require_scope(host: str) -> None:
-    """HTTP 403 if the host is outside the configured scope (no-op when scope is off)."""
-    if not config.host_in_scope(host):
-        raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
+    """HTTP 403 if the host is outside the configured scope (agent: strict, see ``_in_scope``)."""
+    if not _in_scope(host):
+        raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}"
+                            + (" (agent calls need a defined scope containing the host)"
+                               if netguard.agent_ctx.get() and not config.scope_defined() else ""))
 
 
 def _scope_hook(request: httpx.Request) -> None:
     # httpx calls request hooks for every hop, so redirects are checked too.
-    config.enforce_scope(request.url.host)
+    _enforce_scope(request.url.host)
 
 
 async def _ascope_hook(request: httpx.Request) -> None:
-    config.enforce_scope(request.url.host)
+    _enforce_scope(request.url.host)
 
 
 _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
@@ -136,7 +153,7 @@ async def _guard(request: Request, call_next):
     headers = {k.lower(): v for k, v in request.headers.items()}
     refused = security.check_request(request.method, request.url.path, headers,
                                      dict(request.cookies), _UI_HOSTS)
-    who, run_id = ("", "") if refused else agentpolicy.classify(headers, dict(request.cookies))
+    who, key, label = ("", "", "") if refused else agentpolicy.classify(headers, dict(request.cookies))
     if not refused and security.is_caged(request.client.host if request.client else None) \
             and request.url.path.startswith("/api") and who != "agent":
         # A peer relayed by `blackwall cage` only ever acts as the agent: the human token (even if it
@@ -148,7 +165,7 @@ async def _guard(request: Request, call_next):
         # Agent calls (agent token / run header) go through budget, approval and audit, and every
         # connection they cause is refused when it would reach an internal address (netguard).
         netguard.agent_ctx.set(True)
-        resp = await agentpolicy.handle(request, call_next, run_id)
+        resp = await agentpolicy.handle(request, call_next, key, label)
     else:
         resp = await call_next(request)
     for k, v in security.SECURITY_HEADERS.items():
@@ -1792,7 +1809,7 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
 
 def _tool_client(timeout: float = 20.0) -> httpx.AsyncClient:
     async def hook(request: httpx.Request) -> None:
-        config.enforce_scope(request.url.host)
+        _enforce_scope(request.url.host)
     return httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]})
 
 
@@ -1880,8 +1897,15 @@ def _agent_domain_in_scope(domain: str) -> None:
         raise HTTPException(403, f"Kapsam dışı host: {domain} (agent needs the domain in a defined scope)")
 
 
+async def _subdomain_lookup(domain: str) -> dict:
+    """Passive third-party sources (crt.sh ...): the one agent send that may leave the scope (the domain
+    itself was checked by ``_agent_domain_in_scope``); internal addresses stay refused."""
+    with netguard.allow_unscoped():
+        return await recon.subdomains(domain)
+
+
 async def _run_subdomains(job: dict) -> None:
-    res = await recon.subdomains(job["domain"])
+    res = await _subdomain_lookup(job["domain"])
     job["hosts"], job["sources"] = res["hosts"], res["sources"]
     job["total"] = job["done"] = len(res["hosts"])
     if not res["hosts"] and all("error" in s for s in res["sources"].values()):
@@ -1912,7 +1936,7 @@ def api_recon_subdomains_job(job_id: str):
 async def _run_probe(job: dict, domain: Optional[str]) -> None:
     if domain:
         job["phase"] = "subdomains"
-        res = await recon.subdomains(domain)
+        res = await _subdomain_lookup(domain)
         hosts = res["hosts"][:job["max_hosts"]]
         job["truncated"] = max(0, len(res["hosts"]) - len(hosts))
         job["entries"], job["found_hosts"] = hosts, res["hosts"]
@@ -3112,7 +3136,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "follow_redirects": cfg.follow_redirects,
         "http2": cfg.http2,
         "use_jar": cfg.use_jar,
-        "save_history": cfg.save_history,
+        "save_history": True if netguard.agent_ctx.get() else cfg.save_history,   # an agent cannot hide its traffic
         "total": len(cases),
         "done": 0,
         "results": [],
@@ -3908,16 +3932,48 @@ def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) 
 # ---------------------------------------------------------------------------
 # Statik UI
 # ---------------------------------------------------------------------------
+_LOGIN_PAGE = """<!doctype html><meta charset="utf-8"><title>Blackwall</title>
+<body style="background:#080103;color:#c9b8bd;font:15px/1.5 monospace;padding:3em">
+<h1 style="color:#ff2b4a">Blackwall</h1>
+<p>This page needs the one-time login URL that Blackwall printed when it started
+(<code>http://127.0.0.1:PORT/login?launch=...</code>). The desktop window opens it by itself.</p>
+<p>Lost it? Restart Blackwall, or ask a logged-in session for a new one
+(<code>POST /api/auth/launch-url</code>).</p></body>"""
+
+
+def _is_human_browser(request: Request) -> bool:
+    """Never an agent: no token / run header, and not a peer relayed by the cage."""
+    return not (security.TOKEN_HEADER in request.headers or agentpolicy.RUN_HEADER in request.headers
+                or security.is_caged(request.client.host if request.client else None))
+
+
 @app.get("/")
 def index(request: Request):
+    """The UI. The human token is NEVER set here: the cookie is only handed out by ``/login`` against the
+    one-time launch secret (a browser that already has the cookie gets the page; anyone else a hint)."""
+    if not _is_human_browser(request) or not security.token_ok(request.cookies.get(security.TOKEN_COOKIE, "")):
+        return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
     resp = FileResponse(STATIC_DIR / "index.html")
     resp.headers["cache-control"] = "no-store"
-    if (security.TOKEN_HEADER in request.headers or agentpolicy.RUN_HEADER in request.headers
-            or security.is_caged(request.client.host if request.client else None)):
-        return resp          # an agent (token / run header / caged peer) never gets the human token cookie
-    resp.set_cookie(security.TOKEN_COOKIE, security.token(), httponly=True,
-                    samesite="strict", path="/")
     return resp
+
+
+@app.get("/login")
+def login(request: Request, launch: str = ""):
+    """Swap the one-time launch secret for the UI cookie, then show the UI (the secret leaves the URL)."""
+    if not _is_human_browser(request) or not security.consume_launch_secret(launch):
+        return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
+    resp = RedirectResponse("/", status_code=303)
+    resp.headers["cache-control"] = "no-store"
+    resp.set_cookie(security.TOKEN_COOKIE, security.token(), httponly=True, samesite="strict", path="/")
+    return resp
+
+
+@app.post("/api/auth/launch-url")
+def api_launch_url(request: Request):
+    """Human only (the agent route table does not list it): a fresh one-time login URL, e.g. for a second browser."""
+    host = request.headers.get("host") or "127.0.0.1:8000"
+    return {"url": security.login_url(f"http://{host}")}
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

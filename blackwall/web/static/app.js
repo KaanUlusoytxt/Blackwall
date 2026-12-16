@@ -3948,7 +3948,7 @@ async function agLoad() {
     for (const r of (await rr.json()).runs) {
       const lim = (x) => `${x.used}/${x.limit ?? "unlimited"}`;
       const tr = document.createElement("tr");
-      agCell(tr, r.run_id); agCell(tr, lim(r.requests)); agCell(tr, lim(r.duration_s));
+      agCell(tr, r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id); agCell(tr, lim(r.requests)); agCell(tr, lim(r.duration_s));
       agCell(tr, lim(r.concurrent_jobs)); agCell(tr, r.blocked);
       const td = document.createElement("td");
       td.appendChild(agBtn("reset budget", "", async () => {

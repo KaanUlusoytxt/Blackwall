@@ -52,7 +52,7 @@ def test_agent_token_cannot_change_scope_policy_or_approve(agent_api, scope):
 def test_agent_can_read_scope_and_status(agent_api, scope):
     assert agent_api.get("/api/scope").status_code == 200
     s = agent_api.get("/api/agent/status").json()
-    assert s["run_id"] == "test-run" and s["requests"]["limit"] == 5000
+    assert s["label"] == "test-run" and s["run_id"] == "agent-token" and s["requests"]["limit"] == 5000
 
 
 def test_run_header_with_human_token_is_still_policed(api, scope):
@@ -114,7 +114,7 @@ def test_rejected_call_is_refunded(agent_api, scope):
 def test_duration_budget(agent_api, scope):
     _set_policy(agent_api, budget={"max_duration_s": 1})
     assert _send(agent_api, scope).status_code == 200
-    agentpolicy.get_run("test-run").started -= 10
+    agentpolicy.get_run("agent-token").started -= 10
     r = _send(agent_api, scope)
     assert r.status_code == 429 and "max_duration_s" in r.json()["detail"]
     assert agent_api.get("/api/agent/status").status_code == 200      # the run can still look at its status

@@ -613,7 +613,7 @@ def test_agent_cannot_use_or_obtain_the_human_token(agent_api):
     # the UI page hands the human token to a browser as a cookie: never to an agent
     for hdrs in (headers_of, {"X-Blackwall-Agent-Run": "test-run"}, {"X-Blackwall-Token": security.agent_token()}):
         r = agent_api.get("/", headers=hdrs)
-        assert r.status_code == 200
+        assert r.status_code == 401                      # no UI, no cookie, for an agent
         assert "set-cookie" not in r.headers and security.TOKEN_COOKIE not in agent_api.cookies
         seen.append(r.text + str(r.headers))
     for path in ("/api/scope", "/api/agent/status", "/api/flows", "/static/index.html", "/openapi.json", "/docs"):
@@ -627,7 +627,9 @@ def test_agent_cannot_use_or_obtain_the_human_token(agent_api):
     from fastapi.testclient import TestClient
     from blackwall.web.app import app
     with TestClient(app, base_url="http://127.0.0.1:8000") as browser:
-        assert security.TOKEN_COOKIE in browser.get("/").cookies
+        assert security.TOKEN_COOKIE not in browser.get("/").cookies          # a plain GET / hands out nothing
+        r = browser.get(security.login_url("http://127.0.0.1:8000").split("8000", 1)[1], follow_redirects=False)
+        assert r.status_code == 303 and security.TOKEN_COOKIE in r.cookies    # the launch secret does
 
 
 def test_agent_scope_read_hides_upstream_proxy_credentials(agent_api):
@@ -646,7 +648,7 @@ def test_caged_peer_gets_agent_token_only(agent_api):
         assert c.get("/api/scope", headers={"X-Blackwall-Token": security.token()}).status_code == 403
         assert c.get("/api/scope").status_code == 401
         r = c.get("/")
-        assert r.status_code == 200 and "set-cookie" not in r.headers          # no UI cookie for the cage
+        assert r.status_code == 401 and "set-cookie" not in r.headers          # no UI cookie for the cage
         assert c.get("/api/scope", headers={"X-Blackwall-Token": security.agent_token()}).status_code == 200
         assert c.post("/api/scope", json={"scope_enabled": False},
                       headers={"X-Blackwall-Token": security.agent_token()}).status_code == 403
