@@ -169,7 +169,7 @@ class BlackwallAddon:
             netguard.agent_ctx.set(False)
             return
         try:
-            netguard.check_literal(host)
+            netguard.check_literal(host, port=port)
         except netguard.AgentBlocked as exc:
             data.server.error = str(exc)
             ctx.log.warn(f"Blackwall: {exc}")

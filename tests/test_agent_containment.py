@@ -961,13 +961,14 @@ print(json.dumps(dict(
 @cage_only
 def test_cage_end_to_end_mcp_client_with_agent_token_is_audited(env, tmp_path):
     """Positive path: inside the cage the MCP client (agent token) sends a request to an in-scope local target
-    through the engine, and the call is in the audit table under the run id."""
+    through the engine, and the call is in the audit table under the cage's minted-token label."""
     ip = env["ips"][0]
     set_scope([ip])
     security.init_agent_token()                       # the engine in this process and the cage read the same file
     inside = env["inside"]
     inside.hits = 0
     run_id = f"cage-e2e-{os.getpid()}"
+    audit_start = max((a["id"] for a in agentpolicy.audit_rows(1)), default=0)
     r = result(_cage(env, f"""
 import json, os
 from blackwall import mcp_server
@@ -998,9 +999,10 @@ print(json.dumps(dict(ok=ok, out=out, status=st, direct=direct_status, token_fil
     assert inside.hits == 1 and env["outside"].hits == 0
     assert r["out"] != "SENT" and "out of scope" in r["out"] and r["status"] == "ok"   # the MCP client's own scope check
     assert r["direct"] == 403                                                          # and the engine's, if it is bypassed
-    rows = agentpolicy.audit_rows(100, run_id)
+    # the cage authenticates with its own minted token: audit rows carry that token's label (cage-<pid>)
+    rows = [a for a in agentpolicy.audit_rows(500, after_id=audit_start) if str(a["run_id"]).startswith("cage-")]
     sends = [a for a in rows if a["tool"] == "send_request"]
-    assert {a["decision"] for a in sends} == {"allowed", "blocked-scope"} and all(a["run_id"] == run_id for a in rows), \
+    assert {a["decision"] for a in sends} == {"allowed", "blocked-scope"} and len({a["run_id"] for a in rows}) == 1, \
         (r["out"], [(a["tool"], a["decision"], a["reason"]) for a in rows])
     allowed = [a for a in sends if a["decision"] == "allowed"][0]
     assert allowed["status"] == 200 and ip in json.dumps(allowed["summary"])

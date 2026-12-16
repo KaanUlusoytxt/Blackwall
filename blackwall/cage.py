@@ -381,16 +381,48 @@ def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     return env
 
 
+def _engine_call(engine: str, method: str, path: str, token: str, body: dict | None = None) -> dict:
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(engine.rstrip("/") + path, data=data, method=method,
+                                 headers={"X-Blackwall-Token": token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as r:               # noqa: S310 (loopback engine URL)
+        raw = r.read()
+    return json.loads(raw) if raw else {}
+
+
 def stage_agent_token(plan: dict, sockdir: str) -> str:
     """The ONE place that decides what the caged command authenticates with: returns the path the cage
-    sees as its token file ("" = none). Today: a copy of ``blackwall_agent_token`` (the data dir is not
-    visible inside); a per-cage token minted through the engine API would be written here instead."""
-    if plan["agent_token"] and not plan["share_token"]:
-        dst = os.path.join(sockdir, "blackwall_agent_token")
-        shutil.copyfile(plan["agent_token"], dst)
-        os.chmod(dst, 0o600)
-        return dst
-    return ""
+    sees as its token file ("" = none). The cage gets its OWN agent token, minted through the human-only
+    ``POST /api/agent/tokens`` from outside the cage: its own budget and approvals, revoked when the cage
+    exits (see ``revoke_agent_token``). Fails closed: no minted token, no cage."""
+    if plan["share_token"]:
+        return ""
+    from blackwall import security
+    engine = f"http://{plan['engine_host']}:{plan['engine_port']}"
+    try:
+        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(),
+                           {"label": f"cage-{os.getpid()}"})
+    except (OSError, ValueError) as exc:
+        raise CageError(f"could not mint a per-cage agent token on {engine} ({exc})") from exc
+    if not res.get("token") or not res.get("id"):
+        raise CageError("the engine returned no agent token for the cage")
+    dst = os.path.join(sockdir, "blackwall_agent_token")
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(res["token"])
+    plan["minted_token_id"] = res["id"]
+    return dst
+
+
+def revoke_agent_token(plan: dict) -> None:
+    """Revoke the cage's minted token when the cage exits (best effort; it dies with the engine anyway)."""
+    tid = plan.get("minted_token_id")
+    if not tid:
+        return
+    from blackwall import security
+    with contextlib.suppress(OSError, ValueError):
+        _engine_call(f"http://{plan['engine_host']}:{plan['engine_port']}", "DELETE",
+                     f"/api/agent/tokens/{tid}", security.read_token_file())
 
 
 def launch(args: argparse.Namespace) -> int:
@@ -433,6 +465,7 @@ def launch(args: argparse.Namespace) -> int:
             for s, h in old.items():
                 signal.signal(s, h)
     finally:
+        revoke_agent_token(plan)
         for s in servers:
             with contextlib.suppress(OSError):
                 s.close()

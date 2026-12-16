@@ -15,6 +15,8 @@ import sys
 import textwrap
 import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -290,16 +292,28 @@ print(json.dumps(dict(
     security.TOKEN_PATH.write_text(security.token())
 
 
-def test_agent_token_is_what_the_cage_sees(env, tmp_path):
+def test_cage_gets_its_own_minted_token(env, tmp_path):
+    """The cage authenticates with a per-cage token minted through the human-only API (own budget and
+    approvals), not the launch agent token; the token is revoked when the cage exits."""
     from blackwall import security
     set_scope([env["ips"][0]])
     agent = security.TOKEN_PATH.with_name("blackwall_agent_token")
-    agent.write_text("agent-token-value")
+    agent.write_text("launch-agent-token")
     try:
         r = result(run_cage(env, GET + """
-print(json.dumps(dict(file=os.environ["BLACKWALL_TOKEN_FILE"], text=open(os.environ["BLACKWALL_TOKEN_FILE"]).read())))
+tok = open(os.environ["BLACKWALL_TOKEN_FILE"]).read()
+req = urllib.request.Request(os.environ["BLACKWALL_URL"] + "/api/agent/status", headers={"X-Blackwall-Token": tok})
+st = json.loads(urllib.request.urlopen(req, timeout=5).read())
+print(json.dumps(dict(file=os.environ["BLACKWALL_TOKEN_FILE"], tok=tok, status=st)))
 """, tmp_path))
-        assert r["text"] == "agent-token-value" and r["file"].endswith("blackwall_agent_token")
+        assert r["file"].endswith("blackwall_agent_token")
+        assert r["tok"] and r["tok"] != "launch-agent-token"
+        assert str(r["status"].get("run_id", "")).startswith("run-")
+        # revoked after exit: the engine no longer accepts it
+        req = urllib.request.Request(env["engine"] + "/api/agent/status", headers={"X-Blackwall-Token": r["tok"]})
+        with pytest.raises(urllib.error.HTTPError) as ei:
+            urllib.request.urlopen(req, timeout=5)
+        assert ei.value.code in (401, 403)
     finally:
         agent.unlink()
 
