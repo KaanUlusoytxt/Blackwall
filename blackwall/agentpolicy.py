@@ -386,6 +386,20 @@ def method_is_unsafe(method: str) -> bool:
 
 
 _FRAMING = ("content-length", "transfer-encoding")
+OVERRIDE_HEADERS = ("x-http-method-override", "x-method-override", "x-http-method")
+
+
+def override_unsafe(headers) -> Optional[str]:
+    """First method-override header (any value of it, comma lists included) that asks for a state-changing
+    method, as "name: value"; None when there is none. ``headers``: (name, value) pairs. The one rule for the
+    engine's policy and the proxy addon. Form-field overrides (``_method=DELETE``) are not covered."""
+    for k, v in headers or ():
+        name = str(k).strip().lower()
+        if name in OVERRIDE_HEADERS:
+            for part in str(v).split(","):
+                if method_is_unsafe(part):
+                    return f"{name}: {part.strip()[:20]}"
+    return None
 
 
 def _fact(method: str, line: str, connect: str, body_len: int, headers, why=()) -> dict:
@@ -399,6 +413,9 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=()) 
             framing.append(f"{clean_text(str(k).strip(), 40)}: {clean_text(str(v).strip(), 60)}")
             if n == "transfer-encoding":
                 why.append("Transfer-Encoding header (the body can carry another request)")
+    ov = override_unsafe(headers)
+    if ov:
+        why.append(f"method override header ({clean_text(ov, 60)})")
     m = (method or "").strip()
     return {"method": clean_text(m.upper(), 40), "line": clean_text(redact(line, 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
@@ -525,7 +542,9 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
                      [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why)
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
-        cost = 1                                       # the verbatim path never follows redirects
+        # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
+        # in the body or after a zero Content-Length): charge every request line found in it
+        cost = max(1, len(_REQUEST_LINE.findall(rq.raw.replace("\r\n", "\n"))))
     else:
         headers = plan["headers"]
         try:
@@ -542,17 +561,34 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
+_REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+\S+[ \t]+HTTP/\d(?:\.\d)?[ \t]*$", re.M)
+_BODY_START = re.compile(r"\r?\n\r?\n")      # the blank line that ends the headers
+
+
 def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     from blackwall import tools
     eng = _engine()
     try:
-        segments, defaults, _rec, cases = eng._intruder_cases(m)
+        segments, defaults, rec, cases = eng._intruder_cases(m)
     except (ValueError, TypeError, AttributeError, re.error) as exc:
         raise BadArgs(str(exc))
     if not cases:
         raise BadArgs("no requests to generate (the payload lists may be empty)")
     if len(cases) > eng.MAX_REQUESTS:
         raise BadArgs(f"{len(cases)} requests; the limit is {eng.MAX_REQUESTS}")
+    rec_why: tuple = ()
+    if rec:
+        # Recursive grep: the engine sends the (processed) ``initial`` first and whatever the regex takes from
+        # the previous response after it. Judge the first request as it will really go out, and treat the
+        # rest as unknown unless the position lies wholly inside the body (then method and target are fixed).
+        from blackwall import payloads
+        try:
+            first = payloads.process_one(rec.get("initial") or "", rec.get("processing") or []) or ""
+        except (ValueError, TypeError, re.error) as exc:
+            raise BadArgs(str(exc))
+        cases = [[first] for _ in cases]
+        if not _BODY_START.search((segments[0] if segments else "").lstrip("\r\n")):
+            rec_why = ("recursive grep: later payloads come from the response",)
     facts = []
     for values in cases:
         concrete = tools.build_request(segments, values)
@@ -562,7 +598,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
             connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
         except ValueError:
             pass
-        facts.append(_fact_from_text(concrete, connect))
+        facts.append(_fact_from_text(concrete, connect, rec_why))
     per = _hops(m.follow_redirects)
     cost = len(cases) * per
     sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))

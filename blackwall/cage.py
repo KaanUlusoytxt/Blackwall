@@ -257,7 +257,7 @@ def build_plan(args: argparse.Namespace) -> dict:
     # Directories whose contents Blackwall (or the human) executes or trusts later: the work dir may
     # neither be nor contain any of them (the agent could then replace them from inside).
     protect = _resolved_dirs(paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, ca.parent,
-                             db_path.parent, paths.PACKAGE_DIR, Path(sys.prefix))
+                             db_path.parent, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
     home = _home_dir()
     workdir = _resolve_workdir(args.workdir, home, protect)
     home_src = None
@@ -364,8 +364,9 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> l
     cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
     out: list[str] = []
 
-    def add(c: str) -> None:
-        c = os.path.realpath(c)
+    def add(c: str, keep_link: bool = False) -> None:
+        # keep_link: a symlink is bound under its own path too (the cage resolves the link there)
+        c = os.path.abspath(c) if keep_link and os.path.islink(c) else os.path.realpath(c)
         if c != "/" and os.path.exists(c) and c not in out:
             out.append(c)
     for c in cand:
@@ -381,12 +382,19 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> l
         for f in (exe, os.path.realpath(exe)):
             d = os.path.dirname(f)
             if h and _within(h, os.path.realpath(d)):
-                add(f)                    # the file only; its siblings (and the real home) stay hidden
+                add(f, keep_link=True)    # the file only; its siblings (and the real home) stay hidden
             else:
+                rd = os.path.realpath(d)
+                if h and rd != h and _within(rd, h) and rd[len(h.rstrip("/")) + 1:].startswith("."):
+                    print(f"blackwall cage: warning: the command lives in {rd}, a dot-directory of your home "
+                          "that usually holds credentials or tool config; all of it becomes visible "
+                          "(read-only) inside the cage. Move the command or pass it by a path outside.",
+                          file=sys.stderr)
                 add(d)
     return out
 
 
+KILL_GRACE_S = 5.0     # TERM / INT to the launcher: seconds before the cage is killed
 HOME_KEEP = (".claude", ".claude.json", ".gitconfig")
 # Big or per-machine state the agent CLI does not need to start; never copied.
 HOME_SKIP = {"projects", "file-history", "shell-snapshots", "todos", "debug", "telemetry", "statsig",
@@ -563,6 +571,16 @@ def launch(args: argparse.Namespace) -> int:
         def forward(signum, frame):   # noqa: ANN001
             with contextlib.suppress(OSError):
                 proc.send_signal(signum)
+            if signum in (signal.SIGTERM, signal.SIGINT):
+                # util-linux `unshare --fork` ignores both in the parent: forward, then kill after a grace
+                # period (PDEATHSIG and --kill-child take the rest of the cage down with it)
+                def _kill() -> None:
+                    with contextlib.suppress(OSError):
+                        if proc.poll() is None:
+                            proc.kill()
+                t = threading.Timer(KILL_GRACE_S, _kill)
+                t.daemon = True
+                t.start()
         old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
         try:
             return _wait_with_heartbeat(proc, plan)

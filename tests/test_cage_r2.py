@@ -87,9 +87,11 @@ def test_host_sysv_shm_and_keyring_are_invisible(env, tmp_path):
     shmid = _libc.shmget(key, 4096, 0o1666 | 0o600)
     assert shmid != -1
     desc = f"bw-test-{os.getpid()}"
+    serial = -1
     if _NR:
         # a key in the caller's session keyring (creates one when the test run has none)
-        assert _libc.syscall(_NR[0], b"user", desc.encode(), b"HOST-KEY-SECRET", 15, -3) != -1
+        serial = _libc.syscall(_NR[0], b"user", desc.encode(), b"HOST-KEY-SECRET", 15, -3)
+        assert serial != -1
     try:
         r = out(fs_cage(env, f"""
             import ctypes, json, os, platform
@@ -105,6 +107,8 @@ def test_host_sysv_shm_and_keyring_are_invisible(env, tmp_path):
         """, tmp_path / "wd"))
     finally:
         _libc.shmctl(shmid, 0, None)                    # IPC_RMID
+        if serial != -1:                                # KEYCTL_UNLINK from the session keyring
+            _libc.syscall(_NR[0] + 2, 9, serial, -3)    # keyctl follows add_key, request_key
     assert r["shm"] == -1 and r["shm_errno"] == 2       # ENOENT
     assert r["ipcns"] != os.readlink("/proc/self/ns/ipc")
     if _NR:

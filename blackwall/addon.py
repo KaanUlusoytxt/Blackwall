@@ -184,10 +184,9 @@ class BlackwallAddon:
             return None
         if agentpolicy.method_is_unsafe(req.method):
             return f"agent policy denies state-changing methods ({req.method})"
-        for name in ("x-http-method-override", "x-method-override", "x-http-method"):
-            val = (req.headers.get(name) or "").split(",")[0]
-            if agentpolicy.method_is_unsafe(val):
-                return f"agent policy denies state-changing methods ({name}: {val.strip()[:20]})"
+        ov = agentpolicy.override_unsafe(req.headers.items(multi=True))
+        if ov:
+            return f"agent policy denies state-changing methods ({ov})"
         return None
 
     async def request(self, flow: http.HTTPFlow) -> None:

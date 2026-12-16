@@ -3017,6 +3017,17 @@ async def _run_intruder(job_id: str) -> None:
                     # Target is resolved from the source flow (scheme+host+port), NOT the
                     # Host: line; path comes from the request line. Then the same send path as Repeater.
                     method, path, headers, body = tools.parse_request(concrete)
+                    if job["agent"] and not job["allow_unsafe"]:
+                        # What the agent policy judged and what goes on the wire must not drift (a recursive
+                        # grep's later payloads come from the response): no state-changing method unless the
+                        # call was granted the category.
+                        if agentpolicy.method_is_unsafe(method):
+                            raise PermissionError(
+                                f"agent policy: {method[:40]!r} is a state-changing method and this call was "
+                                f"not approved for one; request not sent")
+                        if job["recursive"] and any("\r" in v or "\n" in v for v in values):
+                            raise PermissionError("agent policy: a recursive grep payload contains a line break; "
+                                                  "request not sent")
                     body = httpsend.fix_multipart_crlf(headers, body)
                     if job["http2"]:
                         headers, _ = httpsend.strip_h2_headers(headers)
@@ -3148,6 +3159,13 @@ async def api_intruder_start(cfg: IntruderStart):
 
     if cfg.host:
         _require_scope(cfg.host)
+    is_agent = bool(netguard.agent_ctx.get())
+    allow_unsafe = True
+    if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
+        try:
+            allow_unsafe = any(f["unsafe"] for f in agentpolicy._plan_intruder(cfg)[1])
+        except agentpolicy.BadArgs as exc:
+            raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
     job_id = uuid.uuid4().hex[:12]
     INTRUDER_JOBS[job_id] = {
@@ -3160,6 +3178,8 @@ async def api_intruder_start(cfg: IntruderStart):
         "grep_terms": [t for t in (s.strip() for s in cfg.grep) if t],
         "extract": [rx for rx in cfg.grep_extract if rx],
         "recursive": recursive,
+        "agent": is_agent,
+        "allow_unsafe": allow_unsafe,
         "last_extract": None,
         "stopped": None,
         "delay_ms": max(0, min(cfg.delay_ms, 600_000)),

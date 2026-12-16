@@ -4,11 +4,21 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
-Agent policy: limits enforced by the engine for AI agents (MCP).
-- **Agent token + run id:** the MCP server uses a separate per-launch agent token (`blackwall_agent_token`) and a run id; calls with it always pass the policy and cannot change scope, policy or approvals.
-- **Budget per run:** target requests, wall-clock time, concurrent jobs (HTTP 429 with the limit and how to raise it). `get_agent_status` MCP tool.
-- **Approval:** `allow`/`ask`/`deny` for large jobs, DELETE/PUT/PATCH, race attacks, exploit-server writes; pending approvals are decided in the new Agent tab or API.
+Agent policy, `blackwall cage`, internal-address guard, one-time login link.
+
+**Read this first:** the request budget and the approvals cover **MCP tool calls (the engine API) only**. They are
+not a hard limit for the agent browser or for proxy traffic from a caged agent. The one rule enforced on the agent
+proxy listener too is `unsafe_methods: deny` (DELETE/PUT/PATCH and method-override headers). The hard boundaries
+are the scope, the cage and the internal-address guard.
+
+- **Agent token + run id:** the MCP server uses a separate per-launch agent token (`blackwall_agent_token`) and a run id; calls with it always pass the policy and cannot change scope, policy or approvals. Per-cage tokens can be minted (`POST /api/agent/tokens`); they expire after 2 h idle / 24 h at most.
+- **Budget per run (MCP tool calls only):** target requests (counted from the engine's own request list, redirect hops included), wall-clock time, concurrent jobs; HTTP 429 with the limit and how to raise it. `get_agent_status` MCP tool.
+- **Approval (MCP tool calls only):** `allow`/`ask`/`deny` for large jobs, DELETE/PUT/PATCH, race attacks, exploit-server writes; the human sees the concrete requests the engine will send. Pending approvals are decided in the new Agent tab or API, expire, and cover the categories they were granted for. Intruder jobs also refuse a state-changing method at send time when none was approved (recursive grep).
 - **Audit log:** every agent action in `agent_audit`, `/api/agent/audit` (JSON / JSONL), secrets redacted.
+- **`unsafe_methods: deny` on the agent listener:** DELETE/PUT/PATCH and method-override headers (every value) are refused for the agent browser and caged agents. Form-field overrides are not covered.
+- **Internal-address guard:** agent traffic cannot reach loopback, private, link-local or Blackwall's own addresses (also with a wildcard listen address).
+- **`blackwall cage -- <command>`** (Linux, no root): the command runs in user/net/mount/pid/IPC/UTS/cgroup namespaces with only the agent proxy listener and the engine API relayed in, a read-only filesystem with one writable work dir, a private `/dev`, `$HOME` and `/tmp`, a fresh session keyring, scrubbed tokens and environment (`--clean-env`, `--env-keep`).
+- **One-time login link:** the UI login link works once.
 
 ## 0.16.4 — 2026-12-14
 Seventh field round (Box): the shared cookie jar mixed two test accounts.

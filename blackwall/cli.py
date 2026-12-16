@@ -61,6 +61,7 @@ def configure_env(args: argparse.Namespace) -> None:
         raise SystemExit("The agent proxy port must differ from the proxy and web ports (--agent-proxy-port).")
     os.environ["AGENT_PROXY_PORT"] = str(args.agent_proxy_port)   # the agent browser + the proxy child use it
     os.environ["WEB_PORT"] = str(args.web_port)
+    os.environ["BLACKWALL_LISTEN_HOST"] = args.listen_host   # the proxy child's internal-address guard reads it
 
 
 def run_headless(args: argparse.Namespace) -> int:
