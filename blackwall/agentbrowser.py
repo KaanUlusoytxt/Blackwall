@@ -162,6 +162,7 @@ class AgentSession:
         self._dlock = threading.Lock()        # guards _dialogs and the action window below
         self._acting_n = 0                    # agent actions in progress
         self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
+        self._own_frames: set[str] = set()    # iframe targets attached by _frame_eval (the watcher keeps them)
         try:
             self._track_targets()
             self._attach_first()
@@ -220,7 +221,10 @@ class AgentSession:
                     self.b.call("Runtime.runIfWaitingForDebugger", {}, sid)
                     self._note_page(info.get("targetId", ""))
                 else:
-                    self.b.call("Target.detachFromTarget", {"sessionId": sid})   # workers/frames: nothing to read
+                    with self._tlock:
+                        ours = info.get("targetId") in self._own_frames
+                    if not ours:      # workers/frames nobody asked for: nothing to read
+                        self.b.call("Target.detachFromTarget", {"sessionId": sid})
             except cdp.CDPError:
                 pass
         elif method == "Page.javascriptDialogOpening":
@@ -310,10 +314,76 @@ class AgentSession:
                     {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, self.sid)
 
     # -- primitives ----------------------------------------------------------------
-    def _eval(self, expr: str, *, await_promise: bool = True) -> Any:
+    def _eval(self, expr: str, *, await_promise: bool = True, frame: Optional[str] = None) -> Any:
         sid = self._ensure_page()
-        res = self.b.call("Runtime.evaluate", {"expression": expr, "returnByValue": True,
-                                               "awaitPromise": await_promise, "userGesture": True}, sid)
+        params = {"expression": expr, "returnByValue": True, "awaitPromise": await_promise, "userGesture": True}
+        if frame:
+            return self._frame_eval(sid, frame, params)
+        return self._result(self.b.call("Runtime.evaluate", params, sid))
+
+    def _frames(self, sid: str) -> list[dict]:
+        """Frames of the current tab, top frame first: ``{"url", "id", "target"}``. Same-process frames come
+        from the tab's frame tree (``target`` None); cross-origin out-of-process iframes (OOPIF) are separate
+        CDP targets whose parent chain leads to this tab (``target`` = their target id). Same-process frames
+        inside an OOPIF are not listed."""
+        out: list[dict] = []
+
+        def walk(node: dict) -> None:
+            f = node.get("frame") or {}
+            out.append({"url": f.get("url", ""), "id": f.get("id"), "target": None})
+            for child in node.get("childFrames") or []:
+                walk(child)
+        walk(self.b.call("Page.getFrameTree", {}, sid).get("frameTree") or {})
+        iframes = [t for t in self.b.call("Target.getTargets").get("targetInfos", []) if t.get("type") == "iframe"]
+        owners, grew = {self.target}, True
+        while grew:
+            grew = False
+            for t in iframes:
+                if t["targetId"] not in owners and t.get("parentId") in owners:
+                    owners.add(t["targetId"])
+                    out.append({"url": t.get("url", ""), "id": t["targetId"], "target": t["targetId"]})
+                    grew = True
+        return out
+
+    def _frame_eval(self, sid: str, frame: str, params: dict) -> Any:
+        """Evaluate in the one child frame whose URL contains ``frame`` (plain text), in its page's own JS
+        world. Nothing here navigates: the frame's traffic still goes through the agent listener."""
+        frames = self._frames(sid)
+        hits = [f for f in frames[1:] if frame in f["url"]]
+        if len(hits) != 1:
+            listing = "; ".join(_clip(f["url"], 120) for f in frames[1:21]) or "none"
+            more = f" (+{len(frames) - 21} more)" if len(frames) > 21 else ""
+            raise AgentBrowserError(f"{'No' if not hits else len(hits)} frame{'s' if len(hits) > 1 else ''} "
+                                    f"of this tab match {_clip(frame, 80)!r}; child frames: {listing}{more}")
+        f = hits[0]
+        if f["target"]:
+            tid = f["target"]
+            with self._tlock:
+                self._own_frames.add(tid)
+            fsid = None
+            try:
+                fsid = self.b.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
+                return self._result(self.b.call("Runtime.evaluate", params, fsid))
+            finally:
+                if fsid:
+                    with contextlib.suppress(cdp.CDPError):
+                        self.b.call("Target.detachFromTarget", {"sessionId": fsid})
+                with self._tlock:
+                    self._own_frames.discard(tid)
+        # same-process frame: re-enabling Runtime lists every frame's contexts; take its main world
+        mark = self.b.mark()
+        self.b.call("Runtime.disable", {}, sid)
+        self.b.call("Runtime.enable", {}, sid)
+        evs, _ = self.b.events_since(mark, sid)
+        ctx = next((e["params"]["context"]["id"] for e in evs
+                    if e.get("method") == "Runtime.executionContextCreated"
+                    and ((e.get("params") or {}).get("context") or {}).get("auxData", {}).get("frameId") == f["id"]
+                    and e["params"]["context"]["auxData"].get("isDefault")), None)
+        if ctx is None:
+            raise AgentBrowserError(f"Frame {_clip(f['url'], 120)!r} has no script context (not loaded yet?).")
+        return self._result(self.b.call("Runtime.evaluate", {**params, "contextId": ctx}, sid))
+
+    def _result(self, res: dict) -> Any:
         if "exceptionDetails" in res:
             d = res["exceptionDetails"]
             msg = (d.get("exception") or {}).get("description") or d.get("text", "script error")
@@ -376,9 +446,10 @@ class AgentSession:
                 self.b.wait_event("Page.loadEventFired", sid, mark, timeout)
             return self.info()
 
-    def evaluate(self, expression: str) -> Any:
+    def evaluate(self, expression: str, frame: Optional[str] = None) -> Any:
+        """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame."""
         with self.lock, self._acting():
-            return self._eval(expression)
+            return self._eval(expression, frame=frame)
 
     def click(self, selector: Optional[str] = None, text: Optional[str] = None,
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
@@ -454,11 +525,11 @@ class AgentSession:
             data = self.b.call("Page.captureScreenshot", params, sid)["data"]
             return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data))}
 
-    def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT) -> dict:
+    def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT, frame: Optional[str] = None) -> dict:
         with self.lock, self._acting():
             expr = ("(document.querySelector(%s)||{}).innerText" % json.dumps(selector)
                     if selector else "document.body ? document.body.innerText : ''")
-            value = self._eval(expr)
+            value = self._eval(expr, frame=frame)
             if value is None:
                 raise AgentBrowserError(f"No element found for selector {selector!r}.")
             total = len(value)

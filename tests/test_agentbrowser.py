@@ -315,3 +315,89 @@ def test_real_click_opening_popup_follows_new_tab(tmp_path, monkeypatch):
     finally:
         s.close()
         srv.shutdown()
+
+
+def test_watcher_keeps_only_the_iframe_targets_it_attached_itself(fake, tmp_path):
+    """Auto-attached workers/frames are dropped; an iframe target that _frame_eval is attaching is not."""
+    s = agentbrowser.AgentSession("W", "127.0.0.1:8081", profile=tmp_path / "p")
+    fb = fake.instances[0]
+    s._own_frames.add("F1")
+    for tid, sid in (("F1", "S-F1"), ("F2", "S-F2")):
+        s._on_event({"method": "Target.attachedToTarget",
+                     "params": {"sessionId": sid, "targetInfo": {"type": "iframe", "targetId": tid}}})
+    detached = [p["sessionId"] for n, p in fb.calls if n == "Target.detachFromTarget"]
+    assert detached == ["S-F2"]
+    s.close()
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_real_eval_and_text_inside_frames(tmp_path, monkeypatch):
+    """Field (Box Notes inside app.box.com): the app ran in a cross-origin iframe and eval/text only reached
+    the top frame. `frame` picks one child frame by URL text: a cross-origin (out-of-process) iframe and a
+    same-origin one, in the frame's own JS world; no / several matches list the frame URLs."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):      # also the "proxy": the browser sends absolute URLs
+        def do_GET(self):
+            host = self.headers.get("Host", "")
+            if host.startswith("notes.other.test"):
+                body = b"<p>inner note text</p><script>window.who = 'oopif:' + location.host</script>"
+            elif "/same" in self.path:
+                body = b"<p>same-origin frame</p><script>window.who = 'same:' + location.pathname</script>"
+            else:
+                body = (b"<title>top</title><p>top text</p><script>window.who = 'top'</script>"
+                        b"<iframe src='http://notes.other.test/app?fileId=1'></iframe>"
+                        b"<iframe src='http://site.test/same?x=1'></iframe>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True, "timeout": 10.0}))
+    s = agentbrowser.AgentSession("F", f"127.0.0.1:{srv.server_address[1]}", profile=tmp_path / "prof")
+    try:
+        s.nav("http://site.test/")
+        import time
+        for _ in range(50):                  # the iframes load after the top page's load event
+            if any(f["target"] for f in s._frames(s._ensure_page())) and len(s._frames(s._ensure_page())) >= 3:
+                break
+            time.sleep(0.1)
+        assert s.evaluate("window.who") == "top"                       # no frame: as before
+        assert s.evaluate("window.who", frame="notes.other.test") == "oopif:notes.other.test"
+        assert s.evaluate("window.who", frame="/same?") == "same:/same"
+        t = s.text(frame="notes.other.test")
+        assert t["text"].strip() == "inner note text" and t["url"] == "http://site.test/"
+        assert s.text()["text"].strip() == "top text"
+        for frame, start in (("nowhere.test", "No frame"), ("?", "2 frames")):
+            with pytest.raises(agentbrowser.AgentBrowserError) as e:
+                s.evaluate("1", frame=frame)
+            assert str(e.value).startswith(start)
+            assert "http://notes.other.test/app?fileId=1" in str(e.value) and "http://site.test/same?x=1" in str(e.value)
+        assert s.evaluate("window.who", frame="notes.other.test") == "oopif:notes.other.test"   # again: no leftovers
+        assert s.info()["alive"] is True
+    finally:
+        s.close()
+        srv.shutdown()
+
+
+def test_api_and_mcp_pass_frame_through(api, fake, monkeypatch):
+    from blackwall import mcp_server as m
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "1", "frame": "notes.test"})
+    assert r.status_code == 409 and "No frame of this tab match 'notes.test'" in r.json()["detail"]
+    r = api.post("/api/agent-browser/text", json={"name": "A", "frame": "notes.test"})
+    assert r.status_code == 409 and "No frame" in r.json()["detail"]
+    sent = []
+    monkeypatch.setattr(m, "_ab", lambda path, body=None, **k: sent.append((path, body)) or {"value": 1, "text": ""})
+    m.browser_eval("1", frame="notes.test")
+    m.browser_text(frame="notes.test")
+    m.browser_eval("1")
+    assert [b.get("frame") for _, b in sent] == ["notes.test", "notes.test", None]

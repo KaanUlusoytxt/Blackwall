@@ -311,6 +311,7 @@ class AgentNavIn(AgentNameIn):
 
 class AgentEvalIn(AgentNameIn):
     expression: str
+    frame: Optional[str] = None     # text in a child frame's URL; None = top frame
 
 
 class AgentClickIn(AgentNameIn):
@@ -341,6 +342,7 @@ class AgentShotIn(AgentNameIn):
 class AgentTextIn(AgentNameIn):
     selector: Optional[str] = None
     max_chars: int = 20000
+    frame: Optional[str] = None
 
 
 def _agent(fn):
@@ -393,7 +395,7 @@ def api_agent_browser_nav(b: AgentNavIn):
 def api_agent_browser_eval(b: AgentEvalIn):
     def run():
         s = agentbrowser.manager.get(b.name)
-        out = {"value": s.evaluate(b.expression)}
+        out = {"value": s.evaluate(b.expression, b.frame)}
         dialogs = s.take_dialogs()
         if dialogs:
             out["dialogs"] = dialogs
@@ -423,7 +425,7 @@ def api_agent_browser_screenshot(b: AgentShotIn):
 
 @app.post("/api/agent-browser/text")
 def api_agent_browser_text(b: AgentTextIn):
-    return _agent(lambda: agentbrowser.manager.get(b.name).text(b.selector, b.max_chars))
+    return _agent(lambda: agentbrowser.manager.get(b.name).text(b.selector, b.max_chars, b.frame))
 
 
 @app.post("/api/agent-browser/forget")
