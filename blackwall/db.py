@@ -522,6 +522,19 @@ def ws_flow_end(
     )
 
 
+WS_STALE_REASON = "proxy restarted: connection of a previous run"
+
+
+def ws_close_stale(conn: sqlite3.Connection, *, before: float, now: Optional[float] = None) -> int:
+    """At proxy start, a WebSocket row still ``open`` from a previous run (the proxy stopped or crashed without
+    ``websocket_end``) is closed with :data:`WS_STALE_REASON`. Only rows created before ``before`` (this proxy's
+    start) are touched, so a connection of this run is never closed. Returns the number of rows closed."""
+    cur = conn.execute("UPDATE ws_flows SET state='closed', closed_at=?, close_reason=? "
+                       "WHERE state='open' AND created_at < ?",
+                       (time.time() if now is None else now, WS_STALE_REASON, before))
+    return cur.rowcount
+
+
 def ws_insert_message(
     conn: sqlite3.Connection,
     *,

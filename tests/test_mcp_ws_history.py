@@ -145,3 +145,38 @@ def test_history_filters(mcp_agent, flows):
 def test_ws_flow_id_cannot_reshape_the_request_path(mcp_agent, ws_data, bad):
     with pytest.raises(ValueError):
         m.get_ws_messages(flow_id=bad)
+
+
+def test_proxy_start_closes_ws_rows_left_open_by_a_previous_run(monkeypatch):
+    """A WebSocket still 'open' from before the proxy started is closed (it cannot be live: its proxy is gone);
+    one opened by this run, and already closed rows, are left alone."""
+    import asyncio
+
+    from blackwall import addon as addon_mod, netguard
+
+    conn = db.connect()
+    conn.execute("DELETE FROM ws_flows")
+    t0 = time.time()
+    db.ws_flow_start(conn, flow_id="old-open", created_at=t0 - 60, host="h.test", port=443, path="/ws", url="wss://h.test/ws")
+    db.ws_flow_start(conn, flow_id="old-done", created_at=t0 - 60, host="h.test", port=443, path="/ws", url="wss://h.test/ws")
+    db.ws_flow_end(conn, flow_id="old-done", closed_at=t0 - 30, close_code=1000, close_reason="bye")
+    a = addon_mod.BlackwallAddon()
+    db.ws_flow_start(conn, flow_id="this-run", created_at=time.time() + 1, host="h.test", port=443, path="/ws",
+                     url="wss://h.test/ws")
+
+    async def idle():
+        return None
+    monkeypatch.setattr(netguard, "guard_loop", lambda loop: None)
+    monkeypatch.setattr(a, "_inject_loop", idle)
+    monkeypatch.setattr(a, "_network_loop", idle)
+
+    async def go():
+        a.running()
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    rows = {r["flow_id"]: dict(r) for r in conn.execute("SELECT * FROM ws_flows")}
+    conn.close()
+    assert rows["old-open"]["state"] == "closed" and rows["old-open"]["close_reason"] == db.WS_STALE_REASON
+    assert rows["old-open"]["closed_at"] >= t0
+    assert rows["old-done"]["close_reason"] == "bye" and rows["old-done"]["closed_at"] == t0 - 30
+    assert rows["this-run"]["state"] == "open"

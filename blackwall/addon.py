@@ -53,6 +53,7 @@ class BlackwallAddon:
         self.live_ws: dict[str, http.HTTPFlow] = {}
         self._running = False
         self._task: asyncio.Task | None = None
+        self._started = time.time()     # WebSocket rows created before this belong to a previous run
         # Intercepted client connections seen so far: client conn id -> "host:port" (for dropping the
         # ones whose host is added to the pass-through list while they are open, see _drop_tunnels)
         self.tunnels: dict[str, str] = {}
@@ -618,6 +619,10 @@ class BlackwallAddon:
     def running(self) -> None:
         netguard.guard_loop(asyncio.get_running_loop())
         if self._task is None:
+            try:
+                db.ws_close_stale(self.conn, before=self._started)
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.warn(f"Blackwall: WebSocket cleanup failed: {exc}")
             self._running = True
             self._task = asyncio.ensure_future(self._inject_loop())
             self._ntask = asyncio.ensure_future(self._network_loop())
