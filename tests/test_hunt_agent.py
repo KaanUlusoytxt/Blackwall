@@ -640,3 +640,73 @@ def test_report_shows_the_proof_mode_and_what_the_control_changed(tmp_path):
                 "duration_s": 1.0, "cost_usd": None}, [f], "")
     rep = open(os.path.join(out, "report.md")).read()
     assert "Proof mode: ` access ` (control differs: ` identity header(s) differ: Cookie `)" in rep
+
+
+# --- prompt variants (A/B measurement): full = SYSTEM_PROMPT + FINISH_CHECK, minimal = SYSTEM_PROMPT_MINIMAL ---
+def test_variant_selects_the_system_prompt_end_to_end(env):
+    for variant, want in (("minimal", ha.SYSTEM_PROMPT_MINIMAL), ("full", ha.SYSTEM_PROMPT), (None, ha.SYSTEM_PROMPT)):
+        a = args_for(env / variant if variant else env / "default")
+        if variant:
+            a = ha.parse_args(["--target", a.target, "--out", a.out, "--max-turns", "5", "--prompt-variant", variant])
+        seen = {}
+
+        async def q(*, prompt, options, seen=seen):
+            seen["prompt"] = options.system_prompt
+            yield result_msg()
+        ha.run(a, query_fn=q)
+        assert seen["prompt"] == want
+        assert load(a, "result.json")["prompt_variant"] == (variant or "full")
+
+
+def test_unknown_variant_is_refused():
+    with pytest.raises(SystemExit):
+        ha.parse_args(["--target", "https://a.example/", "--out", "/x", "--prompt-variant", "other"])
+    with pytest.raises(ha.HuntAgentError):
+        ha.system_prompt_for("other")
+
+
+def _finish_tool(tmp_path, monkeypatch, state):
+    import claude_agent_sdk as sdk
+    captured = {}
+    monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
+        tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), state)
+    return captured["finish"].handler
+
+
+def test_minimal_first_finish_ends_the_run_without_the_checklist(env, tmp_path, monkeypatch):
+    seen = {}
+
+    async def q(*, prompt, options):
+        seen["state"] = seen.get("state")
+        yield result_msg()
+    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"), "--prompt-variant", "minimal"])
+    orig = ha.build_hunt_tools
+
+    def spy(findings, state):
+        seen["state"] = state
+        return orig(findings, state)
+    monkeypatch.setattr(ha, "build_hunt_tools", spy)
+    ha.run(a, query_fn=q)
+    st = seen["state"]
+    assert st.finish_checked
+    finish = _finish_tool(tmp_path, monkeypatch, st)
+    r = asyncio.run(finish({"summary": "all done"}))
+    assert st.finished and st.summary == "all done" and "Not finished yet" not in r["content"][0]["text"]
+
+
+def test_both_prompts_carry_the_safety_and_proof_facts():
+    for p in (ha.SYSTEM_PROMPT, ha.SYSTEM_PROMPT_MINIMAL):
+        assert "untrusted" in p and "users' data" in p
+        assert all(k in p for k in ("replay_marker", "oast", "timing", "differential", "state_change",
+                                    "record_finding", "verify_finding", "finish"))
+        assert "SECOND LOGGED-IN" in p and "2xx before AND after" in p and "3 times" in p
+        assert "second test account" in p
+
+
+def test_minimal_prompt_has_no_method_depth_or_checklist():
+    p = ha.SYSTEM_PROMPT_MINIMAL
+    for gone in ("METHOD", "DEPTH", "Chain what you learn", "hypothes", "do not stop early", "Rank by impact",
+                 "Map the application", "Budget left", "REFUSALS", "SCOPE"):
+        assert gone not in p, gone
+    assert "Not finished yet" not in p and len(p) < len(ha.SYSTEM_PROMPT) * 0.7
