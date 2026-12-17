@@ -329,6 +329,31 @@ UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work di
 review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
 trusted as written; names there still go through the internal-address guard).
 
+### Hunt
+
+`blackwall hunt URL` lets a model agent test **one** in-scope target unattended, inside the cage:
+
+```bash
+export ANTHROPIC_API_KEY=...                 # your own API key; a subscription login is never used
+blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
+              [--max-minutes 60] [--out DIR] [--engine URL] [--proxy-port N] [--db PATH]
+```
+
+- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, no `ANTHROPIC_API_KEY` is
+  set, or the target's host is not already in the engine's strict scope. Hunt never widens scope.
+- The agent runs in `blackwall cage` with the run directory (default `./hunts/<time>-<host>/`, mode 0700) as its
+  only writable place and only `ANTHROPIC_API_KEY` passed in. Its only network is the agent proxy plus the
+  model API tunnel.
+- The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
+  `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
+  unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",
+  "max_concurrent_jobs"}}` (human only; `blackwall cage` takes `--max-requests`, `--max-minutes`, `--max-jobs`, `--label`).
+  The token is revoked at exit, also on Ctrl+C.
+- Output in the run directory: `run.json` (target, model, limits, versions, stop reason, engine request count, usage,
+  cost, duration), `findings.json`, `report.md`, `transcript.jsonl`. **Findings are candidates**, not proof: check
+  each one (its flow ids are the evidence) before you believe or report it.
+- Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
+
 ## Dependencies
 
 All declared in `pyproject.toml`. Blackwall itself is MIT-licensed; the libraries it builds on keep their own licenses:
