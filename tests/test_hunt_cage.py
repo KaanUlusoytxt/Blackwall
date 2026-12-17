@@ -80,7 +80,11 @@ def test_hunt_runs_a_stub_agent_in_the_cage(env, tmp_path, monkeypatch):
     assert seen["key"] == "sk-test" and seen["gh"] is None            # allow-list env: only the API key
     assert seen["tel"] == "1"
     if hidden_home:
-        assert seen["repo_listing"] == ["blackwall", "mcp_server.py"]                   # H1: not the checkout (data dir) as a whole
+        # H1: not the checkout (data dir) as a whole. A venv inside the checkout is bound read-only for the
+        # interpreter (local dev setup; CI and worktrees have none there), so it may show up too.
+        venv_inside = Path(sys.prefix).resolve().parent == Path(hunt.__file__).resolve().parent.parent
+        expected = ["blackwall", "mcp_server.py"] + ([Path(sys.prefix).name] if venv_inside else [])
+        assert sorted(seen["repo_listing"]) == sorted(expected)
         assert not seen["has_git"] and seen["has_data"] == []
     # B1: whatever the agent writes next to its work dir lands in the cage's private tmpfs, never in <run>/
     assert json.loads((out / "run.json").read_text())["target"].startswith("http")
