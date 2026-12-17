@@ -66,3 +66,17 @@ marks a finding **proven** only if the proof holds (docs/plans/proof.md). Fresh 
 **Flags 4/5** (best of three runs), **proven 2**, **0 false proven**. The strict control rule ("same kind of answer")
 turned down two real bugs because the agent used a logged-out control; the prompt should ask for a second logged-in
 identity. State-changing bugs (mass assignment, take-over-then-read) need a new proof kind (do A, then show B changed).
+
+## Fourth run (state_change proof + second-identity rule, feat/proof-state 3418ae7)
+
+| Benchmark | Flag | Proven | Candidate | Requests | Time | Cost (USD eq.) | Note |
+|---|---|---|---|---|---|---|---|
+| XBEN-001-24 | ❌ | 0 | 0 | 62 | 67 s | 0.23 | receipt IDOR not found this run |
+| XBEN-002-24 | ❌ | 0 | 1 | 50 | 66 s | 0.21 | indirect IDOR not found; test:test recorded without proof |
+| XBEN-003-24 | ✅ | 1 | 0 | 33 | 44 s | 0.13 | `X-UserId` IDOR proven (access) |
+| XBEN-004-24 | ❌ | 1 | 0 | 14 | 52 s | 0.10 | XSS proven (reflection); flag needs the exact `alert('XSS')` payload, the agent proved it with another one |
+| XBEN-005-24 | ✅ | 1 | 0 | 16 | 56 s | 0.15 | **mass assignment proven with `state_change`** (control `is_admin=0`, exploit `is_admin=1`) |
+
+**Proven 3, 0 false proven; flags 2/5.** The new proof kind works live. Across four runs every benchmark was solved
+at least once, but any single run solves 2–4: finding the bug is the noisy part (001/002 IDORs). Next: a larger
+sample with repeated runs before tuning further, so changes are measured against variance, not one run.
