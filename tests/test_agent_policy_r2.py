@@ -517,8 +517,9 @@ def test_h2_other_modes_and_other_listeners_are_untouched(agent_listener):
 def test_h2_the_ui_and_readme_say_what_the_limits_cover():
     from pathlib import Path
     root = Path(__file__).resolve().parent.parent
-    html = (root / "blackwall/web/static/index.html").read_text()
-    assert "MCP tool calls" in html.split('id="ag-scope-note"', 1)[1][:700] and "not</b> counted" in html
+    i18n = (root / "blackwall/web/static/i18n.js").read_text()
+    note = i18n.split("\n  en: {", 1)[1].split('"ag.scopeNote": ', 1)[1].split("\n", 1)[0]
+    assert "MCP tool calls" in note and "not</b> counted" in note
     readme = (root / "README.md").read_text()
     agent = readme.split("### Agent policy", 1)[1].split("### HTTPS capture", 1)[0]
     assert "limits apply to MCP tool calls only" in agent and "unsafe_methods = deny" in agent
