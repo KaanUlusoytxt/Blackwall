@@ -4,6 +4,9 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- `blackwall hunt URL`: an unattended model agent (Claude Agent SDK) tests ONE in-scope host inside `blackwall cage`, with an explicit Blackwall MCP tool list (no browser tools), a per-run token whose budget can only tighten the policy, and a run directory (`~/blackwall-hunts/…`: run.json kept outside the agent's writable `work/`, findings as candidates, redacted transcript, report). Needs your own `ANTHROPIC_API_KEY`. Reviewed in two independent rounds.
+- Agent tokens: `POST /api/agent/tokens` accepts a `budget` that can only tighten the global policy; `blackwall cage` gets `--label --max-requests --max-minutes --max-jobs`.
+- `blackwall cage`: works with Docker running (locked host mounts the caller cannot reach are skipped; anything else still fails closed); data/config/CA dirs outside $HOME are covered with tmpfs; `--ro` of a protected dir is refused.
 - MCP: refusals (out of scope, pending approval, budget reached, bad argument, engine unreachable) now reach the agent with their reason; the MCP SDK 2.x showed only "Error executing tool <name>". Real crashes stay masked.
 - `blackwall cage`: a source checkout's `mcp_server.py` is bound read-only (the file only), so the caged agent's Blackwall MCP server starts. Verified live: Claude Code in the cage called `get_agent_status` with the cage's own token; an out-of-scope `send_request` was refused.
 
