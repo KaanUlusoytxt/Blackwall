@@ -133,10 +133,18 @@ def published_ports(text: str) -> list[int]:
     return [p for p in dict.fromkeys(ports) if p > 0]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # noqa: ANN002, ANN003
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
 def http_status_once(url: str) -> int | None:
     """HTTP status of one request (any status counts); None when nothing HTTP answers (closed, or another protocol)."""
     try:
-        with urllib.request.urlopen(url, timeout=5) as r:
+        with _NO_REDIRECT.open(url, timeout=5) as r:     # a redirect is an answer; its target may not resolve here
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
