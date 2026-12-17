@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 from blackwall import agentpolicy
 
 EXIT_CODES = {"done": 0, "error": 1, "budget": 2, "max_turns": 3, "interrupted": 4}
-DEFAULT_MODEL = "claude-sonnet-4-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_MAX_TURNS = 80
 CONFIDENCE = ("low", "medium", "high")
 # Allowed tool names. Everything else is denied (see _guard / _can_use_tool).
