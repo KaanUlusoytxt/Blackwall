@@ -95,8 +95,3 @@ finding stays a candidate with reason "verification needs approval <id>".
 - `run.json`/`result.json`: `findings_proven`, `findings_candidate`.
 - Prompt: proof kinds and how to pick one; chaining rule (every leak — ids, usernames, tokens, hidden fields — is an
   input to the next test; combine findings); FINISH_CHECK asks "is every candidate proven or explained why not?".
-
-## Pieces
-- A (Sonnet): engine — `blackwall/proof.py`, table, routes, agent policy integration, Agent tab list, tests.
-- B (Sonnet, parallel on the contract above): MCP tools, hunt_agent switch, report/result fields, prompt, tests.
-- Review (Opus) before merge; then XBOW 001–005 re-measure with proven counts.
