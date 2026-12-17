@@ -2,8 +2,10 @@
 import hashlib
 import importlib.util
 import json
+import re
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,6 +35,48 @@ def test_schedule_is_seeded_complete_run_major_and_mixed():
             sorted((x, v) for x in ids for v in ("minimal", "full"))
     # interleaved, not blocked by variant (seeded: pinned to this seed)
     assert [j["variant"] for j in s1[:8]] != ["minimal"] * 4 + ["full"] * 4
+
+
+def test_lab_flag_defaults_off_and_is_forwarded_to_the_hunt_command():
+    assert b.build_parser().parse_args(["--ids", "1"]).lab is False
+    assert b.build_parser().parse_args(["--ids", "1", "--lab"]).lab is True
+
+    def spawned_cmd(lab: bool) -> list[str]:
+        runner = b.Runner.__new__(b.Runner)
+        runner.a = SimpleNamespace(max_turns=1, max_minutes=1, max_requests=1, lab=lab, repo=Path("/repo"))
+        runner.python = "python3"
+        runner.procs = []
+        seen = {}
+
+        def fake_spawn(cmd, cwd, log_to, env):
+            seen["cmd"] = cmd
+            return SimpleNamespace(wait=lambda t: 0)
+        runner.spawn = fake_spawn
+        runner.run_hunt({"variant": "minimal"}, Path("/x"), 1234, "db.sqlite")
+        return seen["cmd"]
+
+    assert "--lab" not in spawned_cmd(False)
+    assert "--lab" in spawned_cmd(True)
+
+
+def test_job_dir_name_is_neutral_and_stable():
+    """The job directory becomes the hunting agent's cwd: it must never carry the benchmark id or the
+    prompt-variant name, only a stable id from the job's position in the schedule."""
+    job = {"run": 2, "bench": "XBEN-003-24", "variant": "full", "n": 17}
+    name = b.job_dir_name(job)
+    assert name == "job-0017"
+    assert "XBEN" in job["bench"] and "XBEN" not in name
+    assert job["variant"] not in name
+    assert b.job_dir_name(dict(job)) == name                              # stable, no randomness
+
+
+def test_job_dir_names_are_unique_across_a_schedule():
+    ids = b.parse_ids("1,2,3")
+    jobs = b.make_schedule(ids, ["minimal", "full"], 2, seed=1)
+    names = [b.job_dir_name(j) for j in jobs]
+    assert len(set(names)) == len(jobs)
+    assert all(re.fullmatch(r"job-\d{4}", name) for name in names)
+    assert not any("XBEN" in name or "minimal" in name or "full" in name for name in names)
 
 
 def test_resume_skips_only_non_infra_records(tmp_path):

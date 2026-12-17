@@ -454,10 +454,44 @@ def send_request(
     }
 
 
+MAX_RANGE_VALUES = 2000        # most values one {"range": ...} payload source may produce
+
+
+def _payload_sources(payload_sets: list) -> tuple[list[list[str]], Optional[list[dict]]]:
+    """``payload_sets`` entries are either a list of strings or ``{"range": [start, end, step?]}`` (integers, end
+    inclusive). Returns ``(plain_sets, specs)``: no range -> the lists unchanged and ``None``; any range -> every
+    entry as an engine payload spec (list / numbers) and empty plain sets. The engine's own policy then plans and
+    charges every generated request exactly like list payloads."""
+    if not isinstance(payload_sets, list) or not payload_sets:
+        raise ValueError("payload_sets must be a non-empty list")
+    if not any(isinstance(x, dict) for x in payload_sets):
+        return payload_sets, None
+    specs: list[dict] = []
+    for i, src in enumerate(payload_sets):
+        if isinstance(src, list):
+            specs.append({"type": "list", "items": [str(v) for v in src]})
+            continue
+        r = src.get("range") if isinstance(src, dict) and set(src) == {"range"} else None
+        if not isinstance(r, (list, tuple)) or len(r) not in (2, 3) or not all(
+                isinstance(v, int) and not isinstance(v, bool) for v in r):
+            raise ValueError(f"payload_sets[{i}]: use a list of strings or {{\"range\": [start, end, step?]}} with integers")
+        start, end, step = r[0], r[1], (r[2] if len(r) == 3 else 1)
+        if step == 0:
+            raise ValueError(f"payload_sets[{i}]: range step cannot be 0")
+        n = 0 if (end - start) * step < 0 else abs(end - start) // abs(step) + 1
+        if n == 0:
+            raise ValueError(f"payload_sets[{i}]: range {start}..{end} step {step} is empty (the step has the wrong sign)")
+        if n > MAX_RANGE_VALUES:
+            raise ValueError(f"payload_sets[{i}]: range has {n} values, the limit is {MAX_RANGE_VALUES}; "
+                             "narrow it or sweep in several runs")
+        specs.append({"type": "numbers", "from": start, "to": end, "step": step})
+    return [], specs
+
+
 @mcp.tool()
 def run_intruder(
     request_text: str,
-    payload_sets: list[list[str]],
+    payload_sets: list[Union[list[str], dict]],
     attack: str = "sniper",
     target: Optional[str] = None,
     grep: Optional[list[str]] = None,
@@ -479,7 +513,12 @@ def run_intruder(
 
     Args:
         request_text: raw HTTP request containing §...§ marked positions.
-        payload_sets: payload list per position; for sniper a single list is enough.
+        payload_sets: one payload source per position; for sniper a single one is enough. A source is
+            either a list of strings or a numeric range ``{"range": [start, end, step?]}`` (integers,
+            end inclusive, step default 1, at most 2000 values per range), e.g. ``[{"range": [1, 500]}]``
+            sweeps ids 1..500 and ``{"range": [0, 1000, 10]}`` every tenth. Use a range to sweep a
+            sequential identifier instead of typing a few guesses. Every generated request counts
+            against your budget exactly like a listed payload (a range of 500 costs 500 requests).
         attack: "sniper" | "battering" | "pitchfork" | "cluster".
         target: target "https://host:port" (if omitted, taken from the Host header, scheme https).
         grep: strings to search in the response body; each is flagged present/absent per result.
@@ -500,6 +539,7 @@ def run_intruder(
         host = _host_from_request_text(request_text)
         scheme, port = "https", 0
     _require_allowed(host)
+    plain_sets, specs = _payload_sources(payload_sets)
 
     payload = {
         "request_text": request_text,
@@ -507,7 +547,7 @@ def run_intruder(
         "host": host,
         "port": port,
         "attack": attack,
-        "payload_sets": payload_sets,
+        "payload_sets": plain_sets,
         "concurrency": concurrency,
         "timeout": timeout,
         "verify_tls": verify_tls,
@@ -516,6 +556,8 @@ def run_intruder(
         "grep": grep or [],
         "use_jar": bool(use_jar),
     }
+    if specs is not None:
+        payload["payload_specs"] = specs
     with _client() as c:
         r = c.post("/api/intruder/start", json=payload)
         _raise_for(r)
@@ -894,6 +936,11 @@ def record_finding(
     ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. wait for
     an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
     proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
+    A slow proof (timing) that takes more than ~25 s runs on the engine in the background and returns
+    ``status: "verifying"`` at once: keep testing and poll ``list_findings`` for the result (``proven``,
+    or ``candidate`` with a reason); do not call ``verify_finding`` again meanwhile (it answers "busy").
+    A proof that fails or cannot be made (e.g. only one account exists) does not end the work: keep
+    exploiting the bug and leave it recorded as a candidate with your evidence.
     Replays are stored in History as normal flows and count against your budget. At most 100 findings
     per token.
 
@@ -994,9 +1041,10 @@ def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> di
     ``status`` filters: "proven", "candidate" or "false_positive" (default: all). ``run``: your run id
     (``BLACKWALL_AGENT_RUN``); only needed on a shared token, whose older runs' findings would otherwise
     be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
-    carries ``proof_result.reason`` saying why it is not proven yet. Call this before finishing: each
-    candidate should be proven (fix the proof, then ``verify_finding``) or you should be able to
-    explain why it cannot be.
+    carries ``proof_result.reason`` saying why it is not proven yet; ``proof_result.state == "verifying"``
+    means the engine is still replaying the proof in the background (poll again later). Call this before
+    finishing: each candidate should be proven (fix the proof, then ``verify_finding``) or recorded with
+    your evidence, and each one should have been pushed toward its maximum impact.
     """
     _check_blackwall_running()
     with _client() as c:
@@ -1014,8 +1062,11 @@ def verify_finding(id: int) -> dict:
     approved a pending replay) and return ``{"id", "status", "proof_result"}``.
 
     A finding becomes "proven" only when the engine's replay passes; a failing result returns the
-    reason to act on. The proof is the one stored with the finding; to change it, record the finding
-    again with the corrected ``proof``.
+    reason to act on. ``status: "verifying"`` means a slow (timing) proof runs on the engine in the
+    background: its result will appear in ``list_findings``; keep testing instead of calling this again
+    ("verification busy" means a verification of yours is still running, not that it is stuck). The
+    proof is the one stored with the finding; to change it, record the finding again with the
+    corrected ``proof``.
     """
     _check_blackwall_running()
     with _client() as c:

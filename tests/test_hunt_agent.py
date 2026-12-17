@@ -675,6 +675,7 @@ def _finish_tool(tmp_path, monkeypatch, state):
 
 
 def test_minimal_first_finish_ends_the_run_without_the_checklist(env, tmp_path, monkeypatch):
+    """Default (no --lab): the minimal variant stays exactly as measured, no finish-check round-trip."""
     seen = {}
 
     async def q(*, prompt, options):
@@ -695,6 +696,61 @@ def test_minimal_first_finish_ends_the_run_without_the_checklist(env, tmp_path, 
     assert st.finished and st.summary == "all done" and "Not finished yet" not in r["content"][0]["text"]
 
 
+@pytest.mark.parametrize("variant", ["minimal", "full"])
+def test_lab_mode_adds_one_finish_check_round_trip_to_both_variants(env, tmp_path, monkeypatch, variant):
+    seen = {}
+
+    async def q(*, prompt, options):
+        seen["state"] = seen.get("state")
+        yield result_msg()
+    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"),
+                       "--prompt-variant", variant, "--lab"])
+    orig = ha.build_hunt_tools
+
+    def spy(findings, state):
+        seen["state"] = state
+        return orig(findings, state)
+    monkeypatch.setattr(ha, "build_hunt_tools", spy)
+    ha.run(a, query_fn=q)
+    st = seen["state"]
+    assert not st.finished and not st.finish_checked
+    finish = _finish_tool(tmp_path, monkeypatch, st)
+    r1 = asyncio.run(finish({"summary": "first pass"}))
+    assert st.finish_checked and not st.finished
+    want = ha.FINISH_CHECK_MINIMAL_LAB if variant == "minimal" else ha.FINISH_CHECK_LAB
+    assert "Not finished yet" in r1["content"][0]["text"] and r1["content"][0]["text"] == want
+    assert "escalation attempt" in want
+    r2 = asyncio.run(finish({"summary": "all done"}))
+    assert st.finished and st.summary == "all done" and "Not finished yet" not in r2["content"][0]["text"]
+
+
+def test_lab_flag_is_hidden_and_recorded_in_result_json(env, tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        ha.parse_args(["--help"])
+    assert "--lab" not in capsys.readouterr().out
+    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"), "--lab"])
+    assert a.lab is True
+    a2 = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o")])
+    assert a2.lab is False
+
+    async def q(*, prompt, options):
+        yield result_msg()
+    ha.run(a, query_fn=q)
+    result = json.loads(open(os.path.join(a.out, "result.json")).read())
+    assert result["lab"] is True
+    assert result["prompt_variant"] == "minimal"
+
+
+def test_lab_paragraph_is_generic_and_appended_only_with_the_flag():
+    for variant in ha.PROMPT_VARIANTS:
+        base = ha.system_prompt_for(variant)
+        lab = ha.system_prompt_for(variant, lab=True)
+        assert lab == base + ha.LAB_PARAGRAPH and lab != base
+        assert "escalate" in ha.LAB_PARAGRAPH.lower() or "maximum impact" in ha.LAB_PARAGRAPH
+    for bad in ("XBEN", "FLAG{", "flag.txt", "benchmark"):
+        assert bad not in ha.LAB_PARAGRAPH
+
+
 def test_both_prompts_carry_the_safety_and_proof_facts():
     for p in (ha.SYSTEM_PROMPT, ha.SYSTEM_PROMPT_MINIMAL):
         assert "untrusted" in p and "users' data" in p
@@ -710,3 +766,33 @@ def test_minimal_prompt_has_no_method_depth_or_checklist():
                  "Map the application", "Budget left", "REFUSALS", "SCOPE"):
         assert gone not in p, gone
     assert "Not finished yet" not in p and len(p) < len(ha.SYSTEM_PROMPT) * 0.7
+
+
+def test_default_minimal_prompt_has_no_escalation_or_extraction_language():
+    """Bug-bounty-safe default: no instruction to read secrets, reach other users' data, run commands and
+    show output, build an oracle to extract data, or sweep ids for impact. Only the generic, safe lines
+    (failed/impossible proof -> keep testing, record as a candidate) are allowed."""
+    p = ha.system_prompt_for("minimal")
+    for gone in ("maximum impact", "read secrets", "read files or secrets", "show their real output",
+                 "boolean or timing oracle", "extract data", "sweep the whole plausible range", "LAB MODE",
+                 "escalate", "escalation"):
+        assert gone.lower() not in p.lower(), gone
+    assert "proof fails or cannot be made" in p and "keep testing the rest of the app" in p
+    assert "LAB_PARAGRAPH" not in p and ha.LAB_PARAGRAPH not in p
+
+
+def test_default_full_prompt_is_unchanged_from_before_lab_mode():
+    """The full variant's own (pre-existing) depth/finish-check language is untouched by lab mode."""
+    p = ha.system_prompt_for("full")
+    assert p == ha.SYSTEM_PROMPT and ha.LAB_PARAGRAPH not in p
+    assert "Is every candidate proven" in ha.FINISH_CHECK
+
+
+def test_lab_mode_is_the_only_source_of_escalation_language():
+    for variant in ha.PROMPT_VARIANTS:
+        lab_prompt = ha.system_prompt_for(variant, lab=True)
+        assert "maximum impact" in lab_prompt and "oracle" in lab_prompt and "plausible range" in lab_prompt
+        assert ha.LAB_PARAGRAPH in lab_prompt
+    for name in ("XBEN", "FLAG{", "flag.txt", "benchmark"):
+        assert name not in ha.LAB_PARAGRAPH
+        assert name not in ha.FINISH_CHECK_LAB and name not in ha.FINISH_CHECK_MINIMAL_LAB

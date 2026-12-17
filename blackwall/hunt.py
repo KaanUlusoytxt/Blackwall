@@ -114,17 +114,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
     # measurement only (docs/plans/hunt.md): which system prompt the agent gets; not part of the public surface
     p.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default=DEFAULT_PROMPT_VARIANT, help=argparse.SUPPRESS)
+    # deliberately vulnerable lab/CTF target only: escalates confirmed bugs to maximum impact; not part of
+    # the public surface (bug-bounty programs forbid this by default)
+    p.add_argument("--lab", action="store_true", default=False, help=argparse.SUPPRESS)
     return p
 
 
 def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float = DEFAULT_MAX_USD,
                   max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
-                  prompt_variant: str = DEFAULT_PROMPT_VARIANT) -> list[str]:
+                  prompt_variant: str = DEFAULT_PROMPT_VARIANT, lab: bool = False) -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
     return [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
             "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
-            "--auth", auth, "--prompt-variant", prompt_variant, "--out", str(out)]
+            "--auth", auth, "--prompt-variant", prompt_variant, "--out", str(out)] + (["--lab"] if lab else [])
 
 
 def check_target(url: str, scope: dict) -> str:
@@ -331,7 +334,8 @@ def run_hunt(args: argparse.Namespace) -> int:
     limits = {"max_turns": args.max_turns, "max_requests": args.max_requests, "max_minutes": args.max_minutes,
               "max_usd": args.max_usd}
     run: dict[str, Any] = {
-        "target": args.url, "host": host, "model": args.model, "auth": auth, "prompt_variant": args.prompt_variant, "limits": limits, "work_dir": str(work_dir),
+        "target": args.url, "host": host, "model": args.model, "auth": auth, "prompt_variant": args.prompt_variant,
+        "lab": bool(args.lab), "limits": limits, "work_dir": str(work_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
         "git_commit": _git_commit(), "engine": None, "stop_reason": None,
     }
@@ -351,7 +355,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
         "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth,
-                                    args.prompt_variant)])
+                                    args.prompt_variant, args.lab)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
 

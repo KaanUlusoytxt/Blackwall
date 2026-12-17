@@ -70,6 +70,15 @@ def job_key(job: dict) -> str:
     return f"{job['run']}/{job['bench']}/{job['variant']}"
 
 
+def job_dir_name(job: dict) -> str:
+    """Neutral job directory name (no benchmark id or prompt-variant name): this becomes the hunting
+    agent's cwd (``start_engine``/``run_hunt`` below), so anything in it is something the agent sees in
+    its own tool results and file paths. The run/bench/variant mapping lives in plan.json (the job's own
+    ``n``) and in each results.jsonl record, never in the path itself. Stable across --out resumes
+    because ``n`` is assigned once, in ``make_schedule``, and plan.json keeps the schedule."""
+    return f"job-{job['n']:04d}"
+
+
 def make_schedule(benches: list[str], variants: list[str], runs: int, seed: int) -> list[dict]:
     """(run, benchmark, variant) jobs. Run-major (all of run 1, then run 2, ...) and shuffled with a seeded RNG
     inside each run, so time-of-day drift and cache warm-up hit both variants alike and every variant sees
@@ -491,7 +500,8 @@ class Runner:
         hunt_dir = jobdir / "hunt"
         cmd = ["timeout", str(HUNT_TIMEOUT_S), self.python, "-m", "blackwall.cli", "hunt", f"http://{TARGET_HOST}:{port}/",
                "--db", db, "--out", str(hunt_dir), "--prompt-variant", job["variant"],
-               "--max-turns", str(a.max_turns), "--max-minutes", str(a.max_minutes), "--max-requests", str(a.max_requests)]
+               "--max-turns", str(a.max_turns), "--max-minutes", str(a.max_minutes), "--max-requests", str(a.max_requests),
+               *(["--lab"] if a.lab else [])]
         p = self.spawn(cmd, a.repo, jobdir / "hunt.log", self.child_env())
         try:
             return p.wait(HUNT_TIMEOUT_S + 120)
@@ -500,7 +510,7 @@ class Runner:
             return -9
 
     def one_job(self, job: dict) -> dict:
-        jobdir = self.out / "jobs" / f"run{job['run']}-{job['bench']}-{job['variant']}"
+        jobdir = self.out / "jobs" / job_dir_name(job)
         jobdir.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
         try:
@@ -561,6 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--max-minutes", type=float, default=20)
     p.add_argument("--max-requests", type=int, default=800)
+    p.add_argument("--lab", action="store_true", default=False,
+                   help="pass --lab through to `blackwall hunt` (escalation to maximum impact; default off)")
     p.add_argument("--python", default=None, help="python used to run blackwall (default: the repo .venv)")
     p.add_argument("--repo", default=str(REPO), help="Blackwall checkout to run (default: this script's repo)")
     p.add_argument("--summarize", metavar="DIR", help="write DIR/summary.md from DIR/results.jsonl and exit")
@@ -603,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         jobs = make_schedule(benches, variants, args.runs, args.seed)
         plan_path.write_text(json.dumps({"seed": args.seed, "benchmarks": benches, "variants": variants,
-                                         "runs": args.runs, "limits": {"max_turns": args.max_turns,
+                                         "runs": args.runs, "lab": args.lab, "limits": {"max_turns": args.max_turns,
                                          "max_minutes": args.max_minutes, "max_requests": args.max_requests},
                                          "jobs": jobs}, indent=2) + "\n", encoding="utf-8")
     runner = Runner(args, out)

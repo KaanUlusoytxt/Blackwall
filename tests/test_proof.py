@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from blackwall import agentpolicy, config, db, proof
+from blackwall.web import agent_routes
 
 
 class _H(BaseHTTPRequestHandler):
@@ -342,6 +343,50 @@ def test_timing_failures_name_the_cause(agent_api, scope):
     assert "baseline too slow" in sw["proof_result"]["reason"]
     for bad in (_timing(a, a, z), _timing(a, b, z, d=0.5), _timing(a, b, z, d=9), {**_timing(a, b, z), "double_flow_id": None}):
         assert agent_api.post("/api/agent/findings", json=_finding(scope, [a], bad, path="/nosleep")).status_code == 400
+
+
+# -- background timing verification (slow proofs outlast the MCP client's HTTP timeout) --------------------
+def test_a_timing_verification_that_outlasts_the_request_returns_quickly_then_shows_proven(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    one = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(1)--+")
+    two = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(2)--+")
+    zero = _flow(agent_api, scope, "/t?q=1")
+    t0 = time.monotonic()
+    r = _record(agent_api, scope, [one], _timing(one, two, zero), path="/t", vuln_class="sqli")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0, f"record_finding blocked for {elapsed}s instead of returning at once"
+    assert r["status"] == "verifying" and r["proof_result"]["state"] == "verifying"
+    assert "list_findings" in r["proof_result"]["reason"] and "verify_finding" in r["proof_result"]["reason"]
+    deadline = time.monotonic() + 15
+    status = "candidate"
+    while time.monotonic() < deadline:
+        found = agent_api.get("/api/agent/findings").json()["findings"]
+        f = next(x for x in found if x["id"] == r["id"])
+        status = f["status"]
+        if status != "candidate" or f["proof_result"].get("state") != "verifying":
+            break
+        time.sleep(0.2)
+    assert status == "proven", f"finding never settled past 'verifying': {status}"
+
+
+def test_a_second_verify_while_a_timing_verification_runs_is_informatively_busy(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    one = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(1)--+")
+    two = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(2)--+")
+    zero = _flow(agent_api, scope, "/t?q=1")
+    r = _record(agent_api, scope, [one], _timing(one, two, zero), path="/t", vuln_class="sqli")
+    assert r["proof_result"]["state"] == "verifying"
+    busy = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    reason = busy["proof_result"]["reason"]
+    assert busy["status"] == "candidate"
+    assert reason.startswith("verification busy") and "list_findings" in reason and "keep testing" in reason.lower()
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        f = next(x for x in agent_api.get("/api/agent/findings").json()["findings"] if x["id"] == r["id"])
+        if f["status"] != "candidate" or f["proof_result"].get("state") != "verifying":
+            break
+        time.sleep(0.2)
+    assert f["status"] == "proven"
 
 
 def test_a_slow_endpoint_is_not_a_time_based_bug(agent_api, scope):
@@ -1065,7 +1110,8 @@ def test_a_second_verification_of_a_token_is_busy_not_blocked(agent_api, scope, 
     assert started.wait(10)
     before = _used(agent_api)
     busy = agent_api.post(f"/api/agent/findings/{done['id']}/verify").json()
-    assert busy["status"] == "candidate" and busy["proof_result"]["reason"].startswith("verification busy, retry")
+    assert busy["status"] == "candidate" and busy["proof_result"]["reason"].startswith("verification busy")
+    assert "list_findings" in busy["proof_result"]["reason"] and "keep testing" in busy["proof_result"]["reason"].lower()
     assert _used(agent_api) == before                           # the refusal came before any charge
     gate.set()
     t.join(15)
@@ -1532,7 +1578,8 @@ def test_a_busy_slot_is_a_candidate_and_charges_nothing(agent_api, sscope):
     before = _used(agent_api)
     with proof.slot(OWNER):
         r = _srec(agent_api, sscope, [x], p)
-    assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification busy, retry")
+    assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification busy")
+    assert "list_findings" in r["proof_result"]["reason"] and "keep testing" in r["proof_result"]["reason"].lower()
     assert _used(agent_api) == before
 
 

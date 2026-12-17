@@ -705,3 +705,22 @@ def test_prompt_variant_is_hidden_validated_and_travels_to_the_agent(hunt_env, t
     # and the agent's own parser accepts exactly what the launcher passes
     a = hunt_agent.parse_args(cmd[3:])
     assert a.prompt_variant == "minimal"
+
+
+def test_lab_flag_is_hidden_defaults_off_and_travels_to_the_agent(hunt_env, tmp_path):
+    from blackwall import hunt_agent
+    assert "lab" not in hunt.build_parser().format_help()
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    # default: no --lab anywhere in the forwarded command or in run.json
+    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r1")]) == 0
+    assert "--lab" not in hunt_env["args"].cmd
+    assert hunt_env["run_json_at_start"]["lab"] is False
+    assert json.loads((tmp_path / "r1" / "run.json").read_text())["lab"] is False
+
+    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r2"), "--lab"]) == 0
+    cmd = hunt_env["args"].cmd
+    assert "--lab" in cmd
+    assert hunt_env["run_json_at_start"]["lab"] is True
+    assert json.loads((tmp_path / "r2" / "run.json").read_text())["lab"] is True
+    a = hunt_agent.parse_args(cmd[3:])
+    assert a.lab is True

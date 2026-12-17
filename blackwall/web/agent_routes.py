@@ -7,7 +7,8 @@ the policy, minting tokens and reading the audit log are therefore impossible fo
 from __future__ import annotations
 
 import json
-from typing import Literal, Optional
+import threading
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
@@ -16,6 +17,10 @@ from pydantic import BaseModel, Field
 from blackwall import agentpolicy, config, proof, security
 
 router = APIRouter()
+
+VERIFYING = "verifying"                 # state / status of a proof that still runs on the engine (background)
+BACKGROUND_KINDS = ("timing",)          # proof kinds that sleep through delays: too slow to hold an HTTP request open
+VERIFY_WAIT_S = 25.0                    # how long a request waits for a background proof (HTTP_TIMEOUT of the MCP is 150 s)
 
 
 def _headers(request: Request) -> dict:
@@ -192,7 +197,7 @@ def _verify_counted(f: dict, agent: bool, key: str, label: str) -> dict:
     res = _verify(f, agent, key, label)
     if not f.get("proof"):
         return res
-    return res | {"attempts": prev + (1 if res.get("replay_flow_ids") else 0)}
+    return res | {"attempts": prev + (1 if res.get("replay_flow_ids") or res.get("state") == VERIFYING else 0)}
 
 
 def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
@@ -214,11 +219,62 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
         return _candidate(str(exc))
+    slot_key = agentpolicy.owner_key(key, label) if agent else key
+    what = f"finding #{f['id']} ({p['kind']} proof)"
     try:
-        with proof.slot(agentpolicy.owner_key(key, label) if agent else key):
-            return _charge_and_run(f, agent, key, label, p, ids, rows, pl)
+        release = proof.acquire(slot_key, what)
     except proof.Busy as exc:
-        return _candidate(str(exc))
+        return _candidate(str(exc)) | {"busy": True}      # nothing ran: callers must not persist this over
+                                                           # the finding's real (possibly "verifying") state
+    if not (agent and p["kind"] in BACKGROUND_KINDS):
+        try:
+            return _charge_and_run(f, agent, key, label, p, ids, rows, pl)
+        finally:
+            release()
+    return _run_in_background(f, key, label, p, ids, rows, pl, release)
+
+
+def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict, release) -> dict:
+    """Slow proofs (timing: minutes of sleeping replays) run in a thread that holds the verification slot until it
+    ends. The caller waits at most ``VERIFY_WAIT_S`` (far below the MCP client's HTTP timeout, which would drop the
+    connection and leave the agent with a busy slot it cannot explain): a proof that finishes in time is returned as
+    usual, a longer one returns state ``verifying`` at once and the thread stores the final result, which then shows
+    in list_findings. Nothing is weakened: same charge, same replays, same audit, same slot lifetime."""
+    fid = f["id"]
+    prev = int((f.get("proof_result") or {}).get("attempts") or 0)
+    lock = threading.Lock()
+    done = threading.Event()
+    box: dict[str, Any] = {"res": None, "detached": False}
+
+    def work() -> None:
+        try:
+            res = _charge_and_run(f, True, key, label, p, ids, rows, pl)
+        except Exception as exc:  # noqa: BLE001 - never leave a finding stuck in "verifying"
+            res = _candidate(f"verification failed unexpectedly ({type(exc).__name__}); nothing was concluded")
+        try:
+            with lock:
+                if not box["detached"]:
+                    box["res"] = res
+                    done.set()
+                    return
+            res = res | {"attempts": prev + (1 if res.get("replay_flow_ids") else 0)}
+            proof.update_result(fid, "proven" if res["passed"] else "candidate", res)   # before the slot frees
+        finally:
+            release()
+
+    threading.Thread(target=work, name=f"verify-{fid}", daemon=True).start()
+    done.wait(VERIFY_WAIT_S)
+    with lock:
+        if box["res"] is not None:
+            return box["res"]
+        box["detached"] = True
+        res = {"passed": False, "state": VERIFYING, "replay_flow_ids": [],
+               "reason": (f"verifying: the {p['kind']} proof of finding #{fid} takes a while and runs on the engine in "
+                          "the background. Its result (proven, or candidate with the reason) will appear in "
+                          "list_findings. Keep testing meanwhile; do not call verify_finding or record_finding for "
+                          "it again until then.")}
+        proof.update_result(fid, "candidate", res | {"attempts": prev + 1})
+        return res
 
 
 def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict) -> dict:
@@ -275,6 +331,10 @@ def api_finding_record(body: dict, request: Request):
     f = {**m.model_dump(), "host": host, "proof": p}
     fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"))
     res = _verify_counted(proof.get(fid), agent, key, label)
+    if res.get("state") == VERIFYING:                  # the background thread owns the stored result now
+        return _result(fid, VERIFYING, res)
+    if res.get("busy"):                                 # nothing ran: leave the freshly inserted row as is
+        return _result(fid, "candidate", res)
     status = "proven" if res["passed"] else "candidate"
     proof.update_result(fid, status, res)
     return _result(fid, status, res)
@@ -313,6 +373,10 @@ def api_finding_verify(finding_id: int, request: Request):
     if f["status"] == "false_positive":
         raise HTTPException(409, "Finding is marked false_positive; a human must reopen it first")
     res = _verify_counted(f, agent, key, label if agent else "human")
+    if res.get("state") == VERIFYING:
+        return _result(finding_id, VERIFYING, res)
+    if res.get("busy"):                                 # nothing ran: do not overwrite the finding's real state
+        return _result(finding_id, "candidate", res)
     status = "proven" if res["passed"] else "candidate"
     proof.update_result(finding_id, status, res)
     return _result(finding_id, status, res)
