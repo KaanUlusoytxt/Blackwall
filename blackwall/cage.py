@@ -289,7 +289,22 @@ def build_plan(args: argparse.Namespace) -> dict:
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
         "ro_paths": _tool_paths(args.cmd, ro_extra, home),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
+        "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
     }
+
+
+def _token_budget(args: argparse.Namespace) -> dict:
+    """The per-token budget asked for on the command line (only tightens the engine's global policy)."""
+    out = {}
+    for key, val in (("max_requests", getattr(args, "max_requests", None)),
+                     ("max_duration_s", None if getattr(args, "max_minutes", None) is None
+                      else int(args.max_minutes * 60)),
+                     ("max_concurrent_jobs", getattr(args, "max_jobs", None))):
+        if val is not None:
+            if val < 0:
+                raise CageError(f"{key}: must not be negative")
+            out[key] = int(val)
+    return out
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -461,8 +476,10 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
     from blackwall import security
     engine = f"http://{plan['engine_host']}:{plan['engine_port']}"
     try:
-        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(),
-                           {"label": f"cage-{os.getpid()}"})
+        body: dict = {"label": plan.get("token_label") or f"cage-{os.getpid()}"}
+        if plan.get("token_budget"):
+            body["budget"] = plan["token_budget"]
+        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(), body)
     except (OSError, ValueError) as exc:
         raise CageError(f"could not mint a per-cage agent token on {engine} ({exc})") from exc
     if not res.get("token") or not res.get("id"):
@@ -541,7 +558,9 @@ def reap_stale_sockdirs(tmp: str = "/tmp") -> int:
     return n
 
 
-def launch(args: argparse.Namespace) -> int:
+def launch(args: argparse.Namespace, final_status: dict | None = None) -> int:
+    """Run the cage. ``final_status``, if given, is filled (before the token is revoked) with the engine's
+    view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()
@@ -593,6 +612,11 @@ def launch(args: argparse.Namespace) -> int:
             for s, h in old.items():
                 signal.signal(s, h)
     finally:
+        if final_status is not None and plan.get("minted_token_id"):
+            with contextlib.suppress(OSError, ValueError):
+                final_status.update(_engine_call(
+                    f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
+                    f"/api/agent/status?run={plan['minted_token_id']}", security.read_token_file()))
         revoke_agent_token(plan)
         for s in servers:
             with contextlib.suppress(OSError):
@@ -636,6 +660,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--clean-env", action="store_true",
                    help="allow-list mode with no extra variables (implied by --env-keep). Default: the "
                         "caller's whole environment is passed, minus Blackwall tokens and session sockets")
+    p.add_argument("--label", help="label of the cage's agent token (default cage-<pid>)")
+    p.add_argument("--max-requests", type=int, metavar="N",
+                   help="cap this cage's request budget (can only tighten the engine's global policy; 0 = no extra cap)")
+    p.add_argument("--max-minutes", type=float, metavar="N",
+                   help="cap this cage's wall-clock budget in minutes (only tightens the policy)")
+    p.add_argument("--max-jobs", type=int, metavar="N",
+                   help="cap this cage's concurrent jobs (only tightens the policy)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run")
     return p
 
