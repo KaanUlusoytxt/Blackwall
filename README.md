@@ -323,7 +323,9 @@ internal addresses (see [Agent policy](#agent-policy), internal-address guard) a
 scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
 listed in the scope.
 
-Known limits: files readable by your uid outside `$HOME` (the whole read-only tree) can be read, and
+Blackwall's own data, config, plugin, CA and DB directories (and a checkout holding them) are hidden by an empty tmpfs when
+they lie outside `$HOME` and `/tmp`; only the code, the venv and the MCP shim come back, read-only.
+Known limits: other files readable by your uid outside `$HOME` (the rest of the read-only tree) can be read, and
 UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work dir stay reachable
 (connecting needs no write access); what the command writes in the work dir persists (that is its job:
 review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
@@ -340,11 +342,16 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
               [--proxy-port N] [--db PATH]
 ```
 
-- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, there are no `ANTHROPIC_API_KEY` is set, or the target's host is not already in the
+- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
   engine's strict scope. Hunt never widens scope.
-- **Limited to the target host.** The agent's Blackwall tools are pinned to the exact host of the URL
-  (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's strict scope is
-  still enforced on top. Findings must be on that host.
+- **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
+  `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
+  `run_intruder`, `run_authz`) plus `record_finding` and `finish`. The ones that send requests are pinned to the exact
+  host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
+  strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
+  `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
+  links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
+  `get_history` / `get_flow` can still show the model captured flows of other hosts.
 - Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
   empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
   works in `work/` below it, the cage's only writable place. Its only network is the agent proxy plus the

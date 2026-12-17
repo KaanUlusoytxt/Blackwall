@@ -78,6 +78,14 @@ def _positive_minutes(text: str) -> float:
     return int(n) if n == int(n) else n
 
 
+def _auth_choice(text: str) -> str:
+    """``--auth`` value. The maintainer-only ``subscription`` is accepted here, outside argparse's
+    ``choices``, so it never shows up in an error message or in --help."""
+    if text in AUTH_CHOICES or text == "subscription":
+        return text
+    raise argparse.ArgumentTypeError(f"invalid choice: {text!r} (choose from {', '.join(AUTH_CHOICES)})")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="blackwall hunt",
@@ -92,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-minutes", type=_positive_minutes, default=DEFAULT_MAX_MINUTES, metavar="N",
                    help=f"wall-clock budget in minutes (default {DEFAULT_MAX_MINUTES}; never above the policy's); "
                         "also the agent's own timeout")
-    p.add_argument("--auth", choices=AUTH_CHOICES + ("subscription",), default="auto", metavar="{auto,api-key}",
+    p.add_argument("--auth", type=_auth_choice, default="auto", metavar="{auto,api-key}",
                    help="model credentials (default auto): your own ANTHROPIC_API_KEY")
     p.add_argument("--max-usd", type=_positive_float, default=DEFAULT_MAX_USD, metavar="USD",
                    help=f"model cost ceiling passed to the agent SDK (default {DEFAULT_MAX_USD})")
@@ -188,6 +196,8 @@ def make_run_dir(out: str | None, host: str) -> Path:
         d = Path(os.path.abspath(Path(out).expanduser()))
         if d.is_symlink():
             raise cage.CageError(f"--out {d} is a symlink; give a real directory")
+        if d.exists() and d.is_dir() and d.stat().st_uid != os.getuid():
+            raise cage.CageError(f"--out {d} belongs to another user; give a directory you own")
         if d.exists() and (not d.is_dir() or any(d.iterdir())):
             raise cage.CageError(f"--out {d} exists and is not an empty directory: a hunt needs a fresh run "
                                  "directory (an older result.json could be mistaken for this run's)")
@@ -197,11 +207,14 @@ def make_run_dir(out: str | None, host: str) -> Path:
         root = Path.home() / "blackwall-hunts"
         d = root / f"{stamp}-{safe}-{secrets.token_hex(3)}"
     cage.refuse_protected_path(d)
-    if not out:
-        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    d.chmod(0o700)
-    (d / "work").mkdir(mode=0o700)
+    try:
+        if not out:
+            d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        d.chmod(0o700)
+        (d / "work").mkdir(mode=0o700)
+    except OSError as exc:
+        raise cage.CageError(f"cannot prepare the run directory {d}: {exc.strerror or exc}") from exc
     return d.resolve()
 
 
@@ -329,6 +342,7 @@ def run_hunt(args: argparse.Namespace) -> int:
           else ["--env-keep", "CLAUDE_CODE_OAUTH_TOKEN"] if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
           else ["--home-from", str(Path.home()), "--home-keep", CREDENTIALS_REL]),
         *(a for k in CLI_ENV for a in ("--env-keep", k)),
+        *(["--env-keep", DEV_SUBSCRIPTION_ENV] if auth == "subscription" else []),
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
         "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth)])

@@ -53,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -290,7 +291,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "token_path": str(token_path.resolve()) if token_path.exists() else str(token_path),
         "agent_token": str(agent_token.resolve()) if agent_token.is_file() and not args.share_token else "",
         "share_token": bool(args.share_token),
-        "hide_files": hide,
+        "hide_files": hide, "cover_dirs": _cover_dirs(sens, home),
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
         "ro_paths": _tool_paths(args.cmd, ro_extra, home),
@@ -312,12 +313,43 @@ def _sensitive_dirs(ca: Path | None = None) -> list[Path]:
     return out
 
 
+_SYSTEM_DIRS = {"/usr", "/etc", "/var", "/opt", "/srv", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot",
+                "/sys", "/proc", "/dev", "/run", "/root", "/home", "/mnt", "/media", "/tmp", "/var/tmp"}
+_SYSTEM_TREES = ("/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/boot", "/sys", "/proc", "/dev")
+_SCRATCH_DIRS = ("/tmp", "/var/tmp", "/dev/shm", "/run")
+
+
+def _cover_dirs(sensitive: list[str], home: Path) -> list[str]:
+    """Sensitive directories the cage must HIDE with a tmpfs: those outside $HOME and the scratch mounts
+    (those two are already replaced by a tmpfs). Without this the rest of / is visible read-only: a data
+    dir at /srv/bw or a checkout in /opt included. What the command needs from inside them (code, venv,
+    the MCP shim) is rebound read-only from ``ro_paths``. Nested ones are covered by their ancestor.
+    Root-managed trees (/usr, /etc ...) are left alone: hiding them would break the command."""
+    h = str(home)
+    out: list[str] = []
+    for d in sorted(sensitive, key=len):
+        if (h != "/nonexistent-home" and _within(d, h)) or any(_within(d, t) for t in _SCRATCH_DIRS):
+            continue
+        if d in _SYSTEM_DIRS:
+            raise CageError(f"{d} is a system directory but holds Blackwall's data, config, plugins, CA or "
+                            "database. The cage cannot hide it without breaking the system; point "
+                            "BLACKWALL_DB / the config at a dedicated directory.")
+        if any(_within(d, t) for t in _SYSTEM_TREES):
+            continue
+        if not any(_within(d, o) for o in out):
+            out.append(d)
+    return out
+
+
 def refuse_protected_path(path: str | Path) -> None:
     """CageError when ``path`` (which need not exist yet) is, contains or lies inside one of the protected
     directories. Lets a launcher refuse before it creates a run directory the cage would reject anyway."""
     from blackwall import paths
     p = os.path.realpath(os.fspath(path))
-    for d in _resolved_dirs(*_sensitive_dirs(), paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix)):
+    ca_dir = None
+    with contextlib.suppress(CageError):
+        ca_dir = find_ca_cert()
+    for d in _resolved_dirs(*_sensitive_dirs(ca_dir), paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix)):
         if _within(d, p) or _within(p, d):
             raise CageError(f"{p} is, contains or lies inside {d} (Blackwall's data, config, plugin, CA or DB "
                             "directory, its code or the Python install): the cage would refuse it. "
@@ -603,6 +635,26 @@ def _child_pids(pid: int) -> list[int]:
     return out
 
 
+@contextlib.contextmanager
+def _deferred_interrupts():
+    """Hold INT/TERM/HUP back while the body runs: a handler that only notes the signal (a thread-level
+    ``pthread_sigmask`` does not help: the kernel hands the signal to ANY thread that does not block it, and
+    Python still runs the handler in the main one). After the body the old handlers are back and the first
+    held signal is delivered again."""
+    got: list[int] = []
+    old: dict = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(OSError, ValueError):      # (ValueError: not the main thread)
+            old[sig] = signal.signal(sig, lambda signum, frame: got.append(signum))
+    try:
+        yield got
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+        if got:
+            os.kill(os.getpid(), got[0])
+
+
 def launch(args: argparse.Namespace, final_status: dict | None = None, signalled: list | None = None) -> int:
     """Run the cage. ``final_status``, if given, is filled (before the token is revoked) with the engine's
     view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt.
@@ -626,7 +678,11 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
         bundle = os.path.join(sockdir, "ca-bundle.pem")
         Path(bundle).write_text(_system_ca_bundle() + "\n" + Path(plan["ca"]).read_text())
         plan["agent_token"] = stage_agent_token(plan, sockdir)
-        spec = dict(plan, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
+        # The list of mounts the caller cannot reach can be long (a k8s node): it goes in a file, not into
+        # the one env string (E2BIG at 128 KiB).
+        unreach_file = os.path.join(sockdir, "unreachable-mounts.json")
+        Path(unreach_file).write_text(json.dumps(plan["unreachable_mounts"]))
+        spec = dict(plan, unreachable_mounts=[], unreachable_file=unreach_file, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
                     env=child_env(plan, sockdir, bundle), cmd=list(args.cmd),
                     uid=os.getuid(), gid=os.getgid(), cwd=plan["workdir"])
         root = str(Path(__file__).resolve().parent.parent)
@@ -667,12 +723,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
                 signal.signal(s, h)
     finally:
         # A second Ctrl+C / TERM must not skip the revoke or leave the token-bearing sockdir behind:
-        # block the signals while cleaning up (they are delivered afterwards) and nest the steps.
-        blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-        old_mask = None
-        with contextlib.suppress(AttributeError, OSError, ValueError):
-            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
-        try:
+        # hold the signals back while cleaning up and nest the steps.
+        with _deferred_interrupts():
             try:
                 if final_status is not None and plan.get("minted_token_id"):
                     with contextlib.suppress(OSError, ValueError):
@@ -687,9 +739,6 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
                         with contextlib.suppress(OSError):
                             s.close()
                     shutil.rmtree(sockdir, ignore_errors=True)
-        finally:
-            if old_mask is not None:
-                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -847,7 +896,9 @@ def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str]
         except OSError as exc:
             if exc.errno in (errno.EPERM, errno.EACCES) and mp in unreachable:
                 continue                # a locked host mount the caller cannot reach anyway (Docker overlays)
-            raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}") from exc
+            hint = (" (a mount added after the cage was planned? start it again)"
+                    if exc.errno in (errno.EPERM, errno.EACCES) else "")
+            raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}{hint}") from exc
 
 
 def _copy_home(src: str, dst: str, names: list[str]) -> None:
@@ -949,6 +1000,10 @@ def _build_filesystem(spec: dict) -> None:
     for target, opts in sorted(scratch, key=lambda t: len(t[0])):
         if os.path.isdir(target):
             _mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, opts)
+    # Sensitive dirs outside $HOME and /tmp (data dir, config, plugins, CA, DB, a checkout in /opt ...):
+    # hidden by an empty tmpfs; what the command needs from them comes back in step 3 (ro_paths).
+    for c in sorted((c for c in spec.get("cover_dirs") or [] if os.path.isdir(c)), key=len):
+        _mount("tmpfs", c, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755,size=1m")
     os.makedirs(home_mount, exist_ok=True)
     if home_mount != "/tmp/home":
         _mount("tmpfs", home_mount, "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=512m")
@@ -1024,6 +1079,9 @@ def _new_session_keyring() -> None:
 def inner_main() -> int:
     spec = json.loads(os.environ.pop(SPEC_ENV))
     try:
+        if spec.get("unreachable_file"):
+            with open(spec["unreachable_file"], encoding="utf-8") as fh:
+                spec["unreachable_mounts"] = list(json.load(fh))
         _loopback_up()
         _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).
@@ -1049,7 +1107,14 @@ def inner_main() -> int:
         print(f"blackwall cage: cannot run {spec['cmd'][0]!r}: {exc}", file=sys.stderr)
         return 127
 
+    last: dict[int, float] = {}
+
     def forward(signum, frame):   # noqa: ANN001
+        # The launcher and the terminal can both deliver one Ctrl+C: pass on the same signal once a second
+        now = time.monotonic()
+        if now - last.get(signum, -10.0) < 1.0:
+            return
+        last[signum] = now
         with contextlib.suppress(OSError):
             child.send_signal(signum)
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

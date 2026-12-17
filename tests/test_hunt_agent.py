@@ -87,7 +87,7 @@ def test_options_enforce_allowlist(env):
     st = ha.RunState()
     o = ha.build_options(a, ha.Findings(a.out, a.target, ha.Redactor()), st, env={"BLACKWALL_URL": "http://127.0.0.1:1"})
     assert o.tools == [] and o.setting_sources == [] and o.cwd == a.out
-    assert o.allowed_tools == ["mcp__blackwall__*", "mcp__hunt__*"]
+    assert o.allowed_tools == list(ha.ALLOWED_TOOLS) and not any("*" in t or "browser" in t for t in o.allowed_tools)
     for t in ("Bash", "Write", "Edit", "Read", "WebFetch", "WebSearch", "Task"):
         assert t in o.disallowed_tools
     bw = o.mcp_servers["blackwall"]
@@ -342,3 +342,102 @@ def test_M5_token_fields_passwords_and_jwts():
 def test_M5_set_cookie_value_stops_at_the_line_end():
     out = R.text("HTTP/1.1 200\nSet-Cookie: a=1; HttpOnly\nContent-Type: text/html\n\n<html>evidence</html>")
     assert "a=1" not in out and "Content-Type: text/html" in out and "evidence" in out
+
+
+# -- second review round (M-2, L-3, L-4, L-5) -------------------------------------------------------
+def _mcp_tool_names() -> set[str]:
+    import ast
+    from blackwall import paths
+    tree = ast.parse((paths.PACKAGE_DIR / "mcp_server.py").read_text())
+    out = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.FunctionDef) and any(
+                isinstance(d, ast.Call) and getattr(d.func, "attr", "") == "tool" for d in n.decorator_list):
+            out.add(n.name)
+    return out
+
+
+def test_M2_allow_list_is_explicit_and_has_no_browser_tool():
+    assert not any("*" in t for t in ha.ALLOWED_TOOLS)
+    assert not any("browser" in t for t in ha.ALLOWED_TOOLS)
+    assert "mcp__blackwall__send_request" in ha.ALLOWED_TOOLS and "mcp__hunt__finish" in ha.ALLOWED_TOOLS
+    # every tool of the MCP server is decided on purpose: kept or dropped, never forgotten
+    tools = _mcp_tool_names()
+    assert tools == set(ha.HUNT_BLACKWALL_TOOLS) | set(ha.HUNT_DROPPED_BLACKWALL_TOOLS)
+    assert not set(ha.HUNT_BLACKWALL_TOOLS) & set(ha.HUNT_DROPPED_BLACKWALL_TOOLS)
+    assert ha.tool_allowed("mcp__blackwall__send_request") and not ha.tool_allowed("mcp__blackwall__browser_eval")
+    assert not ha.tool_allowed("mcp__blackwall__brand_new_tool")
+
+
+def test_M2_browser_tools_are_denied_by_hook_and_permission_callback():
+    async def go():
+        for t in ("browser_eval", "browser_click", "browser_open", "browser_nav", "probe_hosts", "find_subdomains"):
+            name = f"mcp__blackwall__{t}"
+            assert (await ha._guard({"tool_name": name}, "id", None))["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert (await ha._can_use_tool(name, {}, None)).behavior == "deny"
+    asyncio.run(go())
+
+
+def test_L3_generic_secret_headers_and_query_params():
+    out = R.text("GET /a?PHPSESSID=LEAKQ1&x=1&sid=LEAKQ2&code=LEAKQ3&page=2 HTTP/1.1\n"
+                 "X-Session-Token: LEAKH1\nApi-Key: LEAKH2\nX-My-Auth: LEAKH3\nAccept: text/html\n")
+    for leak in ("LEAKQ1", "LEAKQ2", "LEAKQ3", "LEAKH1", "LEAKH2", "LEAKH3"):
+        assert leak not in out, leak
+    assert "x=1" in out and "page=2" in out and "Accept: text/html" in out
+    assert "Monkey: banana" in R.text("Monkey: banana") and "author: me" in R.text("author: me")
+
+
+def test_L3_case_insensitive_name_value_objects_and_generic_keys():
+    out = json.dumps(R.obj({"cookies": [{"Name": "Cookie", "Value": "LEAKN1"}, {"NAME": "x-session-token", "VALUE": "LEAKN2"},
+                                        {"name": "theme", "value": "dark"}],
+                            "sessionKey": "LEAKN3", "X-Api-Key": "LEAKN4"}))
+    for leak in ("LEAKN1", "LEAKN2", "LEAKN3", "LEAKN4"):
+        assert leak not in out, leak
+    assert "dark" in out
+
+
+def test_L3_double_escaped_values():
+    out = R.text('{"log": "{\\"access_token\\": \\"ab\\\\\\\\/LEAKE1\\", \\"ok\\": 1}"}')
+    assert "LEAKE1" not in out and '\\"ok\\": 1' in out
+    out = R.text('prefix \\"access_token\\": \\"ab\\\\\\\\/LEAKE2\\" tail')
+    assert "LEAKE2" not in out and "tail" in out
+
+
+def test_L3_keeps_flags_and_alg_none_jwts_as_evidence():
+    none_jwt = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJ1c2VyIjoiYWRtaW4ifQ."
+    out = R.text(json.dumps({"secret": "FLAG{abc123}", "password": "LEAKF1", "note": f"token {none_jwt} accepted"}))
+    assert "FLAG{abc123}" in out and none_jwt in out and "LEAKF1" not in out
+    assert R.obj({"secret": "FLAG{abc123}"}) == {"secret": "FLAG{abc123}"}
+    signed = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    assert "SflKxwRJ" not in R.text(signed) and "eyJzdWIi" not in R.text(signed)
+
+
+def test_L4_a_second_sigint_while_writing_the_result_is_ignored(env, monkeypatch):
+    a = args_for(env)
+    real = ha._report
+    hits = []
+
+    def report_with_signals(*x, **kw):
+        os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getpid(), signal.SIGTERM)
+        hits.append(1)
+        return real(*x, **kw)
+    monkeypatch.setattr(ha, "_report", report_with_signals)
+    before = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+    rc = ha.run(a, stream(result_msg()))
+    assert hits and rc in ha.EXIT_CODES.values()
+    assert os.path.exists(os.path.join(a.out, "result.json")) and os.path.exists(os.path.join(a.out, "report.md"))
+    assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == before     # handlers restored
+
+
+def test_L5_subscription_is_hidden_and_needs_the_dev_switch(monkeypatch, capsys):
+    monkeypatch.delenv(ha.DEV_SUBSCRIPTION_ENV, raising=False)
+    for argv in (["--auth", "subscription"], ["--auth", "zz"]):
+        with pytest.raises(SystemExit):
+            ha.parse_args(["--target", "https://a.example/", "--out", "/x", *argv])
+        assert "subscription" not in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        ha.parse_args(["--help"])
+    assert "subscription" not in capsys.readouterr().out
+    monkeypatch.setenv(ha.DEV_SUBSCRIPTION_ENV, "1")
+    assert ha.parse_args(["--target", "https://a.example/", "--out", "/x", "--auth", "subscription"]).auth == "subscription"

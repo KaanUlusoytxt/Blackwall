@@ -628,3 +628,51 @@ def test_cli_dispatches_hunt(monkeypatch):
     monkeypatch.setattr(hunt, "main", lambda argv: seen.append(argv) or 5)
     assert cli.main(["hunt", "https://target.test/", "--model", "x"]) == 5
     assert seen == [["https://target.test/", "--model", "x"]]
+
+
+# -- second review round (L-5, L-6) -----------------------------------------------------------------
+def test_L5_hidden_auth_value_never_appears_in_error_text(capsys):
+    with pytest.raises(SystemExit):
+        hunt.build_parser().parse_args(["https://t.test/", "--auth", "zz"])
+    err = capsys.readouterr().err
+    assert "invalid choice" in err and "subscription" not in err
+    assert hunt.build_parser().parse_args(["https://t.test/", "--auth", "subscription"]).auth == "subscription"
+
+
+def test_L6_out_dir_of_another_user_is_a_clean_refusal(tmp_path, monkeypatch):
+    d = tmp_path / "theirs"
+    d.mkdir()
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(d).st_uid + 1)
+    with pytest.raises(cage.CageError, match="another user"):
+        hunt.make_run_dir(str(d), "t.test")
+
+
+def test_L6_mkdir_failure_is_a_cage_error_not_a_traceback(tmp_path):
+    ro = tmp_path / "ro"
+    ro.mkdir()
+    ro.chmod(0o500)
+    try:
+        if os.access(ro, os.W_OK):
+            pytest.skip("running with privileges that ignore permissions")
+        with pytest.raises(cage.CageError, match="cannot prepare"):
+            hunt.make_run_dir(str(ro / "run"), "t.test")
+    finally:
+        ro.chmod(0o700)
+
+
+def test_L6_refuse_protected_path_also_checks_the_ca_dir(tmp_path, monkeypatch):
+    ca_dir = tmp_path / "ca"
+    ca_dir.mkdir()
+    ca = ca_dir / "mitmproxy-ca-cert.pem"
+    ca.write_text("x")
+    monkeypatch.setattr(cage, "find_ca_cert", lambda: ca)
+    with pytest.raises(cage.CageError, match="CA"):
+        cage.refuse_protected_path(ca_dir / "run")
+    cage.refuse_protected_path(tmp_path / "elsewhere" / "run")
+
+
+def test_L6_readme_sentence_is_fixed():
+    readme = (__import__("blackwall").paths.SOURCE_ROOT / "README.md").read_text()
+    assert "there are no `ANTHROPIC_API_KEY` is set" not in readme
+    assert "browser" in readme.lower().split("### hunt", 1)[1].split("###", 1)[0]
+
