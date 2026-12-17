@@ -163,7 +163,7 @@ def hunt_env(tmp_path, monkeypatch):
 
 def _result(rd, **kw):
     d = {"stop_reason": "done", "turns": 12, "usage": {"input_tokens": 5}, "cost_usd": 0.42, "duration_s": 61.5,
-         "findings": 3, "error": None} | kw
+         "findings": 3, "findings_proven": 2, "findings_candidate": 1, "error": None} | kw
     open(os.path.join(rd, "result.json"), "w").write(json.dumps(d))
 
 
@@ -315,7 +315,8 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
                      "--auth", "api-key", "--out", str(out.resolve() / "work")]
     final = json.loads((out / "run.json").read_text())
     assert final["stop_reason"] == "done" and final["exit_code"] == 0 and final["finished_at"]
-    assert final["findings"] == 3 and final["turns"] == 12 and final["cost_usd"] == 0.42
+    assert final["findings"] == 3 and final["findings_proven"] == 2 and final["findings_candidate"] == 1
+    assert final["turns"] == 12 and final["cost_usd"] == 0.42
     assert final["engine"]["requests_used"] == 7 and final["target"] == "https://target.test/app"
 
 
@@ -350,7 +351,7 @@ def test_hunt_missing_result_is_an_error(hunt_env, tmp_path, capsys):
 def test_hunt_does_not_trust_result_json(hunt_env, tmp_path):
     def hook(rd):
         open(os.path.join(rd, "result.json"), "w").write(json.dumps(
-            {"stop_reason": "pwned", "turns": "many", "findings": True, "cost_usd": "free", "usage": 3,
+            {"stop_reason": "pwned", "turns": "many", "findings": True, "findings_proven": "2", "findings_candidate": True, "cost_usd": "free", "usage": 3,
              "target": "http://evil/", "exit_code": 0, "limits": {}}))
         open(os.path.join(rd, "run.json"), "w").write("{}")       # the agent can write the directory
         return 1
@@ -358,7 +359,8 @@ def test_hunt_does_not_trust_result_json(hunt_env, tmp_path):
     hunt.main(["https://target.test/", "--out", str(tmp_path / "r")])
     run = json.loads((tmp_path / "r" / "run.json").read_text())
     assert run["stop_reason"] == "error" and run["target"] == "https://target.test/"
-    assert run["turns"] is None and run["findings"] is None and run["cost_usd"] is None and run["usage"] == {}
+    assert run["turns"] is None and run["findings"] is None and run["findings_proven"] is None and run["findings_candidate"] is None \
+        and run["cost_usd"] is None and run["usage"] == {}
     assert "evil" not in json.dumps(run)
     hook2 = lambda rd: (open(os.path.join(rd, "result.json"), "w").write("not json"), 1)[1]   # noqa: E731
     hunt_env["hook"] = hook2
@@ -676,3 +678,12 @@ def test_L6_readme_sentence_is_fixed():
     assert "there are no `ANTHROPIC_API_KEY` is set" not in readme
     assert "browser" in readme.lower().split("### hunt", 1)[1].split("###", 1)[0]
 
+
+
+def test_hunt_prints_proven_and_candidate_counts(hunt_env, tmp_path, capsys):
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r")]) == 0
+    assert "proven 2, candidates 1" in capsys.readouterr().err
+    hunt_env["hook"] = lambda rd: (_result(rd, findings_proven=None, findings_candidate="x"), 0)[1]
+    hunt.main(["https://target.test/", "--out", str(tmp_path / "r2")])
+    assert "proven ?, candidates ?" in capsys.readouterr().err

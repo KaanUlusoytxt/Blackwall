@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="blackwall hunt",
         description="Let a model agent test ONE in-scope web target, caged and budgeted; it writes "
-                    "candidate findings (not proof) into a run directory.")
+                    "proven findings (engine-verified) and candidates into a run directory.")
     p.add_argument("url", help="target URL (http or https); its host must already be in Blackwall's strict scope")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"model id (default {DEFAULT_MODEL})")
     p.add_argument("--max-turns", type=_positive, default=DEFAULT_MAX_TURNS, metavar="N",
@@ -269,7 +269,7 @@ def read_result(work_dir: Path) -> dict | None:
     out: dict[str, Any] = {}
     sr = raw.get("stop_reason")
     out["stop_reason"] = sr if sr in STOP_REASONS else "error"
-    for key, typ in (("turns", int), ("findings", int)):
+    for key, typ in (("turns", int), ("findings", int), ("findings_proven", int), ("findings_candidate", int)):
         v = raw.get(key)
         out[key] = v if isinstance(v, typ) and not isinstance(v, bool) else None
     for key in ("cost_usd", "duration_s"):
@@ -394,7 +394,9 @@ def _raise_interrupted(signum, frame):   # noqa: ANN001
 
 def _summary(run: dict, run_dir: Path) -> None:
     eng = run.get("engine") or {}
-    bits = [f"stop reason: {run['stop_reason']}", f"findings (candidates): {run.get('findings') if run.get('findings') is not None else '?'}"]
+    def _n(key: str) -> str:
+        return str(run[key]) if run.get(key) is not None else "?"
+    bits = [f"stop reason: {run['stop_reason']}", f"proven {_n('findings_proven')}, candidates {_n('findings_candidate')}"]
     if eng.get("requests_used") is not None:
         bits.append(f"requests: {eng['requests_used']}")
     if run.get("cost_usd") is not None:

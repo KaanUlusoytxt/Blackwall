@@ -864,6 +864,114 @@ def check_oast() -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Findings: a finding is a CANDIDATE until the engine reproduces its proof (blackwall/proof.py).
+# ---------------------------------------------------------------------------
+_FINDING_LIST_KEYS = ("id", "title", "vuln_class", "url", "status", "confidence", "flow_ids",
+                      "proof", "proof_result")
+
+
+@mcp.tool()
+def record_finding(
+    title: str,
+    vuln_class: str,
+    url: str,
+    flow_ids: list[int],
+    evidence: str,
+    confidence: str,
+    proof: Optional[dict] = None,
+    impact: Optional[str] = None,
+    reproduction: Optional[str] = None,
+) -> dict:
+    """Record a vulnerability finding and have Blackwall PROVE it by replaying your own requests.
+
+    A finding is only a CANDIDATE until the engine (code, not you) has reproduced its proof; only
+    proven findings count. Returns ``{"id", "status": "proven"|"candidate", "proof_result":
+    {"passed", "reason", "replay_flow_ids"}}``. Without a proof the finding stays a candidate
+    ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. start the
+    OAST session, wait for an approval) and call ``verify_finding(id)`` to re-run it; if the proof
+    itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
+    Replays are stored in History as normal flows and count against your budget.
+
+    Args:
+        title: short name of the bug.
+        vuln_class: e.g. sqli, xss, idor, ssrf, auth, info-leak.
+        url: affected URL; its host must be the allowed target host.
+        flow_ids: History flow ids (from your tool results) that demonstrate the bug.
+        evidence: what you sent, what came back, why that is a vulnerability.
+        confidence: "low", "medium" or "high".
+        proof: object ``{"kind": ..., ...}``; pick the kind that fits the bug:
+          - ``replay_marker`` (IDOR, data exposure, broken access control, reflected/stored content):
+            ``{"kind": "replay_marker", "flow_id": N, "marker": "<text only the leaked data holds>",
+            "regex": false, "control_flow_id": M}``. The exact request of ``flow_id`` is re-sent twice
+            and the marker must be in both responses. ``control_flow_id`` (strongly advised) is a flow
+            made with YOUR OWN identity/session against the same resource; its replay must NOT contain
+            the marker, which shows the marker is the other user's data and not public content.
+          - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
+            "oast_id": "<the interaction id/subdomain inside your payload>"}``. The flow is re-sent and
+            the running OAST session must record an interaction containing ``oast_id``. Start an OAST
+            session first and use its subdomain in the payload.
+          - ``timing`` (time-based blind injection): ``{"kind": "timing", "flow_id": N,
+            "baseline_flow_id": M, "min_delay_s": 5}``. ``flow_id`` carries the delaying payload,
+            ``baseline_flow_id`` the same request without it; each is re-sent 3 times alternately and
+            the payload must be slower by about ``min_delay_s``.
+          - ``differential`` (boolean-based injection): ``{"kind": "differential", "true_flow_id": N,
+            "false_flow_id": M}``. Each side is re-sent twice, must be stable, and the two must differ
+            (status, length or body).
+          The flows must be on the allowed host. State-changing methods follow the agent policy: the
+          finding stays a candidate with "verification needs approval <id>" until a human approves.
+        impact: what an attacker gains.
+        reproduction: short steps to reproduce.
+    """
+    _require_allowed(_url_host(url))
+    body: dict[str, Any] = {
+        "title": title, "vuln_class": vuln_class, "url": url, "flow_ids": flow_ids,
+        "evidence": evidence, "confidence": confidence,
+    }
+    for key, val in (("proof", proof), ("impact", impact), ("reproduction", reproduction)):
+        if val is not None:
+            body[key] = val
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.post("/api/agent/findings", json=body)
+    _raise_for(r)
+    return r.json()
+
+
+@mcp.tool()
+def list_findings(status: Optional[str] = None) -> dict:
+    """List the findings you recorded in this run, with their status and proof result.
+
+    ``status`` filters: "proven", "candidate" or "false_positive" (default: all). Every candidate
+    carries ``proof_result.reason`` saying why it is not proven yet. Call this before finishing: each
+    candidate should be proven (fix the proof, then ``verify_finding``) or you should be able to
+    explain why it cannot be.
+    """
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.get("/api/agent/findings", params={"status": status} if status else None)
+    _raise_for(r)
+    d = r.json()
+    items = d.get("findings", []) if isinstance(d, dict) else []
+    return {"findings": [{k: f[k] for k in _FINDING_LIST_KEYS if k in f} for f in items if isinstance(f, dict)]}
+
+
+@mcp.tool()
+def verify_finding(id: int) -> dict:
+    """Re-run the proof of one of your findings (after fixing a failing proof, or after a human
+    approved a pending replay) and return ``{"id", "status", "proof_result"}``.
+
+    A finding becomes "proven" only when the engine's replay passes; a failing result returns the
+    reason to act on. The proof is the one stored with the finding; to change it, record the finding
+    again with the corrected ``proof``.
+    """
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.post(f"/api/agent/findings/{int(id)}/verify")
+    _raise_for(r)
+    return r.json()
+
+
+# ---------------------------------------------------------------------------
 # Agent browser: a visible Chromium window the user watches (and types passwords /
 # captchas / mail codes into) while you drive it. All traffic goes through Blackwall.
 # ---------------------------------------------------------------------------

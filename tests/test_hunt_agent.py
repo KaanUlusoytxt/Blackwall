@@ -14,6 +14,7 @@ from claude_agent_sdk import (AssistantMessage, ResultMessage, TextBlock, ToolRe
 
 from blackwall import hunt_agent as ha  # noqa: E402
 
+REAL_FETCH = ha.fetch_engine_findings
 KEY = "sk-ant-api03-SECRETKEYVALUE1234567890"
 TOKEN = "engine-token-abcdef123456"
 
@@ -24,6 +25,7 @@ def env(tmp_path, monkeypatch):
     tf.write_text(TOKEN)
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
     monkeypatch.setenv("BLACKWALL_TOKEN_FILE", str(tf))
+    monkeypatch.setattr(ha, "fetch_engine_findings", lambda env=None: [])     # never reach a real engine
     return tmp_path
 
 
@@ -162,28 +164,139 @@ def test_interrupted(env):
     assert load(a, "result.json")["stop_reason"] == "interrupted"
 
 
-def test_record_finding_validation(tmp_path):
-    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor())
-    ok = dict(title="IDOR", vuln_class="idor", url="https://app.example.com/a/1", flow_ids=[3, 4],
-              evidence="GET /a/2 returned other user", confidence="high")
-    assert not f.add({**ok, "flow_ids": []})[0]
-    assert not f.add({k: v for k, v in ok.items() if k != "flow_ids"})[0]
-    assert not f.add({**ok, "url": "https://evil.com/a"})[0]
-    assert not f.add({**ok, "url": "https://notapp.example.com.evil.com/"})[0]
-    assert not f.add({**ok, "confidence": "certain"})[0]
-    assert not f.add({**ok, "flow_ids": ["x"]})[0]
-    assert f.items == []
-    assert not f.add({**ok, "url": "https://api.app.example.com/x"})[0]      # one target: exactly that host
-    assert f.add({**ok, "status": "proven"})[0]
-    saved = json.load(open(tmp_path / "findings.json"))
-    assert len(saved) == 1 and saved[0]["status"] == "candidate" and saved[0]["flow_ids"] == [3, 4]
+def _engine_finding(**kw):
+    return {"id": 1, "status": "proven", "title": "IDOR on orders", "vuln_class": "idor",
+            "url": "https://app.example.com/orders/2", "flow_ids": [3, 4], "evidence": "GET /orders/2 showed bob's order",
+            "confidence": "high", "impact": "read others' orders", "reproduction": "GET /orders/2 as alice",
+            "proof": {"kind": "replay_marker", "flow_id": 3, "marker": "bob-order", "control_flow_id": 4},
+            "proof_result": {"passed": True, "reason": "marker in both replays, absent in control",
+                             "replay_flow_ids": [11, 12, 13]},
+            "created_at": "2026-12-17T10:00:00"} | kw
 
 
-def test_record_finding_tool_via_sdk_server(tmp_path):
+def test_findings_refresh_cleans_and_counts(tmp_path):
+    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor(["engine-token-123456"]))
+    raw = [_engine_finding(),
+           _engine_finding(id=2, status="weird", flow_ids=[1, "x", True],
+                           evidence="Sent\nCookie: sid=s3cr3tvalue\nand got secret:FLAG{deadbeef}; token engine-token-123456",
+                           title="Broken auth: X-UserId header trusted", proof=None,
+                           proof_result={"passed": False, "reason": "no proof given", "replay_flow_ids": []})]
+    f.refresh(lambda: raw)
+    assert f.engine_error is None and (f.count("proven"), f.count("candidate")) == (1, 1)
+    saved = json.loads((tmp_path / "findings.json").read_text())
+    assert saved[1]["status"] == "candidate" and saved[1]["flow_ids"] == [1]      # unknown status -> candidate
+    assert saved[1]["title"] == "Broken auth: X-UserId header trusted"
+    assert "FLAG{deadbeef}" in saved[1]["evidence"] and "s3cr3tvalue" not in saved[1]["evidence"]
+    assert "engine-token-123456" not in saved[1]["evidence"]
+    assert saved[0]["proof"]["kind"] == "replay_marker"
+
+
+def test_findings_refresh_keeps_items_when_the_engine_is_gone(tmp_path):
     f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor())
-    st = ha.RunState()
-    srv = ha.build_hunt_tools(f, st)
-    assert srv["name"] == "hunt"
+    f.refresh(lambda: [_engine_finding()])
+
+    def boom():
+        raise ha.HuntAgentError("engine unreachable at http://x: ConnectError")
+    f.refresh(boom)
+    assert "unreachable" in f.engine_error and f.count("proven") == 1
+    assert len(json.loads((tmp_path / "findings.json").read_text())) == 1
+
+
+def test_hunt_has_no_in_process_record_finding(tmp_path, monkeypatch):
+    import claude_agent_sdk as sdk
+    captured = {}
+    monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
+        tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), ha.RunState())
+    assert set(captured) == {"finish"}
+    assert "mcp__hunt__record_finding" not in ha.ALLOWED_TOOLS
+    for t in ("record_finding", "list_findings", "verify_finding"):
+        assert f"mcp__blackwall__{t}" in ha.ALLOWED_TOOLS and ha.tool_allowed(f"mcp__blackwall__{t}")
+
+
+def test_end_of_run_writes_findings_report_and_result_counts(env):
+    a = args_for(env)
+    fetched = [_engine_finding(id=1, status="candidate", title="Cand one", proof=None,
+                               proof_result={"passed": False, "reason": "marker missing in replay 2", "replay_flow_ids": []}),
+               _engine_finding(id=2, title="Proven one")]
+    code = ha.run(a, query_fn=stream(result_msg()), fetch_fn=lambda: fetched)
+    assert code == 1                                  # no finish(): still an error, but the findings are kept
+    r = load(a, "result.json")
+    assert (r["findings"], r["findings_proven"], r["findings_candidate"]) == (2, 1, 1)
+    assert [f["status"] for f in load(a, "findings.json")] == ["candidate", "proven"]
+    rep = open(os.path.join(a.out, "report.md")).read()
+    assert rep.index("## Proven findings") < rep.index("Proven one") < rep.index("## Candidate findings (unverified)") < rep.index("Cand one")
+    assert "Proof: replay_marker (replay flow ids: 11, 12, 13)" in rep
+    assert "Why not proven: marker missing in replay 2" in rep and "(unverified)" in rep
+    assert "could not be fetched" not in rep
+
+
+def test_findings_are_fetched_on_interrupt_and_budget_paths(env):
+    a = args_for(env)
+    got = []
+
+    async def q(*, prompt, options):
+        yield AssistantMessage(content=[TextBlock("x")], model="m")
+        os.kill(os.getpid(), signal.SIGINT)
+        await asyncio.sleep(5)
+        yield result_msg()
+    assert ha.run(a, query_fn=q, fetch_fn=lambda: got.append(1) or [_engine_finding()]) == 4
+    assert got and load(a, "result.json")["findings_proven"] == 1
+    a = args_for(env)
+    assert ha.run(a, query_fn=stream(*_tool_exchange("Agent budget exceeded: max_duration_s=60 (run x is 70 s old).", True)),
+                  fetch_fn=lambda: [_engine_finding()]) == 2
+    assert load(a, "result.json")["findings_proven"] == 1
+
+
+def test_engine_unreachable_writes_what_it_has_and_says_so(env):
+    a = args_for(env)
+
+    def gone():
+        raise ha.HuntAgentError("engine unreachable at http://127.0.0.1:1: ConnectError")
+    assert ha.run(a, query_fn=stream(result_msg()), fetch_fn=gone) == 1
+    r = load(a, "result.json")
+    assert (r["findings"], r["findings_proven"], r["findings_candidate"]) == (0, 0, 0)
+    assert load(a, "findings.json") == []
+    rep = open(os.path.join(a.out, "report.md")).read()
+    assert "could not be fetched from the engine" in rep and "unreachable" in rep
+
+
+def test_fetch_engine_findings_uses_url_and_token_file(env):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    seen = {}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            seen["path"], seen["token"] = self.path, self.headers.get("X-Blackwall-Token")
+            body = json.dumps({"findings": [_engine_finding()]}).encode() if self.path == "/api/agent/findings" else b"{}"
+            self.send_response(200 if self.path == "/api/agent/findings" else 404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        items = REAL_FETCH({"BLACKWALL_URL": url, "BLACKWALL_TOKEN_FILE": str(env / "tok")})
+        assert items[0]["title"] == "IDOR on orders"
+        assert seen == {"path": "/api/agent/findings", "token": TOKEN}
+        with pytest.raises(ha.HuntAgentError, match="404"):
+            REAL_FETCH({"BLACKWALL_URL": url + "/nope", "BLACKWALL_TOKEN_FILE": str(env / "tok")})
+    finally:
+        srv.shutdown()
+    with pytest.raises(ha.HuntAgentError, match="unreachable"):
+        REAL_FETCH({"BLACKWALL_URL": "http://127.0.0.1:1", "BLACKWALL_TOKEN_FILE": str(env / "tok")})
+
+
+def test_prompt_has_proof_and_chaining_and_finish_check():
+    p = ha.SYSTEM_PROMPT
+    assert "PROOF" in p and all(k in p for k in ("replay_marker", "oast", "timing", "differential", "verify_finding"))
+    assert "Chain what you learn" in p and "leaked user id" in p
+    assert "Is every candidate proven" in ha.FINISH_CHECK
 
 
 def test_transcript_redaction(env):
@@ -240,7 +353,7 @@ def test_L1_only_the_engines_budget_refusal_counts(env):
     for text, err, tool in (("HTTP 429 Too Many Requests", True, "mcp__blackwall__send_request"),
                             ("429 max_concurrent_jobs", True, "mcp__blackwall__run_intruder"),
                             ("Agent budget exceeded: max_requests=1", False, "mcp__blackwall__send_request"),   # target body
-                            ("Agent budget exceeded: max_requests=1", True, "mcp__hunt__record_finding"),
+                            ("Agent budget exceeded: max_requests=1", True, "mcp__hunt__finish"),
                             ("Agent budget exceeded: max_concurrent_jobs=2 jobs", True, "mcp__blackwall__run_intruder")):
         a = args_for(env)
         assert ha.run(a, query_fn=stream(*_tool_exchange(text, err, tool))) == 1, text      # not budget
@@ -456,19 +569,6 @@ def test_first_finish_returns_the_checklist_second_ends(tmp_path, monkeypatch):
     assert not st.finished and "Not finished yet" in r1["content"][0]["text"]
     asyncio.run(finish({"summary": "done"}))
     assert st.finished and st.summary == "done"
-
-
-def test_finding_prose_keeps_words_and_flags_but_not_credentials(tmp_path):
-    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor(["engine-token-123456"]))
-    ok, _ = f.add({"title": "Broken auth: X-UserId header trusted", "vuln_class": "auth",
-                   "url": "https://app.example.com/dashboard?session=abcdef", "flow_ids": [1],
-                   "evidence": "Sent\nCookie: sid=s3cr3tvalue\nand got secret:FLAG{deadbeef}; token engine-token-123456",
-                   "confidence": "high"})
-    assert ok
-    item = json.loads((tmp_path / "findings.json").read_text())[0]
-    assert item["title"] == "Broken auth: X-UserId header trusted"
-    assert "FLAG{deadbeef}" in item["evidence"] and "s3cr3tvalue" not in item["evidence"]
-    assert "engine-token-123456" not in item["evidence"] and "abcdef" not in item["url"]
 
 
 def test_transcript_keeps_flag_in_html_and_prose_but_hides_header_tokens():
