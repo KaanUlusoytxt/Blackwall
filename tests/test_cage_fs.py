@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import tempfile
 import threading
 import time
 import fcntl
@@ -324,3 +325,65 @@ def test_plugin_dir_identity_change_keeps_loaded_plugins(tmp_path, monkeypatch, 
         assert [p.id for p in plugins.current()] == ["good"]
     assert not pwned.exists()
     assert any("identity" in r.getMessage() for r in caplog.records)
+
+
+# -- second review round -------------------------------------------------------------------------
+@cage_only
+def test_M1_data_dir_outside_home_and_tmp_is_not_readable(env, tmp_path, monkeypatch):
+    """The data dir (browser profile cookies, DB, a stray backup) and the checkout around it lie in neither
+    $HOME (the fixture's, in /tmp) nor /tmp: the cage must hide them, yet `import blackwall` keeps working."""
+    import shutil
+    set_scope([env["ips"][0]])
+    data = Path(tempfile.mkdtemp(prefix=".m1-data-", dir=ROOT))
+    try:
+        (data / "agent-browser" / "A").mkdir(parents=True)
+        (data / "agent-browser" / "A" / "Cookies").write_text("COOKIE-SECRET")
+        (data / "agent-browser" / "A" / "Login Data").write_text("LOGIN-SECRET")
+        (data / "blackwall.db").write_text("DB-SECRET")
+        (data / "blackwall.db-wal").write_text("WAL-SECRET")
+        (data / "old.bak").write_text("BAK-SECRET")
+        r = out(fs_cage(env, f"""
+            import os, json
+            data, root = {str(data)!r}, {ROOT!r}
+            def rd(p):
+                try:
+                    return open(p).read()
+                except OSError:
+                    return None
+            res = {{"cookies": rd(data + "/agent-browser/A/Cookies"), "login": rd(data + "/agent-browser/A/Login Data"),
+                    "db": rd(data + "/blackwall.db"), "wal": rd(data + "/blackwall.db-wal"), "bak": rd(data + "/old.bak"),
+                    "listing": sorted(os.listdir(data)) if os.path.isdir(data) else None}}
+            import blackwall, blackwall.mcp_server
+            res["import"] = blackwall.__file__
+            res["shim"] = os.path.exists(root + "/mcp_server.py")
+            try:
+                open(data + "/planted", "w").write("x"); res["write"] = True
+            except OSError:
+                res["write"] = False
+            print(json.dumps(res))
+            """, tmp_path / "work", extra_env={"BLACKWALL_DB": str(data / "blackwall.db"),
+                                               "BLACKWALL_CONFIG": str(config.CONFIG_PATH)}))
+        for k in ("cookies", "login", "db", "wal", "bak"):
+            assert r[k] is None, (k, r)
+        assert not r["listing"] and r["write"] is False, r
+        assert r["import"].startswith(str(paths.PACKAGE_DIR)) and r["shim"] is True, r
+        assert not (data / "planted").exists()
+    finally:
+        shutil.rmtree(data, ignore_errors=True)
+
+
+@cage_only
+def test_L2_unreachable_mount_list_travels_in_a_file_not_the_env(env, tmp_path, monkeypatch, capfd):
+    """A host with very many mounts must not overflow the one env string (E2BIG at 128 KiB)."""
+    set_scope([env["ips"][0]])
+    real = cage.unreachable_mounts()          # keep the host's own (e.g. Docker overlays) so the cage still starts
+    monkeypatch.setattr(cage, "unreachable_mounts",
+                        lambda: real + [f"/nonexistent/mount/{i:06d}/" + "x" * 90 for i in range(4000)])
+    wd = tmp_path / "work"
+    wd.mkdir()
+    args = cage.build_parser().parse_args([
+        "--engine", env["engine"], "--proxy-port", str(env["proxy_port"]), "--agent-proxy-port", str(env["agent_port"]),
+        "--workdir", str(wd), "--", sys.executable, "-c", "print('caged-ok')"])
+    args.cmd = [c for c in args.cmd if c != "--"]
+    assert cage.launch(args) == 0
+    assert "caged-ok" in capfd.readouterr().out

@@ -202,6 +202,22 @@ def classify(headers: dict, cookies: dict) -> tuple[str, str, str]:
     return who, key, label
 
 
+def _tighter(a: int, b: int) -> int:
+    """The stricter of two limits; 0 means unlimited, so tighter(0, x) = x."""
+    return max(a, b) if not (a and b) else min(a, b)
+
+
+def effective_budget(key: str, pol: Optional[dict] = None) -> dict:
+    """The budget that applies to a token: the global policy, tightened by the limits stored with a
+    minted token (``security.mint_agent_token(budget=...)``). A token budget can never loosen the policy."""
+    from blackwall import security      # (lazy: security loads first in some processes)
+    base = dict((pol or policy())["budget"])
+    for k, v in security.minted_budget(key).items():
+        if k in base:
+            base[k] = _tighter(base[k], _nonneg(v, 0))
+    return base
+
+
 def clean_run_id(raw: str) -> str:
     raw = (raw or "").strip()
     return raw if re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", raw) else DEFAULT_RUN
@@ -289,7 +305,7 @@ def _running_jobs(run: Run) -> int:
 
 def status(key: str) -> dict:
     _sweep()
-    p = policy()["budget"]
+    p = effective_budget(key)
     run = get_run(key)
     with _lock:
         elapsed = int(time.time() - run.started)
@@ -299,7 +315,8 @@ def status(key: str) -> dict:
             "requests": {"used": run.requests, "limit": p["max_requests"] or None},
             "duration_s": {"used": elapsed, "limit": p["max_duration_s"] or None},
             "concurrent_jobs": {"used": _running_jobs(run), "limit": p["max_concurrent_jobs"] or None},
-            "note": "limit null = unlimited. A human raises limits in Blackwall's Agent tab.",
+            "note": "limit null = unlimited. A human raises limits in Blackwall's Agent tab (a token's own "
+                    "budget can only be tighter than the policy).",
         }
         out["approvals"] = [_public(a) for a in _approvals.values() if a["key"] == key]
     return out
@@ -891,7 +908,7 @@ def _limit_text(n: int) -> str:
 def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[str], Optional[str]]:
     """(decision, refusal response or None, reason, approval id). Charges the budget when allowed."""
     pol = policy()
-    bud, appr = pol["budget"], pol["approval"]
+    bud, appr = effective_budget(run.id, pol), pol["approval"]
     with _lock:
         # 1. wall clock: a finished run can only look at its status
         elapsed = time.time() - run.started

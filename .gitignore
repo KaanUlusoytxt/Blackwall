@@ -5,6 +5,7 @@
 
 # Runtime scope / global-header config (kullanıcıya özel)
 blackwall_config.json
+blackwall_agent_token
 mcp_server.py.bak
 
 # Loglar (QtWebEngine/Chromium teşhis logu vb.)

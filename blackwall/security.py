@@ -249,9 +249,11 @@ def agent_token_ok(supplied: str) -> bool:
     return False
 
 
-def mint_agent_token(label: str = "") -> dict:
+def mint_agent_token(label: str = "", budget: Optional[dict] = None) -> dict:
     """A fresh agent token with its OWN budget / approvals (human-only API). Returns
-    {id, label, token, created}; the token is shown once and never stored in clear."""
+    {id, label, token, created}; the token is shown once and never stored in clear.
+    ``budget`` ({max_requests, max_duration_s, max_concurrent_jobs}, non-negative ints) is stored with the
+    token; the engine only ever uses it to TIGHTEN the global policy (``agentpolicy.effective_budget``)."""
     label = (label or "").strip()[:64]
     with _minted_lock:
         gone = _purge_expired()
@@ -262,7 +264,8 @@ def mint_agent_token(label: str = "") -> dict:
             tok = secrets.token_urlsafe(32)
             tid = "run-" + secrets.token_hex(4)
             now = time.time()
-            _minted[_digest(tok)] = {"id": tid, "label": label or tid, "created": now, "last_used": now}
+            _minted[_digest(tok)] = {"id": tid, "label": label or tid, "created": now, "last_used": now,
+                                     "budget": dict(budget or {})}
     _ended(gone)
     if full:
         raise ValueError(f"at most {MAX_MINTED} per-run agent tokens at once; revoke one first")
@@ -276,6 +279,15 @@ def list_minted() -> list[dict]:
         rows = sorted((dict(v) for v in _minted.values()), key=lambda v: v["created"])
     _ended(gone)
     return rows
+
+
+def minted_budget(token_id: str) -> dict:
+    """The budget limits stored with a live minted token (empty: none / not a minted token)."""
+    with _minted_lock:
+        for v in _minted.values():
+            if v["id"] == token_id:
+                return dict(v.get("budget") or {})
+    return {}
 
 
 def revoke_minted(token_id: str) -> bool:

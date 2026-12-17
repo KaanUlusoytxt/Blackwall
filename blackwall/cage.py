@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import errno
 import ipaddress
 import json
 import os
@@ -52,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -253,11 +255,10 @@ def build_plan(args: argparse.Namespace) -> dict:
     token_path = Path(security.TOKEN_PATH)
     agent_token = token_path.with_name("blackwall_agent_token")
     db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
-    plugins_dir = Path(os.environ.get("BLACKWALL_PLUGINS", "") or config.CONFIG_PATH.parent / "plugins")
+    sensitive = _sensitive_dirs(ca)
     # Directories whose contents Blackwall (or the human) executes or trusts later: the work dir may
     # neither be nor contain any of them (the agent could then replace them from inside).
-    protect = _resolved_dirs(paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, ca.parent,
-                             db_path.parent, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
+    protect = _resolved_dirs(*sensitive, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
     home = _home_dir()
     workdir = _resolve_workdir(args.workdir, home, protect)
     home_src = None
@@ -266,9 +267,15 @@ def build_plan(args: argparse.Namespace) -> dict:
         if not home_src.is_dir():
             raise CageError(f"--home-from {args.home_from} is not a directory")
     ro_extra = [str(Path(p).expanduser().resolve()) for p in (args.ro or [])]
+    sens = _resolved_dirs(*sensitive)
     for p in ro_extra:
         if not os.path.exists(p):
             raise CageError(f"--ro {p} does not exist")
+        for d in sens:
+            if _within(d, p) or _within(p, d):
+                raise CageError(f"--ro {p} is, contains or lies inside {d} (Blackwall's data, config, plugin, "
+                                "CA or DB directory: tokens, the database, browser profiles). It would be "
+                                "readable by the caged command. Bind a narrower path that does not touch it.")
     hide = []
     if not args.share_token:
         # human token, the launch's agent token (a second budget identity), the config, the DB
@@ -284,12 +291,87 @@ def build_plan(args: argparse.Namespace) -> dict:
         "token_path": str(token_path.resolve()) if token_path.exists() else str(token_path),
         "agent_token": str(agent_token.resolve()) if agent_token.is_file() and not args.share_token else "",
         "share_token": bool(args.share_token),
-        "hide_files": hide,
+        "hide_files": hide, "cover_dirs": _cover_dirs(sens, home),
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
         "ro_paths": _tool_paths(args.cmd, ro_extra, home),
+        "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
+        "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
     }
+
+
+def _sensitive_dirs(ca: Path | None = None) -> list[Path]:
+    """Directories that hold Blackwall's secrets or what it later executes (data, config, plugins, CA, DB):
+    never a work dir, never readable through ``--ro``."""
+    from blackwall import config, paths
+    db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
+    plugins_dir = Path(os.environ.get("BLACKWALL_PLUGINS", "") or config.CONFIG_PATH.parent / "plugins")
+    out = [paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, db_path.parent]
+    if ca is not None:
+        out.append(ca.parent)
+    return out
+
+
+_SYSTEM_DIRS = {"/usr", "/etc", "/var", "/opt", "/srv", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/boot",
+                "/sys", "/proc", "/dev", "/run", "/root", "/home", "/mnt", "/media", "/tmp", "/var/tmp"}
+_SYSTEM_TREES = ("/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/boot", "/sys", "/proc", "/dev")
+_SCRATCH_DIRS = ("/tmp", "/var/tmp", "/dev/shm", "/run")
+
+
+def _cover_dirs(sensitive: list[str], home: Path) -> list[str]:
+    """Sensitive directories the cage must HIDE with a tmpfs: those outside $HOME and the scratch mounts
+    (those two are already replaced by a tmpfs). Without this the rest of / is visible read-only: a data
+    dir at /srv/bw or a checkout in /opt included. What the command needs from inside them (code, venv,
+    the MCP shim) is rebound read-only from ``ro_paths``. Nested ones are covered by their ancestor.
+    Root-managed trees (/usr, /etc ...) are left alone: hiding them would break the command."""
+    h = str(home)
+    out: list[str] = []
+    for d in sorted(sensitive, key=len):
+        if (h != "/nonexistent-home" and _within(d, h)) or any(_within(d, t) for t in _SCRATCH_DIRS):
+            continue
+        if d in _SYSTEM_DIRS:
+            raise CageError(f"{d} is a system directory but holds Blackwall's data, config, plugins, CA or "
+                            "database. The cage cannot hide it without breaking the system; point "
+                            "BLACKWALL_DB / the config at a dedicated directory.")
+        if any(_within(d, t) for t in _SYSTEM_TREES):
+            continue
+        if not any(_within(d, o) for o in out):
+            out.append(d)
+    return out
+
+
+def refuse_protected_path(path: str | Path) -> None:
+    """CageError when ``path`` (which need not exist yet) is, contains or lies inside one of the protected
+    directories. Lets a launcher refuse before it creates a run directory the cage would reject anyway."""
+    from blackwall import paths
+    p = os.path.realpath(os.fspath(path))
+    ca_dir = None
+    with contextlib.suppress(CageError):
+        ca_dir = find_ca_cert()
+    for d in _resolved_dirs(*_sensitive_dirs(ca_dir), paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix)):
+        if _within(d, p) or _within(p, d):
+            raise CageError(f"{p} is, contains or lies inside {d} (Blackwall's data, config, plugin, CA or DB "
+                            "directory, its code or the Python install): the cage would refuse it. "
+                            "Use a directory elsewhere.")
+
+
+def _token_budget(args: argparse.Namespace) -> dict:
+    """The per-token budget asked for on the command line (only tightens the engine's global policy)."""
+    out = {}
+    mins = getattr(args, "max_minutes", None)
+    if mins is not None and int(mins * 60) < 1:
+        raise CageError("--max-minutes must be at least 1 second (a value that rounds to 0 would mean "
+                        "\"no extra cap\")")
+    for key, val in (("max_requests", getattr(args, "max_requests", None)),
+                     ("max_duration_s", None if getattr(args, "max_minutes", None) is None
+                      else int(args.max_minutes * 60)),
+                     ("max_concurrent_jobs", getattr(args, "max_jobs", None))):
+        if val is not None:
+            if val < 0:
+                raise CageError(f"{key}: must not be negative")
+            out[key] = int(val)
+    return out
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -461,8 +543,10 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
     from blackwall import security
     engine = f"http://{plan['engine_host']}:{plan['engine_port']}"
     try:
-        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(),
-                           {"label": f"cage-{os.getpid()}"})
+        body: dict = {"label": plan.get("token_label") or f"cage-{os.getpid()}"}
+        if plan.get("token_budget"):
+            body["budget"] = plan["token_budget"]
+        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(), body)
     except (OSError, ValueError) as exc:
         raise CageError(f"could not mint a per-cage agent token on {engine} ({exc})") from exc
     if not res.get("token") or not res.get("id"):
@@ -541,7 +625,41 @@ def reap_stale_sockdirs(tmp: str = "/tmp") -> int:
     return n
 
 
-def launch(args: argparse.Namespace) -> int:
+def _child_pids(pid: int) -> list[int]:
+    """Direct children of ``pid`` (Linux /proc; empty where unavailable)."""
+    out: list[int] = []
+    with contextlib.suppress(OSError, ValueError):
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{tid}/children") as f:
+                out += [int(x) for x in f.read().split()]
+    return out
+
+
+@contextlib.contextmanager
+def _deferred_interrupts():
+    """Hold INT/TERM/HUP back while the body runs: a handler that only notes the signal (a thread-level
+    ``pthread_sigmask`` does not help: the kernel hands the signal to ANY thread that does not block it, and
+    Python still runs the handler in the main one). After the body the old handlers are back and the first
+    held signal is delivered again."""
+    got: list[int] = []
+    old: dict = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(OSError, ValueError):      # (ValueError: not the main thread)
+            old[sig] = signal.signal(sig, lambda signum, frame: got.append(signum))
+    try:
+        yield got
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+        if got:
+            os.kill(os.getpid(), got[0])
+
+
+def launch(args: argparse.Namespace, final_status: dict | None = None, signalled: list | None = None) -> int:
+    """Run the cage. ``final_status``, if given, is filled (before the token is revoked) with the engine's
+    view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt.
+    ``signalled``, if given, receives the number of every INT/TERM/HUP this launcher got while the cage ran,
+    so a caller can tell an interrupt from a crash even when the cage had to be killed (rc -9)."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()
@@ -560,7 +678,11 @@ def launch(args: argparse.Namespace) -> int:
         bundle = os.path.join(sockdir, "ca-bundle.pem")
         Path(bundle).write_text(_system_ca_bundle() + "\n" + Path(plan["ca"]).read_text())
         plan["agent_token"] = stage_agent_token(plan, sockdir)
-        spec = dict(plan, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
+        # The list of mounts the caller cannot reach can be long (a k8s node): it goes in a file, not into
+        # the one env string (E2BIG at 128 KiB).
+        unreach_file = os.path.join(sockdir, "unreachable-mounts.json")
+        Path(unreach_file).write_text(json.dumps(plan["unreachable_mounts"]))
+        spec = dict(plan, unreachable_mounts=[], unreachable_file=unreach_file, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
                     env=child_env(plan, sockdir, bundle), cmd=list(args.cmd),
                     uid=os.getuid(), gid=os.getgid(), cwd=plan["workdir"])
         root = str(Path(__file__).resolve().parent.parent)
@@ -574,8 +696,15 @@ def launch(args: argparse.Namespace) -> int:
         proc = subprocess.Popen(cmd, env=henv)
 
         def forward(signum, frame):   # noqa: ANN001
+            if signalled is not None:
+                signalled.append(int(signum))
             with contextlib.suppress(OSError):
                 proc.send_signal(signum)
+            # util-linux `unshare --fork` does not pass TERM on: also signal its child, the namespace's pid 1
+            # (the inner helper), which hands it to the command so it can wrap up (hunt writes result.json)
+            for cpid in _child_pids(proc.pid):
+                with contextlib.suppress(OSError):
+                    os.kill(cpid, signum)
             if signum in (signal.SIGTERM, signal.SIGINT):
                 # util-linux `unshare --fork` ignores both in the parent: forward, then kill after a grace
                 # period (PDEATHSIG and --kill-child take the rest of the cage down with it)
@@ -593,11 +722,23 @@ def launch(args: argparse.Namespace) -> int:
             for s, h in old.items():
                 signal.signal(s, h)
     finally:
-        revoke_agent_token(plan)
-        for s in servers:
-            with contextlib.suppress(OSError):
-                s.close()
-        shutil.rmtree(sockdir, ignore_errors=True)
+        # A second Ctrl+C / TERM must not skip the revoke or leave the token-bearing sockdir behind:
+        # hold the signals back while cleaning up and nest the steps.
+        with _deferred_interrupts():
+            try:
+                if final_status is not None and plan.get("minted_token_id"):
+                    with contextlib.suppress(OSError, ValueError):
+                        final_status.update(_engine_call(
+                            f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
+                            f"/api/agent/status?run={plan['minted_token_id']}", security.read_token_file()))
+            finally:
+                try:
+                    revoke_agent_token(plan)
+                finally:
+                    for s in servers:
+                        with contextlib.suppress(OSError):
+                            s.close()
+                    shutil.rmtree(sockdir, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -636,6 +777,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--clean-env", action="store_true",
                    help="allow-list mode with no extra variables (implied by --env-keep). Default: the "
                         "caller's whole environment is passed, minus Blackwall tokens and session sockets")
+    p.add_argument("--label", help="label of the cage's agent token (default cage-<pid>)")
+    p.add_argument("--max-requests", type=int, metavar="N",
+                   help="cap this cage's request budget (can only tighten the engine's global policy; 0 = no extra cap)")
+    p.add_argument("--max-minutes", type=float, metavar="N",
+                   help="cap this cage's wall-clock budget in minutes (only tightens the policy)")
+    p.add_argument("--max-jobs", type=int, metavar="N",
+                   help="cap this cage's concurrent jobs (only tightens the policy)")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="the command to run")
     return p
 
@@ -710,7 +858,30 @@ _SKIP_RO_FS = {"proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2", "securi
                "tracefs", "bpf", "pstore", "configfs", "fusectl", "binfmt_misc", "autofs"}
 
 
-def _make_readonly(rw_exact: set[str], rw_tree: str) -> None:
+def _unreachable(path: str) -> bool:
+    """True if the CALLER (real uid, checked outside the cage) cannot reach ``path``: some ancestor
+    directory denies it search (x) permission. Such a path cannot be read or written by the caged
+    command either, whatever its mount flags are."""
+    parts = Path(path).parts
+    cur = Path(parts[0]) if parts else Path("/")
+    for part in parts[1:-1] if len(parts) > 1 else []:
+        cur = cur / part
+        try:
+            if not os.access(cur, os.X_OK):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def unreachable_mounts() -> list[str]:
+    """Mount points the caller cannot reach at all (e.g. Docker's overlay mounts under the root-only
+    /var/lib/docker). Computed OUTSIDE the cage with the caller's real uid; inside, a mount the helper
+    may not remount read-only (a locked mount from the host) is skipped ONLY if it is in this list."""
+    return sorted({mp for mp, _fs in _mountinfo() if _unreachable(mp)})
+
+
+def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str] = frozenset()) -> None:
     """Remount every mount read-only except the writable ones: the mounts listed in ``rw_exact`` (our
     private tmpfs mounts) and everything at or under ``rw_tree`` (the work dir). Fails closed."""
     for mp, fstype in _mountinfo():
@@ -723,7 +894,11 @@ def _make_readonly(rw_exact: set[str], rw_tree: str) -> None:
         except FileNotFoundError:
             continue                    # covered by one of our tmpfs mounts: not visible any more
         except OSError as exc:
-            raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}") from exc
+            if exc.errno in (errno.EPERM, errno.EACCES) and mp in unreachable:
+                continue                # a locked host mount the caller cannot reach anyway (Docker overlays)
+            hint = (" (a mount added after the cage was planned? start it again)"
+                    if exc.errno in (errno.EPERM, errno.EACCES) else "")
+            raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}{hint}") from exc
 
 
 def _copy_home(src: str, dst: str, names: list[str]) -> None:
@@ -825,6 +1000,10 @@ def _build_filesystem(spec: dict) -> None:
     for target, opts in sorted(scratch, key=lambda t: len(t[0])):
         if os.path.isdir(target):
             _mount("tmpfs", target, "tmpfs", MS_NOSUID | MS_NODEV, opts)
+    # Sensitive dirs outside $HOME and /tmp (data dir, config, plugins, CA, DB, a checkout in /opt ...):
+    # hidden by an empty tmpfs; what the command needs from them comes back in step 3 (ro_paths).
+    for c in sorted((c for c in spec.get("cover_dirs") or [] if os.path.isdir(c)), key=len):
+        _mount("tmpfs", c, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755,size=1m")
     os.makedirs(home_mount, exist_ok=True)
     if home_mount != "/tmp/home":
         _mount("tmpfs", home_mount, "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=512m")
@@ -854,7 +1033,7 @@ def _build_filesystem(spec: dict) -> None:
 
     # 5. Everything read-only, except the work dir and the private scratch mounts.
     rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}     # (/dev/pts is its own devpts instance)
-    _make_readonly(rw, workdir)
+    _make_readonly(rw, workdir, frozenset(spec.get("unreachable_mounts") or ()))
     # the sockdir and tool binds are read-only on purpose: connect() to a socket needs no write access.
 
 
@@ -900,6 +1079,9 @@ def _new_session_keyring() -> None:
 def inner_main() -> int:
     spec = json.loads(os.environ.pop(SPEC_ENV))
     try:
+        if spec.get("unreachable_file"):
+            with open(spec["unreachable_file"], encoding="utf-8") as fh:
+                spec["unreachable_mounts"] = list(json.load(fh))
         _loopback_up()
         _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).
@@ -925,7 +1107,14 @@ def inner_main() -> int:
         print(f"blackwall cage: cannot run {spec['cmd'][0]!r}: {exc}", file=sys.stderr)
         return 127
 
+    last: dict[int, float] = {}
+
     def forward(signum, frame):   # noqa: ANN001
+        # The launcher and the terminal can both deliver one Ctrl+C: pass on the same signal once a second
+        now = time.monotonic()
+        if now - last.get(signum, -10.0) < 1.0:
+            return
+        last[signum] = now
         with contextlib.suppress(OSError):
             child.send_signal(signum)
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

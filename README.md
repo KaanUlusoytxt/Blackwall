@@ -323,11 +323,48 @@ internal addresses (see [Agent policy](#agent-policy), internal-address guard) a
 scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
 listed in the scope.
 
-Known limits: files readable by your uid outside `$HOME` (the whole read-only tree) can be read, and
+Blackwall's own data, config, plugin, CA and DB directories (and a checkout holding them) are hidden by an empty tmpfs when
+they lie outside `$HOME` and `/tmp`; only the code, the venv and the MCP shim come back, read-only.
+Known limits: other files readable by your uid outside `$HOME` (the rest of the read-only tree) can be read, and
 UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work dir stay reachable
 (connecting needs no write access); what the command writes in the work dir persists (that is its job:
 review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
 trusted as written; names there still go through the internal-address guard).
+
+### Hunt
+
+`blackwall hunt URL` lets a model agent test **one** in-scope target unattended, inside the cage:
+
+```bash
+export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
+blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
+              [--max-minutes 60] [--max-usd 5] [--out DIR] [--engine URL]
+              [--proxy-port N] [--db PATH]
+```
+
+- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
+  engine's strict scope. Hunt never widens scope.
+- **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
+  `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
+  `run_intruder`, `run_authz`) plus `record_finding` and `finish`. The ones that send requests are pinned to the exact
+  host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
+  strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
+  `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
+  links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
+  `get_history` / `get_flow` can still show the model captured flows of other hosts.
+- Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
+  empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
+  works in `work/` below it, the cage's only writable place. Its only network is the agent proxy plus the
+  model API tunnel. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
+- The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
+  `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
+  unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",
+  "max_concurrent_jobs"}}` (human only; `blackwall cage` takes `--max-requests`, `--max-minutes`, `--max-jobs`, `--label`).
+  The token is revoked at exit, also on Ctrl+C.
+- Output: `run.json` (target, model, limits, versions, stop reason, engine request count, usage, cost, duration) in the
+  run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. **Findings are candidates**, not proof: check
+  each one (its flow ids are the evidence) before you believe or report it.
+- Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
 
 ## Dependencies
 

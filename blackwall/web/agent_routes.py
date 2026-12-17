@@ -11,7 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, security
 
@@ -34,19 +34,29 @@ def api_agent_status(request: Request, run: Optional[str] = None):
     return agentpolicy.status(key) | {"policy": agentpolicy.policy()}
 
 
+class BudgetIn(BaseModel):
+    """Per-token limits; an omitted key inherits the global policy, 0 = unlimited. Can only tighten."""
+    max_requests: Optional[int] = Field(None, ge=0)
+    max_duration_s: Optional[int] = Field(None, ge=0)
+    max_concurrent_jobs: Optional[int] = Field(None, ge=0)
+
+
 class TokenIn(BaseModel):
     label: str = ""
+    budget: Optional[BudgetIn] = None
 
 
 @router.post("/api/agent/tokens")
 def api_agent_token_mint(body: TokenIn):
     """Human only. Mint an additional agent token with its OWN budget and approvals (the run id is the
-    token's ``id``). ``blackwall cage`` uses one per cage. The token is returned once."""
+    token's ``id``). ``blackwall cage`` uses one per cage. The token is returned once. An optional ``budget``
+    ({max_requests, max_duration_s, max_concurrent_jobs}) can only tighten the global policy for this token."""
     try:
-        t = security.mint_agent_token(body.label)
+        budget = body.budget.model_dump(exclude_none=True) if body.budget else {}
+        t = security.mint_agent_token(body.label, budget)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
-    return t | {"run_id": t["id"]}
+    return t | {"run_id": t["id"], "budget": agentpolicy.effective_budget(t["id"])}
 
 
 @router.get("/api/agent/tokens")
