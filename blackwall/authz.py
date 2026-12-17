@@ -263,6 +263,21 @@ def error_shaped(text: str) -> bool:
 
 
 EMPTY_WHY = "empty response, carries no data: the same reply for every caller proves nothing"
+PUBLIC_WHY = ("same response without credentials, and it names neither an id from the request nor any e-mail: "
+              "possibly a public response that is the same for everyone (a finding only if the content is not "
+              "meant to be public)")
+
+
+def names_object_or_user(url: str, text: str) -> bool:
+    """The body names the requested object (an id of 3+ digits / a UUID from the path or query) or some user (an
+    e-mail address). Without either, a reply that also comes back without credentials may simply be public: a
+    constant ``{"serverSocketVersion": "4.7.5"}`` for every caller. Only the finding's confidence and reason
+    change on it (tentative), never the verdict: the tool cannot tell a public constant from private data that
+    happens to carry no id or e-mail."""
+    if EMAIL_RX.search(text or ""):
+        return True
+    sp = urlsplit(url)
+    return any(t in (text or "") for t in ID_RX.findall(re.sub(r"[/=&]", " ", sp.path + " " + sp.query)))
 
 
 def carries_no_data(text: str) -> bool:
@@ -375,6 +390,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
+    low_hit = None
     if low_headers:
         baseline = None
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
@@ -391,12 +407,24 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         r = await send(rbase.url, cleaned(rbase.headers) + low_headers, rbase.body)
         v, row["low"] = cell(r, bool(changed), baseline, own)
         if v == "bypassed" and not trivial:
-            report("authz-bypass", base, f"{row['low']['reason']}: {r.status}, {len(r.text)} B", r)
+            low_hit = r     # reported below, once the reply without credentials is known
+    public = False
     if job["unauth"]:
         r = await send(base.url, cleaned(base.headers), base.body)
         v, row["unauth"] = cell(r, False)
         if v == "bypassed" and not trivial:
-            report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials", r)
+            # same reply with no credentials at all: if it names no requested id and no user, it may be public
+            public = not names_object_or_user(base.url, r.text)
+            if public:
+                row["unauth"]["reason"] = PUBLIC_WHY
+            report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials"
+                   + (f"; {PUBLIC_WHY}" if public else ""), r, "tentative" if public else "firm")
+    if low_hit is not None:
+        if public and not changed:
+            row["low"]["reason"] = PUBLIC_WHY
+        why = PUBLIC_WHY if public and not changed else row["low"]["reason"]
+        report("authz-bypass", base, f"{why}: {low_hit.status}, {len(low_hit.text)} B", low_hit,
+               "tentative" if public and not changed else "firm")
     if job.get("swap"):
         if not changed:
             row["swap_skipped"] = "no replacement matched this request"

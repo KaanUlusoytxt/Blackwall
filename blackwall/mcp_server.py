@@ -731,7 +731,8 @@ def _authz_compact(job: dict) -> dict:
     return {
         "job_id": job.get("id"), "state": job.get("state"), "done": job.get("done"), "total": job.get("total"),
         "summary": summary,
-        "issues": [{"type": f.get("type"), "name": f.get("name"), "url": f.get("url"), "evidence": f.get("evidence")}
+        "issues": [{"type": f.get("type"), "name": f.get("name"), "url": f.get("url"), "evidence": f.get("evidence"),
+                    **({"confidence": f["confidence"]} if f.get("confidence") else {})}
                    for f in job.get("found", [])],
         "log": job.get("log", [])[-5:],
         "rows": rows,

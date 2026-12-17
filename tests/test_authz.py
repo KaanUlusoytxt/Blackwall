@@ -41,6 +41,12 @@ class _App(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n) if n else b""
         _App.seen.append({"path": self.path, "headers": dict(self.headers), "body": body, "raw_len": n})
+        if self.path.startswith("/public/socket-info"):   # the same constant for every caller, logged in or not
+            return self._reply(200, '{"socketResource":"1001/01/0/0/socket.io","serverSocketVersion":"4.7.5",'
+                                    '"serverProtocolVersion":5}')
+        if self.path.startswith("/open/"):     # no auth check at all: the object itself leaks
+            fid = self.path.split("?")[0].rsplit("/", 1)[-1]
+            return self._reply(200, json.dumps({"file": fid, "name": "q3-plan.docx", "size": 4096}))
         cookie = self.headers.get("Cookie", "")
         sess = cookie.split("=", 1)[1] if cookie.startswith("s=") else ""
         me = OWNERS.get(sess)
@@ -717,3 +723,40 @@ def test_tool_client_drops_cookies_it_was_given_or_learned():
     req, _raw = httpsend.build_request(client, method="GET", url="http://127.0.0.1:1/x",
                                        headers=[("Cookie", "mine=1")], body=None)
     assert req.headers["cookie"] == "mine=1"
+
+
+def test_unauth_same_constant_for_everyone_is_tentative_not_firm(api, scan_scope, app_server):
+    """Field (Box notes clientSocketConnectionInfo): a small constant JSON for owner, other user and no session.
+    The verdict stays 'bypassed' (nothing is hidden), but the reason says it may be public and the findings are
+    tentative."""
+    a = _flow(app_server, "sessA", "/public/socket-info?fileId=2661419850488&_=1797543440973")
+    b = _flow(app_server, "sessB", "/own/200")
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True}).json()["job_id"])
+    row = job["rows"][0]
+    assert row["unauth"]["verdict"] == "bypassed" and row["unauth"]["reason"] == authz.PUBLIC_WHY
+    assert row["low"]["verdict"] == "bypassed" and row["low"]["reason"] == authz.PUBLIC_WHY
+    assert sorted((f["type"], f.get("confidence")) for f in job["found"]) == \
+        [("authz-bypass", "tentative"), ("authz-unauth", "tentative")]
+    conn = db.connect()
+    try:
+        conf = {r["type"]: r["confidence"] for r in conn.execute(
+            "SELECT type, confidence FROM issues WHERE url LIKE ?", (f"%{app_server}/public/socket-info%",))}
+    finally:
+        conn.close()
+    assert conf == {"authz-bypass": "tentative", "authz-unauth": "tentative"}
+
+
+def test_unauth_object_data_without_auth_stays_firm(api, scan_scope, app_server):
+    """The body names the requested id: that is the object's data, a firm finding as before."""
+    a = _flow(app_server, "sessA", "/open/2661419850488")
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "unauth": True}).json()["job_id"])
+    row = job["rows"][0]
+    assert row["unauth"]["verdict"] == "bypassed" and row["unauth"]["reason"] != authz.PUBLIC_WHY
+    assert [(f["type"], f.get("confidence")) for f in job["found"]] == [("authz-unauth", None)]
+
+
+def test_names_object_or_user():
+    url = "https://n.test/info?fileId=2661419850488&_=1797543440973"
+    assert not authz.names_object_or_user(url, '{"serverSocketVersion":"4.7.5","serverProtocolVersion":5}')
+    assert authz.names_object_or_user(url, '{"id":"2661419850488"}')
+    assert authz.names_object_or_user(url, '{"owner":"a@b.test"}')

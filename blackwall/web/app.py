@@ -1841,7 +1841,8 @@ def _tool_client(timeout: float = 20.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]})
 
 
-def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidence: str, r, flow_id: int) -> None:
+def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidence: str, r, flow_id: int,
+                       confidence: str = "firm") -> None:
     conn = db.connect()
     try:
         fid = flow_id
@@ -1853,12 +1854,13 @@ def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidenc
         passive.init(conn)
         passive.record(conn, {"type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{point}",
                               "evidence": evidence[:2000], "detail": point, "path": sp.path or "/",
-                              "confidence": "firm"}, {"host": sp.hostname, "url": base_url, "id": fid},
+                              "confidence": confidence}, {"host": sp.hostname, "url": base_url, "id": fid},
                        origin="active")
     finally:
         conn.close()
     job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0], "point": point,
-                         "evidence": evidence[:300], "url": base_url})
+                         "evidence": evidence[:300], "url": base_url,
+                         **({"confidence": confidence} if confidence != "firm" else {})})
 
 
 async def _run_tool(job: dict, coro) -> None:
@@ -2288,8 +2290,8 @@ async def api_authz(body: AuthzIn):
                     break
                 send = _sender(job, client, "authz", base.method, history=True)
 
-                def report(itype, b, evidence, r, _fid=fid):
-                    _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid)
+                def report(itype, b, evidence, r, confidence="firm", _fid=fid):
+                    _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
                 stored, own = _authz_history(fid, base, low)
                 row = await authz.test_request(job, base, send, report, stored, own)
                 row["flow_id"] = fid
