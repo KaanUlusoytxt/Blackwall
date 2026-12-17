@@ -312,7 +312,8 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
     assert "DISABLE_TELEMETRY" not in os.environ                                  # restored afterwards
     assert a.cmd == [sys.executable, "-m", "blackwall.hunt_agent", "--target", "https://target.test/app",
                      "--model", "m1", "--max-turns", "9", "--max-usd", "5.0", "--max-minutes", "3",
-                     "--auth", "api-key", "--out", str(out.resolve() / "work")]
+                     "--auth", "api-key", "--prompt-variant", "minimal", "--out", str(out.resolve() / "work")]
+    assert start["prompt_variant"] == "minimal"
     final = json.loads((out / "run.json").read_text())
     assert final["stop_reason"] == "done" and final["exit_code"] == 0 and final["finished_at"]
     assert final["findings"] == 3 and final["findings_proven"] == 2 and final["findings_candidate"] == 1
@@ -687,3 +688,20 @@ def test_hunt_prints_proven_and_candidate_counts(hunt_env, tmp_path, capsys):
     hunt_env["hook"] = lambda rd: (_result(rd, findings_proven=None, findings_candidate="x"), 0)[1]
     hunt.main(["https://target.test/", "--out", str(tmp_path / "r2")])
     assert "proven ?, candidates ?" in capsys.readouterr().err
+
+
+def test_prompt_variant_is_hidden_validated_and_travels_to_the_agent(hunt_env, tmp_path):
+    from blackwall import hunt_agent
+    assert hunt.PROMPT_VARIANTS == hunt_agent.PROMPT_VARIANTS and hunt.DEFAULT_PROMPT_VARIANT == "minimal"
+    assert "prompt-variant" not in hunt.build_parser().format_help()
+    with pytest.raises(SystemExit):
+        hunt.build_parser().parse_args(["u", "--prompt-variant", "nope"])
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r"), "--prompt-variant", "minimal"]) == 0
+    cmd = hunt_env["args"].cmd
+    assert cmd[cmd.index("--prompt-variant") + 1] == "minimal"
+    assert hunt_env["run_json_at_start"]["prompt_variant"] == "minimal"
+    assert json.loads((tmp_path / "r" / "run.json").read_text())["prompt_variant"] == "minimal"
+    # and the agent's own parser accepts exactly what the launcher passes
+    a = hunt_agent.parse_args(cmd[3:])
+    assert a.prompt_variant == "minimal"

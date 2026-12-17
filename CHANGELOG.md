@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- `blackwall hunt` now uses the short system prompt by default: job, safety, tools and the proof manual, and the first `finish` ends the run. On 12 XBOW benchmarks × 3 runs, the long prompt was not significantly better (72% vs 64% flags, p ≥ 0.5) and cost about 30% more; see `docs/benchmarks/hunt-xbow-ab-prompt.md`. The long prompt stays available through the hidden `--prompt-variant full`.
 
 ## v0.19.0 — 2026-12-17
 Proven findings (roadmap step 5): an agent's finding counts only when the engine has reproduced its proof.
