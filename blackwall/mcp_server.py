@@ -454,9 +454,6 @@ def send_request(
     }
 
 
-MAX_RANGE_VALUES = 2000        # most values one {"range": ...} payload source may produce
-
-
 def _payload_sources(payload_sets: list) -> tuple[list[list[str]], Optional[list[dict]]]:
     """``payload_sets`` entries are either a list of strings or ``{"range": [start, end, step?]}`` (integers, end
     inclusive). Returns ``(plain_sets, specs)``: no range -> the lists unchanged and ``None``; any range -> every
@@ -466,6 +463,7 @@ def _payload_sources(payload_sets: list) -> tuple[list[list[str]], Optional[list
         raise ValueError("payload_sets must be a non-empty list")
     if not any(isinstance(x, dict) for x in payload_sets):
         return payload_sets, None
+    from blackwall.agentpolicy import AGENT_MAX_RANGE     # the one limit (the engine enforces it too)
     specs: list[dict] = []
     for i, src in enumerate(payload_sets):
         if isinstance(src, list):
@@ -481,8 +479,8 @@ def _payload_sources(payload_sets: list) -> tuple[list[list[str]], Optional[list
         n = 0 if (end - start) * step < 0 else abs(end - start) // abs(step) + 1
         if n == 0:
             raise ValueError(f"payload_sets[{i}]: range {start}..{end} step {step} is empty (the step has the wrong sign)")
-        if n > MAX_RANGE_VALUES:
-            raise ValueError(f"payload_sets[{i}]: range has {n} values, the limit is {MAX_RANGE_VALUES}; "
+        if n > AGENT_MAX_RANGE:
+            raise ValueError(f"payload_sets[{i}]: range has {n} values, the limit is {AGENT_MAX_RANGE}; "
                              "narrow it or sweep in several runs")
         specs.append({"type": "numbers", "from": start, "to": end, "step": step})
     return [], specs
@@ -498,7 +496,6 @@ def run_intruder(
     concurrency: int = 10,
     timeout: float = 15.0,
     verify_tls: bool = False,
-    follow_redirects: bool = False,
     max_wait: float = 60.0,
     use_jar: bool = False,
 ) -> dict:
@@ -525,7 +522,6 @@ def run_intruder(
         concurrency: number of concurrent requests (default 10).
         timeout: per-request timeout (s).
         verify_tls: TLS verification.
-        follow_redirects: ignored — redirects are never followed via MCP (allow-list safety).
         max_wait: maximum wait for results (s).
         use_jar: default False = requests carry only the cookies in request_text (the shared
             cookie jar adds nothing). True = Intruder's jar behaviour (missing cookies added).
