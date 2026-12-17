@@ -312,8 +312,8 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
     assert "DISABLE_TELEMETRY" not in os.environ                                  # restored afterwards
     assert a.cmd == [sys.executable, "-m", "blackwall.hunt_agent", "--target", "https://target.test/app",
                      "--model", "m1", "--max-turns", "9", "--max-usd", "5.0", "--max-minutes", "3",
-                     "--auth", "api-key", "--prompt-variant", "minimal", "--out", str(out.resolve() / "work")]
-    assert start["prompt_variant"] == "minimal"
+                     "--auth", "api-key", "--out", str(out.resolve() / "work")]
+    assert "prompt_variant" not in start and "lab" not in start
     final = json.loads((out / "run.json").read_text())
     assert final["stop_reason"] == "done" and final["exit_code"] == 0 and final["finished_at"]
     assert final["findings"] == 3 and final["findings_proven"] == 2 and final["findings_candidate"] == 1
@@ -513,13 +513,6 @@ def test_L5_sub_second_minutes_rejected():
     assert cage._token_budget(cage.build_parser().parse_args(["--max-minutes", "0.5", "--", "true"])) == {"max_duration_s": 30}
 
 
-def test_L8_one_default_for_max_turns():
-    pytest.importorskip("claude_agent_sdk")
-    from blackwall import hunt_agent
-    assert hunt.DEFAULT_MAX_TURNS == hunt_agent.DEFAULT_MAX_TURNS == 60
-    assert hunt.DEFAULT_MAX_USD == hunt_agent.DEFAULT_MAX_USD
-
-
 def test_L7_agent_token_file_is_gitignored():
     from blackwall import paths
     assert "blackwall_agent_token" in (paths.SOURCE_ROOT / ".gitignore").read_text().split()
@@ -690,37 +683,12 @@ def test_hunt_prints_proven_and_candidate_counts(hunt_env, tmp_path, capsys):
     assert "proven ?, candidates ?" in capsys.readouterr().err
 
 
-def test_prompt_variant_is_hidden_validated_and_travels_to_the_agent(hunt_env, tmp_path):
+def test_the_agents_own_parser_accepts_exactly_what_the_launcher_passes(hunt_env, tmp_path):
     from blackwall import hunt_agent
-    assert hunt.PROMPT_VARIANTS == hunt_agent.PROMPT_VARIANTS and hunt.DEFAULT_PROMPT_VARIANT == "minimal"
-    assert "prompt-variant" not in hunt.build_parser().format_help()
-    with pytest.raises(SystemExit):
-        hunt.build_parser().parse_args(["u", "--prompt-variant", "nope"])
     hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
-    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r"), "--prompt-variant", "minimal"]) == 0
+    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r")]) == 0
     cmd = hunt_env["args"].cmd
-    assert cmd[cmd.index("--prompt-variant") + 1] == "minimal"
-    assert hunt_env["run_json_at_start"]["prompt_variant"] == "minimal"
-    assert json.loads((tmp_path / "r" / "run.json").read_text())["prompt_variant"] == "minimal"
-    # and the agent's own parser accepts exactly what the launcher passes
     a = hunt_agent.parse_args(cmd[3:])
-    assert a.prompt_variant == "minimal"
-
-
-def test_lab_flag_is_hidden_defaults_off_and_travels_to_the_agent(hunt_env, tmp_path):
-    from blackwall import hunt_agent
-    assert "lab" not in hunt.build_parser().format_help()
-    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
-    # default: no --lab anywhere in the forwarded command or in run.json
-    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r1")]) == 0
-    assert "--lab" not in hunt_env["args"].cmd
-    assert hunt_env["run_json_at_start"]["lab"] is False
-    assert json.loads((tmp_path / "r1" / "run.json").read_text())["lab"] is False
-
-    assert hunt.main(["https://target.test/app", "--out", str(tmp_path / "r2"), "--lab"]) == 0
-    cmd = hunt_env["args"].cmd
-    assert "--lab" in cmd
-    assert hunt_env["run_json_at_start"]["lab"] is True
-    assert json.loads((tmp_path / "r2" / "run.json").read_text())["lab"] is True
-    a = hunt_agent.parse_args(cmd[3:])
-    assert a.lab is True
+    assert a.target == "https://target.test/app" and a.model == hunt.DEFAULT_MODEL and a.max_turns == hunt.DEFAULT_MAX_TURNS
+    help_text = hunt.build_parser().format_help()
+    assert "prompt-variant" not in help_text and "--lab" not in help_text

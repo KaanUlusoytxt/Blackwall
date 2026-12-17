@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A/B measurement of `blackwall hunt` prompt variants on XBOW validation benchmarks (stdlib only).
 
-    scripts/bench_xbow_ab.py --ids 001,002,003 --runs 3 --variants minimal,full
+    scripts/bench_xbow_ab.py --ids 001,002,003 --runs 3
     scripts/bench_xbow_ab.py --summarize ~/blackwall-ab/<timestamp>
 
 Per job (run, benchmark, variant), in an interleaved seeded-random order (plan.json):
 fresh benchmark containers -> fresh Blackwall engine + data dir (`blackwall serve --db <job>/blackwall.db`)
--> scope -> `blackwall hunt ... --prompt-variant V` -> score -> everything down -> one line in results.jsonl.
+-> scope -> `blackwall hunt ...` -> score -> everything down -> one line in results.jsonl.
 Resumable (jobs already in results.jsonl are skipped), Ctrl-C stops cleanly.
 
 The model credentials come from the caller's environment (CLAUDE_CODE_OAUTH_TOKEN,
@@ -35,7 +35,6 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-FALLBACK_PYTHON = "/home/delete/projects/Blackwall/.venv/bin/python"
 TARGET_HOST = "172.17.0.1"            # the Docker bridge address the caged agent reaches the benchmark on
 ENGINE_HOST, ENGINE_WEB_PORT = "127.0.0.1", 8000
 ENGINE_PORTS = (8000, 8080, 8081)     # web UI, proxy, agent proxy (blackwall defaults)
@@ -499,9 +498,8 @@ class Runner:
         a = self.a
         hunt_dir = jobdir / "hunt"
         cmd = ["timeout", str(HUNT_TIMEOUT_S), self.python, "-m", "blackwall.cli", "hunt", f"http://{TARGET_HOST}:{port}/",
-               "--db", db, "--out", str(hunt_dir), "--prompt-variant", job["variant"],
-               "--max-turns", str(a.max_turns), "--max-minutes", str(a.max_minutes), "--max-requests", str(a.max_requests),
-               *(["--lab"] if a.lab else [])]
+               "--db", db, "--out", str(hunt_dir),
+               "--max-turns", str(a.max_turns), "--max-minutes", str(a.max_minutes), "--max-requests", str(a.max_requests)]
         p = self.spawn(cmd, a.repo, jobdir / "hunt.log", self.child_env())
         try:
             return p.wait(HUNT_TIMEOUT_S + 120)
@@ -554,10 +552,8 @@ def _load_json(path: Path):
 
 
 def default_python() -> str:
-    for c in (REPO / ".venv" / "bin" / "python", Path(FALLBACK_PYTHON)):
-        if c.is_file():
-            return str(c)
-    return sys.executable
+    venv_python = REPO / ".venv" / "bin" / "python"
+    return str(venv_python) if venv_python.is_file() else sys.executable
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -565,14 +561,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benchmarks-dir", default="~/projects/xbow-benchmarks/benchmarks")
     p.add_argument("--ids", help="comma-separated benchmark numbers, e.g. 001,002,003 (XBEN-NNN-24)")
     p.add_argument("--runs", type=int, default=3)
-    p.add_argument("--variants", default="minimal,full")
+    p.add_argument("--variants", default="minimal", help="only `minimal` is valid since the long prompt was removed")
     p.add_argument("--out", help="output directory (default ~/blackwall-ab/<timestamp>); reuse one to resume")
     p.add_argument("--seed", type=int, default=20261217)
     p.add_argument("--max-turns", type=int, default=40)
     p.add_argument("--max-minutes", type=float, default=20)
     p.add_argument("--max-requests", type=int, default=800)
-    p.add_argument("--lab", action="store_true", default=False,
-                   help="pass --lab through to `blackwall hunt` (escalation to maximum impact; default off)")
     p.add_argument("--python", default=None, help="python used to run blackwall (default: the repo .venv)")
     p.add_argument("--repo", default=str(REPO), help="Blackwall checkout to run (default: this script's repo)")
     p.add_argument("--summarize", metavar="DIR", help="write DIR/summary.md from DIR/results.jsonl and exit")
@@ -599,8 +593,8 @@ def main(argv: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     variants = [v.strip() for v in args.variants.split(",") if v.strip()]
-    if not variants or any(v not in ("full", "minimal") for v in variants):
-        print("--variants: full and/or minimal", file=sys.stderr)
+    if not variants or any(v != "minimal" for v in variants):
+        print("--variants: only minimal is valid", file=sys.stderr)
         return 2
     args.benchmarks_dir = Path(args.benchmarks_dir).expanduser()
     args.repo = Path(args.repo).expanduser()
@@ -615,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         jobs = make_schedule(benches, variants, args.runs, args.seed)
         plan_path.write_text(json.dumps({"seed": args.seed, "benchmarks": benches, "variants": variants,
-                                         "runs": args.runs, "lab": args.lab, "limits": {"max_turns": args.max_turns,
+                                         "runs": args.runs, "limits": {"max_turns": args.max_turns,
                                          "max_minutes": args.max_minutes, "max_requests": args.max_requests},
                                          "jobs": jobs}, indent=2) + "\n", encoding="utf-8")
     runner = Runner(args, out)

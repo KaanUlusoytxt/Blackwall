@@ -32,22 +32,17 @@ from pathlib import Path
 from typing import Any
 
 from blackwall import cage
+from blackwall.hunt_agent import DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV
 
 EXIT_REFUSED = cage.EXIT_REFUSED
-DEFAULT_MODEL = "claude-sonnet-5-5"
-DEFAULT_MAX_TURNS = 60          # one default: hunt_agent's own default is the same (a test pins it)
-DEFAULT_MAX_USD = 5.0
 AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_SUBSCRIPTION_ENV)
-# Maintainer-only switch for local testing: enables the unlisted `--auth subscription` path (the Claude Code login
-# copied into the cage). Not documented and not offered to users: third-party products may not offer claude.ai login.
-DEV_SUBSCRIPTION_ENV = "BLACKWALL_HUNT_DEV_SUBSCRIPTION"
+# DEV_SUBSCRIPTION_ENV (hunt_agent): maintainer-only switch for local testing; enables the unlisted `--auth subscription`
+# path (the Claude Code login copied into the cage). Not documented and not offered to users: third-party products may not offer claude.ai login.
 CREDENTIALS_REL = ".claude/.credentials.json"   # the Claude Code login: the ONLY file of ~/.claude the cage gets
 RESULT_MAX_BYTES = 1 << 20      # result.json comes from the caged agent: never read more than this
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
 AGENT_MODULE = "blackwall.hunt_agent"
-PROMPT_VARIANTS = ("full", "minimal")   # same names as hunt_agent's (a test pins it)
-DEFAULT_PROMPT_VARIANT = "minimal"
 # the agent SDK's bundled CLI must not wait on telemetry / update hosts the cage blocks
 CLI_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
 STOP_REASONS = ("done", "max_turns", "budget", "error", "interrupted")
@@ -112,22 +107,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--proxy-port", type=int, default=int(os.environ.get("PROXY_PORT", "8080") or 8080),
                    help="Blackwall's proxy port (default 8080, env PROXY_PORT)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
-    # measurement only (docs/plans/hunt.md): which system prompt the agent gets; not part of the public surface
-    p.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default=DEFAULT_PROMPT_VARIANT, help=argparse.SUPPRESS)
-    # deliberately vulnerable lab/CTF target only: escalates confirmed bugs to maximum impact; not part of
-    # the public surface (bug-bounty programs forbid this by default)
-    p.add_argument("--lab", action="store_true", default=False, help=argparse.SUPPRESS)
     return p
 
 
 def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float = DEFAULT_MAX_USD,
-                  max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
-                  prompt_variant: str = DEFAULT_PROMPT_VARIANT, lab: bool = False) -> list[str]:
+                  max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key") -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
     return [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
             "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
-            "--auth", auth, "--prompt-variant", prompt_variant, "--out", str(out)] + (["--lab"] if lab else [])
+            "--auth", auth, "--out", str(out)]
 
 
 def check_target(url: str, scope: dict) -> str:
@@ -334,8 +323,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     limits = {"max_turns": args.max_turns, "max_requests": args.max_requests, "max_minutes": args.max_minutes,
               "max_usd": args.max_usd}
     run: dict[str, Any] = {
-        "target": args.url, "host": host, "model": args.model, "auth": auth, "prompt_variant": args.prompt_variant,
-        "lab": bool(args.lab), "limits": limits, "work_dir": str(work_dir),
+        "target": args.url, "host": host, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
         "git_commit": _git_commit(), "engine": None, "stop_reason": None,
     }
@@ -354,8 +342,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         *(["--env-keep", DEV_SUBSCRIPTION_ENV] if auth == "subscription" else []),
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
-        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth,
-                                    args.prompt_variant, args.lab)])
+        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
 
