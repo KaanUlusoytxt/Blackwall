@@ -12,6 +12,7 @@ Short notes per release; the full text of each is on the
 - `run_intruder`: a payload position may now be `{"range": [start, end, step?]}` (at most 2000 values) instead of a typed-out list, to sweep a sequential id; it is charged and approved exactly like a listed payload (`agentpolicy._plan_intruder`).
 - `scripts/bench_xbow_ab.py`: job directories are now neutral (`job-NNNN`, from the job's position in the schedule) instead of `run<N>-<bench>-<variant>`, so the hunting agent's own cwd never carries the benchmark id or prompt-variant name; the run/bench/variant mapping lives only in `plan.json` and `results.jsonl`.
 - Removed: `scripts/bench_xbow_ab.py` only accepts `--variants minimal` (a `plan.json` made with another variant is refused on resume), and the `FLAG{…}` exception in the hunt agent's redaction: a secret-named field is now redacted whatever it holds. Dead code and duplicated defaults were dropped too, and `run_intruder` no longer lists its unused `follow_redirects` parameter.
+- Fixed: the agent browser no longer freezes when a click opens a new tab (`window.open`, `target=_blank`): the popup stayed paused at `about:blank` until its auto-attached debugger resumed it, so the click and every later call timed out. A tab that truly stops answering no longer leaves the session `alive: false`: it moves to a tab that answers, or the error names the stuck tab ids and URLs.
 
 ## v0.19.0 — 2026-12-17
 Proven findings (roadmap step 5): an agent's finding counts only when the engine has reproduced its proof.

@@ -233,6 +233,27 @@ def test_cdp_headed_args(monkeypatch, tmp_path):
     assert prof.exists()   # a persistent profile survives close
 
 
+def test_info_leaves_an_unresponsive_tab_or_names_it(fake, tmp_path):
+    s = agentbrowser.AgentSession("S", "127.0.0.1:8081", profile=tmp_path / "p")
+    fb = fake.instances[0]
+    fb.pages.append({"targetId": "T2", "type": "page", "url": "http://t2/"})
+    orig = fb.call
+    dead = {"S-T1"}
+
+    def call(method, params=None, session=None, timeout=None):
+        if method == "Runtime.evaluate" and session in dead:
+            raise cdp.CDPError("timeout waiting for Runtime.evaluate")
+        return orig(method, params, session, timeout)
+    fb.call = call
+    out = s.info()                       # T1 is frozen: the session moves on to T2
+    assert out["alive"] is True and out["target"] == "T2"
+    dead.add("S-T2")
+    s.target = "T1"
+    out = s.info()                       # nothing answers: the error names the tabs
+    assert out["alive"] is False and "T1" in out["error"] and "http://t2/" in out["error"]
+    s.close()
+
+
 @pytest.mark.skipif(os.environ.get("BLACKWALL_REAL_BROWSER") != "1" or browser.find_browser() is None,
                     reason="opens a visible window: set BLACKWALL_REAL_BROWSER=1 (needs Chromium + a display)")
 def test_real_browser_roundtrip(api, tmp_path, monkeypatch, wire):
@@ -253,3 +274,44 @@ def test_real_browser_roundtrip(api, tmp_path, monkeypatch, wire):
         assert base64.b64decode(shot["png_base64"]).startswith(b"\x89PNG")
     finally:
         api.post("/api/agent-browser/close", json={"name": "R"})
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_real_click_opening_popup_follows_new_tab(tmp_path, monkeypatch):
+    """window.open(relative, '_blank', '') from a click: the popup used to stay frozen (about:blank,
+    never navigating, never painting) while auto-attached and unresumed, which blocked the click's
+    mouse ack and every later call on the new tab."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):      # also the "proxy": the browser sends absolute URLs
+        def do_GET(self):
+            if "/notes/create_note" in self.path:
+                body = b"<title>created</title><h1>created</h1>"
+            else:
+                body = (b"<title>main</title><button id=b onclick=\"window.open('/notes/create_note?x=1',"
+                        b"'_blank','')\">go</button>")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True, "timeout": 10.0}))
+    s = agentbrowser.AgentSession("P", f"127.0.0.1:{srv.server_address[1]}", profile=tmp_path / "prof")
+    try:
+        s.nav("http://site.test/")
+        out = s.click(selector="#b")
+        assert out["alive"] is True, out
+        assert out["url"] == "http://site.test/notes/create_note?x=1" and out["title"] == "created"
+        assert s.evaluate("document.body.innerText").strip() == "created"
+        assert base64.b64decode(s.screenshot()["png_base64"]).startswith(b"\x89PNG")
+    finally:
+        s.close()
+        srv.shutdown()
