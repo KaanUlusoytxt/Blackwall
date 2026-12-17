@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 WRAPPER = '''
 import os, socket
-from blackwall import netguard
+from blackwall import netguard, netcfg
+netcfg.AGENT_PASSTHROUGH_PORTS += (int(os.environ["BW_TEST_PT_PORT"]),)   # the sink's random port stands in for 443
 _ip = os.environ["BW_TEST_PUBLIC_IP"]
 _orig = netguard.blocked_reason
 if os.environ.get("BW_TEST_PRIVATE") != "1":   # "1": the names resolve to an address the guard keeps blocking
@@ -105,6 +106,7 @@ def agent(tmp_path, monkeypatch):
         config.save(dict(before, scope_enabled=True, allowed_hosts=list(scope), excluded_hosts=[],
                          cage_allow_hosts=list(allow), network=net))
         env = dict(os.environ, PYTHONPATH=str(ROOT), AGENT_PROXY_PORT=str(agent_port), BW_TEST_PUBLIC_IP=ip,
+                   BW_TEST_PT_PORT=str(sink.port),
                    BW_TEST_PRIVATE="1" if private else "0")
         opts = ["--mode", "regular", "--mode", f"regular@{agent_port}", "--set", "connection_strategy=lazy",
                 "--set", f"confdir={tmp_path / 'conf'}"]
@@ -279,3 +281,27 @@ def test_allow_host_tunnel_requires_matching_sni(agent):
         out = _connect(agent, target, payload)
         assert b"SECRET" not in out
     assert sink.conns == before
+
+
+def test_ignore_hosts_sni_cannot_open_a_raw_relay_to_an_in_scope_host(agent):
+    sink = agent["sink"]
+    agent["start"](scope=("inscope.example",), passthrough=("pass.example",))
+    # in-scope CONNECT, then the SNI of a pass-through host (what mitmproxy's own ignore_hosts matches) + raw bytes
+    out = _connect(agent, f"inscope.example:{sink.port}", _hello("pass.example") + b"RAWEXFIL /secret\r\n")
+    assert b"SECRET" not in out
+    assert sink.conns == 0 and b"RAWEXFIL" not in sink.data
+
+
+def test_regex_passthrough_entry_is_not_tunnelled_on_the_agent_listener(agent):
+    sink = agent["sink"]
+    agent["start"](passthrough=(r"pass\.ex",))
+    out = _connect(agent, f"pass.exfil.example:{sink.port}", _hello("pass.exfil.example"))
+    assert b"SECRET" not in out and sink.conns == 0
+
+
+def test_passthrough_tunnel_is_only_for_port_443(agent):
+    sink = agent["sink"]
+    agent["start"](passthrough=("pass.example",))
+    out = _connect(agent, f"pass.example:{sink.port + 1}", _hello("pass.example"))
+    assert out.startswith(b"HTTP/1.1 403") and b"SECRET" not in out and sink.conns == 0
+    assert netcfg.AGENT_PASSTHROUGH_PORTS[0] == 443

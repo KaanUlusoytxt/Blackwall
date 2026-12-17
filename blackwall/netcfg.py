@@ -83,18 +83,28 @@ def reaches_loopback(entry: str) -> bool:
     return any(rex.search(f"{h}:{p}") for h in samples for p in (80, 443, 8000))
 
 
+# Ports the agent listener tunnels for ``network.passthrough`` (entries carry no port; same default
+# as ``cage_allow_hosts``).
+AGENT_PASSTHROUGH_PORTS = (443,)
+_PLAIN_ENTRY = re.compile(r"^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
+
+
 def passthrough_tunnel_allowed(host: str, port: int | str, settings: dict) -> bool:
     """May the agent listener open an inspected-at-the-edge tunnel (TLS + matching SNI only, see
     ``BlackwallAddon.next_layer``) to host:port because of the pass-through list? Same pattern
     meaning as the ``ignore_hosts`` option. Only named hosts: never loopback / the UI, never an IP
-    literal (it has no SNI to check), and entries that reach loopback are not applied here either."""
+    literal (it has no SNI to check), and entries that reach loopback are not applied here either.
+    Only plain ``host`` / ``*.host`` entries and only ``AGENT_PASSTHROUGH_PORTS`` count here; regex
+    entries stay a main-listener feature."""
     from blackwall import config, netguard
     h = config.bare_host(host)
     if not h or config.is_loopback_host(h) or h in config.ui_hosts() or netguard.parse_ip(h) is not None:
         return False
+    if int(port) not in AGENT_PASSTHROUGH_PORTS:
+        return False
     target = f"{h}:{int(port)}"
     for entry in settings.get("passthrough") or ():
-        if netguard.parse_ip(entry) is not None or reaches_loopback(entry):
+        if not _PLAIN_ENTRY.match(entry) or netguard.parse_ip(entry) is not None or reaches_loopback(entry):
             continue
         if re.search(host_pattern(entry), target, re.IGNORECASE):
             return True

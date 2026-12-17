@@ -146,9 +146,16 @@ class BlackwallAddon:
             return
         via = self._agent_tunnel_source(addr[0], addr[1])
         if not via:
-            if not starts_like_tls_record(data):
+            if starts_like_tls_record(data):
+                # The intercepting path, judged by ``request``. Set up here (the same two layers as
+                # mitmproxy's own TLS branch) so its ``ignore_hosts`` check, which would also match
+                # an SNI naming a pass-through host, never gets to open an unchecked tunnel.
+                server_tls = layers.ServerTLSLayer(context)
+                server_tls.child_layer = layers.ClientTLSLayer(context)
+                nextlayer.layer = server_tls
+            else:
                 nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)
-            return   # TLS: the default (intercepting) path, judged by ``request``
+            return
         label = "cage" if via == "cage_allow_hosts" else "agent"
         if netguard.parse_ip(addr[0]) is not None:
             # an IP the user listed by hand: no name to confuse (a client sends no SNI for an IP)
