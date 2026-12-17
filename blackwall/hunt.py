@@ -152,7 +152,7 @@ def resolve_auth(choice: str, environ: Any = None) -> str:
         choice = "api-key" if have_key or not dev_sub else "subscription"
     if choice == "api-key" and not have_key:
         raise cage.CageError(need_key)
-    if choice == "subscription" and not credentials_path().is_file():
+    if choice == "subscription" and not environ.get("CLAUDE_CODE_OAUTH_TOKEN") and not credentials_path().is_file():
         raise cage.CageError(f"(dev) ~/{CREDENTIALS_REL} does not exist: log in with Claude Code first.")
     return choice
 
@@ -325,6 +325,8 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--engine", engine, "--proxy-port", str(args.proxy_port),
         "--workdir", str(work_dir), "--clean-env", "--env-keep", "PYTHONPATH",
         *(["--env-keep", "ANTHROPIC_API_KEY"] if auth == "api-key"
+          # (dev) a long-lived `claude setup-token` token needs no refresh; else copy the login file only
+          else ["--env-keep", "CLAUDE_CODE_OAUTH_TOKEN"] if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
           else ["--home-from", str(Path.home()), "--home-keep", CREDENTIALS_REL]),
         *(a for k in CLI_ENV for a in ("--env-keep", k)),
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
@@ -333,7 +335,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
 
-    if auth == "subscription":
+    if auth == "subscription" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         _warn_login_expiry(args.max_minutes)
     status: dict = {}
     signalled: list[int] = []

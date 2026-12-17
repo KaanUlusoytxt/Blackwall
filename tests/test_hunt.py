@@ -250,6 +250,17 @@ def test_hunt_dev_subscription_stages_only_the_credentials_file(hunt_env, monkey
     assert not a.home_from and "ANTHROPIC_API_KEY" in a.env_keep and a.cmd[a.cmd.index("--auth") + 1] == "api-key"
 
 
+def test_hunt_dev_subscription_prefers_a_setup_token_over_the_login_file(hunt_env, monkeypatch, tmp_path):
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv(hunt.DEV_SUBSCRIPTION_ENV, "1")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r")]) == 0   # no login file needed
+    a = hunt_env["args"]
+    assert not a.home_from and "CLAUDE_CODE_OAUTH_TOKEN" in a.env_keep and "ANTHROPIC_API_KEY" not in a.env_keep
+    assert a.cmd[a.cmd.index("--auth") + 1] == "subscription"
+
+
 def test_cage_home_copy_takes_one_nested_file(tmp_path):
     src, dst = tmp_path / "src", tmp_path / "dst"
     (src / ".claude" / "skills").mkdir(parents=True)
