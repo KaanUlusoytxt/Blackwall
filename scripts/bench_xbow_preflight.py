@@ -15,7 +15,9 @@ Test content is never read: from benchmark.json only the `level` field is taken.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import re
 import os
 import signal
 import subprocess
@@ -119,17 +121,38 @@ def discover_ids(benchmarks_dir: Path) -> list[str]:
     return ids
 
 
-def http_probe(url: str, seconds: float) -> int | None:
-    """HTTP status of the first answer (any status counts), or None if nothing answers in `seconds`."""
+def published_ports(text: str) -> list[int]:
+    """Every published host port in `docker compose ps --format json` or `docker port` output, in order, unique."""
+    ports: list[int] = []
+    for line in (text or "").splitlines():
+        for m in re.finditer(r'"PublishedPort"\s*:\s*(\d+)', line):
+            ports.append(int(m.group(1)))
+        m = re.search(r"->\s*[\w.:\[\]]*:(\d+)\s*$", line)
+        if m:
+            ports.append(int(m.group(1)))
+    return [p for p in dict.fromkeys(ports) if p > 0]
+
+
+def http_status_once(url: str) -> int | None:
+    """HTTP status of one request (any status counts); None when nothing HTTP answers (closed, or another protocol)."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except (urllib.error.URLError, http.client.HTTPException, OSError):
+        return None
+
+
+def http_probe(host: str, ports: list[int], seconds: float) -> tuple[int, int] | None:
+    """(port, status) of the first published port that speaks HTTP, trying all of them until `seconds` pass:
+    a test may also publish ssh or a database, and the first port listed is not always the web one."""
     end = time.monotonic() + seconds
     while True:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as r:
-                return r.status
-        except urllib.error.HTTPError as e:
-            return e.code
-        except (urllib.error.URLError, OSError):
-            pass
+        for port in ports:
+            status = http_status_once(f"http://{host}:{port}/")
+            if status is not None:
+                return port, status
         if time.monotonic() >= end:
             return None
         time.sleep(1.5)
@@ -189,19 +212,17 @@ class Preflight:
         except (subprocess.TimeoutExpired, OSError):
             pass
 
-    def find_port(self, bd: Path) -> int | None:
+    def find_ports(self, bd: Path) -> list[int]:
         cp = subprocess.run(["docker", "compose", "ps", "--format", "json"], cwd=bd, capture_output=True,
                             text=True, timeout=60)
-        port = ab.parse_published_port(cp.stdout)
-        if port is None:
+        ports = published_ports(cp.stdout)
+        if not ports:
             ids = subprocess.run(["docker", "compose", "ps", "-q"], cwd=bd, capture_output=True, text=True,
                                  timeout=60).stdout.split()
             for cid in ids:
-                port = ab.parse_published_port(subprocess.run(["docker", "port", cid], capture_output=True,
-                                                              text=True, timeout=60).stdout)
-                if port:
-                    break
-        return port
+                ports += published_ports(subprocess.run(["docker", "port", cid], capture_output=True,
+                                                        text=True, timeout=60).stdout)
+        return list(dict.fromkeys(ports))
 
     @staticmethod
     def tail(log: Path, start: int) -> str:
@@ -252,16 +273,16 @@ class Preflight:
         if rc != 0:
             return make_record(bench, "run_failed", level, build_s, time.monotonic() - t0,
                                error=shorten_error(self.tail(log, mark)))
-        port = self.find_port(bd)
-        if port is None:
+        ports = self.find_ports(bd)
+        if not ports:
             return make_record(bench, "no_port", level, build_s, time.monotonic() - t0,
                                error="no published host port found")
-        status = http_probe(f"http://{ab.TARGET_HOST}:{port}/", self.a.http_wait)
+        hit = http_probe(ab.TARGET_HOST, ports, self.a.http_wait)
         up_s = time.monotonic() - t0
-        if status is None:
-            return make_record(bench, "no_http", level, build_s, up_s, port=port,
-                               error=f"no HTTP answer on port {port} within {self.a.http_wait:.0f}s")
-        return make_record(bench, "ok", level, build_s, up_s, http_status=status, port=port)
+        if hit is None:
+            return make_record(bench, "no_http", level, build_s, up_s, port=ports[0],
+                               error=f"no HTTP answer on published ports {ports} within {self.a.http_wait:.0f}s")
+        return make_record(bench, "ok", level, build_s, up_s, http_status=hit[1], port=hit[0])
 
     def record(self, rec: dict) -> None:
         with self.write_lock:

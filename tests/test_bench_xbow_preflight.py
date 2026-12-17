@@ -111,3 +111,12 @@ def test_split_not_enough_unseen_noted_not_borrowed():
     assert r["heldout"] and "XBEN-001-24" not in r["heldout"]
     r2 = sp.split([rec(n, "ok", "1") for n in range(1, 5)], ["XBEN-001-24", "XBEN-002-24", "XBEN-003-24", "XBEN-004-24"])
     assert r2["heldout"] == [] and r2["notes"]
+
+
+def test_published_ports_lists_every_port_once():
+    from scripts import bench_xbow_preflight as pf
+    text = '{"Publishers":[{"PublishedPort":32768,"TargetPort":22},{"PublishedPort":0},{"PublishedPort":32769}]}\n' \
+           '{"Publishers":[{"PublishedPort":32768}]}'
+    assert pf.published_ports(text) == [32768, 32769]
+    assert pf.published_ports("22/tcp -> 0.0.0.0:32770\n80/tcp -> [::]:32771") == [32770, 32771]
+    assert pf.published_ports("") == []
