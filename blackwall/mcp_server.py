@@ -30,6 +30,7 @@ Environment variables:
 from __future__ import annotations
 
 import base64
+import functools
 import hmac
 import json
 import os
@@ -38,6 +39,7 @@ from typing import Any, Optional, Union
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 from blackwall import security
@@ -60,7 +62,43 @@ def _clip(text, limit):
             f"increase max_body_chars or use get_flow for the full body]")
 
 
-mcp = MCPServer("blackwall")
+class _RefusedValue(ToolError, ValueError):
+    """A ValueError the model must read (still a ValueError for direct callers)."""
+
+
+class _RefusedRuntime(ToolError, RuntimeError):
+    """A RuntimeError / httpx error the model must read (still a RuntimeError for direct callers)."""
+
+
+class _BlackwallMCP(MCPServer):
+    """MCPServer whose tools report their anticipated failures to the model.
+
+    The MCP SDK (2.x) shows the model only ``Error executing tool <name>`` for any exception
+    other than ``ToolError``. Blackwall's tools signal refusals the agent must read and act on
+    (out of scope, pending approval, budget reached, bad argument, engine unreachable) with
+    ``ValueError`` / ``RuntimeError`` / ``httpx.HTTPError``; those are re-raised as ``ToolError``
+    with the same text. Anything else stays a masked crash (logged server-side only).
+    """
+
+    def tool(self, *args, **kwargs):
+        register = super().tool(*args, **kwargs)
+
+        def decorator(fn):
+            @functools.wraps(fn)
+            def wrapper(*a, **kw):
+                try:
+                    return fn(*a, **kw)
+                except ToolError:
+                    raise
+                except ValueError as exc:
+                    raise _RefusedValue(str(exc) or type(exc).__name__) from exc
+                except (RuntimeError, httpx.HTTPError) as exc:
+                    raise _RefusedRuntime(str(exc) or type(exc).__name__) from exc
+            return register(wrapper)
+        return decorator
+
+
+mcp = _BlackwallMCP("blackwall")
 
 
 # ---------------------------------------------------------------------------

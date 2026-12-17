@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- MCP: refusals (out of scope, pending approval, budget reached, bad argument, engine unreachable) now reach the agent with their reason; the MCP SDK 2.x showed only "Error executing tool <name>". Real crashes stay masked.
 - `blackwall cage`: a source checkout's `mcp_server.py` is bound read-only (the file only), so the caged agent's Blackwall MCP server starts. Verified live: Claude Code in the cage called `get_agent_status` with the cage's own token; an out-of-scope `send_request` was refused.
 
 ## v0.17.0 — 2026-12-17
