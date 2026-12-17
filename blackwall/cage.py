@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import errno
 import ipaddress
 import json
 import os
@@ -293,6 +294,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
         "ro_paths": _tool_paths(args.cmd, ro_extra, home),
+        "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
     }
@@ -807,7 +809,30 @@ _SKIP_RO_FS = {"proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2", "securi
                "tracefs", "bpf", "pstore", "configfs", "fusectl", "binfmt_misc", "autofs"}
 
 
-def _make_readonly(rw_exact: set[str], rw_tree: str) -> None:
+def _unreachable(path: str) -> bool:
+    """True if the CALLER (real uid, checked outside the cage) cannot reach ``path``: some ancestor
+    directory denies it search (x) permission. Such a path cannot be read or written by the caged
+    command either, whatever its mount flags are."""
+    parts = Path(path).parts
+    cur = Path(parts[0]) if parts else Path("/")
+    for part in parts[1:-1] if len(parts) > 1 else []:
+        cur = cur / part
+        try:
+            if not os.access(cur, os.X_OK):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def unreachable_mounts() -> list[str]:
+    """Mount points the caller cannot reach at all (e.g. Docker's overlay mounts under the root-only
+    /var/lib/docker). Computed OUTSIDE the cage with the caller's real uid; inside, a mount the helper
+    may not remount read-only (a locked mount from the host) is skipped ONLY if it is in this list."""
+    return sorted({mp for mp, _fs in _mountinfo() if _unreachable(mp)})
+
+
+def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str] = frozenset()) -> None:
     """Remount every mount read-only except the writable ones: the mounts listed in ``rw_exact`` (our
     private tmpfs mounts) and everything at or under ``rw_tree`` (the work dir). Fails closed."""
     for mp, fstype in _mountinfo():
@@ -820,6 +845,8 @@ def _make_readonly(rw_exact: set[str], rw_tree: str) -> None:
         except FileNotFoundError:
             continue                    # covered by one of our tmpfs mounts: not visible any more
         except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EACCES) and mp in unreachable:
+                continue                # a locked host mount the caller cannot reach anyway (Docker overlays)
             raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}") from exc
 
 
@@ -951,7 +978,7 @@ def _build_filesystem(spec: dict) -> None:
 
     # 5. Everything read-only, except the work dir and the private scratch mounts.
     rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}     # (/dev/pts is its own devpts instance)
-    _make_readonly(rw, workdir)
+    _make_readonly(rw, workdir, frozenset(spec.get("unreachable_mounts") or ()))
     # the sockdir and tool binds are read-only on purpose: connect() to a socket needs no write access.
 
 
