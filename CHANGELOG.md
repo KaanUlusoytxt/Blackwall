@@ -4,11 +4,19 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+
+## v0.18.0 — 2026-12-17
+`blackwall hunt`: an unattended agent inside the cage (roadmap step 4), per-run budgets, cage fixes.
+
+**Read this first:** hunt findings are **candidates**, not proof; a human verifies them. First measurement on XBOW validation benchmarks 001–005: 3/5 flags in each of two runs (a different three), 0 false flags, all traffic in scope (`docs/benchmarks/hunt-xbow-first5.md`). The benchmarks are public and saturated; read the numbers as "the pipeline works", not as a skill score.
+
 - `blackwall hunt URL`: an unattended model agent (Claude Agent SDK) tests ONE in-scope host inside `blackwall cage`, with an explicit Blackwall MCP tool list (no browser tools), a per-run token whose budget can only tighten the policy, and a run directory (`~/blackwall-hunts/…`: run.json kept outside the agent's writable `work/`, findings as candidates, redacted transcript, report). Needs your own `ANTHROPIC_API_KEY`. Reviewed in two independent rounds.
 - Agent tokens: `POST /api/agent/tokens` accepts a `budget` that can only tighten the global policy; `blackwall cage` gets `--label --max-requests --max-minutes --max-jobs`.
 - `blackwall cage`: works with Docker running (locked host mounts the caller cannot reach are skipped; anything else still fails closed); data/config/CA dirs outside $HOME are covered with tmpfs; `--ro` of a protected dir is refused.
+- hunt agent: DEPTH rules in the system prompt (push each bug to full impact, adapt to the application's feedback, keep testing while budget is left); the first `finish()` returns a checklist, a second call ends the run. Finding text and `FLAG{…}` evidence are not touched by name-shape redaction; credentials still are.
 - MCP: refusals (out of scope, pending approval, budget reached, bad argument, engine unreachable) now reach the agent with their reason; the MCP SDK 2.x showed only "Error executing tool <name>". Real crashes stay masked.
 - `blackwall cage`: a source checkout's `mcp_server.py` is bound read-only (the file only), so the caged agent's Blackwall MCP server starts. Verified live: Claude Code in the cage called `get_agent_status` with the cage's own token; an out-of-scope `send_request` was refused.
+- 893 tests.
 
 ## v0.17.0 — 2026-12-17
 Agent policy, `blackwall cage`, internal-address guard, one-time login link.
