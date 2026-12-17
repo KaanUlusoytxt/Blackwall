@@ -272,9 +272,10 @@ def _wait_for(pred, timeout=15.0):
 
 
 def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_factory, monkeypatch):
-    """CONNECT to a passthrough host is tunnelled untouched on the normal AND the agent listener (the
-    upstream gets the CONNECT as-is: no TLS interception, no global header, no History row), while
-    plain HTTP to a passthrough host is NOT a tunnel."""
+    """CONNECT to a passthrough host is tunnelled untouched on the normal listener (the upstream gets the
+    CONNECT as-is: no TLS interception, no global header, no History row). On the agent listener it is a
+    checked tunnel: the CONNECT goes through, but only TLS with a matching SNI is relayed (here the
+    bytes are not TLS, so nothing is). Plain HTTP to a passthrough host is NOT a tunnel."""
     from conftest import _free_port, start_mitm
     port, agent_port = _free_port(), _free_port()
     monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
@@ -295,7 +296,9 @@ def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_facto
         for name, p in (("normal", port), ("agent", agent_port)):
             got = tunnelled(p, "www.gstatic.com")
             if p == agent_port:
-                assert not got, name       # agent listener: a pass-through host outside scope is refused at CONNECT
+                # agent listener: the CONNECT is accepted (checked tunnel), but the non-TLS bytes that follow are
+                # refused, so the upstream never sees anything for it
+                assert wire.requests == [], name
             else:
                 assert got and b"x-researcher" not in got[0].lower(), name    # untouched: no global header
             assert _flows_for("www.gstatic.com") == 0

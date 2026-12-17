@@ -11,7 +11,8 @@ addon while it runs (mitmproxy rebuilds its listeners when ``mode`` changes):
   let the agent browser reach captcha / SSO third parties). It covers HTTPS tunnels (CONNECT):
   a tunnelled host is never seen by the addon (no scope check, headers, History or match/replace).
   The tools do not use it: they follow scope. Entries reaching loopback / the UI are not applied
-  while the agent listener runs;
+  while the agent listener runs. On the agent listener a pass-through host is tunnelled only as a
+  checked tunnel (TLS whose SNI is the CONNECT host, never an IP literal), see ``passthrough_tunnel_allowed``;
 * verify upstream TLS certificates or not.
 """
 from __future__ import annotations
@@ -80,6 +81,24 @@ def reaches_loopback(entry: str) -> bool:
     samples = ["127.0.0.1", "127.1.2.3", "localhost", "x.localhost", "::1", "[::1]", "0.0.0.0",
                "::ffff:127.0.0.1", *config.ui_hosts()]
     return any(rex.search(f"{h}:{p}") for h in samples for p in (80, 443, 8000))
+
+
+def passthrough_tunnel_allowed(host: str, port: int | str, settings: dict) -> bool:
+    """May the agent listener open an inspected-at-the-edge tunnel (TLS + matching SNI only, see
+    ``BlackwallAddon.next_layer``) to host:port because of the pass-through list? Same pattern
+    meaning as the ``ignore_hosts`` option. Only named hosts: never loopback / the UI, never an IP
+    literal (it has no SNI to check), and entries that reach loopback are not applied here either."""
+    from blackwall import config, netguard
+    h = config.bare_host(host)
+    if not h or config.is_loopback_host(h) or h in config.ui_hosts() or netguard.parse_ip(h) is not None:
+        return False
+    target = f"{h}:{int(port)}"
+    for entry in settings.get("passthrough") or ():
+        if netguard.parse_ip(entry) is not None or reaches_loopback(entry):
+            continue
+        if re.search(host_pattern(entry), target, re.IGNORECASE):
+            return True
+    return False
 
 
 def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:

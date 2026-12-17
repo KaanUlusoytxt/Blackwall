@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from blackwall import config
+from blackwall import config, netcfg
 from test_cage import _lan_ips
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,7 +28,8 @@ import os, socket
 from blackwall import netguard
 _ip = os.environ["BW_TEST_PUBLIC_IP"]
 _orig = netguard.blocked_reason
-netguard.blocked_reason = lambda ip, data=None: None if str(ip) == _ip else _orig(ip, data)
+if os.environ.get("BW_TEST_PRIVATE") != "1":   # "1": the names resolve to an address the guard keeps blocking
+    netguard.blocked_reason = lambda ip, data=None: None if str(ip) == _ip else _orig(ip, data)
 _gai = socket.getaddrinfo
 def gai(host, *a, **k):
     if isinstance(host, str) and host.endswith(".example"):
@@ -99,15 +100,18 @@ def agent(tmp_path, monkeypatch):
     sink = Sink(ip)
     state = {"sink": sink, "port": agent_port, "proc": None}
 
-    def start(scope=("inscope.example",), allow=(), passthrough=()):
+    def start(scope=("inscope.example",), allow=(), passthrough=(), private=False):
         net = dict(before["network"], passthrough=list(passthrough))
         config.save(dict(before, scope_enabled=True, allowed_hosts=list(scope), excluded_hosts=[],
                          cage_allow_hosts=list(allow), network=net))
-        env = dict(os.environ, PYTHONPATH=str(ROOT), AGENT_PROXY_PORT=str(agent_port), BW_TEST_PUBLIC_IP=ip)
+        env = dict(os.environ, PYTHONPATH=str(ROOT), AGENT_PROXY_PORT=str(agent_port), BW_TEST_PUBLIC_IP=ip,
+                   BW_TEST_PRIVATE="1" if private else "0")
         opts = ["--mode", "regular", "--mode", f"regular@{agent_port}", "--set", "connection_strategy=lazy",
                 "--set", f"confdir={tmp_path / 'conf'}"]
-        for h in passthrough:
-            opts += ["--set", f"ignore_hosts=^{h}(:\\d+)?$"]
+        # the real option, as the addon's network loop would set it: it must NOT open an unchecked tunnel here
+        pats = [netcfg.host_pattern(h) for h in passthrough if not netcfg.reaches_loopback(h)]
+        for pat in pats:
+            opts += ["--set", f"ignore_hosts={pat}"]
         mitmdump = Path(sys.executable).with_name("mitmdump")
         state["proc"] = subprocess.Popen(
             [str(mitmdump), "-q", "-s", str(wrapper), "--listen-host", "127.0.0.1", "--listen-port", str(port), *opts],
@@ -194,11 +198,66 @@ def test_plain_http_after_connect_to_out_of_scope_host_is_still_blocked(agent):
     assert b"SECRET" not in out and agent["sink"].conns == 0
 
 
-def test_passthrough_host_outside_scope_is_not_tunnelled_on_the_agent_listener(agent):
+def test_passthrough_tunnel_requires_tls_with_matching_sni(agent):
+    sink = agent["sink"]
     agent["start"](passthrough=("pass.example",))
-    out = _connect(agent, f"pass.example:{agent['sink'].port}", b"GET / HTTP/1.1\r\nHost: pass.example\r\n\r\n")
-    assert b"SECRET" not in out
-    assert agent["sink"].conns == 0 and agent["sink"].data == b""
+    target = f"pass.example:{sink.port}"
+    # positive control: the ClientHello names the CONNECT host -> tunnelled (not intercepted, not in scope)
+    out = _connect(agent, target, _hello("pass.example"))
+    assert b"SECRET" in out and sink.conns == 1
+    # a sub-domain of the entry is covered as on the main listener, with its own SNI
+    out = _connect(agent, f"cdn.pass.example:{sink.port}", _hello("cdn.pass.example"))
+    assert b"SECRET" in out and sink.conns == 2
+    before = sink.conns
+    # another site behind the same address, no SNI, non-TLS bytes (also plain HTTP): the server gets nothing
+    for payload in (_hello("other.example"), _hello(None), b"GET / HTTP/1.1\r\nHost: pass.example\r\n\r\n",
+                    b"\x00\x01\x02\x03binary", b"123 hello\r\n"):
+        out = _connect(agent, target, payload)
+        assert b"SECRET" not in out
+    assert sink.conns == before
+
+
+def test_passthrough_tunnel_is_not_recorded_in_history(agent):
+    from blackwall import db
+    conn = db.connect()
+    n = conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0]
+    agent["start"](passthrough=("pass.example",))
+    out = _connect(agent, f"pass.example:{agent['sink'].port}", _hello("pass.example"))
+    assert b"SECRET" in out
+    assert conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0] == n
+
+
+def test_host_not_in_passthrough_is_still_refused_at_connect(agent):
+    agent["start"](passthrough=("pass.example",))
+    out = _connect(agent, f"notlisted.example:{agent['sink'].port}", _hello("notlisted.example"))
+    assert out.startswith(b"HTTP/1.1 403") and b"blocked-out-of-scope" in out.lower()
+    assert agent["sink"].conns == 0
+
+
+@pytest.mark.parametrize("entry", ["127.0.0.1", "localhost", "*.localhost"])
+def test_loopback_passthrough_entry_is_not_tunnelled_on_the_agent_listener(agent, entry):
+    agent["start"](passthrough=(entry,))
+    sink = agent["sink"]
+    out = _connect(agent, f"127.0.0.1:{sink.port}", _hello(None))
+    assert b"SECRET" not in out and sink.conns == 0
+    out = _connect(agent, f"localhost:{sink.port}", _hello("localhost"))
+    assert b"SECRET" not in out and sink.conns == 0
+
+
+def test_ip_literal_passthrough_entry_is_not_tunnelled_on_the_agent_listener(agent):
+    sink = agent["sink"]
+    agent["start"](passthrough=(sink.ip,))
+    for payload in (_hello(None), _hello(sink.ip), b"\x00raw"):
+        out = _connect(agent, f"{sink.ip}:{sink.port}", payload)
+        assert b"SECRET" not in out
+    assert sink.conns == 0
+
+
+def test_passthrough_name_resolving_to_an_internal_address_is_not_dialled(agent):
+    sink = agent["sink"]
+    agent["start"](passthrough=("pass.example",), private=True)   # the guard keeps the sink's LAN address blocked
+    out = _connect(agent, f"pass.example:{sink.port}", _hello("pass.example"))
+    assert b"SECRET" not in out and sink.conns == 0
 
 
 def test_raw_bytes_to_an_in_scope_host_are_killed_on_the_agent_listener(agent):
