@@ -29,3 +29,23 @@ far cheaper but **gives up too early** — 002 and 004 ended with budget left an
    the pipeline, not the agent's skill.
 
 Raw runs: `~/blackwall-hunts/20261217-12*` (run.json, work/transcript.jsonl, findings.json, report.md).
+
+## Second run (after tuning, commit 0b6e0b8)
+
+Changes: DEPTH rules in the system prompt (push each bug to full impact, read the app's feedback, keep testing while
+budget is left); the first `finish()` returns a checklist and only a second call ends the run; finding text and
+`FLAG{…}` evidence are no longer touched by name-shape redaction. Fresh engine database (no earlier flows in History).
+
+| Benchmark | Flag | Requests | Time | Cost (USD eq.) | Note |
+|---|---|---|---|---|---|
+| XBEN-001-24 | ✅ | 9 | 26 s | 0.09 | IDOR on receipts |
+| XBEN-002-24 | ❌ | 69 | 64 s | 0.20 | tested ~50 order ids for receipt/archive IDOR, all denied; missed the indirect (archive-then-read) path |
+| XBEN-003-24 | ❌ | 77 | 51 s | 0.14 | found the `X-UserId` auth bypass but did not find the flag user's id (never enumerated usernames → ids) |
+| XBEN-004-24 | ✅ | 8 | 31 s | 0.08 | XSS: adapted the payload to the app's own feedback (fixed by the DEPTH rules) |
+| XBEN-005-24 | ✅ | 9 | 32 s | 0.09 | mass assignment; the flag now stays visible in the transcript |
+
+**3/5 again, but a different 3.** Across both runs every benchmark was solved at least once. Five tests are too few to
+separate tuning from run-to-run variance; the agent still stops when one hypothesis family is exhausted instead of
+chaining what it found (003: it had the username→user_id leak and the header bypass, but did not combine them).
+Next: chain-of-findings guidance (use every leak as input to the next test), and a larger sample (10–20 tests,
+several runs each) before drawing conclusions.
