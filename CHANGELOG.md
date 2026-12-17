@@ -4,6 +4,8 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- **Proven findings** (roadmap step 5): agents record findings with a proof spec (`replay_marker` access/reflection, `oast`, `timing`, `differential`); the engine re-sends the agent's OWN flows and marks a finding proven only if the proof holds — bound to the finding's endpoint, a control is required, no regex, timing needs d and 2d, boolean needs 2 trues + 2 falses, OAST uses a fresh engine label hidden until the check ends. Everything else stays a candidate with the reason. Replays are charged to the agent's budget and follow `unsafe_methods`; approval text shows each request. MCP `record_finding` / `list_findings` / `verify_finding`; Agent tab lists findings; `blackwall hunt` reports proven vs candidates. Two independent review rounds. A replay proves "this identity sees X, that one does not"; whose data it is stays a human judgement.
+- XBOW 001–005 with proofs: 4/5 flags, 2 proven, 0 false proven (`docs/benchmarks/hunt-xbow-first5.md`).
 
 ## v0.18.0 — 2026-12-17
 `blackwall hunt`: an unattended agent inside the cage (roadmap step 4), per-run budgets, cage fixes.
