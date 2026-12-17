@@ -305,3 +305,40 @@ def test_passthrough_tunnel_is_only_for_port_443(agent):
     out = _connect(agent, f"pass.example:{sink.port + 1}", _hello("pass.example"))
     assert out.startswith(b"HTTP/1.1 403") and b"SECRET" not in out and sink.conns == 0
     assert netcfg.AGENT_PASSTHROUGH_PORTS[0] == 443
+
+
+def _rows(host_like: str):
+    from blackwall import db
+    return db.connect().execute(
+        "SELECT method, source, host, port, error FROM flows WHERE host LIKE ? AND method = 'CONNECT'",
+        (host_like,)).fetchall()
+
+
+def test_refused_connect_leaves_one_blocked_history_row(agent):
+    from blackwall import db
+    sink = agent["sink"]
+    agent["start"]()
+    db.connect().execute("DELETE FROM flows WHERE method = 'CONNECT' AND host = 'refused1.example'")
+    db.connect().commit()
+    for _ in range(5):
+        out = _connect(agent, f"refused1.example:{sink.port}", _hello("refused1.example"))
+        assert out.startswith(b"HTTP/1.1 403")
+    rows = _rows("refused1.example")
+    assert len(rows) == 1
+    assert rows[0]["source"] == "blocked" and rows[0]["port"] == sink.port
+    assert str(rows[0]["error"]).startswith("BLOCKED")
+
+
+def test_refused_passthrough_tunnel_leaves_a_blocked_row_with_the_reason(agent):
+    from blackwall import db
+    sink = agent["sink"]
+    agent["start"](passthrough=("pass.example",))
+    db.connect().execute("DELETE FROM flows WHERE method = 'CONNECT' AND host = 'pass.example'")
+    db.connect().commit()
+    for _ in range(3):
+        _connect(agent, f"pass.example:{sink.port}", _hello("other.example"))
+    rows = _rows("pass.example")
+    assert len(rows) == 1 and "tunnel refused: SNI mismatch" in rows[0]["error"]
+    # an allowed tunnel leaves no row (see test_passthrough_tunnel_is_not_recorded_in_history)
+    assert b"SECRET" in _connect(agent, f"pass.example:{sink.port}", _hello("pass.example"))
+    assert len(_rows("pass.example")) == 1

@@ -301,7 +301,8 @@ def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_facto
                 assert wire.requests == [], name
             else:
                 assert got and b"x-researcher" not in got[0].lower(), name    # untouched: no global header
-            assert _flows_for("www.gstatic.com") == 0
+            # (the agent listener's refused non-TLS tunnel leaves one BLOCKED CONNECT row; nothing else)
+            assert _flows_for("www.gstatic.com") == (1 if p == agent_port else 0), name
             # plain HTTP is not a tunnel: the proxy still judges it (out of scope -> blocked)
             wire.requests.clear()
             r = _talk(p, b"GET http://www.google.com/x HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n")

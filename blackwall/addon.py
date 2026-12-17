@@ -16,6 +16,7 @@ HTTP/2 proxy capture is out of scope.
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import sqlite3
 import time
 from typing import Optional
@@ -93,6 +94,29 @@ class BlackwallAddon:
             return "network.passthrough"
         return None
 
+    _refused_seen: "OrderedDict[str, float]" = OrderedDict()
+    REFUSED_WINDOW = 30.0   # seconds: one History row per refused host:port in this window
+    REFUSED_MEMORY = 256    # distinct host:port kept for that
+
+    def _log_refused(self, host: str, port: int, error: str) -> None:
+        """History row (source ``blocked``, method CONNECT) for a CONNECT / tunnel the agent listener
+        refused, so a blank page in the agent browser has a visible cause. Repeats for the same
+        host:port inside ``REFUSED_WINDOW`` are not written again."""
+        key, now = f"{host}:{port}", time.monotonic()
+        seen = self._refused_seen
+        if now - seen.get(key, -1e9) < self.REFUSED_WINDOW:
+            return
+        seen[key] = now
+        seen.move_to_end(key)
+        while len(seen) > self.REFUSED_MEMORY:
+            seen.popitem(last=False)
+        try:
+            db.insert_flow(self.conn, source="blocked", method="CONNECT", scheme="https", host=host, port=port,
+                           path="", url=f"{host}:{port}", http_version="HTTP/1.1", req_headers=[], req_body=None,
+                           error=error)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log.warn(f"Blackwall: failed to store refused CONNECT: {exc}")
+
     def http_connect(self, flow: http.HTTPFlow) -> None:
         """Agent listener: decide at CONNECT time. Only a strict-scope host that passes the agent
         block rules, or a ``cage_allow_hosts`` / ``network.passthrough`` tunnel (checked again in
@@ -113,6 +137,7 @@ class BlackwallAddon:
             403, f"Blocked by Blackwall: {reason}.\n".encode(),
             {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"})
         ctx.log.warn(f"Blackwall: agent CONNECT to {host}:{port} refused: {reason}")
+        self._log_refused(host, port, f"{config.BLOCKED_REASON}: {reason}")
 
     def tcp_start(self, flow) -> None:
         """Backstop: a raw TCP flow on the agent listener is killed. (``kill`` alone does not stop
@@ -168,6 +193,8 @@ class BlackwallAddon:
             return   # decided again when the rest of the ClientHello has arrived
         sni = ((hello.sni if hello else None) or "").lower().rstrip(".")
         if sni != config.bare_host(addr[0]).lower():
+            self._log_refused(addr[0], addr[1], "BLOCKED (tunnel refused: " + (
+                "SNI mismatch)" if starts_like_tls_record(data) else "not TLS)"))
             ctx.log.warn(f"Blackwall {label}: tunnel to {addr[0]}:{addr[1]} ({via}) refused, "
                          f"SNI {sni or '(none)'!r} does not match")
             nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)
