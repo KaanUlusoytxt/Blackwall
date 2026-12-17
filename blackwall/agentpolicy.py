@@ -166,6 +166,9 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("POST", r"/api/recon/probe/[\w-]+/cancel", "job_cancel", False),
         ("POST", r"/api/race/run", "race_run", False),
         ("GET", r"/api/agent/status", "get_agent_status", True),
+        ("POST", r"/api/agent/findings", "record_finding", False),
+        ("GET", r"/api/agent/findings", "list_findings", True),
+        ("POST", r"/api/agent/findings/\d+/verify", "verify_finding", False),
     ]
 ]
 _CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/cancel|recon/probe/([\w-]+)/cancel)$")
@@ -200,6 +203,13 @@ def classify(headers: dict, cookies: dict) -> tuple[str, str, str]:
         # pass for a minted token's own label / id (``run-1a2b3c4d``).
         label = f"{'main' if label == security.MAIN_AGENT_KEY else 'human-token'}:{clean_run_id(headers.get(RUN_HEADER, ''))}"
     return who, key, label
+
+
+def owner_key(key: str, label: str) -> str:
+    """Who owns what an agent call writes (flows) and what counts against it (finding cap, verification slot):
+    the token; for the SHARED tokens (every run uses the same id) the token plus the run label."""
+    from blackwall import security
+    return f"{key}|{label}" if key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY) else key
 
 
 def _tighter(a: int, b: int) -> int:
@@ -695,7 +705,12 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {"chars": len(body or b"")}
     elif tool == "find_subdomains":
         summ = {"domain": b.get("domain")}          # third-party lookups only: not target requests
-    elif tool in ("get_history", "get_flow", "check_oast", "job_status", "scope_read", "get_agent_status"):
+    elif tool == "record_finding":
+        pr = b.get("proof") if isinstance(b.get("proof"), dict) else {}
+        summ = {"title": clean_text(b.get("title"), 100), "vuln_class": clean_text(b.get("vuln_class"), 40),
+                "url": _url_summary(b.get("url") or ""), "proof_kind": clean_text(pr.get("kind") or "none", 20)}
+    elif tool in ("get_history", "get_flow", "check_oast", "job_status", "scope_read", "get_agent_status",
+                  "list_findings", "verify_finding"):
         summ = {"query": redact(query, 120)} if query else {}
     else:
         summ = {}
@@ -724,6 +739,52 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
         raise
     except Exception as exc:  # noqa: BLE001 — a malformed argument must be a 400 + audit row, never a 500
         raise BadArgs(f"the arguments could not be read ({type(exc).__name__}: {clean_text(exc, 120)})")
+
+
+# -- proof verification (blackwall/proof.py) -------------------------------------------
+def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
+                        facts: list[dict]) -> tuple[str, Optional[str], Optional[str]]:
+    """Charge the replays of a proof to the token's budget and apply the approval policy when a replayed
+    request is state-changing / non-standard. ``facts``: one ``_fact`` per request the verification will send,
+    from ``_plan_send_request`` (the send_request gate's own plan), so the cost, the unsafe decision and the
+    approval text (method + full target + framing of every request) come from the same rule as a direct call.
+    Returns (decision, reason, approval id): decision 'allowed' (``cost`` charged), 'pending' (needs approval),
+    'denied' or 'blocked-budget'. The same ``_decide`` as every other call, so the budget, the pending-approval
+    table and the audit see one rule. An audit row is written for a refusal."""
+    lines, summ = _render(facts)
+    unsafe = summ["unsafe_requests"]
+    detail = [f"verify_finding {finding_id}: the engine will send these {len(facts)} request(s) "
+              f"({proof.get('kind')} proof, {cost} counted against the budget):"] + lines
+    d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
+         "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
+                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"]}}
+    fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/verify", b"",
+                     {"proof": proof, "flows": flow_ids, "plan": lines})
+    run = get_run(key, label)
+    decision, refusal, reason, approval_id = _decide(run, "verify_finding", d, fp)
+    if decision != "allowed":
+        _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "verify_finding", "method": "POST",
+                       "path": f"/api/agent/findings/{finding_id}/verify",
+                       "summary": {**d["summary"], "token": key}, "decision": decision, "reason": reason,
+                       "approval_id": approval_id, "status": refusal.status_code if refusal is not None else None})
+    return decision, reason, approval_id
+
+
+def refund(key: str, n: int) -> None:
+    """Give back requests that were charged for replays that were never sent."""
+    if n > 0:
+        with _lock:
+            run = _runs.get(key)
+            if run:
+                run.requests = max(0, run.requests - n)
+
+
+def audit_replays(key: str, label: str, finding_id: int, kind: str, passed: bool, sent: int, approval_id=None) -> None:
+    """One audit row for the replays a verification actually sent."""
+    _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "proof_replay", "method": "POST",
+                   "path": f"/api/agent/findings/{finding_id}/verify",
+                   "summary": {"finding": finding_id, "proof_kind": kind, "passed": passed, "token": key},
+                   "decision": "allowed", "requests": sent, "approval_id": approval_id, "status": 200})
 
 
 # -- approvals ------------------------------------------------------------------------
@@ -912,7 +973,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
     with _lock:
         # 1. wall clock: a finished run can only look at its status
         elapsed = time.time() - run.started
-        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status",) \
+        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings") \
                 and not tool.endswith("_cancel"):
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_duration_s={bud['max_duration_s']} (run {run.id} is "

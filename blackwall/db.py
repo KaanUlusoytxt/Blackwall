@@ -5,6 +5,7 @@ same file. WAL mode is used for concurrent cross-process access.
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import sqlite3
@@ -170,6 +171,9 @@ def init_db() -> None:
         if "resp_plain" not in cols:
             # decoded copy of a compressed response body, for History body search
             conn.execute("ALTER TABLE flows ADD COLUMN resp_plain BLOB")
+        if "owner" not in cols:
+            # the agent token that sent the flow (NULL: a human, the human proxy listener, an import)
+            conn.execute("ALTER TABLE flows ADD COLUMN owner TEXT")
     finally:
         conn.close()
 
@@ -181,6 +185,11 @@ def jar_flag_legacy_defaults(conn: sqlite3.Connection, schema: str = "main") -> 
     t = f"{schema}.cookie_jar"
     conn.execute(f"UPDATE {t} SET path_default=1 WHERE EXISTS (SELECT 1 FROM {t} j2"
                  f" WHERE j2.domain={t}.domain AND j2.name={t}.name AND j2.id<>{t}.id)")
+
+
+# Which agent token a flow written by this request/task belongs to. The engine's middleware sets it for an agent
+# call (it follows asyncio tasks and worker threads that copy the context); None for everything a human does.
+flow_owner: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("blackwall_flow_owner", default=None)
 
 
 def _dumps(headers: Any) -> str:
@@ -207,15 +216,17 @@ def insert_flow(
     duration_ms: Optional[float] = None,
     error: Optional[str] = None,
     created_at: Optional[float] = None,
+    owner: Optional[str] = None,
 ) -> int:
     plain = _plain(resp_body, resp_headers)
+    owner = owner if owner is not None else flow_owner.get()
     cur = conn.execute(
         """
         INSERT INTO flows (
             created_at, source, method, scheme, host, port, path, url, http_version,
             req_headers, req_body, status_code, reason, resp_headers, resp_body,
-            duration_ms, error, resp_plain
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            duration_ms, error, resp_plain, owner
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             created_at if created_at is not None else time.time(),
@@ -236,6 +247,7 @@ def insert_flow(
             duration_ms,
             error,
             plain,
+            owner,
         ),
     )
     return int(cur.lastrowid)
@@ -247,6 +259,7 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
     if not rows:
         return 0
     data = []
+    ctx_owner = flow_owner.get()
     for r in rows:
         resp_headers = r.get("resp_headers")
         data.append((
@@ -254,13 +267,14 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
             r["scheme"], r["host"], r["port"], r["path"], r["url"], r.get("http_version"),
             _dumps(r["req_headers"]), r.get("req_body"), r.get("status_code"), r.get("reason"),
             _dumps(resp_headers) if resp_headers is not None else None, r.get("resp_body"),
-            r.get("duration_ms"), r.get("error"), _plain(r.get("resp_body"), resp_headers)))
+            r.get("duration_ms"), r.get("error"), _plain(r.get("resp_body"), resp_headers),
+            r.get("owner") if r.get("owner") is not None else ctx_owner))
     conn.execute("BEGIN")
     try:
         conn.executemany(
             "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
             " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
-            " resp_plain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
+            " resp_plain, owner) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -412,6 +426,7 @@ def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes
 def _row_to_detail(row: sqlite3.Row) -> dict:
     d = dict(row)
     d.pop("resp_plain", None)            # search copy only; the UI decodes resp_body itself
+    d.pop("owner", None)                 # bookkeeping (which agent token sent the flow), not part of the flow
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []
     d["req_body"] = _decode_body(d.get("req_body"))

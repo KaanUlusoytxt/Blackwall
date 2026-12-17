@@ -165,6 +165,7 @@ async def _guard(request: Request, call_next):
         # Agent calls (agent token / run header) go through budget, approval and audit, and every
         # connection they cause is refused when it would reach an internal address (netguard).
         netguard.agent_ctx.set(True)
+        db.flow_owner.set(agentpolicy.owner_key(key, label))   # every flow this call writes: token (+ run) is its owner
         resp = await agentpolicy.handle(request, call_next, key, label)
     else:
         resp = await call_next(request)
@@ -466,13 +467,17 @@ def api_flows(
             host_filter = lambda h: config.host_in_scope(h, {**cfg, "scope_enabled": True})  # noqa: E731
     conn = db.connect()
     try:
-        return {"flows": db.list_flows(
+        flows = db.list_flows(
             conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
             status=_csv(status), sources=_csv(sources), hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
-            host=host, path_prefix=path_prefix)}
+            host=host, path_prefix=path_prefix)
     finally:
         conn.close()
+    hidden = _oast_hidden_for_caller()
+    if hidden:         # a proof replay carrying a fresh OAST label stays out of an agent's History until it is verified
+        flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
+    return {"flows": flows}
 
 
 class Annotation(BaseModel):
@@ -504,6 +509,9 @@ def api_flow(flow_id: int):
     finally:
         conn.close()
     if flow is None:
+        raise HTTPException(404, "Akış bulunamadı")
+    hidden = _oast_hidden_for_caller()
+    if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
         raise HTTPException(404, "Akış bulunamadı")
     return flow
 
@@ -3259,7 +3267,12 @@ OAST_STATE: dict[str, Any] = {
     "urls": [],
     "error": None,
     "started_at": None,
+    "next_index": 0,           # interaction numbering survives trimming the list
+    "hidden": set(),          # labels of proof payloads under verification: not shown to an agent until it is done
 }
+MAX_OAST_INTERACTIONS = 2000
+MAX_OAST_URLS = 200            # payload URLs kept (the last ones); status shows at most this many
+MAX_OAST_STATUS_INTERACTIONS = 500
 
 
 class OastStart(BaseModel):
@@ -3319,13 +3332,16 @@ async def _oast_loop() -> None:
             raws = await asyncio.to_thread(client.poll)
             for raw in raws:
                 n = normalize(raw)
-                n["index"] = len(OAST_STATE["interactions"])
+                n["index"] = OAST_STATE["next_index"]
+                OAST_STATE["next_index"] += 1
                 n["received_at"] = time.time()
                 token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""))
                 n["token"] = token
                 n["note"] = note
                 n["matched"] = matched
                 OAST_STATE["interactions"].append(n)
+            if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
+                del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
             OAST_STATE["error"] = None
         except (oast.InteractshError, collaborator.CollaboratorError) as exc:
             OAST_STATE["error"] = str(exc)
@@ -3345,8 +3361,23 @@ async def _oast_stop_current() -> None:
     OAST_STATE["task"] = None
 
 
+def _oast_add_url(rec: dict) -> None:
+    OAST_STATE["urls"].append(rec)
+    del OAST_STATE["urls"][:-MAX_OAST_URLS]
+
+
+def _oast_hidden_for_caller() -> set:
+    """Labels an agent must not see yet (the fresh payload label of a proof being verified)."""
+    return set(OAST_STATE.get("hidden") or ()) if netguard.agent_ctx.get() else set()
+
+
+def _oast_is_hidden(hidden: set, *texts: str) -> bool:
+    return bool(hidden) and any(h in str(t or "").lower() for h in hidden for t in texts)
+
+
 def _oast_status() -> dict:
     client = OAST_STATE["client"]
+    hidden = _oast_hidden_for_caller()
     summary = [
         {
             "index": i["index"],
@@ -3360,11 +3391,13 @@ def _oast_status() -> dict:
             "matched": i.get("matched", False),
             "received_at": i["received_at"],
         }
-        for i in OAST_STATE["interactions"]
+        for i in OAST_STATE["interactions"][-MAX_OAST_STATUS_INTERACTIONS:]
+        if not _oast_is_hidden(hidden, i.get("full_id"), i.get("unique_id"))
     ]
     urls = [
         {"url": u["url"], "note": u["note"], "hits": u["hits"]}
         for u in OAST_STATE["urls"]
+        if not _oast_is_hidden(hidden, u["label"])
     ]
     return {
         "active": client is not None,
@@ -3384,7 +3417,7 @@ async def api_oast_start(cfg: OastStart):
     await _oast_stop_current()
     backend = cfg.backend if cfg.backend in ("interactsh", "collaborator") else "interactsh"
     OAST_STATE.update(
-        client=None, interactions=[], urls=[], error=None,
+        client=None, interactions=[], urls=[], error=None, next_index=0,
         server=cfg.server, backend=backend, interval=max(2.0, cfg.interval),
     )
     if backend == "collaborator":
@@ -3399,7 +3432,7 @@ async def api_oast_start(cfg: OastStart):
         raise HTTPException(400, str(exc))
     OAST_STATE["client"] = client
     OAST_STATE["started_at"] = time.time()
-    OAST_STATE["urls"].append(_oast_url_record(client))
+    _oast_add_url(_oast_url_record(client))
     OAST_STATE["polling"] = True
     OAST_STATE["task"] = asyncio.create_task(_oast_loop())
     return _oast_status()
@@ -3411,7 +3444,7 @@ def api_oast_generate(cfg: OastGenerate = OastGenerate()):
     if client is None:
         raise HTTPException(400, "Aktif OAST oturumu yok")
     rec = _oast_url_record(client, cfg.note)
-    OAST_STATE["urls"].append(rec)
+    _oast_add_url(rec)
     return {"url": rec["url"], "note": rec["note"]}
 
 
@@ -3447,10 +3480,11 @@ def api_oast_status():
 
 @app.get("/api/oast/interaction/{index}")
 def api_oast_interaction(index: int):
-    items = OAST_STATE["interactions"]
-    if index < 0 or index >= len(items):
-        raise HTTPException(404, "Etkileşim bulunamadı")
-    return items[index]
+    hidden = _oast_hidden_for_caller()
+    for it in OAST_STATE["interactions"]:
+        if it.get("index") == index and not _oast_is_hidden(hidden, it.get("full_id"), it.get("unique_id")):
+            return it
+    raise HTTPException(404, "Etkileşim bulunamadı")
 
 
 # ---------------------------------------------------------------------------
@@ -4058,5 +4092,6 @@ AGENT_MODELS: dict[str, type] = {
     "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
     "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,
     "browser_forget": AgentNameIn, "browser_close": AgentNameIn,
+    "record_finding": agent_routes.FindingIn,
 }
 security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))

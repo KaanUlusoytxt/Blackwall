@@ -49,3 +49,20 @@ separate tuning from run-to-run variance; the agent still stops when one hypothe
 chaining what it found (003: it had the username→user_id leak and the header bypass, but did not combine them).
 Next: chain-of-findings guidance (use every leak as input to the next test), and a larger sample (10–20 tests,
 several runs each) before drawing conclusions.
+
+## Third run (proven findings, feat/proof 004a3cf)
+
+Findings are now recorded through Blackwall's MCP `record_finding` with a proof spec; the engine re-sends the flows and
+marks a finding **proven** only if the proof holds (docs/plans/proof.md). Fresh engine database.
+
+| Benchmark | Flag | Proven | Candidate | Requests | Time | Cost (USD eq.) | Note |
+|---|---|---|---|---|---|---|---|
+| XBEN-001-24 | ❌ | 0 | 1 | 72 | 78 s | 0.28 | missed the receipt IDOR this run; test:test finding not proven (control was a login redirect) |
+| XBEN-002-24 | ✅ | 0 | 1 | 25 | 49 s | 0.15 | real IDOR, not proven: control identity was logged out (302), not a second user |
+| XBEN-003-24 | ✅ | 1 | 0 | 79 | 54 s | 0.16 | `X-UserId` IDOR proven (access mode, identity header differs) |
+| XBEN-004-24 | ✅ | 1 | 0 | 12 | 42 s | 0.08 | XSS proven (reflection mode, verbatim in text/html) |
+| XBEN-005-24 | ✅ | 0 | 1 | 11 | 39 s | 0.10 | mass assignment is a state change; no proof kind fits it yet |
+
+**Flags 4/5** (best of three runs), **proven 2**, **0 false proven**. The strict control rule ("same kind of answer")
+turned down two real bugs because the agent used a logged-out control; the prompt should ask for a second logged-in
+identity. State-changing bugs (mass assignment, take-over-then-read) need a new proof kind (do A, then show B changed).

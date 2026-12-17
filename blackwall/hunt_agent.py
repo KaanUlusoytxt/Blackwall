@@ -5,17 +5,18 @@ inside ``blackwall cage`` with the Claude Agent SDK and the user's own credentia
 ``--auth subscription``: the Claude Code login copied into the cage's private $HOME).
 
 Containment is enforced in code, not by the prompt: the SDK gets only Blackwall's MCP tools plus the
-in-process ``hunt`` tools (``record_finding``, ``finish``); every built-in tool is switched off,
+in-process ``hunt`` tool (``finish``); findings are recorded and proven through Blackwall's MCP tools
+(``record_finding`` / ``list_findings`` / ``verify_finding``: the engine replays the proof); every built-in tool is switched off,
 disallowed by name, and any other call is denied by a PreToolUse hook AND ``can_use_tool``. No
 filesystem settings, CLAUDE.md or skills are loaded.
 
 ``--out`` is the cage's work directory (the launcher keeps its own ``run.json`` one level up, out of the
-agent's reach). Files written to ``--out``: ``findings.json`` (candidates only), ``transcript.jsonl`` (redacted),
-``report.md`` and ``result.json``. ``result.json`` and the exit code are the launcher's contract:
+agent's reach). Files written to ``--out``: ``findings.json`` (the engine's list of this run's findings, proven
+and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.md`` and ``result.json``. ``result.json`` and the exit code are the launcher's contract:
 
     result.json = {"stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
-                   "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int,
-                   "error": str|None}
+                   "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int (proven + candidates),
+                   "findings_proven": int, "findings_candidate": int, "error": str|None}
     exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM), 1 error
 """
 from __future__ import annotations
@@ -28,11 +29,14 @@ import dataclasses
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
+
+import httpx
 
 from blackwall import agentpolicy
 
@@ -52,6 +56,8 @@ CONFIDENCE = ("low", "medium", "high")
 #           send_request    allow-list checked on the URL and on every redirect hop
 #           run_intruder    allow-list checked on the host; redirects are not followed
 #           run_authz       allow-list checked on host and on every replayed flow's URL
+#           record_finding, list_findings, verify_finding   talk to the engine only; record_finding checks its
+#                           url against the allow-list, the proof replays are the engine's (scope + agent policy)
 #   dropped browser_*       eval/click/redirects reach other hosts from the page; the window proxy only
 #                           enforces the engine's whole scope, and the profiles hold the human's sessions
 #           probe_hosts     probes other hosts by design (its ``domain`` mode does a third-party lookup)
@@ -60,13 +66,14 @@ CONFIDENCE = ("low", "medium", "high")
 HUNT_BLACKWALL_TOOLS = (
     "get_agent_status", "get_history", "get_flow", "get_authz_job", "check_oast",
     "decode", "jwt_decode", "jwt_sign", "send_request", "run_intruder", "run_authz",
+    "record_finding", "list_findings", "verify_finding",
 )
 HUNT_DROPPED_BLACKWALL_TOOLS = (
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
     "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget",
     "probe_hosts", "find_subdomains", "exploit_server",
 )
-HUNT_OWN_TOOLS = ("record_finding", "finish")
+HUNT_OWN_TOOLS = ("finish",)
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
                  + tuple(f"mcp__hunt__{t}" for t in HUNT_OWN_TOOLS))
 DISALLOWED_BUILTINS = [
@@ -94,10 +101,34 @@ METHOD
    flaws, SSRF, XSS, business-logic flaws, exposed files and debug endpoints, ...). Rank by impact.
 3. Test them with the smallest request that can show the bug. Keep requests few and non-destructive:
    no denial of service, no bulk data extraction, no changing or deleting other users' data.
-4. Prove each issue with concrete requests and responses. Call record_finding for every candidate,
-   citing the flow ids (from the Blackwall tools) that prove it, with exact evidence: what you sent,
-   what came back, why that is a vulnerability. A finding without flow ids is rejected. Record only
-   what you observed; do not guess. Your findings are candidates a human will verify.
+4. Chain what you learn. Every leak (ids, usernames, emails, tokens, hidden form fields, error
+   details, comments) is input for the next test: combine what you found, e.g. a leaked user id plus
+   an identity header or parameter, a leaked token plus an endpoint that accepts it.
+5. Prove each issue with concrete requests and responses and record it with record_finding (see
+   PROOF), citing the flow ids (from the Blackwall tools) with exact evidence: what you sent, what
+   came back, why that is a vulnerability. Record only what you observed; do not guess.
+
+PROOF
+- A finding is only a candidate until Blackwall's engine reproduces its proof by replaying your flows.
+  Only proven findings count. Pick the proof kind that fits the bug and pass it as record_finding's
+  `proof`; the tool's description has the exact parameters:
+  replay_marker  access control / IDOR / data exposure: the exploit request and the SAME request sent with
+                 another identity (the control), and a plain-text marker only the exploit's response body
+                 holds (not in either request). XSS: set reflection and use the payload as the marker; the
+                 control is the same request with one parameter value changed.
+  oast           SSRF / blind injection: only when a human has started the OAST session. Use a payload
+                 label from check_oast; the engine substitutes a fresh one when it replays.
+  timing         time-based injection: the same request three times with ONE parameter value changed: no
+                 delay, a delay of d seconds (value contains d, e.g. SLEEP(3)) and twice that (SLEEP(6)).
+                 d is 1-8 s. Timeouts never count.
+  differential   boolean-based injection: the original request, two true variants and two false variants
+                 (one parameter value changed, four different values, same answer status throughout).
+- Proof flows must be requests YOU sent with the Blackwall request tools. They must be the finding's own
+  request (same host, port and path as the finding URL). A replay proves only that one identity or input
+  gets a response the other does not; judge whose data it is yourself.
+- record_finding returns the status and, if the proof failed, the reason. Read it, fix the cause, and
+  call verify_finding (or record the finding again with a corrected proof). list_findings shows where
+  every finding stands.
 
 REFUSALS
 - "pending approval <id>": a human decides that request. Do not retry or work around it; move on to
@@ -109,6 +140,8 @@ DEPTH (do not stop early)
 - A first candidate is a starting point, not the end. Push every working bug to its full demonstrated
   impact: for access control, walk a range of ids (run_intruder) and look for other users', admin or
   secret objects; for injection or XSS, reach the strongest effect the application allows.
+- Use what you found: leaked ids, usernames, tokens and hidden fields feed the next test; combine
+  findings into a chain before you call a bug done.
 - Read the application's own feedback. When a response says what it expected instead (an error, a
   hint, "you did X instead of Y"), adapt the payload and try again before moving on.
 - Each hypothesis you listed is either tested or explicitly set aside with a reason.
@@ -185,7 +218,8 @@ FINISH_CHECK = (
     "Not finished yet - check first: (1) get_agent_status: how much budget is left? (2) Is every candidate "
     "pushed to its full demonstrated impact (other users' / admin / secret data; the strongest effect the "
     "app allows; did the app say what it expected and did you adapt)? (3) Is every hypothesis tested or set "
-    "aside with a reason? If anything is open and budget is left, continue testing. If all is done, call "
+    "aside with a reason? (4) Is every candidate proven (list_findings), or is it explained why it cannot be? "
+    "If anything is open and budget is left, continue testing. If all is done, call "
     "finish again with your summary.")
 
 
@@ -292,58 +326,80 @@ def _atomic_write(path: str, text: str) -> None:
     os.replace(tmp, path)
 
 
+FINDING_STATUSES = ("proven", "candidate", "false_positive")
+# This process's run id: the MCP server sends it as the run header, the end-of-run fetch asks for it, so the
+# findings of other runs on a shared token never leak into this run's report.
+HUNT_RUN = "hunt-" + secrets.token_hex(4)
+ENGINE_TIMEOUT = 15.0
+
+
+def fetch_engine_findings(env: dict | None = None) -> list[dict]:
+    """``GET /api/agent/findings`` with this run's token (the one the MCP server uses: ``BLACKWALL_URL``,
+    ``BLACKWALL_TOKEN_FILE``). The engine returns only the findings of that token. Raises HuntAgentError."""
+    env = os.environ if env is None else env
+    base = (env.get("BLACKWALL_URL") or "http://127.0.0.1:8000").rstrip("/")
+    token = _read_secret_file(env.get("BLACKWALL_TOKEN_FILE"))
+    run = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
+    try:
+        with httpx.Client(base_url=base, timeout=ENGINE_TIMEOUT, cookies={"lang": "en"},
+                          headers={"X-Blackwall-Token": token}) as c:
+            r = c.get("/api/agent/findings", params={"run": run} if run else None)
+    except httpx.HTTPError as exc:
+        raise HuntAgentError(f"engine unreachable at {base}: {type(exc).__name__}") from exc
+    if not r.is_success:
+        raise HuntAgentError(f"engine answered {r.status_code} for GET /api/agent/findings")
+    try:
+        items = r.json().get("findings")
+    except (ValueError, AttributeError):
+        items = None
+    if not isinstance(items, list):
+        raise HuntAgentError("engine answer for /api/agent/findings has no findings list")
+    return [f for f in items if isinstance(f, dict)]
+
+
 class Findings:
+    """This run's findings as the ENGINE holds them (proven / candidate). The agent records them through
+    Blackwall's MCP tools; at the end of the run ``refresh`` fetches the list and writes ``findings.json``.
+    If the engine cannot be reached, ``engine_error`` says so and ``items`` stays what it was."""
+
     def __init__(self, out: str, target: str, redactor: Redactor) -> None:
         self.path = os.path.join(out, "findings.json")
         self.target_host = _host(target)
         self.redactor = redactor
         self.items: list[dict] = []
+        self.engine_error: str | None = None
         self._flush()
 
     def _flush(self) -> None:
         _atomic_write(self.path, json.dumps(self.items, indent=2, ensure_ascii=False))
 
-    def add(self, args: dict) -> tuple[bool, str]:
-        """(ok, message). Status is forced to ``candidate``."""
-        title = str(args.get("title") or "").strip()
-        vuln_class = str(args.get("vuln_class") or "").strip()
-        url = str(args.get("url") or "").strip()
-        evidence = str(args.get("evidence") or "").strip()
-        confidence = str(args.get("confidence") or "").strip().lower()
-        raw_ids = args.get("flow_ids")
-        if not title or not vuln_class or not evidence:
-            return False, "title, vuln_class and evidence are required"
-        if confidence not in CONFIDENCE:
-            return False, f"confidence must be one of {', '.join(CONFIDENCE)}"
-        if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
-            return False, "flow_ids must be a non-empty list of flow ids that prove the finding"
-        try:
-            ids = [int(i) for i in raw_ids]
-        except (TypeError, ValueError):
-            return False, "flow_ids must be integers"
-        if any(i < 0 for i in ids):
-            return False, "flow_ids must be non-negative integers"
-        if not host_in_target(url, self.target_host):
-            return False, f"url host must be {self.target_host}"
-        item = {
-            "id": len(self.items) + 1,
-            "status": "candidate",
-            "title": title,
-            "vuln_class": vuln_class,
-            "url": url,
-            "flow_ids": ids,
-            "evidence": evidence,
-            "confidence": confidence,
-            "impact": str(args.get("impact") or "").strip(),
-            "reproduction": str(args.get("reproduction") or "").strip(),
-            "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    def _clean(self, f: dict) -> dict:
+        r = self.redactor
+        status = f.get("status") if f.get("status") in FINDING_STATUSES else "candidate"
+        ids = f.get("flow_ids")
+        ids = [i for i in ids if isinstance(i, int) and not isinstance(i, bool)] if isinstance(ids, list) else []
+        item: dict[str, Any] = {
+            "id": f.get("id"), "status": status,
+            "title": r.prose(f.get("title")), "vuln_class": r.prose(f.get("vuln_class")),
+            "url": r.text(f.get("url")), "flow_ids": ids,
+            "evidence": r.prose(f.get("evidence")), "confidence": str(f.get("confidence") or ""),
+            "impact": r.prose(f.get("impact")), "reproduction": r.prose(f.get("reproduction")),
+            "proof": r.obj(f.get("proof")) if isinstance(f.get("proof"), dict) else None,
+            "proof_result": r.obj(f.get("proof_result")) if isinstance(f.get("proof_result"), dict) else None,
+            "recorded_at": f.get("created_at"),
         }
-        for k in ("title", "evidence", "impact", "reproduction"):
-            item[k] = self.redactor.prose(item[k])
-        item["url"] = self.redactor.text(item["url"])
-        self.items.append(item)
+        return item
+
+    def refresh(self, fetch: Callable[[], list[dict]]) -> None:
+        try:
+            self.items = [self._clean(f) for f in fetch()]
+            self.engine_error = None
+        except Exception as exc:  # noqa: BLE001 — never lose the report because the engine is gone
+            self.engine_error = self.redactor.text(str(exc) or type(exc).__name__)
         self._flush()
-        return True, f"recorded candidate #{item['id']} (unverified)"
+
+    def count(self, status: str) -> int:
+        return sum(1 for f in self.items if f["status"] == status)
 
 
 class RunState:
@@ -372,29 +428,6 @@ def build_hunt_tools(findings: Findings, state: RunState):
     """The in-process ``hunt`` MCP server (needs the SDK)."""
     sdk = _import_sdk()
 
-    @sdk.tool(
-        "record_finding",
-        "Record one CANDIDATE vulnerability with the flow ids that prove it. Status is always "
-        "'candidate'; a human verifies later.",
-        {
-            "type": "object",
-            "properties": {
-                "title": {"type": "string"},
-                "vuln_class": {"type": "string", "description": "e.g. sqli, xss, idor, ssrf, auth"},
-                "url": {"type": "string", "description": "affected URL (on the target host)"},
-                "flow_ids": {"type": "array", "items": {"type": "integer"}, "minItems": 1},
-                "evidence": {"type": "string", "description": "what you sent, what came back, why it is a bug"},
-                "confidence": {"type": "string", "enum": list(CONFIDENCE)},
-                "impact": {"type": "string"},
-                "reproduction": {"type": "string"},
-            },
-            "required": ["title", "vuln_class", "url", "flow_ids", "evidence", "confidence"],
-        },
-    )
-    async def record_finding(args: dict) -> dict:
-        ok, msg = findings.add(args or {})
-        return _text(msg if ok else f"rejected: {msg}", error=not ok)
-
     @sdk.tool("finish", "Declare the run complete. Call it when done or out of ideas.",
               {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
     async def finish(args: dict) -> dict:
@@ -405,7 +438,7 @@ def build_hunt_tools(findings: Findings, state: RunState):
         state.summary = str((args or {}).get("summary") or "")
         return _text("run marked finished; stop now")
 
-    return sdk.create_sdk_mcp_server("hunt", tools=[record_finding, finish])
+    return sdk.create_sdk_mcp_server("hunt", tools=[finish])
 
 
 # -- tool allow-list ------------------------------------------------------------------------
@@ -452,6 +485,7 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
                                    "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE") if env.get(k)}
     # ONE target: the MCP server only talks to this exact host (the engine's scope is enforced on top of it)
     mcp_env["BLACKWALL_ALLOWED_HOSTS"] = _host(args.target)
+    mcp_env["BLACKWALL_AGENT_RUN"] = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mcp_env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_root, env.get("PYTHONPATH", "")) if p)
     return sdk.ClaudeAgentOptions(
@@ -559,35 +593,87 @@ def _stop_reason(state: RunState, interrupted: bool) -> str:
     return "error"
 
 
-def _report(path: str, target: str, result: dict, findings: list[dict], summary: str) -> None:
+def _inline(text: Any, limit: int = 300) -> str:
+    """Agent text as an inline code span: no Markdown / HTML in it is interpreted by a renderer."""
+    t = " ".join("".join(c if c.isprintable() else " " for c in str(text if text is not None else "")).split())[:limit]
+    fence = "`" * (max([len(m) for m in re.findall(r"`+", t)] + [0]) + 1)
+    return f"{fence} {t} {fence}" if t else "-"
+
+
+def _fenced(text: Any) -> list[str]:
+    """Agent text as a fenced code block whose fence is longer than any backtick run inside it."""
+    t = str(text if text is not None else "").replace("\r\n", "\n")
+    t = "".join(c for c in t if c in "\n\t" or c.isprintable())
+    fence = "`" * max(3, max([len(m) for m in re.findall(r"`+", t)] + [0]) + 1)
+    return [fence + "text", t, fence, ""]
+
+
+def _proof_line(f: dict) -> str:
+    kind = ((f.get("proof") or {}).get("kind")) or "none"
+    pr = f.get("proof_result") or {}
+    replay = pr.get("replay_flow_ids") if isinstance(pr.get("replay_flow_ids"), list) else []
+    line = f"- Proof: {_inline(kind, 40)}"
+    if replay:
+        line += f" (replay flow ids: {_inline(', '.join(str(i) for i in replay), 200)})"
+    return line
+
+
+def _finding_lines(f: dict, proven: bool) -> list[str]:
+    pr = f.get("proof_result") or {}
+    lines = [
+        f"### {_inline(str(f['id']) + '. ' + str(f['title']))}", "",
+        f"- Class: {_inline(f['vuln_class'], 100)}", f"- URL: {_inline(f['url'], 500)}",
+        f"- Confidence: {_inline(f['confidence'], 20)}", f"- Status: {_inline(f['status'], 20)}" + ("" if proven else " (unverified)"),
+        _proof_line(f),
+    ]
+    if pr.get("mode"):
+        lines.append(f"- Proof mode: {_inline(pr['mode'], 40)}" + (f" (control differs: {_inline(pr['diff'], 300)})" if pr.get("diff") else ""))
+    if proven:
+        if pr.get("reason"):
+            lines.append(f"- Proof result: {_inline(pr['reason'], 400)}")
+    else:
+        lines.append(f"- Why not proven: {_inline(pr.get('reason') or 'no proof result', 400)}")
+    lines += [f"- Flow ids: {_inline(', '.join(str(i) for i in f['flow_ids']), 200)}", "", "**Evidence** (agent text)", ""]
+    lines += _fenced(f["evidence"])
+    if f.get("impact"):
+        lines += ["**Impact** (agent text)", ""] + _fenced(f["impact"])
+    if f.get("reproduction"):
+        lines += ["**Reproduction** (agent text)", ""] + _fenced(f["reproduction"])
+    return lines
+
+
+def _report(path: str, target: str, result: dict, findings: list[dict], summary: str,
+            engine_error: str | None = None) -> None:
+    proven = [f for f in findings if f["status"] == "proven"]
+    cands = [f for f in findings if f["status"] == "candidate"]
     lines = [
         f"# Hunt report: {target}", "",
-        "> **Candidates, unverified.** Everything below was recorded by an automated agent and has not",
-        "> been confirmed by a human. Re-send the cited flows before acting on any of it.", "",
+        "> **Proven** findings were reproduced by Blackwall's engine (the proof replays are in History).",
+        "> **Candidates are unverified**: recorded by an automated agent, not confirmed. Re-send the cited",
+        "> flows before acting on any of them.", "",
         f"- Target: {target}",
         f"- Stop reason: **{result['stop_reason']}**" + (f" ({result['error']})" if result["error"] else ""),
         f"- Turns: {result['turns']}",
-        f"- Candidates: {result['findings']}",
+        f"- Proven: {result['findings_proven']}",
+        f"- Candidates (unverified): {result['findings_candidate']}",
         f"- Duration: {result['duration_s']}s",
         f"- Cost: {('$%.4f' % result['cost_usd']) if result['cost_usd'] is not None else 'unknown'}", "",
     ]
+    if engine_error:
+        lines += [f"> **Warning:** the findings could not be fetched from the engine ({engine_error}); "
+                  "the lists below may be incomplete.", ""]
     if summary:
-        lines += ["## Agent summary", "", summary, ""]
+        lines += ["## Agent summary (agent text)", ""] + _fenced(summary)
+    lines += ["## Proven findings", ""]
+    if not proven:
+        lines += ["None proven.", ""]
+    for f in proven:
+        lines += _finding_lines(f, True)
     lines += ["## Candidate findings (unverified)", ""]
-    if not findings:
-        lines += ["None recorded.", ""]
-    for f in findings:
-        lines += [
-            f"### {f['id']}. {f['title']}", "",
-            f"- Class: {f['vuln_class']}", f"- URL: {f['url']}",
-            f"- Confidence: {f['confidence']}", f"- Status: {f['status']}",
-            f"- Flow ids: {', '.join(str(i) for i in f['flow_ids'])}", "",
-            "**Evidence**", "", f["evidence"], "",
-        ]
-        if f.get("impact"):
-            lines += ["**Impact**", "", f["impact"], ""]
-        if f.get("reproduction"):
-            lines += ["**Reproduction**", "", f["reproduction"], ""]
+    if not cands:
+        lines += ["None.", ""]
+    for f in cands:
+        lines += _finding_lines(f, False)
     _atomic_write(path, "\n".join(lines))
 
 
@@ -600,7 +686,7 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
     warnings.filterwarnings("ignore", message="can_use_tool will not be invoked")  # PreToolUse hook gates all
     options = build_options(args, findings, state)
     prompt = (f"Target: {args.target}\nTest this target for vulnerabilities as described in your "
-              f"instructions. Record candidates with record_finding and call finish when done.")
+              f"instructions. Record findings with record_finding (with a proof) and call finish when done.")
     async for msg in query_fn(prompt=prompt, options=options):
         line = redactor.obj(_jsonable(msg))
         transcript.write(json.dumps(line, ensure_ascii=False) + "\n")
@@ -608,9 +694,11 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
         _observe(msg, state, counts)
 
 
-def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None) -> int:
+def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
+        fetch_fn: Callable[[], list[dict]] | None = None) -> int:
     """Run one hunt. ``query_fn(prompt=..., options=...)`` is an async iterator of SDK messages
-    (default: ``claude_agent_sdk.query``); tests inject a fake. Returns the exit code."""
+    (default: ``claude_agent_sdk.query``); ``fetch_fn()`` returns the engine's findings (default:
+    ``fetch_engine_findings``); tests inject fakes. Returns the exit code."""
     t0 = time.monotonic()
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
@@ -684,7 +772,7 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None) ->
 
     _ignore_interrupts()
     try:
-        return _finish(args, out, t0, state, findings, redactor, counts, interrupted)
+        return _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch_fn or fetch_engine_findings)
     finally:
         for sig, h in orig_handlers.items():
             with contextlib.suppress(OSError, ValueError, TypeError):
@@ -699,7 +787,8 @@ def _ignore_interrupts() -> None:
             signal.signal(sig, signal.SIG_IGN)
 
 
-def _finish(args, out, t0, state, findings, redactor, counts, interrupted) -> int:
+def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch_fn) -> int:
+    findings.refresh(fetch_fn)        # every path (done, budget, interrupted, error): the engine holds the findings
     if state.error and not state.turns:
         state.turns = counts["assistant"]
     reason = _stop_reason(state, interrupted)
@@ -711,10 +800,13 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted) -> in
         "usage": redactor.obj(state.usage),
         "cost_usd": state.cost,
         "duration_s": round(time.monotonic() - t0, 2),
-        "findings": len(findings.items),
+        "findings": findings.count("proven") + findings.count("candidate"),
+        "findings_proven": findings.count("proven"),
+        "findings_candidate": findings.count("candidate"),
         "error": redactor.text(state.error) if state.error and reason == "error" else None,
     }
-    _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.text(state.summary))
+    _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.text(state.summary),
+            findings.engine_error)
     _atomic_write(os.path.join(out, "result.json"), json.dumps(result, indent=2))
     return EXIT_CODES[reason]
 

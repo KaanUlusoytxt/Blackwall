@@ -45,7 +45,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from blackwall import security
 
 BASE_URL = os.environ.get("BLACKWALL_URL", "http://127.0.0.1:8000").rstrip("/")
-HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "120"))
+HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "150"))
 MAX_BODY_CHARS = int(os.environ.get("BLACKWALL_MCP_MAX_BODY_CHARS", "3000"))
 # Identity of this agent run: the engine counts budget / approvals / audit per run id.
 RUN_ID = os.environ.get("BLACKWALL_AGENT_RUN", "").strip() or f"mcp-{secrets.token_hex(4)}"
@@ -844,7 +844,11 @@ def check_oast() -> dict:
 
     Use it after SSRF / blind injection / DNS exfil tests to check whether the target
     made a DNS/HTTP request to Blackwall's OAST subdomain.
-    (You must have started the OAST session from the Blackwall UI.)
+    You cannot start an OAST session: a human starts it from the Blackwall UI (OAST tab). ``subdomains``
+    lists the payload URLs it issued; the first DNS label of one of them (33 characters, e.g.
+    ``abcd...xyz`` in ``abcd...xyz.oast.pro``) is what an ``oast`` proof takes as ``oast_id``. Without a
+    running session there is no way to prove out-of-band bugs: use another proof kind or leave the finding a
+    candidate.
     """
     _check_blackwall_running()
     with _client() as c:
@@ -861,6 +865,142 @@ def check_oast() -> dict:
         "error": s.get("error"),
         "hint": None if s.get("active") else "No active OAST session; start one from the Blackwall OAST tab.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Findings: a finding is a CANDIDATE until the engine reproduces its proof (blackwall/proof.py).
+# ---------------------------------------------------------------------------
+_FINDING_LIST_KEYS = ("id", "title", "vuln_class", "url", "status", "confidence", "flow_ids",
+                      "proof", "proof_result")
+
+
+@mcp.tool()
+def record_finding(
+    title: str,
+    vuln_class: str,
+    url: str,
+    flow_ids: list[int],
+    evidence: str,
+    confidence: str,
+    proof: Optional[dict] = None,
+    impact: Optional[str] = None,
+    reproduction: Optional[str] = None,
+) -> dict:
+    """Record a vulnerability finding and have Blackwall PROVE it by replaying your own requests.
+
+    A finding is only a CANDIDATE until the engine (code, not you) has reproduced its proof; only
+    proven findings count. Returns ``{"id", "status": "proven"|"candidate", "proof_result":
+    {"passed", "reason", "replay_flow_ids"}}``. Without a proof the finding stays a candidate
+    ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. wait for
+    an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
+    proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
+    Replays are stored in History as normal flows and count against your budget. At most 100 findings
+    per token.
+
+    BINDING (all kinds): proof flows must be flows YOU sent yourself in this run (send_request /
+    run_intruder; not browser, scanner, authz or human traffic). The primary flow must have the same
+    scheme, host, port and path as ``url``. The flows of one proof must have the same method, parameter
+    NAMES and headers, and differ only as each kind below says. Refusals name the exact difference.
+
+    Args:
+        title: short name of the bug.
+        vuln_class: e.g. sqli, xss, idor, ssrf, auth, info-leak.
+        url: affected URL; its host must be the allowed target host.
+        flow_ids: History flow ids (from your tool results) that demonstrate the bug.
+        evidence: what you sent, what came back, why that is a vulnerability.
+        confidence: "low", "medium" or "high".
+        proof: object ``{"kind": ..., ...}``; pick the kind that fits the bug:
+          - ``replay_marker`` (access control / IDOR / data exposure; XSS): ``{"kind": "replay_marker",
+            "flow_id": N, "control_flow_id": M, "marker": "<text>"}`` (marker: plain text, 6-300
+            characters, no regex). Access mode (default): ``control_flow_id`` is the SAME request
+            (method, URL, body byte-identical) sent with another identity (other Cookie /
+            Authorization, or none) that gets the same kind of answer (same status class: a missing
+            id or a login page is no control). Each is re-sent twice, alternating; the marker must be
+            in the response BODY of both exploit replays, in neither control body, and in neither
+            request (raw, URL-decoded, JSON-unescaped, base64). The result shows the mode and what
+            differs; it proves "this identity sees X, that one does not": whose data it is, a human
+            judges. XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
+            is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
+            control is the same request with that one parameter value changed, and the marker must
+            come back verbatim, unencoded, in a text/html response and not in the control.
+          - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
+            "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
+            first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
+            in the request of ``flow_id``. At verification the engine swaps that label for a fresh
+            one, re-sends the flow and needs an interaction for the fresh label (the protocol is
+            reported; DNS-only is weaker).
+          - ``timing`` (time-based blind injection): ``{"kind": "timing", "flow_id": N,
+            "double_flow_id": D, "baseline_flow_id": M, "min_delay_s": 3}`` (1 to 8). The three flows
+            are the SAME request; only ONE parameter value differs: ``flow_id`` asks for the delay
+            (the value contains the number d, e.g. ``SLEEP(3)``), ``double_flow_id`` for twice that
+            (``SLEEP(6)``), ``baseline_flow_id`` for none. Replayed in rounds, 3 times: payload must
+            be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d. Timeouts and
+            errors never count.
+          - ``differential`` (boolean-based injection): ``{"kind": "differential",
+            "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
+            are the same request (same path, headers, other parameters); only ONE parameter value
+            differs, with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
+            ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). Each is re-sent twice and must be stable; all
+            answers must have the same status (a status difference is never proof), both trues must
+            match the original (length within 2 %), both falses must match each other and differ from
+            the original (length over 5 %, or different content on a page that does not just echo
+            the value).
+          State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
+          follow the agent policy exactly as send_request does: the finding stays a candidate with
+          "verification needs approval <id>" until a human approves; the approval shows each request.
+        impact: what an attacker gains.
+        reproduction: short steps to reproduce.
+    """
+    _require_allowed(_url_host(url))
+    body: dict[str, Any] = {
+        "title": title, "vuln_class": vuln_class, "url": url, "flow_ids": flow_ids,
+        "evidence": evidence, "confidence": confidence,
+    }
+    for key, val in (("proof", proof), ("impact", impact), ("reproduction", reproduction)):
+        if val is not None:
+            body[key] = val
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.post("/api/agent/findings", json=body)
+    _raise_for(r)
+    return r.json()
+
+
+@mcp.tool()
+def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> dict:
+    """List the findings you recorded in this run, with their status and proof result.
+
+    ``status`` filters: "proven", "candidate" or "false_positive" (default: all). ``run``: your run id
+    (``BLACKWALL_AGENT_RUN``); only needed on a shared token, whose older runs' findings would otherwise
+    be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
+    carries ``proof_result.reason`` saying why it is not proven yet. Call this before finishing: each
+    candidate should be proven (fix the proof, then ``verify_finding``) or you should be able to
+    explain why it cannot be.
+    """
+    _check_blackwall_running()
+    with _client() as c:
+        params = {k: v for k, v in (("status", status), ("run", run)) if v}
+        r = c.get("/api/agent/findings", params=params or None)
+    _raise_for(r)
+    d = r.json()
+    items = d.get("findings", []) if isinstance(d, dict) else []
+    return {"findings": [{k: f[k] for k in _FINDING_LIST_KEYS if k in f} for f in items if isinstance(f, dict)]}
+
+
+@mcp.tool()
+def verify_finding(id: int) -> dict:
+    """Re-run the proof of one of your findings (after fixing a failing proof, or after a human
+    approved a pending replay) and return ``{"id", "status", "proof_result"}``.
+
+    A finding becomes "proven" only when the engine's replay passes; a failing result returns the
+    reason to act on. The proof is the one stored with the finding; to change it, record the finding
+    again with the corrected ``proof``.
+    """
+    _check_blackwall_running()
+    with _client() as c:
+        r = c.post(f"/api/agent/findings/{int(id)}/verify")
+    _raise_for(r)
+    return r.json()
 
 
 # ---------------------------------------------------------------------------

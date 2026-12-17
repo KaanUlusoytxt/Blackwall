@@ -3930,6 +3930,43 @@ async function agLoadApprovals() {
   return list;
 }
 
+async function agSetFinding(id, status) {
+  await fetch(`/api/agent/findings/${id}/status`, { method: "POST", headers: { "content-type": "application/json" },
+                                                    body: JSON.stringify({ status }) });
+  agLoad();
+}
+
+async function agLoadFindings() {
+  const res = await fetch("/api/agent/findings");
+  if (!res.ok) return;
+  const list = (await res.json()).findings || [];
+  const n = (s) => list.filter((f) => f.status === s).length;
+  $("#ag-find-count").textContent = list.length ? `(${n("proven")} proven, ${n("candidate")} candidate)` : "";
+  const tb = $("#ag-findings");
+  tb.innerHTML = "";
+  for (const f of list.slice(0, 200)) {
+    const tr = document.createElement("tr");
+    agCell(tr, f.status, f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
+    agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
+    agCell(tr, f.host); agCell(tr, f.run_label || f.token_id);
+    const pr = f.proof_result || {};
+    agCell(tr, `${f.proof ? f.proof.kind : "none"}: ${pr.reason || ""}`, "ag-what");
+    const rp = document.createElement("td");
+    for (const id of pr.replay_flow_ids || []) {
+      const a = document.createElement("a");
+      a.href = "#"; a.textContent = "#" + id; a.style.marginRight = "6px";
+      a.onclick = (e) => { e.preventDefault(); document.querySelector('.tab[data-pane="req"]')?.click(); selectFlow(id); };
+      rp.appendChild(a);
+    }
+    tr.appendChild(rp);
+    const td = document.createElement("td");
+    if (f.status === "false_positive") td.appendChild(agBtn("reopen", "", () => agSetFinding(f.id, "open")));
+    else td.appendChild(agBtn("false positive", "danger", () => agSetFinding(f.id, "false_positive")));
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+}
+
 async function agLoad() {
   const pr = await fetch("/api/agent/policy");
   if (pr.ok) {
@@ -3941,6 +3978,7 @@ async function agLoad() {
     for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) $("#ag-" + k).value = p.approval[k];
   }
   await agLoadApprovals();
+  await agLoadFindings();
   const rr = await fetch("/api/agent/runs");
   if (rr.ok) {
     const tb = $("#ag-runs");

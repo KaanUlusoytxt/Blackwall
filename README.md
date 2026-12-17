@@ -346,7 +346,7 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   engine's strict scope. Hunt never widens scope.
 - **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
   `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
-  `run_intruder`, `run_authz`) plus `record_finding` and `finish`. The ones that send requests are pinned to the exact
+  `run_intruder`, `run_authz`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. Findings stay candidates until the engine replays their proof. The ones that send requests are pinned to the exact
   host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
   strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
   `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or

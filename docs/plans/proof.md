@@ -6,12 +6,45 @@ Only proven findings count as findings (reports, hunt summary, benchmarks). Cand
 ## Proof kinds (verified by the engine, budget charged to the reporting agent's token)
 | kind | params | proven when |
 |---|---|---|
-| `replay_marker` | `flow_id`, `marker`, `regex` (bool, default false), `control_flow_id` (optional) | the exact request of `flow_id` is re-sent twice and the marker is in both responses; if a control flow is given, its replay must NOT contain the marker |
-| `oast` | `flow_id`, `oast_id` (the interaction id/subdomain inside the payload) | after re-sending `flow_id`, the running OAST session records an interaction containing `oast_id` (poll up to ~20 s) |
-| `timing` | `flow_id`, `baseline_flow_id`, `min_delay_s` | each re-sent 3× alternately; min(payload time) − max(baseline time) ≥ 0.8 × `min_delay_s` |
-| `differential` | `true_flow_id`, `false_flow_id` | each re-sent 2×; each side stable (same status, length within 2 %), the two sides differ (status or length > 5 % or body hash) |
+| `replay_marker` | `flow_id`, `control_flow_id` (required), `marker` (plain text, 6-300 chars; no regex), `reflection` (bool, xss only) | exploit and control are re-sent twice, alternating. **Access mode** (default, `mode: access`): the control is the SAME request (method, URL, body byte-identical) differing only in Cookie / Authorization / identity headers, and exploit and control replays answer with the same status class (a missing id or a login page is no control). The marker is in the response BODY (never headers) of both exploit replays, in neither control body and in neither request (raw, URL-decoded up to 3x, JSON-unescaped, base64). **Reflection mode** (`mode: reflection`): only for vuln_class containing `xss`; the marker is the payload that is in the exploit request (contains one of `< > " '`), the control is the same request with ONE parameter value changed (marker not in it), and the marker comes back verbatim, unencoded, in a `text/html` response and is absent from the control |
+| `oast` | `flow_id`, `oast_id` (a full payload label of the running OAST session: first DNS label of a URL from `check_oast`) | the engine issues a FRESH label from the session, swaps it for `oast_id` in url / headers / body of the replayed request (fails if `oast_id` is nowhere in it) and only an interaction whose full id equals the fresh label (or ends with `.<label>`) that arrived after the replay counts; `proof_result.protocol` says dns / http / ... (DNS-only is flagged). While the verification runs the fresh label is hidden from the agent: `/api/oast/status` and its History (`/api/flows`, `/api/flows/{id}`). A human must have started the OAST session: an agent cannot |
+| `timing` | `flow_id` (payload asking delay d), `double_flow_id` (asking 2 d), `baseline_flow_id`, `min_delay_s` d (1 to 8) | the three flows are the same request (same path, identical headers) with exactly ONE parameter value changed: the payload's value contains the number d (`SLEEP(3)`), the double's contains 2 d (`SLEEP(6)`), same parameter. Baseline / payload / double replayed 3x in rounds. Any timeout or error is a failure, never a delay. min(payload) - max(baseline) >= 0.8 d and min(double) - max(baseline) >= 1.6 d; each baseline must be below d. Per-request timeout 2 d + 5; total cap 12 d + 21 s (117 s at d = 8; the MCP client waits 150 s) |
+| `differential` | `original_flow_id`, `true_flow_ids` [a, b], `false_flow_ids` [c, d] | all five flows are the same request (same path, identical headers) and differ only in ONE parameter value (four different values; the trues differ from the original byte-wise). Each re-sent 2x and stable (same status, length within 2 %). All answers have the SAME status (a status difference alone is never proof: a validation error is not a false condition). Both trues ~ original (length within 2 %), both falses alike (within 2 %) and different from the original (length > 5 %, or a different body when both are byte-stable AND the page does not just echo the changed value) |
 
-Replays are stored in History as normal flows (tool `proof`) and returned as the proof's evidence. The flows must be on
+### Binding (every kind)
+- The primary flow (`flow_id`, `original_flow_id`) has the same scheme, host, **port** and path as the finding URL.
+- All flows of one proof have the same method, the same query / body parameter NAMES (form, JSON key paths, multipart
+  names; any other body is one opaque value) and the same headers; Cookie / Authorization / identity header values
+  (`x-api-key`, `x-auth-token`, `x-csrf-token`, ...) and one path segment may differ in the generic check, then each
+  kind narrows it as above. Refusals (HTTP 400 at record time, a candidate reason at verify time) name the difference.
+- Ownership (agent callers): every proof flow is a flow the agent's own token sent in this run (`flows.owner` = token id;
+  for the shared tokens `token|run label`, so runs do not borrow each other's flows), written by the repeater /
+  intruder / proof paths (`source` repeater, intruder, proof). Human-captured proxy flows, flows of humans / other
+  tokens / other runs, and flows of automated tools (authz, scanner, crawler: they carry human-defined sessions) are
+  refused for agents; humans may use any flow. Traffic of the agent proxy listener (agent browser, a caged agent's
+  curl) cannot be attributed to a token (the listener has no token), so its flows have no owner and an agent cannot use
+  them as proof either; resend them with send_request. The column is added by an idempotent migration.
+- Replays are exactly the stored requests (never the global cookie jar).
+
+### What a proof does and does not show
+A replay proves only "this identity (or input) gets X, the control does not". Whose data it is, whether that identity
+should have seen it, and whether a copied cookie was legitimately the agent's own is NOT decided by the engine: the human
+reading the report judges that. `proof_result` and `report.md` show the mode and what differs between exploit and control
+(`parameter q: 'a' -> 'b'`, `identity header(s) differ: Cookie`).
+
+### Limits and policy
+- Cost, the "unsafe" decision and the approval text of the replays come from the function the `send_request` gate uses
+  (`agentpolicy._plan_send_request`): DELETE/PUT/PATCH, Transfer-Encoding, verbatim (byte for byte) and method-override
+  flows are unsafe and cost what the gate would charge. The approval lists method + full target of every request.
+- At most 1 verification at a time per token (per token + run on the shared tokens) and 4 engine-wide: otherwise the
+  finding stays a candidate with "verification busy, retry". At most 100 findings per agent token (per token + run on
+  the shared tokens; HTTP 429 after). The OAST payload URL list keeps the last 200 entries.
+- An unexpected error during a verification is a candidate with a reason; the requests it cost are kept, the rest is
+  refunded and one `proof_replay` audit row is written.
+- `GET /api/agent/findings` sends nothing and is exempt from the budget and duration limits (so the end-of-run fetch
+  works after the run's time is up). On a shared token an agent passes `run` (its run id) to see only that run's findings.
+
+Replays are stored in History as normal flows (source `proof`) and returned as the proof's evidence. The flows must be on
 an in-scope host; a state-changing method follows the agent policy (`unsafe_methods` allow/ask/deny): pending → the
 finding stays a candidate with reason "verification needs approval <id>".
 
@@ -20,7 +53,7 @@ finding stays a candidate with reason "verification needs approval <id>".
   `{title, vuln_class, url, flow_ids: [int], evidence, confidence: low|medium|high, impact?, reproduction?, proof?: {kind, ...}}`
   → `200 {id, status: "proven"|"candidate", proof_result: {passed: bool, reason: str, replay_flow_ids: [int]}}`.
   No proof → candidate, reason "no proof given". Validation errors → 400 with a reason.
-- `GET /api/agent/findings?run=<token id>&status=` → `{findings: [...]}` (an agent sees only its own token's findings).
+- `GET /api/agent/findings?run=<token id | agent run id>&status=` → `{findings: [...]}` (an agent sees only its own token's findings; its `run` narrows a shared token to one run).
 - `POST /api/agent/findings/{id}/status` human-only: `{status: "false_positive"|"open"}`.
 - `POST /api/agent/findings/{id}/verify` (agent: own findings only) re-runs the proof (e.g. after an approval).
 - Table `agent_findings`: id, token_id, run_label, title, vuln_class, host, url, flow_ids (JSON), evidence, impact,
@@ -30,11 +63,11 @@ finding stays a candidate with reason "verification needs approval <id>".
 ## MCP (any agent: hunt or Claude Code in the cage)
 - `record_finding(...)` (same fields as the API; `proof` object) → returns status + reason, so the agent can fix a
   failing proof and call `verify_finding(id)`.
-- `list_findings(status?)`, `verify_finding(id)`.
+- `list_findings(status?, run?)`, `verify_finding(id)`.
 
 ## hunt
 - The in-process `record_finding` is removed; hunt uses Blackwall's MCP tool. `findings.json` in the run dir is written
-  from `GET /api/agent/findings` at the end (proven + candidates, labelled). `report.md` lists proven first.
+  from `GET /api/agent/findings?run=<hunt run id>` at the end (proven + candidates, labelled). `report.md` lists proven first; agent text in it (title, evidence, impact, reproduction, summary) sits in code fences / inline code so it cannot inject Markdown or HTML.
 - `run.json`/`result.json`: `findings_proven`, `findings_candidate`.
 - Prompt: proof kinds and how to pick one; chaining rule (every leak — ids, usernames, tokens, hidden fields — is an
   input to the next test; combine findings); FINISH_CHECK asks "is every candidate proven or explained why not?".
