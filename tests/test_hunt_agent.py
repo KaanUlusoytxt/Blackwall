@@ -306,6 +306,19 @@ def test_prompt_has_the_state_change_and_second_user_rules_and_finish_check_agre
     assert "state_change" in p and "mass assignment" in p and "differs only in the exploit parameter" in p
     assert "SECOND LOGGED-IN user" in p and "logged-out" in p and "say so in the finding" in p
     assert "SECOND logged-in user" in ha.FINISH_CHECK and "state_change" in ha.FINISH_CHECK
+    # take-over only on an object of the agent's own test account; reads must be 2xx; the "second account" wording
+    assert "YOU created with your own second test account" in p and "never on a real other user's data" in p
+    assert "own test account" in ha.FINISH_CHECK
+    assert "answer 2xx before AND after" in p and "whose CONTENT changes" in p
+    assert "use test or default credentials the target documents" in p and "create or\n  take" not in p
+    assert "no changing or deleting other users' data" in p
+
+
+def test_report_line_shows_what_differs_and_whether_the_order_was_checked():
+    f = {"proof": {"kind": "state_change"}, "proof_result": {"replay_flow_ids": [1], "diff": "parameter x: 'a' vs 'b'",
+                                                              "order_checked": False}}
+    line = ha._proof_line(f)
+    assert "differs:" in line and "parameter x" in line and "order not checked" in line
 
 
 def test_transcript_redaction(env):

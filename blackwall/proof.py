@@ -57,6 +57,7 @@ MIN_DELAY_S = 1.0
 MAX_DELAY_S = 8.0
 MAX_BODY = 2_000_000        # response bytes looked at for a marker
 MAX_FINDINGS_PER_TOKEN = 100
+MAX_VERIFICATIONS = 3       # replaying verifications per finding (the record counts as the first), agents only
 MAX_PARALLEL_PER_TOKEN = 1
 MAX_PARALLEL_ENGINE = 4
 REFLECTION_CHARS = "<>\"'"
@@ -302,8 +303,11 @@ def schedule(proof: dict) -> list[int]:
         return [proof["flow_id"]]
     if k == "state_change":
         chk = proof["check_flow_id"]
-        return ([proof["reset_flow_id"]] if proof.get("reset_flow_id") else []) + [
-            chk, proof["control_action_flow_id"], chk, proof["action_flow_id"], chk, chk]
+        rid, act = proof.get("reset_flow_id"), proof["action_flow_id"]
+        # round 1: reset? read, control, read, exploit, read, read. Round 2 (only with a reset, other order:
+        # the exploit is the FIRST action): reset, read (marker gone), exploit, read (marker back)
+        return ([rid] if rid else []) + [chk, proof["control_action_flow_id"], chk, act, chk, chk] + (
+            [rid, chk, act, chk] if rid else [])
     if k == "timing":
         return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3
     return [proof["original_flow_id"], *proof["true_flow_ids"], *proof["false_flow_ids"]] * 2
@@ -693,6 +697,26 @@ def _session_identity(row) -> dict[str, Any]:
     return out
 
 
+_TOKEN_PARAM = r"csrf|xsrf|token|nonce|authenticity|state|_wpnonce"
+
+
+def _value_variants(v: Optional[str]) -> set[str]:
+    """A parameter value as the marker could carry it: raw, JSON-unquoted, URL-decoded (up to 3x), JSON-escaped, base64."""
+    if v is None:
+        return set()
+    out = {v}
+    try:
+        j = json.loads(v)
+        if isinstance(j, str):
+            out.add(j)
+    except ValueError:
+        pass
+    for x in list(out):
+        out |= _decodings(x)
+        out |= {base64.b64encode(x.encode()).decode().rstrip("="), base64.urlsafe_b64encode(x.encode()).decode().rstrip("=")}
+    return out
+
+
 def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[str]]], str]:
     """(change, reason): ``b`` (the control action) is ``a`` (the exploit action) with exactly ONE parameter value
     changed, or exactly ONE parameter added / removed (mass assignment: the extra parameter is absent in the
@@ -739,27 +763,51 @@ def _check_state(proof: dict, rows: dict) -> None:
     if not ch:
         raise ProofError(f"the control action flow {cid} must be the exploit action flow {aid} with exactly ONE "
                          f"parameter changed, added or removed: {why}")
-    # The read is a plain read: GET / HEAD, no body, not one of the actions again, SAME identity as the actions
+    # The one differing parameter is no anti-CSRF / state token: a rejected control (403, or a 200 "invalid token"
+    # page) would make an ordinary action look like an exploit.
+    pname = ch[0].split(":", 1)[-1]
+    if re.search(_TOKEN_PARAM, pname, re.I):
+        raise ProofError(f"the one differing parameter {pname} looks like a token / nonce / state parameter "
+                         f"(csrf, xsrf, token, nonce, authenticity, state): a control that differs in a token is "
+                         f"simply rejected, which proves nothing about the action")
+    # The read is a plain read: GET, no body, not one of the actions again, SAME identity as the actions
     # (otherwise "act as A, read as B" mixes identities: B may see a marker that A's action never caused).
     # A different identity for the read is refused, not allowed: no case needs it that a same-identity read
     # cannot show, and every exception is a way to read someone else's data and call it a consequence.
-    if str(k["method"]).upper() not in ("GET", "HEAD"):
+    # HEAD has no body, so no marker could ever be found in it.
+    if str(k["method"]).upper() != "GET":
         raise ProofError(f"the check flow {kid} is a {k['method']}: the read that shows the consequence must be a "
-                         f"GET or HEAD (a safe read)")
+                         f"GET (a safe read with a body)")
     if k["req_body"]:
         raise ProofError(f"the check flow {kid} has a request body: it must be a plain read")
     for i in (aid, cid):
         if str(rows[i]["method"]).upper() == str(k["method"]).upper() and str(rows[i]["url"]) == str(k["url"]):
             raise ProofError(f"the check flow {kid} is the same request as action flow {i}: it must be a separate read")
+    # the read and the reset go to the actions' own origin, and the reset acts as the same identity (L3)
+    for i, what in ((kid, "check"), (rid, "reset")):
+        if i and (str(rows[i]["scheme"]).lower(), int(rows[i]["port"])) != (str(a["scheme"]).lower(), int(a["port"])):
+            raise ProofError(f"the {what} flow {i} is not on the scheme / port of the action flows")
     if _session_identity(k) != _session_identity(a):
         raise ProofError(f"the check flow {kid} uses another identity than the action flows (Cookie / Authorization / "
                          f"identity headers must be the same): the consequence must be read by the identity that "
                          f"acted")
+    if rid and _session_identity(rows[rid]) != _session_identity(a):
+        raise ProofError(f"the reset flow {rid} uses another identity than the action flows: the reset restores the "
+                         f"state of the identity that acted")
     for i in [x for x in (aid, cid, kid, rid) if x]:
         if marker_in_request(rows[i], marker):
             raise ProofError(
                 f"proof.marker appears in the request of flow {i} (raw, URL-decoded, JSON-unescaped or base64): the "
                 f"marker must be a consequence only a read can show, not an echo of what was sent")
+    # The marker is no padded echo either: the value of the differing parameter (>= 4 characters), in any cheap
+    # encoding, may not be inside the marker ("Profile of zzqq77" for name=zzqq77 is a stored value shown back).
+    mvars = {m.lower() for m in _decodings(marker)} | {marker.lower()}
+    for v in (ch[1], ch[2]):
+        for pv in _value_variants(v):
+            if len(pv) >= 4 and any(pv.lower() in m for m in mvars):
+                raise ProofError(f"proof.marker contains the value of the differing parameter {pname} ({pv[:40]!r}): "
+                                 f"a stored value shown back is an echo, not a consequence (pick text the change "
+                                 f"causes, not text derived from the value)")
 
 
 # -- cost / approval text: the SAME plan the send_request gate makes ------------------------------------------
@@ -805,6 +853,22 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     sched = schedule(proof)
     return {"cost": sum(per[f][0] for f in sched), "facts": [per[f][1] for f in sched],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
+
+
+def approval_notes(proof: dict, rows: dict) -> list[str]:
+    """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
+    value) and what the reset does. Scrubbed single lines."""
+    if proof["kind"] != "state_change":
+        return []
+    a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
+    out = [f"state change under test: {describe_state_diff(a, c)}"]
+    rid = proof.get("reset_flow_id")
+    if rid:
+        r = rows[rid]
+        out.append(_scrub(f"reset: {str(r['method']).upper()} {r['url']}"))
+    else:
+        out.append("reset: none (the proof runs once, on fresh state only)")
+    return out
 
 
 # -- concurrency ------------------------------------------------------------------------------------------------
@@ -1128,7 +1192,8 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     aid, cid, kid, rid = (p.get(k) for k in _STATE_KEYS)
     marker = p["marker"]
     extra: dict[str, Any] = {"mode": "state_change", "diff": describe_state_diff(rp.rows[aid], rp.rows[cid]),
-                             "reset": bool(rid), "check_statuses": [], "marker_in_exploit_response": False}
+                             "reset": bool(rid), "check_statuses": [], "marker_in_exploit_response": False,
+                             "order_checked": bool(rid)}
 
     def act(flow: int, what: str):
         d = rp.replay(flow)                              # never retried: an action is sent once
@@ -1153,6 +1218,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     d1, bad = read(1)
     if bad:
         return bad
+    first_reads = [_text(d1), ""]
     if marker in _text(d1):
         if rid:
             return _fail(f"the marker is already in the page after the reset flow {rid}: the reset did not restore "
@@ -1172,6 +1238,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     d2, bad = read(2)
     if bad:
         return bad
+    first_reads[1] = _text(d2)
     if marker in _text(d2):
         return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
                      f"({extra['diff']})", rp) | extra
@@ -1179,6 +1246,9 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     if bad:
         return bad
     extra["action_statuses"]["exploit"] = exp["status_code"]
+    if exp["status_code"] // 100 != ctl["status_code"] // 100:
+        return _fail(f"the control action answered {ctl['status_code']} and the exploit {exp['status_code']}: a rejected "
+                     f"control is no control (it must be the same kind of answer)", rp) | extra
     # Allowed, but recorded: the marker is not in any request (checked before), so it is not an echo of the input;
     # an exploit that answers with the new state (a profile JSON with the admin flag) is normal. The proof stands
     # on the separate reads below, and the human sees the flag.
@@ -1190,9 +1260,40 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         if marker not in _text(d):
             return _fail(f"marker not found in check {n} (flow {kid}) after the exploit action (flow {aid})"
                          + ("" if n == 3 else ": the change is not stable (it showed in check 3 only)"), rp) | extra
+    if rid:
+        # Round 2, other order, to kill pages that follow the request COUNT or ORDER (a counter, a captcha after N
+        # requests): reset -> read: gone -> exploit as the FIRST action -> read: back.
+        _d, bad = act(rid, "reset (2nd round)")
+        if bad:
+            return bad
+        d, bad = read(5)
+        if bad:
+            return bad
+        if marker in _text(d):
+            return _fail(f"the marker is still there after the second reset (check 5): it is not caused by the exploit "
+                         f"(a reset that does not undo it, or a page that follows time / request count)", rp) | extra
+        e2, bad = act(aid, "exploit (2nd round)")
+        if bad:
+            return bad
+        if e2["status_code"] // 100 != exp["status_code"] // 100:
+            return _fail("the exploit answered another kind of answer in the second round", rp) | extra
+        d, bad = read(6)
+        if bad:
+            return bad
+        if marker not in _text(d):
+            return _fail("the marker does not come back when the exploit is sent first (check 6): it follows the "
+                         "request count / order, not the exploit", rp) | extra
+    else:
+        # One round only: a marker with digits ("have 2 saved", a time) may follow how many requests came before.
+        norm = lambda t: re.sub(r"\d+", "#", t)      # noqa: E731
+        nm = norm(marker)
+        if "#" in nm and (nm in norm(first_reads[0]) or nm in norm(first_reads[1])):
+            return _fail("the marker is a count or a time (its digits change, the rest of it is already on the page "
+                         "before the exploit): give a reset_flow_id so the proof runs in a second order, or pick text "
+                         "without numbers", rp) | extra
     note = " (the exploit action's own answer also holds the marker)" if extra["marker_in_exploit_response"] else ""
     return _ok(f"marker absent before and after the control action, present in two reads after the exploit action "
-               f"({extra['diff']}); checks answered {extra['check_statuses']}{note}; whether this change should have "
+               f"{'and again in a second round in the other order ' if rid else ''}({extra['diff']}); checks answered {extra['check_statuses']}{note}; whether this change should have "
                f"been possible is for a human to judge", rp, **extra)
 
 

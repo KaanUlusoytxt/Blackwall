@@ -743,7 +743,7 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
 
 # -- proof verification (blackwall/proof.py) -------------------------------------------
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
-                        facts: list[dict]) -> tuple[str, Optional[str], Optional[str]]:
+                        facts: list[dict], notes: Optional[list[str]] = None) -> tuple[str, Optional[str], Optional[str]]:
     """Charge the replays of a proof to the token's budget and apply the approval policy when a replayed
     request is state-changing / non-standard. ``facts``: one ``_fact`` per request the verification will send,
     from ``_plan_send_request`` (the send_request gate's own plan), so the cost, the unsafe decision and the
@@ -761,6 +761,8 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
         changes = [f"{f['method']} {f['connect']}{(str(f['line']).split() + ['', ''])[1]} \u00d71"
                    for f in facts if f["unsafe"]]
         detail.insert(0, "this proof will change state on the target: " + ", ".join(changes))
+        for n, line in enumerate(notes or ()):          # what changes (parameter, control vs exploit value), the reset
+            detail.insert(1 + n, clean_text(line, 300))
     d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"]}}
