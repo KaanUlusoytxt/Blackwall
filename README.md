@@ -346,7 +346,7 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   engine's strict scope. Hunt never widens scope.
 - **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
   `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
-  `run_intruder`, `run_authz`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. Findings stay candidates until the engine replays their proof. The ones that send requests are pinned to the exact
+  `run_intruder`, `run_authz`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
   host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
   strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
   `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
@@ -362,9 +362,37 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   "max_concurrent_jobs"}}` (human only; `blackwall cage` takes `--max-requests`, `--max-minutes`, `--max-jobs`, `--label`).
   The token is revoked at exit, also on Ctrl+C.
 - Output: `run.json` (target, model, limits, versions, stop reason, engine request count, usage, cost, duration) in the
-  run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. **Findings are candidates**, not proof: check
-  each one (its flow ids are the evidence) before you believe or report it.
+  run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. `findings.json` and `report.md` list **proven** findings first and mark the
+  rest as unverified candidates; see [Proven findings](#proven-findings). A proven finding shows what the engine reproduced, not
+  that the bug is real or reportable: read its evidence and flow ids before you report it.
 - Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
+
+### Proven findings
+
+An agent (a hunt, or Claude Code through the MCP server) records a finding with `record_finding`. The finding starts as a **candidate**; it becomes
+**proven** only when the engine itself, not the model, replays the stored requests and the proof holds. Statuses: `proven`,
+`candidate` (with `proof_result.reason` saying why), `verifying` (a slow proof is still running) and `false_positive` (set by a human).
+A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
+
+Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
+
+| Kind | Proves |
+|---|---|
+| `replay_marker` | A marker string is in the response of the exploit request but not in a control request that differs only in identity (access control / IDOR); with `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
+| `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
+| `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them. |
+| `differential` | Two "true" and two "false" variants of one parameter give stable, distinguishable answers (boolean-based injection). |
+| `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action. |
+
+Limits:
+
+- Every proof flow must be one the agent's own token sent in this run; the flows of a proof must be the same request apart from what the kind allows.
+- An agent gets at most 3 replaying verifications per finding, one at a time per token, and at most 100 findings per token. Replays are charged to
+  the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
+- A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding shows
+  `verifying` until it finishes.
+- A proof shows that this input or identity gets the result and the control does not. Whether the data is someone else's, or the behaviour is a
+  vulnerability, is for a human to judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
 
 ## Dependencies
 

@@ -28,7 +28,7 @@ far cheaper but **gives up too early** — 002 and 004 ended with budget left an
 3. Benchmarks are public; the model may know them (001: it went straight to the right order id). Solve rate here measures
    the pipeline, not the agent's skill.
 
-Raw runs: `~/blackwall-hunts/20261217-12*` (run.json, work/transcript.jsonl, findings.json, report.md).
+Raw runs (run.json, transcripts, findings.json, report.md) are not included in the repository.
 
 ## Second run (after tuning, commit 0b6e0b8)
 

@@ -1,6 +1,6 @@
 # Hunt prompt A/B on XBOW (minimal vs full)
 
-Date: 2026-12-17. Branch `feat/hunt-ab`. Runner: `scripts/bench_xbow_ab.py`.
+Date: 2026-12-17. Historical measurement: the long (`full`) prompt was removed afterwards; `blackwall hunt` now has a single, short prompt.
 
 **Question.** Does the long system prompt (methodology, chaining, finish checks) find more bugs than a minimal prompt that only states the job, the safety rules, the tools and the proof manual? The engine enforces safety and proof rules in both cases.
 
@@ -44,4 +44,4 @@ These are real vulnerabilities; the benchmark flag needs one more exploitation s
 - The proof manual is the part both variants share, and proofs stayed sound with the short prompt.
 - The remaining misses (032, 037 flag extraction, 002) are about turning a confirmed bug into data extraction. A bigger prompt does not fix this.
 
-Raw data: `~/blackwall-ab/ab2/` (`results.jsonl`, `summary.md`, per-job dirs). Not committed.
+Raw run data (per-job results and summaries) is not included in the repository.
