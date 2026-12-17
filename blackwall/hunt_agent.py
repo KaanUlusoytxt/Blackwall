@@ -69,6 +69,7 @@ HUNT_DROPPED_BLACKWALL_TOOLS = (
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
     "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget",
     "probe_hosts", "find_subdomains", "exploit_server",
+    "get_ws_messages",     # read-only and harmless; left out only so a hunt's tools stay as benchmarked
 )
 HUNT_OWN_TOOLS = ("finish",)
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)

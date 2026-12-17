@@ -143,6 +143,8 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
     (m, re.compile("^" + p + "$"), tool, quiet) for m, p, tool, quiet in [
         ("GET", r"/api/flows", "get_history", False),
         ("GET", r"/api/flows/\d+", "get_flow", False),
+        ("GET", r"/api/ws/flows", "get_ws_messages", False),
+        ("GET", r"/api/ws/flows/[\w-]+/messages", "get_ws_messages", False),
         ("GET", r"/api/scope", "scope_read", True),
         ("POST", r"/api/repeater/send", "send_request", False),
         ("POST", r"/api/intruder/start", "run_intruder", False),
@@ -718,7 +720,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         pr = b.get("proof") if isinstance(b.get("proof"), dict) else {}
         summ = {"title": clean_text(b.get("title"), 100), "vuln_class": clean_text(b.get("vuln_class"), 40),
                 "url": _url_summary(b.get("url") or ""), "proof_kind": clean_text(pr.get("kind") or "none", 20)}
-    elif tool in ("get_history", "get_flow", "check_oast", "job_status", "scope_read", "get_agent_status",
+    elif tool in ("get_history", "get_flow", "get_ws_messages", "check_oast", "job_status", "scope_read", "get_agent_status",
                   "list_findings", "verify_finding"):
         summ = {"query": redact(query, 120)} if query else {}
     else:

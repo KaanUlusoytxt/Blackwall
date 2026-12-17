@@ -460,6 +460,8 @@ def api_flows(
     highlighted_only: bool = False,
     host: Optional[str] = None,
     path_prefix: Optional[str] = None,
+    after_id: int = Query(0, ge=0),
+    exclude: list[str] = Query(default=[]),
 ):
     host_filter = None
     if scope_only:
@@ -472,7 +474,7 @@ def api_flows(
             conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
             status=_csv(status), sources=_csv(sources), hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
-            host=host, path_prefix=path_prefix)
+            host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
@@ -3500,21 +3502,30 @@ class WsInjectRequest(BaseModel):
 
 
 @app.get("/api/ws/flows")
-def api_ws_flows():
+def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000)):
     conn = db.connect()
     try:
-        return {"flows": db.ws_list_flows(conn)}
+        flows = db.ws_list_flows(conn, host=host or None, limit=limit or None)
     finally:
         conn.close()
+    hidden = _oast_hidden_for_caller()
+    if hidden:
+        flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
+    return {"flows": flows}
 
 
 @app.get("/api/ws/flows/{flow_id}/messages")
-def api_ws_messages(flow_id: str, after_id: int = 0):
+def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0, le=1000),
+                    q: Optional[str] = None):
     conn = db.connect()
     try:
-        return {"messages": db.ws_list_messages(conn, flow_id, after_id=after_id)}
+        msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None)
     finally:
         conn.close()
+    hidden = _oast_hidden_for_caller()
+    if hidden:
+        msgs = [m for m in msgs if not _oast_is_hidden(hidden, json.dumps(m, default=str))]
+    return {"messages": msgs}
 
 
 @app.post("/api/ws/inject")

@@ -339,6 +339,8 @@ def list_flows(
     host_filter=None,                          # callable(host) -> bool (scope)
     host: Optional[str] = None,
     path_prefix: Optional[str] = None,
+    after_id: Optional[int] = None,
+    exclude: Optional[list[str]] = None,       # plain-text substrings: rows whose path contains one are dropped
 ) -> list[dict]:
     """Summary rows for the History table (bodies excluded), with filters."""
     where, args = [], []
@@ -377,6 +379,13 @@ def list_flows(
     if path_prefix:
         where.append("path LIKE ? ESCAPE '\\'")
         args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+    if after_id:
+        where.append("id > ?")
+        args.append(after_id)
+    for ex in exclude or ():
+        if ex:
+            where.append("path NOT LIKE ? ESCAPE '\\'")
+            args.append("%" + ex.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
     sql = ("SELECT id, created_at, source, method, scheme, host, port, path, url,"
            " status_code, reason, duration_ms, error, highlight, note,"
            " LENGTH(resp_body) AS resp_size FROM flows")
@@ -533,23 +542,32 @@ def ws_insert_message(
     return int(cur.lastrowid)
 
 
-def ws_list_flows(conn: sqlite3.Connection) -> list[dict]:
+def ws_list_flows(conn: sqlite3.Connection, host: Optional[str] = None,
+                  limit: Optional[int] = None) -> list[dict]:
     rows = conn.execute(
         """
         SELECT f.*,
                (SELECT COUNT(*) FROM ws_messages m WHERE m.flow_id=f.flow_id) AS msg_count,
                (SELECT MAX(created_at) FROM ws_messages m WHERE m.flow_id=f.flow_id) AS last_msg_at
         FROM ws_flows f
+        WHERE (? IS NULL OR f.host = ?)
         ORDER BY f.created_at DESC
-        """
+        LIMIT ?
+        """,
+        (host, host, -1 if limit is None else limit),
     ).fetchall()
     return [dict(r) for r in rows]
 
 
-def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0) -> list[dict]:
+def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0,
+                     limit: Optional[int] = None, q: Optional[str] = None) -> list[dict]:
+    """Messages of one WebSocket flow, oldest first; ``q`` is a plain-text match on the content."""
+    like = None if not q else "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     rows = conn.execute(
-        "SELECT * FROM ws_messages WHERE flow_id=? AND id>? ORDER BY id ASC",
-        (flow_id, after_id),
+        "SELECT * FROM ws_messages WHERE flow_id=? AND id>?"
+        " AND (? IS NULL OR CAST(content AS TEXT) LIKE ? ESCAPE '\\')"
+        " ORDER BY id ASC LIMIT ?",
+        (flow_id, after_id, like, like, -1 if limit is None else limit),
     ).fetchall()
     out = []
     for r in rows:
