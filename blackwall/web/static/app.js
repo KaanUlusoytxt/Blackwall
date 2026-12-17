@@ -2042,7 +2042,7 @@ window.onLangChange = () => {
   icRenderToggles();
   if (ic.selId != null) icSelect(ic.selId); else icRenderList();
   if (typeof issLoad === "function") issLoad();
-  if (typeof agLoad === "function") agLoad();
+  if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) {
     $("#ws-msg-head").textContent =
       `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -3978,6 +3978,11 @@ async function agLoad() {
     $("#ag-thr").value = p.approval.large_job_threshold;
     for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) $("#ag-" + k).value = p.approval[k];
   }
+  await agLoadTables();
+}
+
+// Tables only: also what a language change redraws, so unsaved policy fields are left alone.
+async function agLoadTables() {
   await agLoadApprovals();
   await agLoadFindings();
   const rr = await fetch("/api/agent/runs");

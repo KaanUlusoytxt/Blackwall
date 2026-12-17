@@ -370,8 +370,9 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
 ### Proven findings
 
 An agent (a hunt, or Claude Code through the MCP server) records a finding with `record_finding`. The finding starts as a **candidate**; it becomes
-**proven** only when the engine itself, not the model, replays the stored requests and the proof holds. Statuses: `proven`,
-`candidate` (with `proof_result.reason` saying why), `verifying` (a slow proof is still running) and `false_positive` (set by a human).
+**proven** only when the engine itself, not the model, replays the stored requests and the proof holds. Stored statuses: `proven`,
+`candidate` (with `proof_result.reason` saying why) and `false_positive` (set by a human). A slow proof that is still running is stored as a
+`candidate` with `proof_result.state: "verifying"`; `status: "verifying"` is only what `record_finding`/`verify_finding` return meanwhile.
 A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
 
 Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
@@ -389,8 +390,8 @@ Limits:
 - Every proof flow must be one the agent's own token sent in this run; the flows of a proof must be the same request apart from what the kind allows.
 - An agent gets at most 3 replaying verifications per finding, one at a time per token, and at most 100 findings per token. Replays are charged to
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
-- A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding shows
-  `verifying` until it finishes.
+- A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
+  candidate with `proof_result.state: "verifying"` until it finishes.
 - A proof shows that this input or identity gets the result and the control does not. Whether the data is someone else's, or the behaviour is a
   vulnerability, is for a human to judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
 

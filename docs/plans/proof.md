@@ -93,5 +93,4 @@ finding stays a candidate with reason "verification needs approval <id>".
 - The in-process `record_finding` is removed; hunt uses Blackwall's MCP tool. `findings.json` in the run dir is written
   from `GET /api/agent/findings?run=<hunt run id>` at the end (proven + candidates, labelled). `report.md` lists proven first; agent text in it (title, evidence, impact, reproduction, summary) sits in code fences / inline code so it cannot inject Markdown or HTML.
 - `run.json`/`result.json`: `findings_proven`, `findings_candidate`.
-- Prompt: proof kinds and how to pick one; chaining rule (every leak — ids, usernames, tokens, hidden fields — is an
-  input to the next test; combine findings); FINISH_CHECK asks "is every candidate proven or explained why not?".
+- Prompt: proof kinds and how to pick one (the single short system prompt has no chaining rule or finish check).

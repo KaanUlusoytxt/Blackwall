@@ -855,10 +855,11 @@ const I18N = {
     "ag.st.proven": "kanıtlandı",
     "ag.st.candidate": "aday",
     "ag.st.false_positive": "yanlış pozitif",
-    "ag.st.verifying": "doğrulanıyor",
     "ag.ap.pending": "bekliyor",
     "ag.ap.approved": "onaylandı",
     "ag.ap.denied": "reddedildi",
+    "ag.ap.expired": "süresi doldu",
+    "ag.ap.used": "kullanıldı",
   },
 
   en: {
@@ -1699,10 +1700,11 @@ const I18N = {
     "ag.st.proven": "proven",
     "ag.st.candidate": "candidate",
     "ag.st.false_positive": "false positive",
-    "ag.st.verifying": "verifying",
     "ag.ap.pending": "pending",
     "ag.ap.approved": "approved",
     "ag.ap.denied": "denied",
+    "ag.ap.expired": "expired",
+    "ag.ap.used": "used",
   },
 };
 
