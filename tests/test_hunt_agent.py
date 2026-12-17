@@ -441,3 +441,43 @@ def test_L5_subscription_is_hidden_and_needs_the_dev_switch(monkeypatch, capsys)
     assert "subscription" not in capsys.readouterr().out
     monkeypatch.setenv(ha.DEV_SUBSCRIPTION_ENV, "1")
     assert ha.parse_args(["--target", "https://a.example/", "--out", "/x", "--auth", "subscription"]).auth == "subscription"
+
+
+# --- tuning after the first XBOW measurement (2026-12-17): early finish, redaction eating evidence ---
+def test_first_finish_returns_the_checklist_second_ends(tmp_path, monkeypatch):
+    import claude_agent_sdk as sdk
+    captured = {}
+    monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
+        tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
+    st = ha.RunState()
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), st)
+    finish = captured["finish"].handler
+    r1 = asyncio.run(finish({"summary": "x"}))
+    assert not st.finished and "Not finished yet" in r1["content"][0]["text"]
+    asyncio.run(finish({"summary": "done"}))
+    assert st.finished and st.summary == "done"
+
+
+def test_finding_prose_keeps_words_and_flags_but_not_credentials(tmp_path):
+    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor(["engine-token-123456"]))
+    ok, _ = f.add({"title": "Broken auth: X-UserId header trusted", "vuln_class": "auth",
+                   "url": "https://app.example.com/dashboard?session=abcdef", "flow_ids": [1],
+                   "evidence": "Sent\nCookie: sid=s3cr3tvalue\nand got secret:FLAG{deadbeef}; token engine-token-123456",
+                   "confidence": "high"})
+    assert ok
+    item = json.loads((tmp_path / "findings.json").read_text())[0]
+    assert item["title"] == "Broken auth: X-UserId header trusted"
+    assert "FLAG{deadbeef}" in item["evidence"] and "s3cr3tvalue" not in item["evidence"]
+    assert "engine-token-123456" not in item["evidence"] and "abcdef" not in item["url"]
+
+
+def test_transcript_keeps_flag_in_html_and_prose_but_hides_header_tokens():
+    r = ha.Redactor()
+    assert r.text("<li><p>secret:FLAG{abc123}\n</li>") == "<li><p>secret:FLAG{abc123}\n</li>"
+    assert r.text("Broken auth: the X-UserId header is trusted") == "Broken auth: the X-UserId header is trusted"
+    out = r.text('{"text": "HTTP/1.1 200\\nX-Session-Token: abcdef123\\nContent-Type: x"}')
+    assert "abcdef123" not in out
+
+
+def test_prompt_asks_for_depth():
+    assert "DEPTH" in ha.SYSTEM_PROMPT and "get_agent_status" in ha.SYSTEM_PROMPT

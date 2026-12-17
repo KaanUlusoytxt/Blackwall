@@ -105,8 +105,18 @@ REFUSALS
 - "Agent budget exceeded" (max_requests / max_duration_s): the run's budget is spent. Stop testing and call finish.
 - "out of scope" / host not allowed: do not retry that host or look for another route to it.
 
-Call finish(summary) when you have covered the application or are out of useful ideas. Summarize
-what you tested and what you did not get to.
+DEPTH (do not stop early)
+- A first candidate is a starting point, not the end. Push every working bug to its full demonstrated
+  impact: for access control, walk a range of ids (run_intruder) and look for other users', admin or
+  secret objects; for injection or XSS, reach the strongest effect the application allows.
+- Read the application's own feedback. When a response says what it expected instead (an error, a
+  hint, "you did X instead of Y"), adapt the payload and try again before moving on.
+- Each hypothesis you listed is either tested or explicitly set aside with a reason.
+- Budget left is time to keep testing. Check get_agent_status; with a large part of the budget left,
+  continue with the next hypothesis instead of finishing.
+
+Call finish(summary) only when every hypothesis is tested or set aside, or the budget is nearly spent.
+Summarize what you tested and what you did not get to.
 """
 
 _SECRET_KEYS = {
@@ -123,7 +133,7 @@ _GENERIC_NAME = (r"(?:[A-Za-z0-9]+[-_])*(?:" + _GENERIC_WORDS + r")(?:[-_][A-Za-
 _GENERIC_NAME_RE = re.compile(_GENERIC_NAME, re.I)
 _KEY_ALT = "|".join(re.escape(k) for k in sorted(_SECRET_KEYS, key=len, reverse=True)) + "|" + _GENERIC_NAME
 # A value that is the PROOF of a finding (a lab flag) is never a secret to hide.
-_EVIDENCE_VALUE = re.compile(r"\s*FLAG\{[^}\n]*\}\s*$", re.I)
+_EVIDENCE_VALUE = re.compile(r"FLAG\{[^}\n]*\}", re.I)
 _JSON_SECRET = re.compile(r'(?i)("(?:' + _KEY_ALT + r')"\s*:\s*)("(?:[^"\\]|\\.)*")')
 # the same inside a JSON-escaped string (also when its value holds escaped backslashes):
 # \"password\": \"hunter2\"   /   \"access_token\": \"ab\\/cd\"
@@ -136,7 +146,7 @@ _HEADER_LINE = re.compile(
     r'(?i)((?<![A-Za-z0-9_-])|(?<=\\n)|(?<=\\r))(' + "|".join(re.escape(k) for k in _HEADER_KEYS) +
     r')(\s*[:=]\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
 _HEADER_GENERIC = re.compile(
-    r'(?i)((?<![A-Za-z0-9_-])|(?<=\\n)|(?<=\\r))((?:' + _GENERIC_NAME + r'))(\s*:\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
+    r'(?im)(^|(?<=\\n)|(?<=\\r)|(?<=^")|(?<=[\[,]\s")|(?<=: "))((?:' + _GENERIC_NAME + r'))(\s*:\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
 _QS_SECRET = re.compile(r"(?i)\b(token|access_token|api[_-]?key|apikey|password|passwd|secret|session|sessionid|auth|jwt)="
                         r"[^&\s\"'\\]+")
 # query / form parameters: any credential-looking name (+ sid, code) right after ? & or ;
@@ -165,8 +175,18 @@ def _secret_name(name: Any) -> bool:
 
 
 def _is_evidence(value: Any) -> bool:
-    return isinstance(value, str) and bool(_EVIDENCE_VALUE.match(value))
+    return isinstance(value, str) and bool(_EVIDENCE_VALUE.search(value))
 _API_KEY_SHAPE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{8,}")      # API keys and OAuth sk-ant-oat.. / sk-ant-ort..
+
+
+# The first finish() call does not end the run: it returns this checklist (agents stopped after a first
+# candidate with most of the budget left). A second finish() call ends it.
+FINISH_CHECK = (
+    "Not finished yet - check first: (1) get_agent_status: how much budget is left? (2) Is every candidate "
+    "pushed to its full demonstrated impact (other users' / admin / secret data; the strongest effect the "
+    "app allows; did the app say what it expected and did you adapt)? (3) Is every hypothesis tested or set "
+    "aside with a reason? If anything is open and budget is left, continue testing. If all is done, call "
+    "finish again with your summary.")
 
 
 class HuntAgentError(Exception):
@@ -201,6 +221,19 @@ class Redactor:
                              else m.group(1) + '"[redacted]"', s)
         s = _JSON_SECRET_ESC.sub(lambda m: m.group(0) if _is_evidence(m.group(2))
                                  else m.group(1) + "[redacted]" + m.group(3), s)
+        s = _JWT.sub(_jwt_sub, s)
+        s = _API_KEY_SHAPE.sub("[redacted]", s)
+        for sec in self.secrets:
+            s = s.replace(sec, "[redacted]")
+        return s
+
+    def prose(self, value: Any) -> str:
+        """Light scrub for the agent's OWN words in a finding (title, evidence, impact, reproduction): they
+        are the report, so only real credentials go - the exact secrets, credential header lines, bearer
+        values, signed JWTs and API-key shapes. No name-shape rules (they ate titles like "Broken auth: ...")."""
+        s = str(value if value is not None else "")
+        s = _HEADER_LINE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]", s)
+        s = _BEARER.sub(lambda m: f"{m.group(1)} [redacted]", s)
         s = _JWT.sub(_jwt_sub, s)
         s = _API_KEY_SHAPE.sub("[redacted]", s)
         for sec in self.secrets:
@@ -305,7 +338,10 @@ class Findings:
             "reproduction": str(args.get("reproduction") or "").strip(),
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         }
-        self.items.append(self.redactor.obj(item))
+        for k in ("title", "evidence", "impact", "reproduction"):
+            item[k] = self.redactor.prose(item[k])
+        item["url"] = self.redactor.text(item["url"])
+        self.items.append(item)
         self._flush()
         return True, f"recorded candidate #{item['id']} (unverified)"
 
@@ -322,6 +358,7 @@ class RunState:
         self.error: str | None = None
         self.timed_out = False
         self.tool_names: dict[str, str] = {}      # tool_use_id -> tool name
+        self.finish_checked = False               # the first finish() returns FINISH_CHECK instead
 
 
 def _text(msg: str, error: bool = False) -> dict:
@@ -361,6 +398,9 @@ def build_hunt_tools(findings: Findings, state: RunState):
     @sdk.tool("finish", "Declare the run complete. Call it when done or out of ideas.",
               {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
     async def finish(args: dict) -> dict:
+        if not state.finish_checked:
+            state.finish_checked = True
+            return _text(FINISH_CHECK)
         state.finished = True
         state.summary = str((args or {}).get("summary") or "")
         return _text("run marked finished; stop now")
