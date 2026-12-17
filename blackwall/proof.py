@@ -184,8 +184,34 @@ def list_findings(token_id: Optional[str] = None, status: Optional[str] = None, 
 def update_result(finding_id: int, status: str, proof_result: dict) -> None:
     conn = _connect()
     try:
-        conn.execute("UPDATE agent_findings SET status=?, proof_result=?, updated_at=? WHERE id=?",
+        # a human's false_positive is never overwritten (a background verification may finish after it)
+        conn.execute("UPDATE agent_findings SET status=?, proof_result=?, updated_at=? WHERE id=? "
+                     "AND status != 'false_positive'",
                      (status, json.dumps(proof_result), time.time(), finding_id))
+    finally:
+        conn.close()
+
+
+def fail_stale_verifying() -> int:
+    """Engine startup: a ``verifying`` row whose thread died with the previous process becomes a candidate with
+    the reason "interrupted". Returns how many rows changed."""
+    conn = _connect()
+    try:
+        n = 0
+        for r in conn.execute("SELECT id, proof_result FROM agent_findings WHERE status='candidate' "
+                              "AND proof_result LIKE '%\"verifying\"%'").fetchall():
+            try:
+                pr = json.loads(r["proof_result"] or "{}")
+            except ValueError:
+                continue
+            if pr.get("state") != "verifying":
+                continue
+            new = {"passed": False, "reason": "interrupted: the engine stopped while this proof was being verified; "
+                   "call verify_finding again", "replay_flow_ids": [], "attempts": pr.get("attempts", 1)}
+            conn.execute("UPDATE agent_findings SET proof_result=?, updated_at=? WHERE id=?",
+                         (json.dumps(new), time.time(), r["id"]))
+            n += 1
+        return n
     finally:
         conn.close()
 
@@ -873,28 +899,49 @@ def approval_notes(proof: dict, rows: dict) -> list[str]:
 
 # -- concurrency ------------------------------------------------------------------------------------------------
 _slot_lock = threading.Lock()
-_busy_tokens: set[str] = set()
+_busy_tokens: dict[str, str] = {}      # token key -> what it is verifying (for the busy message)
 _engine_slots = 0
 
 
-@contextlib.contextmanager
-def slot(key: str):
-    """One verification at a time per token, a few engine-wide. Never waits: raises Busy."""
+def acquire(key: str, what: str = "") -> Callable[[], None]:
+    """Take a verification slot (one per token, a few engine-wide); never waits: raises Busy. Returns the release
+    function (call it exactly once, when the verification has finished: a slot is held until then)."""
     global _engine_slots
     with _slot_lock:
         if key in _busy_tokens:
-            raise Busy("verification busy, retry: one verification per token runs at a time")
+            running = _busy_tokens[key] or "another finding"
+            raise Busy(f"verification busy (one verification per token runs at a time): {running} is still being "
+                       "verified. Its result will appear in list_findings (status / proof_result) when it is done. "
+                       "Keep testing other things meanwhile; do not retry verify_finding or record_finding until "
+                       "that result is there.")
         if _engine_slots >= MAX_PARALLEL_ENGINE:
-            raise Busy("verification busy, retry: the engine is running its maximum of "
-                       f"{MAX_PARALLEL_ENGINE} verifications")
-        _busy_tokens.add(key)
+            raise Busy(f"verification busy (the engine is running its maximum of {MAX_PARALLEL_ENGINE} verifications "
+                       "for all agents). Keep testing other things meanwhile and call verify_finding again later; "
+                       "the finding stays in list_findings.")
+        _busy_tokens[key] = what
         _engine_slots += 1
+    released = False
+
+    def release() -> None:
+        global _engine_slots
+        nonlocal released
+        with _slot_lock:
+            if released:
+                return
+            released = True
+            _busy_tokens.pop(key, None)
+            _engine_slots -= 1
+    return release
+
+
+@contextlib.contextmanager
+def slot(key: str, what: str = ""):
+    """``acquire`` as a context manager."""
+    release = acquire(key, what)
     try:
         yield
     finally:
-        with _slot_lock:
-            _busy_tokens.discard(key)
-            _engine_slots -= 1
+        release()
 
 
 # -- replays -------------------------------------------------------------------------

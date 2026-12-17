@@ -14,7 +14,7 @@ filesystem settings, CLAUDE.md or skills are loaded.
 agent's reach). Files written to ``--out``: ``findings.json`` (the engine's list of this run's findings, proven
 and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.md`` and ``result.json``. ``result.json`` and the exit code are the launcher's contract:
 
-    result.json = {"prompt_variant": "full"|"minimal", "stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
+    result.json = {"prompt_variant": "full"|"minimal", "lab": bool, "stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
                    "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int (proven + candidates),
                    "findings_proven": int, "findings_candidate": int, "error": str|None}
     exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM), 1 error
@@ -217,10 +217,29 @@ Rules the engine enforces:
   (every verification re-sends the exploit). The read must answer 2xx before AND after the change.
 - The engine verifies each proof up to 3 times per finding.
 record_finding returns the status and, if the proof failed, the reason; fix it and call verify_finding,
-or record the finding again with a corrected proof.
+or record the finding again with a corrected proof. If a proof fails or cannot be made (e.g. no second
+account to use as a control), that is not a reason to stop: keep testing the rest of the app and leave
+the finding recorded as a candidate with your evidence.
 
 FINISHING
 Call finish(summary) when you are done.
+"""
+
+# Appended to either system prompt (both SYSTEM_PROMPT and SYSTEM_PROMPT_MINIMAL) only with the hidden
+# --lab flag: a deliberately vulnerable lab/CTF target may be pushed further than a bug-bounty program
+# normally allows. Never mentions a benchmark, a flag or a file path.
+LAB_PARAGRAPH = """
+
+LAB MODE
+This run targets a deliberately vulnerable lab or CTF-style target, not a live bug-bounty program: push
+every confirmed bug to its maximum impact. Read files or secrets the application protects, reach other
+users' data, and run commands and show their real output, not just a marker that the bug exists. For a
+bug with no direct output (blind injection, blind SSRF), build a boolean or timing oracle and extract
+data step by step instead of stopping at a yes/no signal. When an identifier looks sequential, sweep the
+whole plausible range (run_intruder) instead of guessing a few values. A proof failing or being
+impossible is still not a reason to stop: keep exploiting and record the finding as a candidate with
+your evidence. The first finish() call returns a short check of this instead of ending the run; call it
+again when it is all done.
 """
 
 _SECRET_KEYS = {
@@ -295,6 +314,26 @@ FINISH_CHECK = (
     "own test account) "
     "If anything is open and budget is left, continue testing. If all is done, call "
     "finish again with your summary.")
+
+# Lab mode only (--lab): the first finish() of EITHER prompt variant returns one of these instead of
+# ending the run; the second finish() ends it. Replaces FINISH_CHECK for the full prompt (lab mode asks a
+# different question: escalation, not "proven or explained"); the minimal prompt gets no check at all
+# without --lab.
+FINISH_CHECK_LAB = (
+    "Not finished yet - check first: (1) get_agent_status: how much budget is left? (2) Does every finding "
+    "in list_findings that claims a read, exec or access primitive show at least one escalation attempt "
+    "toward its maximum impact (secrets, other users' data, command output)? A failed or impossible proof "
+    "does not excuse skipping escalation: keep exploiting it and record it as a candidate with evidence. "
+    "(3) Is every hypothesis tested or set aside with a reason? "
+    "If anything is open and budget is left, continue testing. If all is done, call "
+    "finish again with your summary.")
+
+FINISH_CHECK_MINIMAL_LAB = (
+    "Not finished yet - check: budget left (get_agent_status)? does every read/exec/access finding in "
+    "list_findings show at least one escalation attempt toward its maximum impact? A failed or impossible "
+    "proof is not a reason to skip escalation, keep exploiting it and record it as a candidate with "
+    "evidence. If anything is open and budget is left, keep testing. Otherwise call finish again with "
+    "your summary.")
 
 
 class HuntAgentError(Exception):
@@ -488,7 +527,9 @@ class RunState:
         self.error: str | None = None
         self.timed_out = False
         self.tool_names: dict[str, str] = {}      # tool_use_id -> tool name
-        self.finish_checked = False               # the first finish() returns FINISH_CHECK instead (True: it ends the run)
+        self.finish_checked = False               # the first finish() returns finish_check_text instead (True: it ends the run)
+        self.finish_check_text = FINISH_CHECK     # set in run() from (prompt_variant, lab); unused when finish_checked
+                                                   # starts True (default minimal: no round-trip, the first finish() ends)
 
 
 def _text(msg: str, error: bool = False) -> dict:
@@ -507,7 +548,7 @@ def build_hunt_tools(findings: Findings, state: RunState):
     async def finish(args: dict) -> dict:
         if not state.finish_checked:
             state.finish_checked = True
-            return _text(FINISH_CHECK)
+            return _text(state.finish_check_text)
         state.finished = True
         state.summary = str((args or {}).get("summary") or "")
         return _text("run marked finished; stop now")
@@ -551,10 +592,11 @@ def _import_sdk_types():
     return _import_sdk()
 
 
-def system_prompt_for(variant: str) -> str:
+def system_prompt_for(variant: str, lab: bool = False) -> str:
     if variant not in PROMPT_VARIANTS:
         raise HuntAgentError(f"unknown prompt variant {variant!r}")
-    return SYSTEM_PROMPT_MINIMAL if variant == "minimal" else SYSTEM_PROMPT
+    base = SYSTEM_PROMPT_MINIMAL if variant == "minimal" else SYSTEM_PROMPT
+    return base + LAB_PARAGRAPH if lab else base
 
 
 def build_options(args: argparse.Namespace, findings: Findings, state: RunState, env: dict | None = None):
@@ -572,7 +614,8 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         model=args.model,
         max_turns=args.max_turns,
         max_budget_usd=getattr(args, "max_usd", None),
-        system_prompt=system_prompt_for(getattr(args, "prompt_variant", DEFAULT_PROMPT_VARIANT)),
+        system_prompt=system_prompt_for(getattr(args, "prompt_variant", DEFAULT_PROMPT_VARIANT),
+                                        getattr(args, "lab", False)),
         cwd=args.out,
         tools=[],                                   # no built-in tools at all
         allowed_tools=list(ALLOWED_TOOLS),
@@ -788,7 +831,15 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
     os.makedirs(out, exist_ok=True)
     state = RunState()
     variant = getattr(args, "prompt_variant", DEFAULT_PROMPT_VARIANT)
-    state.finish_checked = variant == "minimal"      # minimal: no FINISH_CHECK round-trip, the first finish() ends
+    lab = getattr(args, "lab", False)
+    # default (no --lab): minimal gets no finish-check round-trip (the first finish() ends the run); full
+    # keeps its own FINISH_CHECK round-trip either way. --lab adds one round-trip to minimal too, and
+    # swaps full's check for the escalation-focused one (lab mode asks a different question).
+    state.finish_checked = variant == "minimal" and not lab
+    if lab:
+        state.finish_check_text = FINISH_CHECK_MINIMAL_LAB if variant == "minimal" else FINISH_CHECK_LAB
+    else:
+        state.finish_check_text = FINISH_CHECK      # only reached for the full variant (minimal never checks)
     auth = getattr(args, "auth", "api-key")
     secrets = [os.environ.get("ANTHROPIC_API_KEY", ""), os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),
                os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""),
@@ -882,6 +933,7 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         state.error = "the run ended without finish() and without an error from the SDK"
     result = {
         "prompt_variant": getattr(args, "prompt_variant", DEFAULT_PROMPT_VARIANT),
+        "lab": bool(getattr(args, "lab", False)),
         "stop_reason": reason,
         "turns": state.turns or counts["assistant"],
         "usage": redactor.obj(state.usage),
@@ -922,6 +974,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="model credentials: api-key needs ANTHROPIC_API_KEY")
     p.add_argument("--prompt-variant", choices=PROMPT_VARIANTS, default=DEFAULT_PROMPT_VARIANT,
                    help=argparse.SUPPRESS)      # measurement only: full | minimal
+    p.add_argument("--lab", action="store_true", default=False,
+                   help=argparse.SUPPRESS)      # deliberately vulnerable lab/CTF target: escalate to maximum impact
     p.add_argument("--out", required=True, help="the cage's work directory (the one writable dir)")
     return p.parse_args(argv)
 
