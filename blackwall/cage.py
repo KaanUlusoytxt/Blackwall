@@ -253,11 +253,10 @@ def build_plan(args: argparse.Namespace) -> dict:
     token_path = Path(security.TOKEN_PATH)
     agent_token = token_path.with_name("blackwall_agent_token")
     db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
-    plugins_dir = Path(os.environ.get("BLACKWALL_PLUGINS", "") or config.CONFIG_PATH.parent / "plugins")
+    sensitive = _sensitive_dirs(ca)
     # Directories whose contents Blackwall (or the human) executes or trusts later: the work dir may
     # neither be nor contain any of them (the agent could then replace them from inside).
-    protect = _resolved_dirs(paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, ca.parent,
-                             db_path.parent, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
+    protect = _resolved_dirs(*sensitive, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
     home = _home_dir()
     workdir = _resolve_workdir(args.workdir, home, protect)
     home_src = None
@@ -266,9 +265,15 @@ def build_plan(args: argparse.Namespace) -> dict:
         if not home_src.is_dir():
             raise CageError(f"--home-from {args.home_from} is not a directory")
     ro_extra = [str(Path(p).expanduser().resolve()) for p in (args.ro or [])]
+    sens = _resolved_dirs(*sensitive)
     for p in ro_extra:
         if not os.path.exists(p):
             raise CageError(f"--ro {p} does not exist")
+        for d in sens:
+            if _within(d, p) or _within(p, d):
+                raise CageError(f"--ro {p} is, contains or lies inside {d} (Blackwall's data, config, plugin, "
+                                "CA or DB directory: tokens, the database, browser profiles). It would be "
+                                "readable by the caged command. Bind a narrower path that does not touch it.")
     hide = []
     if not args.share_token:
         # human token, the launch's agent token (a second budget identity), the config, the DB
@@ -293,9 +298,37 @@ def build_plan(args: argparse.Namespace) -> dict:
     }
 
 
+def _sensitive_dirs(ca: Path | None = None) -> list[Path]:
+    """Directories that hold Blackwall's secrets or what it later executes (data, config, plugins, CA, DB):
+    never a work dir, never readable through ``--ro``."""
+    from blackwall import config, paths
+    db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
+    plugins_dir = Path(os.environ.get("BLACKWALL_PLUGINS", "") or config.CONFIG_PATH.parent / "plugins")
+    out = [paths.data_dir(), config.CONFIG_PATH.parent, plugins_dir, db_path.parent]
+    if ca is not None:
+        out.append(ca.parent)
+    return out
+
+
+def refuse_protected_path(path: str | Path) -> None:
+    """CageError when ``path`` (which need not exist yet) is, contains or lies inside one of the protected
+    directories. Lets a launcher refuse before it creates a run directory the cage would reject anyway."""
+    from blackwall import paths
+    p = os.path.realpath(os.fspath(path))
+    for d in _resolved_dirs(*_sensitive_dirs(), paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix)):
+        if _within(d, p) or _within(p, d):
+            raise CageError(f"{p} is, contains or lies inside {d} (Blackwall's data, config, plugin, CA or DB "
+                            "directory, its code or the Python install): the cage would refuse it. "
+                            "Use a directory elsewhere.")
+
+
 def _token_budget(args: argparse.Namespace) -> dict:
     """The per-token budget asked for on the command line (only tightens the engine's global policy)."""
     out = {}
+    mins = getattr(args, "max_minutes", None)
+    if mins is not None and int(mins * 60) < 1:
+        raise CageError("--max-minutes must be at least 1 second (a value that rounds to 0 would mean "
+                        "\"no extra cap\")")
     for key, val in (("max_requests", getattr(args, "max_requests", None)),
                      ("max_duration_s", None if getattr(args, "max_minutes", None) is None
                       else int(args.max_minutes * 60)),
@@ -558,9 +591,21 @@ def reap_stale_sockdirs(tmp: str = "/tmp") -> int:
     return n
 
 
-def launch(args: argparse.Namespace, final_status: dict | None = None) -> int:
+def _child_pids(pid: int) -> list[int]:
+    """Direct children of ``pid`` (Linux /proc; empty where unavailable)."""
+    out: list[int] = []
+    with contextlib.suppress(OSError, ValueError):
+        for tid in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{tid}/children") as f:
+                out += [int(x) for x in f.read().split()]
+    return out
+
+
+def launch(args: argparse.Namespace, final_status: dict | None = None, signalled: list | None = None) -> int:
     """Run the cage. ``final_status``, if given, is filled (before the token is revoked) with the engine's
-    view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt."""
+    view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt.
+    ``signalled``, if given, receives the number of every INT/TERM/HUP this launcher got while the cage ran,
+    so a caller can tell an interrupt from a crash even when the cage had to be killed (rc -9)."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()
@@ -593,8 +638,15 @@ def launch(args: argparse.Namespace, final_status: dict | None = None) -> int:
         proc = subprocess.Popen(cmd, env=henv)
 
         def forward(signum, frame):   # noqa: ANN001
+            if signalled is not None:
+                signalled.append(int(signum))
             with contextlib.suppress(OSError):
                 proc.send_signal(signum)
+            # util-linux `unshare --fork` does not pass TERM on: also signal its child, the namespace's pid 1
+            # (the inner helper), which hands it to the command so it can wrap up (hunt writes result.json)
+            for cpid in _child_pids(proc.pid):
+                with contextlib.suppress(OSError):
+                    os.kill(cpid, signum)
             if signum in (signal.SIGTERM, signal.SIGINT):
                 # util-linux `unshare --fork` ignores both in the parent: forward, then kill after a grace
                 # period (PDEATHSIG and --kill-child take the rest of the cage down with it)
@@ -612,16 +664,30 @@ def launch(args: argparse.Namespace, final_status: dict | None = None) -> int:
             for s, h in old.items():
                 signal.signal(s, h)
     finally:
-        if final_status is not None and plan.get("minted_token_id"):
-            with contextlib.suppress(OSError, ValueError):
-                final_status.update(_engine_call(
-                    f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
-                    f"/api/agent/status?run={plan['minted_token_id']}", security.read_token_file()))
-        revoke_agent_token(plan)
-        for s in servers:
-            with contextlib.suppress(OSError):
-                s.close()
-        shutil.rmtree(sockdir, ignore_errors=True)
+        # A second Ctrl+C / TERM must not skip the revoke or leave the token-bearing sockdir behind:
+        # block the signals while cleaning up (they are delivered afterwards) and nest the steps.
+        blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+        old_mask = None
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+        try:
+            try:
+                if final_status is not None and plan.get("minted_token_id"):
+                    with contextlib.suppress(OSError, ValueError):
+                        final_status.update(_engine_call(
+                            f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
+                            f"/api/agent/status?run={plan['minted_token_id']}", security.read_token_file()))
+            finally:
+                try:
+                    revoke_agent_token(plan)
+                finally:
+                    for s in servers:
+                        with contextlib.suppress(OSError):
+                            s.close()
+                    shutil.rmtree(sockdir, ignore_errors=True)
+        finally:
+            if old_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def build_parser() -> argparse.ArgumentParser:

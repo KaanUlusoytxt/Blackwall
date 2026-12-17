@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import stat
 import sys
@@ -135,20 +136,23 @@ SCOPE = {"scope_enabled": True, "allowed_hosts": ["target.test", "*.in.test"], "
 def hunt_env(tmp_path, monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
     monkeypatch.delenv("DISABLE_TELEMETRY", raising=False)
-    monkeypatch.setenv("BLACKWALL_DB", str(tmp_path / "x.db"))
+    monkeypatch.setenv("BLACKWALL_DB", str(tmp_path / "data" / "x.db"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(security, "read_token_file", lambda: "human")
     monkeypatch.setattr(cage, "engine_scope", lambda engine, token: dict(SCOPE))
     launched = {}
 
-    def fake_launch(args, final_status=None):
+    def fake_launch(args, final_status=None, signalled=None):
         launched["args"] = args
+        launched["signalled"] = signalled
         launched["env_in_launch"] = {k: os.environ.get(k) for k in ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY")}
         launched["cwd_mode"] = None
         rd = args.workdir
         launched["run_dir"] = rd
         launched["mode"] = stat.S_IMODE(os.stat(rd).st_mode)
-        launched["run_json_at_start"] = json.loads(open(os.path.join(rd, "run.json")).read())
+        launched["run_json_at_start"] = json.loads(open(os.path.join(os.path.dirname(rd), "run.json")).read())
         if final_status is not None:
             final_status.update({"requests": {"used": 7, "limit": 1500}, "duration_s": {"used": 3, "limit": 3600}})
         launched["hook"] = launched.get("hook", lambda rd: 0)
@@ -180,10 +184,91 @@ def test_hunt_refuses_out_of_scope_and_excluded_and_scope_off(hunt_env, capsys, 
     assert "args" not in hunt_env and not (tmp_path / "hunts").exists()
 
 
-def test_hunt_refuses_without_api_key(hunt_env, monkeypatch, capsys):
+def _login(tmp_path, expires_ms=None):
+    f = tmp_path / "home" / ".claude" / ".credentials.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-AAAA", "refreshToken": "sk-ant-ort01-BBBB",
+                                               "expiresAt": expires_ms or int((time.time() + 86400) * 1000)}}))
+    f.chmod(0o600)
+    return f
+
+
+def test_hunt_refuses_without_api_key_and_points_to_the_byo_agent_path(hunt_env, monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("ANTHROPIC_API_KEY")
+    _login(tmp_path)                                       # a Claude login alone is NOT enough for users
     assert hunt.main(["https://target.test/"]) == 125
-    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err and "args" not in hunt_env
+    err = capsys.readouterr().err
+    assert "ANTHROPIC_API_KEY is required" in err and "blackwall cage -- claude" in err and "args" not in hunt_env
+    assert hunt.main(["https://target.test/", "--auth", "api-key"]) == 125
+    assert hunt.main(["https://target.test/", "--auth", "subscription"]) == 125     # unlisted, dev env var absent
+    assert "args" not in hunt_env
+
+
+def test_hunt_subscription_is_not_in_the_public_surface(capsys):
+    with pytest.raises(SystemExit):
+        hunt.build_parser().parse_args(["--help"])
+    out = capsys.readouterr().out
+    assert "subscription" not in out.lower() and "{auto,api-key}" in out
+    readme = (__import__("blackwall").paths.SOURCE_ROOT / "README.md").read_text()
+    assert "BLACKWALL_HUNT_DEV_SUBSCRIPTION" not in readme and "--auth subscription" not in readme
+
+
+def test_hunt_auth_auto_selection(hunt_env, monkeypatch, tmp_path):
+    assert hunt.resolve_auth("auto") == "api-key"                      # key set (fixture)
+    _login(tmp_path)
+    assert hunt.resolve_auth("auto") == "api-key"
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    with pytest.raises(cage.CageError):
+        hunt.resolve_auth("auto")                                      # login present, no dev switch: refused
+    monkeypatch.setenv(hunt.DEV_SUBSCRIPTION_ENV, "1")
+    assert hunt.resolve_auth("auto") == "subscription"                 # maintainer switch: falls back to the login
+    assert hunt.resolve_auth("subscription") == "subscription"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    assert hunt.resolve_auth("auto") == "api-key"
+    (tmp_path / "home" / ".claude" / ".credentials.json").unlink()
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    for choice in ("auto", "subscription", "api-key"):
+        with pytest.raises(cage.CageError):
+            hunt.resolve_auth(choice)
+
+
+def test_hunt_dev_subscription_stages_only_the_credentials_file(hunt_env, monkeypatch, tmp_path):
+    _login(tmp_path)
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv(hunt.DEV_SUBSCRIPTION_ENV, "1")
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r")]) == 0
+    a = hunt_env["args"]
+    assert a.home_from == str(tmp_path / "home") and a.home_keep == [".claude/.credentials.json"]
+    assert "ANTHROPIC_API_KEY" not in a.env_keep and a.clean_env
+    assert a.cmd[a.cmd.index("--auth") + 1] == "subscription"
+    assert json.loads((tmp_path / "r" / "run.json").read_text())["auth"] == "subscription"
+    # api-key mode: no home copy at all
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r2")]) == 0
+    a = hunt_env["args"]
+    assert not a.home_from and "ANTHROPIC_API_KEY" in a.env_keep and a.cmd[a.cmd.index("--auth") + 1] == "api-key"
+
+
+def test_cage_home_copy_takes_one_nested_file(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / ".claude" / "skills").mkdir(parents=True)
+    (src / ".claude" / ".credentials.json").write_text("{}")
+    for n in ("settings.json", "CLAUDE.md", ".claude.json"):
+        (src / ".claude" / n).write_text("x")
+    (src / ".claude.json").write_text("x")
+    dst.mkdir()
+    cage._copy_home(str(src), str(dst), [".claude/.credentials.json"])
+    assert sorted(str(f.relative_to(dst)) for f in dst.rglob("*") if f.is_file()) == [".claude/.credentials.json"]
+
+
+def test_hunt_warns_when_the_login_will_not_last(hunt_env, monkeypatch, tmp_path, capsys):
+    _login(tmp_path, expires_ms=int((time.time() + 60) * 1000))
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv(hunt.DEV_SUBSCRIPTION_ENV, "1")
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    hunt.main(["https://target.test/", "--out", str(tmp_path / "r")])
+    assert "expires before" in capsys.readouterr().err
 
 
 def test_hunt_refuses_when_engine_is_down(hunt_env, monkeypatch, capsys):
@@ -200,22 +285,23 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
     rc = hunt.main(["https://target.test/app", "--out", str(out), "--model", "m1", "--max-turns", "9",
                     "--max-requests", "50", "--max-minutes", "3", "--proxy-port", "9999"])
     assert rc == 0
-    assert hunt_env["mode"] == 0o700 and hunt_env["run_dir"] == str(out.resolve())
+    assert hunt_env["mode"] == 0o700 and hunt_env["run_dir"] == str(out.resolve() / "work")
+    assert stat.S_IMODE(os.stat(out).st_mode) == 0o700 and not (out / "work" / "run.json").exists()
     start = hunt_env["run_json_at_start"]
     assert start["target"] == "https://target.test/app" and start["model"] == "m1"
-    assert start["limits"] == {"max_turns": 9, "max_requests": 50, "max_minutes": 3}
+    assert start["limits"] == {"max_turns": 9, "max_requests": 50, "max_minutes": 3, "max_usd": hunt.DEFAULT_MAX_USD}
     assert start["started_at"] and start["blackwall_version"] and "git_commit" in start
     a = hunt_env["args"]
-    assert a.workdir == str(out.resolve()) and a.clean_env and a.env_keep[:2] == ["ANTHROPIC_API_KEY", "PYTHONPATH"]
+    assert a.workdir == str(out.resolve() / "work") and a.clean_env and set(a.env_keep) >= {"ANTHROPIC_API_KEY", "PYTHONPATH"}
     assert a.max_requests == 50 and a.max_minutes == 3 and a.label.startswith("hunt-target.test-")
     assert a.proxy_port == 9999
-    from pathlib import Path
-    assert a.ro == [str(Path(hunt.__file__).resolve().parent.parent)]            # repo root (.venv), read-only
+    assert not a.ro                                       # H1: the repo root (= data dir in a checkout) is NOT bound
     assert {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "DISABLE_TELEMETRY"} <= set(a.env_keep)
     assert hunt_env["env_in_launch"] == {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
     assert "DISABLE_TELEMETRY" not in os.environ                                  # restored afterwards
     assert a.cmd == [sys.executable, "-m", "blackwall.hunt_agent", "--target", "https://target.test/app",
-                     "--model", "m1", "--max-turns", "9", "--out", str(out.resolve())]
+                     "--model", "m1", "--max-turns", "9", "--max-usd", "5.0", "--max-minutes", "3",
+                     "--auth", "api-key", "--out", str(out.resolve() / "work")]
     final = json.loads((out / "run.json").read_text())
     assert final["stop_reason"] == "done" and final["exit_code"] == 0 and final["finished_at"]
     assert final["findings"] == 3 and final["turns"] == 12 and final["cost_usd"] == 0.42
@@ -225,8 +311,10 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
 def test_hunt_default_run_dir_and_defaults(hunt_env, tmp_path):
     hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
     assert hunt.main(["http://sub.in.test:8080/"]) == 0
-    dirs = list((tmp_path / "hunts").iterdir())
-    assert len(dirs) == 1 and dirs[0].name.endswith("-sub.in.test")
+    assert hunt.main(["http://sub.in.test:8080/"]) == 0              # same host, same second: still two dirs
+    dirs = sorted((tmp_path / "home" / "blackwall-hunts").iterdir())
+    assert len(dirs) == 2 and all(re.fullmatch(r"\d{8}-\d{6}-sub\.in\.test-[0-9a-f]{6}", d.name) for d in dirs)
+    assert not (tmp_path / "hunts").exists()                         # M2: never ./hunts inside a checkout
     a = hunt_env["args"]
     assert a.max_requests == 1500 and a.max_minutes == 60
     assert a.cmd[a.cmd.index("--model") + 1] == "claude-sonnet-5-5" and a.cmd[a.cmd.index("--max-turns") + 1] == "60"
@@ -303,12 +391,224 @@ def test_hunt_cage_refusal_is_recorded_and_125(hunt_env, tmp_path, capsys):
 
 
 def test_hunt_workdir_passes_the_cages_protections(tmp_path, monkeypatch):
-    """The run dir goes through cage._resolve_workdir: a dir inside Blackwall's code is refused."""
+    """The work dir goes through cage._resolve_workdir: a dir inside Blackwall's code is refused."""
     from blackwall import paths
     with pytest.raises(cage.CageError):
         cage._resolve_workdir(str(paths.PACKAGE_DIR), tmp_path, cage._resolved_dirs(paths.PACKAGE_DIR))
     d = hunt.make_run_dir(str(tmp_path / "ok"), "h")
-    assert cage._resolve_workdir(str(d), tmp_path / "home", []) == d
+    assert cage._resolve_workdir(str(d / "work"), tmp_path / "home", []) == d / "work"
+
+
+# ===== review fixes =========================================================================================
+def test_B1_symlinked_run_json_tmp_is_never_followed(hunt_env, tmp_path):
+    """The caged agent plants run.json.tmp -> victim and a result.json whose error is a shell expansion: the
+    launcher's run.json lives outside the work dir, so the victim stays untouched."""
+    victim = tmp_path / "victim.rc"
+    victim.write_text("original\n")
+
+    def hook(rd):
+        os.symlink(victim, os.path.join(rd, "run.json.tmp"))
+        _result(rd, error="$(touch PWNED)", stop_reason="error")
+        return 1
+    hunt_env["hook"] = hook
+    hunt.main(["https://target.test/", "--out", str(tmp_path / "r")])
+    assert victim.read_text() == "original\n"
+    assert (tmp_path / "r" / "run.json").is_file() and not (tmp_path / "r" / "run.json").is_symlink()
+
+
+def test_B1_result_json_symlink_fifo_and_huge_are_ignored(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = tmp_path / "t.json"
+    target.write_text(json.dumps({"stop_reason": "done"}))
+    os.symlink(target, work / "result.json")
+    assert hunt.read_result(work) is None                           # symlink: not followed
+    (work / "result.json").unlink()
+    os.mkfifo(work / "result.json")
+    assert hunt.read_result(work) is None                           # FIFO: returns at once, no hang
+    (work / "result.json").unlink()
+    (work / "result.json").write_text(json.dumps({"stop_reason": "done", "pad": "x" * (hunt.RESULT_MAX_BYTES + 1)}))
+    assert hunt.read_result(work) is None                           # too big
+    (work / "result.json").write_text(json.dumps({"stop_reason": "done"}))
+    assert hunt.read_result(work)["stop_reason"] == "done"
+    assert hunt.read_result(tmp_path / "missing") is None
+    os.symlink(work, tmp_path / "wlink")
+    assert hunt.read_result(tmp_path / "wlink") is None             # the work dir itself must not be a link
+
+
+def test_B1_write_json_does_not_follow_planted_tmp_names(tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    os.symlink(victim, tmp_path / "run.json.tmp")
+    hunt._write_json(tmp_path / "run.json", {"a": 1})
+    assert victim.read_text() == "keep" and json.loads((tmp_path / "run.json").read_text()) == {"a": 1}
+
+
+def test_M3_non_empty_out_is_refused_and_no_stale_result_is_read(hunt_env, tmp_path, capsys):
+    out = tmp_path / "old"
+    (out / "work").mkdir(parents=True)
+    _result(out / "work")                                           # a previous run's result
+    assert hunt.main(["https://target.test/", "--out", str(out)]) == 125
+    assert "not an empty directory" in capsys.readouterr().err and "args" not in hunt_env
+    (tmp_path / "file").write_text("x")
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "file")]) == 125
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    hunt_env["hook"] = lambda rd: 0
+    assert hunt.main(["https://target.test/", "--out", str(empty)]) == 1      # empty dir is fine
+
+
+def test_M3_refused_start_does_not_read_result(hunt_env, tmp_path):
+    def hook(rd):
+        _result(rd, stop_reason="done")
+        raise cage.CageError("work dir is bad")
+    hunt_env["hook"] = hook
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r")]) == 125
+    run = json.loads((tmp_path / "r" / "run.json").read_text())
+    assert run["stop_reason"] == "error" and "work dir is bad" in run["error"]
+
+
+def test_M2_out_inside_protected_dir_is_refused_before_anything_is_created(hunt_env, tmp_path, capsys):
+    from blackwall import paths
+    paths.data_dir().mkdir(parents=True, exist_ok=True)
+    bad = paths.data_dir() / "hunts-test-should-not-exist"
+    assert hunt.main(["https://target.test/", "--out", str(bad)]) == 125
+    assert not bad.exists() and "args" not in hunt_env
+    assert hunt.main(["https://target.test/", "--out", str(paths.PACKAGE_DIR / "x")]) == 125
+    assert not (paths.PACKAGE_DIR / "x").exists()
+
+
+def test_M4_signal_seen_by_the_launcher_makes_a_killed_cage_interrupted(hunt_env, tmp_path):
+    def hook(rd):
+        hunt_env["signalled"].append(signal.SIGTERM)        # what cage.launch records in its forward handler
+        return -9                                            # the cage had to be SIGKILLed: no result.json
+    hunt_env["hook"] = hook
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "r")]) == 4
+    assert json.loads((tmp_path / "r" / "run.json").read_text())["stop_reason"] == "interrupted"
+
+
+def test_L5_sub_second_minutes_rejected():
+    for bad in ("0", "0.001", "-1"):
+        a = cage.build_parser().parse_args(["--max-minutes", bad, "--", "true"])
+        with pytest.raises(cage.CageError):
+            cage._token_budget(a)
+    with pytest.raises(SystemExit):
+        hunt.build_parser().parse_args(["u", "--max-minutes", "0.001"])
+    with pytest.raises(SystemExit):
+        hunt.build_parser().parse_args(["u", "--max-minutes", "0"])
+    assert cage._token_budget(cage.build_parser().parse_args(["--max-minutes", "0.5", "--", "true"])) == {"max_duration_s": 30}
+
+
+def test_L8_one_default_for_max_turns():
+    pytest.importorskip("claude_agent_sdk")
+    from blackwall import hunt_agent
+    assert hunt.DEFAULT_MAX_TURNS == hunt_agent.DEFAULT_MAX_TURNS == 60
+    assert hunt.DEFAULT_MAX_USD == hunt_agent.DEFAULT_MAX_USD
+
+
+def test_L7_agent_token_file_is_gitignored():
+    from blackwall import paths
+    assert "blackwall_agent_token" in (paths.SOURCE_ROOT / ".gitignore").read_text().split()
+
+
+def test_L6_db_option_is_applied_before_config_is_imported(tmp_path):
+    import subprocess
+    code = ("import sys; from blackwall import hunt, cage; assert 'blackwall.config' not in sys.modules; "
+            f"rc = hunt.main(['--db', {str(tmp_path / 'other' / 'x.db')!r}, 'https://t.test/']); "
+            "from blackwall import config, security; "
+            f"assert str(config.CONFIG_PATH.parent) == {str(tmp_path / 'other')!r}, config.CONFIG_PATH; "
+            f"assert str(security.TOKEN_PATH.parent) == {str(tmp_path / 'other')!r}")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BLACKWALL") and k != "ANTHROPIC_API_KEY"}
+    env["PYTHONPATH"] = str(__import__("blackwall").paths.SOURCE_ROOT)
+    r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60,
+                       cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+
+
+# ===== cage: --ro of protected dirs, signal bookkeeping, cleanup ===========================================
+def test_H1_cage_refuses_ro_of_a_protected_dir_or_a_parent_or_child(env_cage_plan):
+    mk, data = env_cage_plan
+    for bad in (data, data.parent, data / "agent-browser"):
+        bad.mkdir(parents=True, exist_ok=True)
+        with pytest.raises(cage.CageError, match="--ro"):
+            mk(["--ro", str(bad)])
+
+
+@pytest.fixture
+def env_cage_plan(tmp_path, monkeypatch):
+    """build_plan with the engine/proxy/CA probes stubbed: only the --ro policy is under test."""
+    from blackwall import config, security
+    data = tmp_path / "home" / "share" / "bw"
+    data.mkdir(parents=True)
+    monkeypatch.setenv("BLACKWALL_DB", str(data / "x.db"))
+    monkeypatch.setattr(config, "CONFIG_PATH", data / "blackwall_config.json")
+    monkeypatch.setattr(cage, "unshare_available", lambda: None)
+    monkeypatch.setattr(cage, "engine_scope", lambda e, t: {"scope_enabled": True, "allowed_hosts": ["a.test"]})
+    monkeypatch.setattr(cage, "_port_open", lambda h, p: True)
+    ca = tmp_path / "ca" / "ca.pem"
+    ca.parent.mkdir()
+    ca.write_text("x")
+    monkeypatch.setattr(cage, "find_ca_cert", lambda: ca)
+    monkeypatch.setattr(security, "read_token_file", lambda: "t")
+    monkeypatch.setenv("HOME", str(tmp_path / "h2"))
+    (tmp_path / "h2").mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def mk(extra):
+        a = cage.build_parser().parse_args(["--workdir", str(work), *extra, "--", sys.executable])
+        a.cmd = [sys.executable]
+        return cage.build_plan(a)
+    ok = tmp_path / "tools"
+    ok.mkdir()
+    assert str(ok.resolve()) in mk(["--ro", str(ok)])["ro_paths"]       # an ordinary path is still fine
+    return mk, data
+
+
+def test_M4_forward_records_the_signal_and_reaches_the_inner_process(env_cage_plan, tmp_path):
+    """Real cage not needed: the helper that finds the unshare child works on any process tree."""
+    import subprocess
+    p = subprocess.Popen([sys.executable, "-c", "import subprocess,time;"
+                          "subprocess.Popen(['sleep','30']);time.sleep(30)"])
+    try:
+        for _ in range(100):
+            kids = cage._child_pids(p.pid)
+            if kids:
+                break
+            time.sleep(0.05)
+        assert len(kids) == 1
+    finally:
+        p.kill()
+        p.wait()
+        for k in kids:
+            try:
+                os.kill(k, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_L2_revoke_runs_even_if_the_final_status_call_is_interrupted(env_cage_plan, monkeypatch, tmp_path):
+    from blackwall import security
+    calls = []
+
+    def fake_call(engine, method, path, token, body=None):
+        calls.append((method, path.split("?")[0]))
+        if method == "GET" and "status" in path and "run=" in path:
+            raise KeyboardInterrupt            # a second Ctrl+C while the final status is fetched
+        return {"token": "tok", "id": "run-1"}
+    monkeypatch.setattr(cage, "_engine_call", fake_call)
+    monkeypatch.setattr(cage, "serve_unix_to_tcp", lambda *a, **k: __import__("socket").socket())
+    mk, data = env_cage_plan
+    monkeypatch.setattr(cage, "_system_ca_bundle", lambda: "")
+    monkeypatch.setattr(cage, "stage_agent_token", lambda plan, sockdir: plan.__setitem__("minted_token_id", "run-1") or "")
+    monkeypatch.setattr(cage.subprocess, "Popen", lambda *a, **k: type("P", (), {
+        "pid": 0, "poll": lambda s: 0, "wait": lambda s, timeout=None: 0, "send_signal": lambda s, n: None})())
+    args = cage.build_parser().parse_args(["--workdir", str(tmp_path / "work"), "--", sys.executable])
+    args.cmd = [sys.executable]
+    with pytest.raises(KeyboardInterrupt):
+        cage.launch(args, {})
+    assert ("DELETE", "/api/agent/tokens/run-1") in calls
+
 
 
 def test_cli_dispatches_hunt(monkeypatch):

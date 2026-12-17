@@ -334,23 +334,28 @@ trusted as written; names there still go through the internal-address guard).
 `blackwall hunt URL` lets a model agent test **one** in-scope target unattended, inside the cage:
 
 ```bash
-export ANTHROPIC_API_KEY=...                 # your own API key; a subscription login is never used
+export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
 blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
-              [--max-minutes 60] [--out DIR] [--engine URL] [--proxy-port N] [--db PATH]
+              [--max-minutes 60] [--max-usd 5] [--out DIR] [--engine URL]
+              [--proxy-port N] [--db PATH]
 ```
 
-- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, no `ANTHROPIC_API_KEY` is
-  set, or the target's host is not already in the engine's strict scope. Hunt never widens scope.
-- The agent runs in `blackwall cage` with the run directory (default `./hunts/<time>-<host>/`, mode 0700) as its
-  only writable place and only `ANTHROPIC_API_KEY` passed in. Its only network is the agent proxy plus the
-  model API tunnel.
+- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, there are no `ANTHROPIC_API_KEY` is set, or the target's host is not already in the
+  engine's strict scope. Hunt never widens scope.
+- **Limited to the target host.** The agent's Blackwall tools are pinned to the exact host of the URL
+  (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's strict scope is
+  still enforced on top. Findings must be on that host.
+- Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
+  empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
+  works in `work/` below it, the cage's only writable place. Its only network is the agent proxy plus the
+  model API tunnel. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
 - The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
   `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
   unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",
   "max_concurrent_jobs"}}` (human only; `blackwall cage` takes `--max-requests`, `--max-minutes`, `--max-jobs`, `--label`).
   The token is revoked at exit, also on Ctrl+C.
-- Output in the run directory: `run.json` (target, model, limits, versions, stop reason, engine request count, usage,
-  cost, duration), `findings.json`, `report.md`, `transcript.jsonl`. **Findings are candidates**, not proof: check
+- Output: `run.json` (target, model, limits, versions, stop reason, engine request count, usage, cost, duration) in the
+  run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. **Findings are candidates**, not proof: check
   each one (its flow ids are the evidence) before you believe or report it.
 - Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
 
