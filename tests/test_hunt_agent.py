@@ -624,3 +624,9 @@ def test_the_prompt_carries_the_safety_and_proof_facts():
     assert "second test account" in p
     for gone in ("METHOD", "DEPTH", "Not finished yet", "LAB MODE"):
         assert gone not in p, gone
+    # Bug-bounty-safe: no instruction to read secrets, reach other users' data, run commands and show output,
+    # build an oracle to extract data, or sweep ids for impact.
+    for gone in ("maximum impact", "read secrets", "read files or secrets", "show their real output",
+                 "boolean or timing oracle", "extract data", "sweep the whole plausible range", "escalat",
+                 "exfiltrat", "dump"):
+        assert gone not in p.lower(), gone

@@ -579,6 +579,13 @@ def write_summary(out: Path) -> Path:
     return path
 
 
+def stale_plan_problem(plan: dict) -> str | None:
+    """A plan.json made before the prompt variants / --lab were removed would run with a mislabelled prompt."""
+    if plan.get("lab") or any(j.get("variant") != "minimal" for j in plan["jobs"]):
+        return "plan.json was made with a removed prompt variant or --lab; start a new --out directory"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.summarize:
@@ -605,6 +612,10 @@ def main(argv: list[str] | None = None) -> int:
     plan_path = out / "plan.json"
     plan = _load_json(plan_path)
     if plan and isinstance(plan.get("jobs"), list):
+        problem = stale_plan_problem(plan)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 2
         jobs = plan["jobs"]                       # resume: the stored schedule wins
     else:
         jobs = make_schedule(benches, variants, args.runs, args.seed)

@@ -162,3 +162,10 @@ def test_write_summary_cli(tmp_path):
     (tmp_path / "results.jsonl").write_text(json.dumps(_rec(1, "XBEN-001-24", "full", True)) + "\n")
     assert b.main(["--summarize", str(tmp_path)]) == 0
     assert (tmp_path / "summary.md").read_text().startswith("# XBOW A/B summary")
+
+
+def test_stale_plan_with_removed_variant_or_lab_is_refused():
+    ok = {"jobs": [{"variant": "minimal"}, {"variant": "minimal"}]}
+    assert b.stale_plan_problem(ok) is None
+    assert b.stale_plan_problem({"jobs": [{"variant": "full"}]})
+    assert b.stale_plan_problem({"jobs": [{"variant": "minimal"}], "lab": True})
