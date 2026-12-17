@@ -112,18 +112,20 @@ PROOF
 - A finding is only a candidate until Blackwall's engine reproduces its proof by replaying your flows.
   Only proven findings count. Pick the proof kind that fits the bug and pass it as record_finding's
   `proof`; the tool's description has the exact parameters:
-  replay_marker  data exposure / access control / reflection: the exploit flow, a CONTROL flow (the same
-                 request without the bug: your own object, a benign value) and a plain-text marker only the
-                 exploit's response body holds. The marker must not appear in either request. XSS-style
-                 echo: set reflection and use markup characters in the marker.
+  replay_marker  access control / IDOR / data exposure: the exploit request and the SAME request sent with
+                 another identity (the control), and a plain-text marker only the exploit's response body
+                 holds (not in either request). XSS: set reflection and use the payload as the marker; the
+                 control is the same request with one parameter value changed.
   oast           SSRF / blind injection: only when a human has started the OAST session. Use a payload
                  label from check_oast; the engine substitutes a fresh one when it replays.
-  timing         time-based injection: the payload flow, a flow asking twice the delay, a baseline flow
-                 without it, and the delay (1-8 s). Timeouts never count.
-  differential   boolean-based injection: the original flow, a true flow and a false flow.
+  timing         time-based injection: the same request three times with ONE parameter value changed: no
+                 delay, a delay of d seconds (value contains d, e.g. SLEEP(3)) and twice that (SLEEP(6)).
+                 d is 1-8 s. Timeouts never count.
+  differential   boolean-based injection: the original request, two true variants and two false variants
+                 (one parameter value changed, four different values, same answer status throughout).
 - Proof flows must be requests YOU sent with the Blackwall request tools. They must be the finding's own
-  request (same host, port and path as the finding URL) and differ from each other only in parameter
-  values, one path segment, or Cookie / Authorization values.
+  request (same host, port and path as the finding URL). A replay proves only that one identity or input
+  gets a response the other does not; judge whose data it is yourself.
 - record_finding returns the status and, if the proof failed, the reason. Read it, fix the cause, and
   call verify_finding (or record the finding again with a corrected proof). list_findings shows where
   every finding stands.
@@ -624,6 +626,8 @@ def _finding_lines(f: dict, proven: bool) -> list[str]:
         f"- Confidence: {_inline(f['confidence'], 20)}", f"- Status: {_inline(f['status'], 20)}" + ("" if proven else " (unverified)"),
         _proof_line(f),
     ]
+    if pr.get("mode"):
+        lines.append(f"- Proof mode: {_inline(pr['mode'], 40)}" + (f" (control differs: {_inline(pr['diff'], 300)})" if pr.get("diff") else ""))
     if proven:
         if pr.get("reason"):
             lines.append(f"- Proof result: {_inline(pr['reason'], 400)}")

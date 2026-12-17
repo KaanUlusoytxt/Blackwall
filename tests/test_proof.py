@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import html
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -31,19 +32,30 @@ class _H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         status = int(q.get("status", 200))
+        ctype = "text/html"
         if u.path == "/report":                       # slow whatever you send (not a time-based bug)
             time.sleep(1.2)
+        elif u.path == "/nosleep":                    # a "sleep" parameter that does nothing
+            pass
         else:
             time.sleep(float(q.get("sleep", 0)))      # a real time-based parameter
+            m = re.search(r"SLEEP\((\d+)\)", q.get("q", ""))      # ... or a SQL-style one
+            if m:
+                time.sleep(float(m.group(1)))
         if u.path.startswith("/order/"):              # IDOR: needs a session, never checks WHOSE order it is
             sid = (self.headers.get("Cookie") or "").replace("sid=", "")
             n = u.path.rsplit("/", 1)[1]
-            if sid not in ("alice", "bob"):
+            if sid not in ("alice", "bob", "carol"):
                 status, body = 401, "login"
+            elif sid == "carol":                       # carol owns nothing: an empty page, not an error
+                body = "no orders for you"
             else:
                 body = {"1": "order 1 of alice: a book", "2": "order 2 of bob: bobs-secret-7731"}.get(n, "no such order")
-        elif u.path == "/bool":                        # boolean-based injection: 1=2 empties the result
-            body = "no results" if "1=2" in q.get("q", "") else "results: " + "r" * 600
+        elif u.path == "/bool":                        # boolean-based injection: a false AND condition empties the result
+            conds = re.findall(r"AND (\d+)=(\d+)", q.get("q", ""))
+            body = "no results" if any(a != b for a, b in conds) else "results: " + "r" * 600
+        elif u.path == "/json":                        # echoes as JSON (not HTML)
+            ctype, body = "application/json", json.dumps({"q": q.get("q", "")})
         elif u.path == "/enc":                         # a page that HTML-encodes what it reflects
             body = "hello " + html.escape(q.get("q", "")) + " end"
         elif "len" in q:
@@ -54,6 +66,7 @@ class _H(BaseHTTPRequestHandler):
             body = f"hello {q.get('q', '')} end"
         data = body.encode()
         self.send_response(status)
+        self.send_header("Content-Type", ctype)
         self.send_header("X-Poc", "pocmarker-hdr")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -121,27 +134,53 @@ def _rm(fid, cid, marker, **kw):
     return {"kind": "replay_marker", "flow_id": fid, "control_flow_id": cid, "marker": marker, **kw}
 
 
+OWNER = "agent-token|main:test-run"          # the agent_api fixture: shared token + run header test-run
+ALICE, BOB, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "bob", "carol"))
+SECRET = "bobs-secret-7731"
+
+
 # -- replay_marker: real bugs still prove --------------------------------------------------
+def _idor(c, scope):
+    """Alice (the attacker) reads Bob's order; the control is the SAME request as Carol, who sees an empty page."""
+    v = _flow(c, scope, "/order/2", headers=ALICE)
+    ctl = _flow(c, scope, "/order/2", headers=CAROL)
+    return v, _rm(v, ctl, SECRET)
+
+
 def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api, scope):
-    alice = [["Cookie", "sid=alice"]]
-    bob = [["Cookie", "sid=bob"]]
-    victim = _flow(agent_api, scope, "/order/2", headers=alice)         # alice reads BOB's order
-    own = _flow(agent_api, scope, "/order/1", headers=alice)           # control: her own order
-    r = _record(agent_api, scope, [victim], _rm(victim, own, "bobs-secret-7731"), path="/order/2", vuln_class="idor")
-    assert r["status"] == "proven" and r["proof_result"]["passed"] and r["proof_result"]["mode"] == "marker"
-    ids = r["proof_result"]["replay_flow_ids"]
+    victim, p = _idor(agent_api, scope)
+    r = _record(agent_api, scope, [victim], p, path="/order/2", vuln_class="idor")
+    pr = r["proof_result"]
+    assert r["status"] == "proven" and pr["passed"] and pr["mode"] == "access"
+    assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"]
+    ids = pr["replay_flow_ids"]
     assert len(ids) == 4 and victim not in ids
     for i in ids:
         d = agent_api.human.get(f"/api/flows/{i}").json()
         assert d["source"] == "proof" and d["status_code"] == 200
-    # a second identity as the control (bob's own session on his own order) works the same way
-    bobs = _flow(agent_api, scope, "/order/1", headers=bob)
-    assert _record(agent_api, scope, [victim], _rm(victim, bobs, "bobs-secret-7731"), path="/order/2")["status"] == "proven"
     got = agent_api.get("/api/agent/findings").json()["findings"]
     assert got[-1]["id"] == r["id"] and got[-1]["status"] == "proven" and got[-1]["token_id"] == "agent-token"
 
 
-def test_reflected_xss_is_proven_with_reflection_and_only_then(agent_api, scope):
+def test_idor_control_must_be_the_same_request_and_the_same_kind_of_answer(agent_api, scope):
+    own = _flow(agent_api, scope, "/order/1", headers=ALICE)            # alice reads HER OWN order ...
+    gone = _flow(agent_api, scope, "/order/9", headers=ALICE)           # ... "control": an id that does not exist
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [own], _rm(own, gone, "order 1 of alice"),
+                                                             path="/order/1", vuln_class="idor"))
+    assert r.status_code == 400 and "byte-identical" in r.json()["detail"]
+    v = _flow(agent_api, scope, "/order/2", headers=ALICE)
+    nobody = _flow(agent_api, scope, "/order/2", headers=[["Cookie", "sid=nobody"]])      # 401: a login page
+    res = _record(agent_api, scope, [v], _rm(v, nobody, SECRET), path="/order/2", vuln_class="idor")
+    assert res["status"] == "candidate" and "same kind of answer" in res["proof_result"]["reason"]
+    same = _flow(agent_api, scope, "/order/2", headers=ALICE)                # the identical request is no control
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], _rm(v, same, SECRET), path="/order/2"))
+    assert r.status_code == 400 and "another identity" in r.json()["detail"]
+    other_header = _flow(agent_api, scope, "/order/2", headers=CAROL + [["X-Debug", "1"]])
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], _rm(v, other_header, SECRET), path="/order/2"))
+    assert r.status_code == 400
+
+
+def test_reflected_xss_is_proven_in_reflection_mode_only_for_xss_html(agent_api, scope):
     payload = "<script>zq17()</script>"
     xss = _flow(agent_api, scope, "/m?q=" + payload)
     benign = _flow(agent_api, scope, "/m?q=benign")
@@ -150,11 +189,20 @@ def test_reflected_xss_is_proven_with_reflection_and_only_then(agent_api, scope)
     assert r.status_code == 400 and "appears in the request of flow" in r.json()["detail"]
     ok = _record(agent_api, scope, [xss], _rm(xss, benign, payload, reflection=True))
     assert ok["status"] == "proven" and ok["proof_result"]["mode"] == "reflection"
-    # a page that HTML-encodes the echo is not XSS
+    assert "q" in ok["proof_result"]["diff"] and "benign" in ok["proof_result"]["diff"]
+    # another vuln class cannot use the reflection mode (an echo with a quote is not an injection)
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [xss], _rm(xss, benign, payload, reflection=True),
+                                                             vuln_class="sqli"))
+    assert r.status_code == 400 and "only for XSS" in r.json()["detail"]
+    # a page that HTML-encodes the echo is not XSS; a JSON / plain-text echo is not XSS either
     enc = _flow(agent_api, scope, "/enc?q=" + payload)
     enc_ctl = _flow(agent_api, scope, "/enc?q=benign")
     bad = _record(agent_api, scope, [enc], _rm(enc, enc_ctl, payload, reflection=True), path="/enc")
     assert bad["status"] == "candidate" and "marker not found in the response body" in bad["proof_result"]["reason"]
+    js = _flow(agent_api, scope, "/json?q=" + payload)
+    js_ctl = _flow(agent_api, scope, "/json?q=benign")
+    bad = _record(agent_api, scope, [js], _rm(js, js_ctl, payload, reflection=True), path="/json")
+    assert bad["status"] == "candidate" and "not text/html" in bad["proof_result"]["reason"]
     # markup characters are required for a reflection
     plain = _flow(agent_api, scope, "/m?q=ZQ7x1ab")
     p_ctl = _flow(agent_api, scope, "/m?q=other")
@@ -162,40 +210,71 @@ def test_reflected_xss_is_proven_with_reflection_and_only_then(agent_api, scope)
     assert r.status_code == 400 and "markup" in r.json()["detail"]
 
 
+def test_reflection_mode_needs_the_marker_in_the_request_and_a_one_parameter_control(agent_api, scope):
+    quote = _flow(agent_api, scope, "/m?q=%27x")                    # body: hello 'x end
+    ctl = _flow(agent_api, scope, "/m?q=y")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [quote], _rm(quote, ctl, "hello 'x end", reflection=True)))
+    assert r.status_code == 400 and "payload that is in the request" in r.json()["detail"]
+    xss = _flow(agent_api, scope, "/m?q=<b onload='1'>")
+    other_page = _flow(agent_api, scope, "/d?q=ok")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [xss], _rm(xss, other_page, "<b onload='1'>", reflection=True)))
+    assert r.status_code == 400
+    two = _flow(agent_api, scope, "/m?q=ok&extra=1")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [xss], _rm(xss, two, "<b onload='1'>", reflection=True)))
+    assert r.status_code == 400
+
+
 # -- replay_marker: gaming attempts are refused ----------------------------------------------
 def test_static_marker_needs_a_control_and_fails_against_one(agent_api, scope):
-    fid = _flow(agent_api, scope, "/m?q=a")
+    fid = _flow(agent_api, scope, "/m?q=a", headers=ALICE)
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], {"kind": "replay_marker", "flow_id": fid,
-                                                                             "marker": "hello "}))
+                                                                             "marker": "hello a"}))
     assert r.status_code == 400 and "control_flow_id is required" in r.json()["detail"]
-    ctl = _flow(agent_api, scope, "/m?q=b")                             # the page holds the text whatever you send
-    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello "))
+    ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)             # the page holds the text whoever asks
+    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello a"))
     assert res["status"] == "candidate" and "control flow" in res["proof_result"]["reason"]
 
 
 def test_marker_only_in_a_response_header_does_not_count(agent_api, scope):
-    fid = _flow(agent_api, scope, "/m?q=a")
-    ctl = _flow(agent_api, scope, "/m?q=b")
+    fid = _flow(agent_api, scope, "/m?q=a", headers=ALICE)
+    ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)
     r = _record(agent_api, scope, [fid], _rm(fid, ctl, "pocmarker-hdr"))
     assert r["status"] == "candidate" and "marker not found in the response body of replay 1" in r["proof_result"]["reason"]
 
 
-def test_marker_that_is_an_echo_of_the_request_is_refused(agent_api, scope):
+def test_marker_that_is_an_echo_of_the_request_is_refused_in_any_cheap_encoding(agent_api, scope):
     sqli = "You have an error in your SQL syntax"
-    fid = _flow(agent_api, scope, "/m?q=" + sqli.replace(" ", "+"))
-    other_page = _flow(agent_api, scope, "/d?len=10")
+    fid = _flow(agent_api, scope, "/m?q=" + sqli.replace(" ", "+"), headers=ALICE)
+    other_page = _flow(agent_api, scope, "/d?q=ok")
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], _rm(fid, other_page, "error in your SQL syntax"),
                                                              vuln_class="sqli"))
-    assert r.status_code == 400
-    # the control on the same page and parameter, the echo is still refused
-    ctl = _flow(agent_api, scope, "/m?q=ok")
+    assert r.status_code == 400 and "appears in the request of flow" in r.json()["detail"]
+    ctl = _flow(agent_api, scope, "/m?q=" + sqli.replace(" ", "+"), headers=CAROL)
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], _rm(fid, ctl, "error in your SQL syntax")))
     assert r.status_code == 400 and "appears in the request of flow" in r.json()["detail"]
+    import base64
+    from urllib.parse import quote
+    variants = {
+        "double URL-encoded": "/m?q=" + quote(quote("secret value 42")),
+        "base64": "/m?q=" + base64.b64encode(b"secret value 42").decode().rstrip("="),
+        "JSON-escaped body": None,
+    }
+    for name, path in variants.items():
+        if path:
+            f = _flow(agent_api, scope, path, headers=ALICE)
+            c = _flow(agent_api, scope, path, headers=CAROL)
+        else:
+            f = _flow(agent_api, scope, "/m", method="POST", headers=ALICE + [["Content-Type", "application/json"]],
+                      body='{"q": "secret\\u0020value 42"}')
+            c = _flow(agent_api, scope, "/m", method="POST", headers=CAROL + [["Content-Type", "application/json"]],
+                      body='{"q": "secret\\u0020value 42"}')
+        r = agent_api.post("/api/agent/findings", json=_finding(scope, [f], _rm(f, c, "secret value 42")))
+        assert r.status_code == 400 and "appears in the request" in r.json()["detail"], name
 
 
 def test_regex_is_gone_and_the_marker_is_plain_text_of_six_characters(agent_api, scope):
-    fid = _flow(agent_api, scope, "/m?q=ZQ99xx")
-    ctl = _flow(agent_api, scope, "/m?q=plain")
+    fid = _flow(agent_api, scope, "/m?q=ZQ99xx", headers=ALICE)
+    ctl = _flow(agent_api, scope, "/m?q=ZQ99xx", headers=CAROL)
     for p in (_rm(fid, ctl, r"ZQ\d+", regex=True), _rm(fid, ctl, "(a|aa)+$", regex=False),
               _rm(fid, ctl, "ZQ99x"), _rm(fid, ctl, "x" * 301), _rm(fid, ctl, "ZQ99xx", reflection="yes")):
         r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], p))
@@ -206,8 +285,8 @@ def test_regex_is_gone_and_the_marker_is_plain_text_of_six_characters(agent_api,
 
 
 def test_marker_missing_names_the_replay(agent_api, scope):
-    fid = _flow(agent_api, scope, "/m?q=abc")
-    ctl = _flow(agent_api, scope, "/m?q=def")
+    fid = _flow(agent_api, scope, "/m?q=abc", headers=ALICE)
+    ctl = _flow(agent_api, scope, "/m?q=abc", headers=CAROL)
     r = _record(agent_api, scope, [fid], _rm(fid, ctl, "NOPE-NOPE"))
     assert r["status"] == "candidate"
     assert r["proof_result"]["reason"] == f"marker not found in the response body of replay 1 of flow {fid}"
@@ -219,41 +298,72 @@ def _timing(pay, dbl, base, d=1.0):
     return {"kind": "timing", "flow_id": pay, "double_flow_id": dbl, "baseline_flow_id": base, "min_delay_s": d}
 
 
-def test_real_time_based_parameter_is_proven(agent_api, scope):
-    one = _flow(agent_api, scope, "/t?sleep=1")
-    two = _flow(agent_api, scope, "/t?sleep=2")
-    zero = _flow(agent_api, scope, "/t?sleep=0")
+def test_real_time_based_parameter_is_proven_with_sleep_d_and_sleep_2d(agent_api, scope):
+    one = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(1)--+")
+    two = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(2)--+")
+    zero = _flow(agent_api, scope, "/t?q=1")
     r = _record(agent_api, scope, [one], _timing(one, two, zero), path="/t", vuln_class="sqli")
     assert r["status"] == "proven", r
     assert len(r["proof_result"]["replay_flow_ids"]) == 9
+    s1 = _flow(agent_api, scope, "/t?sleep=1")                         # a plain numeric parameter works the same
+    s2 = _flow(agent_api, scope, "/t?sleep=2")
+    s0 = _flow(agent_api, scope, "/t?sleep=0")
+    assert _record(agent_api, scope, [s1], _timing(s1, s2, s0), path="/t")["status"] == "proven"
+
+
+def test_timing_delay_must_be_the_one_that_was_asked_for(agent_api, scope):
+    """Any parameter that merely scales with its value (count=1000 / 2000) is not a claimed delay of d."""
+    a = _flow(agent_api, scope, "/t?sleep=1.3")
+    b = _flow(agent_api, scope, "/t?sleep=2.5")
+    z = _flow(agent_api, scope, "/t?sleep=0")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [a], _timing(a, b, z, 1.0), path="/t", vuln_class="sqli"))
+    assert r.status_code == 400 and "must contain the delay 1" in r.json()["detail"]
+    one = _flow(agent_api, scope, "/t?sleep=1")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [one], _timing(one, b, z, 1.0), path="/t"))
+    assert r.status_code == 400 and "must contain the delay 2" in r.json()["detail"]
+    two_params = _flow(agent_api, scope, "/t?sleep=2&x=1")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [one], _timing(one, two_params, z), path="/t"))
+    assert r.status_code == 400
+    other_page = _flow(agent_api, scope, "/nosleep?sleep=0")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [one], _timing(one, b, other_page), path="/t"))
+    assert r.status_code == 400 and "baseline flow" in r.json()["detail"]
 
 
 def test_timing_failures_name_the_cause(agent_api, scope):
-    a = _flow(agent_api, scope, "/t?sleep=0.1")
-    b = _flow(agent_api, scope, "/t?sleep=0.2")
-    z = _flow(agent_api, scope, "/t?sleep=0")
-    r = _record(agent_api, scope, [a], _timing(a, b, z), path="/t")
+    a = _flow(agent_api, scope, "/nosleep?sleep=1")                     # the parameter does nothing
+    b = _flow(agent_api, scope, "/nosleep?sleep=2")
+    z = _flow(agent_api, scope, "/nosleep?sleep=0")
+    r = _record(agent_api, scope, [a], _timing(a, b, z), path="/nosleep")
     assert r["status"] == "candidate" and "payload not slow enough" in r["proof_result"]["reason"]
     slow = _flow(agent_api, scope, "/t?sleep=1.5")
-    sw = _record(agent_api, scope, [a], _timing(a, b, slow), path="/t")
+    pay = _flow(agent_api, scope, "/t?sleep=1")
+    dbl = _flow(agent_api, scope, "/t?sleep=2")
+    sw = _record(agent_api, scope, [pay], _timing(pay, dbl, slow), path="/t")
     assert "baseline too slow" in sw["proof_result"]["reason"]
     for bad in (_timing(a, a, z), _timing(a, b, z, d=0.5), _timing(a, b, z, d=9), {**_timing(a, b, z), "double_flow_id": None}):
-        assert agent_api.post("/api/agent/findings", json=_finding(scope, [a], bad, path="/t")).status_code == 400
+        assert agent_api.post("/api/agent/findings", json=_finding(scope, [a], bad, path="/nosleep")).status_code == 400
 
 
 def test_a_slow_endpoint_is_not_a_time_based_bug(agent_api, scope):
-    """/report is slow whatever the parameter says: the double-delay payload is not 2x slower."""
+    """/report is slow whatever the parameter says."""
     slow1 = _flow(agent_api, scope, "/report?sleep=1")
     slow2 = _flow(agent_api, scope, "/report?sleep=2")
-    fast = _flow(agent_api, scope, "/m?sleep=0")
+    fast = _flow(agent_api, scope, "/report?sleep=0")
     r = _record(agent_api, scope, [slow1], _timing(slow1, slow2, fast), path="/report", vuln_class="sqli")
-    assert r["status"] == "candidate" and "double-delay payload not slow enough" in r["proof_result"]["reason"]
+    assert r["status"] == "candidate" and "baseline too slow" in r["proof_result"]["reason"]
+    rows = proof.load_flows([slow1, slow2, fast])
+
+    def send(row, timeout):                     # a baseline that is fast but a payload that never scales
+        t = 0.01 if row["id"] == fast else 1.2
+        return {"id": None, "status_code": 200, "duration_ms": t * 1000}
+    res = proof.run(_timing(slow1, slow2, fast), rows, send)
+    assert not res["passed"] and "double-delay payload not slow enough" in res["reason"]
 
 
 def test_a_timeout_or_an_error_is_never_a_delay(agent_api, scope):
-    pay = _flow(agent_api, scope, "/t?sleep=0.1")
-    dbl = _flow(agent_api, scope, "/t?sleep=0.2")
-    base = _flow(agent_api, scope, "/t?sleep=0")
+    pay = _flow(agent_api, scope, "/nosleep?sleep=1")
+    dbl = _flow(agent_api, scope, "/nosleep?sleep=2")
+    base = _flow(agent_api, scope, "/nosleep?sleep=0")
     rows = proof.load_flows([pay, dbl, base])
 
     def send(row, timeout):                     # the payload flow "times out" after the whole per-request timeout
@@ -262,53 +372,109 @@ def test_a_timeout_or_an_error_is_never_a_delay(agent_api, scope):
         return {"id": None, "status_code": 200, "duration_ms": 10.0}
     res = proof.run(_timing(pay, dbl, base), rows, send)
     assert not res["passed"] and "never counted as a delay" in res["reason"]
-    # the total cap always fits the per-request timeout (2 d + 5) and stays under the MCP client's 120 s
+    # the total cap fits a legitimate d = 8 run (3 x (baseline < 8 + payload + double ~ 16 + slack)) and each request
+    # timeout (2 d + 5); the MCP client waits longer than the cap
+    from blackwall import mcp_server
     cap = proof.cap_for(_timing(pay, dbl, base, 8.0))
-    assert 2 * 8 + 5 <= cap <= 100
+    assert cap >= 3 * (7.9 + 8.5 + 16.5) and 2 * 8 + 5 <= cap < mcp_server.HTTP_TIMEOUT
     assert proof.cap_for(_timing(pay, dbl, base, 1.0)) >= 3 * (1 + 2) + 5
 
 
 # -- differential --------------------------------------------------------------------------
-def _diff(o, t, f):
-    return {"kind": "differential", "original_flow_id": o, "true_flow_id": t, "false_flow_id": f}
+def _diff(o, ts, fs):
+    return {"kind": "differential", "original_flow_id": o, "true_flow_ids": list(ts), "false_flow_ids": list(fs)}
 
 
-def test_real_boolean_parameter_is_proven(agent_api, scope):
-    o = _flow(agent_api, scope, "/bool?q=a")
-    t = _flow(agent_api, scope, "/bool?q=a%27+AND+1%3D1")
-    f = _flow(agent_api, scope, "/bool?q=a%27+AND+1%3D2")
-    r = _record(agent_api, scope, [o, t, f], _diff(o, t, f), path="/bool", vuln_class="sqli")
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 6
-    # the "true" payload that does not behave like the original is not a boolean test
-    r2 = _record(agent_api, scope, [o, t, f], _diff(o, f, t), path="/bool")
+def _bool_flows(c, scope, path="/bool", name="q", orig="a", t=("1=1", "2=2"), f=("1=2", "2=3")):
+    mk = lambda v: _flow(c, scope, f"{path}?{name}=" + v.replace(" ", "+").replace("'", "%27").replace("=", "%3D"))  # noqa: E731
+    return mk(orig), [mk(f"{orig}' AND {x}") for x in t], [mk(f"{orig}' AND {x}") for x in f]
+
+
+def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_api, scope):
+    o, ts, fs = _bool_flows(agent_api, scope)
+    r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
+    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 10
+    # a "true" pair that does not behave like the original is not a boolean test
+    r2 = _record(agent_api, scope, [o, *ts, *fs], _diff(o, fs, ts), path="/bool")
     assert r2["status"] == "candidate" and "original ~ true" in r2["proof_result"]["reason"]
 
 
-def test_differential_on_two_pages_is_refused(agent_api, scope):
+def test_differential_refuses_the_cheap_fakes(agent_api, scope):
+    def post(proof_, path="/d"):
+        return agent_api.post("/api/agent/findings", json=_finding(scope, [], proof_, path=path, vuln_class="sqli"))
+    o = _flow(agent_api, scope, "/d?len=600&status=200")
+    same = _flow(agent_api, scope, "/d?len=600&status=200")             # the SAME request again
+    t2 = _flow(agent_api, scope, "/d?len=600&status=203")
+    f1 = _flow(agent_api, scope, "/d?len=600&status=400")
+    f2 = _flow(agent_api, scope, "/d?len=600&status=401")
+    r = post(_diff(o, [same, t2], [f1, f2]))
+    assert r.status_code == 400 and "ONE parameter value" in r.json()["detail"]
+    # other pages (single-segment paths differ) are not variants of the original
     a = _flow(agent_api, scope, "/m?q=a")
-    b = _flow(agent_api, scope, "/d?len=5000")
+    b = _flow(agent_api, scope, "/m?q=b")
     c = _flow(agent_api, scope, "/m?q=c")
-    r = agent_api.post("/api/agent/findings", json=_finding(scope, [a, b], _diff(a, c, b), vuln_class="sqli"))
-    assert r.status_code == 400 and "not bound" in r.json()["detail"] and "parameter names differ" in r.json()["detail"]
+    dyn = _flow(agent_api, scope, "/dyn?q=a")
+    dyn2 = _flow(agent_api, scope, "/dyn?q=b")
+    r = post(_diff(a, [b, c], [dyn, dyn2]), "/m")
+    assert r.status_code == 400 and "SAME path" in r.json()["detail"]
+    # two variants that repeat a value / change another parameter
+    e = _flow(agent_api, scope, "/d?len=600&status=201")
+    r = post(_diff(o, [e, e], [f1, f2]))
+    assert r.status_code == 400
+    g = _flow(agent_api, scope, "/d?len=601&status=200")
+    r = post(_diff(o, [e, g], [f1, f2]))
+    assert r.status_code == 400 and "same single parameter" in r.json()["detail"]
+    # a different status is never a difference: 400/401 answers against 200s fail even with proper variants
+    t1 = _flow(agent_api, scope, "/d?len=600&status=201")
+    t2 = _flow(agent_api, scope, "/d?len=600&status=202")
+    res = _record(agent_api, scope, [o], _diff(o, [t1, t2], [f1, f2]), path="/d", vuln_class="sqli")
+    assert res["status"] == "candidate" and "status difference alone is never proof" in res["proof_result"]["reason"]
+    # search / pagination: a value that just changes the amount of data is not true/false (the "trues" differ already)
+    p10 = _flow(agent_api, scope, "/d?len=100")
+    p10b = _flow(agent_api, scope, "/d?len=101")
+    p1 = _flow(agent_api, scope, "/d?len=1000")
+    p2 = _flow(agent_api, scope, "/d?len=2000")
+    pg = _record(agent_api, scope, [p10], _diff(p10, [p10b, _flow(agent_api, scope, "/d?len=102")], [p1, p2]), path="/d")
+    assert pg["status"] == "candidate" and "do not answer alike" in pg["proof_result"]["reason"]
+
+
+def test_an_echo_page_is_not_a_boolean_test(agent_api, scope):
+    """A page that prints the value back differs for ANY value: equal lengths, different bodies prove nothing."""
+    o = _flow(agent_api, scope, "/m?q=aaaa")
+    ts = [_flow(agent_api, scope, f"/m?q={v}") for v in ("bbbb", "cccc")]
+    fs = [_flow(agent_api, scope, f"/m?q={v}") for v in ("dddd", "eeee")]
+    r = _record(agent_api, scope, [o], _diff(o, ts, fs), path="/m", vuln_class="sqli")
+    assert r["status"] == "candidate" and "no difference" in r["proof_result"]["reason"]
 
 
 def test_differential_no_difference_and_unstable_side(agent_api, scope):
-    a = _flow(agent_api, scope, "/d?len=1000")
-    b = _flow(agent_api, scope, "/d?len=1000&status=200")
-    c = _flow(agent_api, scope, "/d?len=1001")
-    rows = proof.load_flows([a, b, c])
-    same = proof.run(_diff(a, c, b), rows)
+    o = _flow(agent_api, scope, "/d?len=1000&z=0")
+    ts = [_flow(agent_api, scope, f"/d?len=1000&z={n}") for n in (1, 2)]
+    fs = [_flow(agent_api, scope, f"/d?len=1000&z={n}") for n in (3, 4)]
+    rows = proof.load_flows([o, *ts, *fs])
+    same = proof.run(_diff(o, ts, fs), rows)
     assert not same["passed"] and "no difference" in same["reason"]
+    o2 = _flow(agent_api, scope, "/d?len=1000&z=0&w=1")
+    ts2 = [_flow(agent_api, scope, f"/d?len=1000&z=0&w={n}") for n in (2, 3)]
+    fs2 = [_flow(agent_api, scope, f"/d?len=1000&z=0&w={n}") for n in (4, 5)]
+    rows = proof.load_flows([o2, *ts2, *fs2])
+    assert not proof.run(_diff(o2, ts2, fs2), rows)["passed"]
+    # a page whose length really changes for the false values
+    o = _flow(agent_api, scope, "/d?len=1000")
+    ts = [_flow(agent_api, scope, f"/d?len={n}") for n in (1001, 1002)]
+    fs2 = [_flow(agent_api, scope, f"/d?len={n}") for n in (100, 101)]
+    rows = proof.load_flows([o, *ts, *fs2])
+    assert proof.run(_diff(o, ts, fs2), rows)["passed"]
     # a side whose length differs between its own replays is not a proof
-    calls = {"n": 0}
+    seen = {}
 
     def send(row, timeout):
-        calls["n"] += 1
+        seen[row["id"]] = seen.get(row["id"], 0) + 1
         d = proof._engine_send(row, timeout)
-        if row["id"] == b and calls["n"] > 3:
+        if row["id"] == fs2[0] and seen[row["id"]] == 2:
             d["resp_body"] = {"text": "y" * 500, "base64": None, "size": 500}
         return d
-    res = proof.run(_diff(a, c, b), rows, send)
+    res = proof.run(_diff(o, ts, fs2), rows, send)
     assert not res["passed"] and "unstable" in res["reason"]
 
 
@@ -362,16 +528,37 @@ def test_oast_proves_with_a_fresh_label_and_hides_it_meanwhile(agent_api, scope,
     def callback():
         fresh = fake_oast["fake"].issued[-1]
         urls = [u["url"] for u in agent_api.get("/api/oast/status").json()["urls"]]      # what the agent can read now
-        seen["during"] = any(fresh in u for u in urls)
+        seen["status"] = any(fresh in u for u in urls)
+        hist = agent_api.get("/api/flows", params={"limit": 10}).json()["flows"]          # ... and in History
+        seen["history"] = any(fresh in json.dumps(f) for f in hist)
+        conn = db.connect()
+        row = conn.execute("SELECT id FROM flows WHERE url LIKE ?", (f"%{fresh}%",)).fetchone()
+        conn.close()
+        seen["row"] = row["id"] if row else None
+        seen["get"] = agent_api.get(f"/api/flows/{row['id']}").status_code if row else None
+        seen["human_get"] = agent_api.human.get(f"/api/flows/{row['id']}").status_code if row else None
         _fire(fake_oast)()
-    threading.Timer(0.4, callback).start()
+    threading.Timer(0.6, callback).start()
     r = _record(agent_api, scope, [fid], {"kind": "oast", "flow_id": fid, "oast_id": mine}, path="/o")
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 1
-    assert seen["during"] is False and len(fake_oast["fake"].issued) == 2
+    pr = r["proof_result"]
+    assert r["status"] == "proven" and len(pr["replay_flow_ids"]) == 1 and pr["protocol"] == "dns" and "DNS only" in pr["reason"]
+    assert seen["status"] is False and seen["history"] is False and seen["row"] and seen["get"] == 404
+    assert seen["human_get"] == 200                                               # the human sees everything
+    assert len(fake_oast["fake"].issued) == 2
     after = [u["url"] for u in agent_api.get("/api/oast/status").json()["urls"]]
     assert any(fake_oast["fake"].issued[-1] in u for u in after)               # revealed once it is over
-    sent = agent_api.human.get(f"/api/flows/{r['proof_result']['replay_flow_ids'][0]}").json()["url"]
-    assert fake_oast["fake"].issued[-1] in sent and mine not in sent             # the replay carried the fresh label
+    sent = agent_api.get(f"/api/flows/{pr['replay_flow_ids'][0]}")
+    assert sent.status_code == 200
+    assert fake_oast["fake"].issued[-1] in sent.json()["url"] and mine not in sent.json()["url"]    # the fresh label
+
+
+def test_oast_url_list_is_capped_and_status_shows_a_bounded_tail(agent_api, fake_oast):
+    from blackwall.web import app as eng
+    for _ in range(eng.MAX_OAST_URLS + 50):
+        eng._oast_add_url(eng._oast_url_record(fake_oast["fake"]))
+    assert len(fake_oast["urls"]) == eng.MAX_OAST_URLS
+    assert len(agent_api.get("/api/oast/status").json()["urls"]) == eng.MAX_OAST_URLS
+    assert eng.MAX_OAST_STATUS_INTERACTIONS <= 500
 
 
 def test_oast_prefix_and_foreign_interactions_do_not_prove(agent_api, scope, fake_oast):
@@ -463,7 +650,7 @@ def test_port_and_path_mismatch_with_the_finding_are_refused(agent_api, scope):
     conn = db.connect()
     other_port = db.insert_flow(conn, source="repeater", method="GET", scheme="http", host="127.0.0.1", port=81,
                                 path="/m?q=zzzzzz", url="http://127.0.0.1:81/m?q=zzzzzz", http_version="HTTP/1.1",
-                                req_headers=[], req_body=None, status_code=200, owner="agent-token")
+                                req_headers=[], req_body=None, status_code=200, owner=OWNER)
     conn.close()
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid, other_port], _rm(fid, other_port, "ZQ7x1ab")))
     assert r.status_code == 400 and "port 81 vs" in r.json()["detail"]
@@ -483,12 +670,11 @@ def test_flows_sent_by_a_token_carry_its_id_and_humans_do_not(agent_api, scope):
     mine = _flow(agent_api, scope, "/m")
     theirs = _flow(agent_api.human, scope, "/m")
     rows = proof.load_flows([mine, theirs])
-    assert rows[mine]["owner"] == "agent-token" and rows[theirs]["owner"] is None
+    assert rows[mine]["owner"] == OWNER and rows[theirs]["owner"] is None
     assert "owner" not in agent_api.human.get(f"/api/flows/{mine}").json()
 
 
 def test_an_agent_cannot_prove_with_a_human_proxy_flow_or_another_tokens_flow(agent_api, scope):
-    alice = [["Cookie", "sid=alice"]]
     port = int(scope.origin.rsplit(":", 1)[1])
     conn = db.connect()
     human_flow = db.insert_flow(conn, source="proxy", method="GET", scheme="http", host="127.0.0.1", port=port,
@@ -496,22 +682,101 @@ def test_an_agent_cannot_prove_with_a_human_proxy_flow_or_another_tokens_flow(ag
                                 req_headers=[("Host", f"127.0.0.1:{port}"), ("Cookie", "sid=alice")], req_body=None,
                                 status_code=200)
     conn.close()
-    ctl = _flow(agent_api, scope, "/order/1", headers=alice)
-    marker = "bobs-secret-7731"
-    r = agent_api.post("/api/agent/findings", json=_finding(scope, [human_flow], _rm(human_flow, ctl, marker), path="/order/2"))
+    ctl = _flow(agent_api, scope, "/order/2", headers=CAROL)
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [human_flow], _rm(human_flow, ctl, SECRET), path="/order/2"))
     assert r.status_code == 400 and "captured by the human proxy listener" in r.json()["detail"]
-    human_repeater = _flow(agent_api.human, scope, "/order/2", headers=alice)
-    r = agent_api.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, marker),
+    human_repeater = _flow(agent_api.human, scope, "/order/2", headers=ALICE)
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, SECRET),
                                                              path="/order/2"))
     assert r.status_code == 400 and "not sent by this agent token" in r.json()["detail"]
     other = _minted_client(agent_api, "other")
-    theirs = _flow(other, scope, "/order/2", headers=alice)
-    r = agent_api.post("/api/agent/findings", json=_finding(scope, [theirs], _rm(theirs, ctl, marker), path="/order/2"))
+    theirs = _flow(other, scope, "/order/2", headers=ALICE)
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [theirs], _rm(theirs, ctl, SECRET), path="/order/2"))
     assert r.status_code == 400 and "not sent by this agent token" in r.json()["detail"]
     # a human may use any flow
-    ok = agent_api.human.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, marker),
+    ok = agent_api.human.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, SECRET),
                                                                     path="/order/2"))
     assert ok.status_code == 200 and ok.json()["status"] == "proven"
+
+
+def test_flows_of_automated_tools_are_not_the_agents_own_even_when_owned(agent_api, scope):
+    """run_authz / scanner / crawler flows carry the token but also the human's sessions: not usable as proof."""
+    v = _flow(agent_api, scope, "/order/2", headers=ALICE)
+    ctl = _flow(agent_api, scope, "/order/2", headers=CAROL)
+    conn = db.connect()
+    conn.execute("UPDATE flows SET source='authz' WHERE id=?", (v,))
+    conn.close()
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], _rm(v, ctl, SECRET), path="/order/2"))
+    assert r.status_code == 400 and "automated tool (source authz)" in r.json()["detail"]
+
+
+def test_two_runs_of_the_shared_token_do_not_borrow_flows_share_the_cap_or_block_each_other(agent_api, scope, monkeypatch):
+    v, p = _idor(agent_api, scope)                                           # run "test-run"
+    agent_api.headers["X-Blackwall-Agent-Run"] = "run-b"
+    try:
+        r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], p, path="/order/2"))
+        assert r.status_code == 400 and "not sent by this agent token / run" in r.json()["detail"]
+        # the cap counts per (token, run): run-b is not locked by run test-run's findings
+        monkeypatch.setattr(proof, "MAX_FINDINGS_PER_TOKEN", 2)
+        agent_api.headers["X-Blackwall-Agent-Run"] = "test-run"
+        fid = _flow(agent_api, scope, "/m")
+        _record(agent_api, scope, [fid])
+        _record(agent_api, scope, [fid])
+        assert agent_api.post("/api/agent/findings", json=_finding(scope, [fid])).status_code == 429
+        agent_api.headers["X-Blackwall-Agent-Run"] = "run-b"
+        fid_b = _flow(agent_api, scope, "/m")
+        assert _record(agent_api, scope, [fid_b])["status"] == "candidate"
+    finally:
+        agent_api.headers["X-Blackwall-Agent-Run"] = "test-run"
+    # the verification slot is per (token, run) too
+    ka = agentpolicy.owner_key("agent-token", "main:a")
+    kb = agentpolicy.owner_key("agent-token", "main:b")
+    assert ka != kb and agentpolicy.owner_key("minted-1", "x") == "minted-1"
+    with proof.slot(ka), proof.slot(kb):
+        with pytest.raises(proof.Busy):
+            with proof.slot(ka):
+                pass
+
+
+def test_concurrent_humans_and_agents_never_swap_flow_ownership(agent_api, scope):
+    errs = []
+
+    def human():
+        for _ in range(8):
+            fid = _flow(agent_api.human, scope, "/m?q=h")
+            o = proof.load_flows([fid])[fid]["owner"]
+            if o is not None:
+                errs.append(("human", fid, o))
+
+    def agent():
+        for _ in range(8):
+            fid = _flow(agent_api, scope, "/m?q=a")
+            o = proof.load_flows([fid])[fid]["owner"]
+            if o != OWNER:
+                errs.append(("agent", fid, o))
+    ts = [threading.Thread(target=human), threading.Thread(target=agent), threading.Thread(target=human)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs
+
+
+def test_intruder_flows_belong_to_the_token_that_started_the_attack(agent_api, scope):
+    port = int(scope.origin.rsplit(":", 1)[1])
+    r = agent_api.post("/api/intruder/start", json={
+        "scheme": "http", "host": "127.0.0.1", "port": port, "attack": "sniper",
+        "request_text": "GET /m?q=§a§ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "payload_sets": [["x1", "x2", "x3"]]})
+    assert r.status_code == 200, r.text
+    jid = r.json()["job_id"]
+    for _ in range(100):
+        s = agent_api.get(f"/api/intruder/status/{jid}").json()
+        if s.get("status") in ("done", "finished", "complete", "stopped") or (s.get("total") and s.get("done") == s.get("total")):
+            break
+        time.sleep(0.1)
+    time.sleep(0.5)
+    conn = db.connect()
+    rows = conn.execute("SELECT id, owner FROM flows WHERE source='intruder' ORDER BY id DESC LIMIT 3").fetchall()
+    conn.close()
+    assert len(rows) == 3 and all(x["owner"] == OWNER for x in rows)
 
 
 def test_flows_owner_migration_is_idempotent(tmp_path, monkeypatch):
@@ -557,8 +822,10 @@ def test_validation_errors_are_400(agent_api, scope):
         _finding(scope, [fid], {"kind": "nope"}),
         _finding(scope, [fid], {"kind": "replay_marker", "flow_id": fid, "marker": "ZQ7x1ab"}),
         _finding(scope, [fid], {"kind": "replay_marker", "flow_id": "1", "marker": "ZQ7x1ab", "control_flow_id": fid}),
+        _finding(scope, [fid], _rm(fid, fid, "ZQ7x1ab")),
         _finding(scope, [fid], _timing(fid, fid, fid, 999)),
-        _finding(scope, [fid], _diff(fid, 99999999, fid)),
+        _finding(scope, [fid], _diff(fid, [99999999, 1], [2, 3])),
+        _finding(scope, [fid], {"kind": "differential", "original_flow_id": fid, "true_flow_id": 2, "false_flow_id": 3}),
         _finding(scope, [99999999]),
     ):
         for c in (agent_api, agent_api.human):
@@ -598,13 +865,6 @@ def test_findings_per_token_are_limited(agent_api, scope, monkeypatch):
 
 
 # -- ownership of findings / human-only ------------------------------------------------------
-def _idor(c, scope):
-    alice = [["Cookie", "sid=alice"]]
-    v = _flow(c, scope, "/order/2", headers=alice)
-    own = _flow(c, scope, "/order/1", headers=alice)
-    return v, _rm(v, own, "bobs-secret-7731")
-
-
 def test_agent_sees_and_verifies_only_its_own(agent_api, scope):
     other = _minted_client(agent_api, "other")
     v, p = _idor(agent_api, scope)
@@ -675,10 +935,9 @@ def test_budget_429_keeps_the_candidate(agent_api, scope):
 
 
 def test_unsafe_method_follows_the_policy(agent_api, scope):
-    alice = [["Cookie", "sid=alice"]]
-    fid = _flow(agent_api, scope, "/order/2", method="DELETE", headers=alice)
-    ctl = _flow(agent_api, scope, "/order/1", method="DELETE", headers=alice)
-    p = _rm(fid, ctl, "bobs-secret-7731")
+    fid = _flow(agent_api, scope, "/order/2", method="DELETE", headers=ALICE)
+    ctl = _flow(agent_api, scope, "/order/2", method="DELETE", headers=CAROL)
+    p = _rm(fid, ctl, SECRET)
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
     r = _record(agent_api, scope, [fid], p, path="/order/2")
     assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification needs approval ")
@@ -704,12 +963,12 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
 
 def test_te_flows_are_unsafe_and_cost_what_the_gate_says(agent_api, scope):
     """The review's smuggling PoC: POST + Transfer-Encoding, a hidden DELETE in the body."""
-    te = [["Transfer-Encoding", "chunked"], ["Cookie", "sid=alice"]]
+    te = [["Transfer-Encoding", "chunked"]]
     smuggle = "0\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: x\r\n\r\n"
-    fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te, body=smuggle)
-    ctl = _flow(agent_api, scope, "/order/1", method="POST", headers=te, body=smuggle)
+    fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body=smuggle)
+    ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body=smuggle)
     rows = proof.load_flows([fid, ctl])
-    p = _rm(fid, ctl, "bobs-secret-7731")
+    p = _rm(fid, ctl, SECRET)
     pl = proof.plan(p, rows)
     for i in (fid, ctl):
         gate_cost, facts, _ = agentpolicy._plan_send_request(proof.request_of(rows[i]))
@@ -727,16 +986,16 @@ def test_te_flows_are_unsafe_and_cost_what_the_gate_says(agent_api, scope):
 
 
 def test_approval_text_shows_every_request_the_verification_will_send(agent_api, scope):
-    te = [["Transfer-Encoding", "chunked"], ["Cookie", "sid=alice"]]
-    fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te, body="0\r\n\r\n")
-    ctl = _flow(agent_api, scope, "/order/1", method="POST", headers=te, body="0\r\n\r\n")
+    te = [["Transfer-Encoding", "chunked"]]
+    fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body="0\r\n\r\n")
+    ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body="0\r\n\r\n")
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
-    _record(agent_api, scope, [fid], _rm(fid, ctl, "bobs-secret-7731"), path="/order/2")
+    _record(agent_api, scope, [fid], _rm(fid, ctl, SECRET), path="/order/2")
     pend = agent_api.human.get("/api/agent/approvals", params={"status": "pending"}).json()["approvals"]
     text = pend[0]["what"]
     host = scope.origin.split("//", 1)[1]
-    assert "POST /order/2" in text and "POST /order/1" in text and f"http://{host}" in text
-    assert "Transfer-Encoding" in text and "byte for byte" in text and "[2x]" in text
+    assert "POST /order/2" in text and f"http://{host}" in text
+    assert "Transfer-Encoding" in text and "byte for byte" in text and "[4x]" in text and "Cookie" not in text.split("->")[0]
     assert "STATE-CHANGING OR NON-STANDARD REQUESTS (4)" in text
 
 

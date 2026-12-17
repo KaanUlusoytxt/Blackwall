@@ -45,7 +45,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from blackwall import security
 
 BASE_URL = os.environ.get("BLACKWALL_URL", "http://127.0.0.1:8000").rstrip("/")
-HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "120"))
+HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "150"))
 MAX_BODY_CHARS = int(os.environ.get("BLACKWALL_MCP_MAX_BODY_CHARS", "3000"))
 # Identity of this agent run: the engine counts budget / approvals / audit per run id.
 RUN_ID = os.environ.get("BLACKWALL_AGENT_RUN", "").strip() or f"mcp-{secrets.token_hex(4)}"
@@ -897,12 +897,10 @@ def record_finding(
     Replays are stored in History as normal flows and count against your budget. At most 100 findings
     per token.
 
-    BINDING (all kinds): proof flows must be flows YOU sent yourself (send_request / run_intruder; not
-    browser or human traffic). The primary flow must have the same scheme, host, port and path as
-    ``url``. The flows of one proof must have the same method, the same parameter NAMES (query and body)
-    and the same headers; they may differ only in parameter values, in ONE path segment (``/order/1`` vs
-    ``/order/2``) and in the values of Cookie / Authorization / identity headers. Refusals name the
-    exact difference.
+    BINDING (all kinds): proof flows must be flows YOU sent yourself in this run (send_request /
+    run_intruder; not browser, scanner, authz or human traffic). The primary flow must have the same
+    scheme, host, port and path as ``url``. The flows of one proof must have the same method, parameter
+    NAMES and headers, and differ only as each kind below says. Refusals name the exact difference.
 
     Args:
         title: short name of the bug.
@@ -912,29 +910,41 @@ def record_finding(
         evidence: what you sent, what came back, why that is a vulnerability.
         confidence: "low", "medium" or "high".
         proof: object ``{"kind": ..., ...}``; pick the kind that fits the bug:
-          - ``replay_marker`` (IDOR, data exposure, broken access control, XSS):
-            ``{"kind": "replay_marker", "flow_id": N, "control_flow_id": M, "marker": "<text>"}``.
-            ``flow_id`` is the exploit request, ``control_flow_id`` the same request without the bug
-            (your own object / benign value / no payload). Each is re-sent twice, alternating. The
-            marker (plain text, 6-300 characters; no regex) must be in the response BODY of both
-            exploit replays, in neither control body, and must not occur anywhere in either
-            REQUEST (so an echo of your own input proves nothing). For reflected XSS add
-            ``"reflection": true`` and use a marker with a markup character (``< > " '``): it must come
-            back verbatim, unencoded, and be absent from the control.
+          - ``replay_marker`` (access control / IDOR / data exposure; XSS): ``{"kind": "replay_marker",
+            "flow_id": N, "control_flow_id": M, "marker": "<text>"}`` (marker: plain text, 6-300
+            characters, no regex). Access mode (default): ``control_flow_id`` is the SAME request
+            (method, URL, body byte-identical) sent with another identity (other Cookie /
+            Authorization, or none) that gets the same kind of answer (same status class: a missing
+            id or a login page is no control). Each is re-sent twice, alternating; the marker must be
+            in the response BODY of both exploit replays, in neither control body, and in neither
+            request (raw, URL-decoded, JSON-unescaped, base64). The result shows the mode and what
+            differs; it proves "this identity sees X, that one does not": whose data it is, a human
+            judges. XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
+            is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
+            control is the same request with that one parameter value changed, and the marker must
+            come back verbatim, unencoded, in a text/html response and not in the control.
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
             "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
             first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
             in the request of ``flow_id``. At verification the engine swaps that label for a fresh
-            one, re-sends the flow and needs an interaction for the fresh label.
+            one, re-sends the flow and needs an interaction for the fresh label (the protocol is
+            reported; DNS-only is weaker).
           - ``timing`` (time-based blind injection): ``{"kind": "timing", "flow_id": N,
-            "double_flow_id": D, "baseline_flow_id": M, "min_delay_s": 3}`` (1 to 8). ``flow_id`` asks
-            the server to delay by ``min_delay_s``, ``double_flow_id`` by twice that, ``baseline_flow_id``
-            not at all. Replayed alternately 3 times: payload must be slower than the slowest baseline
-            by 0.8 x delay and the double payload by 1.6 x delay. Timeouts and errors never count.
+            "double_flow_id": D, "baseline_flow_id": M, "min_delay_s": 3}`` (1 to 8). The three flows
+            are the SAME request; only ONE parameter value differs: ``flow_id`` asks for the delay
+            (the value contains the number d, e.g. ``SLEEP(3)``), ``double_flow_id`` for twice that
+            (``SLEEP(6)``), ``baseline_flow_id`` for none. Replayed in rounds, 3 times: payload must
+            be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d. Timeouts and
+            errors never count.
           - ``differential`` (boolean-based injection): ``{"kind": "differential",
-            "original_flow_id": O, "true_flow_id": T, "false_flow_id": F}``. Each is re-sent twice;
-            each side must be stable, ``true`` must answer like ``original`` (same status, length
-            within 2 %) and ``false`` must differ from both (status, length over 5 %, or content).
+            "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
+            are the same request (same path, headers, other parameters); only ONE parameter value
+            differs, with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
+            ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). Each is re-sent twice and must be stable; all
+            answers must have the same status (a status difference is never proof), both trues must
+            match the original (length within 2 %), both falses must match each other and differ from
+            the original (length over 5 %, or different content on a page that does not just echo
+            the value).
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
           follow the agent policy exactly as send_request does: the finding stays a candidate with
           "verification needs approval <id>" until a human approves; the approval shows each request.

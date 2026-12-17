@@ -205,6 +205,13 @@ def classify(headers: dict, cookies: dict) -> tuple[str, str, str]:
     return who, key, label
 
 
+def owner_key(key: str, label: str) -> str:
+    """Who owns what an agent call writes (flows) and what counts against it (finding cap, verification slot):
+    the token; for the SHARED tokens (every run uses the same id) the token plus the run label."""
+    from blackwall import security
+    return f"{key}|{label}" if key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY) else key
+
+
 def _tighter(a: int, b: int) -> int:
     """The stricter of two limits; 0 means unlimited, so tighter(0, x) = x."""
     return max(a, b) if not (a and b) else min(a, b)

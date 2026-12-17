@@ -609,3 +609,14 @@ def test_report_fences_agent_text_so_it_cannot_inject_markdown(tmp_path):
                      "## Candidate findings (unverified)") or h.startswith("### ` ") for h in heads), heads
     for ln in outside:                                         # agent text outside a fence is inside an inline code span
         assert "![x]" not in ln and "<script" not in ln and "<img" not in ln and "[click](" not in ln.replace("[link](", ""), ln
+
+
+def test_report_shows_the_proof_mode_and_what_the_control_changed(tmp_path):
+    f = _engine_finding(proof_result={"passed": True, "reason": "ok", "replay_flow_ids": [1], "mode": "access",
+                                      "diff": "identity header(s) differ: Cookie"})
+    out = str(tmp_path)
+    ha._report(os.path.join(out, "report.md"), "https://app.example.com/",
+               {"stop_reason": "done", "error": None, "turns": 1, "findings_proven": 1, "findings_candidate": 0,
+                "duration_s": 1.0, "cost_usd": None}, [f], "")
+    rep = open(os.path.join(out, "report.md")).read()
+    assert "Proof mode: ` access ` (control differs: ` identity header(s) differ: Cookie `)" in rep

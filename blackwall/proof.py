@@ -3,27 +3,33 @@
 A finding an agent reports is a *candidate* until this module has reproduced its proof with the engine's own
 re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Four kinds:
 
-``replay_marker``  flow_id, control_flow_id, marker, reflection?   proof request replayed twice, control twice: the
-                                                                    marker (>= 6 chars, plain text) is in both proof
-                                                                    BODIES, in neither control body, and in neither
-                                                                    REQUEST (reflection: true allows XSS-style echo)
+``replay_marker``  flow_id, control_flow_id, marker, reflection?   access mode: the control is the SAME request with
+                                                                    another identity and the same kind of answer;
+                                                                    marker (plain text, >= 6 chars) in both exploit
+                                                                    BODIES, in no control body, in no request.
+                                                                    reflection (xss only): marker is the payload in
+                                                                    the request, control = one parameter changed,
+                                                                    verbatim in a text/html response
 ``oast``           flow_id, oast_id                                 the engine swaps oast_id for a FRESH label of the
                                                                     running OAST session and needs that label back
-``timing``         flow_id, double_flow_id, baseline_flow_id,       alternating 3x; payload >= 0.8 d and double
-                   min_delay_s (1..8)                               >= 1.6 d slower than the slowest baseline; a
-                                                                    timeout / error is never a delay
-``differential``   original_flow_id, true_flow_id, false_flow_id    2x each; each side stable, true ~ original,
-                                                                    false differs from both
+``timing``         flow_id, double_flow_id, baseline_flow_id,       the same request, ONE parameter value changed:
+                   min_delay_s (1..8)                               d / 2d / none (values contain d, 2d); payload
+                                                                    >= 0.8 d and double >= 1.6 d slower than the
+                                                                    slowest baseline; a timeout is never a delay
+``differential``   original_flow_id, true_flow_ids[2],              the same request, ONE parameter value changed to
+                   false_flow_ids[2]                                four different values; same status everywhere;
+                                                                    trues ~ original, falses alike and different
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
-and to each other (same method, same parameter NAMES, at most one path segment and the values of parameters /
-Cookie / Authorization / identity headers differ). Agents may only use flows their own token sent. Everything is
+and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
+token AND run sent with send_request / run_intruder. Everything is
 bounded: a per-request timeout, a fixed number of replays per kind, a total time cap, a concurrency slot. The result is
 ``{passed, reason, replay_flow_ids}`` with a specific reason. Also here: the ``agent_findings`` table.
 """
 from __future__ import annotations
 
 import base64
+import codecs
 import contextlib
 import hashlib
 import json
@@ -32,7 +38,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from blackwall import agentpolicy, db
 
@@ -135,10 +141,15 @@ def get(finding_id: int) -> Optional[dict]:
     return _row(r) if r else None
 
 
-def count_for(token_id: str) -> int:
+def count_for(token_id: str, run_label: Optional[str] = None) -> int:
+    """Findings of a token; for a SHARED token (one id across every run) pass the run label to count that run only."""
+    q, args = "SELECT COUNT(*) FROM agent_findings WHERE token_id = ?", [token_id]
+    if run_label is not None:
+        q += " AND run_label = ?"
+        args.append(run_label)
     conn = _connect()
     try:
-        return int(conn.execute("SELECT COUNT(*) FROM agent_findings WHERE token_id = ?", (token_id,)).fetchone()[0])
+        return int(conn.execute(q, args).fetchone()[0])
     finally:
         conn.close()
 
@@ -238,19 +249,24 @@ def normalize(proof: Any) -> dict:
             raise ProofError(f"proof.min_delay_s must be a number from {MIN_DELAY_S:g} to {MAX_DELAY_S:g}")
         out["min_delay_s"] = float(d)
     else:
-        for k in ("original_flow_id", "true_flow_id", "false_flow_id"):
-            out[k] = _flow_id(proof, k)
-        if len({out["original_flow_id"], out["true_flow_id"], out["false_flow_id"]}) != 3:
-            raise ProofError("proof.original_flow_id, true_flow_id and false_flow_id must be three different flows")
+        out["original_flow_id"] = _flow_id(proof, "original_flow_id")
+        for k in ("true_flow_ids", "false_flow_ids"):
+            v = proof.get(k)
+            if not isinstance(v, list) or len(v) != 2 or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in v):
+                raise ProofError(f"proof.{k} must be a list of exactly two flow ids (two variants with different values)")
+            out[k] = list(v)
+        if len({out["original_flow_id"], *out["true_flow_ids"], *out["false_flow_ids"]}) != 5:
+            raise ProofError("proof.original_flow_id, true_flow_ids and false_flow_ids must be five different flows")
     return out
 
 
-_ID_KEYS = ("flow_id", "control_flow_id", "baseline_flow_id", "double_flow_id", "original_flow_id",
-            "true_flow_id", "false_flow_id")
+_ID_KEYS = ("flow_id", "control_flow_id", "baseline_flow_id", "double_flow_id", "original_flow_id")
 
 
 def proof_flow_ids(proof: dict) -> list[int]:
-    return list(dict.fromkeys(proof[k] for k in _ID_KEYS if proof.get(k)))
+    ids = [proof[k] for k in _ID_KEYS if proof.get(k)]
+    ids += list(proof.get("true_flow_ids") or []) + list(proof.get("false_flow_ids") or [])
+    return list(dict.fromkeys(ids))
 
 
 def primary_flow(proof: dict) -> int:
@@ -266,14 +282,14 @@ def schedule(proof: dict) -> list[int]:
         return [proof["flow_id"]]
     if k == "timing":
         return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3
-    return [proof["original_flow_id"], proof["true_flow_id"], proof["false_flow_id"]] * 2
+    return [proof["original_flow_id"], *proof["true_flow_ids"], *proof["false_flow_ids"]] * 2
 
 
 def cap_for(proof: dict) -> float:
     """Wall-clock cap of one verification. Timing replays are legitimately slow (3 x (d + 2 d + base)), so the cap
     follows the claimed delay; the per-request timeout (2 d + 5) always fits inside it."""
     if proof["kind"] == "timing":
-        return min(100.0, 12 * proof["min_delay_s"] + 15)
+        return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
     return TOTAL_CAP_S
 
 
@@ -403,17 +419,155 @@ def _scrub(text: str) -> str:
     return "".join(c if c.isprintable() else "?" for c in text)[:120]
 
 
-def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None) -> None:
-    """Kind-specific and binding checks against the stored flows. ``owner``: an agent token id (its proof flows
-    must be flows that token sent), None for a human. Raises ProofError."""
+_PROOF_SOURCES = ("repeater", "intruder", "proof")     # flows an agent's own request tools write
+
+
+def _params_of(row) -> dict[str, tuple]:
+    """name -> values of every query / form / JSON-leaf parameter. An opaque body (XML, multipart, ...) is ONE
+    parameter named 'body'."""
+    u = urlsplit(str(row["url"]))
+    out: dict[str, list] = {}
+    for k, v in parse_qsl(u.query, keep_blank_values=True):
+        out.setdefault("query:" + k, []).append(v)
+    headers = _headers_of(row)
+    ctype = next((v for k, v in headers if k.lower() == "content-type"), "")
+    body = row["req_body"] or b""
+    kind, _names = _body_params(ctype, body)
+    text = body.decode("utf-8", "replace")
+    if kind == "form":
+        for k, v in parse_qsl(text, keep_blank_values=True):
+            out.setdefault("body:" + k, []).append(v)
+    elif kind == "json":
+        for k, v in _json_leaves(json.loads(text)):
+            out.setdefault("body:" + k, []).append(v)
+    elif kind != "none":
+        out["body"] = [hashlib.sha256(body).hexdigest()[:12] + f" ({len(body)} bytes)"]
+    return {k: tuple(v) for k, v in out.items()}
+
+
+def _json_leaves(v: Any, prefix: str = "") -> list[tuple[str, str]]:
+    if isinstance(v, dict):
+        return [x for k, e in v.items() for x in _json_leaves(e, f"{prefix}{k}.")]
+    if isinstance(v, list):
+        return [x for e in v for x in _json_leaves(e, f"{prefix}[].")]
+    return [(prefix.rstrip("."), json.dumps(v))]
+
+
+def _all_headers(row) -> list[tuple[str, str]]:
+    return sorted((k.lower(), re.sub(r";\s*boundary=[^;]+", "", v) if k.lower() == "content-type" else v)
+                  for k, v in _headers_of(row) if k.lower() not in _DERIVED_HEADERS)
+
+
+def one_param_variant(a, b) -> tuple[Optional[tuple[str, str, str]], str]:
+    """(changed, reason): ``b`` is ``a`` with exactly ONE parameter value changed (same method, URL path, all
+    headers identical, same parameter names) -> ((name, value in a, value in b), ""); else (None, reason)."""
+    sa, sb = _shape(a), _shape(b)
+    if (sa["method"], sa["scheme"], sa["host"], sa["port"]) != (sb["method"], sb["scheme"], sb["host"], sb["port"]):
+        return None, "method / scheme / host / port differ"
+    if sa["segments"] != sb["segments"]:
+        return None, "the paths differ (this proof needs the SAME path)"
+    if _all_headers(a) != _all_headers(b):
+        return None, "headers differ (this proof needs identical headers, identity headers included)"
+    pa, pb = _params_of(a), _params_of(b)
+    if pa.keys() != pb.keys():
+        return None, "the parameter names differ"
+    changed = [k for k in pa if pa[k] != pb[k]]
+    if len(changed) != 1:
+        return None, (f"{len(changed)} parameters differ ({', '.join(changed) or 'none'}): exactly ONE parameter "
+                      f"value may change")
+    k = changed[0]
+    return (k, " ".join(pa[k]), " ".join(pb[k])), ""
+
+
+def identity_only_variant(a, b) -> tuple[Optional[str], str]:
+    """(description, reason): ``b`` is the same request as ``a`` (method, URL, body byte-identical, same other
+    headers) and differs only in Cookie / Authorization / identity headers."""
+    if str(a["method"]).upper() != str(b["method"]).upper() or str(a["url"]) != str(b["url"]) \
+            or (a["req_body"] or b"") != (b["req_body"] or b""):
+        return None, "method, URL and body must be byte-identical (only the identity may differ)"
+    ha, hb = _headers_of(a), _headers_of(b)
+    rest = lambda h: sorted((k.lower(), v) for k, v in h if k.lower() not in IDENTITY_HEADERS  # noqa: E731
+                            and k.lower() not in _DERIVED_HEADERS)
+    if rest(ha) != rest(hb):
+        return None, "headers other than Cookie / Authorization / identity headers differ"
+    ia = {k.lower(): v for k, v in ha if k.lower() in IDENTITY_HEADERS}
+    ib = {k.lower(): v for k, v in hb if k.lower() in IDENTITY_HEADERS}
+    names = sorted(k for k in set(ia) | set(ib) if ia.get(k) != ib.get(k))
+    if not names:
+        return None, "the control is the same request as the exploit: it must use another identity (or none)"
+    return "identity header(s) differ: " + ", ".join(n.title() for n in names), ""
+
+
+def describe_diff(proof: dict, rows: dict) -> str:
+    """Short text of how the control differs from the exploit request (for proof_result / the report)."""
+    a, b = rows[proof["flow_id"]], rows[proof["control_flow_id"]]
+    ch, _ = one_param_variant(a, b)
+    if ch:
+        return _scrub(f"parameter {ch[0]}: {ch[1]!r} -> {ch[2]!r}")
+    d, _ = identity_only_variant(a, b)
+    return _scrub(d or "")
+
+
+def _decodings(text: str) -> set[str]:
+    out = {text}
+    cur = text
+    for _ in range(3):                                # URL-decoded once, twice, three times (+ and %20 alike)
+        cur = unquote_plus(cur)
+        out.add(cur)
+    for t in list(out):
+        out.add(unquote(t))
+        try:
+            out.add(codecs.decode(t, "unicode_escape"))      # JSON / JS escapes (<, \x3c)
+        except (UnicodeDecodeError, ValueError):
+            pass
+    return out
+
+
+def _request_variants(r) -> list[str]:
+    """The request text in every encoding that is cheap to check, lower-cased."""
+    body = (r["req_body"] or b"").decode("utf-8", "replace")
+    out: set[str] = set()
+    for part in (str(r["url"]), str(r["req_headers"] or ""), body):
+        out |= _decodings(part)
+    try:
+        out.add("\n".join(v for _, v in _json_leaves(json.loads(body))))
+        out.add("\n".join(json.loads(v) if v.startswith('"') else v for _, v in _json_leaves(json.loads(body))))
+    except (ValueError, TypeError):
+        pass
+    return [x.lower() for x in out]
+
+
+def marker_in_request(r, marker: str) -> bool:
+    m = marker.lower()
+    if any(m in v for v in _request_variants(r)):
+        return True
+    raw = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")])
+    enc = (base64.b64encode(marker.encode()), base64.urlsafe_b64encode(marker.encode()))
+    return any(e.decode().rstrip("=") in raw for e in enc)
+
+
+def _num_in(value: str, x: float) -> bool:
+    """The decimal number ``x`` stands in ``value`` as a number of its own (SLEEP(3), 3, pg_sleep(3.0), not 13 / 3.5)."""
+    t = str(int(x)) if x == int(x) else repr(x)
+    return re.search(r"(?<![\d.])" + re.escape(t) + r"(?:\.0+)?(?![\d]|\.\d)", value) is not None
+
+
+def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None,
+                      vuln_class: str = "") -> None:
+    """Kind-specific and binding checks against the stored flows. ``owner``: an agent token's ownership key (its
+    proof flows must be flows that token / run sent with its own request tools), None for a human. Raises ProofError."""
     ids = proof_flow_ids(proof)
     prim = primary_flow(proof)
     if owner is not None:
         for i in ids:
             o = rows[i]["owner"] if "owner" in rows[i].keys() else None
+            src = str(rows[i]["source"])
+            if o == owner and src not in _PROOF_SOURCES:
+                raise ProofError(f"flow {i} was produced by an automated tool (source {src}), not sent by you with "
+                                 f"send_request / run_intruder: resend it")
             if o != owner:
-                what = ("captured by the human proxy listener" if o is None and rows[i]["source"] == "proxy"
-                        else "not sent by this agent token")
+                what = ("captured by the human proxy listener" if o is None and src == "proxy"
+                        else "not sent by this agent token / run")
                 raise ProofError(f"flow {i} was {what}: a proof may only use flows you sent yourself "
                                  f"(send_request, run_intruder, ...)")
     if url:
@@ -428,32 +582,74 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         for b in ids[n + 1:]:
             if (why := bind_reason(a, rows[a], b, rows[b])):
                 raise ProofError(why)
-    if proof["kind"] == "replay_marker":
-        _check_marker(proof, rows)
-    elif proof["kind"] == "oast":
+    kind = proof["kind"]
+    if kind == "replay_marker":
+        _check_marker(proof, rows, vuln_class)
+    elif kind == "oast":
         r = rows[proof["flow_id"]]
         hay = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")]).lower()
         if proof["oast_id"].lower() not in hay:
             raise ProofError(f"proof.oast_id {proof['oast_id']} does not appear in the request of flow {proof['flow_id']}")
+    elif kind == "timing":
+        base, d = rows[proof["baseline_flow_id"]], proof["min_delay_s"]
+        names = set()
+        for key, mult, what in (("flow_id", 1, "payload"), ("double_flow_id", 2, "double-delay payload")):
+            ch, why = one_param_variant(base, rows[proof[key]])
+            if not ch:
+                raise ProofError(f"the {what} flow {proof[key]} must be the baseline flow {proof['baseline_flow_id']} "
+                                 f"with ONE parameter value changed: {why}")
+            if not _num_in(ch[2], d * mult):
+                raise ProofError(f"the changed value of the {what} ({ch[0]} = {ch[2][:80]!r}) must contain the delay "
+                                 f"{d * mult:g} (e.g. SLEEP({d * mult:g})): the claimed delay has to be what was asked for")
+            names.add(ch[0])
+        if len(names) != 1:
+            raise ProofError("the payload and the double-delay payload must change the same parameter")
+    elif kind == "differential":
+        orig = rows[proof["original_flow_id"]]
+        seen: dict[str, str] = {}
+        names = set()
+        for grp, label in (("true_flow_ids", "true"), ("false_flow_ids", "false")):
+            for i in proof[grp]:
+                ch, why = one_param_variant(orig, rows[i])
+                if not ch:
+                    raise ProofError(f"the {label} flow {i} must be the original flow {proof['original_flow_id']} with "
+                                     f"ONE parameter value changed: {why}")
+                if label == "true" and str(rows[i]["url"]) == str(orig["url"]) and (rows[i]["req_body"] or b"") == (orig["req_body"] or b""):
+                    raise ProofError(f"the true flow {i} is the original request again: it must differ")
+                names.add(ch[0])
+                if ch[2] in seen or ch[2] == ch[1]:
+                    raise ProofError(f"the {label} flow {i} repeats a value ({ch[2][:60]!r}): the four variants need four "
+                                     f"different values")
+                seen[ch[2]] = label
+        if len(names) != 1:
+            raise ProofError("all four variants must change the same single parameter of the original request")
 
 
-def _request_text(r) -> str:
-    """Everything of a request a marker could be hiding in: URL, headers, body, also decoded."""
-    url = str(r["url"])
-    body = (r["req_body"] or b"").decode("utf-8", "replace")
-    head = str(r["req_headers"] or "")
-    return "\n".join([url, unquote_plus(url), head, body, unquote_plus(body)]).lower()
-
-
-def _check_marker(proof: dict, rows: dict) -> None:
-    m = proof["marker"].lower()
+def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
+    fid, cid, marker = proof["flow_id"], proof["control_flow_id"], proof["marker"]
+    a, b = rows[fid], rows[cid]
     if proof["reflection"]:
+        if "xss" not in (vuln_class or "").lower():
+            raise ProofError("proof.reflection is only for XSS findings (vuln_class containing 'xss'): for other "
+                             "classes the marker must be text only the response can contain")
+        if not marker_in_request(a, marker):
+            raise ProofError(f"proof.marker must be the payload that is in the request of flow {fid} (a reflection "
+                             f"is an echo of that input)")
+        if marker_in_request(b, marker):
+            raise ProofError(f"proof.marker appears in the request of control flow {cid}: the control must not send it")
+        ch, why = one_param_variant(a, b)
+        if not ch:
+            raise ProofError(f"the control flow {cid} must be flow {fid} with ONE parameter value changed: {why}")
         return
-    for fid in (proof["flow_id"], proof["control_flow_id"]):
-        if m in _request_text(rows[fid]):
+    for i in (fid, cid):
+        if marker_in_request(rows[i], marker):
             raise ProofError(
-                f"proof.marker appears in the request of flow {fid}: an echo of your own input proves nothing "
-                f"(pick text only the response can contain; for XSS-style reflection use reflection: true)")
+                f"proof.marker appears in the request of flow {i} (raw, URL-decoded, JSON-unescaped or base64): an "
+                f"echo of your own input proves nothing (pick text only the response can contain; for XSS use "
+                f"reflection: true)")
+    desc, why = identity_only_variant(a, b)
+    if not desc:
+        raise ProofError(f"the control flow {cid} must be the same request as flow {fid} with another identity: {why}")
 
 
 # -- cost / approval text: the SAME plan the send_request gate makes ------------------------------------------
@@ -608,27 +804,38 @@ def _ok(reason: str, rp: Replayer, **extra) -> dict:
 
 
 # -- the four proofs -----------------------------------------------------------------
+def _is_html(d: dict) -> bool:
+    return any(str(k).lower() == "content-type" and "text/html" in str(v).lower() for k, v in d.get("resp_headers") or [])
+
+
 def _replay_marker(p: dict, rp: Replayer) -> dict:
     fid, cid, marker = p["flow_id"], p["control_flow_id"], p["marker"]
     refl = p["reflection"]
-    mode = "reflection" if refl else "marker"
+    mode = "reflection" if refl else "access"
+    diff = describe_diff(p, rp.rows)
+    extra = {"mode": mode, "diff": diff}
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
-            return _fail(f"replay {n} of flow {fid} got no response: {err}", rp)
+            return _fail(f"replay {n} of flow {fid} got no response: {err}", rp) | extra
         if marker not in _text(d):
-            return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp)
+            return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra
+        if refl and not _is_html(d):
+            return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
         c = rp.replay(cid)
         if (err := _failed(c)):
-            return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp)
+            return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp) | extra
         if marker in _text(c):
             return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
-                         f"payload", rp)
+                         f"payload", rp) | extra
+        if d["status_code"] // 100 != c["status_code"] // 100:
+            return _fail(f"exploit and control answered {d['status_code']} and {c['status_code']}: a control must be "
+                         f"the same kind of answer (a missing object or a login page proves nothing)", rp) | extra
     if refl:
-        return _ok(f"marker came back verbatim (unencoded) in both replays of flow {fid} and is absent from control "
-                   f"flow {cid}", rp, mode=mode)
-    return _ok(f"marker found in both replays of flow {fid} and absent from both replays of control flow {cid}",
-               rp, mode=mode)
+        return _ok(f"marker came back verbatim (unencoded, text/html) in both replays of flow {fid} and is absent from "
+                   f"control flow {cid} ({diff})", rp, **extra)
+    return _ok(f"marker seen by this identity in both replays of flow {fid} and absent for the control identity of "
+               f"flow {cid} ({diff}); whether that data is the other party's is for a human to judge", rp, **extra)
 
 
 def _oast_hit(fresh: str, since: float) -> Optional[dict]:
@@ -658,7 +865,7 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
         return _fail(f"oast_id {mine} is not a payload label issued by the running OAST session (take the first DNS "
                      f"label of a URL from check_oast)", rp)
     rec = eng._oast_url_record(client, f"proof verification (flow {fid})")
-    st["urls"].append(rec)
+    eng._oast_add_url(rec)
     fresh = str(rec["label"]).lower()
     st.setdefault("hidden", set()).add(fresh)          # the agent cannot read the label off check_oast meanwhile
     try:
@@ -672,8 +879,11 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
         while True:
             hit = _oast_hit(fresh, since)
             if hit:
-                return _ok(f"OAST interaction ({hit.get('protocol', '?')}) for this verification's own fresh label "
-                           f"received after re-sending flow {fid}", rp)
+                proto = str(hit.get("protocol", "?"))
+                dns = " (DNS only: a resolver or WAF may have looked the name up without the target fetching it)" \
+                    if proto.lower() == "dns" else ""
+                return _ok(f"OAST interaction ({proto}) for this verification's own fresh label received after "
+                           f"re-sending flow {fid}{dns}", rp, protocol=proto)
             if st["client"] is not client:
                 return _fail("the OAST session was restarted during the verification", rp)
             if time.monotonic() >= end:
@@ -741,46 +951,56 @@ def _len_close(a: int, b: int, tol: float) -> bool:
     return abs(a - b) <= tol * max(a, b)
 
 
-def _differs(a: list, b: list, same_path: bool) -> Optional[str]:
-    """How two stable sides differ (status, length > 5 %, or body hash when both are hash-stable and the two
-    flows are the same path: another page differing in content proves nothing)."""
-    if a[0][0] != b[0][0]:
-        return f"status {a[0][0]} vs {b[0][0]}"
+def _differs(a: list, b: list, echoed: bool) -> Optional[str]:
+    """How two stable sides differ: body length > 5 %, or the body itself when both sides are byte-stable and the
+    page does not just echo the changed value (an echo differs for ANY value). The status is never a difference."""
     if not _len_close(a[0][1], b[0][1], 0.05):
         return f"length {a[0][1]} vs {b[0][1]}"
-    if same_path and a[0][2] == a[1][2] and b[0][2] == b[1][2] and a[0][2] != b[0][2]:
-        return f"content (same status, length {a[0][1]} vs {b[0][1]}, different body)"
+    if not echoed and a[0][2] == a[1][2] and b[0][2] == b[1][2] and a[0][2] != b[0][2]:
+        return f"content (same length class {a[0][1]} vs {b[0][1]}, different body)"
     return None
 
 
 def _differential(p: dict, rp: Replayer) -> dict:
-    oid, tid, fid = p["original_flow_id"], p["true_flow_id"], p["false_flow_id"]
-    names = (("original", oid), ("true", tid), ("false", fid))
-    sides: dict[str, list] = {n: [] for n, _ in names}
+    oid, tids, fids = p["original_flow_id"], p["true_flow_ids"], p["false_flow_ids"]
+    names = [("original", oid)] + [("true", i) for i in tids] + [("false", i) for i in fids]
+    sides: dict[int, list] = {i: [] for _, i in names}
+    echoed: dict[int, bool] = {}
     for n in (1, 2):
         for side, flow in names:
             d = rp.replay(flow)
             if (err := _failed(d)):
                 return _fail(f"{side} replay {n} of flow {flow} got no response: {err}", rp)
-            sides[side].append(_sig(d))
+            sides[flow].append(_sig(d))
+            if flow != oid:
+                ch, _ = one_param_variant(rp.rows[oid], rp.rows[flow])
+                body = _text(d)
+                echoed[flow] = bool(ch and ch[2] and (ch[2] in body or unquote_plus(ch[2]) in body))
     for side, flow in names:
-        a, b = sides[side]
+        a, b = sides[flow]
         if a[0] != b[0]:
             return _fail(f"{side} side unstable: flow {flow} answered {a[0]} then {b[0]}", rp)
         if not _len_close(a[1], b[1], 0.02):
             return _fail(f"{side} side unstable: flow {flow} body length {a[1]} then {b[1]} (more than 2 % apart)", rp)
-    o, t = sides["original"][0], sides["true"][0]
-    if o[0] != t[0] or not _len_close(o[1], t[1], 0.02):
-        return _fail(f"the true flow {tid} does not match the original flow {oid} (status {t[0]} vs {o[0]}, length "
-                     f"{t[1]} vs {o[1]}): a boolean test needs original ~ true", rp)
-    path = lambda i: urlsplit(str(rp.rows[i]["url"])).path  # noqa: E731
-    d1 = _differs(sides["false"], sides["original"], path(fid) == path(oid))
-    d2 = _differs(sides["false"], sides["true"], path(fid) == path(tid))
-    if d1 and d2:
-        return _ok(f"original and true agree (status {o[0]}, length ~{o[1]}); false (flow {fid}) differs from both: "
-                   f"{d1}", rp)
-    return _fail(f"no difference: the false flow {fid} answers like the original/true flows (status {o[0]}, same "
-                 f"length +-5 %, same content)", rp)
+    codes = {sides[i][0][0] for _, i in names}
+    if len(codes) != 1:
+        return _fail(f"the five answers have different status codes ({', '.join(str(c) for c in sorted(codes))}): a "
+                     f"status difference alone is never proof (an error page is not a false condition)", rp)
+    o = sides[oid]
+    for i in tids:
+        if not _len_close(sides[i][0][1], o[0][1], 0.02):
+            return _fail(f"the true flow {i} does not match the original flow {oid} (length {sides[i][0][1]} vs "
+                         f"{o[0][1]}): a boolean test needs original ~ true", rp)
+    f1, f2 = sides[fids[0]], sides[fids[1]]
+    if not _len_close(f1[0][1], f2[0][1], 0.02):
+        return _fail(f"the two false flows {fids[0]} and {fids[1]} do not answer alike (length {f1[0][1]} vs "
+                     f"{f2[0][1]})", rp)
+    for i in fids:
+        if not _differs(sides[i], o, echoed.get(i, False)):
+            return _fail(f"no difference: the false flow {i} answers like the original flow {oid} (status "
+                         f"{o[0][0]}, same length +-5 %, same content)", rp)
+    return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{o[0][1]}), two false variants alike and "
+               f"different from it: {_differs(sides[fids[0]], o, echoed.get(fids[0], False))}", rp)
 
 
 _RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "differential": _differential}

@@ -186,19 +186,21 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
     if not f.get("proof"):
         return _candidate("no proof given")
     in_scope = _eng()._in_scope
-    owner = f["token_id"] if f["token_id"] != "human" else None      # whose flows the proof may use (humans: any)
+    # whose flows the proof may use: the reporting token (and run, on a shared token); a human verifying: its author's
     if agent:
-        owner = key
+        owner = agentpolicy.owner_key(key, label)
+    else:
+        owner = agentpolicy.owner_key(f["token_id"], f["run_label"]) if f["token_id"] != "human" else None
     try:
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
-        proof.check_proof_flows(p, rows, f["url"], owner)
+        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
         return _candidate(str(exc))
     try:
-        with proof.slot(key):
+        with proof.slot(agentpolicy.owner_key(key, label) if agent else key):
             return _charge_and_run(f, agent, key, label, p, ids, rows, pl)
     except proof.Busy as exc:
         return _candidate(str(exc))
@@ -235,7 +237,8 @@ def api_finding_record(body: dict, request: Request):
                         for e in errs()[:5]) if callable(errs) else "invalid finding"
         raise HTTPException(400, msg)
     agent, key, label = _caller(request)
-    if agent and proof.count_for(key) >= proof.MAX_FINDINGS_PER_TOKEN:
+    shared = agentpolicy.owner_key(key, label) != key
+    if agent and proof.count_for(key, label if shared else None) >= proof.MAX_FINDINGS_PER_TOKEN:
         raise HTTPException(429, f"finding limit reached: at most {proof.MAX_FINDINGS_PER_TOKEN} findings per agent "
                                  f"token (merge duplicates; nothing was recorded)")
     host = proof.host_of(m.url)
@@ -250,7 +253,7 @@ def api_finding_record(body: dict, request: Request):
     rows = _check_ids(ids, host, in_scope)
     if p:
         try:
-            proof.check_proof_flows(p, rows, m.url, key if agent else None)
+            proof.check_proof_flows(p, rows, m.url, agentpolicy.owner_key(key, label) if agent else None, m.vuln_class)
         except proof.ProofError as exc:
             raise HTTPException(400, str(exc))
     f = {**m.model_dump(), "host": host, "proof": p}
