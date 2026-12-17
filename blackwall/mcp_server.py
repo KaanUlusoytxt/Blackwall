@@ -939,8 +939,8 @@ def record_finding(
     A slow proof (timing) that takes more than ~25 s runs on the engine in the background and returns
     ``status: "verifying"`` at once: keep testing and poll ``list_findings`` for the result (``proven``,
     or ``candidate`` with a reason); do not call ``verify_finding`` again meanwhile (it answers "busy").
-    A proof that fails or cannot be made (e.g. only one account exists) does not end the work: keep
-    exploiting the bug and leave it recorded as a candidate with your evidence.
+    A failed proof is not a reason to stop: keep testing the rest and leave
+    the finding recorded as a candidate with your evidence.
     Replays are stored in History as normal flows and count against your budget. At most 100 findings
     per token.
 
@@ -1043,8 +1043,8 @@ def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> di
     be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
     carries ``proof_result.reason`` saying why it is not proven yet; ``proof_result.state == "verifying"``
     means the engine is still replaying the proof in the background (poll again later). Call this before
-    finishing: each candidate should be proven (fix the proof, then ``verify_finding``) or recorded with
-    your evidence, and each one should have been pushed toward its maximum impact.
+    finishing: each candidate should be proven (fix the proof, then ``verify_finding``) or left recorded
+    with your evidence.
     """
     _check_blackwall_running()
     with _client() as c:

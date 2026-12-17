@@ -592,9 +592,18 @@ _REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+\S+[ \t]+HTTP/
 _BODY_START = re.compile(r"\r?\n\r?\n")      # the blank line that ends the headers
 
 
+AGENT_MAX_RANGE = 2000        # most values one numeric payload spec may produce for an agent (MCP caps it too)
+
+
 def _plan_intruder(m) -> tuple[int, list[dict], dict]:
-    from blackwall import tools
+    from blackwall import payloads, tools
     eng = _engine()
+    for spec in (m.payload_specs or []):          # before anything is generated or multiplied
+        try:
+            if isinstance(spec, dict) and spec.get("type") == "numbers" and payloads.count(spec) > AGENT_MAX_RANGE:
+                raise BadArgs(f"a numeric range may have at most {AGENT_MAX_RANGE} values for an agent")
+        except (ValueError, TypeError) as exc:
+            raise BadArgs(str(exc))
     try:
         segments, defaults, rec, cases = eng._intruder_cases(m)
     except (ValueError, TypeError, AttributeError, re.error) as exc:

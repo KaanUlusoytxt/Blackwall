@@ -29,7 +29,7 @@ from blackwall import cdp
 from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
-from blackwall import agentpolicy, netguard
+from blackwall import agentpolicy, netguard, proof
 from blackwall.web import agent_routes
 from blackwall import dommon, domscan, recon, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
@@ -93,6 +93,7 @@ def _startup() -> None:
     db.init_db()
     security.init_token()   # write blackwall_token now, so local clients (MCP) can authenticate
     security.init_agent_token()   # ... and blackwall_agent_token: what the MCP server (an agent) uses
+    proof.fail_stale_verifying()  # a proof "verifying" in a previous process has no thread any more
     conn = db.connect()
     try:
         target.init(conn)

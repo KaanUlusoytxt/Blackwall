@@ -184,8 +184,34 @@ def list_findings(token_id: Optional[str] = None, status: Optional[str] = None, 
 def update_result(finding_id: int, status: str, proof_result: dict) -> None:
     conn = _connect()
     try:
-        conn.execute("UPDATE agent_findings SET status=?, proof_result=?, updated_at=? WHERE id=?",
+        # a human's false_positive is never overwritten (a background verification may finish after it)
+        conn.execute("UPDATE agent_findings SET status=?, proof_result=?, updated_at=? WHERE id=? "
+                     "AND status != 'false_positive'",
                      (status, json.dumps(proof_result), time.time(), finding_id))
+    finally:
+        conn.close()
+
+
+def fail_stale_verifying() -> int:
+    """Engine startup: a ``verifying`` row whose thread died with the previous process becomes a candidate with
+    the reason "interrupted". Returns how many rows changed."""
+    conn = _connect()
+    try:
+        n = 0
+        for r in conn.execute("SELECT id, proof_result FROM agent_findings WHERE status='candidate' "
+                              "AND proof_result LIKE '%\"verifying\"%'").fetchall():
+            try:
+                pr = json.loads(r["proof_result"] or "{}")
+            except ValueError:
+                continue
+            if pr.get("state") != "verifying":
+                continue
+            new = {"passed": False, "reason": "interrupted: the engine stopped while this proof was being verified; "
+                   "call verify_finding again", "replay_flow_ids": [], "attempts": pr.get("attempts", 1)}
+            conn.execute("UPDATE agent_findings SET proof_result=?, updated_at=? WHERE id=?",
+                         (json.dumps(new), time.time(), r["id"]))
+            n += 1
+        return n
     finally:
         conn.close()
 

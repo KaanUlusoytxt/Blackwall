@@ -389,6 +389,111 @@ def test_a_second_verify_while_a_timing_verification_runs_is_informatively_busy(
     assert f["status"] == "proven"
 
 
+def _timing_flows(agent_api, scope):
+    one = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(1)--+")
+    two = _flow(agent_api, scope, "/t?q=1%27+AND+SLEEP(2)--+")
+    zero = _flow(agent_api, scope, "/t?q=1")
+    return one, _timing(one, two, zero)
+
+
+def _wait_slot_free(timeout=20):
+    end = time.monotonic() + timeout
+    while proof._busy_tokens and time.monotonic() < end:
+        time.sleep(0.1)
+    assert not proof._busy_tokens, "the verification slot was never released"
+
+
+def _stored(fid):
+    f = proof.get(fid)
+    return f["status"], f["proof_result"]
+
+
+def test_a_background_result_never_overwrites_a_false_positive(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    one, p = _timing_flows(agent_api, scope)
+    r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
+    assert r["status"] == "verifying"
+    assert agent_api.human.post(f"/api/agent/findings/{r['id']}/status", json={"status": "false_positive"}).status_code == 200
+    _wait_slot_free()
+    assert _stored(r["id"])[0] == "false_positive"
+
+
+def test_a_failing_final_write_is_retried_then_falls_back_to_an_interrupted_candidate(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    real = proof.update_result
+    calls = {"final": 0}
+
+    def flaky(fid, status, res):
+        if res.get("state") != "verifying" and "interrupted" not in str(res.get("reason")):
+            calls["final"] += 1
+            if calls["final"] <= 3:
+                raise sqlite3.OperationalError("database is locked")
+        return real(fid, status, res)
+    monkeypatch.setattr(proof, "update_result", flaky)
+    one, p = _timing_flows(agent_api, scope)
+    r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
+    assert r["status"] == "verifying"
+    _wait_slot_free()
+    status, pr = _stored(r["id"])
+    assert status == "candidate" and "verification interrupted" in pr["reason"] and pr["attempts"] == 1
+    assert calls["final"] == 3
+
+
+def test_a_final_write_that_works_on_the_second_try_is_kept(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    real = proof.update_result
+    calls = {"final": 0}
+
+    def flaky(fid, status, res):
+        if res.get("state") != "verifying":
+            calls["final"] += 1
+            if calls["final"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+        return real(fid, status, res)
+    monkeypatch.setattr(proof, "update_result", flaky)
+    one, p = _timing_flows(agent_api, scope)
+    r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
+    _wait_slot_free()
+    assert _stored(r["id"])[0] == "proven"
+
+
+def test_stale_verifying_rows_become_interrupted_candidates_at_startup(agent_api, scope):
+    f = _finding(scope, [], None, path="/t")
+    fid = proof.insert("tok", "run", {**f, "host": "127.0.0.1", "proof": None}, "candidate",
+                       {"passed": False, "state": "verifying", "reason": "verifying: ...", "attempts": 2})
+    other = proof.insert("tok", "run", {**f, "host": "127.0.0.1", "proof": None}, "candidate",
+                         {"passed": False, "reason": "no proof given"})
+    assert proof.fail_stale_verifying() == 1
+    status, pr = _stored(fid)
+    assert status == "candidate" and "interrupted" in pr["reason"] and pr["attempts"] == 2 and "state" not in pr
+    assert _stored(other)[1]["reason"] == "no proof given"
+
+
+def test_a_background_verification_is_audited_when_it_ends(agent_api, scope, monkeypatch):
+    monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)
+    one, p = _timing_flows(agent_api, scope)
+    r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
+    _wait_slot_free()
+    rows = agent_api.human.get("/api/agent/audit", params={"limit": 50}).json()["audit"]
+    replay = [x for x in rows if x["tool"] == "proof_replay"]
+    assert len(replay) == 1 and replay[0]["requests"] == 9 and r["id"]
+
+
+def test_a_thread_that_cannot_start_frees_the_slot(agent_api, scope, monkeypatch):
+    class Boom:
+        def __init__(self, *a, **kw):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    one, p = _timing_flows(agent_api, scope)
+    from types import SimpleNamespace
+    monkeypatch.setattr(agent_routes, "threading", SimpleNamespace(Thread=Boom, Lock=threading.Lock, Event=threading.Event))
+    with pytest.raises(RuntimeError):
+        _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
+    assert not proof._busy_tokens and proof._engine_slots == 0
+
+
 def test_a_slow_endpoint_is_not_a_time_based_bug(agent_api, scope):
     """/report is slow whatever the parameter says."""
     slow1 = _flow(agent_api, scope, "/report?sleep=1")

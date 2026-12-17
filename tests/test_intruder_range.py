@@ -78,3 +78,34 @@ def test_run_intruder_range_charges_the_agent_budget_like_a_list(engine, wire, m
 def _body_model(body: dict):
     from blackwall.web.app import IntruderStart
     return IntruderStart(**body)
+
+
+def test_sniper_refuses_before_building_when_positions_times_values_is_too_large():
+    from blackwall import tools
+    lst = ["x"] * 6000
+    with pytest.raises(ValueError, match="sniper would produce 12000"):
+        tools.build_cases("sniper", ["a", "b"], [lst], 10_000)
+    assert len(tools.build_cases("sniper", ["a", "b"], [["1", "2"]], 10_000)) == 4
+
+
+def test_the_engine_caps_an_agents_numeric_range_at_2000(engine):  # noqa: F811
+    from blackwall.web.app import IntruderStart
+    req = "GET /id/§x§ HTTP/1.1\nHost: 127.0.0.1\n\n"
+    ok = IntruderStart(request_text=req, host="127.0.0.1", scheme="http", port=80,
+                       payload_specs=[{"type": "numbers", "from": 1, "to": 2000}])
+    assert agentpolicy._plan_intruder(ok)[0] == 2000
+    big = IntruderStart(request_text=req, host="127.0.0.1", scheme="http", port=80,
+                        payload_specs=[{"type": "numbers", "from": 1, "to": 2001}])
+    with pytest.raises(agentpolicy.BadArgs, match="at most 2000"):
+        agentpolicy._plan_intruder(big)
+
+
+def test_no_mcp_tool_description_has_escalation_wording():
+    import asyncio
+    tools_ = asyncio.run(mcp_server.mcp.list_tools())
+    assert tools_
+    for t in tools_:
+        text = f"{t.name} {t.description or ''}".lower()
+        for bad in ("maximum impact", "max impact", "escalat", "extract data", "exploiting the bug", "keep exploiting",
+                    "exploit further"):
+            assert bad not in text, (t.name, bad)

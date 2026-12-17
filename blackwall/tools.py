@@ -502,6 +502,8 @@ def build_cases(
         if not payload_sets or not payload_sets[0]:
             raise ValueError("sniper requires one payload list")
         lst = payload_sets[0]
+        if n * len(lst) > max_cases:       # count BEFORE building: positions x values can be huge
+            raise ValueError(f"sniper would produce {n * len(lst)} requests, limit {max_cases}")
         cases: list[list[str]] = []
         for pos in range(n):
             for p in lst:

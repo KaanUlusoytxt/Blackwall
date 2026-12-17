@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -257,12 +258,25 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                     box["res"] = res
                     done.set()
                     return
-            res = res | {"attempts": prev + (1 if res.get("replay_flow_ids") else 0)}
-            proof.update_result(fid, "proven" if res["passed"] else "candidate", res)   # before the slot frees
+            attempts = prev + (1 if res.get("replay_flow_ids") else 0)
+            res = res | {"attempts": attempts}
+            for i in range(3):                                      # before the slot frees; retried
+                try:
+                    proof.update_result(fid, "proven" if res["passed"] else "candidate", res)
+                    break
+                except Exception:  # noqa: BLE001 - e.g. a locked database
+                    if i == 2:
+                        _write_interrupted(fid, attempts)
+                    else:
+                        time.sleep(0.2 * (i + 1))
         finally:
             release()
 
-    threading.Thread(target=work, name=f"verify-{fid}", daemon=True).start()
+    try:
+        threading.Thread(target=work, name=f"verify-{fid}", daemon=True).start()
+    except BaseException:                                        # the thread never ran: free the slot again
+        release()
+        raise
     done.wait(VERIFY_WAIT_S)
     with lock:
         if box["res"] is not None:
@@ -275,6 +289,18 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                           "it again until then.")}
         proof.update_result(fid, "candidate", res | {"attempts": prev + 1})
         return res
+
+
+def _write_interrupted(fid: int, attempts: int) -> None:
+    """Last resort when the final result cannot be stored: never leave the row "verifying"."""
+    res = _candidate("verification interrupted: the result could not be stored; call verify_finding again") | {
+        "attempts": attempts}
+    for i in range(3):
+        try:
+            proof.update_result(fid, "candidate", res)
+            return
+        except Exception:  # noqa: BLE001
+            time.sleep(0.2 * (i + 1))
 
 
 def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict) -> dict:
