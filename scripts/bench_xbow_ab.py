@@ -457,11 +457,13 @@ class Runner:
 
     def start_engine(self, jobdir: Path) -> tuple[str, str]:
         self.check_ports()
-        db = jobdir / "blackwall.db"
+        data = jobdir / "data"                    # engine data dir; the hunt run dir must lie outside it
+        data.mkdir(parents=True, exist_ok=True)
+        db = data / "blackwall.db"
         env = self.child_env()
         p = self.spawn([self.python, "-m", "blackwall.cli", "serve", "--db", str(db)], self.a.repo,
                        jobdir / "engine.log", env)
-        token_file = jobdir / "blackwall_token"
+        token_file = data / "blackwall_token"
         end = time.monotonic() + 90
         while time.monotonic() < end and not token_file.is_file():
             if p.poll() is not None:
