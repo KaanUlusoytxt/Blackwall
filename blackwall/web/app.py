@@ -165,6 +165,7 @@ async def _guard(request: Request, call_next):
         # Agent calls (agent token / run header) go through budget, approval and audit, and every
         # connection they cause is refused when it would reach an internal address (netguard).
         netguard.agent_ctx.set(True)
+        db.flow_owner.set(key)          # every flow this call writes belongs to the token (proof ownership)
         resp = await agentpolicy.handle(request, call_next, key, label)
     else:
         resp = await call_next(request)
@@ -3259,7 +3260,10 @@ OAST_STATE: dict[str, Any] = {
     "urls": [],
     "error": None,
     "started_at": None,
+    "next_index": 0,           # interaction numbering survives trimming the list
+    "hidden": set(),          # labels of proof payloads under verification: not shown to an agent until it is done
 }
+MAX_OAST_INTERACTIONS = 2000
 
 
 class OastStart(BaseModel):
@@ -3319,13 +3323,16 @@ async def _oast_loop() -> None:
             raws = await asyncio.to_thread(client.poll)
             for raw in raws:
                 n = normalize(raw)
-                n["index"] = len(OAST_STATE["interactions"])
+                n["index"] = OAST_STATE["next_index"]
+                OAST_STATE["next_index"] += 1
                 n["received_at"] = time.time()
                 token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""))
                 n["token"] = token
                 n["note"] = note
                 n["matched"] = matched
                 OAST_STATE["interactions"].append(n)
+            if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
+                del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
             OAST_STATE["error"] = None
         except (oast.InteractshError, collaborator.CollaboratorError) as exc:
             OAST_STATE["error"] = str(exc)
@@ -3345,8 +3352,18 @@ async def _oast_stop_current() -> None:
     OAST_STATE["task"] = None
 
 
+def _oast_hidden_for_caller() -> set:
+    """Labels an agent must not see yet (the fresh payload label of a proof being verified)."""
+    return set(OAST_STATE.get("hidden") or ()) if netguard.agent_ctx.get() else set()
+
+
+def _oast_is_hidden(hidden: set, *texts: str) -> bool:
+    return bool(hidden) and any(h in str(t or "").lower() for h in hidden for t in texts)
+
+
 def _oast_status() -> dict:
     client = OAST_STATE["client"]
+    hidden = _oast_hidden_for_caller()
     summary = [
         {
             "index": i["index"],
@@ -3361,10 +3378,12 @@ def _oast_status() -> dict:
             "received_at": i["received_at"],
         }
         for i in OAST_STATE["interactions"]
+        if not _oast_is_hidden(hidden, i.get("full_id"), i.get("unique_id"))
     ]
     urls = [
         {"url": u["url"], "note": u["note"], "hits": u["hits"]}
         for u in OAST_STATE["urls"]
+        if not _oast_is_hidden(hidden, u["label"])
     ]
     return {
         "active": client is not None,
@@ -3384,7 +3403,7 @@ async def api_oast_start(cfg: OastStart):
     await _oast_stop_current()
     backend = cfg.backend if cfg.backend in ("interactsh", "collaborator") else "interactsh"
     OAST_STATE.update(
-        client=None, interactions=[], urls=[], error=None,
+        client=None, interactions=[], urls=[], error=None, next_index=0,
         server=cfg.server, backend=backend, interval=max(2.0, cfg.interval),
     )
     if backend == "collaborator":
@@ -3447,10 +3466,11 @@ def api_oast_status():
 
 @app.get("/api/oast/interaction/{index}")
 def api_oast_interaction(index: int):
-    items = OAST_STATE["interactions"]
-    if index < 0 or index >= len(items):
-        raise HTTPException(404, "Etkileşim bulunamadı")
-    return items[index]
+    hidden = _oast_hidden_for_caller()
+    for it in OAST_STATE["interactions"]:
+        if it.get("index") == index and not _oast_is_hidden(hidden, it.get("full_id"), it.get("unique_id")):
+            return it
+    raise HTTPException(404, "Etkileşim bulunamadı")
 
 
 # ---------------------------------------------------------------------------

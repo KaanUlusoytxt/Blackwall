@@ -182,31 +182,44 @@ def _check_ids(ids: list[int], host: str, in_scope):
 
 def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
     """Run the finding's proof; returns the proof_result. Never raises for an expected failure: the finding
-    stays a candidate with the reason (no proof, bad parameters, budget, approval, a failing proof)."""
+    stays a candidate with the reason (no proof, bad parameters, budget, approval, busy, a failing proof)."""
     if not f.get("proof"):
         return _candidate("no proof given")
     in_scope = _eng()._in_scope
+    owner = f["token_id"] if f["token_id"] != "human" else None      # whose flows the proof may use (humans: any)
+    if agent:
+        owner = key
     try:
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
-        proof.check_proof_flows(p, rows)
+        proof.check_proof_flows(p, rows, f["url"], owner)
+        pl = proof.plan(p, rows)
     except proof.ProofError as exc:
         return _candidate(str(exc))
-    cost = proof.planned_requests(p)
-    approval_id = None
+    try:
+        with proof.slot(key):
+            return _charge_and_run(f, agent, key, label, p, ids, rows, pl)
+    except proof.Busy as exc:
+        return _candidate(str(exc))
+
+
+def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict) -> dict:
+    cost, approval_id = pl["cost"], None
     if agent:
-        decision, reason, approval_id = agentpolicy.charge_verification(
-            key, label, f["id"], p, ids, cost, proof.unsafe_flows(rows, ids))
+        decision, reason, approval_id = agentpolicy.charge_verification(key, label, f["id"], p, ids, cost, pl["facts"])
         if decision == "pending":
             return _candidate(f"verification needs approval {approval_id}")
         if decision != "allowed":
             return _candidate(reason or f"verification refused ({decision})")
-    res = proof.run(p, rows)
-    sent = res.pop("requests_sent", 0)
-    if agent:
-        agentpolicy.refund(key, cost - sent)           # charged for what was actually sent
-        agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res["passed"]), sent, approval_id)
+    sent, res = 0, None
+    try:
+        res = proof.run(p, rows, costs=pl["costs"])
+        sent = res.pop("requests_sent", 0)
+    finally:
+        if agent:                                      # whatever happened: pay for what was sent, give the rest back
+            agentpolicy.refund(key, cost - sent)
+            agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["passed"]), sent, approval_id)
     return res
 
 
@@ -222,6 +235,9 @@ def api_finding_record(body: dict, request: Request):
                         for e in errs()[:5]) if callable(errs) else "invalid finding"
         raise HTTPException(400, msg)
     agent, key, label = _caller(request)
+    if agent and proof.count_for(key) >= proof.MAX_FINDINGS_PER_TOKEN:
+        raise HTTPException(429, f"finding limit reached: at most {proof.MAX_FINDINGS_PER_TOKEN} findings per agent "
+                                 f"token (merge duplicates; nothing was recorded)")
     host = proof.host_of(m.url)
     in_scope = _eng()._in_scope
     p = None
@@ -234,7 +250,7 @@ def api_finding_record(body: dict, request: Request):
     rows = _check_ids(ids, host, in_scope)
     if p:
         try:
-            proof.check_proof_flows(p, rows)
+            proof.check_proof_flows(p, rows, m.url, key if agent else None)
         except proof.ProofError as exc:
             raise HTTPException(400, str(exc))
     f = {**m.model_dump(), "host": host, "proof": p}
@@ -247,11 +263,20 @@ def api_finding_record(body: dict, request: Request):
 
 @router.get("/api/agent/findings")
 def api_findings(request: Request, run: Optional[str] = None, status: Optional[str] = None):
-    """An agent sees only its own token's findings (``run`` is ignored); a human may filter by token id."""
+    """An agent sees only its own token's findings; a human may filter by token id. An agent on a SHARED token
+    (the main / human-as-agent key, whose findings of earlier runs pile up under one id) passes ``run`` (its
+    run id) to see only that run's findings; a minted token is already one run. Reading findings sends nothing:
+    it is exempt from the run's budget and duration limits."""
     if status and status not in ("proven", "candidate", "false_positive"):
         raise HTTPException(400, "status must be proven, candidate or false_positive")
     agent, key, _label = _caller(request)
-    return {"findings": proof.list_findings(key if agent else run, status)}
+    if not agent:
+        return {"findings": proof.list_findings(run, status)}
+    labels = None
+    if run and key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY):
+        rid = agentpolicy.clean_run_id(run)
+        labels = [f"main:{rid}", f"human-token:{rid}"]
+    return {"findings": proof.list_findings(key, status, run_labels=labels)}
 
 
 def _own(finding_id: int, agent: bool, key: str) -> dict:

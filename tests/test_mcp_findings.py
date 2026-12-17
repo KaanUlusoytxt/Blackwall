@@ -46,7 +46,7 @@ FINDING = {"title": "IDOR", "vuln_class": "idor", "url": "https://app.test/order
 
 
 def test_record_finding_posts_the_contract_body(engine):
-    proof = {"kind": "replay_marker", "flow_id": 3, "marker": "bob", "control_flow_id": 4}
+    proof = {"kind": "replay_marker", "flow_id": 3, "marker": "bob-order", "control_flow_id": 4}
     out = m.record_finding(**FINDING, proof=proof, impact="read orders", reproduction="GET it")
     assert out["status"] == "proven" and out["proof_result"]["replay_flow_ids"] == [5, 6]
     method, path, _, body = engine.calls[-1]
@@ -88,6 +88,8 @@ def test_list_findings_passes_status_and_slims_the_rows(engine):
     assert row["proof_result"]["reason"] == "no proof given" and "evidence" not in row and "token_id" not in row
     m.list_findings()
     assert engine.calls[-1][2] == {}
+    m.list_findings(status="proven", run="hunt-ab12")
+    assert engine.calls[-1][2] == {"status": "proven", "run": "hunt-ab12"}
 
 
 def test_verify_finding_posts_to_the_id(engine):
@@ -98,5 +100,8 @@ def test_verify_finding_posts_to_the_id(engine):
 
 def test_docstrings_explain_the_proof_kinds():
     doc = m.record_finding.__doc__
-    for k in ("replay_marker", "oast", "timing", "differential", "control_flow_id", "candidate", "verify_finding"):
+    for k in ("replay_marker", "oast", "timing", "differential", "control_flow_id", "candidate", "verify_finding",
+              "double_flow_id", "original_flow_id", "reflection", "BINDING", "A HUMAN must have started the OAST"):
         assert k in doc
+    assert "regex" in doc and "no regex" in doc and "start an OAST session first" not in doc
+    assert "cannot start" in m.check_oast.__doc__ and "first DNS label" in m.check_oast.__doc__

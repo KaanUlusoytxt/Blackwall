@@ -736,19 +736,23 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
 
 # -- proof verification (blackwall/proof.py) -------------------------------------------
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
-                        unsafe_ids: list[int]) -> tuple[str, Optional[str], Optional[str]]:
+                        facts: list[dict]) -> tuple[str, Optional[str], Optional[str]]:
     """Charge the replays of a proof to the token's budget and apply the approval policy when a replayed
-    flow is state-changing. Returns (decision, reason, approval id): decision 'allowed' (``cost`` charged),
-    'pending' (needs approval), 'denied' or 'blocked-budget'. The same ``_decide`` as every other call, so the
-    budget, the pending-approval table and the audit see one rule. An audit row is written for a refusal."""
-    detail = []
-    if unsafe_ids:
-        detail = [f"STATE-CHANGING REPLAYS: flows {', '.join(str(i) for i in unsafe_ids)} are re-sent "
-                  f"({proof.get('kind')}; {cost} request(s) in all)"]
-    d = {"cost": cost, "categories": ["unsafe_method"] if unsafe_ids else [], "job": False, "detail": detail,
+    request is state-changing / non-standard. ``facts``: one ``_fact`` per request the verification will send,
+    from ``_plan_send_request`` (the send_request gate's own plan), so the cost, the unsafe decision and the
+    approval text (method + full target + framing of every request) come from the same rule as a direct call.
+    Returns (decision, reason, approval id): decision 'allowed' (``cost`` charged), 'pending' (needs approval),
+    'denied' or 'blocked-budget'. The same ``_decide`` as every other call, so the budget, the pending-approval
+    table and the audit see one rule. An audit row is written for a refusal."""
+    lines, summ = _render(facts)
+    unsafe = summ["unsafe_requests"]
+    detail = [f"verify_finding {finding_id}: the engine will send these {len(facts)} request(s) "
+              f"({proof.get('kind')} proof, {cost} counted against the budget):"] + lines
+    d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
-                     "requests": cost, "unsafe_flows": unsafe_ids[:10]}}
-    fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/verify", b"", {"proof": proof, "flows": flow_ids})
+                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"]}}
+    fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/verify", b"",
+                     {"proof": proof, "flows": flow_ids, "plan": lines})
     run = get_run(key, label)
     decision, refusal, reason, approval_id = _decide(run, "verify_finding", d, fp)
     if decision != "allowed":
@@ -962,7 +966,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
     with _lock:
         # 1. wall clock: a finished run can only look at its status
         elapsed = time.time() - run.started
-        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status",) \
+        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings") \
                 and not tool.endswith("_cancel"):
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_duration_s={bud['max_duration_s']} (run {run.id} is "

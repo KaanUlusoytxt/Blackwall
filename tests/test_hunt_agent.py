@@ -95,6 +95,7 @@ def test_options_enforce_allowlist(env):
     bw = o.mcp_servers["blackwall"]
     assert bw["args"] == ["-m", "blackwall.mcp_server"]
     assert bw["env"]["BLACKWALL_ALLOWED_HOSTS"] == "app.example.com" and bw["env"]["BLACKWALL_URL"]   # M6: one host
+    assert bw["env"]["BLACKWALL_AGENT_RUN"] == ha.HUNT_RUN                      # the run the end-of-run fetch asks for
     assert o.max_budget_usd is None or o.max_budget_usd == getattr(a, "max_usd", None)
     assert o.max_turns == 5 and o.hooks and "PreToolUse" in o.hooks
 
@@ -226,8 +227,8 @@ def test_end_of_run_writes_findings_report_and_result_counts(env):
     assert [f["status"] for f in load(a, "findings.json")] == ["candidate", "proven"]
     rep = open(os.path.join(a.out, "report.md")).read()
     assert rep.index("## Proven findings") < rep.index("Proven one") < rep.index("## Candidate findings (unverified)") < rep.index("Cand one")
-    assert "Proof: replay_marker (replay flow ids: 11, 12, 13)" in rep
-    assert "Why not proven: marker missing in replay 2" in rep and "(unverified)" in rep
+    assert "Proof: ` replay_marker ` (replay flow ids: ` 11, 12, 13 `)" in rep
+    assert "Why not proven: ` marker missing in replay 2 `" in rep and "(unverified)" in rep
     assert "could not be fetched" not in rep
 
 
@@ -272,8 +273,9 @@ def test_fetch_engine_findings_uses_url_and_token_file(env):
 
         def do_GET(self):
             seen["path"], seen["token"] = self.path, self.headers.get("X-Blackwall-Token")
-            body = json.dumps({"findings": [_engine_finding()]}).encode() if self.path == "/api/agent/findings" else b"{}"
-            self.send_response(200 if self.path == "/api/agent/findings" else 404)
+            ok = self.path.split("?")[0] == "/api/agent/findings"
+            body = json.dumps({"findings": [_engine_finding()]}).encode() if ok else b"{}"
+            self.send_response(200 if ok else 404)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -283,7 +285,7 @@ def test_fetch_engine_findings_uses_url_and_token_file(env):
         url = f"http://127.0.0.1:{srv.server_address[1]}"
         items = REAL_FETCH({"BLACKWALL_URL": url, "BLACKWALL_TOKEN_FILE": str(env / "tok")})
         assert items[0]["title"] == "IDOR on orders"
-        assert seen == {"path": "/api/agent/findings", "token": TOKEN}
+        assert seen == {"path": f"/api/agent/findings?run={ha.HUNT_RUN}", "token": TOKEN}      # this run's findings only
         with pytest.raises(ha.HuntAgentError, match="404"):
             REAL_FETCH({"BLACKWALL_URL": url + "/nope", "BLACKWALL_TOKEN_FILE": str(env / "tok")})
     finally:
@@ -581,3 +583,29 @@ def test_transcript_keeps_flag_in_html_and_prose_but_hides_header_tokens():
 
 def test_prompt_asks_for_depth():
     assert "DEPTH" in ha.SYSTEM_PROMPT and "get_agent_status" in ha.SYSTEM_PROMPT
+
+
+def test_report_fences_agent_text_so_it_cannot_inject_markdown(tmp_path):
+    evil = "```\n# FAKE HEADING\n```\n![x](http://evil.test/p.png) [click](javascript:alert(1)) <script>x</script>"
+    f = _engine_finding(title="# Owned [link](http://evil.test)\nsecond line", evidence=evil, impact="````" + evil,
+                        reproduction="<img src=x onerror=alert(1)>",
+                        proof_result={"passed": True, "reason": "ok `` ` ``", "replay_flow_ids": [1]})
+    out = str(tmp_path)
+    ha._report(os.path.join(out, "report.md"), "https://app.example.com/",
+               {"stop_reason": "done", "error": None, "turns": 1, "findings_proven": 1, "findings_candidate": 0,
+                "duration_s": 1.0, "cost_usd": None}, [f], "summary ``` # not a heading")
+    rep = open(os.path.join(out, "report.md")).read().splitlines()
+    outside, inside, fence = [], False, ""
+    for ln in rep:
+        if not inside and ln.startswith("```"):
+            inside, fence = True, ln.rstrip("text")
+        elif inside and ln == fence:
+            inside = False
+        elif not inside:
+            outside.append(ln)
+    assert not inside                                          # every fence is closed
+    heads = [ln for ln in outside if ln.startswith("#")]
+    assert all(h in ("# Hunt report: https://app.example.com/", "## Agent summary (agent text)", "## Proven findings",
+                     "## Candidate findings (unverified)") or h.startswith("### ` ") for h in heads), heads
+    for ln in outside:                                         # agent text outside a fence is inside an inline code span
+        assert "![x]" not in ln and "<script" not in ln and "<img" not in ln and "[click](" not in ln.replace("[link](", ""), ln

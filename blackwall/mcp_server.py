@@ -844,7 +844,11 @@ def check_oast() -> dict:
 
     Use it after SSRF / blind injection / DNS exfil tests to check whether the target
     made a DNS/HTTP request to Blackwall's OAST subdomain.
-    (You must have started the OAST session from the Blackwall UI.)
+    You cannot start an OAST session: a human starts it from the Blackwall UI (OAST tab). ``subdomains``
+    lists the payload URLs it issued; the first DNS label of one of them (33 characters, e.g.
+    ``abcd...xyz`` in ``abcd...xyz.oast.pro``) is what an ``oast`` proof takes as ``oast_id``. Without a
+    running session there is no way to prove out-of-band bugs: use another proof kind or leave the finding a
+    candidate.
     """
     _check_blackwall_running()
     with _client() as c:
@@ -887,10 +891,18 @@ def record_finding(
     A finding is only a CANDIDATE until the engine (code, not you) has reproduced its proof; only
     proven findings count. Returns ``{"id", "status": "proven"|"candidate", "proof_result":
     {"passed", "reason", "replay_flow_ids"}}``. Without a proof the finding stays a candidate
-    ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. start the
-    OAST session, wait for an approval) and call ``verify_finding(id)`` to re-run it; if the proof
-    itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
-    Replays are stored in History as normal flows and count against your budget.
+    ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. wait for
+    an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
+    proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
+    Replays are stored in History as normal flows and count against your budget. At most 100 findings
+    per token.
+
+    BINDING (all kinds): proof flows must be flows YOU sent yourself (send_request / run_intruder; not
+    browser or human traffic). The primary flow must have the same scheme, host, port and path as
+    ``url``. The flows of one proof must have the same method, the same parameter NAMES (query and body)
+    and the same headers; they may differ only in parameter values, in ONE path segment (``/order/1`` vs
+    ``/order/2``) and in the values of Cookie / Authorization / identity headers. Refusals name the
+    exact difference.
 
     Args:
         title: short name of the bug.
@@ -900,25 +912,32 @@ def record_finding(
         evidence: what you sent, what came back, why that is a vulnerability.
         confidence: "low", "medium" or "high".
         proof: object ``{"kind": ..., ...}``; pick the kind that fits the bug:
-          - ``replay_marker`` (IDOR, data exposure, broken access control, reflected/stored content):
-            ``{"kind": "replay_marker", "flow_id": N, "marker": "<text only the leaked data holds>",
-            "regex": false, "control_flow_id": M}``. The exact request of ``flow_id`` is re-sent twice
-            and the marker must be in both responses. ``control_flow_id`` (strongly advised) is a flow
-            made with YOUR OWN identity/session against the same resource; its replay must NOT contain
-            the marker, which shows the marker is the other user's data and not public content.
+          - ``replay_marker`` (IDOR, data exposure, broken access control, XSS):
+            ``{"kind": "replay_marker", "flow_id": N, "control_flow_id": M, "marker": "<text>"}``.
+            ``flow_id`` is the exploit request, ``control_flow_id`` the same request without the bug
+            (your own object / benign value / no payload). Each is re-sent twice, alternating. The
+            marker (plain text, 6-300 characters; no regex) must be in the response BODY of both
+            exploit replays, in neither control body, and must not occur anywhere in either
+            REQUEST (so an echo of your own input proves nothing). For reflected XSS add
+            ``"reflection": true`` and use a marker with a markup character (``< > " '``): it must come
+            back verbatim, unencoded, and be absent from the control.
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
-            "oast_id": "<the interaction id/subdomain inside your payload>"}``. The flow is re-sent and
-            the running OAST session must record an interaction containing ``oast_id``. Start an OAST
-            session first and use its subdomain in the payload.
+            "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
+            first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
+            in the request of ``flow_id``. At verification the engine swaps that label for a fresh
+            one, re-sends the flow and needs an interaction for the fresh label.
           - ``timing`` (time-based blind injection): ``{"kind": "timing", "flow_id": N,
-            "baseline_flow_id": M, "min_delay_s": 5}``. ``flow_id`` carries the delaying payload,
-            ``baseline_flow_id`` the same request without it; each is re-sent 3 times alternately and
-            the payload must be slower by about ``min_delay_s``.
-          - ``differential`` (boolean-based injection): ``{"kind": "differential", "true_flow_id": N,
-            "false_flow_id": M}``. Each side is re-sent twice, must be stable, and the two must differ
-            (status, length or body).
-          The flows must be on the allowed host. State-changing methods follow the agent policy: the
-          finding stays a candidate with "verification needs approval <id>" until a human approves.
+            "double_flow_id": D, "baseline_flow_id": M, "min_delay_s": 3}`` (1 to 8). ``flow_id`` asks
+            the server to delay by ``min_delay_s``, ``double_flow_id`` by twice that, ``baseline_flow_id``
+            not at all. Replayed alternately 3 times: payload must be slower than the slowest baseline
+            by 0.8 x delay and the double payload by 1.6 x delay. Timeouts and errors never count.
+          - ``differential`` (boolean-based injection): ``{"kind": "differential",
+            "original_flow_id": O, "true_flow_id": T, "false_flow_id": F}``. Each is re-sent twice;
+            each side must be stable, ``true`` must answer like ``original`` (same status, length
+            within 2 %) and ``false`` must differ from both (status, length over 5 %, or content).
+          State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
+          follow the agent policy exactly as send_request does: the finding stays a candidate with
+          "verification needs approval <id>" until a human approves; the approval shows each request.
         impact: what an attacker gains.
         reproduction: short steps to reproduce.
     """
@@ -938,17 +957,20 @@ def record_finding(
 
 
 @mcp.tool()
-def list_findings(status: Optional[str] = None) -> dict:
+def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> dict:
     """List the findings you recorded in this run, with their status and proof result.
 
-    ``status`` filters: "proven", "candidate" or "false_positive" (default: all). Every candidate
+    ``status`` filters: "proven", "candidate" or "false_positive" (default: all). ``run``: your run id
+    (``BLACKWALL_AGENT_RUN``); only needed on a shared token, whose older runs' findings would otherwise
+    be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
     carries ``proof_result.reason`` saying why it is not proven yet. Call this before finishing: each
     candidate should be proven (fix the proof, then ``verify_finding``) or you should be able to
     explain why it cannot be.
     """
     _check_blackwall_running()
     with _client() as c:
-        r = c.get("/api/agent/findings", params={"status": status} if status else None)
+        params = {k: v for k, v in (("status", status), ("run", run)) if v}
+        r = c.get("/api/agent/findings", params=params or None)
     _raise_for(r)
     d = r.json()
     items = d.get("findings", []) if isinstance(d, dict) else []

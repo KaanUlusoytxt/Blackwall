@@ -29,6 +29,7 @@ import dataclasses
 import json
 import os
 import re
+import secrets
 import signal
 import sys
 import time
@@ -110,12 +111,19 @@ METHOD
 PROOF
 - A finding is only a candidate until Blackwall's engine reproduces its proof by replaying your flows.
   Only proven findings count. Pick the proof kind that fits the bug and pass it as record_finding's
-  `proof`:
-  replay_marker  access control / IDOR / data exposure: a marker only the leaked data contains, plus a
-                 control flow made with your OWN identity that must not contain it.
-  oast           SSRF / blind injection: the interaction id inside your payload (start an OAST session).
-  timing         time-based injection: the payload flow, a baseline flow without it, the delay.
-  differential   boolean-based injection: a true flow and a false flow that answer differently.
+  `proof`; the tool's description has the exact parameters:
+  replay_marker  data exposure / access control / reflection: the exploit flow, a CONTROL flow (the same
+                 request without the bug: your own object, a benign value) and a plain-text marker only the
+                 exploit's response body holds. The marker must not appear in either request. XSS-style
+                 echo: set reflection and use markup characters in the marker.
+  oast           SSRF / blind injection: only when a human has started the OAST session. Use a payload
+                 label from check_oast; the engine substitutes a fresh one when it replays.
+  timing         time-based injection: the payload flow, a flow asking twice the delay, a baseline flow
+                 without it, and the delay (1-8 s). Timeouts never count.
+  differential   boolean-based injection: the original flow, a true flow and a false flow.
+- Proof flows must be requests YOU sent with the Blackwall request tools. They must be the finding's own
+  request (same host, port and path as the finding URL) and differ from each other only in parameter
+  values, one path segment, or Cookie / Authorization values.
 - record_finding returns the status and, if the proof failed, the reason. Read it, fix the cause, and
   call verify_finding (or record the finding again with a corrected proof). list_findings shows where
   every finding stands.
@@ -317,6 +325,9 @@ def _atomic_write(path: str, text: str) -> None:
 
 
 FINDING_STATUSES = ("proven", "candidate", "false_positive")
+# This process's run id: the MCP server sends it as the run header, the end-of-run fetch asks for it, so the
+# findings of other runs on a shared token never leak into this run's report.
+HUNT_RUN = "hunt-" + secrets.token_hex(4)
 ENGINE_TIMEOUT = 15.0
 
 
@@ -326,10 +337,11 @@ def fetch_engine_findings(env: dict | None = None) -> list[dict]:
     env = os.environ if env is None else env
     base = (env.get("BLACKWALL_URL") or "http://127.0.0.1:8000").rstrip("/")
     token = _read_secret_file(env.get("BLACKWALL_TOKEN_FILE"))
+    run = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
     try:
         with httpx.Client(base_url=base, timeout=ENGINE_TIMEOUT, cookies={"lang": "en"},
                           headers={"X-Blackwall-Token": token}) as c:
-            r = c.get("/api/agent/findings")
+            r = c.get("/api/agent/findings", params={"run": run} if run else None)
     except httpx.HTTPError as exc:
         raise HuntAgentError(f"engine unreachable at {base}: {type(exc).__name__}") from exc
     if not r.is_success:
@@ -471,6 +483,7 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
                                    "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE") if env.get(k)}
     # ONE target: the MCP server only talks to this exact host (the engine's scope is enforced on top of it)
     mcp_env["BLACKWALL_ALLOWED_HOSTS"] = _host(args.target)
+    mcp_env["BLACKWALL_AGENT_RUN"] = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mcp_env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_root, env.get("PYTHONPATH", "")) if p)
     return sdk.ClaudeAgentOptions(
@@ -578,34 +591,50 @@ def _stop_reason(state: RunState, interrupted: bool) -> str:
     return "error"
 
 
+def _inline(text: Any, limit: int = 300) -> str:
+    """Agent text as an inline code span: no Markdown / HTML in it is interpreted by a renderer."""
+    t = " ".join("".join(c if c.isprintable() else " " for c in str(text if text is not None else "")).split())[:limit]
+    fence = "`" * (max([len(m) for m in re.findall(r"`+", t)] + [0]) + 1)
+    return f"{fence} {t} {fence}" if t else "-"
+
+
+def _fenced(text: Any) -> list[str]:
+    """Agent text as a fenced code block whose fence is longer than any backtick run inside it."""
+    t = str(text if text is not None else "").replace("\r\n", "\n")
+    t = "".join(c for c in t if c in "\n\t" or c.isprintable())
+    fence = "`" * max(3, max([len(m) for m in re.findall(r"`+", t)] + [0]) + 1)
+    return [fence + "text", t, fence, ""]
+
+
 def _proof_line(f: dict) -> str:
     kind = ((f.get("proof") or {}).get("kind")) or "none"
     pr = f.get("proof_result") or {}
     replay = pr.get("replay_flow_ids") if isinstance(pr.get("replay_flow_ids"), list) else []
-    line = f"- Proof: {kind}"
+    line = f"- Proof: {_inline(kind, 40)}"
     if replay:
-        line += f" (replay flow ids: {', '.join(str(i) for i in replay)})"
+        line += f" (replay flow ids: {_inline(', '.join(str(i) for i in replay), 200)})"
     return line
 
 
 def _finding_lines(f: dict, proven: bool) -> list[str]:
     pr = f.get("proof_result") or {}
     lines = [
-        f"### {f['id']}. {f['title']}", "",
-        f"- Class: {f['vuln_class']}", f"- URL: {f['url']}",
-        f"- Confidence: {f['confidence']}", f"- Status: {f['status']}" + ("" if proven else " (unverified)"),
+        f"### {_inline(str(f['id']) + '. ' + str(f['title']))}", "",
+        f"- Class: {_inline(f['vuln_class'], 100)}", f"- URL: {_inline(f['url'], 500)}",
+        f"- Confidence: {_inline(f['confidence'], 20)}", f"- Status: {_inline(f['status'], 20)}" + ("" if proven else " (unverified)"),
         _proof_line(f),
     ]
     if proven:
         if pr.get("reason"):
-            lines.append(f"- Proof result: {pr['reason']}")
+            lines.append(f"- Proof result: {_inline(pr['reason'], 400)}")
     else:
-        lines.append(f"- Why not proven: {pr.get('reason') or 'no proof result'}")
-    lines += [f"- Flow ids: {', '.join(str(i) for i in f['flow_ids'])}", "", "**Evidence**", "", f["evidence"], ""]
+        lines.append(f"- Why not proven: {_inline(pr.get('reason') or 'no proof result', 400)}")
+    lines += [f"- Flow ids: {_inline(', '.join(str(i) for i in f['flow_ids']), 200)}", "", "**Evidence** (agent text)", ""]
+    lines += _fenced(f["evidence"])
     if f.get("impact"):
-        lines += ["**Impact**", "", f["impact"], ""]
+        lines += ["**Impact** (agent text)", ""] + _fenced(f["impact"])
     if f.get("reproduction"):
-        lines += ["**Reproduction**", "", f["reproduction"], ""]
+        lines += ["**Reproduction** (agent text)", ""] + _fenced(f["reproduction"])
     return lines
 
 
@@ -630,7 +659,7 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
         lines += [f"> **Warning:** the findings could not be fetched from the engine ({engine_error}); "
                   "the lists below may be incomplete.", ""]
     if summary:
-        lines += ["## Agent summary", "", summary, ""]
+        lines += ["## Agent summary (agent text)", ""] + _fenced(summary)
     lines += ["## Proven findings", ""]
     if not proven:
         lines += ["None proven.", ""]
