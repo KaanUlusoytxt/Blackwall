@@ -945,6 +945,21 @@ def record_finding(
             match the original (length within 2 %), both falses must match each other and differ from
             the original (length over 5 %, or different content on a page that does not just echo
             the value).
+          - ``state_change`` (mass assignment, privilege change, taking over another user's object,
+            then reading the consequence): ``{"kind": "state_change", "action_flow_id": X,
+            "control_action_flow_id": C, "check_flow_id": R, "marker": "<text>", "reset_flow_id": S?}``.
+            ``X`` is the exploit request; ``C`` the same action without the exploit: same method, path,
+            headers and identity, differing in exactly ONE parameter (a value changed, or the one extra
+            parameter left out: mass assignment). ``R`` is a separate read (GET/HEAD, no body, same
+            identity as the actions). ``S`` (optional) restores the state before the proof. The engine
+            runs reset -> read -> control -> read -> exploit -> read -> read: the marker (6+ characters)
+            must be absent from the first two reads and present in the last two; every read answers 2xx.
+            The marker must be a CONSEQUENCE shown on the read, not an echo: it may not appear (raw,
+            URL-decoded, JSON-unescaped, base64) in any of the requests, nor in the control action's
+            answer (if it is in the exploit's answer that is allowed and reported). Not idempotent: if the
+            first read already shows the marker and there is no reset flow, the finding stays a
+            candidate ("state already changed"). Every state_change replay changes state on the target, so
+            it ALWAYS follows the unsafe_methods policy (allow/ask/deny), whatever the HTTP method.
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
           follow the agent policy exactly as send_request does: the finding stays a candidate with
           "verification needs approval <id>" until a human approves; the approval shows each request.

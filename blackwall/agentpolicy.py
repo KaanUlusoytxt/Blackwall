@@ -755,6 +755,12 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     unsafe = summ["unsafe_requests"]
     detail = [f"verify_finding {finding_id}: the engine will send these {len(facts)} request(s) "
               f"({proof.get('kind')} proof, {cost} counted against the budget):"] + lines
+    if proof.get("kind") == "state_change":
+        # one entry per state-changing request, in the order they are sent (exploit and control hit the same URL
+        # with different bodies: both are listed, never folded)
+        changes = [f"{f['method']} {f['connect']}{(str(f['line']).split() + ['', ''])[1]} \u00d71"
+                   for f in facts if f["unsafe"]]
+        detail.insert(0, "this proof will change state on the target: " + ", ".join(changes))
     d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"]}}

@@ -1,7 +1,7 @@
 """Proven findings: the ENGINE re-runs the proof an agent claims for a finding (docs/plans/proof.md).
 
 A finding an agent reports is a *candidate* until this module has reproduced its proof with the engine's own
-re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Four kinds:
+re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Five kinds:
 
 ``replay_marker``  flow_id, control_flow_id, marker, reflection?   access mode: the control is the SAME request with
                                                                     another identity and the same kind of answer;
@@ -19,6 +19,11 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
 ``differential``   original_flow_id, true_flow_ids[2],              the same request, ONE parameter value changed to
                    false_flow_ids[2]                                four different values; same status everywhere;
                                                                     trues ~ original, falses alike and different
+``state_change``   action_flow_id, control_action_flow_id,          reset? -> read -> control action -> read ->
+                   check_flow_id, marker, reset_flow_id?            exploit action -> read -> read: the marker (a
+                                                                    CONSEQUENCE, in no request) shows up only after
+                                                                    the exploit, on a separate read of the same
+                                                                    identity; the control differs in ONE parameter
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
 and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
@@ -42,7 +47,7 @@ from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from blackwall import agentpolicy, db
 
-KINDS = ("replay_marker", "oast", "timing", "differential")
+KINDS = ("replay_marker", "oast", "timing", "differential", "state_change")
 TOTAL_CAP_S = 60.0          # all replays of one verification (timing: see cap_for)
 REQUEST_TIMEOUT_S = 15.0    # one replay (timing: 2 d + 5)
 OAST_WAIT_S = 20.0
@@ -248,6 +253,18 @@ def normalize(proof: Any) -> dict:
         if isinstance(d, bool) or not isinstance(d, (int, float)) or not MIN_DELAY_S <= d <= MAX_DELAY_S:
             raise ProofError(f"proof.min_delay_s must be a number from {MIN_DELAY_S:g} to {MAX_DELAY_S:g}")
         out["min_delay_s"] = float(d)
+    elif kind == "state_change":
+        for k in ("action_flow_id", "control_action_flow_id", "check_flow_id"):
+            out[k] = _flow_id(proof, k)
+        out["reset_flow_id"] = _flow_id(proof, "reset_flow_id", required=False)
+        given = [out[k] for k in _STATE_KEYS if out.get(k)]
+        if len(set(given)) != len(given):
+            raise ProofError("proof.action_flow_id, control_action_flow_id, check_flow_id and reset_flow_id must be "
+                             "different flows")
+        marker = proof.get("marker")
+        if not isinstance(marker, str) or not MIN_MARKER <= len(marker) <= MAX_MARKER:
+            raise ProofError(f"proof.marker must be a string of {MIN_MARKER} to {MAX_MARKER} characters")
+        out["marker"] = marker
     else:
         out["original_flow_id"] = _flow_id(proof, "original_flow_id")
         for k in ("true_flow_ids", "false_flow_ids"):
@@ -260,7 +277,8 @@ def normalize(proof: Any) -> dict:
     return out
 
 
-_ID_KEYS = ("flow_id", "control_flow_id", "baseline_flow_id", "double_flow_id", "original_flow_id")
+_STATE_KEYS = ("action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id")
+_ID_KEYS = ("flow_id", "control_flow_id", "baseline_flow_id", "double_flow_id", "original_flow_id") + _STATE_KEYS
 
 
 def proof_flow_ids(proof: dict) -> list[int]:
@@ -270,6 +288,8 @@ def proof_flow_ids(proof: dict) -> list[int]:
 
 
 def primary_flow(proof: dict) -> int:
+    if proof["kind"] == "state_change":
+        return proof["action_flow_id"]                  # the exploit request is the finding's own request
     return proof["original_flow_id"] if proof["kind"] == "differential" else proof["flow_id"]
 
 
@@ -280,6 +300,10 @@ def schedule(proof: dict) -> list[int]:
         return [proof["flow_id"], proof["control_flow_id"]] * 2
     if k == "oast":
         return [proof["flow_id"]]
+    if k == "state_change":
+        chk = proof["check_flow_id"]
+        return ([proof["reset_flow_id"]] if proof.get("reset_flow_id") else []) + [
+            chk, proof["control_action_flow_id"], chk, proof["action_flow_id"], chk, chk]
     if k == "timing":
         return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3
     return [proof["original_flow_id"], *proof["true_flow_ids"], *proof["false_flow_ids"]] * 2
@@ -578,13 +602,16 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         if got != (scheme, host, port, path):
             raise ProofError(f"flow {prim} is {got[0]}://{got[1]}:{got[2]}{got[3]}, the finding is "
                              f"{scheme}://{host}:{port}{path}: the proof must replay the finding's own request")
-    for n, a in enumerate(ids):
-        for b in ids[n + 1:]:
-            if (why := bind_reason(a, rows[a], b, rows[b])):
-                raise ProofError(why)
     kind = proof["kind"]
+    if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
+        for n, a in enumerate(ids):
+            for b in ids[n + 1:]:
+                if (why := bind_reason(a, rows[a], b, rows[b])):
+                    raise ProofError(why)
     if kind == "replay_marker":
         _check_marker(proof, rows, vuln_class)
+    elif kind == "state_change":
+        _check_state(proof, rows)
     elif kind == "oast":
         r = rows[proof["flow_id"]]
         hay = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")]).lower()
@@ -652,6 +679,89 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
         raise ProofError(f"the control flow {cid} must be the same request as flow {fid} with another identity: {why}")
 
 
+# -- state_change: binding ---------------------------------------------------------------------------------------
+# The session identity of a request. CSRF tokens are not part of it (they rotate per page and a read has none).
+SESSION_HEADERS = IDENTITY_HEADERS - {"x-csrf-token", "x-xsrf-token"}
+
+
+def _session_identity(row) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in _headers_of(row):
+        n = k.lower()
+        if n in SESSION_HEADERS:
+            out[n] = frozenset(x.strip() for x in v.split(";") if x.strip()) if n == "cookie" else v
+    return out
+
+
+def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[str]]], str]:
+    """(change, reason): ``b`` (the control action) is ``a`` (the exploit action) with exactly ONE parameter value
+    changed, or exactly ONE parameter added / removed (mass assignment: the extra parameter is absent in the
+    control). Same method, scheme, host, port, the SAME path and ALL headers identical (identity headers
+    included). -> ((name, value in a or None when absent, value in b or None when absent), "")."""
+    sa, sb = _shape(a), _shape(b)
+    if (sa["method"], sa["scheme"], sa["host"], sa["port"]) != (sb["method"], sb["scheme"], sb["host"], sb["port"]):
+        return None, "method / scheme / host / port differ"
+    if sa["segments"] != sb["segments"]:
+        return None, "the paths differ (this proof needs the SAME path)"
+    if _all_headers(a) != _all_headers(b):
+        return None, "headers differ (this proof needs identical headers, identity headers included)"
+    pa, pb = _params_of(a), _params_of(b)
+    diff = sorted({k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)})
+    if len(diff) != 1:
+        return None, (f"{len(diff)} parameters differ ({', '.join(diff) or 'none'}): exactly ONE parameter may change "
+                      f"(a value, or the one parameter that is added / removed)")
+    k = diff[0]
+    return (k, " ".join(pa[k]) if k in pa else None, " ".join(pb[k]) if k in pb else None), ""
+
+
+def describe_state_diff(a, b) -> str:
+    ch, _ = state_param_diff(a, b)
+    if not ch:
+        return ""
+    name, va, vb = ch
+    if vb is None:
+        return _scrub(f"parameter {name}: only in the exploit action ({va!r}), absent in the control")
+    if va is None:
+        return _scrub(f"parameter {name}: only in the control, absent in the exploit action")
+    return _scrub(f"parameter {name}: {va!r} (exploit) vs {vb!r} (control)")
+
+
+def _check_state(proof: dict, rows: dict) -> None:
+    aid, cid, kid, rid = (proof.get(k) for k in _STATE_KEYS)
+    marker = proof["marker"]
+    a, c, k = rows[aid], rows[cid], rows[kid]
+    for i in (aid, cid):
+        ctype = next((v for h, v in _headers_of(rows[i]) if h.lower() == "content-type"), "")
+        if _body_params(ctype, rows[i]["req_body"] or b"")[0] in ("multipart", "raw"):
+            raise ProofError(f"flow {i} has an opaque body (multipart / XML / text): state_change compares named "
+                             f"parameters, and an opaque body is one value that could differ in anything")
+    ch, why = state_param_diff(a, c)
+    if not ch:
+        raise ProofError(f"the control action flow {cid} must be the exploit action flow {aid} with exactly ONE "
+                         f"parameter changed, added or removed: {why}")
+    # The read is a plain read: GET / HEAD, no body, not one of the actions again, SAME identity as the actions
+    # (otherwise "act as A, read as B" mixes identities: B may see a marker that A's action never caused).
+    # A different identity for the read is refused, not allowed: no case needs it that a same-identity read
+    # cannot show, and every exception is a way to read someone else's data and call it a consequence.
+    if str(k["method"]).upper() not in ("GET", "HEAD"):
+        raise ProofError(f"the check flow {kid} is a {k['method']}: the read that shows the consequence must be a "
+                         f"GET or HEAD (a safe read)")
+    if k["req_body"]:
+        raise ProofError(f"the check flow {kid} has a request body: it must be a plain read")
+    for i in (aid, cid):
+        if str(rows[i]["method"]).upper() == str(k["method"]).upper() and str(rows[i]["url"]) == str(k["url"]):
+            raise ProofError(f"the check flow {kid} is the same request as action flow {i}: it must be a separate read")
+    if _session_identity(k) != _session_identity(a):
+        raise ProofError(f"the check flow {kid} uses another identity than the action flows (Cookie / Authorization / "
+                         f"identity headers must be the same): the consequence must be read by the identity that "
+                         f"acted")
+    for i in [x for x in (aid, cid, kid, rid) if x]:
+        if marker_in_request(rows[i], marker):
+            raise ProofError(
+                f"proof.marker appears in the request of flow {i} (raw, URL-decoded, JSON-unescaped or base64): the "
+                f"marker must be a consequence only a read can show, not an echo of what was sent")
+
+
 # -- cost / approval text: the SAME plan the send_request gate makes ------------------------------------------
 def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str, str]] = None):
     """The RepeaterRequest that re-sends a stored flow (never the global cookie jar). ``swap`` (old, new) replaces a
@@ -681,6 +791,17 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
         except agentpolicy.BadArgs as exc:
             raise ProofError(f"flow {fid} cannot be replayed: {exc}")
         per[fid] = (c, facts[0])
+    if proof["kind"] == "state_change":
+        # Replays that change state are unsafe whatever their HTTP method: they follow unsafe_methods (allow / ask /
+        # deny) through the same decision as DELETE / PUT / PATCH. The read must really be a read.
+        chk = proof["check_flow_id"]
+        if per[chk][1]["unsafe"]:
+            raise ProofError(f"the check flow {chk} is not a plain read ({'; '.join(per[chk][1]['why']) or 'unsafe method'})")
+        for fid in (proof["action_flow_id"], proof["control_action_flow_id"], proof.get("reset_flow_id")):
+            if fid:
+                c, f = per[fid]
+                per[fid] = (c, dict(f, unsafe=True, why=tuple(dict.fromkeys(
+                    (*f["why"], "state_change proof: this replay changes state on the target")))))
     sched = schedule(proof)
     return {"cost": sum(per[f][0] for f in sched), "facts": [per[f][1] for f in sched],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
@@ -1003,7 +1124,80 @@ def _differential(p: dict, rp: Replayer) -> dict:
                f"different from it: {_differs(sides[fids[0]], o, echoed.get(fids[0], False))}", rp)
 
 
-_RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "differential": _differential}
+def _state_change(p: dict, rp: Replayer) -> dict:
+    aid, cid, kid, rid = (p.get(k) for k in _STATE_KEYS)
+    marker = p["marker"]
+    extra: dict[str, Any] = {"mode": "state_change", "diff": describe_state_diff(rp.rows[aid], rp.rows[cid]),
+                             "reset": bool(rid), "check_statuses": [], "marker_in_exploit_response": False}
+
+    def act(flow: int, what: str):
+        d = rp.replay(flow)                              # never retried: an action is sent once
+        if (err := _failed(d)):
+            return None, _fail(f"the {what} action (flow {flow}) got no response: {err}", rp) | extra
+        return d, None
+
+    def read(n: int):
+        d = rp.replay(kid)
+        if (err := _failed(d)):
+            return None, _fail(f"check {n} (flow {kid}) got no response: {err}", rp) | extra
+        extra["check_statuses"].append(d["status_code"])
+        if d["status_code"] // 100 != 2:
+            return None, _fail(f"check {n} answered {d['status_code']}: the consequence must be shown by a successful "
+                               f"read (and every read must answer the same kind of answer: 2xx)", rp) | extra
+        return d, None
+
+    if rid:
+        _d, bad = act(rid, "reset")
+        if bad:
+            return bad
+    d1, bad = read(1)
+    if bad:
+        return bad
+    if marker in _text(d1):
+        if rid:
+            return _fail(f"the marker is already in the page after the reset flow {rid}: the reset did not restore "
+                         f"the state", rp) | extra
+        return _fail("state already changed; give a reset_flow_id or record fresh flows (the marker is already in "
+                     "the check before any action: an earlier run changed the state, or the page always shows it)",
+                     rp) | extra
+    ctl, bad = act(cid, "control")
+    if bad:
+        return bad
+    extra["action_statuses"] = {"control": ctl["status_code"]}
+    # The control's own answer must not hold the marker either: then the action path itself prints it, with or
+    # without the exploit parameter.
+    if marker in _text(ctl):
+        return _fail(f"the marker is in the response of the control action (flow {cid}): it does not depend on "
+                     f"the exploit parameter", rp) | extra
+    d2, bad = read(2)
+    if bad:
+        return bad
+    if marker in _text(d2):
+        return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
+                     f"({extra['diff']})", rp) | extra
+    exp, bad = act(aid, "exploit")
+    if bad:
+        return bad
+    extra["action_statuses"]["exploit"] = exp["status_code"]
+    # Allowed, but recorded: the marker is not in any request (checked before), so it is not an echo of the input;
+    # an exploit that answers with the new state (a profile JSON with the admin flag) is normal. The proof stands
+    # on the separate reads below, and the human sees the flag.
+    extra["marker_in_exploit_response"] = marker in _text(exp)
+    for n in (3, 4):
+        d, bad = read(n)
+        if bad:
+            return bad
+        if marker not in _text(d):
+            return _fail(f"marker not found in check {n} (flow {kid}) after the exploit action (flow {aid})"
+                         + ("" if n == 3 else ": the change is not stable (it showed in check 3 only)"), rp) | extra
+    note = " (the exploit action's own answer also holds the marker)" if extra["marker_in_exploit_response"] else ""
+    return _ok(f"marker absent before and after the control action, present in two reads after the exploit action "
+               f"({extra['diff']}); checks answered {extra['check_statuses']}{note}; whether this change should have "
+               f"been possible is for a human to judge", rp, **extra)
+
+
+_RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "differential": _differential,
+        "state_change": _state_change}
 
 
 def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None,

@@ -123,6 +123,19 @@ PROOF
                  d is 1-8 s. Timeouts never count.
   differential   boolean-based injection: the original request, two true variants and two false variants
                  (one parameter value changed, four different values, same answer status throughout).
+  state_change   a request that changes state (mass assignment, privilege change, taking over another user's
+                 object): the exploit action, the SAME action without the exploit (a control that differs in
+                 exactly ONE parameter: a changed value, or the extra parameter left out), and a separate read
+                 (GET, same identity) whose page shows a consequence marker that is in no request. The
+                 marker is what the change causes, never text you sent. A reset flow (optional) restores the
+                 state before the engine replays; without it the proof can run once on fresh state only.
+- Access proofs (replay_marker, access mode): the control identity must be a SECOND LOGGED-IN user, not a
+  logged-out request: a logged-out control gets a login redirect or 401, which the engine refuses as "not
+  the same kind of answer". If the app allows registration or has known / default credentials, create or
+  take a second account; if only one identity exists, say so in the finding.
+- Bugs where a request changes state (mass assignment, privilege change, taking over another user's object):
+  use state_change, with a control action that differs only in the exploit parameter and a separate read
+  that shows the consequence. Do not set a value to the marker and read it back.
 - Proof flows must be requests YOU sent with the Blackwall request tools. They must be the finding's own
   request (same host, port and path as the finding URL). A replay proves only that one identity or input
   gets a response the other does not; judge whose data it is yourself.
@@ -219,6 +232,8 @@ FINISH_CHECK = (
     "pushed to its full demonstrated impact (other users' / admin / secret data; the strongest effect the "
     "app allows; did the app say what it expected and did you adapt)? (3) Is every hypothesis tested or set "
     "aside with a reason? (4) Is every candidate proven (list_findings), or is it explained why it cannot be? "
+    "(an access proof needs a SECOND logged-in user as the control, not a logged-out one; a request that changes "
+    "state needs a state_change proof: control action + separate read) "
     "If anything is open and budget is left, continue testing. If all is done, call "
     "finish again with your summary.")
 

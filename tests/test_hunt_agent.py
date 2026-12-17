@@ -301,6 +301,13 @@ def test_prompt_has_proof_and_chaining_and_finish_check():
     assert "Is every candidate proven" in ha.FINISH_CHECK
 
 
+def test_prompt_has_the_state_change_and_second_user_rules_and_finish_check_agrees():
+    p = ha.SYSTEM_PROMPT
+    assert "state_change" in p and "mass assignment" in p and "differs only in the exploit parameter" in p
+    assert "SECOND LOGGED-IN user" in p and "logged-out" in p and "say so in the finding" in p
+    assert "SECOND logged-in user" in ha.FINISH_CHECK and "state_change" in ha.FINISH_CHECK
+
+
 def test_transcript_redaction(env):
     a = args_for(env)
     msgs = [AssistantMessage(content=[

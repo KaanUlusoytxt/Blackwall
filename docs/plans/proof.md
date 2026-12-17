@@ -10,8 +10,10 @@ Only proven findings count as findings (reports, hunt summary, benchmarks). Cand
 | `oast` | `flow_id`, `oast_id` (a full payload label of the running OAST session: first DNS label of a URL from `check_oast`) | the engine issues a FRESH label from the session, swaps it for `oast_id` in url / headers / body of the replayed request (fails if `oast_id` is nowhere in it) and only an interaction whose full id equals the fresh label (or ends with `.<label>`) that arrived after the replay counts; `proof_result.protocol` says dns / http / ... (DNS-only is flagged). While the verification runs the fresh label is hidden from the agent: `/api/oast/status` and its History (`/api/flows`, `/api/flows/{id}`). A human must have started the OAST session: an agent cannot |
 | `timing` | `flow_id` (payload asking delay d), `double_flow_id` (asking 2 d), `baseline_flow_id`, `min_delay_s` d (1 to 8) | the three flows are the same request (same path, identical headers) with exactly ONE parameter value changed: the payload's value contains the number d (`SLEEP(3)`), the double's contains 2 d (`SLEEP(6)`), same parameter. Baseline / payload / double replayed 3x in rounds. Any timeout or error is a failure, never a delay. min(payload) - max(baseline) >= 0.8 d and min(double) - max(baseline) >= 1.6 d; each baseline must be below d. Per-request timeout 2 d + 5; total cap 12 d + 21 s (117 s at d = 8; the MCP client waits 150 s) |
 | `differential` | `original_flow_id`, `true_flow_ids` [a, b], `false_flow_ids` [c, d] | all five flows are the same request (same path, identical headers) and differ only in ONE parameter value (four different values; the trues differ from the original byte-wise). Each re-sent 2x and stable (same status, length within 2 %). All answers have the SAME status (a status difference alone is never proof: a validation error is not a false condition). Both trues ~ original (length within 2 %), both falses alike (within 2 %) and different from the original (length > 5 %, or a different body when both are byte-stable AND the page does not just echo the changed value) |
+| `state_change` | `action_flow_id` (exploit), `control_action_flow_id`, `check_flow_id`, `marker` (6-300 chars), `reset_flow_id` (optional) | sequence: reset (if given) -> read -> control action -> read -> exploit action -> read -> read. Proven when the marker is absent from reads 1 and 2 and present in reads 3 and 4 (bodies only), and every read answered 2xx (so the same status class). The control is the exploit action with ONE parameter changed, added or removed (mass assignment: the extra parameter is absent in the control): same method, path and ALL headers (identity included), named parameters only (a multipart / XML / text body is refused). The read is GET/HEAD, no body, not an action again, on the finding's host, with the SAME session identity (Cookie / Authorization / identity headers; CSRF tokens excepted) as the actions: another identity is refused, not allowed (it would mix "act as A, read as B"). The marker must be a CONSEQUENCE: it may not appear (raw, URL-decoded up to 3x, JSON-unescaped, base64) in the check, either action or the reset request, nor in the control action's answer. In the exploit action's answer it is allowed (the marker is in no request, so it is not an echo of the input; an exploit that answers with the new state is normal) and reported as `marker_in_exploit_response`. Not idempotent: when read 1 already shows the marker the finding is a candidate "state already changed; give a reset_flow_id or record fresh flows" (with a reset: "the reset did not restore the state"). No retries: an action is sent once. `proof_result`: `mode: state_change`, `diff` (the one parameter), `check_statuses`, `action_statuses`, `reset`, `marker_in_exploit_response` |
 
 ### Binding (every kind)
+(`state_change` has its own binding, see its row: a read is not a variant of a POST, so the generic same-method / same-parameter-names check among all its flows does not apply; the control binds to the exploit action, the read to their identity.)
 - The primary flow (`flow_id`, `original_flow_id`) has the same scheme, host, **port** and path as the finding URL.
 - All flows of one proof have the same method, the same query / body parameter NAMES (form, JSON key paths, multipart
   names; any other body is one opaque value) and the same headers; Cookie / Authorization / identity header values
@@ -27,7 +29,9 @@ Only proven findings count as findings (reports, hunt summary, benchmarks). Cand
 - Replays are exactly the stored requests (never the global cookie jar).
 
 ### What a proof does and does not show
-A replay proves only "this identity (or input) gets X, the control does not". Whose data it is, whether that identity
+A replay proves only "this identity (or input) gets X, the control does not" (`state_change`: "after this request the
+read shows X, after the control request it does not"; whether the read page and the marker are related to the claimed bug
+is for a human, and a GET read that itself counts or changes state is a known blind spot). Whose data it is, whether that identity
 should have seen it, and whether a copied cookie was legitimately the agent's own is NOT decided by the engine: the human
 reading the report judges that. `proof_result` and `report.md` show the mode and what differs between exploit and control
 (`parameter q: 'a' -> 'b'`, `identity header(s) differ: Cookie`).
@@ -36,6 +40,12 @@ reading the report judges that. `proof_result` and `report.md` show the mode and
 - Cost, the "unsafe" decision and the approval text of the replays come from the function the `send_request` gate uses
   (`agentpolicy._plan_send_request`): DELETE/PUT/PATCH, Transfer-Encoding, verbatim (byte for byte) and method-override
   flows are unsafe and cost what the gate would charge. The approval lists method + full target of every request.
+- `state_change` replays change state on the target, so reset, control and exploit actions are ALWAYS unsafe (whatever
+  the method, even a GET) and go through the policy's unsafe path (`unsafe_methods` allow / ask / deny, same decision
+  function); the approval text starts "this proof will change state on the target: <method URL> x1, ..." for each of
+  them. The read must be a plain read: a read the plan marks unsafe (method override, Transfer-Encoding, verbatim) is
+  refused. Cost: the sum of the plan (reset + 4 reads + 2 actions = 7; 6 without a reset); the usual refund on an
+  exception.
 - At most 1 verification at a time per token (per token + run on the shared tokens) and 4 engine-wide: otherwise the
   finding stays a candidate with "verification busy, retry". At most 100 findings per agent token (per token + run on
   the shared tokens; HTTP 429 after). The OAST payload URL list keeps the last 200 entries.
