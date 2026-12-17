@@ -7,13 +7,13 @@ the policy, minting tokens and reading the audit log are therefore impossible fo
 from __future__ import annotations
 
 import json
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, security
+from blackwall import agentpolicy, config, proof, security
 
 router = APIRouter()
 
@@ -132,3 +132,157 @@ def api_agent_audit(limit: int = 200, run: Optional[str] = None, decision: Optio
         return Response(text, media_type="application/x-ndjson",
                         headers={"content-disposition": 'attachment; filename="blackwall-agent-audit.jsonl"'})
     return {"audit": rows}
+
+
+# ---------------------------------------------------------------------------
+# Proven findings (blackwall/proof.py, docs/plans/proof.md). An agent reports a finding; the ENGINE re-runs
+# its proof. Agents see and verify only the findings of their own token; the status override is human-only.
+# ---------------------------------------------------------------------------
+class FindingIn(BaseModel):
+    title: str = Field(..., min_length=1, max_length=300)
+    vuln_class: str = Field(..., min_length=1, max_length=100)
+    url: str = Field(..., min_length=1, max_length=2000)
+    flow_ids: list[int] = Field(default_factory=list, max_length=100)
+    evidence: str = Field(..., max_length=20000)
+    confidence: Literal["low", "medium", "high"]
+    impact: Optional[str] = Field(None, max_length=5000)
+    reproduction: Optional[str] = Field(None, max_length=10000)
+    proof: Optional[dict] = None
+
+
+class FindingStatusIn(BaseModel):
+    status: Literal["false_positive", "open"]
+
+
+def _caller(request: Request) -> tuple[bool, str, str]:
+    """(is agent, token id, run label). A human's findings belong to 'human'."""
+    who, key, label = agentpolicy.classify(_headers(request), dict(request.cookies))
+    return (who == "agent"), (key if who == "agent" else "human"), (label if who == "agent" else "human")
+
+
+def _eng():
+    from blackwall.web import app as eng        # lazy: the web app imports this module
+    return eng
+
+
+def _result(finding_id: int, status: str, res: dict) -> dict:
+    return {"id": finding_id, "status": status, "proof_result": res}
+
+
+def _candidate(reason: str, ids: Optional[list[int]] = None) -> dict:
+    return {"passed": False, "reason": reason, "replay_flow_ids": ids or []}
+
+
+def _check_ids(ids: list[int], host: str, in_scope):
+    try:
+        return proof.check_flows(ids, host, in_scope)
+    except proof.ProofError as exc:
+        raise HTTPException(400, str(exc))
+
+
+def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
+    """Run the finding's proof; returns the proof_result. Never raises for an expected failure: the finding
+    stays a candidate with the reason (no proof, bad parameters, budget, approval, a failing proof)."""
+    if not f.get("proof"):
+        return _candidate("no proof given")
+    in_scope = _eng()._in_scope
+    try:
+        p = proof.normalize(f["proof"])
+        ids = proof.proof_flow_ids(p)
+        rows = proof.check_flows(ids, f["host"], in_scope)
+        proof.check_proof_flows(p, rows)
+    except proof.ProofError as exc:
+        return _candidate(str(exc))
+    cost = proof.planned_requests(p)
+    approval_id = None
+    if agent:
+        decision, reason, approval_id = agentpolicy.charge_verification(
+            key, label, f["id"], p, ids, cost, proof.unsafe_flows(rows, ids))
+        if decision == "pending":
+            return _candidate(f"verification needs approval {approval_id}")
+        if decision != "allowed":
+            return _candidate(reason or f"verification refused ({decision})")
+    res = proof.run(p, rows)
+    sent = res.pop("requests_sent", 0)
+    if agent:
+        agentpolicy.refund(key, cost - sent)           # charged for what was actually sent
+        agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res["passed"]), sent, approval_id)
+    return res
+
+
+@router.post("/api/agent/findings")
+def api_finding_record(body: dict, request: Request):
+    """Record a finding. It is ``proven`` only when its proof was reproduced by the engine, else ``candidate``
+    (reason in ``proof_result``). Invalid input -> 400 with the reason."""
+    try:
+        m = FindingIn.model_validate(body)
+    except Exception as exc:  # noqa: BLE001 — pydantic.ValidationError
+        errs = getattr(exc, "errors", None)
+        msg = "; ".join(f"{'.'.join(str(x) for x in e.get('loc', ()))}: {e.get('msg', 'invalid')}"
+                        for e in errs()[:5]) if callable(errs) else "invalid finding"
+        raise HTTPException(400, msg)
+    agent, key, label = _caller(request)
+    host = proof.host_of(m.url)
+    in_scope = _eng()._in_scope
+    p = None
+    if m.proof is not None:
+        try:
+            p = proof.normalize(m.proof)
+        except proof.ProofError as exc:
+            raise HTTPException(400, str(exc))
+    ids = list(dict.fromkeys(m.flow_ids + (proof.proof_flow_ids(p) if p else [])))
+    rows = _check_ids(ids, host, in_scope)
+    if p:
+        try:
+            proof.check_proof_flows(p, rows)
+        except proof.ProofError as exc:
+            raise HTTPException(400, str(exc))
+    f = {**m.model_dump(), "host": host, "proof": p}
+    fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"))
+    res = _verify(proof.get(fid), agent, key, label)
+    status = "proven" if res["passed"] else "candidate"
+    proof.update_result(fid, status, res)
+    return _result(fid, status, res)
+
+
+@router.get("/api/agent/findings")
+def api_findings(request: Request, run: Optional[str] = None, status: Optional[str] = None):
+    """An agent sees only its own token's findings (``run`` is ignored); a human may filter by token id."""
+    if status and status not in ("proven", "candidate", "false_positive"):
+        raise HTTPException(400, "status must be proven, candidate or false_positive")
+    agent, key, _label = _caller(request)
+    return {"findings": proof.list_findings(key if agent else run, status)}
+
+
+def _own(finding_id: int, agent: bool, key: str) -> dict:
+    f = proof.get(finding_id)
+    if f is None or (agent and f["token_id"] != key):
+        raise HTTPException(404, "Finding not found")
+    return f
+
+
+@router.post("/api/agent/findings/{finding_id}/verify")
+def api_finding_verify(finding_id: int, request: Request):
+    """Re-run the proof (e.g. after an approval, or after the agent fixed the flows). Agents: own findings only."""
+    agent, key, label = _caller(request)
+    f = _own(finding_id, agent, key)
+    if f["status"] == "false_positive":
+        raise HTTPException(409, "Finding is marked false_positive; a human must reopen it first")
+    res = _verify(f, agent, key, label if agent else "human")
+    status = "proven" if res["passed"] else "candidate"
+    proof.update_result(finding_id, status, res)
+    return _result(finding_id, status, res)
+
+
+@router.post("/api/agent/findings/{finding_id}/status")
+def api_finding_status(finding_id: int, body: FindingStatusIn, request: Request):
+    """Human only (the agent gate refuses it; checked here as well). ``open`` restores proven/candidate
+    from the stored proof result."""
+    agent, key, _label = _caller(request)
+    if agent:
+        raise HTTPException(403, "Only a human may change a finding's status")
+    f = _own(finding_id, False, key)
+    new = "false_positive" if body.status == "false_positive" else (
+        "proven" if (f.get("proof_result") or {}).get("passed") else "candidate")
+    proof.set_status(finding_id, new)
+    return {"id": finding_id, "status": new}
