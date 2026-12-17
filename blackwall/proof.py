@@ -58,7 +58,6 @@ MAX_DELAY_S = 8.0
 MAX_BODY = 2_000_000        # response bytes looked at for a marker
 MAX_FINDINGS_PER_TOKEN = 100
 MAX_VERIFICATIONS = 3       # replaying verifications per finding (the record counts as the first), agents only
-MAX_PARALLEL_PER_TOKEN = 1
 MAX_PARALLEL_ENGINE = 4
 REFLECTION_CHARS = "<>\"'"
 

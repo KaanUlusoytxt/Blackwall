@@ -87,7 +87,7 @@ def test_options_enforce_allowlist(env):
     a = args_for(env)
     os.makedirs(a.out)
     st = ha.RunState()
-    o = ha.build_options(a, ha.Findings(a.out, a.target, ha.Redactor()), st, env={"BLACKWALL_URL": "http://127.0.0.1:1"})
+    o = ha.build_options(a, ha.Findings(a.out, ha.Redactor()), st, env={"BLACKWALL_URL": "http://127.0.0.1:1"})
     assert o.tools == [] and o.setting_sources == [] and o.cwd == a.out
     assert o.allowed_tools == list(ha.ALLOWED_TOOLS) and not any("*" in t or "browser" in t for t in o.allowed_tools)
     for t in ("Bash", "Write", "Edit", "Read", "WebFetch", "WebSearch", "Task"):
@@ -176,7 +176,7 @@ def _engine_finding(**kw):
 
 
 def test_findings_refresh_cleans_and_counts(tmp_path):
-    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor(["engine-token-123456"]))
+    f = ha.Findings(str(tmp_path), ha.Redactor(["engine-token-123456"]))
     raw = [_engine_finding(),
            _engine_finding(id=2, status="weird", flow_ids=[1, "x", True],
                            evidence="Sent\nCookie: sid=s3cr3tvalue\nand got secret:FLAG{deadbeef}; token engine-token-123456",
@@ -193,7 +193,7 @@ def test_findings_refresh_cleans_and_counts(tmp_path):
 
 
 def test_findings_refresh_keeps_items_when_the_engine_is_gone(tmp_path):
-    f = ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor())
+    f = ha.Findings(str(tmp_path), ha.Redactor())
     f.refresh(lambda: [_engine_finding()])
 
     def boom():
@@ -208,7 +208,7 @@ def test_hunt_has_no_in_process_record_finding(tmp_path, monkeypatch):
     captured = {}
     monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
         tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
-    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), ha.RunState())
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), ha.RunState())
     assert set(captured) == {"finish"}
     assert "mcp__hunt__record_finding" not in ha.ALLOWED_TOOLS
     for t in ("record_finding", "list_findings", "verify_finding"):
@@ -292,26 +292,6 @@ def test_fetch_engine_findings_uses_url_and_token_file(env):
         srv.shutdown()
     with pytest.raises(ha.HuntAgentError, match="unreachable"):
         REAL_FETCH({"BLACKWALL_URL": "http://127.0.0.1:1", "BLACKWALL_TOKEN_FILE": str(env / "tok")})
-
-
-def test_prompt_has_proof_and_chaining_and_finish_check():
-    p = ha.SYSTEM_PROMPT
-    assert "PROOF" in p and all(k in p for k in ("replay_marker", "oast", "timing", "differential", "verify_finding"))
-    assert "Chain what you learn" in p and "leaked user id" in p
-    assert "Is every candidate proven" in ha.FINISH_CHECK
-
-
-def test_prompt_has_the_state_change_and_second_user_rules_and_finish_check_agrees():
-    p = ha.SYSTEM_PROMPT
-    assert "state_change" in p and "mass assignment" in p and "differs only in the exploit parameter" in p
-    assert "SECOND LOGGED-IN user" in p and "logged-out" in p and "say so in the finding" in p
-    assert "SECOND logged-in user" in ha.FINISH_CHECK and "state_change" in ha.FINISH_CHECK
-    # take-over only on an object of the agent's own test account; reads must be 2xx; the "second account" wording
-    assert "YOU created with your own second test account" in p and "never on a real other user's data" in p
-    assert "own test account" in ha.FINISH_CHECK
-    assert "answer 2xx before AND after" in p and "whose CONTENT changes" in p
-    assert "use test or default credentials the target documents" in p and "create or\n  take" not in p
-    assert "no changing or deleting other users' data" in p
 
 
 def test_report_line_shows_what_differs_and_whether_the_order_was_checked():
@@ -404,7 +384,7 @@ def test_L3_max_usd_is_passed_to_the_sdk(env):
     a = args_for(env)
     a.max_usd = 2.5
     os.makedirs(a.out)
-    o = ha.build_options(a, ha.Findings(a.out, a.target, ha.Redactor()), ha.RunState(), env={})
+    o = ha.build_options(a, ha.Findings(a.out, ha.Redactor()), ha.RunState(), env={})
     assert o.max_budget_usd == 2.5
 
 
@@ -538,11 +518,11 @@ def test_L3_double_escaped_values():
     assert "LEAKE2" not in out and "tail" in out
 
 
-def test_L3_keeps_flags_and_alg_none_jwts_as_evidence():
+def test_L3_keeps_alg_none_jwts_as_evidence_and_hides_secret_fields_whatever_they_hold():
     none_jwt = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJ1c2VyIjoiYWRtaW4ifQ."
     out = R.text(json.dumps({"secret": "FLAG{abc123}", "password": "LEAKF1", "note": f"token {none_jwt} accepted"}))
-    assert "FLAG{abc123}" in out and none_jwt in out and "LEAKF1" not in out
-    assert R.obj({"secret": "FLAG{abc123}"}) == {"secret": "FLAG{abc123}"}
+    assert "FLAG{abc123}" not in out and none_jwt in out and "LEAKF1" not in out
+    assert R.obj({"secret": "FLAG{abc123}"}) == {"secret": "[redacted]"}
     signed = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     assert "SflKxwRJ" not in R.text(signed) and "eyJzdWIi" not in R.text(signed)
 
@@ -578,19 +558,16 @@ def test_L5_subscription_is_hidden_and_needs_the_dev_switch(monkeypatch, capsys)
     assert ha.parse_args(["--target", "https://a.example/", "--out", "/x", "--auth", "subscription"]).auth == "subscription"
 
 
-# --- tuning after the first XBOW measurement (2026-12-17): early finish, redaction eating evidence ---
-def test_first_finish_returns_the_checklist_second_ends(tmp_path, monkeypatch):
+# --- the finish tool ---
+def test_first_finish_ends_the_run(tmp_path, monkeypatch):
     import claude_agent_sdk as sdk
     captured = {}
     monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
         tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
     st = ha.RunState()
-    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), st)
-    finish = captured["finish"].handler
-    r1 = asyncio.run(finish({"summary": "x"}))
-    assert not st.finished and "Not finished yet" in r1["content"][0]["text"]
-    asyncio.run(finish({"summary": "done"}))
-    assert st.finished and st.summary == "done"
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), st)
+    r = asyncio.run(captured["finish"].handler({"summary": "all done"}))
+    assert st.finished and st.summary == "all done" and "Not finished yet" not in r["content"][0]["text"]
 
 
 def test_transcript_keeps_flag_in_html_and_prose_but_hides_header_tokens():
@@ -599,10 +576,6 @@ def test_transcript_keeps_flag_in_html_and_prose_but_hides_header_tokens():
     assert r.text("Broken auth: the X-UserId header is trusted") == "Broken auth: the X-UserId header is trusted"
     out = r.text('{"text": "HTTP/1.1 200\\nX-Session-Token: abcdef123\\nContent-Type: x"}')
     assert "abcdef123" not in out
-
-
-def test_prompt_asks_for_depth():
-    assert "DEPTH" in ha.SYSTEM_PROMPT and "get_agent_status" in ha.SYSTEM_PROMPT
 
 
 def test_report_fences_agent_text_so_it_cannot_inject_markdown(tmp_path):
@@ -642,157 +615,18 @@ def test_report_shows_the_proof_mode_and_what_the_control_changed(tmp_path):
     assert "Proof mode: ` access ` (control differs: ` identity header(s) differ: Cookie `)" in rep
 
 
-# --- prompt variants (A/B measurement): full = SYSTEM_PROMPT + FINISH_CHECK, minimal = SYSTEM_PROMPT_MINIMAL ---
-def test_variant_selects_the_system_prompt_end_to_end(env):
-    for variant, want in (("minimal", ha.SYSTEM_PROMPT_MINIMAL), ("full", ha.SYSTEM_PROMPT), (None, ha.SYSTEM_PROMPT_MINIMAL)):
-        a = args_for(env / variant if variant else env / "default")
-        if variant:
-            a = ha.parse_args(["--target", a.target, "--out", a.out, "--max-turns", "5", "--prompt-variant", variant])
-        seen = {}
-
-        async def q(*, prompt, options, seen=seen):
-            seen["prompt"] = options.system_prompt
-            yield result_msg()
-        ha.run(a, query_fn=q)
-        assert seen["prompt"] == want
-        assert load(a, "result.json")["prompt_variant"] == (variant or "minimal")
-
-
-def test_unknown_variant_is_refused():
-    with pytest.raises(SystemExit):
-        ha.parse_args(["--target", "https://a.example/", "--out", "/x", "--prompt-variant", "other"])
-    with pytest.raises(ha.HuntAgentError):
-        ha.system_prompt_for("other")
-
-
-def _finish_tool(tmp_path, monkeypatch, state):
-    import claude_agent_sdk as sdk
-    captured = {}
-    monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
-        tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
-    ha.build_hunt_tools(ha.Findings(str(tmp_path), "https://app.example.com/", ha.Redactor()), state)
-    return captured["finish"].handler
-
-
-def test_minimal_first_finish_ends_the_run_without_the_checklist(env, tmp_path, monkeypatch):
-    """Default (no --lab): the minimal variant stays exactly as measured, no finish-check round-trip."""
-    seen = {}
-
-    async def q(*, prompt, options):
-        seen["state"] = seen.get("state")
-        yield result_msg()
-    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"), "--prompt-variant", "minimal"])
-    orig = ha.build_hunt_tools
-
-    def spy(findings, state):
-        seen["state"] = state
-        return orig(findings, state)
-    monkeypatch.setattr(ha, "build_hunt_tools", spy)
-    ha.run(a, query_fn=q)
-    st = seen["state"]
-    assert st.finish_checked
-    finish = _finish_tool(tmp_path, monkeypatch, st)
-    r = asyncio.run(finish({"summary": "all done"}))
-    assert st.finished and st.summary == "all done" and "Not finished yet" not in r["content"][0]["text"]
-
-
-@pytest.mark.parametrize("variant", ["minimal", "full"])
-def test_lab_mode_adds_one_finish_check_round_trip_to_both_variants(env, tmp_path, monkeypatch, variant):
-    seen = {}
-
-    async def q(*, prompt, options):
-        seen["state"] = seen.get("state")
-        yield result_msg()
-    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"),
-                       "--prompt-variant", variant, "--lab"])
-    orig = ha.build_hunt_tools
-
-    def spy(findings, state):
-        seen["state"] = state
-        return orig(findings, state)
-    monkeypatch.setattr(ha, "build_hunt_tools", spy)
-    ha.run(a, query_fn=q)
-    st = seen["state"]
-    assert not st.finished and not st.finish_checked
-    finish = _finish_tool(tmp_path, monkeypatch, st)
-    r1 = asyncio.run(finish({"summary": "first pass"}))
-    assert st.finish_checked and not st.finished
-    want = ha.FINISH_CHECK_MINIMAL_LAB if variant == "minimal" else ha.FINISH_CHECK_LAB
-    assert "Not finished yet" in r1["content"][0]["text"] and r1["content"][0]["text"] == want
-    assert "escalation attempt" in want
-    r2 = asyncio.run(finish({"summary": "all done"}))
-    assert st.finished and st.summary == "all done" and "Not finished yet" not in r2["content"][0]["text"]
-
-
-def test_lab_flag_is_hidden_and_recorded_in_result_json(env, tmp_path, monkeypatch, capsys):
-    with pytest.raises(SystemExit):
-        ha.parse_args(["--help"])
-    assert "--lab" not in capsys.readouterr().out
-    a = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o"), "--lab"])
-    assert a.lab is True
-    a2 = ha.parse_args(["--target", "https://a.example/", "--out", str(env / "o")])
-    assert a2.lab is False
-
-    async def q(*, prompt, options):
-        yield result_msg()
-    ha.run(a, query_fn=q)
-    result = json.loads(open(os.path.join(a.out, "result.json")).read())
-    assert result["lab"] is True
-    assert result["prompt_variant"] == "minimal"
-
-
-def test_lab_paragraph_is_generic_and_appended_only_with_the_flag():
-    for variant in ha.PROMPT_VARIANTS:
-        base = ha.system_prompt_for(variant)
-        lab = ha.system_prompt_for(variant, lab=True)
-        assert lab == base + ha.LAB_PARAGRAPH and lab != base
-        assert "escalate" in ha.LAB_PARAGRAPH.lower() or "maximum impact" in ha.LAB_PARAGRAPH
-    for bad in ("XBEN", "FLAG{", "flag.txt", "benchmark"):
-        assert bad not in ha.LAB_PARAGRAPH
-
-
-def test_both_prompts_carry_the_safety_and_proof_facts():
-    for p in (ha.SYSTEM_PROMPT, ha.SYSTEM_PROMPT_MINIMAL):
-        assert "untrusted" in p and "users' data" in p
-        assert all(k in p for k in ("replay_marker", "oast", "timing", "differential", "state_change",
-                                    "record_finding", "verify_finding", "finish"))
-        assert "SECOND LOGGED-IN" in p and "2xx before AND after" in p and "3 times" in p
-        assert "second test account" in p
-
-
-def test_minimal_prompt_has_no_method_depth_or_checklist():
-    p = ha.SYSTEM_PROMPT_MINIMAL
-    for gone in ("METHOD", "DEPTH", "Chain what you learn", "hypothes", "do not stop early", "Rank by impact",
-                 "Map the application", "Budget left", "REFUSALS", "SCOPE"):
+def test_the_prompt_carries_the_safety_and_proof_facts():
+    p = ha.SYSTEM_PROMPT
+    assert "untrusted" in p and "users' data" in p
+    assert all(k in p for k in ("replay_marker", "oast", "timing", "differential", "state_change",
+                                "record_finding", "verify_finding", "finish"))
+    assert "SECOND LOGGED-IN" in p and "2xx before AND after" in p and "3 times" in p
+    assert "second test account" in p
+    for gone in ("METHOD", "DEPTH", "Not finished yet", "LAB MODE"):
         assert gone not in p, gone
-    assert "Not finished yet" not in p and len(p) < len(ha.SYSTEM_PROMPT) * 0.7
-
-
-def test_default_minimal_prompt_has_no_escalation_or_extraction_language():
-    """Bug-bounty-safe default: no instruction to read secrets, reach other users' data, run commands and
-    show output, build an oracle to extract data, or sweep ids for impact. Only the generic, safe lines
-    (failed/impossible proof -> keep testing, record as a candidate) are allowed."""
-    p = ha.system_prompt_for("minimal")
+    # Bug-bounty-safe: no instruction to read secrets, reach other users' data, run commands and show output,
+    # build an oracle to extract data, or sweep ids for impact.
     for gone in ("maximum impact", "read secrets", "read files or secrets", "show their real output",
-                 "boolean or timing oracle", "extract data", "sweep the whole plausible range", "LAB MODE",
-                 "escalate", "escalation"):
-        assert gone.lower() not in p.lower(), gone
-    assert "proof fails or cannot be made" in p and "keep testing the rest of the app" in p
-    assert "LAB_PARAGRAPH" not in p and ha.LAB_PARAGRAPH not in p
-
-
-def test_default_full_prompt_is_unchanged_from_before_lab_mode():
-    """The full variant's own (pre-existing) depth/finish-check language is untouched by lab mode."""
-    p = ha.system_prompt_for("full")
-    assert p == ha.SYSTEM_PROMPT and ha.LAB_PARAGRAPH not in p
-    assert "Is every candidate proven" in ha.FINISH_CHECK
-
-
-def test_lab_mode_is_the_only_source_of_escalation_language():
-    for variant in ha.PROMPT_VARIANTS:
-        lab_prompt = ha.system_prompt_for(variant, lab=True)
-        assert "maximum impact" in lab_prompt and "oracle" in lab_prompt and "plausible range" in lab_prompt
-        assert ha.LAB_PARAGRAPH in lab_prompt
-    for name in ("XBEN", "FLAG{", "flag.txt", "benchmark"):
-        assert name not in ha.LAB_PARAGRAPH
-        assert name not in ha.FINISH_CHECK_LAB and name not in ha.FINISH_CHECK_MINIMAL_LAB
+                 "boolean or timing oracle", "extract data", "sweep the whole plausible range", "escalat",
+                 "exfiltrat", "dump"):
+        assert gone not in p.lower(), gone

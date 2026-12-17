@@ -979,10 +979,6 @@ def _short(text: str, n: int = 1200) -> str:
     return text if len(text) <= n else text[:n] + " ... (full text in the Agent tab)"
 
 
-def _limit_text(n: int) -> str:
-    return str(n) if n else "unlimited"
-
-
 def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[str], Optional[str]]:
     """(decision, refusal response or None, reason, approval id). Charges the budget when allowed."""
     pol = policy()

@@ -2042,6 +2042,7 @@ window.onLangChange = () => {
   icRenderToggles();
   if (ic.selId != null) icSelect(ic.selId); else icRenderList();
   if (typeof issLoad === "function") issLoad();
+  if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) {
     $("#ws-msg-head").textContent =
       `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -3918,11 +3919,11 @@ async function agLoadApprovals() {
   tb.innerHTML = "";
   for (const a of list.slice(0, 50)) {
     const tr = document.createElement("tr");
-    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what, "ag-what"); agCell(tr, a.why); agCell(tr, a.status);
+    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what, "ag-what"); agCell(tr, a.why); agCell(tr, t("ag.ap." + a.status, null, a.status));
     const td = document.createElement("td");
     if (a.status === "pending") {
-      td.appendChild(agBtn("approve", "", () => agDecide(a.id, "approve")));
-      td.appendChild(agBtn("deny", "danger", () => agDecide(a.id, "deny")));
+      td.appendChild(agBtn(t("ag.approve"), "", () => agDecide(a.id, "approve")));
+      td.appendChild(agBtn(t("ag.deny"), "danger", () => agDecide(a.id, "deny")));
     }
     tr.appendChild(td);
     tb.appendChild(tr);
@@ -3941,16 +3942,16 @@ async function agLoadFindings() {
   if (!res.ok) return;
   const list = (await res.json()).findings || [];
   const n = (s) => list.filter((f) => f.status === s).length;
-  $("#ag-find-count").textContent = list.length ? `(${n("proven")} proven, ${n("candidate")} candidate)` : "";
+  $("#ag-find-count").textContent = list.length ? t("ag.count", { p: n("proven"), c: n("candidate") }) : "";
   const tb = $("#ag-findings");
   tb.innerHTML = "";
   for (const f of list.slice(0, 200)) {
     const tr = document.createElement("tr");
-    agCell(tr, f.status, f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
+    agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
     agCell(tr, f.host); agCell(tr, f.run_label || f.token_id);
     const pr = f.proof_result || {};
-    agCell(tr, `${f.proof ? f.proof.kind : "none"}: ${pr.reason || ""}`, "ag-what");
+    agCell(tr, `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`, "ag-what");
     const rp = document.createElement("td");
     for (const id of pr.replay_flow_ids || []) {
       const a = document.createElement("a");
@@ -3960,8 +3961,8 @@ async function agLoadFindings() {
     }
     tr.appendChild(rp);
     const td = document.createElement("td");
-    if (f.status === "false_positive") td.appendChild(agBtn("reopen", "", () => agSetFinding(f.id, "open")));
-    else td.appendChild(agBtn("false positive", "danger", () => agSetFinding(f.id, "false_positive")));
+    if (f.status === "false_positive") td.appendChild(agBtn(t("ag.reopen"), "", () => agSetFinding(f.id, "open")));
+    else td.appendChild(agBtn(t("ag.fp"), "danger", () => agSetFinding(f.id, "false_positive")));
     tr.appendChild(td);
     tb.appendChild(tr);
   }
@@ -3977,6 +3978,11 @@ async function agLoad() {
     $("#ag-thr").value = p.approval.large_job_threshold;
     for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) $("#ag-" + k).value = p.approval[k];
   }
+  await agLoadTables();
+}
+
+// Tables only: also what a language change redraws, so unsaved policy fields are left alone.
+async function agLoadTables() {
   await agLoadApprovals();
   await agLoadFindings();
   const rr = await fetch("/api/agent/runs");
@@ -3984,12 +3990,12 @@ async function agLoad() {
     const tb = $("#ag-runs");
     tb.innerHTML = "";
     for (const r of (await rr.json()).runs) {
-      const lim = (x) => `${x.used}/${x.limit ?? "unlimited"}`;
+      const lim = (x) => `${x.used}/${x.limit ?? t("ag.unlimited")}`;
       const tr = document.createElement("tr");
       agCell(tr, r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id); agCell(tr, lim(r.requests)); agCell(tr, lim(r.duration_s));
       agCell(tr, lim(r.concurrent_jobs)); agCell(tr, r.blocked);
       const td = document.createElement("td");
-      td.appendChild(agBtn("reset budget", "", async () => {
+      td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
         await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
         agLoad();
       }));
@@ -4023,7 +4029,7 @@ $("#ag-save").onclick = async () => {
   for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) body.approval[k] = $("#ag-" + k).value;
   const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
                                                   body: JSON.stringify(body) });
-  $("#ag-state").textContent = res.ok ? "saved" : "error " + res.status;
+  $("#ag-state").textContent = res.ok ? t("ag.saved") : t("ag.error", { n: res.status });
   agLoad();
 };
 $("#ag-refresh").onclick = agLoad;

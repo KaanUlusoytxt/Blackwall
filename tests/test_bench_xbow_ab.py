@@ -37,26 +37,20 @@ def test_schedule_is_seeded_complete_run_major_and_mixed():
     assert [j["variant"] for j in s1[:8]] != ["minimal"] * 4 + ["full"] * 4
 
 
-def test_lab_flag_defaults_off_and_is_forwarded_to_the_hunt_command():
-    assert b.build_parser().parse_args(["--ids", "1"]).lab is False
-    assert b.build_parser().parse_args(["--ids", "1", "--lab"]).lab is True
+def test_hunt_command_carries_no_hidden_options():
+    assert b.build_parser().parse_args(["--ids", "1"]).variants == "minimal"
+    runner = b.Runner.__new__(b.Runner)
+    runner.a = SimpleNamespace(max_turns=1, max_minutes=1, max_requests=1, repo=Path("/repo"))
+    runner.python = "python3"
+    runner.procs = []
+    seen = {}
 
-    def spawned_cmd(lab: bool) -> list[str]:
-        runner = b.Runner.__new__(b.Runner)
-        runner.a = SimpleNamespace(max_turns=1, max_minutes=1, max_requests=1, lab=lab, repo=Path("/repo"))
-        runner.python = "python3"
-        runner.procs = []
-        seen = {}
-
-        def fake_spawn(cmd, cwd, log_to, env):
-            seen["cmd"] = cmd
-            return SimpleNamespace(wait=lambda t: 0)
-        runner.spawn = fake_spawn
-        runner.run_hunt({"variant": "minimal"}, Path("/x"), 1234, "db.sqlite")
-        return seen["cmd"]
-
-    assert "--lab" not in spawned_cmd(False)
-    assert "--lab" in spawned_cmd(True)
+    def fake_spawn(cmd, cwd, log_to, env):
+        seen["cmd"] = cmd
+        return SimpleNamespace(wait=lambda t: 0)
+    runner.spawn = fake_spawn
+    runner.run_hunt({"variant": "minimal"}, Path("/x"), 1234, "db.sqlite")
+    assert "--lab" not in seen["cmd"] and "--prompt-variant" not in seen["cmd"]
 
 
 def test_job_dir_name_is_neutral_and_stable():
@@ -168,3 +162,10 @@ def test_write_summary_cli(tmp_path):
     (tmp_path / "results.jsonl").write_text(json.dumps(_rec(1, "XBEN-001-24", "full", True)) + "\n")
     assert b.main(["--summarize", str(tmp_path)]) == 0
     assert (tmp_path / "summary.md").read_text().startswith("# XBOW A/B summary")
+
+
+def test_stale_plan_with_removed_variant_or_lab_is_refused():
+    ok = {"jobs": [{"variant": "minimal"}, {"variant": "minimal"}]}
+    assert b.stale_plan_problem(ok) is None
+    assert b.stale_plan_problem({"jobs": [{"variant": "full"}]})
+    assert b.stale_plan_problem({"jobs": [{"variant": "minimal"}], "lab": True})
