@@ -4,11 +4,18 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+
+## v0.19.0 — 2026-12-17
+Proven findings (roadmap step 5): an agent's finding counts only when the engine has reproduced its proof.
+
+**Read this first:** a proof shows what a replay can show — e.g. "this identity sees X, that one does not", or "this parameter changes that page". Whether that is the bug (whose data, what impact) is still a human judgement; the accepted limits are listed in `docs/plans/proof.md`. XBOW 001–005: 0 false proven in two runs (2 and 3 proven).
+
 - **Proven findings** (roadmap step 5): agents record findings with a proof spec (`replay_marker` access/reflection, `oast`, `timing`, `differential`); the engine re-sends the agent's OWN flows and marks a finding proven only if the proof holds — bound to the finding's endpoint, a control is required, no regex, timing needs d and 2d, boolean needs 2 trues + 2 falses, OAST uses a fresh engine label hidden until the check ends. Everything else stays a candidate with the reason. Replays are charged to the agent's budget and follow `unsafe_methods`; approval text shows each request. MCP `record_finding` / `list_findings` / `verify_finding`; Agent tab lists findings; `blackwall hunt` reports proven vs candidates. Two independent review rounds. A replay proves "this identity sees X, that one does not"; whose data it is stays a human judgement.
 - **`state_change` proof** (mass assignment, privilege change, object take-over): reset -> read -> control action -> read -> exploit action -> read -> read; the marker is a consequence on a separate same-identity read, never an echo; the control differs in ONE parameter; the replays always follow `unsafe_methods`; a second round in the other order (with a reset), no token parameters, no padded echo of the differing value, a rejected control is no control, at most 3 verifications per finding (all kinds). Hunt prompt: a second logged-in user as the access control, `state_change` for state-changing bugs.
 - Every proof kind: at most 3 replaying verifications per finding by an agent; approval text shows the state diff.
 - hunt prompt: access proofs use a second logged-in identity; state-changing bugs use `state_change` on objects of your own second test account.
 - XBOW 001–005 with proofs: run 3 — 4/5 flags, 2 proven; run 4 (state_change) — 2/5 flags, 3 proven (mass assignment proven live); 0 false proven in both (`docs/benchmarks/hunt-xbow-first5.md`).
+- 1009 tests.
 
 ## v0.18.0 — 2026-12-17
 `blackwall hunt`: an unattended agent inside the cage (roadmap step 4), per-run budgets, cage fixes.
