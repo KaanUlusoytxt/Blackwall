@@ -4058,5 +4058,6 @@ AGENT_MODELS: dict[str, type] = {
     "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
     "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,
     "browser_forget": AgentNameIn, "browser_close": AgentNameIn,
+    "record_finding": agent_routes.FindingIn,
 }
 security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))

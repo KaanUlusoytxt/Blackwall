@@ -1121,6 +1121,10 @@ Content-Type: text/html; charset=utf-8</textarea>
         <label class="lbl">Pending approvals <span id="ag-pend-count" class="hint"></span></label>
         <table class="ss-table"><thead><tr><th>id</th><th>run</th><th>what</th><th>why</th><th>status</th><th></th></tr></thead><tbody id="ag-approvals"></tbody></table>
 
+        <label class="lbl">Findings <span id="ag-find-count" class="hint"></span></label>
+        <p class="hint">An agent's finding is a <b>candidate</b> until the engine has reproduced its proof (replays are in History, source <code>proof</code>); only <b>proven</b> findings count. Mark a wrong one <b>false positive</b>.</p>
+        <table class="ss-table"><thead><tr><th>status</th><th>title</th><th>host</th><th>run</th><th>proof</th><th>replays</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table>
+
         <label class="lbl">Runs</label>
         <table class="ss-table"><thead><tr><th>run</th><th>requests</th><th>seconds</th><th>jobs</th><th>blocked</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table>
 
