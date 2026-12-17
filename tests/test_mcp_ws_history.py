@@ -139,3 +139,9 @@ def test_history_filters(mcp_agent, flows):
     assert ids(exclude=["10%0"]) == set(flows.values())
     assert len(m.get_history(limit=2, exclude=["/api"])) == 2                        # filtered in SQL: limit still fills
     assert len(m.get_history(limit=3, host="app.test", exclude=["/q?"])) == 3
+
+
+@pytest.mark.parametrize("bad", ["../inject", "a/../../flows/1", "x?y=1", "a b", ""])
+def test_ws_flow_id_cannot_reshape_the_request_path(mcp_agent, ws_data, bad):
+    with pytest.raises(ValueError):
+        m.get_ws_messages(flow_id=bad)

@@ -436,6 +436,8 @@ def get_ws_messages(
              "last_message_at": f.get("last_msg_at")}
             for f in r.json().get("flows", [])
         ]
+    if not flow_id or not all(ch.isalnum() or ch in "-_" for ch in flow_id):
+        raise _RefusedValue("flow_id must be an id from the connection list")   # it goes into the URL path
     with _client() as c:
         r = c.get(f"/api/ws/flows/{flow_id}/messages",
                   params={"limit": max(1, min(limit or 50, 1000)), "after_id": max(0, after_id),
