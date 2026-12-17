@@ -945,6 +945,27 @@ def record_finding(
             match the original (length within 2 %), both falses must match each other and differ from
             the original (length over 5 %, or different content on a page that does not just echo
             the value).
+          - ``state_change`` (mass assignment, privilege change, taking over an object, then reading the
+            consequence): ``{"kind": "state_change", "action_flow_id": X, "control_action_flow_id": C,
+            "check_flow_id": R, "marker": "<text>", "reset_flow_id": S?}``. ``X`` is the exploit request;
+            ``C`` the same action without the exploit: same method, path, headers and identity, differing
+            in exactly ONE parameter (a value changed, or the one extra parameter left out: mass
+            assignment; not a csrf / token / nonce / state parameter). ``R`` is a separate GET, no body,
+            same identity as the actions and the reset, answering 2xx before AND after (pick a page whose
+            CONTENT changes). ``S`` (optional) restores your own change. Sequence: reset -> read ->
+            control -> read -> exploit -> read -> read, and with a reset a second round (reset -> read
+            -> exploit -> read). The marker (6+ characters) must be absent from the early reads and
+            present in the late ones, and control and exploit must answer the same status class. The
+            marker must be a CONSEQUENCE: it may not appear (raw, URL-decoded, JSON-unescaped, base64) in
+            any request, may not contain the value (4+ characters) of the differing parameter, and may
+            not be in the control action's answer (in the exploit's answer it is allowed and reported). A
+            marker with digits without a reset flow stays a candidate when its text is already on the
+            page ("a count or a time"). Not idempotent: when the first read already shows the marker
+            and there is no reset flow the finding stays a candidate ("state already changed"). Prove a
+            take-over on an object YOU created with your own second test account, never on real users'
+            data: every verification re-sends the exploit (at most 3 verifications per finding). Every
+            state_change replay changes state on the target, so it ALWAYS follows the unsafe_methods
+            policy (allow/ask/deny), whatever the HTTP method.
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
           follow the agent policy exactly as send_request does: the finding stays a candidate with
           "verification needs approval <id>" until a human approves; the approval shows each request.

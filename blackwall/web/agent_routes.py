@@ -180,6 +180,21 @@ def _check_ids(ids: list[int], host: str, in_scope):
         raise HTTPException(400, str(exc))
 
 
+def _verify_counted(f: dict, agent: bool, key: str, label: str) -> dict:
+    """``_verify`` with the per-finding limit: an agent may have the engine replay a finding's proof at most
+    ``proof.MAX_VERIFICATIONS`` times (the record is the first), whatever the kind: re-running a flaky proof until a
+    random page shows the marker would change the target each time. Only verifications that really replayed count
+    (a pending approval, a refusal or a busy slot did not). The count lives in ``proof_result.attempts``."""
+    prev = int((f.get("proof_result") or {}).get("attempts") or 0)
+    if agent and f.get("proof") and prev >= proof.MAX_VERIFICATIONS:
+        return _candidate(f"verification limit reached: this finding was verified {prev} times "
+                          f"(at most {proof.MAX_VERIFICATIONS}); record fresh flows as a new finding") | {"attempts": prev}
+    res = _verify(f, agent, key, label)
+    if not f.get("proof"):
+        return res
+    return res | {"attempts": prev + (1 if res.get("replay_flow_ids") else 0)}
+
+
 def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
     """Run the finding's proof; returns the proof_result. Never raises for an expected failure: the finding
     stays a candidate with the reason (no proof, bad parameters, budget, approval, busy, a failing proof)."""
@@ -209,7 +224,8 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
 def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict) -> dict:
     cost, approval_id = pl["cost"], None
     if agent:
-        decision, reason, approval_id = agentpolicy.charge_verification(key, label, f["id"], p, ids, cost, pl["facts"])
+        decision, reason, approval_id = agentpolicy.charge_verification(key, label, f["id"], p, ids, cost, pl["facts"],
+                                                                        proof.approval_notes(p, rows))
         if decision == "pending":
             return _candidate(f"verification needs approval {approval_id}")
         if decision != "allowed":
@@ -258,7 +274,7 @@ def api_finding_record(body: dict, request: Request):
             raise HTTPException(400, str(exc))
     f = {**m.model_dump(), "host": host, "proof": p}
     fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"))
-    res = _verify(proof.get(fid), agent, key, label)
+    res = _verify_counted(proof.get(fid), agent, key, label)
     status = "proven" if res["passed"] else "candidate"
     proof.update_result(fid, status, res)
     return _result(fid, status, res)
@@ -296,7 +312,7 @@ def api_finding_verify(finding_id: int, request: Request):
     f = _own(finding_id, agent, key)
     if f["status"] == "false_positive":
         raise HTTPException(409, "Finding is marked false_positive; a human must reopen it first")
-    res = _verify(f, agent, key, label if agent else "human")
+    res = _verify_counted(f, agent, key, label if agent else "human")
     status = "proven" if res["passed"] else "candidate"
     proof.update_result(finding_id, status, res)
     return _result(finding_id, status, res)

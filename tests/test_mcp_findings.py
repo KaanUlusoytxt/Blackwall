@@ -101,7 +101,11 @@ def test_verify_finding_posts_to_the_id(engine):
 def test_docstrings_explain_the_proof_kinds():
     doc = m.record_finding.__doc__
     for k in ("replay_marker", "oast", "timing", "differential", "control_flow_id", "candidate", "verify_finding",
-              "double_flow_id", "original_flow_id", "true_flow_ids", "false_flow_ids", "SLEEP(3)", "reflection", "BINDING", "A HUMAN must have started the OAST"):
+              "double_flow_id", "original_flow_id", "true_flow_ids", "false_flow_ids", "SLEEP(3)", "reflection", "BINDING", "A HUMAN must have started the OAST",
+              "state_change", "action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id", "mass assignment",
+              "state already changed", "ALWAYS follows the unsafe_methods", "at most 3 verifications",
+              "YOU created with your own second test account", "never on real users", "answering 2xx before AND after",
+              "not a csrf / token / nonce / state parameter", "a count or a time"):
         assert k in doc
     assert "regex" in doc and "no regex" in doc and "start an OAST session first" not in doc
     assert "cannot start" in m.check_oast.__doc__ and "first DNS label" in m.check_oast.__doc__

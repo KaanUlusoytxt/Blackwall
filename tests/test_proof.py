@@ -1086,3 +1086,686 @@ def test_engine_wide_verification_slots():
                 pass
     with proof.slot("tok-0"):
         pass
+
+
+# -- state_change: a request changes state, a separate read shows the consequence -------------------------------
+MARK = "ADMIN-PANEL-xyz"
+FORM = [["Content-Type", "application/x-www-form-urlencoded"]]
+JSONH = [["Content-Type", "application/json"]]
+BOBS = "bobs-secret-7731"
+
+
+def _fresh_state() -> dict:
+    return {"users": {n: {"name": n, "admin": False, "flash": False, "archive": [], "reads": 0}
+                      for n in ("alice", "bob")},
+            "orders": {"1": "order 1 of alice: a book", "2": f"order 2 of bob: {BOBS}"}}
+
+
+class _SH(BaseHTTPRequestHandler):
+    """A target with real state: mass assignment on /profile, an archive that never checks whose order it archives."""
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def _go(self):
+        st = self.server.state
+        u = urlsplit(self.path)
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        params = {k: v[0] for k, v in parse_qs(u.query).items()}
+        if "json" in (self.headers.get("Content-Type") or ""):
+            params |= {k: str(v) for k, v in json.loads(raw or b"{}").items()}
+        else:
+            params |= {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+        user = st["users"].get((self.headers.get("Cookie") or "").replace("sid=", ""))
+        post, path, status = self.command == "POST", u.path, 200
+        truthy = params.get("is_admin") in ("1", "true", "True")
+        if user is None:
+            status, body = 401, "login"
+        elif path in ("/profile", "/profile-echo", "/leaky", "/profile-flash", "/profile-sticky") and post:
+            if path == "/profile-sticky" or truthy:                    # sticky: ANY post makes you admin
+                user["admin" if path != "/profile-flash" else "flash"] = True
+            if path != "/profile-sticky" and params.get("name"):
+                user["name"] = params["name"]
+            body = "saved"
+            if path == "/profile-echo":
+                body = f"Profile of {user['name']}" + (f" {MARK}" if user["admin"] else "")
+            if path == "/leaky":
+                body = MARK
+        elif path == "/profile/reset":
+            user.update(admin=False, flash=False, name="alice")
+            body = "reset"
+        elif path == "/profile":
+            body = f"Profile of {user['name']}" + (f" {MARK}" if user["admin"] else "")
+        elif path == "/flash":                                         # a one-shot flash message
+            body = MARK if user["flash"] else "nothing"
+            user["flash"] = False
+        elif path == "/archive" and post:                              # IDOR: archives ANY order id
+            user["archive"].append(st["orders"].get(params.get("id", ""), "no such order"))
+            body = "archived"
+        elif path == "/archive/add":                                   # the same, as a GET (state change by GET)
+            user["archive"].append(st["orders"].get(params.get("id", ""), "no such order"))
+            body = "archived"
+        elif path == "/archive/clear" and post:
+            user["archive"] = []
+            body = "cleared"
+        elif path == "/archive":
+            body = "archive: " + " | ".join(user["archive"])
+        else:
+            status, body = 404, "not found"
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _go
+
+
+@pytest.fixture
+def sscope():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SH)
+    srv.state = _fresh_state()
+    srv.reset = lambda: setattr(srv, "state", _fresh_state())
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv.origin = f"http://127.0.0.1:{srv.server_address[1]}"
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1", "localhost"]))
+    yield srv
+    config.save(before)
+    srv.shutdown()
+
+
+def _srec(c, s, flows, p, path="/profile", **kw):
+    return _record(c, s, flows, p, path=path, **kw)
+
+
+def _sc(**kw):
+    return {"kind": "state_change", "marker": MARK, **kw}
+
+
+def _mass(c, s, path="/profile", check="/profile", reset=True, body_x="name=alice&is_admin=1", body_c="name=alice"):
+    """Mass assignment: the exploit sends the extra parameter is_admin, the control does not. The flows were really
+    sent, so the state is changed: ``reset`` gives the proof a reset flow."""
+    x = _flow(c, s, path, "POST", ALICE + FORM, body_x)
+    k = _flow(c, s, path, "POST", ALICE + FORM, body_c)
+    chk = _flow(c, s, check, headers=ALICE)
+    rs = _flow(c, s, "/profile/reset", "POST", ALICE) if reset else None
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk)
+    if rs:
+        p["reset_flow_id"] = rs
+    return x, k, chk, rs, p
+
+
+def _order(c, s, reset=True):
+    """Object take-over: archive bob's order 2; the control archives the agent's own order 1."""
+    x = _flow(c, s, "/archive?id=2", "POST", ALICE)
+    k = _flow(c, s, "/archive?id=1", "POST", ALICE)
+    chk = _flow(c, s, "/archive", headers=ALICE)
+    rs = _flow(c, s, "/archive/clear", "POST", ALICE) if reset else None
+    p = {"kind": "state_change", "marker": BOBS, "action_flow_id": x, "control_action_flow_id": k,
+         "check_flow_id": chk}
+    if rs:
+        p["reset_flow_id"] = rs
+    return x, k, chk, rs, p
+
+
+def _refused(c, s, flows, p, text, path="/profile", **kw):
+    r = c.post("/api/agent/findings", json=_finding(s, flows, p, path, **kw))
+    assert r.status_code == 400 and text in r.json()["detail"], r.text
+
+
+def _candidate_with(c, s, flows, p, text, path="/profile", **kw):
+    r = _srec(c, s, flows, p, path=path, **kw)
+    assert r["status"] == "candidate" and text in r["proof_result"]["reason"], r
+    return r
+
+
+def test_mass_assignment_is_proven_with_a_reset_and_shows_what_differs(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    base = _used(agent_api)
+    r = _srec(agent_api, sscope, [x], p, path="/profile", vuln_class="mass-assignment")
+    pr = r["proof_result"]
+    assert r["status"] == "proven", pr
+    assert pr["mode"] == "state_change" and pr["check_statuses"] == [200] * 6 and pr["order_checked"] is True
+    assert "is_admin" in pr["diff"] and "absent in the control" in pr["diff"]
+    assert pr["action_statuses"] == {"control": 200, "exploit": 200} and pr["marker_in_exploit_response"] is False
+    assert len(pr["replay_flow_ids"]) == 11 and _used(agent_api) == base + 11   # 2 rounds: 2 resets + 6 reads + 3 actions
+    for i in pr["replay_flow_ids"]:
+        assert agent_api.human.get(f"/api/flows/{i}").json()["source"] == "proof"
+    assert sscope.state["users"]["alice"]["admin"] is True                       # it really changed the target
+    again = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()      # reset_flow: a 2nd run is fine
+    assert again["status"] == "proven"
+
+
+def test_mass_assignment_as_json_body_with_one_added_key(agent_api, sscope):
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + JSONH, '{"name": "alice", "is_admin": 1}')
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + JSONH, '{"name": "alice"}')
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk, reset_flow_id=rs)
+    assert _srec(agent_api, sscope, [x], p)["status"] == "proven"
+
+
+def test_object_takeover_is_proven_control_archives_the_agents_own_order(agent_api, sscope):
+    x, k, chk, rs, p = _order(agent_api, sscope)
+    r = _srec(agent_api, sscope, [x], p, path="/archive?id=2", vuln_class="idor")
+    assert r["status"] == "proven", r["proof_result"]
+    assert "query:id" in r["proof_result"]["diff"] and "'2'" in r["proof_result"]["diff"]
+
+
+def test_without_a_reset_the_proof_needs_fresh_state_and_cannot_be_repeated(agent_api, sscope):
+    x, k, chk, _rs, p = _order(agent_api, sscope, reset=False)
+    _candidate_with(agent_api, sscope, [x], p, "state already changed; give a reset_flow_id or record fresh flows",
+                    path="/archive?id=2")
+    sscope.reset()                                                  # fresh flows / a fresh target
+    r = _srec(agent_api, sscope, [x], p, path="/archive?id=2")
+    assert r["status"] == "proven"
+    again = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    assert again["status"] == "candidate" and again["proof_result"]["reason"].startswith("state already changed")
+    # a reset flow makes it repeatable
+    rs = _flow(agent_api, sscope, "/archive/clear", "POST", ALICE)
+    assert _srec(agent_api, sscope, [x], p | {"reset_flow_id": rs}, path="/archive?id=2")["status"] == "proven"
+
+
+def test_a_reset_that_does_not_restore_the_state_is_a_candidate(agent_api, sscope):
+    x, k, chk, _rs, p = _order(agent_api, sscope, reset=False)
+    noop = _flow(agent_api, sscope, "/archive?id=1", "GET", ALICE)       # harmless GET: restores nothing
+    r = _candidate_with(agent_api, sscope, [x], p | {"reset_flow_id": noop}, "reset did not restore", path="/archive?id=2")
+    assert r["proof_result"]["check_statuses"] == [200]
+
+
+# -- refused: echoes, identities, bindings -----------------------------------------------------------------------
+@pytest.mark.parametrize("enc", ["raw", "url", "double-url", "json-escape", "base64"])
+def test_marker_in_an_action_request_is_refused_in_any_cheap_encoding(agent_api, sscope, enc):
+    import base64
+    from urllib.parse import quote
+    val = {"raw": MARK, "url": quote(MARK, safe=""), "double-url": quote(quote(MARK, safe=""), safe=""),
+           "json-escape": MARK.replace("-", "\\u002d"), "base64": base64.b64encode(MARK.encode()).decode()}[enc]
+    if enc == "json-escape":
+        hdr, bx, bc = JSONH, '{"name": "%s", "is_admin": 1}' % val, '{"name": "%s"}' % val
+    else:
+        hdr, bx, bc = FORM, f"name={val}&is_admin=1", f"name={val}"
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + hdr, bx)
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + hdr, bc)
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    _refused(agent_api, sscope, [x], _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk),
+             "appears in the request of flow")
+
+
+def test_set_my_name_to_the_marker_then_read_my_profile_is_refused(agent_api, sscope):
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, f"name={MARK}")
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    _refused(agent_api, sscope, [x], _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk),
+             f"request of flow {x}")
+
+
+@pytest.mark.parametrize("path", ["/profile?q=ADMIN-PANEL-xyz", "/profile?q=ADMIN%252DPANEL%252Dxyz"])
+def test_marker_in_the_check_request_is_refused(agent_api, sscope, path):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    bad = _flow(agent_api, sscope, path, headers=ALICE)
+    _refused(agent_api, sscope, [x], p | {"check_flow_id": bad}, f"request of flow {bad}")
+
+
+def test_marker_in_the_reset_request_is_refused(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    bad = _flow(agent_api, sscope, "/profile/reset?note=ADMIN-PANEL-xyz", "POST", ALICE)
+    _refused(agent_api, sscope, [x], p | {"reset_flow_id": bad}, f"request of flow {bad}")
+
+
+def test_a_check_with_another_identity_is_refused(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    bob = _flow(agent_api, sscope, "/profile", headers=BOB)
+    anon = _flow(agent_api, sscope, "/profile")
+    for other in (bob, anon):
+        _refused(agent_api, sscope, [x], p | {"check_flow_id": other}, "another identity")
+
+
+def test_a_control_action_with_another_identity_is_refused(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    kb = _flow(agent_api, sscope, "/profile", "POST", BOB + FORM, "name=alice")
+    _refused(agent_api, sscope, [x], p | {"control_action_flow_id": kb}, "headers differ")
+
+
+def test_control_must_differ_in_exactly_one_parameter(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    two = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=bob")        # name changed AND is_admin gone
+    same = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice&is_admin=1")
+    other_path = _flow(agent_api, sscope, "/profile-echo", "POST", ALICE + FORM, "name=alice")
+    other_method = _flow(agent_api, sscope, "/profile", "GET", ALICE)
+    for ctl, text in ((two, "2 parameters differ"), (same, "0 parameters differ"), (other_path, "paths differ"),
+                      (other_method, "method")):
+        _refused(agent_api, sscope, [x], p | {"control_action_flow_id": ctl}, text)
+
+
+def test_a_control_that_moves_the_parameter_elsewhere_is_refused(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    q = _flow(agent_api, sscope, "/profile?is_admin=1", "POST", ALICE + FORM, "name=alice")
+    _refused(agent_api, sscope, [x], p | {"control_action_flow_id": q}, "2 parameters differ")
+
+
+def test_an_opaque_body_is_refused(agent_api, sscope):
+    mp = [["Content-Type", "multipart/form-data; boundary=zz"]]
+    b1 = '--zz\r\nContent-Disposition: form-data; name="name"\r\n\r\nalice\r\n--zz--\r\n'
+    b2 = '--zz\r\nContent-Disposition: form-data; name="name"\r\n\r\nbob\r\n--zz--\r\n'
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + mp, b1)
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + mp, b2)
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    _refused(agent_api, sscope, [x], _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk), "opaque body")
+
+
+def test_the_check_must_be_a_plain_read_on_the_findings_host(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    post = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=zed")
+    with_body = _flow(agent_api, sscope, "/profile", "GET", ALICE + FORM, "a=b")
+    for bad, text in ((post, "must be a GET"), (with_body, "request body"), (x, "different flows"),
+                      (k, "different flows")):
+        _refused(agent_api, sscope, [x], p | {"check_flow_id": bad}, text)
+    same_url = _flow(agent_api, sscope, "/archive/add?id=1", "GET", ALICE)
+    p2 = _sc(action_flow_id=same_url, control_action_flow_id=_flow(agent_api, sscope, "/archive/add?id=2", "GET", ALICE),
+             check_flow_id=_flow(agent_api, sscope, "/archive/add?id=1", "GET", ALICE))
+    _refused(agent_api, sscope, [same_url], p2, "same request as action flow", path="/archive/add?id=1")
+    # another in-scope host: the whole proof lives on the finding's host
+    r = agent_api.post("/api/repeater/send", json={"method": "GET", "headers": ALICE,
+                                                    "url": sscope.origin.replace("127.0.0.1", "localhost") + "/profile"})
+    assert r.status_code == 200
+    _refused(agent_api, sscope, [x], p | {"check_flow_id": r.json()["id"]}, "localhost")
+
+
+def test_a_check_that_is_unsafe_by_override_header_is_a_candidate(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    ov = _flow(agent_api, sscope, "/profile", "GET", ALICE + [["X-HTTP-Method-Override", "DELETE"]])
+    r = _srec(agent_api, sscope, [x], p | {"check_flow_id": ov})
+    assert r["status"] == "candidate" and "not a plain read" in r["proof_result"]["reason"]
+
+
+def test_validation_of_the_parameters_is_400(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    for bad, text in ((p | {"marker": "short"}, "marker"), (p | {"check_flow_id": None}, "check_flow_id"),
+                      (p | {"reset_flow_id": "x"}, "reset_flow_id"), (p | {"reset_flow_id": x}, "different flows"),
+                      (p | {"control_action_flow_id": x}, "different flows")):
+        _refused(agent_api, sscope, [x], bad, text)
+
+
+# -- fails at verification ---------------------------------------------------------------------------------------
+def test_a_control_that_also_produces_the_marker_does_not_prove(agent_api, sscope):
+    """An ordinary profile edit where ANY post makes the profile show the marker: the control does it too."""
+    x = _flow(agent_api, sscope, "/profile-sticky", "POST", ALICE + FORM, "name=alice&is_admin=1")
+    k = _flow(agent_api, sscope, "/profile-sticky", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk, reset_flow_id=rs)
+    r = _candidate_with(agent_api, sscope, [x], p, "also produces the marker", path="/profile-sticky")
+    assert r["proof_result"]["check_statuses"] == [200, 200]
+
+
+def test_a_marker_in_the_control_response_does_not_prove(agent_api, sscope):
+    x = _flow(agent_api, sscope, "/leaky", "POST", ALICE + FORM, "name=alice&is_admin=1")
+    k = _flow(agent_api, sscope, "/leaky", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk, reset_flow_id=rs)
+    _candidate_with(agent_api, sscope, [x], p, "response of the control action", path="/leaky")
+
+
+def test_an_exploit_response_that_holds_the_marker_is_allowed_but_recorded(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope, path="/profile-echo")
+    r = _srec(agent_api, sscope, [x], p, path="/profile-echo")
+    assert r["status"] == "proven" and r["proof_result"]["marker_in_exploit_response"] is True
+    assert "also holds the marker" in r["proof_result"]["reason"]
+
+
+def test_a_change_that_does_not_survive_a_second_read_does_not_prove(agent_api, sscope):
+    """A one-shot flash message: shown by the first read after the exploit, gone at the second."""
+    x = _flow(agent_api, sscope, "/profile-flash", "POST", ALICE + FORM, "name=alice&is_admin=1")
+    k = _flow(agent_api, sscope, "/profile-flash", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/flash", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk, reset_flow_id=rs)
+    _candidate_with(agent_api, sscope, [x], p, "not stable", path="/profile-flash")
+
+
+def test_exploit_that_changes_nothing_does_not_prove(agent_api, sscope):
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice&is_admin=0")
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk)
+    _candidate_with(agent_api, sscope, [x], p, "marker not found in check 3")
+
+
+def test_a_check_that_is_not_a_success_does_not_prove(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    gone = _flow(agent_api, sscope, "/missing", headers=ALICE)
+    _candidate_with(agent_api, sscope, [x], p | {"check_flow_id": gone}, "check 1 answered 404")
+
+
+def test_a_check_that_always_shows_the_marker_is_no_proof(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    sscope.state["users"]["alice"]["admin"] = True
+    always = _flow(agent_api, sscope, "/leaky?x=1", "POST", ALICE)       # a check must be a GET: refused
+    _refused(agent_api, sscope, [x], p | {"check_flow_id": always}, "must be a GET")
+
+
+# -- policy: state changes are unsafe whatever the method; cost; slot ---------------------------------------------
+def test_all_actions_are_unsafe_even_a_get_and_cost_what_the_gate_says(agent_api, sscope):
+    x = _flow(agent_api, sscope, "/archive/add?id=2", "GET", ALICE)
+    k = _flow(agent_api, sscope, "/archive/add?id=1", "GET", ALICE)
+    chk = _flow(agent_api, sscope, "/archive", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/archive/clear", "POST", ALICE)
+    p = proof.normalize({"kind": "state_change", "marker": BOBS, "action_flow_id": x, "control_action_flow_id": k,
+                         "check_flow_id": chk, "reset_flow_id": rs})
+    rows = proof.load_flows(proof.proof_flow_ids(p))
+    pl = proof.plan(p, rows)
+    assert sorted(pl["unsafe_ids"]) == sorted([x, k, rs]) and chk not in pl["unsafe_ids"]
+    assert pl["cost"] == 11 and proof.schedule(p) == [rs, chk, k, chk, x, chk, chk, rs, chk, x, chk]
+    unsafe = [f for f in pl["facts"] if f["unsafe"]]
+    assert len(unsafe) == 5 and all("changes state" in " ".join(f["why"]) for f in unsafe)
+    assert _srec(agent_api, sscope, [x], p | {}, path="/archive/add?id=2")["status"] == "proven"
+
+
+def test_state_change_follows_unsafe_methods_ask_then_approve_or_deny(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
+    before = _used(agent_api)
+    r = _srec(agent_api, sscope, [x], p)
+    assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification needs approval ")
+    assert _used(agent_api) == before and r["proof_result"]["replay_flow_ids"] == []
+    pend = agent_api.human.get("/api/agent/approvals", params={"status": "pending"}).json()["approvals"]
+    host = sscope.origin
+    text = pend[0]["what"]
+    assert "\nthis proof will change state on the target: " in text
+    assert f"POST {host}/profile/reset ×1, POST {host}/profile ×1, POST {host}/profile ×1, POST {host}/profile/reset ×1, POST {host}/profile ×1" in text
+    assert "STATE-CHANGING OR NON-STANDARD REQUESTS (5)" in text and "OTHER REQUESTS (6)" in text
+    assert "state change under test: parameter body:is_admin: only in the exploit action ('1'), absent in the control" in text
+    assert f"reset: POST {host}/profile/reset" in text
+    aid = r["proof_result"]["reason"].rsplit(" ", 1)[1]
+    agent_api.human.post(f"/api/agent/approvals/{aid}/approve")
+    ok = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    assert ok["status"] == "proven" and _used(agent_api) == before + 11
+    agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
+    d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    assert d["status"] == "candidate" and "Denied by agent policy" in d["proof_result"]["reason"]
+    assert _used(agent_api) == before + 11
+
+
+def test_cost_is_charged_and_unsent_requests_are_refunded_on_an_exception(agent_api, sscope, monkeypatch):
+    x, k, chk, rs, p = _mass(agent_api, sscope, reset=False)
+    sscope.reset()
+    base = _used(agent_api)
+    assert _srec(agent_api, sscope, [x], p)["status"] == "proven" and _used(agent_api) == base + 6   # no reset: 6
+    sscope.reset()
+    real, calls = proof._engine_send, {"n": 0}
+
+    def flaky(row, timeout, swap=None):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            raise sqlite3.OperationalError("database is locked")
+        return real(row, timeout, swap)
+    monkeypatch.setattr(proof, "_engine_send", flaky)
+    mid = _used(agent_api)
+    r = _srec(agent_api, sscope, [x], p)
+    assert r["status"] == "candidate" and "failed unexpectedly (OperationalError)" in r["proof_result"]["reason"]
+    assert _used(agent_api) == mid + 4                         # 4 may have gone out, 2 are given back
+    assert calls["n"] == 4                                     # and nothing was retried
+
+
+def test_a_failed_action_is_not_retried(agent_api, sscope, monkeypatch):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    real, seen = proof._engine_send, []
+
+    def count(row, timeout, swap=None):
+        seen.append(row["id"])
+        d = real(row, timeout, swap)
+        if row["id"] == x:
+            d = dict(d, status_code=None, error="boom")
+        return d
+    monkeypatch.setattr(proof, "_engine_send", count)
+    r = _srec(agent_api, sscope, [x], p)
+    assert r["status"] == "candidate" and "exploit action" in r["proof_result"]["reason"]
+    assert seen.count(x) == 1
+
+
+def test_a_busy_slot_is_a_candidate_and_charges_nothing(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    before = _used(agent_api)
+    with proof.slot(OWNER):
+        r = _srec(agent_api, sscope, [x], p)
+    assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification busy, retry")
+    assert _used(agent_api) == before
+
+
+def test_another_agents_flows_are_not_usable_for_a_state_change_proof(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    human_check = _flow(agent_api.human, sscope, "/profile", headers=ALICE)
+    _refused(agent_api, sscope, [x], p | {"check_flow_id": human_check}, "a proof may only use flows you sent yourself")
+
+
+def test_human_may_verify_a_state_change_without_a_charge(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api.human, sscope)
+    r = _srec(agent_api.human, sscope, [x], p)
+    assert r["status"] == "proven" and agentpolicy.all_runs() == []
+
+
+# -- review of state_change (feat/proof-state, 6d41854): every PoC that produced a fake "proven" ------------------
+class _TH(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def _go(self):
+        st = self.server.st
+        st["hits"] += 1
+        u = urlsplit(self.path)
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        p = {k: v[0] for k, v in parse_qs(u.query).items()} | {k: v[0] for k, v in parse_qs(raw).items()}
+        post, status, body = self.command == "POST", 200, "ok"
+        if u.path == "/reset":
+            st.update(addrs=[], email="a@x", items=["note"], hits=0)
+        elif u.path == "/addr" and post:                  # add an address: any value
+            st["addrs"].append(p.get("a", ""))
+        elif u.path == "/addrs":
+            body = f"You have {len(st['addrs'])} saved addresses"
+        elif u.path == "/email" and post:                 # CSRF-protected email change
+            if p.get("csrf") != "good":
+                status, body = 403, "bad token"
+            else:
+                st["email"] = p.get("email", "")
+                st["changed"] = True
+        elif u.path == "/email2" and post:                # a PIN-protected change (a parameter that is no token)
+            if p.get("pin") != "1234":
+                status, body = 403, "bad pin"
+            else:
+                st["changed"] = True
+        elif u.path == "/me":
+            body = "Account page" + (" - your email address was changed" if st.get("changed") else "")
+        elif u.path == "/item" and post:                  # action selector
+            if p.get("action") == "delete":
+                st["items"] = []
+        elif u.path == "/items":
+            body = "items: " + (", ".join(st["items"]) or "Nothing here yet")
+        elif u.path == "/home":                           # a threshold: after 4 requests a captcha box shows
+            body = "home" + (" Please solve the captcha" if st["hits"] > 4 else "")
+        else:
+            status, body = 404, "nf"
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _go
+
+
+@pytest.fixture
+def tgt():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _TH)
+    srv.st = {"addrs": [], "email": "a@x", "items": ["note"], "hits": 0}
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv.origin = f"http://127.0.0.1:{srv.server_address[1]}"
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    yield srv
+    config.save(before)
+    srv.shutdown()
+
+
+
+def _sx(x, k, chk, marker, rs=None):
+    p = {"kind": "state_change", "marker": marker, "action_flow_id": x, "control_action_flow_id": k,
+         "check_flow_id": chk}
+    if rs:
+        p["reset_flow_id"] = rs
+    return p
+
+
+def test_h1_a_padded_echo_of_a_plain_form_edit_is_refused(agent_api, sscope):
+    """name=zzqq77 vs name=alice, marker 'Profile of zzqq77': the page text around the value does not make it a
+    consequence. Also in other cases and encodings of the value."""
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=zzqq77")
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    for marker in ("Profile of zzqq77", "PROFILE OF ZZQQ77", "Profile of zzqq77".replace("zzqq77", "zzqq%3777"),
+                   "Profile of zzqq77!"):
+        _refused(agent_api, sscope, [x], _sx(x, k, chk, marker, rs), "contains the value of the differing parameter")
+    import base64
+    b64 = base64.b64encode(b"zzqq77").decode()
+    _refused(agent_api, sscope, [x], _sx(x, k, chk, f"Profile of {b64}", rs), "contains the value of the differing")
+    # the control's value counts too, and a JSON value too
+    jx = _flow(agent_api, sscope, "/profile", "POST", ALICE + JSONH, '{"name": "zzqq77"}')
+    jk = _flow(agent_api, sscope, "/profile", "POST", ALICE + JSONH, '{"name": "alice"}')
+    _refused(agent_api, sscope, [jx], _sx(jx, jk, chk, "Profile of alice", rs), "contains the value of the differing")
+    _refused(agent_api, sscope, [jx], _sx(jx, jk, chk, "Profile of zzqq77", rs), "contains the value of the differing")
+
+
+def test_h1_short_values_and_unrelated_markers_are_not_affected(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)                 # is_admin=1 (1 character) vs absent
+    assert _srec(agent_api, sscope, [x], p)["status"] == "proven"
+
+
+def test_h2_a_counter_that_follows_the_number_of_actions_does_not_prove_with_a_reset(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=home")
+    k = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=work")
+    chk = _flow(agent_api, tgt, "/addrs", headers=ALICE)
+    rs = _flow(agent_api, tgt, "/reset", "POST", ALICE)
+    r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "have 2 saved", rs), path="/addr")
+    assert r["status"] == "candidate" and "check 6" in r["proof_result"]["reason"], r
+    assert "request count / order" in r["proof_result"]["reason"]
+
+
+def test_h2_a_counter_without_a_reset_stays_a_candidate_as_a_count(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=home")
+    k = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=work")
+    chk = _flow(agent_api, tgt, "/addrs", headers=ALICE)
+    tgt.st["addrs"] = []                                          # fresh state, one round only
+    r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "have 2 saved"), path="/addr")
+    assert r["status"] == "candidate" and "a count or a time" in r["proof_result"]["reason"], r
+    assert r["proof_result"]["order_checked"] is False
+
+
+def test_h2_a_threshold_page_does_not_prove_with_a_reset_and_reports_one_round_without(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=1")
+    k = _flow(agent_api, tgt, "/addr", "POST", ALICE + FORM, "a=2")
+    chk = _flow(agent_api, tgt, "/home", headers=ALICE)
+    rs = _flow(agent_api, tgt, "/reset", "POST", ALICE)
+    r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "solve the captcha", rs), path="/addr")
+    assert r["status"] == "candidate" and "request count / order" in r["proof_result"]["reason"], r
+    # accepted limit (named in docs/plans/proof.md): without a reset there is one round only; it is reported
+    tgt.st["hits"] = 0
+    r2 = _srec(agent_api, tgt, [x], _sx(x, k, chk, "solve the captcha"), path="/addr")
+    assert r2["status"] == "proven" and r2["proof_result"]["order_checked"] is False
+
+
+def test_h3_a_token_parameter_as_the_difference_is_refused(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/email", "POST", ALICE + FORM, "email=b@x&csrf=good")
+    k = _flow(agent_api, tgt, "/email", "POST", ALICE + FORM, "email=b@x&csrf=bad")
+    chk = _flow(agent_api, tgt, "/me", headers=ALICE)
+    _refused(agent_api, tgt, [x], _sx(x, k, chk, "email address was changed"), "looks like a token", path="/email")
+    for name in ("_csrf", "XSRF-TOKEN", "authenticity_token", "nonce", "State", "_wpnonce", "access_token"):
+        a = _flow(agent_api, tgt, "/email", "POST", ALICE + FORM, f"email=b@x&{name}=good")
+        b = _flow(agent_api, tgt, "/email", "POST", ALICE + FORM, f"email=b@x&{name}=bad")
+        _refused(agent_api, tgt, [a], _sx(a, b, chk, "email address was changed"), "looks like a token", path="/email")
+
+
+def test_h3_a_rejected_control_is_no_control(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/email2", "POST", ALICE + FORM, "email=b@x&pin=1234")
+    k = _flow(agent_api, tgt, "/email2", "POST", ALICE + FORM, "email=b@x&pin=0000")
+    chk = _flow(agent_api, tgt, "/me", headers=ALICE)
+    tgt.st["changed"] = False
+    r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "email address was changed"), path="/email2")
+    assert r["status"] == "candidate" and "a rejected control is no control" in r["proof_result"]["reason"], r
+    assert r["proof_result"]["action_statuses"] == {"control": 403, "exploit": 200}
+
+
+def test_accepted_limits_still_prove_and_show_what_differs(agent_api, sscope, tgt):
+    """Named in docs/plans/proof.md: the engine cannot tell WHOSE object it is (own object vs a missing id) or
+    whether the differing parameter is a vulnerability (action=delete vs view). The report shows the diff."""
+    x = _flow(agent_api, sscope, "/archive?id=1", "POST", ALICE)
+    k = _flow(agent_api, sscope, "/archive?id=99", "POST", ALICE)
+    chk = _flow(agent_api, sscope, "/archive", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/archive/clear", "POST", ALICE)
+    r = _srec(agent_api, sscope, [x], _sx(x, k, chk, "of alice: a book", rs), path="/archive?id=1")
+    assert r["status"] == "proven" and "query:id" in r["proof_result"]["diff"]
+    x = _flow(agent_api, tgt, "/item", "POST", ALICE + FORM, "id=1&action=delete")
+    k = _flow(agent_api, tgt, "/item", "POST", ALICE + FORM, "id=1&action=view")
+    chk = _flow(agent_api, tgt, "/items", headers=ALICE)
+    rs = _flow(agent_api, tgt, "/reset", "POST", ALICE)
+    r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "Nothing here yet", rs), path="/item")
+    assert r["status"] == "proven" and "body:action" in r["proof_result"]["diff"]
+
+
+def test_m2_at_most_three_verifications_per_finding_for_every_kind(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    r = _srec(agent_api, sscope, [x], p)
+    assert r["status"] == "proven" and r["proof_result"]["attempts"] == 1
+    for n in (2, 3):
+        assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["proof_result"]["attempts"] == n
+    before = _used(agent_api)
+    last = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    assert last["status"] == "candidate" and last["proof_result"]["reason"].startswith("verification limit reached")
+    assert _used(agent_api) == before and last["proof_result"]["attempts"] == 3
+    assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "candidate"
+    # a human is not limited and does not burn the agent's attempts
+    assert agent_api.human.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "proven"
+
+
+def test_m2_the_limit_covers_the_other_kinds_and_refusals_do_not_count(agent_api, scope):
+    v, p = _idor(agent_api, scope)
+    agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "allow"}})
+    r = _record(agent_api, scope, [v], p, path="/order/2")
+    for _ in range(2):
+        assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "proven"
+    again = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
+    assert again["status"] == "candidate" and "verification limit reached" in again["proof_result"]["reason"]
+    # busy slots and pending approvals do not use up attempts
+    r2 = _record(agent_api, scope, [v], p, path="/order/2")
+    with proof.slot(OWNER):
+        assert agent_api.post(f"/api/agent/findings/{r2['id']}/verify").json()["proof_result"]["reason"].startswith("verification busy")
+    assert agent_api.post(f"/api/agent/findings/{r2['id']}/verify").json()["proof_result"]["attempts"] == 2
+
+
+def test_l2_head_is_not_a_read(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    head = _flow(agent_api, sscope, "/profile", "HEAD", ALICE)
+    _refused(agent_api, sscope, [x], p | {"check_flow_id": head}, "must be a GET")
+
+
+def test_l3_reset_and_check_are_bound_to_the_actions(agent_api, sscope):
+    x, k, chk, rs, p = _mass(agent_api, sscope)
+    bob_reset = _flow(agent_api, sscope, "/profile/reset", "POST", BOB)
+    _refused(agent_api, sscope, [x], p | {"reset_flow_id": bob_reset}, "reset flow")
+    other = ThreadingHTTPServer(("127.0.0.1", 0), _SH)
+    other.state = _fresh_state()
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        o = f"http://127.0.0.1:{other.server_address[1]}"
+        r = agent_api.post("/api/repeater/send", json={"method": "GET", "url": o + "/profile", "headers": ALICE})
+        r2 = agent_api.post("/api/repeater/send", json={"method": "POST", "url": o + "/profile/reset", "headers": ALICE})
+        _refused(agent_api, sscope, [x], p | {"check_flow_id": r.json()["id"]}, "scheme / port")
+        _refused(agent_api, sscope, [x], p | {"reset_flow_id": r2.json()["id"]}, "scheme / port")
+    finally:
+        other.shutdown()
