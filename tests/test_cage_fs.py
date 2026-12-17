@@ -376,7 +376,9 @@ def test_M1_data_dir_outside_home_and_tmp_is_not_readable(env, tmp_path, monkeyp
 def test_L2_unreachable_mount_list_travels_in_a_file_not_the_env(env, tmp_path, monkeypatch, capfd):
     """A host with very many mounts must not overflow the one env string (E2BIG at 128 KiB)."""
     set_scope([env["ips"][0]])
-    monkeypatch.setattr(cage, "unreachable_mounts", lambda: [f"/nonexistent/mount/{i:06d}/" + "x" * 90 for i in range(4000)])
+    real = cage.unreachable_mounts()          # keep the host's own (e.g. Docker overlays) so the cage still starts
+    monkeypatch.setattr(cage, "unreachable_mounts",
+                        lambda: real + [f"/nonexistent/mount/{i:06d}/" + "x" * 90 for i in range(4000)])
     wd = tmp_path / "work"
     wd.mkdir()
     args = cage.build_parser().parse_args([
