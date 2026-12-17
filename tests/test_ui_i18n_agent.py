@@ -28,6 +28,7 @@ def test_agent_pane_uses_only_defined_keys():
     used = set(re.findall(r'data-i18n(?:-html|-ph|-title)?="(ag\.[\w.]+)"', pane))
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     used |= set(re.findall(r'\bt\("(ag\.[\w.]+)"', app))
+    used = {k for k in used if not k.endswith(".")}  # "ag.st." + status are built at run time
     tr, en = _dicts()
     assert used
     assert used <= _keys(tr) and used <= _keys(en), sorted(used - (_keys(tr) & _keys(en)))
