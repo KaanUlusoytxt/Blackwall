@@ -47,7 +47,7 @@ DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
 AGENT_MODULE = "blackwall.hunt_agent"
 PROMPT_VARIANTS = ("full", "minimal")   # same names as hunt_agent's (a test pins it)
-DEFAULT_PROMPT_VARIANT = "full"
+DEFAULT_PROMPT_VARIANT = "minimal"
 # the agent SDK's bundled CLI must not wait on telemetry / update hosts the cage blocks
 CLI_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
 STOP_REASONS = ("done", "max_turns", "budget", "error", "interrupted")

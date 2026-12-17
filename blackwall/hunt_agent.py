@@ -46,7 +46,7 @@ DEFAULT_MAX_TURNS = 60          # same as the launcher's (hunt.DEFAULT_MAX_TURNS
 DEFAULT_MAX_USD = 5.0
 AUTH_MODES = ("api-key", "subscription")
 PROMPT_VARIANTS = ("full", "minimal")   # full = SYSTEM_PROMPT + FINISH_CHECK; minimal = SYSTEM_PROMPT_MINIMAL, the first finish() ends
-DEFAULT_PROMPT_VARIANT = "full"
+DEFAULT_PROMPT_VARIANT = "minimal"
 CONFIDENCE = ("low", "medium", "high")
 # Allowed tool names: an EXPLICIT list (no wildcard), so a new Blackwall MCP tool is never available to a
 # hunt by accident. Everything else is denied (see _guard / _can_use_tool). The hunt is pinned to ONE host

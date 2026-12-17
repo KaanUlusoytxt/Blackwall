@@ -312,8 +312,8 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
     assert "DISABLE_TELEMETRY" not in os.environ                                  # restored afterwards
     assert a.cmd == [sys.executable, "-m", "blackwall.hunt_agent", "--target", "https://target.test/app",
                      "--model", "m1", "--max-turns", "9", "--max-usd", "5.0", "--max-minutes", "3",
-                     "--auth", "api-key", "--prompt-variant", "full", "--out", str(out.resolve() / "work")]
-    assert start["prompt_variant"] == "full"
+                     "--auth", "api-key", "--prompt-variant", "minimal", "--out", str(out.resolve() / "work")]
+    assert start["prompt_variant"] == "minimal"
     final = json.loads((out / "run.json").read_text())
     assert final["stop_reason"] == "done" and final["exit_code"] == 0 and final["finished_at"]
     assert final["findings"] == 3 and final["findings_proven"] == 2 and final["findings_candidate"] == 1
@@ -692,7 +692,7 @@ def test_hunt_prints_proven_and_candidate_counts(hunt_env, tmp_path, capsys):
 
 def test_prompt_variant_is_hidden_validated_and_travels_to_the_agent(hunt_env, tmp_path):
     from blackwall import hunt_agent
-    assert hunt.PROMPT_VARIANTS == hunt_agent.PROMPT_VARIANTS and hunt.DEFAULT_PROMPT_VARIANT == "full"
+    assert hunt.PROMPT_VARIANTS == hunt_agent.PROMPT_VARIANTS and hunt.DEFAULT_PROMPT_VARIANT == "minimal"
     assert "prompt-variant" not in hunt.build_parser().format_help()
     with pytest.raises(SystemExit):
         hunt.build_parser().parse_args(["u", "--prompt-variant", "nope"])

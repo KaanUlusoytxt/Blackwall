@@ -644,7 +644,7 @@ def test_report_shows_the_proof_mode_and_what_the_control_changed(tmp_path):
 
 # --- prompt variants (A/B measurement): full = SYSTEM_PROMPT + FINISH_CHECK, minimal = SYSTEM_PROMPT_MINIMAL ---
 def test_variant_selects_the_system_prompt_end_to_end(env):
-    for variant, want in (("minimal", ha.SYSTEM_PROMPT_MINIMAL), ("full", ha.SYSTEM_PROMPT), (None, ha.SYSTEM_PROMPT)):
+    for variant, want in (("minimal", ha.SYSTEM_PROMPT_MINIMAL), ("full", ha.SYSTEM_PROMPT), (None, ha.SYSTEM_PROMPT_MINIMAL)):
         a = args_for(env / variant if variant else env / "default")
         if variant:
             a = ha.parse_args(["--target", a.target, "--out", a.out, "--max-turns", "5", "--prompt-variant", variant])
@@ -655,7 +655,7 @@ def test_variant_selects_the_system_prompt_end_to_end(env):
             yield result_msg()
         ha.run(a, query_fn=q)
         assert seen["prompt"] == want
-        assert load(a, "result.json")["prompt_variant"] == (variant or "full")
+        assert load(a, "result.json")["prompt_variant"] == (variant or "minimal")
 
 
 def test_unknown_variant_is_refused():
