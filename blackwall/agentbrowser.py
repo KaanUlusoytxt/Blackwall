@@ -214,6 +214,10 @@ class AgentSession:
             try:
                 if info.get("type") == "page":
                     self.b.call("Page.enable", {}, sid)
+                    # A window.open popup stays frozen (no navigation, no paint, and its opener's
+                    # window.open blocks) until the debugger that auto-attached resumes it, even though
+                    # the event says waitingForDebugger=false. A no-op for an ordinary tab.
+                    self.b.call("Runtime.runIfWaitingForDebugger", {}, sid)
                     self._note_page(info.get("targetId", ""))
                 else:
                     self.b.call("Target.detachFromTarget", {"sessionId": sid})   # workers/frames: nothing to read
@@ -319,10 +323,36 @@ class AgentSession:
             raise AgentBrowserError(f"JS error: {r.get('description')}")
         return r.get("value")
 
+    def _leave_stuck_tab(self, exc: Exception) -> tuple[str, Any]:
+        """The current tab does not answer: move to another tab that does, so one frozen tab cannot
+        leave the whole session dead. If none answers, name the stuck tab(s) in the error."""
+        stuck = []
+        order = [self.target] + [t["targetId"] for t in reversed(self._pages()) if t["targetId"] != self.target]
+        urls = {t["targetId"]: t.get("url", "") for t in self._pages()}
+        for tid in order:
+            if tid != self.target:
+                try:
+                    self._attach(tid)
+                except cdp.CDPError:
+                    stuck.append(tid)
+                    continue
+            try:
+                self.b.call("Runtime.evaluate", {"expression": "1"}, self.sid, timeout=3)
+                return self.sid, self._eval("location.href")
+            except cdp.CDPError:
+                stuck.append(tid)
+        raise AgentBrowserError(f"{exc}; unresponsive tab(s): " +
+                                ", ".join(f"{t} ({_clip(urls.get(t, ''), 80)})" for t in stuck))
+
     def info(self) -> dict:
         try:
             sid = self._ensure_page()
-            url = self._eval("location.href")
+            try:
+                url = self._eval("location.href")
+            except cdp.CDPError as exc:
+                if "timeout" not in str(exc):
+                    raise
+                sid, url = self._leave_stuck_tab(exc)   # raises AgentBrowserError if nothing answers
             title = self._eval("document.title")
         except (cdp.CDPError, AgentBrowserError) as exc:
             return {"name": self.name, "alive": False, "error": str(exc)}
