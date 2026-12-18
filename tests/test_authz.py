@@ -72,6 +72,17 @@ class _App(BaseHTTPRequestHandler):
             return self._reply(200, "<html><body>" + "Welcome to the portal page. " * 12 + f"You asked for {pid}.</body></html>")
         if path == "/api/me/self":          # identity-free: every caller gets THEIR OWN record, same shape
             return self._reply(200, json.dumps({"id": me, "name": "User " + me, "role": "member", "plan": "free", "bio": "x" * 300}))
+        if path.startswith("/space/"):       # another user's space: a plain redirect to the caller's own
+            if pid != me:
+                text = f"Found. Redirecting to /space/{me}"
+                self.send_response(302)
+                self.send_header("Location", f"/space/{me}")
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(text)))
+                self.end_headers()
+                self.wfile.write(text.encode())
+                return
+            return self._reply(200, "<html><body>" + "Space content. " * 600 + "</body></html>")
         if path.startswith("/api/files/delete"):   # 200 whatever happens; the body tells
             return self._reply(200, '{"deleted": true}' if me == "100" else '{"deleted": false}')
         if path == "/api/grant":           # state-changing: the 2nd grant by the owner fails
@@ -760,3 +771,44 @@ def test_names_object_or_user():
     assert not authz.names_object_or_user(url, '{"serverSocketVersion":"4.7.5","serverProtocolVersion":5}')
     assert authz.names_object_or_user(url, '{"id":"2661419850488"}')
     assert authz.names_object_or_user(url, '{"owner":"a@b.test"}')
+
+
+# -- field round: a 2xx original answered with a redirect elsewhere ----------------------
+def test_2xx_original_redirected_to_another_place_is_enforced():
+    """Privileged: 200 with a 10 kB page. Low: 302 to ANOTHER object's page with a 53-byte body. The statuses
+    differ, so the reason must not say "same status"; the low user was sent away: enforced."""
+    oid, other = "65f1a2b3c4d5e6f7a8b0", "65f1a2b3c4d5e6f7a8b9"
+    url = f"https://app.test/workplace/{oid}"
+    orig = active.Resp(200, "<html>" + "x" * 10_000 + "</html>", [("Content-Type", "text/html")], 0.0)
+    body = f"Found. Redirecting to /workplace/{other}"
+    assert len(body) == 53
+    low = active.Resp(302, body, [("Location", f"/workplace/{other}")], 0.0)
+    v, why = authz.judge(orig, low, None, url=url)
+    assert v == "enforced" and "redirected elsewhere" in why and "same status" not in why, why
+    # the unauthenticated replay sent to the login page stays enforced
+    assert authz.judge(orig, active.Resp(302, "Found.", [("Location", "/login")], 0.0), None, url=url)[0] == "enforced"
+    # another host (single sign-on) is elsewhere too
+    sso = active.Resp(302, "", [("Location", "https://id.test/start")], 0.0)
+    assert authz.judge(orig, sso, None, url=url)[0] == "enforced"
+
+
+def test_redirect_to_the_same_path_is_unknown_with_a_true_reason():
+    url = "http://app.test/workplace/42"
+    orig = active.Resp(200, "<html>" + "x" * 5000 + "</html>", [], 0.0)
+    for loc in ("https://app.test/workplace/42", "/workplace/42/"):
+        v, why = authz.judge(orig, active.Resp(301, "", [("Location", loc)], 0.0), None, url=url)
+        assert v == "unknown" and why.startswith("status 200 -> 301"), (loc, why)
+    # a redirect without Location, or a redirect original, is not "redirected elsewhere"
+    assert authz.judge(orig, active.Resp(302, "", [], 0.0), None, url=url)[0] == "unknown"
+    moved = active.Resp(302, "", [("Location", "/a")], 0.0)
+    assert authz.judge(moved, active.Resp(302, "", [("Location", "/b")], 0.0), None, url=url)[0] != "enforced"
+
+
+def test_low_replay_redirected_to_its_own_object_is_enforced_end_to_end(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/space/100")
+    b = _flow(app_server, "sessB", "/space/200")
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b}).json()["job_id"])
+    row = job["rows"][0]
+    assert row["orig_status"] == 200 and row["low"]["status"] == 302
+    assert row["low"]["verdict"] == "enforced" and "redirected elsewhere" in row["low"]["reason"], row["low"]
+    assert job["found"] == []

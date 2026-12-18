@@ -8,10 +8,12 @@ Each original request (made as a privileged user) is replayed twice:
 
 Each replay is compared with the original response:
 
-* ``enforced``   — status changed to 401/403/404, a redirect to a login page, the
-  enforcement regex matched, or the content clearly differs;
+* ``enforced``   — status changed to 401/403/404, a redirect to a login page (or, for a
+  2xx original, a redirect anywhere else), the enforcement regex matched, or the content
+  clearly differs;
 * ``bypassed``   — same status and (nearly) the same content as the original;
-* ``unknown``    — same status but different content (needs a human look).
+* ``unknown``    — same status but different content, or another status that is no clear
+  denial (needs a human look).
 
 A ``bypassed`` result on a non-trivial original response becomes an issue.
 
@@ -29,7 +31,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, passive
@@ -93,13 +95,31 @@ def negative_body(text: str) -> Optional[str]:
     return None
 
 
-def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern]) -> str:
+REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
+    """The original got content (2xx) and the replay a redirect to another place (another host or path than
+    ``url``; any Location when ``url`` is unknown): the replay was sent away instead of served. A redirect to the
+    same path (http -> https, a trailing slash) proves nothing."""
+    loc = rep.header("location")
+    if not (orig.status is not None and 200 <= orig.status < 300 and rep.status in REDIRECTS and loc):
+        return False
+    if not url:
+        return True
+    to, here = urlsplit(urljoin(url, loc)), urlsplit(url)
+    return (to.netloc.lower(), to.path.rstrip("/")) != (here.netloc.lower(), here.path.rstrip("/"))
+
+
+def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], url: str = "") -> str:
     if rep.error or rep.status is None:
         return "error"
     if rep.status in (401, 403, 404) and orig.status not in (401, 403, 404):
         return "enforced"
     loc = rep.header("location")
-    if rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(loc) and not LOGIN_HINT.search(orig.header("location")):
+    if rep.status in REDIRECTS and LOGIN_HINT.search(loc) and not LOGIN_HINT.search(orig.header("location")):
+        return "enforced"
+    if redirected_away(orig, rep, url):
         return "enforced"
     if enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text):
         return "enforced"
@@ -312,7 +332,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
-        v = verdict(orig, rep, enforce_rx)
+        v = verdict(orig, rep, enforce_rx, url)
         if v == "bypassed" and carries_no_data(orig.text):
             return "unknown", EMPTY_WHY
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
@@ -324,6 +344,10 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 return "unknown", OWN_IDENTITY_WHY
             if url and other_object(url, orig.text, rep.text):
                 return "unknown", OTHER_OBJECT_WHY
+        if v == "enforced" and redirected_away(orig, rep, url):
+            return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
+        if v == "unknown" and rep.status != orig.status:
+            return v, f"status {orig.status} -> {rep.status}, check manually"
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -396,7 +420,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
             if base.method.upper() in SAFE_METHODS or job.get("baseline_unsafe"):
                 baseline = await send(base.url, cleaned(base.headers) + low_headers, base.body)
-                bv, bwhy = judge(orig, baseline, enforce_rx)
+                bv, bwhy = judge(orig, baseline, enforce_rx, url=base.url)
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy}
                 if bv == "bypassed" and not trivial:
                     report("authz-bypass", base,

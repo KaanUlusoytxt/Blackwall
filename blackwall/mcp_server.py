@@ -778,6 +778,7 @@ def run_authz(
     ignored); empty/tiny/much smaller/error-shaped bodies and identical ones are "unknown".
     A 2xx reply whose JSON body refuses ({"deleted": false}, {"success": false}, "error"/"errors"
     set, "status": "error"/"denied"/"forbidden", ...) while the original's does not is "enforced".
+    So is a redirect (3xx) to another path or host where the original got a 2xx.
     A low replay equal to the low user's OWN earlier response for the same method + path in
     History (identity-free paths such as /me or /.../self return each caller their own record) is
     "unknown", never "bypassed" (the record is found by cookie overlap, not an identical Cookie
