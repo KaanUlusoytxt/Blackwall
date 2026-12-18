@@ -890,3 +890,19 @@ def test_enforce_regex_turns_a_soft_200_denial_into_enforced():
     assert authz.judge(data, soft2, rx)[0] == "enforced"
     # the original matching the regex too: the rule does not apply
     assert authz.judge(soft, soft, rx)[0] == "bypassed"
+
+
+def test_own_record_needs_the_same_query(api):
+    """uctanuca-3: with the id in the query (``/acct?id=1`` vs the low user's ``/acct?id=2``) the low session's
+    record at the same path is another object, not "its own record" of the tested one."""
+    from blackwall.web import app as webapp
+    host = "own-query.example.test"
+    _hist_flow(host, "sid=B1", "/acct?id=2", '{"who":"B"}')
+    _hist_flow(host, "sid=B1", "/me", '{"who":"B"}')
+    low = [("Cookie", "sid=B1")]
+    _stored, own = webapp._authz_history(0, active.Base("GET", f"https://{host}/acct?id=1", [("Cookie", "sid=A1")], b""), low)
+    assert own is None
+    _stored, own = webapp._authz_history(0, active.Base("GET", f"https://{host}/acct?id=2", [("Cookie", "sid=A1")], b""), low)
+    assert own is not None
+    _stored, own = webapp._authz_history(0, active.Base("GET", f"https://{host}/me", [("Cookie", "sid=A1")], b""), low)
+    assert own is not None and '"B"' in own.text

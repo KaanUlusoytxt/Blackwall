@@ -36,6 +36,7 @@ import json
 import os
 import re
 import secrets
+import statistics
 from typing import Any, Optional, Union, get_args
 
 import httpx
@@ -797,9 +798,12 @@ def run_intruder(
     Use it for fuzzing, credential/password attempts, and enumeration. Waits until the
     job finishes (or max_wait).
 
-    A large result is summarised: `groups` counts every row by status/length, and `results` shows at
-    most 100 rows (about 30k characters), the rare status/length/grep combinations and errors first
-    (the outliers an enumeration looks for). `omitted` says how many rows were left out.
+    A large result is summarised: `groups` counts every row by status/length (with its duration_ms
+    min/max), and `results` shows at most 100 rows (about 30k characters), slow rows (duration far above
+    the median: time-based blind injection), rows with session notes, then the rare status/length/grep
+    combinations and errors first (the outliers an enumeration looks for). `slow` counts the slow rows,
+    `omitted` says how many rows were left out. Each row's `flow_id` (when stored in History) opens its
+    full request/response with get_flow.
 
     Args:
         request_text: raw HTTP request containing §...§ marked positions.
@@ -889,6 +893,10 @@ def run_intruder(
             item["grep"] = {term: bool(hit) for term, hit in zip(grep_terms, row.get("grep", []))}
         if row.get("session"):
             item["session_notes"] = row["session"]
+        if row.get("flow_id") is not None:         # its History flow: read it with get_flow, cite it as evidence
+            item["flow_id"] = row["flow_id"]
+        if row.get("regex_timeout"):               # an extract regex hit the time limit (not "no match")
+            item["regex_timeout"] = True
         results.append(item)
 
     note = None
@@ -914,18 +922,37 @@ INTRUDER_MAX_CHARS = 30_000       # and at most about this much JSON for the sho
 
 
 def _intruder_rows(results: list[dict]) -> dict:
-    """``{"results": rows}`` when the table is small; else ``groups`` (count per status/length), the most telling
-    rows (rare status/length/grep combinations and errors first, then by index) and the omitted count."""
+    """``{"results": rows}`` when the table is small; else ``groups`` (count and duration range per status/length),
+    the most telling rows (slow rows, rows with session notes and rare status/length/grep combinations and
+    errors first, then by index), the omitted count and ``slow`` (rows far slower than the median)."""
     if len(results) <= INTRUDER_MAX_ROWS and len(json.dumps(results, default=str)) <= INTRUDER_MAX_CHARS:
         return {"results": results}
 
     def key(r):
-        return (r["status"], r["length"], bool(r["error"]), tuple((r.get("grep") or {}).values()))
+        # session notes are part of the group: rare when few rows carry them, ordinary when every row does
+        return (r["status"], r["length"], bool(r["error"]), tuple((r.get("grep") or {}).values()),
+                bool(r.get("session_notes")))
+
+    # A time-based blind injection answers with the same status and length, only later: such a row is slow
+    # when its duration is clearly above the table's median. Rows without a duration are never slow.
+    durs = [r["duration_ms"] for r in results if r.get("duration_ms") is not None]
+    slow_at = None
+    if durs:
+        med = statistics.median(durs)
+        slow_at = max(3 * med, med + 1000)
+
+    def is_slow(r):
+        return slow_at is not None and r.get("duration_ms") is not None and r["duration_ms"] >= slow_at
 
     seen: dict = {}
     for r in results:
         seen[key(r)] = seen.get(key(r), 0) + 1
-    ranked = sorted(results, key=lambda r: (seen[key(r)], not any((r.get("grep") or {}).values()), r["index"]))
+
+    def rarity(r):
+        return 0 if is_slow(r) else seen[key(r)]
+
+    n_slow = sum(1 for r in results if is_slow(r))
+    ranked = sorted(results, key=lambda r: (rarity(r), not any((r.get("grep") or {}).values()), r["index"]))
     shown, size = [], 0
     for r in ranked:
         n = len(json.dumps(r, default=str))
@@ -935,17 +962,22 @@ def _intruder_rows(results: list[dict]) -> dict:
         size += n
     groups: dict = {}
     for r in results:
-        g = (r["status"], r["length"])
-        groups[g] = groups.get(g, 0) + 1
-    group_rows = [{"status": st, "length": ln, "count": n}
-                  for (st, ln), n in sorted(groups.items(), key=lambda kv: -kv[1])]
+        g = groups.setdefault((r["status"], r["length"]), [0, []])
+        g[0] += 1
+        if r.get("duration_ms") is not None:
+            g[1].append(r["duration_ms"])
+    group_rows = [{"status": st, "length": ln, "count": n,
+                   "duration_ms": {"min": min(d), "max": max(d)} if d else None}
+                  for (st, ln), (n, d) in sorted(groups.items(), key=lambda kv: -kv[1][0])]
     omitted = len(results) - len(shown)
     return {
         "groups": group_rows[:50],
         **({"groups_omitted": len(group_rows) - 50} if len(group_rows) > 50 else {}),
         "omitted": omitted,
-        "results_note": (f"{omitted} of {len(results)} rows not shown (rare status/length/grep rows first); "
-                         "groups counts all rows"),
+        **({"slow": n_slow} if n_slow else {}),
+        "results_note": (f"{omitted} of {len(results)} rows not shown (slow rows, rows with session notes and rare "
+                         "status/length/grep rows first; slow = duration_ms >= max(3 x median, median + 1000 ms)); "
+                         "groups counts all rows and gives their duration range"),
         "results": sorted(shown, key=lambda r: r["index"]),
     }
 
@@ -1188,6 +1220,8 @@ def jwt_sign(
     alg: str = "HS256",
     secret: str = "",
     header: Optional[dict] = None,
+    private_key_pem: str = "",
+    jku: str = "",
 ) -> dict:
     """Create/sign a JWT (Blackwall JWT). alg="none" for unsigned, "HS256" to sign with a secret,
     "RS256" for jwk header injection.
@@ -1195,17 +1229,22 @@ def jwt_sign(
     Use it for alg:none vulnerability tests, forging tokens with a known secret, and the jwk header
     injection attack: RS256 signs with a freshly generated RSA-2048 key and embeds its public key in
     the header as "jwk" (with "kid"). The RS256 reply also carries "jwk", "jwks" ({"keys": [jwk]})
-    and "private_key" (PEM); every RS256 call uses a new key.
+    and "private_key" (PEM); every RS256 call uses a new key unless private_key_pem is given.
 
     Args:
         payload: JWT payload dict.
         alg: "none" | "HS256" | "RS256" (anything else is refused).
         secret: secret key for HS256.
         header: header fields to add/override (optional); alg is always set from `alg`.
+        private_key_pem: RS256 only: sign with this RSA private key (PEM, e.g. a previous reply's
+            "private_key") instead of a fresh one, so the hosted jwks stays valid across calls.
+        jku: RS256 only: jku header injection: header gets kid + alg + jku=<this URL> and NO embedded jwk;
+            host the reply's "jwks" at that URL (e.g. with exploit_server).
     """
     _check_blackwall_running()
     with _client() as c:
-        r = c.post("/api/jwt/sign", json={"payload": payload, "alg": alg, "secret": secret, "header": header})
+        r = c.post("/api/jwt/sign", json={"payload": payload, "alg": alg, "secret": secret, "header": header,
+                                          "private_key_pem": private_key_pem, "jku": jku})
     _raise_for(r)
     return r.json()
 
