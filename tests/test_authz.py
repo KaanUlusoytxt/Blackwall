@@ -775,7 +775,7 @@ def test_names_object_or_user():
     assert authz.names_object_or_user(url, '{"owner":"a@b.test"}')
 
 
-# -- field round: redirect away, CSRF token in the body ----------------------
+# -- field round: redirect away, CSRF token in the body, soft denial with 200 ----------------------
 def test_2xx_original_redirected_to_another_place_is_enforced():
     """Privileged: 200 with a 10 kB page. Low: 302 to ANOTHER object's page with a 53-byte body. The statuses
     differ, so the reason must not say "same status"; the low user was sent away: enforced."""
@@ -879,3 +879,14 @@ def test_mcp_compact_row_keeps_the_body_csrf_note():
            "low": {"status": 403, "len": 2, "verdict": "enforced", "reason": "r", "csrf_body": ["_csrf"]}}]}
     assert mcp_server._authz_compact(job)["rows"][0]["low"]["csrf_body"] == ["_csrf"]
 
+
+def test_enforce_regex_turns_a_soft_200_denial_into_enforced():
+    import re
+    data = active.Resp(200, json.dumps({"id": 7, "rows": [{"name": "n" * 40}] * 5}), [], 0.0)
+    soft = active.Resp(200, '{"next":"/space/200","success":true,"csrf":"abc"}', [], 0.0)
+    rx = re.compile(r'^\{"(replaceState":true,")?next":')
+    assert authz.judge(data, soft, rx)[0] == "enforced"
+    soft2 = active.Resp(200, '{"replaceState":true,"next":"/space/200","success":true}', [], 0.0)
+    assert authz.judge(data, soft2, rx)[0] == "enforced"
+    # the original matching the regex too: the rule does not apply
+    assert authz.judge(soft, soft, rx)[0] == "bypassed"

@@ -812,7 +812,9 @@ def run_authz(
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
         resend_original: also re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of
             using History's response. DANGEROUS: it repeats the privileged action on the target.
-        enforce_regex: response text that means "denied" (e.g. "(?i)access denied").
+        enforce_regex: response text that means "denied" (e.g. "(?i)access denied"). Also for a
+            soft denial with 200, e.g. a JSON redirect hint instead of the data:
+            enforce_regex='^\\{"(replaceState":true,")?next":'.
         low_header_names: header names lifted from low_from_flow_id and stripped from the replays
             (default Cookie, Authorization), e.g. ["cookie", "x-api-key"].
         csrf_patterns: name regexes treated as CSRF/XSRF headers and body fields (default csrf, xsrf).
