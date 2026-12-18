@@ -141,6 +141,26 @@ def test_history_filters(mcp_agent, flows):
     assert len(m.get_history(limit=3, host="app.test", exclude=["/q?"])) == 3
 
 
+def test_history_source_filters(mcp_agent, flows):
+    conn = db.connect()
+    extra = {src: db.insert_flow(conn, source=src, method="GET", scheme="https", host="app.test", port=443,
+                                 path=f"/{src}", url=f"https://app.test/{src}", http_version="HTTP/1.1",
+                                 req_headers=[], req_body=None, status_code=200, resp_body=b"ok")
+             for src in ("authz", "repeater", "intruder")}
+    conn.commit()
+    conn.close()
+    ids = lambda **kw: {r["id"] for r in m.get_history(**kw)}  # noqa: E731
+    everything = set(flows.values()) | set(extra.values())
+    assert ids() == everything                                                       # default unchanged
+    assert ids(source="proxy") == set(flows.values())
+    assert ids(source="authz") == {extra["authz"]}
+    assert ids(exclude_sources=["authz"]) == everything - {extra["authz"]}
+    assert ids(exclude_sources=["authz", "intruder", ""]) == everything - {extra["authz"], extra["intruder"]}
+    assert ids(exclude_sources=[]) == everything
+    assert ids(source="repeater", exclude_sources=["repeater"]) == set()
+    assert ids(source="proxy", host="cdn.test") == {flows["c"]}
+
+
 @pytest.mark.parametrize("bad", ["../inject", "a/../../flows/1", "x?y=1", "a b", ""])
 def test_ws_flow_id_cannot_reshape_the_request_path(mcp_agent, ws_data, bad):
     with pytest.raises(ValueError):

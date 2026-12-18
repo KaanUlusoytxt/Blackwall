@@ -298,6 +298,8 @@ def get_history(
     after_id: Optional[int] = None,
     exclude: Optional[list[str]] = None,
     max_path_chars: int = 200,
+    source: Optional[str] = None,
+    exclude_sources: Optional[list[str]] = None,
 ) -> list[dict]:
     """List captured HTTP requests from the Blackwall proxy history (History), newest first.
 
@@ -318,9 +320,17 @@ def get_history(
         after_id: only flows with an id greater than this (optional; poll for new traffic).
         exclude: drop flows whose path contains any of these plain-text strings (optional).
         max_path_chars: cut longer paths to this many characters (default 200; 0 = no cut).
+        source: only flows recorded by this source (optional), e.g. "proxy" for browser traffic.
+        exclude_sources: drop flows of these sources (optional), e.g. ["authz", "intruder"].
+            Sources: proxy (browser/proxy traffic), blocked, repeater, intruder, authz, scanner,
+            crawler, crawler-js, discovery, dom-scan, probe, exploit, proof, mcp, import, ws-repeater.
     """
     _check_blackwall_running()
     params: dict[str, Any] = {"limit": max(1, min(limit, 1000))}
+    if source:
+        params["sources"] = source
+    if exclude_sources:
+        params["exclude_sources"] = ",".join(s for s in exclude_sources if s)
     if q:
         params["q"] = q
     if host:

@@ -456,6 +456,7 @@ def api_flows(
     methods: Optional[str] = None,
     status: Optional[str] = None,
     sources: Optional[str] = None,
+    exclude_sources: Optional[str] = None,
     hide_static: bool = False,
     scope_only: bool = False,
     params_only: bool = False,
@@ -474,7 +475,8 @@ def api_flows(
     try:
         flows = db.list_flows(
             conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
-            status=_csv(status), sources=_csv(sources), hide_static=hide_static,
+            status=_csv(status), sources=_csv(sources), exclude_sources=_csv(exclude_sources),
+            hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
             host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude)
     finally:
