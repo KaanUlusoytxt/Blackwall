@@ -8,17 +8,21 @@ Each original request (made as a privileged user) is replayed twice:
 
 Each replay is compared with the original response:
 
-* ``enforced``   — status changed to 401/403/404, a redirect to a login page, the
-  enforcement regex matched, or the content clearly differs;
+* ``enforced``   — status changed to 401/403/404, a redirect to a login page (or, for a
+  2xx original, a redirect anywhere else), the enforcement regex matched, or the content
+  clearly differs;
 * ``bypassed``   — same status and (nearly) the same content as the original;
-* ``unknown``    — same status but different content (needs a human look).
+* ``unknown``    — same status but different content, or another status that is no clear
+  denial (needs a human look).
 
 A ``bypassed`` result on a non-trivial original response becomes an issue.
 
 Extras:
 
 * the low-privileged session can be lifted from a History flow
-  (:func:`extract_session_headers`: Cookie, Authorization and CSRF/XSRF headers);
+  (:func:`extract_session_headers`: Cookie, Authorization and CSRF/XSRF headers; plus
+  :func:`body_csrf_fields`: CSRF/XSRF fields of its JSON or form body, which replace the
+  same-named fields in the low-privileged replay's body, :func:`swap_body_csrf`);
 * ``replace`` — literal ``from -> to`` substitutions in path, query and body
   (:func:`apply_replacements`), e.g. swapping a tenant/object id. They apply to the
   low-privileged replay and to an optional third replay with the privileged session
@@ -29,7 +33,7 @@ from __future__ import annotations
 
 import json
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, passive
@@ -93,13 +97,31 @@ def negative_body(text: str) -> Optional[str]:
     return None
 
 
-def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern]) -> str:
+REDIRECTS = (301, 302, 303, 307, 308)
+
+
+def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
+    """The original got content (2xx) and the replay a redirect to another place (another host or path than
+    ``url``; any Location when ``url`` is unknown): the replay was sent away instead of served. A redirect to the
+    same path (http -> https, a trailing slash) proves nothing."""
+    loc = rep.header("location")
+    if not (orig.status is not None and 200 <= orig.status < 300 and rep.status in REDIRECTS and loc):
+        return False
+    if not url:
+        return True
+    to, here = urlsplit(urljoin(url, loc)), urlsplit(url)
+    return (to.netloc.lower(), to.path.rstrip("/")) != (here.netloc.lower(), here.path.rstrip("/"))
+
+
+def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], url: str = "") -> str:
     if rep.error or rep.status is None:
         return "error"
     if rep.status in (401, 403, 404) and orig.status not in (401, 403, 404):
         return "enforced"
     loc = rep.header("location")
-    if rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(loc) and not LOGIN_HINT.search(orig.header("location")):
+    if rep.status in REDIRECTS and LOGIN_HINT.search(loc) and not LOGIN_HINT.search(orig.header("location")):
+        return "enforced"
+    if redirected_away(orig, rep, url):
         return "enforced"
     if enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text):
         return "enforced"
@@ -126,6 +148,77 @@ def extract_session_headers(headers, names=None, csrf_patterns=None) -> list[tup
     want = {n.lower() for n in (names if names is not None else AUTH_HEADERS)}
     rx = csrf_regex(csrf_patterns)
     return [(k, v) for k, v in headers if k.lower() in want or rx.search(k)]
+
+
+def _body_kind(headers, body: bytes) -> str:
+    """"json" (a JSON object body), "form" (application/x-www-form-urlencoded) or ""."""
+    ct = next((v for k, v in headers if k.lower() == "content-type"), "").lower()
+    if "x-www-form-urlencoded" in ct:
+        return "form"
+    if "json" in ct or (not ct and body.lstrip()[:1] == b"{"):
+        return "json"
+    return ""
+
+
+def _json_object(body: bytes) -> Optional[dict]:
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def body_csrf_fields(body: Optional[bytes], headers, rx: re.Pattern) -> list[tuple[str, object]]:
+    """(name, value) of the request-body fields whose NAME matches ``rx`` (the CSRF patterns): top-level keys of a
+    JSON object body or parameters of a form-urlencoded body (decoded). Other bodies give nothing."""
+    body = body or b""
+    kind = _body_kind(headers, body)
+    if kind == "json":
+        data = _json_object(body)
+        return [(k, v) for k, v in (data or {}).items() if rx.search(k)]
+    if kind == "form":
+        out: dict[str, object] = {}
+        for part in body.decode("utf-8", "replace").split("&"):
+            n, sep, v = part.partition("=")
+            n = unquote_plus(n)
+            if sep and n and rx.search(n) and n not in out:
+                out[n] = unquote_plus(v)
+        return list(out.items())
+    return []
+
+
+def swap_body_csrf(base: active.Base, fields) -> tuple[active.Base, list[str]]:
+    """``base`` with each same-named CSRF field of its JSON / form body set to the value in ``fields`` (the low
+    session's, from :func:`body_csrf_fields`). Returns (new base, names swapped). Content-Length is recomputed;
+    a body without such a field is returned unchanged."""
+    body = base.body or b""
+    want = dict(fields or ())
+    kind = _body_kind(base.headers, body) if want else ""
+    done: list[str] = []
+    if kind == "json":
+        data = _json_object(body)
+        for n, v in want.items():
+            if data is not None and n in data and data[n] != v:
+                data[n] = v
+                done.append(n)
+        if done:
+            seps = (", ", ": ") if b'": ' in body else (",", ":")
+            body = json.dumps(data, ensure_ascii=False, separators=seps).encode()
+    elif kind == "form":
+        parts = body.decode("utf-8", "replace").split("&")
+        for i, part in enumerate(parts):
+            n, sep, v = part.partition("=")
+            name = unquote_plus(n)
+            if sep and name in want and unquote_plus(v) != str(want[name]):
+                new = want[name] if isinstance(want[name], str) else json.dumps(want[name])
+                parts[i] = f"{n}={quote_plus(new)}"
+                done.append(name)
+        if done:
+            body = "&".join(parts).encode()
+    if not done:
+        return base, []
+    headers = [(k, str(len(body)) if k.lower() == "content-length" else v) for k, v in base.headers]
+    return active.Base(base.method, base.url, headers, body), done
 
 
 def _swap(text: str, repl: list[tuple[str, str]]) -> str:
@@ -312,7 +405,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
-        v = verdict(orig, rep, enforce_rx)
+        v = verdict(orig, rep, enforce_rx, url)
         if v == "bypassed" and carries_no_data(orig.text):
             return "unknown", EMPTY_WHY
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
@@ -324,6 +417,10 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 return "unknown", OWN_IDENTITY_WHY
             if url and other_object(url, orig.text, rep.text):
                 return "unknown", OTHER_OBJECT_WHY
+        if v == "enforced" and redirected_away(orig, rep, url):
+            return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
+        if v == "unknown" and rep.status != orig.status:
+            return v, f"status {orig.status} -> {rep.status}, check manually"
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -392,20 +489,27 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     low_hit = None
     if low_headers:
+        # the low session's own body CSRF token(s) replace the privileged user's in its replays
+        csrf_body = [tuple(x) for x in job.get("low_body_csrf") or []]
         baseline = None
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
             if base.method.upper() in SAFE_METHODS or job.get("baseline_unsafe"):
-                baseline = await send(base.url, cleaned(base.headers) + low_headers, base.body)
-                bv, bwhy = judge(orig, baseline, enforce_rx)
-                row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy}
+                lbase, swapped_csrf = swap_body_csrf(base, csrf_body)
+                baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
+                bv, bwhy = judge(orig, baseline, enforce_rx, url=base.url)
+                row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
+                                       **({"csrf_body": swapped_csrf} if swapped_csrf else {})}
                 if bv == "bypassed" and not trivial:
                     report("authz-bypass", base,
                            f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B", baseline)
             else:           # a state-changing request must not be sent unannounced with the original ids
                 row["low_baseline_skipped"] = (f"{base.method} may change the privileged user's object: "
                                                "no baseline sent (baseline_unsafe_methods=true to allow it)")
-        r = await send(rbase.url, cleaned(rbase.headers) + low_headers, rbase.body)
+        lbase, swapped_csrf = swap_body_csrf(rbase, csrf_body)
+        r = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
         v, row["low"] = cell(r, bool(changed), baseline, own)
+        if swapped_csrf:
+            row["low"]["csrf_body"] = swapped_csrf
         if v == "bypassed" and not trivial:
             low_hit = r     # reported below, once the reply without credentials is known
     public = False

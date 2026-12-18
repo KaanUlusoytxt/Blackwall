@@ -2233,6 +2233,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
 async def api_authz(body: AuthzIn):
     low = authz.parse_header_lines(body.low_headers)
     low_host = ""
+    low_body_csrf: list = []
     try:
         csrf_rx = authz.csrf_regex(body.csrf_patterns)
     except re.error as exc:
@@ -2253,6 +2254,9 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
         typed = {k.lower() for k, _ in low}      # typed lines win over the flow's
         low = [(k, v) for k, v in got if k.lower() not in typed] + low
+        # CSRF token(s) the low session sends in its body ({"_csrf": ...}): they replace the same-named
+        # fields of the tested request's body in the low replay
+        low_body_csrf = [list(x) for x in authz.body_csrf_fields(r["req_body"], fh, csrf_rx)]
     # Headers removed from every replay before the low session is added (and from the
     # unauthenticated one): the privileged credentials must never leak into either.
     strip = sorted({*authz.AUTH_HEADERS, *(n.lower() for n in body.low_header_names), *(k.lower() for k, _ in low)})
@@ -2283,6 +2287,7 @@ async def api_authz(body: AuthzIn):
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
+                        low_body_csrf=low_body_csrf,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
 
     async def run():

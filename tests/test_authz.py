@@ -72,6 +72,17 @@ class _App(BaseHTTPRequestHandler):
             return self._reply(200, "<html><body>" + "Welcome to the portal page. " * 12 + f"You asked for {pid}.</body></html>")
         if path == "/api/me/self":          # identity-free: every caller gets THEIR OWN record, same shape
             return self._reply(200, json.dumps({"id": me, "name": "User " + me, "role": "member", "plan": "free", "bio": "x" * 300}))
+        if path.startswith("/space/"):       # another user's space: a plain redirect to the caller's own
+            if pid != me:
+                text = f"Found. Redirecting to /space/{me}"
+                self.send_response(302)
+                self.send_header("Location", f"/space/{me}")
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(text)))
+                self.end_headers()
+                self.wfile.write(text.encode())
+                return
+            return self._reply(200, "<html><body>" + "Space content. " * 600 + "</body></html>")
         if path.startswith("/api/files/delete"):   # 200 whatever happens; the body tells
             return self._reply(200, '{"deleted": true}' if me == "100" else '{"deleted": false}')
         if path == "/api/grant":           # state-changing: the 2nd grant by the owner fails
@@ -95,16 +106,18 @@ def app_server():
     srv.shutdown()
 
 
-def _flow(port, sess, path, method="GET", body=b"", extra=()):
+def _flow(port, sess, path, method="GET", body=b"", extra=(), ctype="application/json", resp_body=None):
     hdrs = [("Host", f"127.0.0.1:{port}"), ("Cookie", "s=" + sess), (CSRF, "csrf-" + sess),
             ("X-Other", "keep-me-" + sess), *extra]
     if body:
-        hdrs += [("Content-Type", "application/json"), ("Content-Length", str(len(body)))]
+        hdrs += [("Content-Type", ctype), ("Content-Length", str(len(body)))]
     conn = db.connect()
     try:
         fid = db.insert_flow(conn, source="proxy", method=method, scheme="http", host="127.0.0.1", port=port,
                              path=path.split("?")[0], url=f"http://127.0.0.1:{port}{path}", http_version="HTTP/1.1",
-                             req_headers=hdrs, req_body=body or None, status_code=200)
+                             req_headers=hdrs, req_body=body or None, status_code=200,
+                             **({"resp_headers": [("Content-Type", "application/json")], "resp_body": resp_body}
+                                if resp_body is not None else {}))
     finally:
         conn.close()
     return fid
@@ -760,3 +773,120 @@ def test_names_object_or_user():
     assert not authz.names_object_or_user(url, '{"serverSocketVersion":"4.7.5","serverProtocolVersion":5}')
     assert authz.names_object_or_user(url, '{"id":"2661419850488"}')
     assert authz.names_object_or_user(url, '{"owner":"a@b.test"}')
+
+
+# -- field round: redirect away, CSRF token in the body, soft denial with 200 ----------------------
+def test_2xx_original_redirected_to_another_place_is_enforced():
+    """Privileged: 200 with a 10 kB page. Low: 302 to ANOTHER object's page with a 53-byte body. The statuses
+    differ, so the reason must not say "same status"; the low user was sent away: enforced."""
+    oid, other = "65f1a2b3c4d5e6f7a8b0", "65f1a2b3c4d5e6f7a8b9"
+    url = f"https://app.test/workplace/{oid}"
+    orig = active.Resp(200, "<html>" + "x" * 10_000 + "</html>", [("Content-Type", "text/html")], 0.0)
+    body = f"Found. Redirecting to /workplace/{other}"
+    assert len(body) == 53
+    low = active.Resp(302, body, [("Location", f"/workplace/{other}")], 0.0)
+    v, why = authz.judge(orig, low, None, url=url)
+    assert v == "enforced" and "redirected elsewhere" in why and "same status" not in why, why
+    # the unauthenticated replay sent to the login page stays enforced
+    assert authz.judge(orig, active.Resp(302, "Found.", [("Location", "/login")], 0.0), None, url=url)[0] == "enforced"
+    # another host (single sign-on) is elsewhere too
+    sso = active.Resp(302, "", [("Location", "https://id.test/start")], 0.0)
+    assert authz.judge(orig, sso, None, url=url)[0] == "enforced"
+
+
+def test_redirect_to_the_same_path_is_unknown_with_a_true_reason():
+    url = "http://app.test/workplace/42"
+    orig = active.Resp(200, "<html>" + "x" * 5000 + "</html>", [], 0.0)
+    for loc in ("https://app.test/workplace/42", "/workplace/42/"):
+        v, why = authz.judge(orig, active.Resp(301, "", [("Location", loc)], 0.0), None, url=url)
+        assert v == "unknown" and why.startswith("status 200 -> 301"), (loc, why)
+    # a redirect without Location, or a redirect original, is not "redirected elsewhere"
+    assert authz.judge(orig, active.Resp(302, "", [], 0.0), None, url=url)[0] == "unknown"
+    moved = active.Resp(302, "", [("Location", "/a")], 0.0)
+    assert authz.judge(moved, active.Resp(302, "", [("Location", "/b")], 0.0), None, url=url)[0] != "enforced"
+
+
+def test_low_replay_redirected_to_its_own_object_is_enforced_end_to_end(api, scan_scope, app_server):
+    a = _flow(app_server, "sessA", "/space/100")
+    b = _flow(app_server, "sessB", "/space/200")
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b}).json()["job_id"])
+    row = job["rows"][0]
+    assert row["orig_status"] == 200 and row["low"]["status"] == 302
+    assert row["low"]["verdict"] == "enforced" and "redirected elsewhere" in row["low"]["reason"], row["low"]
+    assert job["found"] == []
+
+
+def test_body_csrf_fields_and_swap_units():
+    rx = authz.csrf_regex()
+    jh = [("Content-Type", "application/json"), ("Content-Length", "30")]
+    assert authz.body_csrf_fields(b'{"name":"b","_csrf":"tok-B","inner":{"csrf":"n"}}', jh, rx) == [("_csrf", "tok-B")]
+    fh = [("Content-Type", "application/x-www-form-urlencoded")]
+    assert authz.body_csrf_fields(b"name=b&xsrf_token=tok%2BB&csrf=", fh, rx) == [("xsrf_token", "tok+B"), ("csrf", "")]
+    assert authz.body_csrf_fields(b"name=b", fh, rx) == []
+    assert authz.body_csrf_fields(b"<x/>", [("Content-Type", "text/xml")], rx) == []
+    assert authz.body_csrf_fields(None, jh, rx) == []
+
+    base = active.Base("POST", "https://h.test/api/rename", jh, b'{"name":"x","_csrf":"tok-A"}')
+    out, names = authz.swap_body_csrf(base, [("_csrf", "tok-BB")])
+    assert names == ["_csrf"] and json.loads(out.body) == {"name": "x", "_csrf": "tok-BB"}
+    assert dict(out.headers)["Content-Length"] == str(len(out.body))
+    # a field the tested body lacks is never added; no fields: unchanged
+    same, names = authz.swap_body_csrf(base, [("xsrf", "t")])
+    assert names == [] and same is base
+    assert authz.swap_body_csrf(base, [])[0] is base
+    fb = active.Base("POST", "https://h.test/f", fh + [("Content-Length", "26")], b"a=1&csrf_token=tok%2FA&b=2")
+    out, names = authz.swap_body_csrf(fb, [("csrf_token", "tok/B")])
+    assert names == ["csrf_token"] and out.body == b"a=1&csrf_token=tok%2FB&b=2"
+    assert dict(out.headers)["Content-Length"] == str(len(out.body))
+
+
+def _csrf_job(api, app_server, priv_body, low_body, ctype):
+    a = _flow(app_server, "sessA", "/api/rename", "POST", priv_body, ctype=ctype, resp_body=b'{"ok":true,"id":1}')
+    b = _flow(app_server, "sessB", "/api/rename", "POST", low_body, ctype=ctype)
+    job = _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True}).json()["job_id"])
+    sent = [s for s in _App.seen if s["path"] == "/api/rename"]
+    low = next(s for s in sent if s["headers"].get("Cookie") == "s=sessB")
+    unauth = next(s for s in sent if "Cookie" not in s["headers"])
+    return job["rows"][0], low, unauth
+
+
+def test_low_replay_uses_the_low_flows_json_body_csrf_token(api, scan_scope, app_server):
+    row, low, unauth = _csrf_job(api, app_server, b'{"name":"x","_csrf":"tok-A"}', b'{"name":"y","_csrf":"tok-BBBB"}',
+                                 "application/json")
+    assert json.loads(low["body"]) == {"name": "x", "_csrf": "tok-BBBB"}     # the tested body, B's token
+    assert low["raw_len"] == len(low["body"])
+    assert row["low"]["csrf_body"] == ["_csrf"]
+    assert json.loads(unauth["body"])["_csrf"] == "tok-A"                     # unauth replay: unchanged
+    assert "csrf_body" not in row["unauth"]
+
+
+def test_low_replay_uses_the_low_flows_form_body_csrf_token(api, scan_scope, app_server):
+    row, low, _ = _csrf_job(api, app_server, b"name=x&_csrf=tok-A", b"_csrf=tok-B%2B&name=y",
+                            "application/x-www-form-urlencoded")
+    assert low["body"] == b"name=x&_csrf=tok-B%2B" and low["raw_len"] == len(low["body"])
+    assert row["low"]["csrf_body"] == ["_csrf"]
+
+
+def test_low_flow_without_body_csrf_field_leaves_the_body_alone(api, scan_scope, app_server):
+    row, low, _ = _csrf_job(api, app_server, b'{"name":"x","_csrf":"tok-A"}', b'{"name":"y"}', "application/json")
+    assert low["body"] == b'{"name":"x","_csrf":"tok-A"}'
+    assert "csrf_body" not in row["low"]
+
+
+def test_mcp_compact_row_keeps_the_body_csrf_note():
+    from blackwall import mcp_server
+    job = {"id": "j", "state": "done", "rows": [{"url": "https://h.test/a", "method": "POST", "orig_status": 200,
+           "low": {"status": 403, "len": 2, "verdict": "enforced", "reason": "r", "csrf_body": ["_csrf"]}}]}
+    assert mcp_server._authz_compact(job)["rows"][0]["low"]["csrf_body"] == ["_csrf"]
+
+
+def test_enforce_regex_turns_a_soft_200_denial_into_enforced():
+    import re
+    data = active.Resp(200, json.dumps({"id": 7, "rows": [{"name": "n" * 40}] * 5}), [], 0.0)
+    soft = active.Resp(200, '{"next":"/space/200","success":true,"csrf":"abc"}', [], 0.0)
+    rx = re.compile(r'^\{"(replaceState":true,")?next":')
+    assert authz.judge(data, soft, rx)[0] == "enforced"
+    soft2 = active.Resp(200, '{"replaceState":true,"next":"/space/200","success":true}', [], 0.0)
+    assert authz.judge(data, soft2, rx)[0] == "enforced"
+    # the original matching the regex too: the rule does not apply
+    assert authz.judge(soft, soft, rx)[0] == "bypassed"
