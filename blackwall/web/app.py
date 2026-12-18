@@ -76,6 +76,13 @@ def _require_scope(host: str) -> None:
                                if netguard.agent_ctx.get() and not config.scope_defined() else ""))
 
 
+def _agent_may_read(host: Optional[str]) -> bool:
+    """May the caller read a stored flow (History / WebSocket) of ``host``? A human: always. An AGENT: only
+    flows of hosts in the strict scope (the hosts it may send to itself, see ``_in_scope``), so it never reads
+    the cookies / tokens of out-of-scope traffic the human browsed through the proxy."""
+    return not netguard.agent_ctx.get() or config.host_in_strict_scope(host or "")
+
+
 def _scope_hook(request: httpx.Request) -> None:
     # httpx calls request hooks for every hop, so redirects are checked too.
     _enforce_scope(request.url.host)
@@ -472,6 +479,10 @@ def api_flows(
         cfg = config.load()
         if cfg["allowed_hosts"]:
             host_filter = lambda h: config.host_in_scope(h, {**cfg, "scope_enabled": True})  # noqa: E731
+    if netguard.agent_ctx.get():       # an agent lists only flows of hosts in its strict scope
+        cfg_a, ui_filter = config.load(), host_filter
+        host_filter = lambda h: (config.host_in_strict_scope(h, cfg_a)  # noqa: E731
+                                 and (ui_filter is None or ui_filter(h)))
     conn = db.connect()
     try:
         flows = db.list_flows(
@@ -516,11 +527,13 @@ def api_flow(flow_id: int):
         flow = db.get_flow(conn, flow_id)
     finally:
         conn.close()
-    if flow is None:
+    if flow is None or not _agent_may_read(flow.get("host")):     # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
     hidden = _oast_hidden_for_caller()
     if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
         raise HTTPException(404, "Akış bulunamadı")
+    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (History keeps it)
+        flow = agentpolicy.mask_flow(flow)
     return flow
 
 
@@ -3069,9 +3082,11 @@ async def _run_intruder(job_id: str) -> None:
                         result["grep"] = [(t in text) for t in grep_terms]
                     if job["extract"] or job["recursive"]:
                         full = session.response_text(resp)
-                        result["extract"] = [payloads.extract(rx, full) for rx in job["extract"]]
+                        # off the event loop: a slow pattern is cut by payloads' time limit, not by freezing the engine
+                        result["extract"] = await asyncio.to_thread(
+                            lambda: [payloads.extract(rx, full) for rx in job["extract"]])
                         if job["recursive"]:
-                            job["last_extract"] = payloads.extract(job["recursive"]["regex"], full)
+                            job["last_extract"] = await asyncio.to_thread(payloads.extract, job["recursive"]["regex"], full)
                     truncated = len(text) > MAX_STORED_BODY
                     if truncated:
                         text = text[:MAX_STORED_BODY]
@@ -3517,9 +3532,11 @@ class WsInjectRequest(BaseModel):
 def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000)):
     conn = db.connect()
     try:
-        flows = db.ws_list_flows(conn, host=host or None, limit=limit or None)
+        flows = db.ws_list_flows(conn, host=host or None, limit=None if netguard.agent_ctx.get() else (limit or None))
     finally:
         conn.close()
+    if netguard.agent_ctx.get():       # an agent lists only connections to hosts in its strict scope
+        flows = [f for f in flows if _agent_may_read(f.get("host"))][:limit or None]
     hidden = _oast_hidden_for_caller()
     if hidden:
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
@@ -3531,12 +3548,18 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
                     q: Optional[str] = None):
     conn = db.connect()
     try:
+        if netguard.agent_ctx.get():   # an agent reads only connections to hosts in its strict scope
+            row = conn.execute("SELECT host FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone()
+            if row is None or not _agent_may_read(row["host"]):
+                return {"messages": []}    # same answer as an unknown connection id
         msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
     if hidden:
         msgs = [m for m in msgs if not _oast_is_hidden(hidden, json.dumps(m, default=str))]
+    if netguard.agent_ctx.get():       # c2s password values are masked for an agent (History keeps them)
+        msgs = [agentpolicy.mask_ws_message(m) for m in msgs]
     return {"messages": msgs}
 
 

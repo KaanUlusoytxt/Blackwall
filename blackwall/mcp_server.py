@@ -37,7 +37,6 @@ import os
 import re
 import secrets
 from typing import Any, Optional, Union, get_args
-from urllib.parse import unquote_plus
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
@@ -273,87 +272,14 @@ def _header_pairs(headers) -> list[list[str]]:
     return out
 
 
-# Passwords the user typed (e.g. into the agent browser) are stored in History as sent, but the
-# MCP tools do not hand them to the agent: in request bodies (and client-to-server WebSocket
-# messages) the VALUE of a field with one of these names is replaced by MASK. Names compare
-# case-insensitively with "_", "-", "." and spaces ignored (newPassword = new_password); for a
-# form name like user[password] the last bracket part counts. Response bodies, cookies and
-# tokens are NOT masked: the agent needs session material to test authorization.
-MASK = "«masked»"
-PASSWORD_FIELDS = frozenset({
-    "password", "passwd", "pwd", "pass", "passphrase", "passcode",
-    "currentpassword", "oldpassword", "newpassword", "userpassword", "loginpassword",
-    "password1", "password2", "passwordconfirmation", "passwordconfirm", "confirmpassword",
-    "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
-})
-_JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
-_FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
-_MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
-
-
-def _is_password_field(name: str) -> bool:
-    parts = [p for p in re.split(r"[\[\]]", str(name)) if p]      # user[password] -> password
-    name = parts[-1] if parts else ""
-    return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
-
-
-def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
-    """Mask password field values in a request body shown to the agent.
-
-    Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
-    container under a password key is masked entirely) and re-serialized; anything else
-    (form-urlencoded included) gets a conservative regex pass over key=value pairs (keys
-    URL-decoded), "key": "value" pairs and multipart parts (name="password"). With no password
-    field the text is returned unchanged, so the output stays byte-identical."""
-    if not text:
-        return text, []
-    masked: list[str] = []
-    stripped = text.strip()
-    if stripped[:1] in ("{", "["):
-        try:
-            data = json.loads(stripped)
-        except ValueError:
-            data = None
-        if isinstance(data, (dict, list)):
-            def walk(node, field: Optional[str]):
-                """``field``: the password field this node sits under (everything below it is masked)."""
-                if isinstance(node, dict):
-                    return {k: walk(v, field or (k if _is_password_field(k) else None)) for k, v in node.items()}
-                if isinstance(node, list):
-                    return [walk(v, field) for v in node]
-                if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) \
-                        and node != "":
-                    masked.append(field)
-                    return MASK
-                return node
-
-            out = walk(data, None)
-            if not masked:
-                return text, []
-            compact = '": ' not in text and '", ' not in text
-            return (json.dumps(out, ensure_ascii=False, separators=(",", ":") if compact else None),
-                    sorted(set(masked)))
-    # not JSON: form-urlencoded pairs (key=value split on &, keys URL-decoded), plus JSON-looking
-    # "key": "value" pairs (e.g. inside a socket.io frame) and multipart parts named like a password
-    def json_pair(m: re.Match) -> str:
-        if _is_password_field(m.group(1)) and m.group(3):
-            masked.append(m.group(1))
-            return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
-        return m.group(0)
-
-    def multipart(m: re.Match) -> str:
-        if _is_password_field(m.group(2)) and m.group(3):
-            masked.append(m.group(2))
-            return m.group(1) + MASK
-        return m.group(0)
-
-    def form_pair(m: re.Match) -> str:
-        if _is_password_field(unquote_plus(m.group(1))) and m.group(2):
-            masked.append(unquote_plus(m.group(1)))
-            return f"{m.group(1)}={MASK}"
-        return m.group(0)
-    out_text = _FORM_PAIR_RE.sub(form_pair, _MULTIPART_RE.sub(multipart, _JSON_PAIR_RE.sub(json_pair, text)))
-    return (out_text, sorted(set(masked))) if masked else (text, [])
+# Passwords the user typed (e.g. into the agent browser) are stored in History as sent, but the agent is
+# not handed them: the ENGINE masks password values in request bodies and client-to-server WebSocket
+# messages for agent callers (``agentpolicy.mask_passwords``, see there for the rules). This process
+# uses the same function again, so it holds even against an engine that did not mask (the pass is
+# idempotent: an already masked value stays "«masked»" and keeps its field name).
+from blackwall.agentpolicy import MASK, PASSWORD_FIELDS  # noqa: E402,F401  (re-exported for callers/tests)
+from blackwall.agentpolicy import is_password_field as _is_password_field  # noqa: E402,F401
+from blackwall.agentpolicy import mask_passwords as _mask_passwords  # noqa: E402
 
 
 def _parse_target(target: str) -> tuple[str, str, int]:
@@ -562,6 +488,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     if req_body and req_body.get("text"):
         text, masked = _mask_passwords(req_body["text"])
         req_body = {**req_body, "text": text}
+    masked = sorted(set(masked) | set(f.get("masked_fields") or ()))   # the engine masks agent reads too
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers", []))
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers", []))
     if parts is not None:
@@ -646,6 +573,7 @@ def get_ws_messages(
             text = c_["text"]
             if m["direction"] == "c2s":     # what the client sent: a password the user typed is masked
                 text, masked = _mask_passwords(text)
+                masked = sorted(set(masked) | set(m.get("masked_fields") or ()))   # (the engine masks it too)
             if max_chars > 0 and len(text) > max_chars:
                 text = (text[:max_chars] + f"...[{len(text) - max_chars}/{len(text)} chars truncated;"
                         " increase max_chars]")

@@ -27,8 +27,8 @@ list and copies, ``resolve_url`` for the connect target) and charges / shows exa
 
 SCOPE OF THE POLICY: it covers calls to the engine API (MCP tools, curl against /api). Traffic a
 caged agent sends through the proxy listener gets scope enforcement in the addon, but no budget,
-approval or audit row from here. The one rule the addon also enforces there is ``unsafe_methods: deny``
-(``method_is_unsafe``).
+approval or audit row from here. The one rule the addon also enforces there is ``unsafe_methods``: with
+``deny`` or ``ask`` it refuses DELETE/PUT/PATCH (``method_is_unsafe``; the listener cannot wait for an approval).
 
 LIMITATION: the policy binds whoever holds the agent token / sends the run header. A client
 that holds the human token (file ``blackwall_token``) and omits the run header is a human UI
@@ -51,7 +51,7 @@ import time
 import unicodedata
 import uuid
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from blackwall import config, db, netguard   # (fastapi is imported lazily: config loads this module in the proxy too)
 
@@ -124,6 +124,114 @@ def redact(text: Any, limit: int = 300) -> str:
     s = _BEARER.sub(lambda m: f"{m.group(1)} [redacted]", s)
     s = _SECRET_QS.sub(lambda m: f"{m.group(1)}=[redacted]", s)
     return s if len(s) <= limit else s[:limit] + "..."
+
+
+# -- password masking (what an agent reads) -------------------------------------------
+# Passwords the user typed (e.g. into the agent browser) are stored in History as sent, but an
+# agent is not handed them: the engine (flow / WebSocket read endpoints, agent callers only) and the
+# MCP tools mask them. In request bodies (and client-to-server WebSocket
+# messages) the VALUE of a field with one of these names is replaced by MASK. Names compare
+# case-insensitively with "_", "-", "." and spaces ignored (newPassword = new_password); for a
+# form name like user[password] the last bracket part counts. Response bodies, cookies and
+# tokens are NOT masked: the agent needs session material to test authorization.
+MASK = "«masked»"
+PASSWORD_FIELDS = frozenset({
+    "password", "passwd", "pwd", "pass", "passphrase", "passcode",
+    "currentpassword", "oldpassword", "newpassword", "userpassword", "loginpassword",
+    "password1", "password2", "passwordconfirmation", "passwordconfirm", "confirmpassword",
+    "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
+})
+_JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
+_FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
+_MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
+
+
+def is_password_field(name: str) -> bool:
+    parts = [p for p in re.split(r"[\[\]]", str(name)) if p]      # user[password] -> password
+    name = parts[-1] if parts else ""
+    return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
+
+
+def mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """Mask password field values in a request body shown to an agent.
+
+    Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
+    container under a password key is masked entirely) and re-serialized; anything else
+    (form-urlencoded included) gets a conservative regex pass over key=value pairs (keys
+    URL-decoded), "key": "value" pairs and multipart parts (name="password"). With no password
+    field the text is returned unchanged, so the output stays byte-identical."""
+    if not text:
+        return text, []
+    masked: list[str] = []
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if isinstance(data, (dict, list)):
+            def walk(node, field: Optional[str]):
+                """``field``: the password field this node sits under (everything below it is masked)."""
+                if isinstance(node, dict):
+                    return {k: walk(v, field or (k if is_password_field(k) else None)) for k, v in node.items()}
+                if isinstance(node, list):
+                    return [walk(v, field) for v in node]
+                if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) \
+                        and node != "":
+                    masked.append(field)
+                    return MASK
+                return node
+
+            out = walk(data, None)
+            if not masked:
+                return text, []
+            compact = '": ' not in text and '", ' not in text
+            return (json.dumps(out, ensure_ascii=False, separators=(",", ":") if compact else None),
+                    sorted(set(masked)))
+    # not JSON: form-urlencoded pairs (key=value split on &, keys URL-decoded), plus JSON-looking
+    # "key": "value" pairs (e.g. inside a socket.io frame) and multipart parts named like a password
+    def json_pair(m: re.Match) -> str:
+        if is_password_field(m.group(1)) and m.group(3):
+            masked.append(m.group(1))
+            return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
+        return m.group(0)
+
+    def multipart(m: re.Match) -> str:
+        if is_password_field(m.group(2)) and m.group(3):
+            masked.append(m.group(2))
+            return m.group(1) + MASK
+        return m.group(0)
+
+    def form_pair(m: re.Match) -> str:
+        if is_password_field(unquote_plus(m.group(1))) and m.group(2):
+            masked.append(unquote_plus(m.group(1)))
+            return f"{m.group(1)}={MASK}"
+        return m.group(0)
+    out_text = _FORM_PAIR_RE.sub(form_pair, _MULTIPART_RE.sub(multipart, _JSON_PAIR_RE.sub(json_pair, text)))
+    return (out_text, sorted(set(masked))) if masked else (text, [])
+
+
+def mask_flow(flow: dict) -> dict:
+    """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
+    body masked, their names in ``masked_fields``. The stored flow is not changed (a copy is returned)."""
+    body = flow.get("req_body") or {}
+    text, masked = mask_passwords(body.get("text"))
+    if not masked:
+        return flow
+    return {**flow, "req_body": {**body, "text": text}, "masked_fields": masked}
+
+
+def mask_ws_message(msg: dict) -> dict:
+    """A WebSocket message (``db.ws_list_messages`` shape) as an agent may read it: in what the client
+    sent (c2s) password values are masked and named in ``masked_fields``."""
+    content = msg.get("content") or {}
+    if msg.get("direction") != "c2s":
+        return msg
+    text, masked = mask_passwords(content.get("text"))
+    if not masked:
+        return msg
+    return {**msg, "content": {**content, "text": text}, "masked_fields": masked}
+
 
 
 def _url_summary(url: str) -> str:

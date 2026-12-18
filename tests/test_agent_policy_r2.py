@@ -508,7 +508,7 @@ def test_h2_deny_also_refuses_method_override_headers(agent_listener):
 
 def test_h2_other_modes_and_other_listeners_are_untouched(agent_listener):
     assert _addon_request("DELETE", True, "allow").response is None
-    assert _addon_request("DELETE", True, "ask").response is None            # ask needs engine state: not enforced here
+    assert _addon_request("DELETE", True, "ask").response.status_code == 403  # ask = refused here (guvenlik-1)
     assert _addon_request("DELETE", False, "deny").response is None         # the human's own listener
     assert _addon_request("GET", True, "deny").response is None
     assert _addon_request("POST", True, "deny", {"X-HTTP-Method-Override": "GET"}).response is None
