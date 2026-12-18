@@ -37,6 +37,7 @@ from urllib.parse import quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, passive
+from blackwall.payloads import regex_search
 
 passive.CATALOG.update({
     "authz-bypass": {"sev": "high", "name": ("Erişim kontrolü atlatılıyor (düşük yetki)", "Broken access control (low-privileged user)"),
@@ -57,6 +58,27 @@ AUTH_HEADERS = ("cookie", "authorization")
 CSRF_PATTERNS = ("csrf", "xsrf")
 SNIPPET_LEN = 200
 LOGIN_HINT = re.compile(r"(?i)/(login|signin|sign-in|auth|account/login)")
+
+
+class TimedRegex:
+    """A user or agent supplied pattern, matched through :func:`payloads.regex_search`: ``re`` holds the GIL,
+    so a catastrophic pattern would freeze the engine. Duck-types the ``search`` / ``pattern`` of a compiled
+    pattern. A match that hits the time limit returns ``on_timeout`` (None: "no match", i.e. the rule is not
+    applied) and is counted in ``timeouts`` so the caller can say so. Raises re.error for an invalid pattern."""
+
+    def __init__(self, pattern: str, ignorecase: bool = False, on_timeout=None) -> None:
+        re.compile(pattern, re.I if ignorecase else 0)
+        self.pattern = pattern
+        self._rx = "(?i)" + pattern if ignorecase else pattern
+        self._on_timeout = on_timeout
+        self.timeouts = 0
+
+    def search(self, text: str):
+        match, timed_out = regex_search(self._rx, text or "")
+        if timed_out:
+            self.timeouts += 1
+            return self._on_timeout
+        return match
 
 
 def parse_header_lines(text: str) -> list[tuple[str, str]]:
@@ -150,10 +172,14 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
     return "unknown"
 
 
-def csrf_regex(patterns=None) -> re.Pattern:
-    """Header-name matcher for the CSRF/XSRF header(s) of a session (case-insensitive substrings/regexes)."""
-    pats = [p for p in (patterns if patterns is not None else CSRF_PATTERNS) if p]
-    return re.compile("|".join(f"(?:{p})" for p in pats) or r"(?!x)x", re.I)
+def csrf_regex(patterns=None):
+    """Header-name matcher for the CSRF/XSRF header(s) of a session (case-insensitive substrings/regexes).
+    Supplied patterns are time limited (:class:`TimedRegex`); a name whose match times out counts as a CSRF
+    name, so a replay strips it rather than leak it."""
+    if patterns is None:
+        return re.compile("|".join(f"(?:{p})" for p in CSRF_PATTERNS), re.I)
+    pats = [p for p in patterns if p]
+    return TimedRegex("|".join(f"(?:{p})" for p in pats) or r"(?!x)x", ignorecase=True, on_timeout=True)
 
 
 def extract_session_headers(headers, names=None, csrf_patterns=None) -> list[tuple[str, str]]:
@@ -465,14 +491,15 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                        own: Optional[active.Resp] = None) -> dict:
     """``stored``: the original response as History recorded it (used instead of re-sending a
     state-changing original). ``own``: the low session's own response to this method + path."""
-    enforce_rx = re.compile(job["enforce_regex"]) if job["enforce_regex"] else None
+    enforce_rx = TimedRegex(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
     repl = [tuple(x) for x in job.get("replace") or []]
     payloads = [v for a, b in repl for v in (a, b) if v]
     # every replay drops the privileged credentials: Cookie/Authorization, the configured names,
     # the names the low session sets, and anything matching the CSRF patterns
     strip = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()), *(k.lower() for k, _ in low_headers)}
-    strip_rx = re.compile(job["low_strip_rx"], re.I) if job.get("low_strip_rx") else csrf_regex()
+    strip_rx = TimedRegex(job["low_strip_rx"], ignorecase=True, on_timeout=True) if job.get("low_strip_rx") \
+        else csrf_regex()
 
     def cleaned(headers):
         return [(k, v) for k, v in headers if k.lower() not in strip and not strip_rx.search(k)]
@@ -499,8 +526,15 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
     rbase, changed = apply_replacements(base, repl)
 
+    def judged(*args, **kw):
+        # the pattern that says "denied" gave up: a "bypassed" verdict would rest on a check that never ran
+        v, why = judge(*args, **kw)
+        if v == "bypassed" and isinstance(enforce_rx, TimedRegex) and enforce_rx.timeouts:
+            return "unknown", "enforce_regex timed out: check manually"
+        return v, why
+
     def cell(r, swapped, baseline=None, own=None):
-        v, why = judge(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url)
+        v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
@@ -513,7 +547,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             if base.method.upper() in SAFE_METHODS or job.get("baseline_unsafe"):
                 lbase, swapped_csrf = swap_body_csrf(base, csrf_body)
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-                bv, bwhy = judge(orig, baseline, enforce_rx, url=base.url)
+                bv, bwhy = judged(orig, baseline, enforce_rx, url=base.url)
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
                                        **({"csrf_body": swapped_csrf} if swapped_csrf else {})}
                 if bv == "bypassed" and not trivial:
@@ -554,4 +588,17 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             v, row["swap"] = cell(r, True)
             if v == "bypassed" and not trivial:
                 report("authz-idor", rbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r)
+    _note_timeouts(job, row, base, enforce_rx, strip_rx)
     return row
+
+
+def _note_timeouts(job: dict, row: dict, base: active.Base, enforce_rx, strip_rx) -> None:
+    """Make a time-limited pattern that gave up visible in the row and the job log."""
+    notes = []
+    if isinstance(enforce_rx, TimedRegex) and enforce_rx.timeouts:
+        notes.append("enforce_regex timed out: a bypassed verdict of this request is reported as unknown")
+    if isinstance(strip_rx, TimedRegex) and strip_rx.timeouts:
+        notes.append("CSRF/strip pattern timed out: the header(s) concerned were stripped")
+    if notes:
+        row["regex_timeout"] = "; ".join(notes)
+        job.setdefault("log", []).append(f"{base.method} {base.url}: " + "; ".join(notes))
