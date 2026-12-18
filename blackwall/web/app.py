@@ -2148,8 +2148,9 @@ def _resp_of_row(r) -> Optional[active.Resp]:
 
 def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
     """(stored, own) for one authz request: ``stored`` is the response History recorded for the original
-    flow; ``own`` the response to the low-privileged session's own request for the same method + path
-    (a recorded flow whose Cookie/Authorization are the low session's), if any."""
+    flow; ``own`` the response to the low-privileged session's own request for the same method + path + query
+    (a recorded flow whose Cookie/Authorization are the low session's), if any. The query must be equal: with an
+    id in it (``/account?id=1`` against the low user's ``/account?id=2``) the two are different objects."""
     conn = db.connect()
     try:
         stored = _resp_of_row(db.get_flow_raw(conn, fid))
@@ -2162,7 +2163,8 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
                             " AND source NOT IN ('blocked', 'scanner', 'intruder', 'authz') ORDER BY id DESC LIMIT 400",
                             (host, base.method.upper(), fid)).fetchall()
         for r in rows:
-            if urlsplit(r["url"]).path != sp.path:
+            rp = urlsplit(r["url"])
+            if (rp.path, rp.query) != (sp.path, sp.query):
                 continue
             if authz.same_session(low, json.loads(r["req_headers"] or "[]")):
                 return stored, _resp_of_row(r)
@@ -2893,10 +2895,20 @@ def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, dur
         created_at=started)
 
 
-def _intruder_flush(rows: list[dict]) -> None:
+def _intruder_flush(rows: list[dict]) -> Optional[list[int]]:
+    """Write one batch; returns the new flow ids in row order, or None when they cannot be told for sure."""
     conn = db.connect()
     try:
-        db.insert_flows(conn, rows)
+        n = db.insert_flows(conn, rows)
+        # One transaction holds the write lock for the whole batch, so its AUTOINCREMENT ids are consecutive
+        # and end at last_insert_rowid(); checked against the table before they are handed out.
+        last = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        if not n or not last:
+            return None
+        first = last - n + 1
+        got = conn.execute("SELECT count(*) FROM flows WHERE id BETWEEN ? AND ? AND source = 'intruder'",
+                           (first, last)).fetchone()[0]
+        return list(range(first, last + 1)) if got == n else None
     finally:
         conn.close()
 
@@ -2933,14 +2945,16 @@ async def _run_intruder(job_id: str) -> None:
             gap = job["delay_ms"] + (random.randint(0, job["jitter_ms"]) if job["jitter_ms"] else 0)
             pace["next"] = time.monotonic() + gap / 1000.0
 
-    history: list[dict] = []
+    history: list[tuple[dict, dict]] = []     # (result row, History flow)
 
     async def flush_history() -> None:
         # swap first: other tasks keep appending while the (threaded) write runs
         batch, history[:] = list(history), []
         if batch:
             try:
-                await asyncio.to_thread(_intruder_flush, batch)
+                ids = await asyncio.to_thread(_intruder_flush, [flow for _, flow in batch])
+                for (res, _), fid in zip(batch, ids or ()):
+                    res["flow_id"] = fid
             except Exception as exc:  # noqa: BLE001 — History is a convenience; the attack results stand
                 job["history_lost"] = job.get("history_lost", 0) + len(batch)
                 logging.getLogger("blackwall.intruder").warning(
@@ -3010,10 +3024,16 @@ async def _run_intruder(job_id: str) -> None:
                     if job["extract"] or job["recursive"]:
                         full = session.response_text(resp)
                         # off the event loop: a slow pattern is cut by payloads' time limit, not by freezing the engine
-                        result["extract"] = await asyncio.to_thread(
-                            lambda: [payloads.extract(rx, full) for rx in job["extract"]])
+                        got = await asyncio.to_thread(lambda: [payloads.extract_ex(rx, full) for rx in job["extract"]])
+                        result["extract"] = [v for v, _ in got]
+                        if any(t for _, t in got):
+                            result["regex_timeout"] = True
                         if job["recursive"]:
-                            job["last_extract"] = await asyncio.to_thread(payloads.extract, job["recursive"]["regex"], full)
+                            job["last_extract"], rx_to = await asyncio.to_thread(
+                                payloads.extract_ex, job["recursive"]["regex"], full)
+                            if rx_to:
+                                result["regex_timeout"] = True
+                                job["last_extract_timeout"] = True
                     truncated = len(text) > MAX_STORED_BODY
                     if truncated:
                         text = text[:MAX_STORED_BODY]
@@ -3032,7 +3052,7 @@ async def _run_intruder(job_id: str) -> None:
                     )
                     job["requests"][index] = sent_raw
                     if job["save_history"]:
-                        history.append(_intruder_flow(_req, resp, time.time() - dur / 1000.0, dur))
+                        history.append((result, _intruder_flow(_req, resp, time.time() - dur / 1000.0, dur)))
                         if len(history) >= INTRUDER_HISTORY_BATCH:
                             await flush_history()
                 except Exception as exc:
@@ -3052,10 +3072,13 @@ async def _run_intruder(job_id: str) -> None:
                     if job["state"] == "cancelled":
                         break
                     job["last_extract"] = None
+                    job["last_extract_timeout"] = False
                     vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
                     await one(i, vals)
                     if job["last_extract"] is None:
-                        job["stopped"] = f"no match for the recursive grep regex after request {i}"
+                        job["stopped"] = (f"the recursive grep regex timed out after request {i} (not a no-match; "
+                                          "simplify the pattern)" if job.get("last_extract_timeout")
+                                          else f"no match for the recursive grep regex after request {i}")
                         job["total"] = i + 1
                         break
                     value = job["last_extract"]
