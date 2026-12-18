@@ -362,16 +362,29 @@ def list_flows(
     path_prefix: Optional[str] = None,
     after_id: Optional[int] = None,
     exclude: Optional[list[str]] = None,       # plain-text substrings: rows whose path contains one are dropped
+    mask_body=None,                            # callable(stored request body) -> text searched by body_q
+    mask_url=None,                             # callable(url or path) -> text searched by q / path filters
 ) -> list[dict]:
-    """Summary rows for the History table (bodies excluded), with filters."""
+    """Summary rows for the History table (bodies excluded), with filters.
+
+    ``mask_body`` / ``mask_url`` (agent callers): the searches and path filters run on what the
+    caller is shown (password values masked), not on the stored text; they are SQLite functions,
+    so limit / offset / after_id page exactly as without them."""
     where, args = [], []
+    body_col, url_col, path_col = "CAST(req_body AS TEXT)", "url", "path"
+    if mask_body is not None:
+        conn.create_function("bw_mask_body", 1, mask_body, deterministic=True)
+        body_col = "bw_mask_body(req_body)"
+    if mask_url is not None:
+        conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
+        url_col, path_col = "bw_mask_url(url)", "bw_mask_url(path)"
     if q:
         like = f"%{q}%"
-        where.append("(url LIKE ? OR host LIKE ? OR method LIKE ? OR note LIKE ?)")
+        where.append(f"({url_col} LIKE ? OR host LIKE ? OR method LIKE ? OR note LIKE ?)")
         args += [like, like, like, like]
     if body_q:
         like = f"%{body_q}%"
-        where.append("(CAST(req_body AS TEXT) LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
+        where.append(f"({body_col} LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
                      " OR req_headers LIKE ? OR resp_headers LIKE ?)")
         args += [like] * 4
     if methods:
@@ -401,14 +414,14 @@ def list_flows(
         where.append("host = ?")
         args.append(host)
     if path_prefix:
-        where.append("path LIKE ? ESCAPE '\\'")
+        where.append(f"{path_col} LIKE ? ESCAPE '\\'")
         args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
     if after_id:
         where.append("id > ?")
         args.append(after_id)
     for ex in exclude or ():
         if ex:
-            where.append("path NOT LIKE ? ESCAPE '\\'")
+            where.append(f"{path_col} NOT LIKE ? ESCAPE '\\'")
             args.append("%" + ex.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
     sql = ("SELECT id, created_at, source, method, scheme, host, port, path, url,"
            " status_code, reason, duration_ms, error, highlight, note,"
@@ -720,12 +733,19 @@ def ws_list_flows(conn: sqlite3.Connection, host: Optional[str] = None,
 
 
 def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0,
-                     limit: Optional[int] = None, q: Optional[str] = None) -> list[dict]:
-    """Messages of one WebSocket flow, oldest first; ``q`` is a plain-text match on the content."""
+                     limit: Optional[int] = None, q: Optional[str] = None,
+                     mask_c2s=None) -> list[dict]:
+    """Messages of one WebSocket flow, oldest first; ``q`` is a plain-text match on the content.
+    ``mask_c2s`` (agent callers): callable(stored content) -> text; ``q`` then matches a client
+    message as the caller is shown it (password values masked), not the stored text."""
     like = None if not q else "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    col = "CAST(content AS TEXT)"
+    if mask_c2s is not None:
+        conn.create_function("bw_mask_body", 1, mask_c2s, deterministic=True)
+        col = "(CASE WHEN direction='c2s' THEN bw_mask_body(content) ELSE CAST(content AS TEXT) END)"
     rows = conn.execute(
         "SELECT * FROM ws_messages WHERE flow_id=? AND id>?"
-        " AND (? IS NULL OR CAST(content AS TEXT) LIKE ? ESCAPE '\\')"
+        f" AND (? IS NULL OR {col} LIKE ? ESCAPE '\\')"
         " ORDER BY id ASC LIMIT ?",
         (flow_id, after_id, like, like, -1 if limit is None else limit),
     ).fetchall()

@@ -482,23 +482,30 @@ def api_flows(
         cfg = config.load()
         if cfg["allowed_hosts"]:
             host_filter = lambda h: config.host_in_scope(h, {**cfg, "scope_enabled": True})  # noqa: E731
-    if netguard.agent_ctx.get():       # an agent lists only flows of hosts in its strict scope
+    agent = bool(netguard.agent_ctx.get())
+    if agent:                          # an agent lists only flows of hosts in its strict scope
         cfg_a, ui_filter = config.load(), host_filter
         host_filter = lambda h: (config.host_in_strict_scope(h, cfg_a)  # noqa: E731
                                  and (ui_filter is None or ui_filter(h)))
     conn = db.connect()
     try:
+        # an agent searches what it is shown (password values masked), never the stored value:
+        # otherwise body_q / q would be an oracle for a masked password
         flows = db.list_flows(
             conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
             status=_csv(status), sources=_csv(sources), exclude_sources=_csv(exclude_sources),
             hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
-            host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude)
+            host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
+            mask_body=agentpolicy.search_text if agent else None,
+            mask_url=agentpolicy.mask_url if agent else None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
     if hidden:         # a proof replay carrying a fresh OAST label stays out of an agent's History until it is verified
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
+    if agent:          # password values in a URL query are masked for an agent (History keeps them)
+        flows = [agentpolicy.mask_flow_url(f) for f in flows]
     return {"flows": flows}
 
 
@@ -535,7 +542,7 @@ def api_flow(flow_id: int):
     hidden = _oast_hidden_for_caller()
     if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
         raise HTTPException(404, "Akış bulunamadı")
-    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (History keeps it)
+    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (body, URL query; History keeps it)
         flow = agentpolicy.mask_flow(flow)
     return flow
 
@@ -3460,6 +3467,8 @@ def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000
     hidden = _oast_hidden_for_caller()
     if hidden:
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
+    if netguard.agent_ctx.get():       # password values in a URL query are masked for an agent
+        flows = [agentpolicy.mask_flow_url(f) for f in flows]
     return {"flows": flows}
 
 
@@ -3472,7 +3481,9 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
             row = conn.execute("SELECT host FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone()
             if row is None or not _agent_may_read(row["host"]):
                 return {"messages": []}    # same answer as an unknown connection id
-        msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None)
+        # an agent's q matches a client message as it is shown masked (no oracle for a password)
+        msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None,
+                                   mask_c2s=agentpolicy.search_text if netguard.agent_ctx.get() else None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
