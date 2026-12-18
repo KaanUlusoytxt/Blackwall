@@ -484,9 +484,27 @@ def carries_no_data(text: str) -> bool:
     return isinstance(data, (dict, list)) and empty(data)
 
 
+SMALL_DIFF_WHY = "2xx, nearly the same page, but a stable part changed with the ids"
+
+
+def stable_difference(orig_text: str, orig2_text: str, rep_text: str, payloads=()) -> Optional[str]:
+    """The first piece of the original (``active.chunks``, 3+ letters/digits, payloads removed) that the second copy
+    of the original also has but the replay lacks: a part of the page that is stable for the original request and
+    changed with the ids (another user's API key on an otherwise identical page). A piece that differs between the
+    two copies of the original (CSRF token, timestamp) is noise and never returned. Dynamic values are NOT masked:
+    the secret is exactly such a value."""
+    def pieces(t):
+        return active.chunks(active.strip_reflections(t or "", payloads))
+    second, replay = set(pieces(orig2_text)), set(pieces(rep_text))
+    for t in pieces(orig_text):
+        if sum(c.isalnum() for c in t) >= 3 and t in second and t not in replay:
+            return t
+    return None
+
+
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
           payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None,
-          url: str = "") -> tuple[str, str]:
+          url: str = "", orig2: Optional[active.Resp] = None) -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
     body is the sign of access to another object (bypassed), and an identical one only means
     the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
@@ -495,7 +513,9 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     too. ``own`` is the low session's own earlier response to the same method + path (History):
     an identity-free path (``/me``, ``/…/self``) hands every caller their own record, so a replay
     equal to it is the low user's data, not a bypass ("unknown"). A bypass needs a confident answer: tiny, much smaller or error-shaped 2xx bodies stay
-    "unknown"."""
+    "unknown". ``orig2``: a second copy of the original (same request, sent again): a loosely similar swapped reply
+    still counts as different when it lacks a piece of the page that both copies of the original share
+    (``stable_difference``); such a bypass carries ``SMALL_DIFF_WHY``."""
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
@@ -526,11 +546,20 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     if rep.status >= 400 or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
         return "enforced", f"denied ({rep.status})"
     if 200 <= rep.status < 300:
+        diff = None
+        if orig2 is not None and not orig2.error and orig2.status == orig.status:
+            diff = stable_difference(orig.text, orig2.text, rep.text, payloads)
+        small = False       # a loose similarity was overruled by the stable difference alone
         if active.similar(orig, rep, payloads):
-            return "unknown", "same response as the original: the replaced ids may be ignored by the server"
+            if diff is None:
+                return "unknown", "same response as the original: the replaced ids may be ignored by the server"
+            small = True
         if baseline is not None and not baseline.error and baseline.status is not None \
                 and active.similar(baseline, rep, payloads):
-            return "unknown", "same response as with the original ids: the replaced ids may be ignored by the server"
+            # the low session with the original ids sees the stable piece, the swapped reply does not: not the same
+            if diff is None or diff not in active.chunks(active.strip_reflections(baseline.text, payloads)):
+                return "unknown", "same response as with the original ids: the replaced ids may be ignored by the server"
+            small = True
         body = rep.text.strip()
         if len(body) < MIN_BODY:
             return "unknown", "2xx with an empty/tiny body: no evidence of another object's data"
@@ -538,6 +567,8 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
             return "unknown", "2xx body much smaller than the original: probably empty or error content"
         if error_shaped(rep.text) and not error_shaped(orig.text):
             return "unknown", "2xx with an error/empty-shaped body: the object was probably not returned"
+        if small:
+            return "bypassed", f"{SMALL_DIFF_WHY}: {snippet(diff, 80)}"
         return "bypassed", "2xx with different content: another object's data returned"
     return "unknown", f"status {rep.status}, check manually"
 
@@ -589,8 +620,21 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             return "unknown", "enforce_regex timed out: check manually"
         return v, why
 
-    def cell(r, swapped, baseline=None, own=None):
-        v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url)
+    orig2 = None
+
+    async def second_original(r):
+        # a swapped reply loosely like the original but not equal to it: is the small difference in a part of the page
+        # that is stable for the original? Sent once per request, only for a re-sent (safe / allowed) original
+        nonlocal orig2
+        if orig2 is None and changed and row["orig_source"] == "resent" and not r.error \
+                and r.status is not None and 200 <= r.status < 300 and active.similar(orig, r, payloads) \
+                and active.strip_reflections(orig.text, payloads) != active.strip_reflections(r.text, payloads):
+            orig2 = await send(base.url, base.headers, base.body)
+            row["orig_resent_twice"] = True
+        return orig2
+
+    def cell(r, swapped, baseline=None, own=None, second=None):
+        v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
@@ -614,7 +658,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                                                "no baseline sent (baseline_unsafe_methods=true to allow it)")
         lbase, swapped_csrf = swap_body_csrf(rbase, csrf_body)
         r = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-        v, row["low"] = cell(r, bool(changed), baseline, own)
+        v, row["low"] = cell(r, bool(changed), baseline, own, await second_original(r))
         if swapped_csrf:
             row["low"]["csrf_body"] = swapped_csrf
         if v == "bypassed" and not trivial:
@@ -635,15 +679,16 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             row["low"]["reason"] = PUBLIC_WHY
         why = PUBLIC_WHY if public and not changed else row["low"]["reason"]
         report("authz-bypass", base, f"{why}: {low_hit.status}, {len(low_hit.text)} B", low_hit,
-               "tentative" if public and not changed else "firm")
+               "tentative" if (public and not changed) or why.startswith(SMALL_DIFF_WHY) else "firm")
     if job.get("swap"):
         if not changed:
             row["swap_skipped"] = "no replacement matched this request"
         else:
             r = await send(rbase.url, rbase.headers, rbase.body)
-            v, row["swap"] = cell(r, True)
+            v, row["swap"] = cell(r, True, second=await second_original(r))
             if v == "bypassed" and not trivial:
-                report("authz-idor", rbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r)
+                report("authz-idor", rbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r,
+                       "tentative" if row["swap"]["reason"].startswith(SMALL_DIFF_WHY) else "firm")
     _note_timeouts(job, row, base, enforce_rx, strip_rx)
     return row
 
