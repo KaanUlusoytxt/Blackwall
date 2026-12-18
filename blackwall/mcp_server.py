@@ -703,7 +703,7 @@ def _authz_compact(job: dict) -> dict:
     def cell(x):
         if not x:
             return None
-        return {k: x.get(k) for k in ("status", "len", "verdict", "reason", "snippet") if x.get(k) is not None}
+        return {k: x.get(k) for k in ("status", "len", "verdict", "reason", "snippet", "csrf_body") if x.get(k) is not None}
 
     rows, summary = [], {"requests": 0, "skipped": 0, "errors": 0}
     for r in job.get("rows", []):
@@ -768,7 +768,9 @@ def run_authz(
 
     Typical uses:
       - same request, other user's session: low_from_flow_id=<a flow that user made>
-        (Cookie, Authorization and CSRF/XSRF headers are lifted from it).
+        (Cookie, Authorization and CSRF/XSRF headers are lifted from it). A CSRF/XSRF field in
+        that flow's JSON or form body (e.g. {"_csrf": "..."}) replaces the same-named field in
+        the low replay's body; the row's low.csrf_body lists the fields swapped.
       - same request, swapped ids: replace=[{"from": "149971790", "to": "149971836"}] (literal,
         applied to path, query and body; Content-Length is fixed). With low_from_flow_id the
         low-privileged replay uses them; swap_with_privileged=True adds a replay with the
@@ -813,7 +815,7 @@ def run_authz(
         enforce_regex: response text that means "denied" (e.g. "(?i)access denied").
         low_header_names: header names lifted from low_from_flow_id and stripped from the replays
             (default Cookie, Authorization), e.g. ["cookie", "x-api-key"].
-        csrf_patterns: header-name regexes treated as CSRF/XSRF headers (default csrf, xsrf).
+        csrf_patterns: name regexes treated as CSRF/XSRF headers and body fields (default csrf, xsrf).
         max_requests: cap on tested flows.
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
     """
