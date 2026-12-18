@@ -34,6 +34,8 @@ from blackwall import browser, cdp, launch, paths
 
 DEFAULT_VIEWPORT = (1400, 900)
 NAV_TIMEOUT = 30.0
+CDP_TIMEOUT = 30.0         # default wait for one CDP call (an evaluate included)
+EVAL_TIMEOUT_MAX = 120.0   # longest wait browser_eval may ask for (timeout_s)
 MAX_TEXT = 20000
 MAX_SIDE = 4000            # viewport / full-page screenshot width limit (px)
 MAX_FULL_HEIGHT = 12000    # full-page screenshot height limit (px)
@@ -152,7 +154,7 @@ class AgentSession:
         # Trust only the mitmproxy CA (SPKI pin); ignore all certificate errors only if there is none.
         spki = browser._ca_spki_hash(browser._mitm_ca())
         self.b = cdp.Browser(proxy, headless=False, profile_dir=str(self.profile),
-                             isolate_services=False, timeout=30.0, spki=spki,
+                             isolate_services=False, timeout=CDP_TIMEOUT, spki=spki,
                              extra_args=["--disable-session-crashed-bubble", "--hide-crash-restore-bubble"])
         self.target: Optional[str] = None
         self.sid: Optional[str] = None
@@ -314,12 +316,14 @@ class AgentSession:
                     {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": False}, self.sid)
 
     # -- primitives ----------------------------------------------------------------
-    def _eval(self, expr: str, *, await_promise: bool = True, frame: Optional[str] = None) -> Any:
+    def _eval(self, expr: str, *, await_promise: bool = True, frame: Optional[str] = None,
+              timeout: Optional[float] = None) -> Any:
+        """``timeout``: seconds to wait for the evaluation itself (None = the CDP default)."""
         sid = self._ensure_page()
         params = {"expression": expr, "returnByValue": True, "awaitPromise": await_promise, "userGesture": True}
         if frame:
-            return self._frame_eval(sid, frame, params)
-        return self._result(self.b.call("Runtime.evaluate", params, sid))
+            return self._frame_eval(sid, frame, params, timeout)
+        return self._result(self.b.call("Runtime.evaluate", params, sid, timeout=timeout))
 
     def _frames(self, sid: str) -> list[dict]:
         """Frames of the current tab, top frame first: ``{"url", "id", "target"}``. Same-process frames come
@@ -345,7 +349,7 @@ class AgentSession:
                     grew = True
         return out
 
-    def _frame_eval(self, sid: str, frame: str, params: dict) -> Any:
+    def _frame_eval(self, sid: str, frame: str, params: dict, timeout: Optional[float] = None) -> Any:
         """Evaluate in the one child frame whose URL contains ``frame`` (plain text), in its page's own JS
         world. Nothing here navigates: the frame's traffic still goes through the agent listener."""
         frames = self._frames(sid)
@@ -363,7 +367,7 @@ class AgentSession:
             fsid = None
             try:
                 fsid = self.b.call("Target.attachToTarget", {"targetId": tid, "flatten": True})["sessionId"]
-                return self._result(self.b.call("Runtime.evaluate", params, fsid))
+                return self._result(self.b.call("Runtime.evaluate", params, fsid, timeout=timeout))
             finally:
                 if fsid:
                     with contextlib.suppress(cdp.CDPError):
@@ -381,7 +385,7 @@ class AgentSession:
                     and e["params"]["context"]["auxData"].get("isDefault")), None)
         if ctx is None:
             raise AgentBrowserError(f"Frame {_clip(f['url'], 120)!r} has no script context (not loaded yet?).")
-        return self._result(self.b.call("Runtime.evaluate", {**params, "contextId": ctx}, sid))
+        return self._result(self.b.call("Runtime.evaluate", {**params, "contextId": ctx}, sid, timeout=timeout))
 
     def _result(self, res: dict) -> Any:
         if "exceptionDetails" in res:
@@ -446,10 +450,20 @@ class AgentSession:
                 self.b.wait_event("Page.loadEventFired", sid, mark, timeout)
             return self.info()
 
-    def evaluate(self, expression: str, frame: Optional[str] = None) -> Any:
-        """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame."""
+    def evaluate(self, expression: str, frame: Optional[str] = None, timeout: Optional[float] = None) -> Any:
+        """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame.
+        ``timeout``: seconds to wait for the result (None = CDP_TIMEOUT, at most EVAL_TIMEOUT_MAX)."""
+        if timeout is not None and not 0 < timeout <= EVAL_TIMEOUT_MAX:
+            raise AgentBrowserError(f"timeout_s must be between 0 and {EVAL_TIMEOUT_MAX:g} seconds.")
         with self.lock, self._acting():
-            return self._eval(expression, frame=frame)
+            try:
+                return self._eval(expression, frame=frame, timeout=timeout)
+            except cdp.CDPError as exc:
+                if str(exc) != "timeout waiting for Runtime.evaluate":
+                    raise
+                raise AgentBrowserError(
+                    f"timeout waiting for Runtime.evaluate: the expression did not finish within "
+                    f"{timeout or CDP_TIMEOUT:g} s; pass timeout_s (up to {EVAL_TIMEOUT_MAX:g} s) to wait longer.") from exc
 
     def click(self, selector: Optional[str] = None, text: Optional[str] = None,
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:

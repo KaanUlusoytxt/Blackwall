@@ -312,6 +312,7 @@ class AgentNavIn(AgentNameIn):
 class AgentEvalIn(AgentNameIn):
     expression: str
     frame: Optional[str] = None     # text in a child frame's URL; None = top frame
+    timeout_s: Optional[float] = None   # wait for the result (default the CDP timeout, at most 120 s)
 
 
 class AgentClickIn(AgentNameIn):
@@ -395,7 +396,7 @@ def api_agent_browser_nav(b: AgentNavIn):
 def api_agent_browser_eval(b: AgentEvalIn):
     def run():
         s = agentbrowser.manager.get(b.name)
-        out = {"value": s.evaluate(b.expression, b.frame)}
+        out = {"value": s.evaluate(b.expression, b.frame, b.timeout_s)}
         dialogs = s.take_dialogs()
         if dialogs:
             out["dialogs"] = dialogs

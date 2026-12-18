@@ -139,6 +139,30 @@ def test_nav_eval_text_and_js_error(api, fake):
     assert r.status_code == 409 and "ReferenceError" in r.json()["detail"]
 
 
+def test_eval_timeout_is_passed_through_and_explained(api, fake):
+    api.post("/api/agent-browser/open", json={"name": "A"})
+    fb = fake.instances[0]
+    orig, seen = fb.call, []
+
+    def call(method, params=None, session=None, timeout=None):
+        if method == "Runtime.evaluate" and (params or {}).get("expression") == "SLOW":
+            seen.append(timeout)
+            raise cdp.CDPError("timeout waiting for Runtime.evaluate")
+        return orig(method, params, session, timeout)
+    fb.call = call
+    r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "SLOW"})
+    assert r.status_code == 409 and seen == [None]                      # default: the CDP timeout
+    assert "within 30 s" in r.json()["detail"] and "timeout_s" in r.json()["detail"]
+    r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "SLOW", "timeout_s": 90})
+    assert seen[-1] == 90 and "within 90 s" in r.json()["detail"] and "up to 120 s" in r.json()["detail"]
+    for bad in (0, -1, 121):
+        r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "SLOW", "timeout_s": bad})
+        assert r.status_code == 409 and "timeout_s" in r.json()["detail"]
+    assert len(seen) == 2                                               # refused before evaluating
+    fake.eval_result = 7
+    assert api.post("/api/agent-browser/eval", json={"name": "A", "expression": "x", "timeout_s": 5}).json() == {"value": 7}
+
+
 def test_click_sends_real_mouse_events(api, fake):
     api.post("/api/agent-browser/open", json={"name": "A"})
     fb = fake.instances[0]
@@ -401,3 +425,16 @@ def test_api_and_mcp_pass_frame_through(api, fake, monkeypatch):
     m.browser_text(frame="notes.test")
     m.browser_eval("1")
     assert [b.get("frame") for _, b in sent] == ["notes.test", "notes.test", None]
+
+
+def test_mcp_browser_eval_passes_timeout_s(monkeypatch):
+    from blackwall import mcp_server as m
+    sent = []
+    monkeypatch.setattr(m, "_ab", lambda path, body=None, **k: sent.append(body) or {"value": 1})
+    m.browser_eval("1")
+    m.browser_eval("1", timeout_s=100)
+    assert "timeout_s" not in sent[0] and sent[1]["timeout_s"] == 100      # default body unchanged
+    for bad in (0, 121):
+        with pytest.raises(ValueError, match="timeout_s"):
+            m.browser_eval("1", timeout_s=bad)
+    assert len(sent) == 2
