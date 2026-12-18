@@ -135,16 +135,70 @@ def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
     return (to.netloc.lower(), to.path.rstrip("/")) != (here.netloc.lower(), here.path.rstrip("/"))
 
 
-def missing_content(orig: str, rep: str) -> bool:
+MAX_REPLACED = 2       # in-place replacements (a user name in the nav) tolerated per page
+_HREF = re.compile(r"""^<a\b[^>]*?\bhref\s*=\s*(["']?)([^"'\s>]*)\1""", re.I)
+_ALNUM = re.compile(r"[A-Za-z0-9\x00]+")     # \x00: a masked dynamic value is a word too (a token with no digit is not masked)
+
+
+def _self_link(chunk: str, url: str) -> bool:
+    """``chunk`` is an ``<a>`` tag linking to the requested URL itself or, without a query, to the requested path
+    or one of its ancestors on the same host: a link to where we already are, not protected content."""
+    m = _HREF.match(chunk)
+    if not (url and m and m.group(2)):
+        return False
+    to, here = urlsplit(urljoin(url, m.group(2))), urlsplit(url)
+    if to.netloc.lower() != here.netloc.lower():
+        return False
+    p, h = to.path.rstrip("/"), here.path.rstrip("/")
+    if to.query:        # with a query only the requested URL itself (``/my-account?id=wiener`` on that very page)
+        return p == h and to.query == here.query
+    return p == h or h.startswith(p + "/")
+
+
+def _replaced(a: str, b: str) -> bool:
+    """``a`` and ``b`` are the same piece with exactly one word swapped (``Logged in as administrator`` / ``... as
+    wiener``): the same number (2+) of alphanumeric tokens, the same text between them, one token different."""
+    ta, tb = _ALNUM.findall(a), _ALNUM.findall(b)
+    if len(ta) < 2 or len(ta) != len(tb) or _ALNUM.split(a) != _ALNUM.split(b):
+        return False
+    return sum(x != y for x, y in zip(ta, tb)) == 1
+
+
+def missing_content(orig: str, rep: str, url: str = "") -> bool:
     """A meaningful piece of the original (a tag, text run, line or JSON item with 3+ letters/digits once dynamic
-    values - tokens, numbers, timestamps - are masked) that the replay lacks."""
+    values - tokens, numbers, timestamps - are masked) that the replay lacks. Not counted (``url`` given): a link
+    to the requested URL itself, or without a query to the requested path or an ancestor of it on the same host, with
+    its link text right after it
+    (a link to where we already are). Not counted either: up to ``MAX_REPLACED`` pieces replaced in place by a
+    replay piece that differs in exactly one of its 2+ words (the user name in ``Logged in as ...`` or in
+    ``/my-account?id=...``); a single-word piece (``<td>administrator</td>``) that changed is missing."""
     have: dict[str, int] = {}
     for t in active.chunks(active.mask_dynamic(rep)):
         have[t] = have.get(t, 0) + 1
-    for t in active.chunks(active.mask_dynamic(orig)):
+    ochunks = active.chunks(active.mask_dynamic(orig))
+    gone: dict[int, str] = {}
+    for i, t in enumerate(ochunks):
         if have.get(t, 0) > 0:
             have[t] -= 1
         elif len(re.findall(r"[A-Za-z0-9]", t)) >= 3:
+            gone[i] = t
+    if not gone:
+        return False
+    if url:
+        for i in sorted(gone):
+            if i in gone and _self_link(gone[i], url):
+                del gone[i]
+                if i + 1 in gone and not gone[i + 1].startswith("<"):
+                    del gone[i + 1]       # the link text ("Admin panel")
+    extra = [t for t, n in have.items() for _ in range(n)]
+    pairs = 0
+    for i in sorted(gone):
+        j = next((k for k, e in enumerate(extra) if e is not None and _replaced(gone[i], e)), None)
+        if j is None:
+            return True
+        extra[j] = None
+        pairs += 1
+        if pairs > MAX_REPLACED:
             return True
     return False
 
@@ -457,8 +511,10 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 return "unknown", OWN_IDENTITY_WHY
             if url and other_object(url, orig.text, rep.text):
                 return "unknown", OTHER_OBJECT_WHY
-            if missing_content(orig.text, rep.text):
-                # nearly the same is not the same: an admin block missing from a large page keeps it "similar"
+            if missing_content(orig.text, rep.text, url):
+                # nearly the same is not the same: an admin block missing from a large page keeps it "similar".
+                # Not missing: a link to the requested path (or an ancestor) and its text, or up to MAX_REPLACED
+                # pieces with one word swapped in place (the user name in the nav)
                 return "unknown", "same status, nearly the same content, but part of the original is missing"
         if v == "enforced" and redirected_away(orig, rep, url):
             return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
