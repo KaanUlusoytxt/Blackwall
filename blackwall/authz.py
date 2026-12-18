@@ -113,6 +113,20 @@ def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
     return (to.netloc.lower(), to.path.rstrip("/")) != (here.netloc.lower(), here.path.rstrip("/"))
 
 
+def missing_content(orig: str, rep: str) -> bool:
+    """A meaningful piece of the original (a tag, text run, line or JSON item with 3+ letters/digits once dynamic
+    values - tokens, numbers, timestamps - are masked) that the replay lacks."""
+    have: dict[str, int] = {}
+    for t in active.chunks(active.mask_dynamic(rep)):
+        have[t] = have.get(t, 0) + 1
+    for t in active.chunks(active.mask_dynamic(orig)):
+        if have.get(t, 0) > 0:
+            have[t] -= 1
+        elif len(re.findall(r"[A-Za-z0-9]", t)) >= 3:
+            return True
+    return False
+
+
 def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], url: str = "") -> str:
     if rep.error or rep.status is None:
         return "error"
@@ -417,6 +431,9 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 return "unknown", OWN_IDENTITY_WHY
             if url and other_object(url, orig.text, rep.text):
                 return "unknown", OTHER_OBJECT_WHY
+            if missing_content(orig.text, rep.text):
+                # nearly the same is not the same: an admin block missing from a large page keeps it "similar"
+                return "unknown", "same status, nearly the same content, but part of the original is missing"
         if v == "enforced" and redirected_away(orig, rep, url):
             return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
         if v == "unknown" and rep.status != orig.status:

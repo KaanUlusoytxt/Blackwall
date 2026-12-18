@@ -472,6 +472,57 @@ def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> boo
     return difflib.SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97
 
 
+_HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
+
+
+def html_type(ctype: str) -> bool:
+    """A Content-Type a browser renders as markup that runs scripts (HTML, XHTML, SVG). An echo in JSON or plain
+    text is not XSS."""
+    return ctype.split(";", 1)[0].strip().lower() in _HTML_TYPES
+
+
+def _not_markup(r: Resp) -> bool:
+    """The response declares a non-markup type (no Content-Type at all: the browser may sniff, so not ruled out)."""
+    ct = r.header("content-type")
+    return bool(ct) and not html_type(ct)
+
+
+# Values that change on every request: long hex / base64-like tokens (CSRF, nonces, ids) and numbers (timestamps).
+_DYNAMIC = re.compile(r"[0-9A-Fa-f]{16,}|(?=[A-Za-z0-9+/_-]*\d)[A-Za-z0-9+/_-]{20,}={0,2}|\d+")
+_CHUNK = re.compile(r"(<[^>]*>)|\n|(?<=[,{}\[\]])")
+
+
+def mask_dynamic(text: str) -> str:
+    return _DYNAMIC.sub("\x00", text)
+
+
+def chunks(text: str) -> list[str]:
+    """``text`` cut into tags, text runs, lines and JSON items (stripped, empty ones dropped)."""
+    return [t.strip() for t in _CHUNK.split(text) if t and t.strip()]
+
+
+async def _bool_same(c: "Ctx") -> Callable[[Resp, Resp, list], bool]:
+    """The "same answer" test of the boolean checks. When the baseline is byte-stable (or stable once dynamic values
+    are masked) two answers are the same only if they are equal after removing the payload echoes: a small but real
+    difference (a "Welcome back" line on a large page) counts. Otherwise the loose ``similar``."""
+    if c.baseline2 is None:
+        c.baseline2 = await c.send(c.base.url, list(c.base.headers), c.base.body)
+    b1, b2 = c.baseline, c.baseline2
+    if b2.error or b1.status != b2.status:
+        return similar
+    if b1.text == b2.text:
+        norm: Callable[[str], str] = lambda t: t  # noqa: E731
+    elif mask_dynamic(b1.text) == mask_dynamic(b2.text):
+        norm = mask_dynamic
+    else:
+        return similar
+
+    def same(a: Resp, b: Resp, payloads: list) -> bool:
+        return a.status == b.status and norm(strip_reflections(a.text, payloads)) == \
+            norm(strip_reflections(b.text, payloads))
+    return same
+
+
 # -- the scan context --------------------------------------------------------------------
 @dataclass
 class Ctx:
@@ -482,6 +533,7 @@ class Ctx:
     baseline: Resp
     stable: bool
     sleep_s: int = 5
+    baseline2: Optional[Resp] = None  # a second baseline answer: the page's own noise (sent on demand if None)
     time_checks: bool = True
     timing_base: float = 0.0          # median baseline latency (s), set before timing checks
     # Renders a URL in headless Chromium and returns the page text (None: no browser).
@@ -514,15 +566,18 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             return
     # boolean-based (needs a stable page)
     if c.stable:
+        same = await _bool_same(c)
         pairs_str = [("' AND '1'='1", "' AND '1'='2"), ("' AND 'bw'='bw", "' AND 'bw'='wb")]
         pairs_num = [(" AND 1=1", " AND 1=2"), (" AND 7>3", " AND 7<3")]
         for pairs in ([pairs_str, pairs_num] if ip.value.lstrip("-").isdigit() else [pairs_str]):
-            confirmed = 0
+            confirmed, last = 0, None
+            pl = [x for pair in pairs for x in pair]
             for t, f in pairs:
                 rt = await c.attack(ip, ip.value + t)
                 rf = await c.attack(ip, ip.value + f)
-                if (similar(rt, c.baseline, [t]) and not similar(rf, c.baseline, [f])
-                        and not similar(rf, rt, [t, f])):
+                # every false answer alike: a one-off change of the page is not a false condition
+                if (same(rt, c.baseline, [t, f]) and not same(rf, c.baseline, [t, f])
+                        and not same(rf, rt, [t, f]) and (last is None or same(rf, last[3], pl))):
                     confirmed += 1
                     last = (t, f, rt, rf)
                 else:
@@ -763,7 +818,7 @@ def _tentative(c: XssCtx) -> Optional[str]:
 async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
     canary = "bw" + _rand(8)
     r = await c.attack(ip, ip.value + canary)
-    if canary not in r.text:
+    if canary not in r.text or _not_markup(r):
         return
     tentative: Optional[tuple[str, Resp]] = None
     for ctx in _xss_contexts(r.text, canary):
@@ -914,14 +969,17 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
     if c.stable:
         # AND: true ≈ baseline, false differs. OR: false ≈ baseline, true differs. Two
         # independent pairs of one form must both hold; reflections are removed first.
+        same = await _bool_same(c)
         for forms, mode in ((NOSQLI_AND, "&&"), (NOSQLI_OR, "||")):
             last = None
+            pl = [x for pair in forms for x in pair]
             for t, f in forms:
                 rt = await c.attack(ip, ip.value + t)
                 rf = await c.attack(ip, ip.value + f)
                 keep, other = (rt, rf) if mode == "&&" else (rf, rt)
-                if (similar(keep, c.baseline, [t, f]) and not similar(other, c.baseline, [t, f])
-                        and not similar(rf, rt, [t, f])):
+                prev = None if last is None else (last[3] if mode == "&&" else last[2])
+                if (same(keep, c.baseline, [t, f]) and not same(other, c.baseline, [t, f])
+                        and not same(rf, rt, [t, f]) and (prev is None or same(other, prev, pl))):
                     last = (t, f, rt, rf)
                 else:
                     last = None
@@ -1064,7 +1122,8 @@ def _make_renderer(job: dict) -> Callable[[str], Awaitable[Optional[str]]]:
 async def check_csti(c: Ctx, ip: InsertionPoint) -> None:
     canary = "bw" + _rand(8)
     r = await c.attack(ip, ip.value + canary)
-    if canary not in r.text or not (_ANGULAR_PAGE.search(r.text) or _ANGULAR_PAGE.search(c.baseline.text)):
+    if canary not in r.text or _not_markup(r) or not (_ANGULAR_PAGE.search(r.text)
+                                                       or _ANGULAR_PAGE.search(c.baseline.text)):
         return
     a, b = random.randint(101, 499), random.randint(501, 997)
     prod, expr = str(a * b), "{{%d*%d}}" % (a, b)
@@ -1252,7 +1311,7 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
         found.add((ip.label, itype))
         report(itype, ip, *args, **kwargs)
 
-    ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1,
+    ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
               render=_make_renderer(job))
     if not ctx.stable:
