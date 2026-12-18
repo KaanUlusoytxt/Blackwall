@@ -52,7 +52,7 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 |------|--------------|
 | `get_history` | List captured requests from the proxy history (filterable, e.g. by `source` / `exclude_sources`). |
 | `get_flow` | Full request + response of one history entry by id, or only the selected `parts`. Password values in the request body are shown as `«masked»` (listed in `masked_fields`); History keeps them. |
-| `send_request` | Send one request (Repeater) and return the response. **Allow-listed.** |
+| `send_request` | Send one request (Repeater) and return the response. **Allow-listed.** `session_from_flow_id` reuses the Cookie / Authorization / CSRF headers of a History flow on the same origin (scheme + host + port; another origin is refused, a redirect to another origin goes without them); headers you give win, and only the borrowed header names are returned. |
 | `run_intruder` | Fuzz a `§...§`-marked request with payload sets (sniper/pitchfork/cluster) + optional grep; returns the result table. **Allow-listed.** |
 | `decode` | Multi-layer encode/decode/hash pipeline (base64, url, html, hex, ascii, md5/sha…). |
 | `jwt_decode` | Decode a JWT (header/payload/alg/signature), no verification. |

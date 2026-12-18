@@ -192,6 +192,40 @@ def _url_host(url: str) -> str:
         return ""
 
 
+def _origin(url: str) -> tuple[str, str, Optional[int]]:
+    """(scheme, host, port) of a URL, default port filled in; ("", "", None) if it does not parse."""
+    try:
+        u = httpx.URL(url)
+    except Exception:  # noqa: BLE001
+        return "", "", None
+    scheme = (u.scheme or "").lower()
+    return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
+
+
+def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> list[list[str]]:
+    """The session headers (Cookie, Authorization, CSRF/XSRF; the same rule as run_authz's
+    low_from_flow_id) of History flow ``flow_id``, minus the names the caller typed. The flow
+    must be on the SAME origin (scheme + host + port) as ``url``: a session never goes to
+    another host. The allow-list is checked by the caller's send loop as usual."""
+    from blackwall import authz
+    r = c.get(f"/api/flows/{flow_id}")
+    if r.status_code == 404:
+        raise ValueError(f"session_from_flow_id={flow_id}: no such flow in History")
+    _raise_for(r)
+    f = r.json()
+    src = f.get("url", "")
+    if not _origin(url)[1] or _origin(src) != _origin(url):
+        s, h, p = _origin(src)
+        raise ValueError(f"session_from_flow_id={flow_id} is on another origin ({s}://{h}:{p}) than the "
+                         f"target {url}: a session is never sent to another host")
+    _require_allowed(_url_host(src))
+    got = authz.extract_session_headers([(k, v) for k, v in f.get("req_headers") or []])
+    if not got:
+        raise ValueError(f"session_from_flow_id={flow_id}: the flow carries no Cookie/Authorization/CSRF header")
+    names = {k.lower() for k, _ in typed}
+    return [[k, v] for k, v in got if k.lower() not in names]
+
+
 def _header(pairs, name: str) -> str:
     for k, v in pairs or []:
         if str(k).lower() == name:
@@ -607,6 +641,7 @@ def send_request(
     max_body_chars: int = MAX_BODY_CHARS,
     body_base64: Optional[str] = None,
     use_jar: bool = False,
+    session_from_flow_id: Optional[int] = None,
 ) -> dict:
     """Send a single HTTP request (Blackwall Repeater) and return the response.
 
@@ -632,6 +667,14 @@ def send_request(
             missing cookies are added from the jar (cookies you typed are kept). Session rules
             (macros) configured for Repeater still apply either way. Anything the jar or a rule
             added is reported in the result (cookies_added_by_jar, session_notes).
+        session_from_flow_id: History flow id whose session headers this request reuses
+            (Cookie, Authorization and CSRF/XSRF headers, the same rule as run_authz's
+            low_from_flow_id), e.g. a Bearer token that lives only in page memory. A header
+            you give in `headers` wins over the flow's. The flow must be on the SAME origin
+            (scheme + host + port) as `url`, else the call is refused. With follow_redirects
+            the borrowed headers are sent only on hops to that origin (a hop elsewhere goes
+            without them; listed in session_headers_dropped_on_redirect). The result lists the
+            borrowed header NAMES in session_headers_from_flow (values are never returned).
     """
     if body is not None and body_base64 is not None:
         raise ValueError("give body or body_base64, not both")
@@ -644,13 +687,23 @@ def send_request(
     _check_blackwall_running()
     cur_url, cur_method, cur_body, cur_b64 = url, method, body, body_base64
     redirects: list[str] = []
+    borrowed: list[list[str]] = []
+    dropped: list[str] = []
     with _client() as c:
+        if session_from_flow_id is not None:
+            borrowed = _session_from_flow(c, session_from_flow_id, url, header_pairs)
         while True:
             _require_allowed(_url_host(cur_url))
+            hop_headers = header_pairs
+            if borrowed:
+                if _origin(cur_url) == _origin(url):
+                    hop_headers = header_pairs + borrowed
+                else:                    # a redirect left the flow's origin: the session stays behind
+                    dropped.append(cur_url)
             payload: dict[str, Any] = {
                 "method": cur_method,
                 "url": cur_url,
-                "headers": header_pairs,
+                "headers": hop_headers,
                 "body_text": cur_body,
                 "body_base64": cur_b64,
                 "verify_tls": verify_tls,
@@ -675,9 +728,15 @@ def send_request(
     notes = [n for n in (f.get("session_notes") or []) if isinstance(n, str)]
     jar_added = [n.strip() for note in notes if note.startswith("cookie jar: ") and not note.startswith("cookie jar: kept")
                  for n in note[len("cookie jar: "):].split(",") if n.strip()]
+    extra: dict[str, Any] = {}
+    if session_from_flow_id is not None:
+        extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
+        if dropped:
+            extra["session_headers_dropped_on_redirect"] = dropped
     return {
         "flow_id": f.get("id"),
         "redirects": redirects,
+        **extra,
         "session_notes": notes,
         "cookies_added_by_jar": jar_added,
         "status": f.get("status_code"),
