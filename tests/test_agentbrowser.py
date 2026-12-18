@@ -217,7 +217,7 @@ def test_close_keeps_profile_and_removes_session(api, fake):
     api.post("/api/agent-browser/open", json={"name": "A"})
     assert api.post("/api/agent-browser/close", json={"name": "A"}).json() == {"closed": True}
     assert api.get("/api/agent-browser").json()["sessions"] == []
-    assert api.post("/api/agent-browser/close", json={"name": "A"}).json() == {"closed": False}
+    assert api.post("/api/agent-browser/close", json={"name": "A"}).json() == {"closed": False, "reason": "not open"}
 
 
 def test_dead_window_gives_a_clear_error_and_reopens(api, fake):

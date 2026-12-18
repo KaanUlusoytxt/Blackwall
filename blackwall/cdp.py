@@ -204,7 +204,12 @@ class Browser:
             msg: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
             if session:
                 msg["sessionId"] = session
-            self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
+            try:
+                self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
+            except (OSError, ValueError) as exc:
+                # BrokenPipeError: the browser exited (e.g. the user closed its window);
+                # ValueError: our end of the pipe was already closed by close()
+                raise CDPError(f"browser exited before {method} ({type(exc).__name__})") from exc
         deadline = time.monotonic() + (timeout or self.timeout)
         with self._cond:
             while mid not in self._pending:
@@ -274,10 +279,11 @@ class Browser:
             return ""
 
     def close(self) -> None:
-        try:
-            self.call("Browser.close", {}, timeout=3)
-        except CDPError:
-            pass
+        if self.alive():
+            try:
+                self.call("Browser.close", {}, timeout=3)
+            except CDPError:      # exited meanwhile: nothing left to ask
+                pass
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:

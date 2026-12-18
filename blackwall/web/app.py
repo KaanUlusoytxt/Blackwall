@@ -437,7 +437,7 @@ def api_agent_browser_forget(b: AgentNameIn):
 
 @app.post("/api/agent-browser/close")
 def api_agent_browser_close(b: AgentNameIn):
-    return {"closed": agentbrowser.manager.close(b.name)}
+    return agentbrowser.manager.close(b.name)
 
 
 # ---------------------------------------------------------------------------
