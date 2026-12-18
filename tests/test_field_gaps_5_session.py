@@ -106,3 +106,52 @@ def test_session_from_flow_is_dropped_when_a_redirect_leaves_the_origin(sender):
         assert r["session_headers_dropped_on_redirect"] == [other.origin + "/landing"]
     finally:
         other.close()
+
+
+# -- 2) send_request: the caller's own session headers stay on the first request's origin -----------------
+TYPED = {"Authorization": f"Bearer {JWT}", "Cookie": "sid=typed", "X-CSRF-Token": "cs-1", "X-Mine": "1"}
+
+
+def test_typed_session_headers_are_dropped_when_a_redirect_leaves_the_origin_and_come_back(sender):
+    """sender /a -> other /b -> sender /c: the caller's Cookie / Authorization / CSRF headers go to /a and /c
+    (the first request's origin), not to /b on another port; other headers travel on every hop."""
+    other = WireServer()
+    try:
+        sender.responses[b"GET /a "] = (f"HTTP/1.1 302 Found\r\nLocation: {other.origin}/b\r\n"
+                                        "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+        other.responses[b"GET /b "] = (f"HTTP/1.1 307 Temporary Redirect\r\nLocation: {sender.origin}/c\r\n"
+                                       "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+        r = mcp_server.send_request(sender.origin + "/a", headers=TYPED, follow_redirects=True)
+        assert r["status"] == 200 and r["redirects"] == [other.origin + "/b", sender.origin + "/c"]
+        first, back = sender.requests[-2:]
+        for raw in (first, back):                                            # the first origin: all of them
+            h = _hdrs(raw)
+            assert (h["authorization"], h["cookie"], h["x-csrf-token"], h["x-mine"]) == \
+                (f"Bearer {JWT}", "sid=typed", "cs-1", "1")
+        (cross,) = other.requests
+        ch = _hdrs(cross)
+        assert "authorization" not in ch and "cookie" not in ch and "x-csrf-token" not in ch
+        assert ch["x-mine"] == "1"                                           # non-session headers: as before
+        assert r["headers_dropped_on_redirect"] == ["authorization", "cookie", "x-csrf-token"]
+        assert r["session_headers_dropped_on_redirect"] == [other.origin + "/b"]
+        dumped = json.dumps(r)
+        assert JWT not in dumped and "sid=typed" not in dumped and "cs-1" not in dumped   # names only
+    finally:
+        other.close()
+
+
+def test_typed_session_headers_same_origin_redirect_keeps_them_and_reports_nothing(sender):
+    sender.responses[b"GET /s1 "] = (b"HTTP/1.1 302 Found\r\nLocation: /s2\r\nContent-Length: 0\r\n"
+                                     b"Connection: close\r\n\r\n")
+    r = mcp_server.send_request(sender.origin + "/s1", headers=TYPED, follow_redirects=True)
+    assert r["redirects"] == [sender.origin + "/s2"]
+    assert _hdrs(sender.requests[-1])["authorization"] == f"Bearer {JWT}"
+    assert "headers_dropped_on_redirect" not in r and "session_headers_dropped_on_redirect" not in r
+
+
+def test_typed_session_headers_redirect_off_the_allow_list_is_still_refused(sender):
+    sender.responses[b"GET /out "] = (b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/x\r\n"
+                                      b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp_server.send_request(sender.origin + "/out", headers=TYPED, follow_redirects=True)
+    assert len(sender.requests) == 1
