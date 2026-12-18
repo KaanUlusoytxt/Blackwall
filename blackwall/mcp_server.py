@@ -1566,7 +1566,11 @@ def browser_list() -> dict:
 
 @mcp.tool()
 def browser_close(name: str = "A") -> dict:
-    """Close the session's window (its profile and logins are kept for the next browser_open)."""
+    """Close the session's window (its profile and logins are kept for the next browser_open).
+
+    Idempotent: {"closed": true} when an open window was closed; {"closed": false, "reason": ...}
+    when there was none or it was already closed (e.g. by the user). The name can be opened again.
+    """
     return _ab("/close", {"name": name}, guard=False)
 
 

@@ -614,16 +614,22 @@ class Manager:
                 s.lock.release()
         return out
 
-    def close(self, name: str) -> bool:
+    def close(self, name: str) -> dict:
+        """Close a session's window; idempotent. ``{"closed": True}`` when a live window was
+        closed, else ``{"closed": False, "reason": ...}`` (never open, or its window / browser
+        process was already gone, e.g. closed by the user). Either way the name is free again."""
         with self._lock:
             return self._close_locked(name)
 
-    def _close_locked(self, name: str) -> bool:
+    def _close_locked(self, name: str) -> dict:
         s = self._sessions.pop(name, None)
         if s is None:
-            return False
-        s.close()
-        return True
+            return {"closed": False, "reason": "not open"}
+        alive = s.b.alive()
+        s.close()           # also reaps a dead process and closes its pipes and log
+        if not alive:
+            return {"closed": False, "reason": "already closed (the window or browser had exited); session cleared"}
+        return {"closed": True}
 
     def forget(self, name: str) -> dict:
         """Close the session and delete its persistent profile (logins, cookies, history).
@@ -631,7 +637,7 @@ class Manager:
         while it is being removed."""
         _check_name(name)
         with self._lock:
-            closed = self._close_locked(name)
+            closed = self._close_locked(name)["closed"]
             prof = sessions_root() / name
             existed = prof.exists()
             if existed:
