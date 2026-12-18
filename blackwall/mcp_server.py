@@ -34,8 +34,10 @@ import functools
 import hmac
 import json
 import os
+import re
 import secrets
 from typing import Any, Optional, Union
+from urllib.parse import unquote_plus
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
@@ -209,6 +211,89 @@ def _header_pairs(headers) -> list[list[str]]:
             raise ValueError(f"headers must be a dict or a list of [name, value] pairs, got {item!r}")
         out.append([str(item[0]), str(item[1])])
     return out
+
+
+# Passwords the user typed (e.g. into the agent browser) are stored in History as sent, but the
+# MCP tools do not hand them to the agent: in request bodies (and client-to-server WebSocket
+# messages) the VALUE of a field with one of these names is replaced by MASK. Names compare
+# case-insensitively with "_", "-", "." and spaces ignored (newPassword = new_password); for a
+# form name like user[password] the last bracket part counts. Response bodies, cookies and
+# tokens are NOT masked: the agent needs session material to test authorization.
+MASK = "«masked»"
+PASSWORD_FIELDS = frozenset({
+    "password", "passwd", "pwd", "pass", "passphrase", "passcode",
+    "currentpassword", "oldpassword", "newpassword", "userpassword", "loginpassword",
+    "password1", "password2", "passwordconfirmation", "passwordconfirm", "confirmpassword",
+    "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
+})
+_JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
+_FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
+_MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
+
+
+def _is_password_field(name: str) -> bool:
+    parts = [p for p in re.split(r"[\[\]]", str(name)) if p]      # user[password] -> password
+    name = parts[-1] if parts else ""
+    return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
+
+
+def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """Mask password field values in a request body shown to the agent.
+
+    Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
+    container under a password key is masked entirely) and re-serialized; anything else
+    (form-urlencoded included) gets a conservative regex pass over key=value pairs (keys
+    URL-decoded), "key": "value" pairs and multipart parts (name="password"). With no password
+    field the text is returned unchanged, so the output stays byte-identical."""
+    if not text:
+        return text, []
+    masked: list[str] = []
+    stripped = text.strip()
+    if stripped[:1] in ("{", "["):
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            data = None
+        if isinstance(data, (dict, list)):
+            def walk(node, field: Optional[str]):
+                """``field``: the password field this node sits under (everything below it is masked)."""
+                if isinstance(node, dict):
+                    return {k: walk(v, field or (k if _is_password_field(k) else None)) for k, v in node.items()}
+                if isinstance(node, list):
+                    return [walk(v, field) for v in node]
+                if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) \
+                        and node != "":
+                    masked.append(field)
+                    return MASK
+                return node
+
+            out = walk(data, None)
+            if not masked:
+                return text, []
+            compact = '": ' not in text and '", ' not in text
+            return (json.dumps(out, ensure_ascii=False, separators=(",", ":") if compact else None),
+                    sorted(set(masked)))
+    # not JSON: form-urlencoded pairs (key=value split on &, keys URL-decoded), plus JSON-looking
+    # "key": "value" pairs (e.g. inside a socket.io frame) and multipart parts named like a password
+    def json_pair(m: re.Match) -> str:
+        if _is_password_field(m.group(1)) and m.group(3):
+            masked.append(m.group(1))
+            return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
+        return m.group(0)
+
+    def multipart(m: re.Match) -> str:
+        if _is_password_field(m.group(2)) and m.group(3):
+            masked.append(m.group(2))
+            return m.group(1) + MASK
+        return m.group(0)
+
+    def form_pair(m: re.Match) -> str:
+        if _is_password_field(unquote_plus(m.group(1))) and m.group(2):
+            masked.append(unquote_plus(m.group(1)))
+            return f"{m.group(1)}={MASK}"
+        return m.group(0)
+    out_text = _FORM_PAIR_RE.sub(form_pair, _MULTIPART_RE.sub(multipart, _JSON_PAIR_RE.sub(json_pair, text)))
+    return (out_text, sorted(set(masked))) if masked else (text, [])
 
 
 def _parse_target(target: str) -> tuple[str, str, int]:
@@ -385,6 +470,11 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     (clipped to max_body_chars). A failed flow carries "error" instead of the response parts.
     Example: parts=["request_body"] to read just a JSON request body without the headers.
 
+    Password values in the request body (fields such as password, passwd, pwd, pass,
+    current_password, new_password, password_confirmation, passphrase) are shown as "«masked»"
+    and listed in "masked_fields"; History keeps the real value (the user's record, and
+    Repeater replays it). Response bodies, cookies and tokens are never masked.
+
     Args:
         flow_id: the flow id from get_history.
         max_body_chars: clip each body to this many characters (0 = full).
@@ -408,19 +498,25 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
             return _clip(b["text"], max_body_chars)
         return f"[binary {b.get('size')} bytes, base64 omitted]"
 
+    req_body, masked = f.get("req_body"), []
+    if req_body and req_body.get("text"):
+        text, masked = _mask_passwords(req_body["text"])
+        req_body = {**req_body, "text": text}
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers", []))
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers", []))
     if parts is not None:
         out: dict[str, Any] = {"id": f["id"], "url": f["url"], "method": f["method"], "status": f.get("status_code")}
         if f.get("error"):
             out["error"] = f["error"]
-        values = {"request_headers": req_hdr, "request_body": _body(f.get("req_body")),
+        values = {"request_headers": req_hdr, "request_body": _body(req_body),
                   "response_headers": resp_hdr, "response_body": _body(f.get("resp_body"))}
         for p in FLOW_PARTS:
             if p in parts and not (p.startswith("response_") and f.get("error")):
                 out[p] = values[p]
+        if masked and "request_body" in parts:
+            out["masked_fields"] = masked
         return out
-    req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n{req_hdr}\n\n{_body(f.get('req_body'))}"
+    req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n{req_hdr}\n\n{_body(req_body)}"
     if f.get("error"):
         resp = f"ERROR: {f['error']}"
     else:
@@ -429,6 +525,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     return {
         "id": f["id"], "url": f["url"], "status": f.get("status_code"),
         "request": req, "response": resp,
+        **({"masked_fields": masked} if masked else {}),
     }
 
 
@@ -450,6 +547,8 @@ def get_ws_messages(
     state, messages, last_message_at). With flow_id (from that list): the messages of that
     connection, oldest first (id, direction c2s = client to server / s2c = server to
     client, type, content, injected). Binary content is shown as its size only. Read-only.
+    In c2s messages password values are shown as "«masked»" and listed in "masked_fields" (as in
+    get_flow's request bodies).
 
     Args:
         flow_id: a flow_id from the connection list (omit to list connections).
@@ -482,15 +581,18 @@ def get_ws_messages(
     out = []
     for m in r.json().get("messages", []):
         c_ = m.get("content") or {}
+        masked: list[str] = []
         if c_.get("text") is not None:
             text = c_["text"]
+            if m["direction"] == "c2s":     # what the client sent: a password the user typed is masked
+                text, masked = _mask_passwords(text)
             if max_chars > 0 and len(text) > max_chars:
                 text = (text[:max_chars] + f"...[{len(text) - max_chars}/{len(text)} chars truncated;"
                         " increase max_chars]")
         else:
             text = f"[binary {c_.get('size', 0)} bytes, base64 omitted]"
         out.append({"id": m["id"], "direction": m["direction"], "type": m["type"],
-                    "content": text, "injected": m["injected"]})
+                    "content": text, "injected": m["injected"], **({"masked_fields": masked} if masked else {})})
     return out
 
 
