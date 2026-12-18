@@ -37,7 +37,7 @@ accidentally attacking the wrong host, they are gated by an allow-list:
   its allow-list is non-empty and the host is in scope by the engine's rules
   (`excluded_hosts` win). Engine unreachable, or scope off/empty: everything is
   refused.
-- The read-only / offline tools (`get_history`, `get_flow`, `decode`,
+- The read-only / offline tools (`get_history`, `get_flow`, `get_probe_job`, `decode`,
   `jwt_decode`, `jwt_sign`, `check_oast`) are not gated.
 
 Example:
@@ -51,8 +51,10 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 | Tool | What it does |
 |------|--------------|
 | `get_history` | List captured requests from the proxy history (filterable, e.g. by `source` / `exclude_sources`). |
-| `get_flow` | Full request + response of one history entry by id, or only the selected `parts`. Password values in the request body are shown as `«masked»` (listed in `masked_fields`); History keeps them. |
+| `get_flow` | Full request + response of one history entry by id, or only the selected `parts`. Password values in the request body are shown as `«masked»` (listed in `masked_fields`); History keeps them. A body that is not UTF-8 is decoded for the agent with its charset (else UTF-8 with U+FFFD; `body_decoding` names the encoding and whether it is lossy); multipart/form-data shows part headers and fields, file parts as size + first bytes; real binary content stays `[binary N bytes]`. |
 | `send_request` | Send one request (Repeater) and return the response. **Allow-listed.** `session_from_flow_id` reuses the Cookie / Authorization / CSRF headers of a History flow on the same origin (scheme + host + port; another origin is refused, a redirect to another origin goes without them); headers you give win, and only the borrowed header names are returned. With `follow_redirects`, the Cookie / Authorization / CSRF headers you give in `headers` also go only to hops on the first request's origin (a hop elsewhere goes without them, a later hop back gets them again; the withheld names are in `headers_dropped_on_redirect`, never the values); other headers go on every hop, and every hop is still allow-list checked. `body` is sent as given; a JSON object or array is sent as compact JSON. |
+| `probe_hosts` | One `GET /` per host (or per subdomain of a `domain`); status, server, title. **Allow-listed.** Hosts over `max_hosts` are not sent and reported (`not_probed_max_hosts`, `warning`); a failed subdomain lookup is reported as such, not as "no subdomains". |
+| `get_probe_job` | Result of a `probe_hosts` job that was still running when it returned. Sends nothing; call it instead of `probe_hosts` again (which would send every request a second time). |
 | `run_intruder` | Fuzz a `§...§`-marked request with payload sets (sniper/pitchfork/cluster) + optional grep; returns the result table. **Allow-listed.** |
 | `decode` | Multi-layer encode/decode/hash pipeline (base64, url, html, hex, ascii, md5/sha…). |
 | `jwt_decode` | Decode a JWT (header/payload/alg/signature), no verification. |

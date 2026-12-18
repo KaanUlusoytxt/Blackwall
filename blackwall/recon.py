@@ -33,6 +33,7 @@ _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.I | re.S)
 MAX_STORED_BODY = 200_000
 DEFAULT_RPS = 5.0
 MAX_HOSTS = 2000
+TRUNCATED_SAMPLE = 20      # hosts over max_hosts named in the job (the count is in "truncated")
 
 
 class ReconError(ValueError):
@@ -282,7 +283,8 @@ def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps
         raise ReconError("no hosts to probe")
     max_hosts = max(1, min(int(max_hosts), MAX_HOSTS))
     truncated = max(0, len(entries) - max_hosts)
-    return dict(entries=entries[:max_hosts], truncated=truncated, schemes=sch,
+    return dict(entries=entries[:max_hosts], truncated=truncated,
+                truncated_hosts=entries[max_hosts:max_hosts + TRUNCATED_SAMPLE], schemes=sch,
                 follow_redirects=bool(follow_redirects), max_hosts=max_hosts,
                 rps=max(0.0, min(float(rps), 1000.0)), concurrency=max(1, min(int(concurrency), 50)),
                 timeout=max(2.0, min(float(timeout), 60.0)), rows=[], skipped=[])

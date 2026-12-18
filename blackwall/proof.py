@@ -110,6 +110,11 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+def init(conn) -> None:
+    """Create the table on an open connection (projects clear, save and restore it with the other tables)."""
+    conn.executescript(SCHEMA)
+
+
 def _row(r: sqlite3.Row) -> dict:
     d = dict(r)
     for k in ("flow_ids", "proof", "proof_result"):

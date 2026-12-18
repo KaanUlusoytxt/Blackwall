@@ -57,7 +57,8 @@ DEV_SUBSCRIPTION_ENV = "BLACKWALL_HUNT_DEV_SUBSCRIPTION"      # maintainer-only
 #                           url against the allow-list, the proof replays are the engine's (scope + agent policy)
 #   dropped browser_*       eval/click/redirects reach other hosts from the page; the window proxy only
 #                           enforces the engine's whole scope, and the profiles hold the human's sessions
-#           probe_hosts     probes other hosts by design (its ``domain`` mode does a third-party lookup)
+#           probe_hosts     probes other hosts by design (its ``domain`` mode does a third-party lookup);
+#                           get_probe_job only reads its result, so it goes with it
 #           find_subdomains passive lookup of ANY domain at third parties; useless for a single host
 #           exploit_server  its host is another server than the target: it can never pass the allow-list
 HUNT_BLACKWALL_TOOLS = (
@@ -68,7 +69,7 @@ HUNT_BLACKWALL_TOOLS = (
 HUNT_DROPPED_BLACKWALL_TOOLS = (
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
     "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget",
-    "probe_hosts", "find_subdomains", "exploit_server",
+    "probe_hosts", "get_probe_job", "find_subdomains", "exploit_server",
     "get_ws_messages",     # read-only and harmless; left out only so a hunt's tools stay as benchmarked
 )
 HUNT_OWN_TOOLS = ("finish",)
