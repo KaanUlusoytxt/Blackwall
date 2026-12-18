@@ -1,8 +1,8 @@
 """Active scanner (Burp "active scan"): sends attack payloads into every insertion
 point of a request and reports confirmed behaviour as issues.
 
-Insertion points: query parameters, body parameters (urlencoded, JSON top level,
-multipart), cookies, the Referer / User-Agent headers, any header names the user
+Insertion points: query parameters, body parameters (urlencoded, JSON - top level
+and every scalar leaf of nested objects/arrays -, multipart), cookies, the Referer / User-Agent headers, any header names the user
 picks, and the last path segment —
 plus *nested* data inside parameter/cookie values (URL-encoded, base64, JSON,
 ':' or '|' separated parts, up to three layers deep), re-encoded around the payload.
@@ -180,6 +180,9 @@ class InsertionPoint:
     # `outer` the whole value of the parameter/cookie it lives in.
     layers: tuple = ()
     outer: str = ""
+    # JSON body leaf below the top level: keys / list indexes from the root (``name`` is
+    # then the readable path, e.g. ``user.name`` or ``items[0].id``). Empty for top-level keys.
+    path: tuple = ()
 
     @property
     def label(self) -> str:
@@ -191,6 +194,8 @@ class InsertionPoint:
 # -- nested data (Burp: "scan nested insertion points") ---------------------------------
 NESTED_MAX_DEPTH = 3
 NESTED_MAX_POINTS = 12          # per parameter
+JSON_MAX_POINTS = 50            # JSON body leaves below the top level, per request
+JSON_MAX_DEPTH = 8
 _B64 = re.compile(r"^[A-Za-z0-9+/_-]{8,}={0,2}$")
 
 
@@ -284,8 +289,50 @@ def _wrap(outer: str, layers: tuple, payload: str) -> str:
 def nested_points(ip: "InsertionPoint") -> list["InsertionPoint"]:
     found: list[tuple[tuple, str]] = []
     _nested(ip.value, (), 0, found)
-    return [InsertionPoint(ip.kind, ip.name, piece, ip.index, layers=lay, outer=ip.value)
+    return [InsertionPoint(ip.kind, ip.name, piece, ip.index, layers=lay, outer=ip.value, path=ip.path)
             for lay, piece in found[:NESTED_MAX_POINTS]]
+
+
+def _json_path_name(path: tuple) -> str:
+    out = ""
+    for step in path:
+        out += f"[{step}]" if isinstance(step, int) else (f".{step}" if out else str(step))
+    return out
+
+
+def _json_leaves(node: Any, path: tuple, depth: int, out: list[tuple[tuple, Any]]) -> None:
+    """(path, value) for every scalar leaf below the top level of a JSON document."""
+    if len(out) >= JSON_MAX_POINTS or depth > JSON_MAX_DEPTH:
+        return
+    items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for k, v in items:
+        if len(out) >= JSON_MAX_POINTS:
+            return
+        if isinstance(v, (dict, list)):
+            _json_leaves(v, path + (k,), depth + 1, out)
+        elif path:                          # top-level scalars are the classic points
+            out.append((path + (k,), v))
+
+
+def _json_set(obj: Any, path: tuple, value: Any) -> None:
+    for step in path[:-1]:
+        obj = obj[step]
+    obj[path[-1]] = value
+
+
+def _replace_part(src: str, index: int, make: Callable[[str], str]) -> Optional[str]:
+    """``src`` (``a=1&b=2``) with its ``index``-th parameter replaced by ``make(part)``.
+    Empty parts (``a=1&&b=2``) are kept but not counted, as ``parse_qsl`` skips them."""
+    parts = src.split("&")
+    n = -1
+    for i, p in enumerate(parts):
+        if p == "":
+            continue
+        n += 1
+        if n == index:
+            parts[i] = make(p)
+            return "&".join(parts)
+    return None
 
 
 def _enc(s: str) -> str:
@@ -322,7 +369,16 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
                     for k, v in obj.items():
                         if isinstance(v, (str, int, float)) and not isinstance(v, bool):
                             out.append(InsertionPoint("json", k, str(v)))
-            except ValueError:
+                leaves: list[tuple[tuple, Any]] = []
+                if isinstance(obj, list):
+                    _json_leaves({0: obj}, (), 0, leaves)        # root array: paths start at [i]
+                    leaves = [(p[1:], v) for p, v in leaves]
+                else:
+                    _json_leaves(obj, (), 0, leaves)
+                for p, v in leaves:
+                    text = v if isinstance(v, str) else json.dumps(v)
+                    out.append(InsertionPoint("json", _json_path_name(p), text, path=p))
+            except (ValueError, RecursionError):
                 pass
         elif "multipart/form-data" in ct:
             try:
@@ -372,21 +428,13 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
     if ip.layers:
         # Nested point: rebuild the whole parameter value around the payload.
         value = _wrap(ip.outer, ip.layers, value)
-        ip = InsertionPoint(ip.kind, ip.name, ip.outer, ip.index)
+        ip = InsertionPoint(ip.kind, ip.name, ip.outer, ip.index, path=ip.path)
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")
-        parts = src.split("&")
-        n = -1
-        for i, p in enumerate(parts):
-            if p == "" and src == "":
-                continue
-            n += 1
-            if n == ip.index:
-                k = p.split("=", 1)[0]
-                parts[i] = f"{k}={value if raw else _enc(value)}"
-                break
-        new = "&".join(parts)
+        new = _replace_part(src, ip.index, lambda p: f"{p.split('=', 1)[0]}={value if raw else _enc(value)}")
+        if new is None:
+            new = src
         if ip.kind == "query":
             sp = urlsplit(url)
             url = urlunsplit((sp.scheme, sp.netloc, sp.path, new, sp.fragment))
@@ -394,7 +442,10 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
             body = new.encode("utf-8")
     elif ip.kind == "json":
         obj = json.loads(body)
-        obj[ip.name] = value
+        if ip.path:
+            _json_set(obj, ip.path, value)
+        else:
+            obj[ip.name] = value
         body = json.dumps(obj).encode("utf-8")
     elif ip.kind == "multipart":
         text = body.decode("utf-8")
@@ -886,22 +937,16 @@ def _op_request(base: Base, ip: InsertionPoint, op: str, val: str) -> Optional[t
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind == "json":
         obj = json.loads(body)
-        obj[ip.name] = {op: val}
+        if ip.path:
+            _json_set(obj, ip.path, {op: val})
+        else:
+            obj[ip.name] = {op: val}
         return url, headers, json.dumps(obj).encode("utf-8")
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")
-        parts = src.split("&")
-        n = -1
-        for i, p in enumerate(parts):
-            if p == "" and src == "":
-                continue
-            n += 1
-            if n == ip.index:
-                parts[i] = f"{p.split('=', 1)[0]}[{op}]={_enc(val)}"
-                break
-        else:
+        new = _replace_part(src, ip.index, lambda p: f"{p.split('=', 1)[0]}[{op}]={_enc(val)}")
+        if new is None:
             return None
-        new = "&".join(parts)
         if ip.kind == "query":
             sp = urlsplit(url)
             return urlunsplit((sp.scheme, sp.netloc, sp.path, new, sp.fragment)), headers, body

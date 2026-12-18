@@ -540,38 +540,6 @@ def build_cases(
     raise ValueError(f"unknown attack type: {attack}")
 
 
-def parse_http(text: str, scheme: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
-    """Split a concrete raw HTTP request into method, url, headers, body."""
-    text = text.replace("\r\n", "\n")
-    head, sep, body = text.partition("\n\n")
-    lines = head.split("\n")
-    if not lines or not lines[0].strip():
-        raise ValueError("empty request line")
-    parts = lines[0].split(" ")
-    method = parts[0].strip()
-    target = parts[1].strip() if len(parts) > 1 else "/"
-
-    headers: list[tuple[str, str]] = []
-    host = None
-    for ln in lines[1:]:
-        if not ln.strip() or ":" not in ln:
-            continue
-        k, v = ln.split(":", 1)
-        k, v = k.strip(), v.strip()
-        headers.append((k, v))
-        if k.lower() == "host":
-            host = v
-
-    if target.startswith(("http://", "https://")):
-        url = target
-    else:
-        if not host:
-            raise ValueError("No Host header and the target is not an absolute URL")
-        url = f"{scheme}://{host}{target}"
-
-    return method, url, headers, body.encode("utf-8")
-
-
 def host_header(headers: list[tuple[str, str]]) -> str:
     for k, v in headers:
         if k.lower() == "host":
@@ -611,41 +579,6 @@ def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
         k, v = ln.split(":", 1)
         headers.append((k.strip(), v.strip()))
     return method, path, headers, body.encode("utf-8")
-
-
-def build_http11_request(
-    method: str, path: str, headers: list[tuple[str, str]], body: Optional[bytes]
-) -> bytes:
-    """Produce canonical HTTP/1.1 raw request bytes.
-
-    * Request line is always HTTP/1.1.
-    * ALL headers (including cookies) are written verbatim, order preserved.
-    * Content-Length is computed from the REAL body byte length (updated in place if
-      present, appended if missing; dropped when the body is empty).
-    * The body (including csrf) is appended as-is.
-    """
-    body = body or b""
-    out: list[tuple[str, str]] = []
-    cl_set = False
-    for k, v in headers:
-        if k.lower() == "content-length":
-            if body:
-                out.append((k, str(len(body))))   # fix in place
-                cl_set = True
-            # drop Content-Length entirely when there is no body
-        else:
-            out.append((k, v))
-    if body and not cl_set:
-        out.append(("Content-Length", str(len(body))))
-
-    lines = [f"{method} {path} HTTP/1.1"]
-    lines += [f"{k}: {v}" for k, v in out]
-    head_str = "\r\n".join(lines) + "\r\n\r\n"
-    try:
-        head = head_str.encode("latin-1")
-    except UnicodeEncodeError:
-        head = head_str.encode("utf-8")
-    return head + body
 
 
 def clean_host(host: str, port: Optional[int] = None) -> tuple[str, Optional[int]]:

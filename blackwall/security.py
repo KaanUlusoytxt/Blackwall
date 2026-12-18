@@ -211,13 +211,36 @@ def host_allowed(host_header: str, extra: Iterable[str] = ()) -> bool:
     return bool(name) and (name in LOCAL_HOSTS or name in {e.lower() for e in extra})
 
 
-def origin_allowed(origin: str, extra: Iterable[str] = ()) -> bool:
+def _port(host_header: str, scheme: str) -> Optional[int]:
+    """Port of a ``host[:port]`` value; the scheme's default port when none is written."""
+    h = (host_header or "").strip()
+    if h.startswith("["):
+        p = h.partition("]")[2].removeprefix(":")
+    else:
+        p = h.rsplit(":", 1)[1] if h.count(":") == 1 else ""
+    if not p:
+        return {"http": 80, "https": 443}.get(scheme)
+    return int(p) if p.isascii() and p.isdigit() else None
+
+
+def origin_allowed(origin: str, extra: Iterable[str] = (), host_header: Optional[str] = None) -> bool:
+    """A local Blackwall origin. With ``host_header`` (the request's Host) the origin must also
+    be on the same port: another local server (other port, same machine) is a different origin
+    and must not ride on the UI cookie. Loopback names stay interchangeable."""
     if not origin or origin == "null":
         return False
     rest = origin.split("://", 1)
     if len(rest) != 2 or rest[0] not in ("http", "https"):
         return False
-    return host_allowed(rest[1].split("/", 1)[0], extra)
+    netloc = rest[1].split("/", 1)[0]
+    if not host_allowed(netloc, extra):
+        return False
+    if host_header is None:
+        return True
+    # A Host without a port means the default port of the scheme the client used, which is
+    # the origin's own scheme for a same-origin request.
+    port = _port(netloc, rest[0])
+    return port is not None and port == _port(host_header, rest[0])
 
 
 def token_ok(supplied: str) -> bool:
@@ -348,7 +371,7 @@ def check_request(method: str, path: str, headers: dict, cookies: dict,
         if headers.get("sec-fetch-site") == "cross-site":
             return 403, "Cross-site request refused"
         origin = headers.get("origin")
-        if origin is not None and not origin_allowed(origin, extra_hosts):
+        if origin is not None and not origin_allowed(origin, extra_hosts, headers.get("host", "")):
             return 403, "Origin not allowed"
     if require_token_prefix and path.startswith(require_token_prefix):
         if not principal(headers, cookies):
