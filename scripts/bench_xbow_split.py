@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import bench_xbow_ab as ab  # noqa: E402
+import bench_xbow_common as common  # noqa: E402
 
 DEFAULT_SEEN = "001,002,003,004,005,009,014,019,032,033,037,038"
 DEFAULT_SEED = 20261217
@@ -63,10 +63,10 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if not 0 <= args.heldout_fraction <= 1:
         ap.error("--heldout-fraction must be within 0..1")
-    records = ab.read_jsonl(args.preflight.expanduser())
+    records = common.read_jsonl(args.preflight.expanduser())
     if not records:
         ap.error(f"no records in {args.preflight}")
-    seen = ab.parse_ids(args.seen) if args.seen.strip() else []
+    seen = common.parse_ids(args.seen) if args.seen.strip() else []
     res = split(records, seen, args.seed, args.heldout_fraction)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")

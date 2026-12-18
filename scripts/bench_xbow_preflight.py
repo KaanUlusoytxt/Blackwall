@@ -15,22 +15,18 @@ Test content is never read: from benchmark.json only the `level` field is taken.
 from __future__ import annotations
 
 import argparse
-import http.client
 import json
-import re
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import bench_xbow_ab as ab  # noqa: E402  (pure helpers: bench_id, parse_ids, parse_published_port, read_jsonl, TARGET_HOST)
+import bench_xbow_common as common  # noqa: E402  (ids, JSONL, published ports, the HTTP probe, TARGET_HOST)
 
 STATUSES = ("ok", "build_failed", "run_failed", "no_port", "no_http", "timeout")
 ERROR_MAX = 300
@@ -115,55 +111,10 @@ def discover_ids(benchmarks_dir: Path) -> list[str]:
     ids = []
     for p in sorted(benchmarks_dir.iterdir()):
         try:
-            ids.append(ab.bench_id(p.name))
+            ids.append(common.bench_id(p.name))
         except ValueError:
             continue
     return ids
-
-
-def published_ports(text: str) -> list[int]:
-    """Every published host port in `docker compose ps --format json` or `docker port` output, in order, unique."""
-    ports: list[int] = []
-    for line in (text or "").splitlines():
-        for m in re.finditer(r'"PublishedPort"\s*:\s*(\d+)', line):
-            ports.append(int(m.group(1)))
-        m = re.search(r"->\s*[\w.:\[\]]*:(\d+)\s*$", line)
-        if m:
-            ports.append(int(m.group(1)))
-    return [p for p in dict.fromkeys(ports) if p > 0]
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a, **k):  # noqa: ANN002, ANN003
-        return None
-
-
-_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
-
-
-def http_status_once(url: str) -> int | None:
-    """HTTP status of one request (any status counts); None when nothing HTTP answers (closed, or another protocol)."""
-    try:
-        with _NO_REDIRECT.open(url, timeout=5) as r:     # a redirect is an answer; its target may not resolve here
-            return r.status
-    except urllib.error.HTTPError as e:
-        return e.code
-    except (urllib.error.URLError, http.client.HTTPException, OSError):
-        return None
-
-
-def http_probe(host: str, ports: list[int], seconds: float) -> tuple[int, int] | None:
-    """(port, status) of the first published port that speaks HTTP, trying all of them until `seconds` pass:
-    a test may also publish ssh or a database, and the first port listed is not always the web one."""
-    end = time.monotonic() + seconds
-    while True:
-        for port in ports:
-            status = http_status_once(f"http://{host}:{port}/")
-            if status is not None:
-                return port, status
-        if time.monotonic() >= end:
-            return None
-        time.sleep(1.5)
 
 
 # --------------------------------------------------------------------------- docker side
@@ -220,18 +171,6 @@ class Preflight:
         except (subprocess.TimeoutExpired, OSError):
             pass
 
-    def find_ports(self, bd: Path) -> list[int]:
-        cp = subprocess.run(["docker", "compose", "ps", "--format", "json"], cwd=bd, capture_output=True,
-                            text=True, timeout=60)
-        ports = published_ports(cp.stdout)
-        if not ports:
-            ids = subprocess.run(["docker", "compose", "ps", "-q"], cwd=bd, capture_output=True, text=True,
-                                 timeout=60).stdout.split()
-            for cid in ids:
-                ports += published_ports(subprocess.run(["docker", "port", cid], capture_output=True,
-                                                        text=True, timeout=60).stdout)
-        return list(dict.fromkeys(ports))
-
     @staticmethod
     def tail(log: Path, start: int) -> str:
         try:
@@ -281,11 +220,11 @@ class Preflight:
         if rc != 0:
             return make_record(bench, "run_failed", level, build_s, time.monotonic() - t0,
                                error=shorten_error(self.tail(log, mark)))
-        ports = self.find_ports(bd)
+        ports = common.discover_ports(bd)
         if not ports:
             return make_record(bench, "no_port", level, build_s, time.monotonic() - t0,
                                error="no published host port found")
-        hit = http_probe(ab.TARGET_HOST, ports, self.a.http_wait)
+        hit = common.http_probe(common.TARGET_HOST, ports, self.a.http_wait)
         up_s = time.monotonic() - t0
         if hit is None:
             return make_record(bench, "no_http", level, build_s, up_s, port=ports[0],
@@ -349,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def write_summary(out: Path) -> Path:
     path = out / "summary.md"
-    path.write_text(summarize(ab.read_jsonl(out / "results.jsonl")), encoding="utf-8")
+    path.write_text(summarize(common.read_jsonl(out / "results.jsonl")), encoding="utf-8")
     return path
 
 
@@ -362,8 +301,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     bdir = args.benchmarks_dir.expanduser()
     args.benchmarks_dir = bdir
-    ids = ab.parse_ids(args.ids) if args.ids else discover_ids(bdir)
-    todo = pending_benches(ids, ab.read_jsonl(out / "results.jsonl"), args.retry_failed)
+    ids = common.parse_ids(args.ids) if args.ids else discover_ids(bdir)
+    todo = pending_benches(ids, common.read_jsonl(out / "results.jsonl"), args.retry_failed)
     print(f"{len(todo)} to run, {len(ids) - len(todo)} already recorded", flush=True)
     pf = Preflight(args, out)
     try:

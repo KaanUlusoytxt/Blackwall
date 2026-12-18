@@ -689,6 +689,12 @@ def send_request(
             {"Content-Type": "application/json"} if the target needs it (body_note reminds you).
         verify_tls: whether to verify the TLS certificate (default False).
         follow_redirects: follow redirects (default False); each hop must be in the allow-list.
+            Session headers you give in `headers` (Cookie, Authorization, CSRF/XSRF: the same
+            rule as session_from_flow_id) are sent only on hops to the first request's origin
+            (scheme + host + port); a hop to another origin goes without them and they come back
+            on a later hop to that origin. Other headers go on every hop. The withheld header
+            NAMES are listed in headers_dropped_on_redirect (values are never returned), the hop
+            URLs in session_headers_dropped_on_redirect.
         max_body_chars: clip the returned body (0 = full).
         body_base64: request body as base64 — for binary bodies such as file uploads
             (optional). Mutually exclusive with body. A 301/302/303 hop drops the body.
@@ -703,7 +709,7 @@ def send_request(
             you give in `headers` wins over the flow's. The flow must be on the SAME origin
             (scheme + host + port) as `url`, else the call is refused. With follow_redirects
             the borrowed headers are sent only on hops to that origin (a hop elsewhere goes
-            without them; listed in session_headers_dropped_on_redirect). The result lists the
+            without them; its URL is listed in session_headers_dropped_on_redirect). The result lists the
             borrowed header NAMES in session_headers_from_flow (values are never returned).
     """
     if body is not None and body_base64 is not None:
@@ -717,22 +723,28 @@ def send_request(
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"body_base64 is not valid base64: {exc}")
     header_pairs = _header_pairs(headers)
+    from blackwall import authz
+    # the caller's own session headers (same rule as session_from_flow_id): only for the first request's origin
+    typed_session = {k.lower() for k, _ in authz.extract_session_headers([(k, v) for k, v in header_pairs])}
+    portable = [h for h in header_pairs if h[0].lower() not in typed_session]
     _check_blackwall_running()
     cur_url, cur_method, cur_body, cur_b64 = url, method, body, body_base64
     redirects: list[str] = []
     borrowed: list[list[str]] = []
     dropped: list[str] = []
+    dropped_typed: set[str] = set()
     with _client() as c:
         if session_from_flow_id is not None:
             borrowed = _session_from_flow(c, session_from_flow_id, url, header_pairs)
         while True:
             _require_allowed(_url_host(cur_url))
-            hop_headers = header_pairs
-            if borrowed:
-                if _origin(cur_url) == _origin(url):
-                    hop_headers = header_pairs + borrowed
-                else:                    # a redirect left the flow's origin: the session stays behind
+            if _origin(cur_url) == _origin(url):
+                hop_headers = header_pairs + borrowed
+            else:                        # a redirect left the first origin: every session header stays behind
+                hop_headers = portable
+                if borrowed or typed_session:
                     dropped.append(cur_url)
+                    dropped_typed |= typed_session
             payload: dict[str, Any] = {
                 "method": cur_method,
                 "url": cur_url,
@@ -769,8 +781,10 @@ def send_request(
                                   "{\"Content-Type\": \"application/json\"} if the target needs it")
     if session_from_flow_id is not None:
         extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
-        if dropped:
-            extra["session_headers_dropped_on_redirect"] = dropped
+    if dropped:
+        extra["session_headers_dropped_on_redirect"] = dropped
+    if dropped_typed:
+        extra["headers_dropped_on_redirect"] = sorted(dropped_typed)
     return {
         "flow_id": f.get("id"),
         "redirects": redirects,

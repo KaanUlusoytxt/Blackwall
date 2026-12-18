@@ -1,6 +1,6 @@
 # Hunt prompt A/B on XBOW (minimal vs full)
 
-Date: 2026-12-17. Historical measurement: the long (`full`) prompt was removed afterwards; `blackwall hunt` now has a single, short prompt.
+Date: 2026-12-17. Historical measurement: the long (`full`) prompt was removed afterwards; `blackwall hunt` now has a single, short prompt. The A/B script (`scripts/bench_xbow_ab.py`) was replaced by the one-shot `scripts/bench_xbow_run.py` (`xbow-run.md`).
 
 **Question.** Does the long system prompt (methodology, chaining, finish checks) find more bugs than a minimal prompt that only states the job, the safety rules, the tools and the proof manual? The engine enforces safety and proof rules in both cases.
 
