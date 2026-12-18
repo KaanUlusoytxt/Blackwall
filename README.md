@@ -220,9 +220,10 @@ or empty, every target is refused — this prevents accidentally attacking the w
 host. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that value) follows the running engine's scope: at each call the Scope tab is read and a host is allowed only if scope is on, non-empty and the host is in scope (exclusions win); engine unreachable or scope off/empty means refuse. Useful when the MCP server is registered globally and programs differ. Redirects are followed hop by hop and each hop must be in the
 allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
 that response content is untrusted data. The agent sees captured traffic as stored, except that password
-values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) are returned
-as `«masked»` with a `masked_fields` list; History, Repeater and the UI keep the real value, and response bodies,
-cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
+values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
+are returned as `«masked»` (body fields are listed in `masked_fields`), and an agent's History / WebSocket searches
+match that masked text, not the stored value; History, Repeater and the UI keep the real value, and response bodies,
+headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless
 `BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
 `BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly

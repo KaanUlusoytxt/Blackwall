@@ -171,13 +171,18 @@ STACK = re.compile(
     # frames without line numbers: "(Unknown Source)", "(Native Method)"
     r"at [a-zA-Z0-9_$./]+\((?:[A-Za-z0-9_$]+\.java:\d+|Unknown Source|Native Method)\)|"
     r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
-    r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]+:\d+:\d+)")
+    r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
 SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
                      r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
                      r"sk_live_[0-9a-zA-Z]{24,})")
 PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
                         r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
-EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(com|net|org|io|dev|test|local|co|edu|gov|[a-z]{2})\b")
+# The body patterns below must stay linear on hostile bodies: ``re`` holds the GIL, so a
+# quadratic match stalls the whole process. EMAIL only starts where a run of local-part
+# characters starts (skipping leading punctuation, as the old leading \b did) and both
+# parts are bounded (RFC 5321: local <= 64, domain <= 253); the address is group "addr".
+EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[.%+-]{0,64}\b(?P<addr>[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\."
+                   r"(com|net|org|io|dev|test|local|co|edu|gov|[a-z]{2})\b)")
 VERSION = re.compile(r"\d+\.\d+")
 # Framework / server banners that error pages print in the body (headers are checked separately).
 BODY_VERSION = re.compile(
@@ -191,12 +196,66 @@ SQL_HINTS = ("sql", "ora-", "postgres", "pg_query", "unterminated quoted", "ole 
              "quoted string not properly", "syntax error at or near")
 DIR_HINTS = ("index of /", "directory listing for /")
 PRIVATE_IP_HINTS = ("10.", "192.168.", "172.")
-JWT = re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
 COMMENT_WORDS = re.compile(r"(?i)\b(todo|fixme|hack|password|passwd|secret|api[_-]?key|token|admin|debug|internal|"
                            r"credentials?|remove (this|before))\b")
 SESSION_NAMES = re.compile(r"(?i)(sess|sid|auth|token|jwt|login|user)")
 SENSITIVE_PARAMS = re.compile(r"(?i)^(password|passwd|pwd|pass|secret|token|access_token|api_?key|session(id)?|"
                               r"jsessionid|phpsessid|sid)$")
+
+
+_FORM_OPEN = re.compile(r"(?i)<form\b")
+_FORM_CLOSE = re.compile(r"(?i)</form>")
+_INPUT_OPEN = re.compile(r"(?i)<input")
+_PASSWORD_TYPE = re.compile(r"(?i)type\s*=\s*[\"']?password")
+_SCRIPT_LINK_OPEN = re.compile(r"(?i)<(script|link)\b")
+_HTTP_SRC = re.compile(r"(?i)(src|href)\s*=\s*[\"']http://[^\"']+")
+
+
+def _between(text: str, start: str, end: str, limit: int) -> list[str]:
+    """What re.findall(start + "(.*?)" + end, text, re.S) returns (first ``limit``), but
+    linear: an unclosed ``start`` ends the scan instead of being retried at every later one."""
+    out, pos = [], 0
+    while len(out) < limit and (i := text.find(start, pos)) != -1:
+        j = text.find(end, i + len(start))
+        if j == -1:
+            break
+        out.append(text[i + len(start):j])
+        pos = j + len(end)
+    return out
+
+
+def _forms(text: str) -> list[tuple[str, str]]:
+    """(attrs, inner) of each <form ...>...</form>, like
+    re.findall(r"(?is)<form\\b([^>]*)>(.*?)</form>", text) but linear."""
+    out, pos = [], 0
+    while m := _FORM_OPEN.search(text, pos):
+        gt = text.find(">", m.end())
+        close = _FORM_CLOSE.search(text, gt + 1) if gt != -1 else None
+        if close is None:       # no later <form can be closed either
+            break
+        out.append((text[m.end():gt], text[gt + 1:close.start()]))
+        pos = close.end()
+    return out
+
+
+def _tag_with(text: str, opener: re.Pattern, attr: re.Pattern, closed: bool) -> Optional[str]:
+    """First tag opened by ``opener`` whose attributes (up to the next '>') match ``attr``:
+    the tag text from its '<' to the end of the ``attr`` match, or with ``closed`` to its
+    '>' (an unterminated tag then does not count). Linear: when a tag fails, every opener
+    before its '>' fails too, so the scan resumes after that '>'."""
+    pos = 0
+    while m := opener.search(text, pos):
+        gt = text.find(">", m.end())
+        if gt == -1:
+            if closed:
+                return None
+            gt = len(text)
+        a = attr.search(text, m.end(), gt)
+        if a:
+            return text[m.start():gt + 1] if closed else text[m.start():a.end()]
+        pos = gt + 1
+    return None
 
 
 def _is_html(ctype: str, body: str) -> bool:
@@ -323,7 +382,7 @@ def check_flow(f: dict) -> list[dict]:
         ips = PRIVATE_IP.finditer(sample) if any(h in sample for h in PRIVATE_IP_HINTS) else ()
         for ip in sorted({x.group(0) for x in ips})[:5]:
             add("private-ip", ip, ip, url, where="/")
-        emails = sorted({x.group(0) for x in EMAIL.finditer(sample)})[:10] if "@" in sample else []
+        emails = sorted({x.group("addr") for x in EMAIL.finditer(sample)})[:10] if "@" in sample else []
         if emails:
             add("email-disclosure", ",".join(emails), ", ".join(emails), url)
         if any(h in low for h in DIR_HINTS) and \
@@ -337,24 +396,23 @@ def check_flow(f: dict) -> list[dict]:
         if status and status < 400 and not ctype and len(body) > 0:
             add("content-type-missing", path, "")
         if html:
-            for c in re.findall(r"<!--(.*?)-->", sample, re.S)[:50]:
+            for c in _between(sample, "<!--", "-->", 50):
                 if COMMENT_WORDS.search(c):
                     add("interesting-comment", c.strip()[:80], "<!--" + c.strip()[:300] + "-->")
-            forms = re.findall(r"(?is)<form\b([^>]*)>(.*?)</form>", sample)
-            for attrs, inner in forms:
+            for attrs, inner in _forms(sample):
                 if not re.search(r"(?i)type\s*=\s*[\"']?password", inner):
                     continue
                 action = re.search(r"(?i)action\s*=\s*[\"']([^\"']*)", attrs)
                 target = action.group(1) if action else ""
                 if scheme == "http" or target.lower().startswith("http://"):
                     add("cleartext-password", path, f"<form {attrs.strip()[:160]}>")
-                pw = re.search(r"(?i)<input[^>]*type\s*=\s*[\"']?password[^>]*>", inner)
-                if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw.group(0) + attrs):
-                    add("password-autocomplete", path, pw.group(0)[:200])
+                pw = _tag_with(inner, _INPUT_OPEN, _PASSWORD_TYPE, closed=True)
+                if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw + attrs):
+                    add("password-autocomplete", path, pw[:200])
             if scheme == "https":
-                m = re.search(r"(?i)<(script|link)\b[^>]*(src|href)\s*=\s*[\"']http://[^\"']+", sample)
+                m = _tag_with(sample, _SCRIPT_LINK_OPEN, _HTTP_SRC, closed=False)
                 if m:
-                    add("mixed-content", path, m.group(0)[:200])
+                    add("mixed-content", path, m[:200])
     return out
 
 

@@ -532,10 +532,21 @@ def html_type(ctype: str) -> bool:
     return ctype.split(";", 1)[0].strip().lower() in _HTML_TYPES
 
 
+def not_rendered(status: Optional[int], headers) -> bool:
+    """A browser never draws this body: a 3xx with a Location (it follows the redirect) or a
+    ``Content-Disposition: attachment`` (it downloads). A 3xx without Location (300 / 304) and ``inline`` still count
+    as rendered. ``headers`` is a list of (name, value) pairs, names case-insensitive."""
+    h = {str(k).lower(): str(v) for k, v in headers or []}
+    if status is not None and 300 <= int(status) < 400 and h.get("location", "").strip():
+        return True
+    return h.get("content-disposition", "").strip().lower().startswith("attachment")
+
+
 def _not_markup(r: Resp) -> bool:
-    """The response declares a non-markup type (no Content-Type at all: the browser may sniff, so not ruled out)."""
+    """The response declares a non-markup type (no Content-Type at all: the browser may sniff, so not ruled out), or
+    a browser would not draw it at all (redirect, download)."""
     ct = r.header("content-type")
-    return bool(ct) and not html_type(ct)
+    return (bool(ct) and not html_type(ct)) or not_rendered(r.status, r.headers)
 
 
 # Values that change on every request: long hex / base64-like tokens (CSRF, nonces, ids) and numbers (timestamps).

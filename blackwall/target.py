@@ -101,7 +101,24 @@ class _Extractor(HTMLParser):
 
 
 _JS_PATH = re.compile(r"""["'`](/[A-Za-z0-9_\-./]{2,200}(?:\?[^"'`\s]{0,200})?)["'`]""")
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}")
+# Linear time on hostile bodies (``re`` holds the GIL, so a slow match stalls the whole
+# process): a match may only start where a run of local-part characters starts, and both
+# parts are bounded (RFC 5321: local part <= 64, domain <= 253). Without that, a long
+# '@'-less run of letters/digits (hex, base64url) cost quadratic time.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}")
+
+
+def _block_comments(text: str) -> list[str]:
+    """Bodies of /* ... */ comments, like re.findall(r"/\\*(.*?)\\*/", text, re.S) but
+    linear: an unclosed "/*" ends the scan instead of being retried at every later "/*"."""
+    out, pos = [], 0
+    while (start := text.find("/*", pos)) != -1:
+        end = text.find("*/", start + 2)
+        if end == -1:
+            break
+        out.append(text[start + 2:end])
+        pos = end + 2
+    return out
 
 
 def _is_html(ctype: str, text: str) -> bool:
@@ -140,8 +157,8 @@ def parse_response(url: str, ctype: str, text: str) -> dict:
             out["links"] += [(resolve(base, m), "js-path") for m in _JS_PATH.findall(s) if resolve(base, m)]
     elif _is_js(ctype, path):
         out["links"] = [(resolve(url, m), "js-path") for m in _JS_PATH.findall(text) if resolve(url, m)]
-        out["comments"] = [c.strip()[:500] for c in re.findall(r"/\*(.*?)\*/", text, re.S) if c.strip()]
-    out["emails"] = sorted(set(_EMAIL.findall(text)))
+        out["comments"] = [c.strip()[:500] for c in _block_comments(text) if c.strip()]
+    out["emails"] = sorted(set(_EMAIL.findall(text))) if "@" in text else []
     return out
 
 
@@ -176,13 +193,13 @@ def analyze_new(conn, batch: int = 500) -> int:
         "SELECT id, url, resp_headers, resp_body FROM flows WHERE id > ? AND resp_body IS NOT NULL"
         " AND source<>'intruder' ORDER BY id LIMIT ?", (upto, batch)).fetchall()
     for r in rows:
+        # Progress is saved before each flow is parsed, so one bad flow (an error, or a
+        # process killed mid-parse) is skipped next time instead of redoing the batch.
+        conn.execute("INSERT INTO target_meta (key, value) VALUES ('analyzed_upto', ?)"
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(r["id"]),))
         ctype, text = _flow_text(r)
         if text:
             record_links(conn, parse_response(r["url"], ctype, text)["links"], r["id"])
-        upto = r["id"]
-    if rows:
-        conn.execute("INSERT INTO target_meta (key, value) VALUES ('analyzed_upto', ?)"
-                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(upto),))
     return len(rows)
 
 

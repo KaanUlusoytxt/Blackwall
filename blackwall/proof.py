@@ -1037,8 +1037,11 @@ def _ok(reason: str, rp: Replayer, **extra) -> dict:
 
 # -- the four proofs -----------------------------------------------------------------
 def _is_html(d: dict) -> bool:
-    """The answer declares a markup type a browser runs scripts in (the rule is shared with the active scanner)."""
-    return any(str(k).lower() == "content-type" and active.html_type(str(v)) for k, v in d.get("resp_headers") or [])
+    """The answer declares a markup type a browser runs scripts in and is drawn at all, not a redirect or a download
+    (both rules are shared with the active scanner)."""
+    hs = d.get("resp_headers") or []
+    return (any(str(k).lower() == "content-type" and active.html_type(str(v)) for k, v in hs)
+            and not active.not_rendered(d.get("status_code"), hs))
 
 
 def _replay_marker(p: dict, rp: Replayer) -> dict:
@@ -1053,6 +1056,9 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             return _fail(f"replay {n} of flow {fid} got no response: {err}", rp) | extra
         if marker not in _text(d):
             return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra
+        if refl and active.not_rendered(d.get("status_code"), d.get("resp_headers")):
+            return _fail(f"the response of flow {fid} is a redirect (3xx with Location) or a download (Content-Disposition: "
+                         f"attachment): a browser never renders that body, so an echo in it is not XSS", rp) | extra
         if refl and not _is_html(d):
             return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
         c = rp.replay(cid)

@@ -255,9 +255,12 @@ class BlackwallAddon:
         if flow.request.host == dommon.REPORT_HOST:
             # DOM monitor reports (sendBeacon from injected pages): answered here, never forwarded.
             flow.metadata["bw_nostore"] = True
-            if flow.request.path.startswith(dommon.REPORT_PATH) and flow.request.method == "POST":
+            # Only while the monitor is on, never from the agent listener, and only the raw
+            # (still encoded) body up to a small size: this host is answered before any scope check.
+            if (flow.request.path.startswith(dommon.REPORT_PATH) and flow.request.method == "POST"
+                    and not agent):
                 try:
-                    dommon.store(self.conn, flow.request.get_content(strict=False) or b"")
+                    dommon.store(self.conn, flow.request.raw_content, config.load()["dom_monitor"])
                 except Exception as exc:  # noqa: BLE001
                     ctx.log.warn(f"Blackwall: DOM event not stored: {exc}")
             flow.response = http.Response.make(204, b"", {"Access-Control-Allow-Origin": "*"})
@@ -314,6 +317,9 @@ class BlackwallAddon:
         if not dommon.host_enabled(st, flow.request.host):
             return
         if "text/html" not in resp.headers.get("content-type", "").lower() or flow.request.method == "HEAD":
+            return
+        ok, _body, decoded_ok = BlackwallAddon._body_for_edit(flow, resp, "DOM monitor injection")
+        if not ok or not decoded_ok:
             return
         try:
             html = resp.get_text(strict=False)
@@ -422,6 +428,35 @@ class BlackwallAddon:
 
     # -- Match & Replace / cookie jar -------------------------------------------
     @staticmethod
+    def _body_for_edit(flow: http.HTTPFlow, msg, what: str) -> tuple[bool, Optional[bytes], bool]:
+        """The message body as match & replace, plugins and intercept see it, decoded with a cap.
+
+        Returns (ok, body, decoded_ok). ``ok`` is False when the body (on the wire or once its
+        Content-Encoding is undone) is larger than db.MAX_DECODED_BODY: the caller then leaves
+        the message alone, so it passes unchanged, and a warning is logged. ``decoded_ok`` is
+        False when the Content-Encoding could not be undone (``body`` is then the raw bytes)."""
+        raw = msg.raw_content
+        if raw is None:
+            return True, None, True
+        limit = db.MAX_DECODED_BODY
+        too_large = len(raw) > limit
+        body, decoded_ok = raw, True
+        enc = msg.headers.get("content-encoding", "").strip()
+        if not too_large and raw and enc and enc.lower() not in ("identity", "none"):
+            if "," in enc:   # mitmproxy cannot re-encode a list of encodings: edit the raw bytes
+                return True, raw, False
+            try:
+                body, too_large = db.decode_bounded(raw, enc, limit)
+            except Exception:  # noqa: BLE001 — unknown/invalid encoding: raw bytes, as get_content(strict=False)
+                body, decoded_ok = raw, False
+        if too_large:
+            flow.metadata.setdefault("bw_body_too_large", []).append(what)
+            ctx.log.warn(f"Blackwall: {what} skipped for {flow.request.pretty_url}: body larger than "
+                         f"{limit} bytes (on the wire or decoded); message passed unchanged")
+            return False, None, decoded_ok
+        return True, body, decoded_ok
+
+    @staticmethod
     def _match_replace(flow: http.HTTPFlow, kind: str, cfg: dict) -> None:
         rules = cfg.get("match_replace") or []
         if not rules:
@@ -433,12 +468,9 @@ class BlackwallAddon:
             start = f"{msg.method} {msg.path} {msg.http_version}"
         else:
             start = f"{msg.http_version} {msg.status_code} {msg.reason}"
-        try:
-            msg.get_content(strict=True)
-            decoded_ok = True
-        except ValueError:
-            decoded_ok = False
-        body = msg.get_content(strict=False)
+        ok, body, decoded_ok = BlackwallAddon._body_for_edit(flow, msg, f"match & replace ({kind})")
+        if not ok:
+            return
         try:
             new_start, headers, new_body, changed = matchreplace.apply(
                 rules, kind, start, list(msg.headers.items(multi=True)), body)
@@ -470,15 +502,18 @@ class BlackwallAddon:
         if not plugins.has("on_request"):
             return
         r = flow.request
+        ok, before, _ = BlackwallAddon._body_for_edit(flow, r, "plugin on_request")
+        if not ok:
+            return
         try:
             method, url, headers, body, changed = plugins.run_request(
-                "proxy", r.method, r.pretty_url, list(r.headers.items(multi=True)), r.get_content(strict=False))
+                "proxy", r.method, r.pretty_url, list(r.headers.items(multi=True)), before)
             if changed:
                 if url != r.pretty_url:
                     r.url = url
                 r.method = method
                 r.headers = Headers([(k.encode("utf-8"), str(v).encode("utf-8")) for k, v in headers])
-                if (body or b"") != (r.get_content(strict=False) or b""):
+                if (body or b"") != (before or b""):
                     r.content = body or b""
         except Exception as exc:  # noqa: BLE001
             ctx.log.warn(f"Blackwall: plugin on_request failed: {exc}")
@@ -488,11 +523,15 @@ class BlackwallAddon:
         if flow.response is None or not plugins.has("on_response"):
             return
         r, s = flow.request, flow.response
+        ok_req, req_body, _ = BlackwallAddon._body_for_edit(flow, r, "plugin on_response (request body)")
+        ok_resp, resp_body, _ = BlackwallAddon._body_for_edit(flow, s, "plugin on_response")
+        if not (ok_req and ok_resp):
+            return
         try:
             req = PRequest(r.method, r.pretty_url, [[k, v] for k, v in r.headers.items(multi=True)],
-                           r.get_content(strict=False) or b"")
+                           req_body or b"")
             resp = PResponse(s.status_code, s.reason, [[k, v] for k, v in s.headers.items(multi=True)],
-                             s.get_content(strict=False) or b"")
+                             resp_body or b"")
             before_body = resp.body
             if plugins.run_response("proxy", req, resp):
                 s.status_code, s.reason = resp.status, resp.reason
@@ -527,12 +566,10 @@ class BlackwallAddon:
             start = f"{msg.method} {msg.path} {msg.http_version}"
         else:
             start = f"{msg.http_version} {msg.status_code} {msg.reason}"
-        try:
-            msg.get_content(strict=True)
-            decoded_ok = True
-        except ValueError:
-            decoded_ok = False
-        body = msg.get_content(strict=False) or b""
+        ok, body, decoded_ok = self._body_for_edit(flow, msg, f"intercept ({phase})")
+        if not ok:
+            return
+        body = body or b""
         headers = list(msg.headers.items(multi=True))
         _text, head, enc = intercept.render(start, headers, body)
         req = flow.request
