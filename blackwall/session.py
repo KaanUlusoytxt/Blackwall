@@ -290,7 +290,10 @@ def response_text(resp: httpx.Response) -> str:
     return f"HTTP/1.1 {resp.status_code} {resp.reason_phrase}\r\n{head}\r\n\r\n{resp.text}"
 
 
-def is_invalid(rule: dict, resp: httpx.Response) -> bool:
+def is_invalid(rule: dict, resp: httpx.Response, notes: Optional[list] = None) -> bool:
+    """Does the response match the rule's ``invalid_regex``? The match is time-limited;
+    a timeout counts as "valid" and is reported in ``notes`` when given."""
+    from blackwall import payloads
     rx = rule.get("invalid_regex")
     if not rx:
         return False
@@ -303,7 +306,10 @@ def is_invalid(rule: dict, resp: httpx.Response) -> bool:
         subject = resp.text
     else:
         subject = response_text(resp)
-    return re.search(rx, subject) is not None
+    match, timed_out = payloads.regex_search(rx, subject)
+    if timed_out and notes is not None:
+        notes.append(f"rule '{rule.get('name', '?')}': invalid_regex hit the time limit; session treated as valid")
+    return match is not None
 
 
 # -- macros --------------------------------------------------------------------
@@ -344,7 +350,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     serves every host a rule matches (e.g. each new ``*.web-security-academy.net`` lab).
     It only fills the macro's own requests, never the tool's request.
     """
-    from blackwall import config, db, httpsend, tools
+    from blackwall import config, db, httpsend, payloads, tools
 
     values: dict[str, str] = {}
     builtins = {"host": target} if target else {}
@@ -374,7 +380,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     headers = merge_cookies(headers, list(jar.items()))
                     req, _ = httpsend.build_request(client, method=method, url=url,
                                                     headers=headers, body=body, tool="macro")
-                    resp = client.send(req, follow_redirects=step["follow_redirects"])
+                    resp = httpsend.send_sync(client, req, step["follow_redirects"])
                     if (step.get("json_fallback") and resp.status_code >= 400 and body
                             and "x-www-form-urlencoded" in next((v for k, v in headers if k.lower() == "content-type"), "").lower()):
                         as_json = json.dumps(dict(parse_qsl(body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body),
@@ -383,7 +389,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                         jheaders.append(("Content-Type", "application/json"))
                         req, _ = httpsend.build_request(client, method=method, url=url, headers=jheaders,
                                                         body=as_json.encode(), tool="macro")
-                        resp = client.send(req, follow_redirects=step["follow_redirects"])
+                        resp = httpsend.send_sync(client, req, step["follow_redirects"])
                         info["json_fallback"] = True
                     for r in list(resp.history) + [resp]:
                         sc = r.headers.get_list("set-cookie")
@@ -397,15 +403,20 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                                     cookies.pop(c["name"], None)
                     client.cookies.clear()  # cookies are managed explicitly above
                     info["status"] = resp.status_code
+                    if resp.extensions.get("bw_stream_note"):
+                        info["note"] = resp.extensions["bw_stream_note"]
                     subject = response_text(resp)
+                    timed_out = []
                     for ex in step["extracts"]:
-                        m = re.search(ex["regex"], subject)
-                        if m:
-                            val = m.group(1) if m.groups() else m.group(0)
+                        val, slow = payloads.extract_ex(ex["regex"], subject)
+                        if val is not None:
                             values[ex["name"]] = val
-                            info["extracted"][ex["name"]] = val
-                        else:
-                            info["extracted"][ex["name"]] = None
+                        elif slow:
+                            timed_out.append(ex["name"])
+                        info["extracted"][ex["name"]] = val
+                    if timed_out:
+                        info["error"] = f"extract regex hit the time limit: {', '.join(timed_out)}"
+                        break
                 except Exception as exc:  # noqa: BLE001
                     info["error"] = f"{type(exc).__name__}: {exc}"
                     break
@@ -564,7 +575,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
         if not keep:   # a deliberately broken cookie: its Set-Cookie must not replace the real session
             _observe(resp, cfg)
         _plugin_response(tool, req, resp)
-        bad = [r for r in on_invalid if is_invalid(r, resp)]
+        bad = [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             results = results + _run_rule_macros(bad, notes, verify_tls, target)
@@ -609,7 +620,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         if not keep:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
-        bad = [r for r in on_invalid if is_invalid(r, resp)]
+        bad = [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls, target)

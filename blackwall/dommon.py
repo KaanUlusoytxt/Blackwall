@@ -19,6 +19,9 @@ from typing import Optional
 
 REPORT_HOST = "blackwall.invalid"
 REPORT_PATH = "/__dom"
+# A report is one small JSON object (value <= 3000 chars, a few stack lines); anything
+# bigger is not from the injected script and is not read.
+MAX_REPORT_BODY = 64 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dom_events (
@@ -178,21 +181,32 @@ def init(conn) -> None:
     conn.executescript(SCHEMA)
 
 
-def store(conn, raw: bytes) -> None:
+def store(conn, raw: Optional[bytes], settings: Optional[dict] = None) -> bool:
+    """Store one report. ``raw`` is the request body as it came over the wire (no
+    Content-Encoding is undone). With ``settings`` the report is only kept while the
+    monitor is enabled for the reporting page's host. Returns True when a row was offered."""
     from urllib.parse import urlsplit
+    if not raw or len(raw) > MAX_REPORT_BODY:
+        return False
     try:
         ev = json.loads(raw.decode("utf-8", "replace"))
     except ValueError:
-        return
+        return False
     if not isinstance(ev, dict) or not ev.get("sink"):
-        return
+        return False
     page = str(ev.get("page") or "")[:2000]
+    if settings is not None:
+        page_host = urlsplit(page).hostname or ""
+        # a page without a host (about:srcdoc, about:blank frames of a monitored page) is kept while the monitor is on
+        if not settings.get("enabled") or (page_host and not host_enabled(settings, page_host)):
+            return False
     init(conn)
     conn.execute("INSERT OR IGNORE INTO dom_events (created_at, page, host, sink, source, value, stack)"
                  " VALUES (?,?,?,?,?,?,?)",
                  (time.time(), page, urlsplit(page).hostname or "", str(ev["sink"])[:100],
                   str(ev.get("source") or "")[:200], str(ev.get("value") or "")[:3000],
                   str(ev.get("stack") or "")[:2000]))
+    return True
 
 
 def list_events(conn, host: Optional[str] = None, limit: int = 500) -> list[dict]:
