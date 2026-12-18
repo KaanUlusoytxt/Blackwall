@@ -212,6 +212,24 @@ _SCRIPT_LINK_OPEN = re.compile(r"(?i)<(script|link)\b")
 _HTTP_SRC = re.compile(r"(?i)(src|href)\s*=\s*[\"']http://[^\"']+")
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def key_host(url: str, host: Optional[str] = None) -> str:
+    """Host part of an issue key: ``host`` (default: the URL's hostname), plus ``:port`` only when
+    the port is not the scheme's default, so another app on e.g. :8443 gets its own issues while
+    keys of default-port targets stay what they were (no duplicates in existing databases)."""
+    sp = urlsplit(url)
+    host = host if host is not None else sp.hostname
+    try:
+        port = sp.port
+    except ValueError:
+        port = None
+    if port is None or port == _DEFAULT_PORTS.get((sp.scheme or "").lower()):
+        return f"{host}"
+    return f"{host}:{port}"
+
+
 def _between(text: str, start: str, end: str, limit: int) -> list[str]:
     """What re.findall(start + "(.*?)" + end, text, re.S) returns (first ``limit``), but
     linear: an unclosed ``start`` ends the scan instead of being retried at every later one."""
@@ -274,10 +292,14 @@ def check_flow(f: dict) -> list[dict]:
     status = f.get("status_code")
     ctype = _h1(rh, "content-type").lower()
     html = _is_html(ctype, body)
+    khost = key_host(url, host)
 
-    def add(tid, key, evidence="", detail="", where=None):
-        out.append({"type": tid, "key": f"{tid}|{host}|{key}", "evidence": evidence[:500],
-                    "detail": detail[:1000], "path": where if where is not None else path})
+    def add(tid, key, evidence="", detail="", where=None, severity=None):
+        issue = {"type": tid, "key": f"{tid}|{khost}|{key}", "evidence": evidence[:500],
+                 "detail": detail[:1000], "path": where if where is not None else path}
+        if severity:
+            issue["severity"] = severity
+        out.append(issue)
 
     if status is None:
         return out
@@ -352,9 +374,15 @@ def check_flow(f: dict) -> list[dict]:
     origin = _h1(qh, "origin")
     if acao:
         if acao == "null":
-            add("cors-null", path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}")
+            # without credentials a null-origin page can only read what any page could
+            add("cors-null", path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
+                "" if acac else "no Access-Control-Allow-Credentials: true, so no session data is exposed",
+                severity=None if acac else "info")
         elif origin and acao == origin and acac and urlsplit(origin).hostname != host:
-            add("cors-reflect", path, f"Origin: {origin} → ACAO: {acao}, ACAC: true")
+            # one Origin seen: a static allow-list echoes its members the same way
+            add("cors-reflect", path, f"Origin: {origin} → ACAO: {acao}, ACAC: true",
+                "Only one Origin value was seen; this may be an allow-list. Re-send with a forged Origin "
+                "(e.g. https://attacker.example) and check that it is reflected too.")
         elif acao == "*":
             add("cors-wildcard", "", "Access-Control-Allow-Origin: *", url, where="/")
 
@@ -440,7 +468,7 @@ CREATE INDEX IF NOT EXISTS idx_issues_host ON issues (host);
 CREATE TABLE IF NOT EXISTS scan_meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
-CONFIDENCE = {"reflected-input": "certain", "reflected-xss": "tentative", "open-redirect": "tentative",
+CONFIDENCE = {"cors-reflect": "tentative", "reflected-input": "certain", "reflected-xss": "tentative", "open-redirect": "tentative",
               "sql-error": "firm", "interesting-comment": "tentative", "private-ip": "tentative",
               "email-disclosure": "certain", "secret-in-response": "firm"}
 
@@ -490,7 +518,7 @@ def _plugin_checks(conn, row, f: dict) -> None:
     for p, issue in plugins.passive(req, resp):
         t = plugins.register_issue_type(p, issue)
         path = (f["path"] or "/").split("?", 1)[0]
-        record(conn, {"type": t, "key": issue.key or f"{t}|{f['host']}|{path}",
+        record(conn, {"type": t, "key": issue.key or f"{t}|{key_host(f['url'], f['host'])}|{path}",
                       "evidence": issue.evidence[:2000], "detail": issue.detail[:1000], "path": path,
                       "severity": issue.severity if issue.severity in SEV_ORDER else "info",
                       "confidence": issue.confidence}, f)

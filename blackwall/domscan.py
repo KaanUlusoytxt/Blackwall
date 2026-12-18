@@ -411,6 +411,14 @@ class DomScanner:
         self.page = _Page(b, session)
         self.found: list[dict] = []
         self.confirmed: set[str] = set()        # sources already proven to give XSS
+        self.main_frame = self._main_frame()
+
+    def _main_frame(self) -> Optional[str]:
+        """Id of the tab's top frame (stable across its navigations); None if Chrome won't say."""
+        try:
+            return (self.b.call("Page.getFrameTree", {}, self.s).get("frameTree") or {}).get("frame", {}).get("id")
+        except cdp.CDPError:
+            return None
 
     # transport ------------------------------------------------------------------------
     def _collect(self, mark: int, obs: Obs) -> None:
@@ -434,6 +442,8 @@ class DomScanner:
             elif m in ("Network.requestWillBeSent", "Page.frameRequestedNavigation"):
                 if m == "Network.requestWillBeSent" and p.get("type") != "Document":
                     continue                     # a script/image load is not a navigation
+                if not self.main_frame or p.get("frameId") != self.main_frame:
+                    continue                     # an iframe load is not a redirect (and unknown top frame: no claim)
                 u = p.get("request", {}).get("url", "") if m == "Network.requestWillBeSent" else p.get("url", "")
                 if canary_host(u) and u not in obs.navs:
                     obs.navs.append(u)
@@ -493,7 +503,7 @@ class DomScanner:
     # findings ---------------------------------------------------------------------------
     def report(self, kind: str, url: str, source: str, sink: str, evidence: str, confidence: str,
                payload: str = "") -> None:
-        key = f"{kind}|{urlsplit(url).hostname}|{urlsplit(url).path}|{source}|{sink}"
+        key = f"{kind}|{passive.key_host(url)}|{urlsplit(url).path}|{source}|{sink}"
         if any(f["key"] == key for f in self.found):
             return
         rec = {"key": key, "type": kind, "name": passive.CATALOG[kind]["name"][0], "url": url,

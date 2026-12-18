@@ -1648,7 +1648,7 @@ async def _run_scan(job: dict, bases: list) -> None:
             if r is not None and r.req is not None and r.raw is not None:
                 fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
             sp = urlsplit(cur["url"])
-            issue = {"type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{ip.label}",
+            issue = {"type": itype, "key": f"{itype}|{passive.key_host(cur['url'])}|{sp.path}|{ip.label}",
                      "evidence": f"payload: {payload}\n{evidence}"[:2000],
                      "detail": f"insertion point: {ip.label}", "path": sp.path or "/",
                      "confidence": confidence}
@@ -1697,15 +1697,16 @@ async def _run_scan(job: dict, bases: list) -> None:
                 label = o["note"].split(" ", 1)
                 check, point = label[0], (label[1] if len(label) > 1 else "")
                 itype = {"ssrf": "ssrf", "xxe": "xxe", "bxss": "xss-blind"}.get(check, "oob-interaction")
+                evidence, confidence = _oast_scan_evidence(o["rec"])
                 conn = db.connect()
                 try:
                     sp = urlsplit(o["url"])
                     passive.init(conn)
                     passive.record(conn, {
-                        "type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{point}|{check}|oast",
-                        "evidence": f"{o['rec']['hits']} interaction(s) with {o['rec']['url']}",
+                        "type": itype, "key": f"{itype}|{passive.key_host(o['url'])}|{sp.path}|{point}|{check}|oast",
+                        "evidence": evidence,
                         "detail": f"check: {check}; insertion point: {point}", "path": sp.path or "/",
-                        "confidence": "certain"}, {"host": sp.hostname, "url": o["url"], "id": o["flow_id"]},
+                        "confidence": confidence}, {"host": sp.hostname, "url": o["url"], "id": o["flow_id"]},
                         origin="active")
                 finally:
                     conn.close()
@@ -1869,6 +1870,21 @@ def _tool_client(timeout: float = 20.0) -> httpx.AsyncClient:
     return httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]})
 
 
+def _oast_scan_evidence(rec: dict) -> "tuple[str, str]":
+    """(evidence, confidence) of a scan payload's OAST hits. Any non-DNS hit (HTTP, SMTP, ...) shows
+    the target made the request: certain. DNS-only hits may come from a resolver or WAF looking the
+    name up: tentative. Hits without protocol information (older records) keep the old certain."""
+    protos = [p for p in rec.get("protocols") or [] if p]
+    known = [p for p in protos if p != "?"]
+    evidence = f"{rec['hits']} interaction(s) with {rec['url']}"
+    if protos:
+        evidence += f" (protocols: {', '.join(protos)})"
+    if known and all(p == "dns" for p in known):
+        return (evidence + "\nDNS only: a resolver or WAF may have looked the name up without the target "
+                "fetching it; the target making the request is not proven."), "tentative"
+    return evidence, "certain"
+
+
 def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidence: str, r, flow_id: int,
                        confidence: str = "firm") -> None:
     conn = db.connect()
@@ -1880,7 +1896,7 @@ def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidenc
             fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
         sp = urlsplit(base_url)
         passive.init(conn)
-        passive.record(conn, {"type": itype, "key": f"{itype}|{sp.hostname}|{sp.path}|{point}",
+        passive.record(conn, {"type": itype, "key": f"{itype}|{passive.key_host(base_url)}|{sp.path}|{point}",
                               "evidence": evidence[:2000], "detail": point, "path": sp.path or "/",
                               "confidence": confidence}, {"host": sp.hostname, "url": base_url, "id": fid},
                        origin="active")
@@ -3288,18 +3304,22 @@ def _oast_url_record(client: Any, note: str = "") -> dict:
     }
 
 
-def _oast_attribute(full_id: str, unique_id: str = "") -> "tuple[str, str, bool]":
+def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "tuple[str, str, bool]":
     """Match an interaction's full-id to a generated URL -> (token, note, matched).
 
     interactsh's full-id is everything left of the server domain, so it may carry a
     sub-domain prefix (``abc.<label>``, or glued ``abc<label>``); DNS is case-insensitive and
     resolvers may randomise case (0x20), so both sides are lower-cased. Labels are 26-33
-    random characters, hence a containment test cannot collide in practice."""
+    random characters, hence a containment test cannot collide in practice. The hit's protocol
+    is kept per URL (``protocols``): a DNS-only hit does not prove the target fetched it."""
     hay = [x.lower() for x in (full_id, unique_id) if x]
     for u in OAST_STATE["urls"]:
         label = u["label"].lower()
         if label and any(label in h for h in hay):
             u["hits"] += 1
+            proto = str(protocol or "").lower()
+            if proto and proto not in u.setdefault("protocols", []):
+                u["protocols"].append(proto)
             return u["nonce"], u["note"], True
     return "", "", False
 
@@ -3315,7 +3335,7 @@ async def _oast_loop() -> None:
                 n["index"] = OAST_STATE["next_index"]
                 OAST_STATE["next_index"] += 1
                 n["received_at"] = time.time()
-                token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""))
+                token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""), n.get("protocol", ""))
                 n["token"] = token
                 n["note"] = note
                 n["matched"] = matched
