@@ -618,10 +618,44 @@ def _snippet(text: str, needle: str, pad: int = 80) -> str:
 
 
 # -- checks -------------------------------------------------------------------------------
+def _is_5xx(r: Optional[Resp]) -> bool:
+    return r is not None and not r.error and r.status is not None and 500 <= r.status <= 599
+
+
+async def _sqli_quote_parity(c: Ctx, ip: InsertionPoint, r_quote: Optional[Resp]) -> bool:
+    """Candidate only: ``'`` → 5xx, ``''`` → the baseline status, twice over, and a
+    non-quote suffix keeps the baseline status. Costs nothing unless ``'`` already gave 5xx."""
+    bs = c.baseline.status
+    if bs is None or c.baseline.error or 500 <= bs <= 599 or not _is_5xx(r_quote):
+        return False
+    one, two = ip.value + "'", ip.value + "''"
+    r2 = await c.attack(ip, two)
+    if r2.error or r2.status != bs:
+        return False
+    r1b = await c.attack(ip, one)          # repeated: a flaky server is not a finding
+    if not _is_5xx(r1b):
+        return False
+    r2b = await c.attack(ip, two)
+    if r2b.error or r2b.status != bs:
+        return False
+    ctl = ip.value + "".join(random.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(random.choice((2, 3))))
+    rc = await c.attack(ip, ctl)           # 500 on any odd suffix (int("1x")) is not SQL injection
+    if rc.error or rc.status != bs:
+        return False
+    c.report("sqli", ip, one,
+             f"candidate, confirm manually: quote parity changes the status (`{one}` → {r1b.status}, "
+             f"`{two}` → {r2b.status}, twice; control `{ctl}` → {rc.status}); no SQL error text seen "
+             f"(conditional-error SQL injection?)", r1b, "tentative")
+    return True
+
+
 async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
     base_err = passive.SQL_ERRORS.search(c.baseline.text)
+    r_quote: Optional[Resp] = None
     for q in ("'", '"', "\\"):
         r = await c.attack(ip, ip.value + q)
+        if q == "'":
+            r_quote = r
         m = passive.SQL_ERRORS.search(r.text)
         if m and not base_err:
             c.report("sqli", ip, ip.value + q, f"error-based: {_snippet(r.text, m.group(0))}", r, "firm")
@@ -650,6 +684,8 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
                          f"boolean-based: '{t}' → same as baseline ({rt.status}, {len(rt.text)} B); "
                          f"'{f}' → different ({rf.status}, {len(rf.text)} B)", rf, "firm")
                 return
+    # conditional errors: a generic 500 page on an odd number of quotes, no SQL text
+    await _sqli_quote_parity(c, ip, r_quote)
     # (time-based: check_sqli_time, run later on its own)
     # out-of-band
     dom = c.oast_new(f"sqli {ip.label}")
