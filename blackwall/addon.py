@@ -228,16 +228,21 @@ class BlackwallAddon:
 
     @staticmethod
     def _agent_unsafe_denied(req, cfg: dict) -> Optional[str]:
-        """The one agent-policy rule that needs no engine state: with ``unsafe_methods: deny`` an agent-listener
-        request (the agent browser, a caged agent's curl) may not use DELETE/PUT/PATCH, nor ask for one with a
-        method-override header. ``ask`` and the request budget are engine state and cover MCP tool calls only."""
-        if ((cfg.get("agent_policy") or {}).get("approval") or {}).get("unsafe_methods") != "deny":
+        """The one agent-policy rule that needs no engine state: with ``unsafe_methods: deny`` or ``ask`` an
+        agent-listener request (the agent browser, a caged agent's curl) may not use DELETE/PUT/PATCH, nor ask
+        for one with a method-override header. The listener cannot hold a request for a human's approval, so
+        ``ask`` is enforced here as a refusal: the agent sends the request with ``send_request`` instead, where
+        the approval is asked. The request budget is engine state and covers MCP tool calls only."""
+        mode = ((cfg.get("agent_policy") or {}).get("approval") or {}).get("unsafe_methods")
+        if mode not in ("deny", "ask"):
             return None
+        hint = ("" if mode == "deny" else
+                "; send it with the send_request tool, which asks a human to approve state-changing requests")
         if agentpolicy.method_is_unsafe(req.method):
-            return f"agent policy denies state-changing methods ({req.method})"
+            return f"agent policy {mode}: state-changing method ({req.method}) refused on the agent listener{hint}"
         ov = agentpolicy.override_unsafe(req.headers.items(multi=True))
         if ov:
-            return f"agent policy denies state-changing methods ({ov})"
+            return f"agent policy {mode}: state-changing method ({ov}) refused on the agent listener{hint}"
         return None
 
     async def request(self, flow: http.HTTPFlow) -> None:

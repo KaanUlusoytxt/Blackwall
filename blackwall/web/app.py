@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import cdp
 from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
-                       paramminer, passive, payloads, raw, security, sequencer, session, target, tools)
+                       paramminer, passive, payloads, raw, security, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
 from blackwall import agentpolicy, netguard, proof
 from blackwall.web import agent_routes
@@ -74,6 +74,13 @@ def _require_scope(host: str) -> None:
         raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}"
                             + (" (agent calls need a defined scope containing the host)"
                                if netguard.agent_ctx.get() and not config.scope_defined() else ""))
+
+
+def _agent_may_read(host: Optional[str]) -> bool:
+    """May the caller read a stored flow (History / WebSocket) of ``host``? A human: always. An AGENT: only
+    flows of hosts in the strict scope (the hosts it may send to itself, see ``_in_scope``), so it never reads
+    the cookies / tokens of out-of-scope traffic the human browsed through the proxy."""
+    return not netguard.agent_ctx.get() or config.host_in_strict_scope(host or "")
 
 
 def _scope_hook(request: httpx.Request) -> None:
@@ -221,13 +228,15 @@ _ERR_EN = {
     "min_sev high | medium | low | info olmalı": "min_sev must be high | medium | low | info",
     "Taranacak istek seçilmedi": "No request selected to scan",
     "Taranacak istek bulunamadı": "No request found to scan",
-    "mode cookie | header | regex ve spec gerekli": "mode must be cookie | header | regex and spec is required",
     "Düşük yetkili header'lar ya da kimliksiz test gerekli": "Low-privileged headers or the unauthenticated test is required",
     "status open | false_positive olmalı": "status must be open | false_positive",
     "Kelime listesi boş": "The wordlist is empty",
     "Makroda en az bir adım olmalı": "A macro needs at least one step",
     "domain ve name gerekli": "domain and name are required",
     "Mesaj artık beklemede değil": "Message is no longer pending",
+    "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı":
+        "No session header (Cookie/Authorization/CSRF) found in the flow",
+    "swap_with_privileged için replace gerekli": "swap_with_privileged requires replace",
 }
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
 _ERR_EN_PREFIX = {
@@ -243,6 +252,7 @@ _ERR_EN_PREFIX = {
     "İmzalama başarısız: ": "Signing failed: ",
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
     "Modülüs türetme başarısız: ": "Modulus recovery failed: ",
+    "Geçersiz CSRF deseni: ": "Invalid CSRF pattern: ",
 }
 _ERR_RE = (
     (re.compile(r"^Toplam istek sayısı (\d+), üst sınır (\d+)\. "
@@ -472,6 +482,10 @@ def api_flows(
         cfg = config.load()
         if cfg["allowed_hosts"]:
             host_filter = lambda h: config.host_in_scope(h, {**cfg, "scope_enabled": True})  # noqa: E731
+    if netguard.agent_ctx.get():       # an agent lists only flows of hosts in its strict scope
+        cfg_a, ui_filter = config.load(), host_filter
+        host_filter = lambda h: (config.host_in_strict_scope(h, cfg_a)  # noqa: E731
+                                 and (ui_filter is None or ui_filter(h)))
     conn = db.connect()
     try:
         flows = db.list_flows(
@@ -516,11 +530,13 @@ def api_flow(flow_id: int):
         flow = db.get_flow(conn, flow_id)
     finally:
         conn.close()
-    if flow is None:
+    if flow is None or not _agent_may_read(flow.get("host")):     # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
     hidden = _oast_hidden_for_caller()
     if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
         raise HTTPException(404, "Akış bulunamadı")
+    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (History keeps it)
+        flow = agentpolicy.mask_flow(flow)
     return flow
 
 
@@ -1775,7 +1791,7 @@ def api_scan_cancel(job_id: str):
 
 
 # ---------------------------------------------------------------------------
-# Tools: Sequencer, Param Miner, authorization tester, DOM monitor
+# Tools: Param Miner, authorization tester, DOM monitor
 # ---------------------------------------------------------------------------
 TOOL_JOBS: dict[str, dict] = {}
 
@@ -1884,10 +1900,7 @@ def api_tool_job(job_id: str):
     job = TOOL_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
-    out = {k: v for k, v in job.items() if k not in ("tokens",)}
-    if job["kind"] == "sequencer":
-        out["token_count"] = len(job["tokens"])
-        out["sample"] = job["tokens"][:5]
+    out = dict(job)
     out["log"] = job["log"][-30:]
     return out
 
@@ -2062,87 +2075,6 @@ async def _run_domscan(job: dict, proxy: str) -> None:
         job["state"], job["error"] = "error", f"{type(exc).__name__}: {exc}"
 
 
-# -- Sequencer
-class SeqAnalyze(BaseModel):
-    tokens: list[str] = Field(default_factory=list)
-    job_id: Optional[str] = None
-
-
-@app.post("/api/sequencer/analyze")
-async def api_seq_analyze(body: SeqAnalyze):
-    tokens = body.tokens
-    if body.job_id:
-        job = TOOL_JOBS.get(body.job_id)
-        if job is None or job["kind"] != "sequencer":
-            raise HTTPException(404, "İş bulunamadı")
-        tokens = list(job["tokens"])
-    try:
-        return await asyncio.to_thread(sequencer.analyze, tokens[:50_000])
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-
-
-class SeqCapture(BaseModel):
-    flow_id: int
-    mode: str = "cookie"          # cookie | header | regex
-    spec: str
-    count: int = 500
-    concurrency: int = 5
-    delay_ms: int = 0
-
-
-@app.post("/api/sequencer/capture")
-async def api_seq_capture(body: SeqCapture):
-    if body.mode not in ("cookie", "header", "regex") or not body.spec.strip():
-        raise HTTPException(400, "mode cookie | header | regex ve spec gerekli")
-    if body.mode == "regex":
-        try:
-            re.compile(body.spec)
-        except re.error as exc:
-            raise HTTPException(400, f"Geçersiz regex: {exc}")
-    conn = db.connect()
-    try:
-        _fid, base = _flow_base(conn, body.flow_id)
-    finally:
-        conn.close()
-    job = _new_tool_job("sequencer", tokens=[], misses=0, total=max(2, min(body.count, 20_000)),
-                        delay_ms=max(0, body.delay_ms), url=base.url)
-
-    async def run():
-        async with _tool_client() as client:
-            send = _sender(job, client, "sequencer", base.method)
-            # Drop the request's own cookies for the captured name so the server issues a new one.
-            headers = base.headers
-            if body.mode == "cookie":
-                headers = []
-                for k, v in base.headers:
-                    if k.lower() == "cookie":
-                        v = "; ".join(p for p in (x.strip() for x in v.split(";"))
-                                      if p and p.split("=", 1)[0].strip() != body.spec)
-                        if not v:
-                            continue
-                    headers.append((k, v))
-            sem = asyncio.Semaphore(max(1, min(body.concurrency, 20)))
-
-            async def one():
-                async with sem:
-                    if job["state"] != "running" or len(job["tokens"]) >= job["total"]:
-                        return
-                    r = await send(base.url, headers, base.body)
-                    job["done"] += 1
-                    tok = None if r.error else sequencer.extract(r.headers, r.text, body.mode, body.spec)
-                    if tok:
-                        job["tokens"].append(tok)
-                    else:
-                        job["misses"] += 1
-                        if job["misses"] > 20 and not job["tokens"]:
-                            job["state"] = "error"
-                            job["log"].append("token not found in 20 responses: check the cookie/header/regex")
-            await asyncio.gather(*(one() for _ in range(job["total"])))
-    asyncio.create_task(_run_tool(job, run()))
-    return {"job_id": job["id"]}
-
-
 # -- Param Miner
 class MinerIn(BaseModel):
     flow_id: int
@@ -2274,13 +2206,14 @@ async def api_authz(body: AuthzIn):
             re.compile(body.enforce_regex)
         except re.error as exc:
             raise HTTPException(400, f"Geçersiz regex: {exc}")
-    sb = ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix,
-                max_requests=max(1, min(body.max_requests, 1000)))
+    # select everything first: requests cut by max_requests are counted and reported, never silently dropped
+    sb = ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix, max_requests=1_000_000)
     conn = db.connect()
     try:
-        bases = _scan_bases(conn, sb)
+        selected = _scan_bases(conn, sb)
     finally:
         conn.close()
+    bases = selected[:max(1, min(body.max_requests, 1000))]
     if not bases:
         raise HTTPException(400, "Taranacak istek bulunamadı")
     for _f, b in bases:
@@ -2291,7 +2224,8 @@ async def api_authz(body: AuthzIn):
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf,
-                        delay_ms=max(0, body.delay_ms), total=len(bases), rows=[])
+                        delay_ms=max(0, body.delay_ms), total=len(bases), rows=[],
+                        selected=len(selected), not_tested=len(selected) - len(bases))
 
     async def run():
         async with _tool_client() as client:
@@ -2308,7 +2242,8 @@ async def api_authz(body: AuthzIn):
                 job["rows"].append(row)
                 job["done"] += 1
     asyncio.create_task(_run_tool(job, run()))
-    return {"job_id": job["id"], "requests": len(bases)}
+    return {"job_id": job["id"], "requests": len(bases), "selected": len(selected),
+            "not_tested": len(selected) - len(bases)}
 
 
 # -- DOM monitor
@@ -2787,11 +2722,6 @@ class DecoderRequest(BaseModel):
     ops: list[str] = Field(default_factory=list)
 
 
-@app.get("/api/decoder/ops")
-def api_decoder_ops():
-    return {"ops": sorted(tools.DECODER_OPS)}
-
-
 @app.post("/api/decoder/run")
 def api_decoder_run(reqdata: DecoderRequest):
     steps = tools.run_pipeline(reqdata.input, reqdata.ops)
@@ -2965,9 +2895,12 @@ def _intruder_flush(rows: list[dict]) -> None:
 
 
 def _prune_jobs() -> None:
+    """Drop the oldest finished jobs over MAX_JOBS. A running job is never dropped: it must stay cancellable
+    and counted against the concurrent-job limit."""
     if len(INTRUDER_JOBS) <= MAX_JOBS:
         return
-    oldest = sorted(INTRUDER_JOBS.items(), key=lambda kv: kv[1]["created"])
+    oldest = sorted(((k, v) for k, v in INTRUDER_JOBS.items() if v["state"] != "running"),
+                    key=lambda kv: kv[1]["created"])
     for jid, _ in oldest[: len(INTRUDER_JOBS) - MAX_JOBS]:
         INTRUDER_JOBS.pop(jid, None)
 
@@ -3069,9 +3002,11 @@ async def _run_intruder(job_id: str) -> None:
                         result["grep"] = [(t in text) for t in grep_terms]
                     if job["extract"] or job["recursive"]:
                         full = session.response_text(resp)
-                        result["extract"] = [payloads.extract(rx, full) for rx in job["extract"]]
+                        # off the event loop: a slow pattern is cut by payloads' time limit, not by freezing the engine
+                        result["extract"] = await asyncio.to_thread(
+                            lambda: [payloads.extract(rx, full) for rx in job["extract"]])
                         if job["recursive"]:
-                            job["last_extract"] = payloads.extract(job["recursive"]["regex"], full)
+                            job["last_extract"] = await asyncio.to_thread(payloads.extract, job["recursive"]["regex"], full)
                     truncated = len(text) > MAX_STORED_BODY
                     if truncated:
                         text = text[:MAX_STORED_BODY]
@@ -3517,9 +3452,11 @@ class WsInjectRequest(BaseModel):
 def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000)):
     conn = db.connect()
     try:
-        flows = db.ws_list_flows(conn, host=host or None, limit=limit or None)
+        flows = db.ws_list_flows(conn, host=host or None, limit=None if netguard.agent_ctx.get() else (limit or None))
     finally:
         conn.close()
+    if netguard.agent_ctx.get():       # an agent lists only connections to hosts in its strict scope
+        flows = [f for f in flows if _agent_may_read(f.get("host"))][:limit or None]
     hidden = _oast_hidden_for_caller()
     if hidden:
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
@@ -3531,12 +3468,18 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
                     q: Optional[str] = None):
     conn = db.connect()
     try:
+        if netguard.agent_ctx.get():   # an agent reads only connections to hosts in its strict scope
+            row = conn.execute("SELECT host FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone()
+            if row is None or not _agent_may_read(row["host"]):
+                return {"messages": []}    # same answer as an unknown connection id
         msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
     if hidden:
         msgs = [m for m in msgs if not _oast_is_hidden(hidden, json.dumps(m, default=str))]
+    if netguard.agent_ctx.get():       # c2s password values are masked for an agent (History keeps them)
+        msgs = [agentpolicy.mask_ws_message(m) for m in msgs]
     return {"messages": msgs}
 
 

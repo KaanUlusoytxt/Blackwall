@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import os
 import sqlite3
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Optional
 
@@ -282,13 +284,31 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
     return len(data)
 
 
+# Content types whose decoded copy is kept in resp_plain (body search, passive checks). Binary
+# media (images, fonts, audio, video, archives) is searched as stored: no second, decoded copy.
+_TEXTLIKE = ("json", "xml", "javascript", "ecmascript", "html", "x-www-form-urlencoded",
+             "graphql", "yaml", "csv")
+
+
+def _textlike(headers) -> bool:
+    ctype = next((str(v).lower() for k, v in headers if str(k).lower() == "content-type"), "").strip()
+    return not ctype or ctype.startswith("text/") or any(t in ctype for t in _TEXTLIKE)
+
+
 def _plain(body: Optional[bytes], headers) -> Optional[bytes]:
-    """Decoded body when the response is compressed (else None: resp_body is already plain)."""
+    """Decoded body when the response is compressed (else None: resp_body is already plain).
+
+    None as well for binary media and when the decoded body would exceed MAX_DECODED_BODY:
+    readers fall back to resp_body (and decode it on demand, within the same limit)."""
     if not body or not headers:
         return None
     if not any(str(k).lower() == "content-encoding" for k, _ in headers):
         return None
-    decoded, removed = decode_content(body, headers)
+    if not _textlike(headers):
+        return None
+    decoded, removed, too_large = decode_body(body, headers)
+    if too_large:
+        return None
     return decoded if removed else body
 
 
@@ -395,7 +415,8 @@ def list_flows(
            " LENGTH(resp_body) AS resp_size FROM flows")
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY id DESC"
+    # after_id pages forward (oldest first, no gaps); otherwise newest first (History table)
+    sql += " ORDER BY id ASC" if after_id else " ORDER BY id DESC"
     out: list[dict] = []
     skipped = 0
     for r in conn.execute(sql, args):
@@ -419,21 +440,123 @@ def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[st
     return cur.rowcount == 1
 
 
+# --- bounded Content-Encoding decoding -----------------------------------------------------
+# A small compressed body can expand to gigabytes (a "compression bomb"). Every decode here is
+# incremental and stops once the output passes MAX_DECODED_BODY.
+MAX_DECODED_BODY = 16 * 1024 * 1024
+_DECODE_STEP = 256 * 1024
+
+
+def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool]:
+    out = bytearray()
+    d = zlib.decompressobj(wbits)
+    buf = data
+    while True:
+        try:
+            out += d.decompress(buf, limit + 1 - len(out))
+        except zlib.error as exc:
+            raise ValueError(f"inflate failed: {exc}") from None
+        if len(out) > limit:
+            return bytes(out[:limit]), True
+        buf = d.unconsumed_tail
+        if d.eof:
+            rest = d.unused_data
+            if wbits == 47 and rest[:2] == b"\x1f\x8b":   # another gzip member follows
+                d, buf = zlib.decompressobj(wbits), rest
+                continue
+            return bytes(out), False
+        if not buf:          # input used up before the end of the stream: keep what decoded
+            return bytes(out), False
+
+
+def _gunzip(data: bytes, limit: int) -> tuple[bytes, bool]:
+    return _inflate(data, 47, limit)        # 47: gzip or zlib header, auto-detected (as mitmproxy)
+
+
+def _deflate(data: bytes, limit: int) -> tuple[bytes, bool]:
+    try:
+        return _inflate(data, 15, limit)    # zlib-wrapped, as the RFC says ...
+    except ValueError:
+        return _inflate(data, -15, limit)   # ... or raw deflate, as many servers send
+
+
+def _unbrotli(data: bytes, limit: int) -> tuple[bytes, bool]:
+    import brotli
+    d = brotli.Decompressor()
+    try:
+        out = bytearray(d.process(data, output_buffer_limit=limit + 1))
+        while len(out) <= limit and not d.can_accept_more_data():
+            out += d.process(b"", output_buffer_limit=limit + 1 - len(out))
+    except brotli.error as exc:
+        raise ValueError(f"brotli failed: {exc}") from None
+    return (bytes(out[:limit]), True) if len(out) > limit else (bytes(out), False)
+
+
+def _unzstd(data: bytes, limit: int) -> tuple[bytes, bool]:
+    import io
+    import zstandard
+    out = bytearray()
+    try:
+        reader = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data), read_across_frames=True)
+        while len(out) <= limit:
+            chunk = reader.read(min(_DECODE_STEP, limit + 1 - len(out)))
+            if not chunk:
+                break
+            out += chunk
+    except zstandard.ZstdError as exc:
+        raise ValueError(f"zstd failed: {exc}") from None
+    return (bytes(out[:limit]), True) if len(out) > limit else (bytes(out), False)
+
+
+_DECODERS = {"gzip": _gunzip, "deflate": _deflate, "deflateraw": _deflate, "br": _unbrotli, "zstd": _unzstd}
+SUPPORTED_ENCODINGS = frozenset(_DECODERS) | {"identity", "none"}
+
+
+def decode_bounded(data: bytes, encoding: str, limit: Optional[int] = None) -> tuple[bytes, bool]:
+    """Undo a Content-Encoding value ("gzip", "gzip, br", ...) without ever holding more than
+    ``limit`` (default MAX_DECODED_BODY) decoded bytes.
+
+    Returns (decoded, truncated): ``truncated`` means the output reached the limit and
+    ``decoded`` is its first ``limit`` bytes. Raises ValueError for an unsupported encoding
+    or data that is not what the encoding says."""
+    limit = MAX_DECODED_BODY if limit is None else limit
+    truncated = False
+    for enc in reversed([e.strip().lower() for e in encoding.split(",") if e.strip()]):
+        if enc in ("identity", "none"):
+            continue
+        fn = _DECODERS.get(enc)
+        if fn is None:
+            raise ValueError(f"unsupported Content-Encoding: {enc}")
+        data, cut = fn(data, limit)
+        truncated = truncated or cut
+    return data, truncated
+
+
+def decode_body(body: Optional[bytes], headers: list) -> tuple[Optional[bytes], Optional[str], bool]:
+    """decode_content plus a third value, ``too_large``: True when the decoded body would
+    exceed MAX_DECODED_BODY (the raw bytes are returned, encoding_removed is None)."""
+    if not body:
+        return body, None, False
+    enc = next((str(v).strip().lower() for k, v in headers or [] if str(k).lower() == "content-encoding"), "")
+    if not enc or enc == "identity":
+        return body, None, False
+    try:
+        decoded, truncated = decode_bounded(body, enc)
+    except Exception:  # noqa: BLE001 — unknown/invalid encoding: keep raw
+        return body, None, False
+    if truncated:
+        return body, None, True
+    return decoded, enc, False
+
+
 def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes], Optional[str]]:
     """Undo Content-Encoding (gzip/deflate/br/zstd) for display and analysis.
 
-    Returns (body, encoding_removed). Falls back to the raw bytes.
+    Returns (body, encoding_removed). Falls back to the raw bytes, also when the decoded body
+    would exceed MAX_DECODED_BODY (decode_body tells that case apart).
     """
-    if not body:
-        return body, None
-    enc = next((str(v).strip().lower() for k, v in headers or [] if str(k).lower() == "content-encoding"), "")
-    if not enc or enc == "identity":
-        return body, None
-    try:
-        from mitmproxy.net import encoding as mencoding
-        return mencoding.decode(body, enc), enc
-    except Exception:  # noqa: BLE001 — unknown/invalid encoding: keep raw
-        return body, None
+    body, removed, _ = decode_body(body, headers)
+    return body, removed
 
 
 def _row_to_detail(row: sqlite3.Row) -> dict:
@@ -443,10 +566,12 @@ def _row_to_detail(row: sqlite3.Row) -> dict:
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []
     d["req_body"] = _decode_body(d.get("req_body"))
-    resp_body, removed = decode_content(d.get("resp_body"), d["resp_headers"])
+    resp_body, removed, too_large = decode_body(d.get("resp_body"), d["resp_headers"])
     d["resp_body"] = _decode_body(resp_body)
     if removed:
         d["resp_body"]["decoded_from"] = removed   # shown decoded; wire bytes were compressed
+    elif too_large:                                 # shown as stored (compressed): decoding would exceed the limit
+        d["resp_body"]["not_decoded"] = f"decoded body larger than {MAX_DECODED_BODY} bytes; raw (compressed) bytes shown"
     return d
 
 
@@ -481,7 +606,25 @@ def get_flow_raw(conn: sqlite3.Connection, flow_id: int) -> Optional[sqlite3.Row
 
 
 def clear_flows(conn: sqlite3.Connection) -> None:
+    """Delete every flow, then give the space back to the disk: VACUUM (quick once the table is empty) and a
+    WAL checkpoint(TRUNCATE). The clear itself never fails on the space step: a busy database or an open
+    transaction skips it with a warning; the flows are gone either way."""
     conn.execute("DELETE FROM flows")
+    log = logging.getLogger("blackwall.db")
+    if conn.in_transaction:
+        log.warning("History cleared; VACUUM skipped: the caller holds an open transaction")
+        return
+    old = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout=2000")      # do not stall the proxy's writers for long
+    try:
+        conn.execute("VACUUM")
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if busy:
+            log.warning("History cleared; WAL checkpoint incomplete (database busy)")
+    except sqlite3.OperationalError as exc:
+        log.warning("History cleared; VACUUM skipped: %s", exc)
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={int(old)}")
 
 
 # ---------------------------------------------------------------------------

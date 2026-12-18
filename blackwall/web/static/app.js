@@ -3125,8 +3125,8 @@ $("#tg-scan").onclick = () => {
 };
 document.querySelector('.tab[data-pane="issues"]').addEventListener("click", scPoll);
 
-// ---- Tools: Sequencer, Param Miner, authorization tester, DOM monitor ----
-const tl = { seqJob: null, pmJob: null, azJob: null, poll: {} };
+// ---- Tools: Param Miner, authorization tester, DOM monitor ----
+const tl = { pmJob: null, azJob: null, poll: {} };
 
 function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
 
@@ -3137,56 +3137,6 @@ async function tlPollJob(kind, id, render) {
   render(data);
   if (data.state === "running") tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), 800);
 }
-
-// Sequencer
-function sqRender(a) {
-  $("#sq-result").hidden = false;
-  const v = $("#sq-verdict");
-  v.textContent = t("sq.v." + a.verdict.replace(" ", "-")) + ` — ${a.effective_entropy_bits} bit`;
-  v.className = "sq-verdict v-" + a.verdict.split(" ")[0];
-  const fp = a.fips_blocks ? Object.entries(a.fips_passed).map(([k, n]) => `${k} ${n}/${a.fips_blocks}`).join(", ") : t("sq.noFips");
-  $("#sq-summary").textContent = t("sq.summary", { n: a.count, u: a.unique, d: a.duplicates, al: a.alphabet_size,
-    len: Object.keys(a.lengths).join("/"), max: a.max_possible_bits }) + " · FIPS 140-2: " + fp;
-  const ul = $("#sq-notes");
-  ul.innerHTML = "";
-  for (const n of a.notes) ul.appendChild(el("li", { text: n }));
-  const bars = $("#sq-bars");
-  bars.innerHTML = "";
-  const top = Math.max(1, ...a.positions.map((p) => p.entropy));
-  for (const p of a.positions) {
-    const d = el("div", { title: `#${p.pos}: ${p.entropy} bit, ${p.distinct} distinct` });
-    d.style.height = Math.max(2, (p.entropy / top) * 88) + "px";
-    bars.appendChild(d);
-  }
-}
-async function sqAnalyze(body) {
-  const { ok, data } = await ssJson("/api/sequencer/analyze", "POST", body);
-  if (!ok) { $("#sq-state").textContent = "⚠ " + (data.detail || ""); return; }
-  sqRender(data);
-}
-$("#sq-analyze").onclick = () => {
-  const toks = linesOf($("#sq-tokens").value);
-  if (toks.length) sqAnalyze({ tokens: toks });
-  else if (tl.seqJob) sqAnalyze({ job_id: tl.seqJob });
-};
-$("#sq-start").onclick = async () => {
-  if (selectedId == null) { $("#sq-state").textContent = t("js.selectFlowFirst"); return; }
-  const { ok, data } = await ssJson("/api/sequencer/capture", "POST", {
-    flow_id: selectedId, mode: $("#sq-mode").value, spec: $("#sq-spec").value.trim(),
-    count: tlNum("#sq-count", 500), concurrency: tlNum("#sq-conc", 5) });
-  if (!ok) { $("#sq-state").textContent = "⚠ " + (data.detail || ""); return; }
-  tl.seqJob = data.job_id;
-  $("#sq-start").disabled = true; $("#sq-cancel").disabled = false;
-  tlPollJob("seq", data.job_id, (j) => {
-    $("#sq-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.token_count}/${j.total} token` +
-      (j.misses ? ` · ${t("sq.misses")}: ${j.misses}` : "") + (j.log.length ? " · ⚠ " + j.log[j.log.length - 1] : "");
-    if (j.state !== "running") {
-      $("#sq-start").disabled = false; $("#sq-cancel").disabled = true;
-      if (j.token_count >= 2) sqAnalyze({ job_id: j.id });
-    }
-  });
-};
-$("#sq-cancel").onclick = () => tl.seqJob && ssJson(`/api/tools/job/${tl.seqJob}/cancel`, "POST", {});
 
 // Param Miner
 $("#pm-start").onclick = async () => {

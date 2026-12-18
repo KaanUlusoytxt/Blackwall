@@ -19,6 +19,12 @@ from typing import Optional, Union
 
 import httpx
 
+from blackwall import db
+
+# Most bytes read off the wire for one response; past it the connection is dropped and
+# what arrived is kept (with a note). The decoded body is capped at db.MAX_DECODED_BODY.
+MAX_WIRE_BODY = 64 * 1024 * 1024
+
 # Headers httpx adds on its own. They are sent only when the user's request has them
 # (Burp sends what you wrote: deleting User-Agent must not resend "python-httpx").
 _HTTPX_DEFAULT_HEADERS = ("accept", "accept-encoding", "connection", "user-agent")
@@ -256,21 +262,61 @@ def _finish(resp: httpx.Response, chunks: list, note: Optional[str]) -> None:
         resp.extensions["bw_stream_note"] = note
 
 
-def _set_body(resp: httpx.Response, raw: bytes) -> None:
+def _set_body(resp: httpx.Response, raw: bytes, note: Optional[str] = None) -> None:
     """Decode the body as Content-Encoding says; if that fails, keep the raw bytes.
 
     A server may send ``Content-Encoding: gzip`` over a body that is not gzip (seen on a
     real lab's SSRF stock check). httpx would raise and the whole response would be
-    lost; a proxy tool must show what arrived instead.
+    lost; a proxy tool must show what arrived instead. Decoding is bounded: a body that
+    expands past db.MAX_DECODED_BODY is cut there (a compression bomb cannot exhaust memory).
+    Encodings httpx does not know are skipped, as httpx itself does.
     """
-    try:
-        decoder = resp._get_content_decoder()
-        body = decoder.decode(raw) + decoder.flush()
-    except Exception as exc:  # noqa: BLE001 — any decoder error: show the wire bytes
-        body = raw
-        enc = resp.headers.get("content-encoding", "")
-        resp.extensions["bw_stream_note"] = f"Content-Encoding: {enc} could not be decoded ({type(exc).__name__}); raw body shown"
+    notes = [note] if note else []
+    enc = resp.headers.get("content-encoding", "")
+    known = [e.strip().lower() for e in enc.split(",") if e.strip().lower() in db.SUPPORTED_ENCODINGS]
+    body = raw
+    if raw and known:
+        try:
+            body, truncated = db.decode_bounded(raw, ", ".join(known))
+            if truncated:
+                notes.append(f"body too large to decode in full: decoded body truncated at {db.MAX_DECODED_BODY} bytes")
+        except Exception as exc:  # noqa: BLE001 — any decoder error: show the wire bytes
+            body = raw
+            notes.append(f"Content-Encoding: {enc} could not be decoded ({type(exc).__name__}); raw body shown")
     resp._content = body
+    if notes:
+        resp.extensions["bw_stream_note"] = "; ".join(notes)
+
+
+def _wire_note() -> str:
+    return f"body truncated: more than {MAX_WIRE_BODY} bytes on the wire; connection dropped, showing what arrived"
+
+
+def _read_raw_sync(resp: httpx.Response) -> tuple[bytes, Optional[str]]:
+    chunks, total = [], 0
+    for chunk in resp.iter_raw():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MAX_WIRE_BODY:
+            return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+    return b"".join(chunks), None
+
+
+async def _read_raw_async(resp: httpx.Response) -> tuple[bytes, Optional[str]]:
+    chunks, total = [], 0
+    async for chunk in resp.aiter_raw():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > MAX_WIRE_BODY:
+            return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+    return b"".join(chunks), None
+
+
+def _stream_too_large(chunks: list) -> bool:
+    return sum(len(c) for c in chunks) > db.MAX_DECODED_BODY
+
+
+_STREAM_TOO_LARGE = "event stream: body too large; truncated"
 
 
 def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
@@ -283,12 +329,15 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
     resp = client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):
-            _set_body(resp, b"".join(resp.iter_raw()))
+            _set_body(resp, *_read_raw_sync(resp))
             return resp
         rpc_id, chunks, note = _rpc_id(req.content), [], None
         try:
             for chunk in resp.iter_bytes():
                 chunks.append(chunk)
+                if _stream_too_large(chunks):
+                    note = _STREAM_TOO_LARGE
+                    break
                 if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break
@@ -307,12 +356,15 @@ async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redir
     resp = await client.send(req, follow_redirects=follow_redirects, stream=True)
     try:
         if not _is_stream(resp):
-            _set_body(resp, b"".join([c async for c in resp.aiter_raw()]))
+            _set_body(resp, *(await _read_raw_async(resp)))
             return resp
         rpc_id, chunks, note = _rpc_id(req.content), [], None
         try:
             async for chunk in resp.aiter_bytes():
                 chunks.append(chunk)
+                if _stream_too_large(chunks):
+                    note = _STREAM_TOO_LARGE
+                    break
                 if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break

@@ -76,6 +76,8 @@ def test_no_password_field_is_byte_identical(body):
 @pytest.fixture
 def mcp_agent(agent_api, monkeypatch):
     monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    from blackwall import config     # an agent reads only flows of hosts in its strict scope (agent_api restores it)
+    config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["app.test"]))
     return agent_api
 
 

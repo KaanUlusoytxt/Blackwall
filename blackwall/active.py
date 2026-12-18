@@ -1,8 +1,8 @@
 """Active scanner (Burp "active scan"): sends attack payloads into every insertion
 point of a request and reports confirmed behaviour as issues.
 
-Insertion points: query parameters, body parameters (urlencoded, JSON top level,
-multipart), cookies, the Referer / User-Agent headers, any header names the user
+Insertion points: query parameters, body parameters (urlencoded, JSON - top level
+and every scalar leaf of nested objects/arrays -, multipart), cookies, the Referer / User-Agent headers, any header names the user
 picks, and the last path segment —
 plus *nested* data inside parameter/cookie values (URL-encoded, base64, JSON,
 ':' or '|' separated parts, up to three layers deep), re-encoded around the payload.
@@ -180,6 +180,9 @@ class InsertionPoint:
     # `outer` the whole value of the parameter/cookie it lives in.
     layers: tuple = ()
     outer: str = ""
+    # JSON body leaf below the top level: keys / list indexes from the root (``name`` is
+    # then the readable path, e.g. ``user.name`` or ``items[0].id``). Empty for top-level keys.
+    path: tuple = ()
 
     @property
     def label(self) -> str:
@@ -191,6 +194,8 @@ class InsertionPoint:
 # -- nested data (Burp: "scan nested insertion points") ---------------------------------
 NESTED_MAX_DEPTH = 3
 NESTED_MAX_POINTS = 12          # per parameter
+JSON_MAX_POINTS = 50            # JSON body leaves below the top level, per request
+JSON_MAX_DEPTH = 8
 _B64 = re.compile(r"^[A-Za-z0-9+/_-]{8,}={0,2}$")
 
 
@@ -284,8 +289,50 @@ def _wrap(outer: str, layers: tuple, payload: str) -> str:
 def nested_points(ip: "InsertionPoint") -> list["InsertionPoint"]:
     found: list[tuple[tuple, str]] = []
     _nested(ip.value, (), 0, found)
-    return [InsertionPoint(ip.kind, ip.name, piece, ip.index, layers=lay, outer=ip.value)
+    return [InsertionPoint(ip.kind, ip.name, piece, ip.index, layers=lay, outer=ip.value, path=ip.path)
             for lay, piece in found[:NESTED_MAX_POINTS]]
+
+
+def _json_path_name(path: tuple) -> str:
+    out = ""
+    for step in path:
+        out += f"[{step}]" if isinstance(step, int) else (f".{step}" if out else str(step))
+    return out
+
+
+def _json_leaves(node: Any, path: tuple, depth: int, out: list[tuple[tuple, Any]]) -> None:
+    """(path, value) for every scalar leaf below the top level of a JSON document."""
+    if len(out) >= JSON_MAX_POINTS or depth > JSON_MAX_DEPTH:
+        return
+    items = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for k, v in items:
+        if len(out) >= JSON_MAX_POINTS:
+            return
+        if isinstance(v, (dict, list)):
+            _json_leaves(v, path + (k,), depth + 1, out)
+        elif path:                          # top-level scalars are the classic points
+            out.append((path + (k,), v))
+
+
+def _json_set(obj: Any, path: tuple, value: Any) -> None:
+    for step in path[:-1]:
+        obj = obj[step]
+    obj[path[-1]] = value
+
+
+def _replace_part(src: str, index: int, make: Callable[[str], str]) -> Optional[str]:
+    """``src`` (``a=1&b=2``) with its ``index``-th parameter replaced by ``make(part)``.
+    Empty parts (``a=1&&b=2``) are kept but not counted, as ``parse_qsl`` skips them."""
+    parts = src.split("&")
+    n = -1
+    for i, p in enumerate(parts):
+        if p == "":
+            continue
+        n += 1
+        if n == index:
+            parts[i] = make(p)
+            return "&".join(parts)
+    return None
 
 
 def _enc(s: str) -> str:
@@ -322,7 +369,16 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
                     for k, v in obj.items():
                         if isinstance(v, (str, int, float)) and not isinstance(v, bool):
                             out.append(InsertionPoint("json", k, str(v)))
-            except ValueError:
+                leaves: list[tuple[tuple, Any]] = []
+                if isinstance(obj, list):
+                    _json_leaves({0: obj}, (), 0, leaves)        # root array: paths start at [i]
+                    leaves = [(p[1:], v) for p, v in leaves]
+                else:
+                    _json_leaves(obj, (), 0, leaves)
+                for p, v in leaves:
+                    text = v if isinstance(v, str) else json.dumps(v)
+                    out.append(InsertionPoint("json", _json_path_name(p), text, path=p))
+            except (ValueError, RecursionError):
                 pass
         elif "multipart/form-data" in ct:
             try:
@@ -372,21 +428,13 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
     if ip.layers:
         # Nested point: rebuild the whole parameter value around the payload.
         value = _wrap(ip.outer, ip.layers, value)
-        ip = InsertionPoint(ip.kind, ip.name, ip.outer, ip.index)
+        ip = InsertionPoint(ip.kind, ip.name, ip.outer, ip.index, path=ip.path)
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")
-        parts = src.split("&")
-        n = -1
-        for i, p in enumerate(parts):
-            if p == "" and src == "":
-                continue
-            n += 1
-            if n == ip.index:
-                k = p.split("=", 1)[0]
-                parts[i] = f"{k}={value if raw else _enc(value)}"
-                break
-        new = "&".join(parts)
+        new = _replace_part(src, ip.index, lambda p: f"{p.split('=', 1)[0]}={value if raw else _enc(value)}")
+        if new is None:
+            new = src
         if ip.kind == "query":
             sp = urlsplit(url)
             url = urlunsplit((sp.scheme, sp.netloc, sp.path, new, sp.fragment))
@@ -394,7 +442,10 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
             body = new.encode("utf-8")
     elif ip.kind == "json":
         obj = json.loads(body)
-        obj[ip.name] = value
+        if ip.path:
+            _json_set(obj, ip.path, value)
+        else:
+            obj[ip.name] = value
         body = json.dumps(obj).encode("utf-8")
     elif ip.kind == "multipart":
         text = body.decode("utf-8")
@@ -472,6 +523,57 @@ def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> boo
     return difflib.SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97
 
 
+_HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
+
+
+def html_type(ctype: str) -> bool:
+    """A Content-Type a browser renders as markup that runs scripts (HTML, XHTML, SVG). An echo in JSON or plain
+    text is not XSS."""
+    return ctype.split(";", 1)[0].strip().lower() in _HTML_TYPES
+
+
+def _not_markup(r: Resp) -> bool:
+    """The response declares a non-markup type (no Content-Type at all: the browser may sniff, so not ruled out)."""
+    ct = r.header("content-type")
+    return bool(ct) and not html_type(ct)
+
+
+# Values that change on every request: long hex / base64-like tokens (CSRF, nonces, ids) and numbers (timestamps).
+_DYNAMIC = re.compile(r"[0-9A-Fa-f]{16,}|(?=[A-Za-z0-9+/_-]*\d)[A-Za-z0-9+/_-]{20,}={0,2}|\d+")
+_CHUNK = re.compile(r"(<[^>]*>)|\n|(?<=[,{}\[\]])")
+
+
+def mask_dynamic(text: str) -> str:
+    return _DYNAMIC.sub("\x00", text)
+
+
+def chunks(text: str) -> list[str]:
+    """``text`` cut into tags, text runs, lines and JSON items (stripped, empty ones dropped)."""
+    return [t.strip() for t in _CHUNK.split(text) if t and t.strip()]
+
+
+async def _bool_same(c: "Ctx") -> Callable[[Resp, Resp, list], bool]:
+    """The "same answer" test of the boolean checks. When the baseline is byte-stable (or stable once dynamic values
+    are masked) two answers are the same only if they are equal after removing the payload echoes: a small but real
+    difference (a "Welcome back" line on a large page) counts. Otherwise the loose ``similar``."""
+    if c.baseline2 is None:
+        c.baseline2 = await c.send(c.base.url, list(c.base.headers), c.base.body)
+    b1, b2 = c.baseline, c.baseline2
+    if b2.error or b1.status != b2.status:
+        return similar
+    if b1.text == b2.text:
+        norm: Callable[[str], str] = lambda t: t  # noqa: E731
+    elif mask_dynamic(b1.text) == mask_dynamic(b2.text):
+        norm = mask_dynamic
+    else:
+        return similar
+
+    def same(a: Resp, b: Resp, payloads: list) -> bool:
+        return a.status == b.status and norm(strip_reflections(a.text, payloads)) == \
+            norm(strip_reflections(b.text, payloads))
+    return same
+
+
 # -- the scan context --------------------------------------------------------------------
 @dataclass
 class Ctx:
@@ -482,6 +584,7 @@ class Ctx:
     baseline: Resp
     stable: bool
     sleep_s: int = 5
+    baseline2: Optional[Resp] = None  # a second baseline answer: the page's own noise (sent on demand if None)
     time_checks: bool = True
     timing_base: float = 0.0          # median baseline latency (s), set before timing checks
     # Renders a URL in headless Chromium and returns the page text (None: no browser).
@@ -514,15 +617,18 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             return
     # boolean-based (needs a stable page)
     if c.stable:
+        same = await _bool_same(c)
         pairs_str = [("' AND '1'='1", "' AND '1'='2"), ("' AND 'bw'='bw", "' AND 'bw'='wb")]
         pairs_num = [(" AND 1=1", " AND 1=2"), (" AND 7>3", " AND 7<3")]
         for pairs in ([pairs_str, pairs_num] if ip.value.lstrip("-").isdigit() else [pairs_str]):
-            confirmed = 0
+            confirmed, last = 0, None
+            pl = [x for pair in pairs for x in pair]
             for t, f in pairs:
                 rt = await c.attack(ip, ip.value + t)
                 rf = await c.attack(ip, ip.value + f)
-                if (similar(rt, c.baseline, [t]) and not similar(rf, c.baseline, [f])
-                        and not similar(rf, rt, [t, f])):
+                # every false answer alike: a one-off change of the page is not a false condition
+                if (same(rt, c.baseline, [t, f]) and not same(rf, c.baseline, [t, f])
+                        and not same(rf, rt, [t, f]) and (last is None or same(rf, last[3], pl))):
                     confirmed += 1
                     last = (t, f, rt, rf)
                 else:
@@ -763,7 +869,7 @@ def _tentative(c: XssCtx) -> Optional[str]:
 async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
     canary = "bw" + _rand(8)
     r = await c.attack(ip, ip.value + canary)
-    if canary not in r.text:
+    if canary not in r.text or _not_markup(r):
         return
     tentative: Optional[tuple[str, Resp]] = None
     for ctx in _xss_contexts(r.text, canary):
@@ -831,22 +937,16 @@ def _op_request(base: Base, ip: InsertionPoint, op: str, val: str) -> Optional[t
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind == "json":
         obj = json.loads(body)
-        obj[ip.name] = {op: val}
+        if ip.path:
+            _json_set(obj, ip.path, {op: val})
+        else:
+            obj[ip.name] = {op: val}
         return url, headers, json.dumps(obj).encode("utf-8")
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")
-        parts = src.split("&")
-        n = -1
-        for i, p in enumerate(parts):
-            if p == "" and src == "":
-                continue
-            n += 1
-            if n == ip.index:
-                parts[i] = f"{p.split('=', 1)[0]}[{op}]={_enc(val)}"
-                break
-        else:
+        new = _replace_part(src, ip.index, lambda p: f"{p.split('=', 1)[0]}[{op}]={_enc(val)}")
+        if new is None:
             return None
-        new = "&".join(parts)
         if ip.kind == "query":
             sp = urlsplit(url)
             return urlunsplit((sp.scheme, sp.netloc, sp.path, new, sp.fragment)), headers, body
@@ -914,14 +1014,17 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
     if c.stable:
         # AND: true ≈ baseline, false differs. OR: false ≈ baseline, true differs. Two
         # independent pairs of one form must both hold; reflections are removed first.
+        same = await _bool_same(c)
         for forms, mode in ((NOSQLI_AND, "&&"), (NOSQLI_OR, "||")):
             last = None
+            pl = [x for pair in forms for x in pair]
             for t, f in forms:
                 rt = await c.attack(ip, ip.value + t)
                 rf = await c.attack(ip, ip.value + f)
                 keep, other = (rt, rf) if mode == "&&" else (rf, rt)
-                if (similar(keep, c.baseline, [t, f]) and not similar(other, c.baseline, [t, f])
-                        and not similar(rf, rt, [t, f])):
+                prev = None if last is None else (last[3] if mode == "&&" else last[2])
+                if (same(keep, c.baseline, [t, f]) and not same(other, c.baseline, [t, f])
+                        and not same(rf, rt, [t, f]) and (prev is None or same(other, prev, pl))):
                     last = (t, f, rt, rf)
                 else:
                     last = None
@@ -1064,7 +1167,8 @@ def _make_renderer(job: dict) -> Callable[[str], Awaitable[Optional[str]]]:
 async def check_csti(c: Ctx, ip: InsertionPoint) -> None:
     canary = "bw" + _rand(8)
     r = await c.attack(ip, ip.value + canary)
-    if canary not in r.text or not (_ANGULAR_PAGE.search(r.text) or _ANGULAR_PAGE.search(c.baseline.text)):
+    if canary not in r.text or _not_markup(r) or not (_ANGULAR_PAGE.search(r.text)
+                                                       or _ANGULAR_PAGE.search(c.baseline.text)):
         return
     a, b = random.randint(101, 499), random.randint(501, 997)
     prod, expr = str(a * b), "{{%d*%d}}" % (a, b)
@@ -1252,7 +1356,7 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
         found.add((ip.label, itype))
         report(itype, ip, *args, **kwargs)
 
-    ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1,
+    ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
               render=_make_renderer(job))
     if not ctx.stable:

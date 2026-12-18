@@ -21,7 +21,12 @@ plus optional ``"processing": [rule, ...]`` applied to every payload in order::
 from __future__ import annotations
 
 import itertools
+import json
+import queue
 import re
+import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -164,7 +169,8 @@ def process_one(p: str, rules: list[dict]) -> Optional[str]:
         elif op == "replace":
             m, rep = str(r.get("match", "")), str(r.get("replace", ""))
             if r.get("regex"):
-                p = re.sub(m, re.sub(r"\$(\d+)", r"\\g<\1>", rep), p)
+                out, _ = regex_sub(m, re.sub(r"\$(\d+)", r"\\g<\1>", rep), p)
+                p = p if out is None else out          # timed out: payload left as it was
             elif m:
                 p = p.replace(m, rep)
         elif op == "transform":
@@ -178,7 +184,8 @@ def process_one(p: str, rules: list[dict]) -> Optional[str]:
         elif op == "reverse":
             p = p[::-1]
         elif op == "skip-if":
-            if re.search(r.get("regex") or "", p):
+            match, _ = regex_search(r.get("regex") or "", p)
+            if match is not None:                       # timed out counts as "no match": payload kept
                 return None
     return p
 
@@ -194,8 +201,159 @@ def process(items: list[str], rules: list[dict]) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Time-limited matching of user / agent supplied patterns
+# ---------------------------------------------------------------------------
+# Python's re holds the GIL while it matches and a thread cannot be stopped, so a
+# pattern like (a*)*b would freeze the whole engine. Patterns run instead in one
+# small, persistent worker process that is killed (and restarted on the next call)
+# when a match takes longer than REGEX_TIMEOUT.
+REGEX_TIMEOUT = 0.5          # seconds one match may run
+REGEX_MAX_TEXT = 1_000_000   # characters of the subject a pattern is run against
+_SLOW_AFTER = 3              # timeouts after which a pattern is refused without running it
+_START_GRACE = 5.0           # extra seconds for the first call to a fresh worker (interpreter start)
+
+_WORKER_SRC = r"""
+import json, re, sys
+for line in sys.stdin:
+    try:
+        q = json.loads(line)
+        if q["op"] == "sub":
+            out = {"v": re.sub(q["r"], q["s"], q["t"])}
+        else:
+            m = re.search(q["r"], q["t"])
+            out = {"v": None if m is None else [m.group(0), list(m.groups())]}
+    except re.error as exc:
+        out = {"re": str(exc)}
+    except Exception as exc:
+        out = {"err": f"{type(exc).__name__}: {exc}"}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"""
+
+
+class _RegexWorker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+        self._lines: Optional[queue.Queue] = None
+        self._slow: dict[str, int] = {}
+
+    def _start(self) -> None:
+        self._proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", _WORKER_SRC],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL)
+        lines: queue.Queue = queue.Queue()
+
+        def pump(stream, q) -> None:          # a reader thread makes the timed wait portable
+            with stream:
+                for line in stream:
+                    q.put(line)
+            q.put(None)
+        threading.Thread(target=pump, args=(self._proc.stdout, lines), daemon=True).start()
+        self._lines = lines
+
+    def _stop(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            proc.kill()
+            proc.wait()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def run(self, req: dict) -> Optional[dict]:
+        """Send one request; the worker's answer, or None when it timed out (or no worker could start)."""
+        key = req["op"] + "\0" + req["r"]
+        data = (json.dumps(req) + "\n").encode("ascii")
+        with self._lock:
+            if self._slow.get(key, 0) >= _SLOW_AFTER:
+                return None
+            for _attempt in range(2):          # a worker that died on its own is restarted once
+                if (self._proc is None or self._proc.poll() is not None) and not self._fresh():
+                    break
+                try:
+                    self._proc.stdin.write(data)
+                    self._proc.stdin.flush()
+                    line = self._lines.get(timeout=REGEX_TIMEOUT)
+                except (OSError, ValueError):
+                    self._stop()
+                    continue
+                except queue.Empty:
+                    self._stop()
+                    if len(self._slow) > 256:
+                        self._slow.clear()
+                    self._slow[key] = self._slow.get(key, 0) + 1
+                    return None
+                if line is None:
+                    self._stop()
+                    continue
+                return json.loads(line)
+        return None                            # the worker cannot run: treated as a timeout
+
+    def _fresh(self) -> bool:
+        """(Re)start the worker and wait for it outside any match's time limit."""
+        self._stop()
+        try:
+            self._start()
+            self._proc.stdin.write(_PING)
+            self._proc.stdin.flush()
+            if self._lines.get(timeout=_START_GRACE) is not None:
+                return True
+        except (OSError, ValueError, queue.Empty):
+            pass
+        self._stop()
+        return False
+
+
+_PING = (json.dumps({"op": "search", "r": "", "t": ""}) + "\n").encode("ascii")
+_worker = _RegexWorker()
+
+
+def _run(req: dict) -> Optional[dict]:
+    re.compile(req["r"])                       # an invalid pattern raises re.error here, as before
+    req["t"] = req["t"][:REGEX_MAX_TEXT]
+    out = _worker.run(req)
+    if out is not None and "re" in out:
+        raise re.error(out["re"])
+    if out is not None and "err" in out:
+        raise RuntimeError(out["err"])
+    return out
+
+
+def regex_search(regex: str, text: str) -> tuple[Optional[tuple[str, list]], bool]:
+    """re.search(regex, text) with a time limit, for patterns a user or agent supplied.
+
+    Returns (match, timed_out). ``match`` is (group 0, [groups...]) or None. When the match
+    ran longer than REGEX_TIMEOUT (or the pattern already did so repeatedly) the result is
+    (None, True). Only the first REGEX_MAX_TEXT characters of ``text`` are searched.
+    Raises re.error for an invalid pattern."""
+    out = _run({"op": "search", "r": regex, "t": text})
+    if out is None:
+        return None, True
+    return (tuple(out["v"]) if out["v"] is not None else None), False
+
+
+def regex_sub(regex: str, repl: str, text: str) -> tuple[Optional[str], bool]:
+    """re.sub(regex, repl, text) with the same limits; (None, True) on a timeout."""
+    out = _run({"op": "sub", "r": regex, "s": repl, "t": text})
+    if out is None:
+        return None, True
+    return out["v"], False
+
+
+def extract_ex(regex: str, text: str) -> tuple[Optional[str], bool]:
+    """extract() plus ``timed_out``: (None, True) means the pattern hit the time limit
+    rather than not matching."""
+    match, timed_out = regex_search(regex, text)
+    if match is None:
+        return None, timed_out
+    group0, groups = match
+    return (groups[0] if groups else group0), False
+
+
 def extract(regex: str, text: str) -> Optional[str]:
-    m = re.search(regex, text)
-    if not m:
-        return None
-    return m.group(1) if m.groups() else m.group(0)
+    """Group 1 (or the whole match) of the first match; None when nothing matched or the
+    match hit REGEX_TIMEOUT (extract_ex tells the two apart)."""
+    return extract_ex(regex, text)[0]

@@ -37,15 +37,16 @@ import base64
 import codecs
 import contextlib
 import hashlib
+import html
 import json
 import re
 import sqlite3
 import threading
 import time
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, unquote_plus, urlsplit
 
-from blackwall import agentpolicy, db
+from blackwall import active, agentpolicy, db
 
 KINDS = ("replay_marker", "oast", "timing", "differential", "state_change")
 TOTAL_CAP_S = 60.0          # all replays of one verification (timing: see cap_for)
@@ -1036,7 +1037,8 @@ def _ok(reason: str, rp: Replayer, **extra) -> dict:
 
 # -- the four proofs -----------------------------------------------------------------
 def _is_html(d: dict) -> bool:
-    return any(str(k).lower() == "content-type" and "text/html" in str(v).lower() for k, v in d.get("resp_headers") or [])
+    """The answer declares a markup type a browser runs scripts in (the rule is shared with the active scanner)."""
+    return any(str(k).lower() == "content-type" and active.html_type(str(v)) for k, v in d.get("resp_headers") or [])
 
 
 def _replay_marker(p: dict, rp: Replayer) -> dict:
@@ -1173,65 +1175,106 @@ def _timing(p: dict, rp: Replayer) -> dict:
                f"({slow:.2f} s); needed >= {0.8 * delay:.2f} s and >= {1.6 * delay:.2f} s", rp)
 
 
-def _sig(d: dict) -> tuple[Any, int, str]:
-    body = _body(d)
-    return d.get("status_code"), len(body), hashlib.sha256(body).hexdigest()
+def _echo_forms(value: str) -> list[str]:
+    """``value`` as a page may echo it: raw, URL-decoded / -encoded, HTML-escaped (every quote style), JSON-escaped.
+    The order is fixed so that the n-th form of two values is the same encoding."""
+    out = []
+    for v in (value, unquote_plus(value)):
+        h = html.escape(v)
+        out += [v, h, html.escape(v, quote=False), h.replace("&#x27;", "&#39;"),
+                h.replace("&quot;", "&#34;").replace("&#x27;", "&#39;"), h.replace("&quot;", "&#x22;"),
+                json.dumps(v)[1:-1], json.dumps(v, ensure_ascii=False)[1:-1],
+                quote(v, safe=""), quote_plus(v, safe="")]
+    return out
+
+
+def _uninject(body: str, value: str, orig_value: str, orig_body: str) -> tuple[str, bool]:
+    """``body`` with every known encoding of the injected ``value`` put back to the same encoding of
+    ``orig_value``: a page that only echoes the value then reads exactly like the original. -> (body, ambiguous);
+    ambiguous: an echo form that also occurs in the original body was left as is (it cannot be told apart)."""
+    if not value or value == orig_value:
+        return body, False
+    pairs = {}
+    for fx, fo in zip(_echo_forms(value), _echo_forms(orig_value)):
+        if fx and fx != fo:
+            pairs.setdefault(fx, fo)
+    ambiguous = False
+    for fx in sorted(pairs, key=len, reverse=True):
+        if fx not in body:
+            continue
+        if fx in orig_body:
+            ambiguous = True
+            continue
+        body = body.replace(fx, pairs[fx])
+    return body, ambiguous
 
 
 def _len_close(a: int, b: int, tol: float) -> bool:
     return abs(a - b) <= tol * max(a, b)
 
 
-def _differs(a: list, b: list, echoed: bool) -> Optional[str]:
-    """How two stable sides differ: body length > 5 %, or the body itself when both sides are byte-stable and the
-    page does not just echo the changed value (an echo differs for ANY value). The status is never a difference."""
-    if not _len_close(a[0][1], b[0][1], 0.05):
-        return f"length {a[0][1]} vs {b[0][1]}"
-    if not echoed and a[0][2] == a[1][2] and b[0][2] == b[1][2] and a[0][2] != b[0][2]:
-        return f"content (same length class {a[0][1]} vs {b[0][1]}, different body)"
+def _differs(a: list, b: list, content: bool) -> Optional[str]:
+    """How two stable sides differ: body length > 5 %, or (``content``: both byte-stable, echo-free, the trues equal to
+    the original) the body itself. Bodies are compared with the echo of the injected value undone. The status is
+    never a difference."""
+    la, lb = len(a[0][1]), len(b[0][1])
+    if not _len_close(la, lb, 0.05):
+        return f"length {la} vs {lb}"
+    if content and a[0][1] == a[1][1] and b[0][1] == b[1][1] and a[0][1] != b[0][1]:
+        return f"content (same length class {la} vs {lb}, different body)"
     return None
 
 
 def _differential(p: dict, rp: Replayer) -> dict:
     oid, tids, fids = p["original_flow_id"], p["true_flow_ids"], p["false_flow_ids"]
     names = [("original", oid)] + [("true", i) for i in tids] + [("false", i) for i in fids]
+    # per flow and replay: (status, body with the echo of the injected value undone)
     sides: dict[int, list] = {i: [] for _, i in names}
-    echoed: dict[int, bool] = {}
+    ambiguous = False
     for n in (1, 2):
+        orig_body = ""
         for side, flow in names:
             d = rp.replay(flow)
             if (err := _failed(d)):
                 return _fail(f"{side} replay {n} of flow {flow} got no response: {err}", rp)
-            sides[flow].append(_sig(d))
-            if flow != oid:
+            body = _body(d).decode("utf-8", "replace")
+            if flow == oid:
+                orig_body = body
+            else:
                 ch, _ = one_param_variant(rp.rows[oid], rp.rows[flow])
-                body = _text(d)
-                echoed[flow] = bool(ch and ch[2] and (ch[2] in body or unquote_plus(ch[2]) in body))
+                if ch:
+                    body, amb = _uninject(body, ch[2], ch[1], orig_body)
+                    ambiguous |= amb
+            sides[flow].append((d.get("status_code"), body))
     for side, flow in names:
         a, b = sides[flow]
         if a[0] != b[0]:
             return _fail(f"{side} side unstable: flow {flow} answered {a[0]} then {b[0]}", rp)
-        if not _len_close(a[1], b[1], 0.02):
-            return _fail(f"{side} side unstable: flow {flow} body length {a[1]} then {b[1]} (more than 2 % apart)", rp)
+        if not _len_close(len(a[1]), len(b[1]), 0.02):
+            return _fail(f"{side} side unstable: flow {flow} body length {len(a[1])} then {len(b[1])} (more than 2 % "
+                         f"apart)", rp)
     codes = {sides[i][0][0] for _, i in names}
     if len(codes) != 1:
         return _fail(f"the five answers have different status codes ({', '.join(str(c) for c in sorted(codes))}): a "
                      f"status difference alone is never proof (an error page is not a false condition)", rp)
     o = sides[oid]
     for i in tids:
-        if not _len_close(sides[i][0][1], o[0][1], 0.02):
-            return _fail(f"the true flow {i} does not match the original flow {oid} (length {sides[i][0][1]} vs "
-                         f"{o[0][1]}): a boolean test needs original ~ true", rp)
+        if not _len_close(len(sides[i][0][1]), len(o[0][1]), 0.02):
+            return _fail(f"the true flow {i} does not match the original flow {oid} (length {len(sides[i][0][1])} vs "
+                         f"{len(o[0][1])}): a boolean test needs original ~ true", rp)
     f1, f2 = sides[fids[0]], sides[fids[1]]
-    if not _len_close(f1[0][1], f2[0][1], 0.02):
-        return _fail(f"the two false flows {fids[0]} and {fids[1]} do not answer alike (length {f1[0][1]} vs "
-                     f"{f2[0][1]})", rp)
+    if not _len_close(len(f1[0][1]), len(f2[0][1]), 0.02):
+        return _fail(f"the two false flows {fids[0]} and {fids[1]} do not answer alike (length {len(f1[0][1])} vs "
+                     f"{len(f2[0][1])})", rp)
+    # A content difference counts only when the echo could be undone everywhere and the trues then read exactly
+    # like the (byte-stable) original: otherwise any changed value, echoed in some form, "differs".
+    content = not ambiguous and all(s[0][1] == s[1][1] == o[0][1] for s in (o, *(sides[i] for i in tids)))
     for i in fids:
-        if not _differs(sides[i], o, echoed.get(i, False)):
+        if not _differs(sides[i], o, content) or any(not _differs(sides[i], sides[t], content) for t in tids):
             return _fail(f"no difference: the false flow {i} answers like the original flow {oid} (status "
-                         f"{o[0][0]}, same length +-5 %, same content)", rp)
-    return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{o[0][1]}), two false variants alike and "
-               f"different from it: {_differs(sides[fids[0]], o, echoed.get(fids[0], False))}", rp)
+                         f"{o[0][0]}, same length +-5 %, same content once the echo of the value is removed)", rp)
+    return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{len(o[0][1])}), two false variants alike and "
+               f"different from it: {_differs(sides[fids[0]], o, content)}", rp)
 
 
 def _state_change(p: dict, rp: Replayer) -> dict:

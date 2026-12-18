@@ -13,6 +13,8 @@ from blackwall import mcp_server as m
 def mcp_agent(agent_api, monkeypatch):
     """The MCP tools talk to the real engine app with the agent token."""
     monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    from blackwall import config     # an agent reads only flows of hosts in its strict scope (agent_api restores it)
+    config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["app.test"]))
     return agent_api
 
 

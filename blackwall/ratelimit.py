@@ -2,7 +2,7 @@
 
 Bug bounty programs cap the request rate (often 5–10 requests per second) and
 ban researchers who exceed it. Intruder, the scanners, the crawler, content
-discovery, Param Miner, the authorization tester and the Sequencer all send
+discovery, Param Miner and the authorization tester all send
 through ``httpsend``; each request first takes the next free slot for its host,
 so several tools running at once still stay under the cap together.
 
