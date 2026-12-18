@@ -1575,35 +1575,62 @@ class ScanIn(BaseModel):
     points: list[str] = Field(default_factory=list)   # only these insertion points (labels); empty = all
 
 
-def _scan_bases(conn, body: ScanIn) -> list[tuple[int, active.Base]]:
-    rows = []
-    if body.flow_ids:
-        for fid in body.flow_ids[:500]:
-            r = db.get_flow_raw(conn, fid)
-            if r is not None:
-                rows.append(r)
-    elif body.host:
-        sql = "SELECT * FROM flows WHERE host = ?"
-        args: list[Any] = [body.host]
-        if body.path_prefix and body.path_prefix != "/":
-            sql += " AND path LIKE ? ESCAPE '\\'"
-            args.append(body.path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
-        rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
+_SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz")   # tool traffic is never a scan base
+_SCAN_CHUNK_ROWS = 2000      # host mode reads History newest-first in chunks of this many rows
+_SCAN_MAX_ROWS = 20000       # ...and examines at most this many (static files and duplicates included)
+
+
+def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[int, active.Base]]:
+    """Distinct, non-static, non-tool requests to scan, newest first.
+
+    Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
+    files cannot fill the window and hide the real requests. When the row cap is hit before
+    max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]."""
     out, seen = [], set()
-    for r in rows:
-        if r["source"] in ("blocked", "scanner", "intruder", "authz"):
-            continue
+
+    def take(r) -> bool:          # False once max_requests is reached
+        if r["source"] in _SCAN_SKIP_SOURCES or db._ext(r["path"]) in db.STATIC_EXT:
+            return True
         headers = json.loads(r["req_headers"]) if r["req_headers"] else []
         b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers],
                         body=r["req_body"] or b"")
         key = active.request_key(b.method, b.url, b.body, b.ctype)
-        ext = db._ext(r["path"])
-        if key in seen or ext in db.STATIC_EXT:
-            continue
-        seen.add(key)
-        out.append((r["id"], b))
-        if len(out) >= body.max_requests:
-            break
+        if key not in seen:
+            seen.add(key)
+            out.append((r["id"], b))
+        return len(out) < body.max_requests
+
+    if body.flow_ids:
+        for fid in body.flow_ids[:500]:
+            r = db.get_flow_raw(conn, fid)
+            if r is not None and not take(r):
+                break
+    elif body.host:
+        where = f"host = ? AND source NOT IN ({','.join('?' * len(_SCAN_SKIP_SOURCES))})"
+        args: list[Any] = [body.host, *_SCAN_SKIP_SOURCES]
+        if body.path_prefix and body.path_prefix != "/":
+            where += " AND path LIKE ? ESCAPE '\\'"
+            args.append(body.path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+        examined, last_id, full = 0, None, False
+        while examined < _SCAN_MAX_ROWS and not full:
+            w, a = (where, args) if last_id is None else (where + " AND id < ?", [*args, last_id])
+            rows = conn.execute(f"SELECT * FROM flows WHERE {w} ORDER BY id DESC LIMIT ?",
+                                [*a, min(_SCAN_CHUNK_ROWS, _SCAN_MAX_ROWS - examined)]).fetchall()
+            for r in rows:
+                if not take(r):
+                    full = True
+                    break
+            if not rows:
+                break
+            examined += len(rows)
+            last_id = rows[-1]["id"]
+            if len(rows) < _SCAN_CHUNK_ROWS:
+                break
+        if not full and examined >= _SCAN_MAX_ROWS and info is not None:
+            left = conn.execute(f"SELECT COUNT(*) FROM flows WHERE {where} AND id < ?",
+                                [*args, last_id]).fetchone()[0]
+            if left:
+                info["rows_not_examined"] = left
     return out
 
 
@@ -2233,14 +2260,17 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, f"Geçersiz regex: {exc}")
     # select everything first: requests cut by max_requests are counted and reported, never silently dropped
     sb = ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix, max_requests=1_000_000)
+    # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
+    window: dict = {}
     conn = db.connect()
     try:
-        selected = _scan_bases(conn, sb)
+        selected = _scan_bases(conn, sb, window)
     finally:
         conn.close()
     bases = selected[:max(1, min(body.max_requests, 1000))]
     if not bases:
         raise HTTPException(400, "Taranacak istek bulunamadı")
+    cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
     for _f, b in bases:
         _require_scope(httpx.URL(b.url).host)
         if low_host and (httpx.URL(b.url).host or "").lower() != low_host:
@@ -2250,7 +2280,7 @@ async def api_authz(body: AuthzIn):
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[],
-                        selected=len(selected), not_tested=len(selected) - len(bases))
+                        selected=len(selected), not_tested=len(selected) - len(bases), **cut)
 
     async def run():
         async with _tool_client() as client:
@@ -2268,7 +2298,7 @@ async def api_authz(body: AuthzIn):
                 job["done"] += 1
     asyncio.create_task(_run_tool(job, run()))
     return {"job_id": job["id"], "requests": len(bases), "selected": len(selected),
-            "not_tested": len(selected) - len(bases)}
+            "not_tested": len(selected) - len(bases), **cut}
 
 
 # -- DOM monitor

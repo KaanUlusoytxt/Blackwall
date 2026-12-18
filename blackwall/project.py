@@ -29,16 +29,17 @@ from blackwall import config, db, passive
 PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 # Persistent data that belongs to a project (transient queues are left out).
 TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
-          "issues", "scan_meta", "dom_events", "ui_state"]
+          "issues", "scan_meta", "dom_events", "ui_state", "agent_findings"]
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
 
 
 def _ensure_tables(conn) -> None:
-    from blackwall import dommon, target
+    from blackwall import dommon, proof, target
     db.init_db()
     target.init(conn)
     passive.init(conn)
     dommon.init(conn)
+    proof.init(conn)
 
 
 def _path(name: str) -> Path:
