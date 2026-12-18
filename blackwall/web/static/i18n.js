@@ -808,7 +808,7 @@ const I18N = {
     "hl.purple": "karanlık",
     // Agent tab
     "ag.intro": "Bir AI ajanı (MCP) kendi itaatine bırakılmaz, motor tarafından sınırlanır: çağrıları ajan token'ını taşır, aşağıdaki bütçeden düşer ve politika <code>ask</code> diyorsa onayını bekler. Ajan bu sekmeyi değiştiremez. UI token'ıyla (bu sayfa) yapılan çağrılar hiç sınırlanmaz.",
-    "ag.scopeNote": "<b>Bu limitlerin kapsadığı:</b> yalnız MCP araç çağrıları (motor API'si). Ajan tarayıcısı ve kafesteki ajanın proxy üzerinden gönderdiği trafik scope'a tabidir ve History'ye yazılır, ancak bütçeden <b>düşmez</b>, onay istemez ve audit satırı yazmaz. Tek istisna <b>DELETE / PUT / PATCH = deny</b>: bu, method-override header'ları dahil ajan proxy dinleyicisinde (ajan tarayıcısı, kafesteki ajan) de uygulanır. <b>ask</b> ve bütçe sert bir sınır değildir.",
+    "ag.scopeNote": "<b>Bu limitlerin kapsadığı:</b> yalnız MCP araç çağrıları (motor API'si). Ajan tarayıcısı ve kafesteki ajanın proxy üzerinden gönderdiği trafik scope'a tabidir ve History'ye yazılır, ancak bütçeden <b>düşmez</b>, onay istemez ve audit satırı yazmaz. Tek istisna <b>DELETE / PUT / PATCH = deny</b> ya da <b>ask</b>: ikisi de, method-override header'ları dahil ajan proxy dinleyicisinde (ajan tarayıcısı, kafesteki ajan) ret olarak uygulanır; <b>ask</b> onayı yalnız <code>send_request</code> yolunda sorulur. Bütçe bu yolda sert bir sınır değildir.",
     "ag.budget": "Ajan çalıştırması başına bütçe (0 = sınırsız)",
     "ag.maxReq": "hedef istekleri",
     "ag.seconds": "saniye",
@@ -1653,7 +1653,7 @@ const I18N = {
     "hl.purple": "dark",
     // Agent tab
     "ag.intro": "An AI agent (MCP) is limited by the engine, not by its own obedience: its calls carry the agent token, count against the budget below and need your approval where the policy says <code>ask</code>. The agent cannot change this tab. Calls made with the UI token (this page) are never limited.",
-    "ag.scopeNote": "<b>What these limits cover:</b> MCP tool calls (the engine API) only. The agent browser and any traffic a caged agent sends through the proxy are held to the scope and recorded in History, but they are <b>not</b> counted against the budget, never ask for approval and write no audit row. The one exception is <b>DELETE / PUT / PATCH = deny</b>: it is also enforced on the agent proxy listener (agent browser, caged agent), including method-override headers. <b>ask</b> and the budget are not a hard limit.",
+    "ag.scopeNote": "<b>What these limits cover:</b> MCP tool calls (the engine API) only. The agent browser and any traffic a caged agent sends through the proxy are held to the scope and recorded in History, but they are <b>not</b> counted against the budget, never ask for approval and write no audit row. The one exception is <b>DELETE / PUT / PATCH = deny</b> or <b>ask</b>: both are enforced on the agent proxy listener (agent browser, caged agent) as a refusal, including method-override headers; the <b>ask</b> approval is only asked on the <code>send_request</code> path. The budget is not a hard limit on that path.",
     "ag.budget": "Budget per agent run (0 = unlimited)",
     "ag.maxReq": "target requests",
     "ag.seconds": "seconds",
