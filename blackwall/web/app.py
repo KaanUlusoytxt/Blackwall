@@ -312,6 +312,7 @@ class AgentNavIn(AgentNameIn):
 class AgentEvalIn(AgentNameIn):
     expression: str
     frame: Optional[str] = None     # text in a child frame's URL; None = top frame
+    timeout_s: Optional[float] = None   # wait for the result (default the CDP timeout, at most 120 s)
 
 
 class AgentClickIn(AgentNameIn):
@@ -395,7 +396,7 @@ def api_agent_browser_nav(b: AgentNavIn):
 def api_agent_browser_eval(b: AgentEvalIn):
     def run():
         s = agentbrowser.manager.get(b.name)
-        out = {"value": s.evaluate(b.expression, b.frame)}
+        out = {"value": s.evaluate(b.expression, b.frame, b.timeout_s)}
         dialogs = s.take_dialogs()
         if dialogs:
             out["dialogs"] = dialogs
@@ -456,6 +457,7 @@ def api_flows(
     methods: Optional[str] = None,
     status: Optional[str] = None,
     sources: Optional[str] = None,
+    exclude_sources: Optional[str] = None,
     hide_static: bool = False,
     scope_only: bool = False,
     params_only: bool = False,
@@ -474,7 +476,8 @@ def api_flows(
     try:
         flows = db.list_flows(
             conn, limit=limit, offset=offset, q=q, body_q=body_q, methods=_csv(methods),
-            status=_csv(status), sources=_csv(sources), hide_static=hide_static,
+            status=_csv(status), sources=_csv(sources), exclude_sources=_csv(exclude_sources),
+            hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
             host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude)
     finally:

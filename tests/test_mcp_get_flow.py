@@ -1,0 +1,77 @@
+"""get_flow: default text output and the optional `parts` selection, end to end on the engine."""
+from __future__ import annotations
+
+import contextlib
+
+import pytest
+
+from blackwall import db
+from blackwall import mcp_server as m
+
+
+@pytest.fixture
+def mcp_agent(agent_api, monkeypatch):
+    """The MCP tools talk to the real engine app with the agent token."""
+    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    return agent_api
+
+
+@pytest.fixture
+def flow_db():
+    conn = db.connect()
+    conn.execute("DELETE FROM flows")
+    conn.commit()
+
+    def add(req_body: bytes, *, error=None, resp_body=b'{"ok":true}', path="/api/x"):
+        fid = db.insert_flow(conn, source="proxy", method="POST", scheme="https", host="app.test", port=443,
+                             path=path, url=f"https://app.test{path}", http_version="HTTP/1.1",
+                             req_headers=[["Content-Type", "application/json"], ["Cookie", "sid=abc"]],
+                             req_body=req_body, status_code=None if error else 200, reason="OK",
+                             resp_headers=[["Content-Security-Policy", "default-src 'self'"]],
+                             resp_body=None if error else resp_body, error=error, duration_ms=1.0)
+        conn.commit()
+        return fid
+    yield add
+    conn.execute("DELETE FROM flows")
+    conn.commit()
+    conn.close()
+
+
+def test_default_output_is_unchanged(mcp_agent, flow_db):
+    fid = flow_db(b'{"note":"hi"}')
+    out = m.get_flow(fid)
+    assert set(out) == {"id", "url", "status", "request", "response"}
+    assert out["request"] == ('POST /api/x HTTP/1.1\nContent-Type: application/json\nCookie: sid=abc\n\n'
+                              '{"note":"hi"}')
+    assert out["response"] == ("HTTP/1.1 200 OK\nContent-Security-Policy: default-src 'self'\n\n"
+                               '{"ok":true}')
+
+
+def test_parts_selects_what_is_returned(mcp_agent, flow_db):
+    fid = flow_db(b'{"note":"' + b"n" * 50 + b'"}')
+    out = m.get_flow(fid, parts=["request_body"])
+    assert out == {"id": fid, "url": "https://app.test/api/x", "method": "POST", "status": 200,
+                   "request_body": '{"note":"' + "n" * 50 + '"}'}
+    out = m.get_flow(fid, parts=["response_headers", "request_headers"])
+    assert out["request_headers"] == "Content-Type: application/json\nCookie: sid=abc"
+    assert out["response_headers"] == "Content-Security-Policy: default-src 'self'"
+    assert "request_body" not in out and "response_body" not in out
+    clipped = m.get_flow(fid, parts=["request_body"], max_body_chars=10)["request_body"]
+    assert clipped.startswith('{"note":"n') and "chars truncated" in clipped
+    full = m.get_flow(fid, parts=list(m.FLOW_PARTS))
+    assert full["response_body"] == '{"ok":true}'
+
+
+def test_parts_on_a_failed_flow(mcp_agent, flow_db):
+    fid = flow_db(b"x=1", error="connection refused")
+    out = m.get_flow(fid, parts=list(m.FLOW_PARTS))
+    assert out["error"] == "connection refused" and out["status"] is None
+    assert out["request_body"] == "x=1"
+    assert "response_body" not in out and "response_headers" not in out
+
+
+@pytest.mark.parametrize("bad", [[], ["body"], ["request_body", "cookies"]])
+def test_parts_rejects_unknown_names(mcp_agent, flow_db, bad):
+    fid = flow_db(b"")
+    with pytest.raises(ValueError, match="parts must be"):
+        m.get_flow(fid, parts=bad)

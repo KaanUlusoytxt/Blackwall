@@ -333,6 +333,7 @@ def list_flows(
     methods: Optional[list[str]] = None,
     status: Optional[list[str]] = None,       # "2".."5" status classes, "err"
     sources: Optional[list[str]] = None,
+    exclude_sources: Optional[list[str]] = None,
     hide_static: bool = False,
     params_only: bool = False,
     highlighted_only: bool = False,
@@ -359,6 +360,9 @@ def list_flows(
     if sources:
         where.append(f"source IN ({','.join('?' * len(sources))})")
         args += sources
+    if exclude_sources:
+        where.append(f"source NOT IN ({','.join('?' * len(exclude_sources))})")
+        args += exclude_sources
     if status:
         parts = []
         for st in status:
