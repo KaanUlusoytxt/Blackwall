@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -414,7 +415,8 @@ def list_flows(
            " LENGTH(resp_body) AS resp_size FROM flows")
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY id DESC"
+    # after_id pages forward (oldest first, no gaps); otherwise newest first (History table)
+    sql += " ORDER BY id ASC" if after_id else " ORDER BY id DESC"
     out: list[dict] = []
     skipped = 0
     for r in conn.execute(sql, args):
@@ -604,7 +606,25 @@ def get_flow_raw(conn: sqlite3.Connection, flow_id: int) -> Optional[sqlite3.Row
 
 
 def clear_flows(conn: sqlite3.Connection) -> None:
+    """Delete every flow, then give the space back to the disk: VACUUM (quick once the table is empty) and a
+    WAL checkpoint(TRUNCATE). The clear itself never fails on the space step: a busy database or an open
+    transaction skips it with a warning; the flows are gone either way."""
     conn.execute("DELETE FROM flows")
+    log = logging.getLogger("blackwall.db")
+    if conn.in_transaction:
+        log.warning("History cleared; VACUUM skipped: the caller holds an open transaction")
+        return
+    old = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute("PRAGMA busy_timeout=2000")      # do not stall the proxy's writers for long
+    try:
+        conn.execute("VACUUM")
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if busy:
+            log.warning("History cleared; WAL checkpoint incomplete (database busy)")
+    except sqlite3.OperationalError as exc:
+        log.warning("History cleared; VACUUM skipped: %s", exc)
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={int(old)}")
 
 
 # ---------------------------------------------------------------------------

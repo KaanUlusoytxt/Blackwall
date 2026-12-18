@@ -470,13 +470,6 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .sc-tiles + .hint { font-family: var(--mono); font-size: 11px; }
 
 /* Tools */
-.sq-verdict { font: 500 22px/1.2 var(--serif); letter-spacing: -.01em; margin: 8px 0 2px; }
-.sq-verdict.v-excellent, .sq-verdict.v-reasonable { color: var(--fg-strong); }
-.sq-verdict.v-poor { color: var(--red-400); }
-.sq-verdict.v-extremely { color: var(--signature); }
-.sq-notes { margin: 4px 0; padding-left: 18px; color: var(--muted); font-size: 12.5px; }
-.sq-bars { display: flex; align-items: flex-end; gap: 2px; height: 90px; overflow-x: auto; -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent); mask-image: linear-gradient(90deg, #000 85%, transparent); }
-.sq-bars div { flex: 0 0 7px; background: linear-gradient(180deg, var(--red-400), var(--red-700) 40%, var(--red-900)); }
 .az-bypassed { color: var(--signature); font-weight: 600; }
 .az-enforced { color: var(--fg); }
 .az-unknown { color: var(--red-400); }
