@@ -36,12 +36,13 @@ import json
 import os
 import re
 import secrets
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, get_args
 from urllib.parse import unquote_plus
 
 import httpx
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.server.transport_security import TransportSecuritySettings
 
 from blackwall import security
@@ -72,6 +73,26 @@ class _RefusedRuntime(ToolError, RuntimeError):
     """A RuntimeError / httpx error the model must read (still a RuntimeError for direct callers)."""
 
 
+def _admits_str(annotation) -> bool:
+    return annotation is str or str in get_args(annotation)
+
+
+class _KeepStrings(FuncMetadata):
+    """The SDK JSON-decodes a string argument whose annotation is not exactly ``str`` (meant
+    for clients that send a list as '["a"]'). For a parameter that ACCEPTS a string
+    (``Optional[str]``, ``Union[str, dict, list]``) that turns '{"jsonrpc": ...}' into a dict
+    (a validation error for Optional[str]) or re-encodes it (changing the bytes). Such
+    parameters get the string exactly as sent; the others are pre-parsed as before."""
+
+    def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        out = super().pre_parse_json(data)
+        for name, field in self.arg_model.model_fields.items():
+            for key in (name, field.alias):
+                if key in data and isinstance(data[key], str) and _admits_str(field.annotation):
+                    out[key] = data[key]
+        return out
+
+
 class _BlackwallMCP(MCPServer):
     """MCPServer whose tools report their anticipated failures to the model.
 
@@ -96,7 +117,12 @@ class _BlackwallMCP(MCPServer):
                     raise _RefusedValue(str(exc) or type(exc).__name__) from exc
                 except (RuntimeError, httpx.HTTPError) as exc:
                     raise _RefusedRuntime(str(exc) or type(exc).__name__) from exc
-            return register(wrapper)
+            out = register(wrapper)
+            tool = self._tool_manager.get_tool(kwargs.get("name") or (args[0] if args else None) or fn.__name__)
+            if tool is not None:
+                meta = tool.fn_metadata
+                tool.fn_metadata = _KeepStrings(**{k: getattr(meta, k) for k in type(meta).model_fields})
+            return out
         return decorator
 
 
@@ -635,7 +661,7 @@ def send_request(
     url: str,
     method: str = "GET",
     headers: Optional[Union[dict[str, str], list[list[str]]]] = None,
-    body: Optional[str] = None,
+    body: Optional[Union[str, dict, list]] = None,
     verify_tls: bool = False,
     follow_redirects: bool = False,
     max_body_chars: int = MAX_BODY_CHARS,
@@ -656,7 +682,11 @@ def send_request(
         method: HTTP method (GET/POST/...).
         headers: {"Name": "value", ...} dict, or a list of ["Name", "value"] pairs (the same
             name may repeat in the list form) (optional).
-        body: request body text (optional). Not together with body_base64.
+        body: request body text (optional). Not together with body_base64. A string is sent
+            exactly as given (JSON text included). A JSON object or array is accepted too: it is
+            sent as compact JSON (no spaces, UTF-8) and the result says body_encoded_as_json.
+            No Content-Type is added for you, as with a text body: give
+            {"Content-Type": "application/json"} if the target needs it (body_note reminds you).
         verify_tls: whether to verify the TLS certificate (default False).
         follow_redirects: follow redirects (default False); each hop must be in the allow-list.
         max_body_chars: clip the returned body (0 = full).
@@ -678,6 +708,9 @@ def send_request(
     """
     if body is not None and body_base64 is not None:
         raise ValueError("give body or body_base64, not both")
+    as_json = isinstance(body, (dict, list))
+    if as_json:
+        body = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
     if body_base64 is not None:
         try:
             base64.b64decode(body_base64, validate=True)
@@ -729,6 +762,11 @@ def send_request(
     jar_added = [n.strip() for note in notes if note.startswith("cookie jar: ") and not note.startswith("cookie jar: kept")
                  for n in note[len("cookie jar: "):].split(",") if n.strip()]
     extra: dict[str, Any] = {}
+    if as_json:
+        extra["body_encoded_as_json"] = True
+        if not _header(header_pairs, "content-type"):
+            extra["body_note"] = ("the JSON body was sent without a Content-Type header; add "
+                                  "{\"Content-Type\": \"application/json\"} if the target needs it")
     if session_from_flow_id is not None:
         extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
         if dropped:
