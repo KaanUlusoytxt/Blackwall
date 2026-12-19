@@ -976,6 +976,13 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
             raise ProofError(f"the original value of {name} ({_scrub(repr(ov))[:70]}) already holds a comparison or "
                              f"condition the engine evaluates: the original must be a plain value (the true and "
                              f"false values add the condition to it): {BOOLEAN_HOWTO}")
+        # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
+        # word a filter blocks) says nothing about how the page answers the payload
+        if ov and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
+            raise ProofError(f"the {'true' if bad[0] in trues else 'false'} value of {name} ({q(bad[0])}) does not start "
+                             f"with the original value ({_scrub(repr(ov))[:70]}): each of the four values must be the "
+                             f"original with the condition added to it (1 / 1 AND 1=1, bob / bob' AND 'a'='a): "
+                             f"{BOOLEAN_HOWTO}")
     info = {"pname": pname, "true": t1, "k": flip[t1]}
     _probe_rows(rows, info, None)           # raises when the engine cannot build its own probe from this payload
     return info

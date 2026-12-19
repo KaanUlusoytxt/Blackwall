@@ -8,6 +8,7 @@ and (4) the engine sends the payload once more with literals of its own (N=N and
 trues and the falses."""
 from __future__ import annotations
 
+import json
 import random
 import re
 import threading
@@ -41,6 +42,13 @@ class _PH(BaseHTTPRequestHandler):
         elif u.path == "/waf":                      # SAFE, behind a tautology filter that answers 200
             v = q.get("id", "")
             body = "request blocked" if re.search(r"\b(\d+)\s*=\s*\1\b", v) else "item page " + "i" * 700
+        elif u.path == "/waf2":                     # SAFE (intval) behind a filter: tautologies, <script>, union
+            v = q.get("id", "")
+            blocked = re.search(r"\b(\d+)\s*=\s*\1\b", v) or "<script" in v.lower() or "union" in v.lower()
+            body = "request blocked" if blocked else "item page " + "i" * 700
+        elif u.path == "/terms":                    # SAFE search API: lists the DISTINCT terms, finds nothing
+            toks = sorted(set(re.findall(r"\w+", q.get("q", ""))))
+            body = json.dumps({"terms": ["x" * 6 for _ in toks], "results": []})
         elif u.path == "/item":                     # REAL numeric SQLi: WHERE id = <input>
             v = q.get("id", "")
             false = any(a != b for a, b in re.findall(r"(\d+)\s*=\s*(\d+)", v))
@@ -103,8 +111,9 @@ def _not_proven_by_the_probe(r):
 
 # -- (a) a number parsed loosely: "1=1" reads 1, "0=1" reads 0 -----------------------------------------------------
 def test_a_loosely_parsed_number_is_not_proven(agent_api, tgt):
+    """The falses must start with the original value: "0=1" is another number, not the original with a condition."""
     r, _ids = _record(agent_api, tgt, "/product", "id", ["1", "1=1", "1>=0", "0=1", "0>=9"])
-    _not_proven_by_the_probe(r)
+    assert r.status_code == 400 and "does not start with the original value" in r.json()["detail"], r.text
 
 
 def test_the_same_literals_twice_are_refused(agent_api, tgt):
@@ -114,7 +123,7 @@ def test_the_same_literals_twice_are_refused(agent_api, tgt):
 
 # -- (b) a full-text search: the tokens of the payload, not its truth, pick the results -----------------------------
 @pytest.mark.parametrize("vals", [
-    ["zzz", "9=9", "8=8", "1=2", "2=1"],
+    ["zzz", "zzz 9=9", "zzz 8=8", "zzz 1=2", "zzz 2=1"],
     ["shoes", "shoes' AND 9=9-- ", "shoes' AND 8=8-- ", "shoes' AND 9=1-- ", "shoes' AND 8=2-- "],    # in context
 ])
 def test_a_full_text_search_is_not_proven(agent_api, tgt, vals):
@@ -126,6 +135,14 @@ def test_a_full_text_search_is_not_proven(agent_api, tgt, vals):
 def test_an_original_value_with_a_condition_is_refused(agent_api, tgt):
     r, _ids = _record(agent_api, tgt, "/waf", "id", ["1 OR 3=3", "1 OR 1=1", "1 OR 2=2", "1 OR 1=2", "1 OR 2=3"])
     assert r.status_code == 400 and "original value of id" in r.json()["detail"], r.text
+
+
+# -- (Y2) an original that has nothing to do with the payload (blocked for another reason) -----------------------
+@pytest.mark.parametrize("orig", ["<script>", "5 union"])
+def test_an_unrelated_original_is_refused(agent_api, tgt, orig):
+    """Before: the filter blocked the original for another reason and the tautologies too, so trues ~ original."""
+    r, _ids = _record(agent_api, tgt, "/waf2", "id", [orig, "5 OR 1=1", "5 OR 2=2", "5 OR 1=2", "5 OR 2=3"])
+    assert r.status_code == 400 and "does not start with the original value" in r.json()["detail"], r.text
 
 
 # -- a real boolean injection is still proven, with the engine's own literals on the wire ----------------------------

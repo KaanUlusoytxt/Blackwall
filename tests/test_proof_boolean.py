@@ -49,7 +49,7 @@ class _BH(BaseHTTPRequestHandler):
             body = "no user" if _false_cond(v) or not v.startswith("bob") else "user bob: " + "u" * 600
         elif u.path == "/greet":                        # SSTI: {% if <input> %} shows the block
             v = q.get("name", "")
-            m = re.fullmatch(r"\{\{(\d+)\*(\d+)==(\d+)\}\}", v)
+            m = re.fullmatch(r"1 and (\d+)\*(\d+)==(\d+)", v)
             truthy = int(m[1]) * int(m[2]) == int(m[3]) if m else bool(v.strip())
             body = "Hello" + ("<div>" + "w" * 800 + "</div>" if truthy else "")
         elif u.path == "/page":                         # a template include: another file is another page
@@ -186,7 +186,8 @@ def test_quoted_and_commented_sqli_is_proven(agent_api, tgt, vals):
 
 
 def test_ssti_boolean_is_proven(agent_api, tgt):
-    ids = _five(agent_api, tgt, "/greet", "name", ["bob", "{{7*7==49}}", "{{3*3==9}}", "{{7*7==50}}", "{{3*3==10}}"])
+    # the condition added to the original (each value starts with it): {% if 1 and 7*7==49 %}
+    ids = _five(agent_api, tgt, "/greet", "name", ["1", "1 and 7*7==49", "1 and 3*3==9", "1 and 7*7==50", "1 and 3*3==10"])
     r = _post(agent_api, tgt, "/greet", ids, "ssti")
     assert r.status_code == 200 and r.json()["status"] == "proven", r.text
 
