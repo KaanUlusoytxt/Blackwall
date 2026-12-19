@@ -60,21 +60,36 @@ def _js_unescape(text: str) -> str:
     return out.encode("utf-16", "surrogatepass").decode("utf-16")
 
 
-def apply_op(op: str, text: str) -> str:
+# Ops that work on the bytes themselves; the others read their input as UTF-8 text.
+# Bytes travel between the steps of a chain, so base64-decode -> hex-encode of "/w==" gives
+# "ff" (decoding to text first turned 0xFF into U+FFFD, "efbfbd"). Text is made only to show
+# a step's output.
+def _apply_bytes(op: str, data: bytes) -> bytes:
     if op == "base64-encode":
-        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+        return base64.b64encode(data)
     if op == "base64-decode":
-        return base64.b64decode(_b64_pad(text)).decode("utf-8", "replace")
+        return base64.b64decode(_b64_pad(data.decode("latin-1")))
     if op == "base64url-encode":
-        return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii").rstrip("=")
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
     if op == "base64url-decode":
-        return base64.urlsafe_b64decode(_b64_pad(text)).decode("utf-8", "replace")
+        return base64.urlsafe_b64decode(_b64_pad(data.decode("latin-1")))
     if op == "url-encode":
-        return urllib.parse.quote(text, safe="")
+        return urllib.parse.quote(data, safe="").encode("ascii")
     if op == "url-decode":
-        return urllib.parse.unquote(text)
+        return urllib.parse.unquote_to_bytes(data)
     if op == "url-encode-all":
-        return "".join(f"%{b:02X}" for b in text.encode("utf-8"))
+        return "".join(f"%{b:02X}" for b in data).encode("ascii")
+    if op == "hex-encode":
+        return data.hex().encode("ascii")
+    if op == "hex-decode":
+        cleaned = "".join(data.decode("latin-1").split()).replace("0x", "")
+        return bytes.fromhex(cleaned)
+    if op in ("md5", "sha1", "sha256", "sha512"):
+        return hashlib.new(op, data).hexdigest().encode("ascii")
+    return _apply_text(op, data.decode("utf-8", "replace")).encode("utf-8", "surrogatepass")
+
+
+def _apply_text(op: str, text: str) -> str:
     if op == "html-encode":
         return html.escape(text)
     # Every character as an entity — filter bypass (e.g. SQL keywords inside XML).
@@ -93,31 +108,32 @@ def apply_op(op: str, text: str) -> str:
         return _js_unescape(text)
     if op == "html-decode":
         return html.unescape(text)
-    if op == "hex-encode":
-        return text.encode("utf-8").hex()
-    if op == "hex-decode":
-        cleaned = "".join(text.split()).replace("0x", "")
-        return bytes.fromhex(cleaned).decode("utf-8", "replace")
     if op == "ascii-encode":
         return " ".join(str(ord(c)) for c in text)
     if op == "ascii-decode":
         return "".join(chr(int(tok)) for tok in text.split())
-    if op in ("md5", "sha1", "sha256", "sha512"):
-        return hashlib.new(op, text.encode("utf-8")).hexdigest()
     raise ValueError(f"unknown op: {op}")
+
+
+def _show(data: bytes) -> str:
+    return data.decode("utf-8", "replace")
+
+
+def apply_op(op: str, text: str) -> str:
+    return _show(_apply_bytes(op, text.encode("utf-8", "surrogatepass")))
 
 
 def run_pipeline(text: str, ops: list[str]) -> list[dict]:
     """Return each step's output: [{op, output, error}]."""
     steps: list[dict] = []
-    cur = text
+    cur = text.encode("utf-8", "surrogatepass")
     for op in ops:
         if op not in DECODER_OPS:
             steps.append({"op": op, "output": None, "error": "unknown op"})
             break
         try:
-            cur = apply_op(op, cur)
-            steps.append({"op": op, "output": cur, "error": None})
+            cur = _apply_bytes(op, cur)
+            steps.append({"op": op, "output": _show(cur), "error": None})
         except (binascii.Error, ValueError, UnicodeError) as exc:
             steps.append({"op": op, "output": None, "error": f"{type(exc).__name__}: {exc}"})
             break
