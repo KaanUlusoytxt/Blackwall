@@ -236,6 +236,40 @@ def mask_url_fields(url: Optional[str]) -> tuple[Optional[str], list[str]]:
     return (out, sorted(set(masked))) if masked else (url, [])
 
 
+# Headers whose value is a URL: a password in its query is the same password as in the flow's own URL (the
+# next request's Referer, a redirect's Location), so it is masked the same way.
+URL_HEADERS = frozenset({"referer", "location"})
+
+
+def mask_header_urls(headers) -> tuple[Any, list[str]]:
+    """Header pairs (``[[name, value], ...]``) with password query values masked in the URL-valued headers
+    (``URL_HEADERS``), as ``mask_url_fields`` does; plus the masked field names. Unchanged when there is none."""
+    if not headers:
+        return headers, []
+    out, masked = [], []
+    for pair in headers:
+        if len(pair) == 2 and str(pair[0]).lower() in URL_HEADERS and isinstance(pair[1], str):
+            value, names = mask_url_fields(pair[1])
+            if names:
+                masked += names
+                pair = [pair[0], value]
+        out.append(pair)
+    return (out, sorted(set(masked))) if masked else (headers, [])
+
+
+def search_headers(value: Any) -> Optional[str]:
+    """Stored request / response headers (JSON text) as the text an agent may search: ``mask_header_urls``
+    applied, so a History search never matches a value the agent is shown masked."""
+    if value is None:
+        return None
+    try:
+        headers = json.loads(value)
+    except (TypeError, ValueError):
+        return value
+    out, masked = mask_header_urls(headers if isinstance(headers, list) else None)
+    return json.dumps(out, ensure_ascii=False) if masked else value
+
+
 def search_text(value: Any) -> Optional[str]:
     """A stored request body / client message (bytes or text) as the text an agent may search:
     ``mask_passwords`` applied, so a search never matches a value the agent is shown masked.
@@ -249,15 +283,21 @@ def search_text(value: Any) -> Optional[str]:
 
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
-    body and the URL query masked, their field names in ``masked_fields``. The stored flow is not
-    changed (a copy is returned)."""
+    body, the URL query and the URL-valued headers (Referer, Location) masked, their field names in
+    ``masked_fields``. The stored flow is not changed (a copy is returned)."""
     flow = mask_flow_url(flow)
     body = flow.get("req_body") or {}
     text, masked = mask_passwords(body.get("text"))
-    if not masked:
+    req_headers, req_names = mask_header_urls(flow.get("req_headers"))
+    resp_headers, resp_names = mask_header_urls(flow.get("resp_headers"))
+    if not (masked or req_names or resp_names):
         return flow
-    return {**flow, "req_body": {**body, "text": text},
-            "masked_fields": sorted(set(masked) | set(flow.get("masked_fields") or ()))}
+    flow = {**flow, "req_headers": req_headers, "resp_headers": resp_headers,
+            "masked_fields": sorted(set(masked) | set(req_names) | set(resp_names)
+                                    | set(flow.get("masked_fields") or ()))}
+    if masked:
+        flow["req_body"] = {**body, "text": text}
+    return flow
 
 
 def mask_flow_url(flow: dict) -> dict:

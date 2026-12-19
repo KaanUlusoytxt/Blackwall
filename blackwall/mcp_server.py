@@ -455,6 +455,7 @@ from blackwall.agentpolicy import MASK, PASSWORD_FIELDS  # noqa: E402,F401  (re-
 from blackwall.agentpolicy import is_password_field as _is_password_field  # noqa: E402,F401
 from blackwall.agentpolicy import mask_passwords as _mask_passwords  # noqa: E402
 from blackwall.agentpolicy import mask_url_fields as _mask_url_fields  # noqa: E402
+from blackwall.agentpolicy import mask_header_urls as _mask_header_urls  # noqa: E402
 
 
 def _parse_target(target: str) -> tuple[str, str, int]:
@@ -651,8 +652,9 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     (clipped to max_body_chars). A failed flow carries "error" instead of the response parts.
     Example: parts=["request_body"] to read just a JSON request body without the headers.
 
-    Password values in the request body and in the URL query (fields such as password, passwd, pwd,
-    pass, current_password, new_password, password_confirmation, passphrase) are shown as "«masked»"
+    Password values in the request body, the URL query and the query of a Referer / Location header
+    (fields such as password, passwd, pwd, pass, current_password, new_password,
+    password_confirmation, passphrase) are shown as "«masked»"
     and listed in "masked_fields"; History keeps the real value (the user's record, and
     Repeater replays it). Response bodies, cookies and tokens are never masked.
 
@@ -692,14 +694,19 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     masked: list[str] = []
     if req_text:
         req_text, masked = _mask_passwords(req_text)
+    body_masked = masked
     # password values in the URL query too (same field names; History keeps them)
     f["url"], url_masked = _mask_url_fields(f.get("url"))
     f["path"], path_masked = _mask_url_fields(f.get("path"))
     url_masked = sorted(set(url_masked) | set(path_masked))
-    masked = sorted(set(masked) | set(url_masked) | set(f.get("masked_fields") or ()))   # the engine masks too
+    # and in the headers whose value is a URL (Referer, Location): the same password as in the URL
+    f["req_headers"], req_hdr_masked = _mask_header_urls(f.get("req_headers"))
+    f["resp_headers"], resp_hdr_masked = _mask_header_urls(f.get("resp_headers"))
+    masked = sorted(set(masked) | set(url_masked) | set(req_hdr_masked) | set(resp_hdr_masked)
+                    | set(f.get("masked_fields") or ()))   # the engine masks too
     decoding = {k: v for k, v in (("request_body", req_dec), ("response_body", resp_dec)) if v}
-    req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers", []))
-    resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers", []))
+    req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers") or [])
+    resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers") or [])
     if parts is not None:
         out: dict[str, Any] = {"id": f["id"], "url": f["url"], "method": f["method"], "status": f.get("status_code")}
         if f.get("error"):
@@ -709,7 +716,11 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         for p in FLOW_PARTS:
             if p in parts and not (p.startswith("response_") and f.get("error")):
                 out[p] = values[p]
-        shown_masked = masked if "request_body" in parts else url_masked    # (the url is always shown)
+        # the fields masked in what is shown: the url always, the body and the headers when asked for
+        shown_masked = set(url_masked) | set(body_masked if "request_body" in parts else ())
+        shown_masked |= set(req_hdr_masked if "request_headers" in parts else ())
+        shown_masked |= set(resp_hdr_masked if "response_headers" in parts else ())
+        shown_masked = sorted(shown_masked)
         if shown_masked:
             out["masked_fields"] = shown_masked
         shown = {k: v for k, v in decoding.items() if k in out}

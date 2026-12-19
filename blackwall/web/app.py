@@ -546,7 +546,8 @@ def api_flows(
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
             host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
-            mask_url=agentpolicy.mask_url if agent else None)
+            mask_url=agentpolicy.mask_url if agent else None,
+            mask_headers=agentpolicy.search_headers if agent else None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
@@ -608,7 +609,8 @@ def api_flow(flow_id: int):
     hidden = _oast_hidden_for_caller()
     if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
         raise HTTPException(404, "Akış bulunamadı")
-    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (body, URL query; History keeps it)
+    if netguard.agent_ctx.get():       # an agent never reads a password the user typed (body, URL query, Referer /
+        # Location; History keeps it)
         flow = agentpolicy.mask_flow(flow)
     return flow
 
