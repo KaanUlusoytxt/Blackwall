@@ -128,3 +128,33 @@ def test_websocket_messages_are_not_shown_twice():
     assert "if (m.id <= ws.lastId) continue;" in body
     # an answer for another connection or from before a reset is dropped
     assert body.count("flowId !== ws.flowId") >= 1 and body.count("gen !== ws.gen") >= 1
+
+
+def test_ui_survives_failed_answers_and_frees_job_buttons():
+    app = _app()
+    dec = _fn(app, "async function runDecoder() {", "\n}\n")
+    assert "Array.isArray(data.steps)" in dec and dec.index("Array.isArray(data.steps)") < dec.index("renderPipeline(")
+    inj = _fn(app, '$("#ws-send").onclick', "\n};\n")
+    assert "await res.json();" not in inj and "await r.json();" not in inj
+    intr = _fn(app, "async function pollIntruder() {", "\n}\n")
+    gone = intr[intr.index("if (!data) {"):]
+    assert '$("#intr-start").disabled = false' in gone.split("return;")[0]
+    tl = _fn(app, "async function tlPollJob(kind, id, render) {", "\n}\n")
+    assert "if (!ok) return;" not in tl and '-start").disabled = false' in tl
+    for p in ("#pm", "#dsc", "#az"):         # every tool the poller serves has these controls
+        for s in ("-start", "-cancel", "-state"):
+            assert f'id="{p[1:]}{s}"' in _html(), p + s
+
+
+def test_language_switch_keeps_an_unsaved_intercept_edit():
+    body = _fn(_app(), "window.onLangChange = () => {", "\n};\n")
+    assert "icSelect(" not in body and "icRenderHead()" in body
+
+
+def test_history_says_when_it_shows_only_the_newest_rows():
+    app = _app()
+    assert "const HIST_LIMIT = 300;" in app
+    assert '$("#flows-cap").hidden = (data.flows || []).length < HIST_LIMIT' in _fn(app, "async function loadFlows() {", "\n}\n")
+    assert 'id="flows-cap"' in _html() and 'data-i18n="hist.cap"' in _html()
+    js = (STATIC / "i18n.js").read_text(encoding="utf-8")
+    assert js.count('"hist.cap":') == 2 and js.count('"js.jobGone":') == 2

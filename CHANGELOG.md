@@ -43,6 +43,9 @@ Short notes per release; the full text of each is on the
 - Fixed: `POST /api/agent/policy` with a `budget` or `approval` that is not an object (e.g. `{"budget": "x"}`) answered 500; it is now a 400 and nothing is saved.
 - Fixed: UI — WebSocket messages could be listed twice when two polls overlapped, and an answer for a connection no longer selected could land in the list. Messages already shown are skipped and a late answer for another connection (or from before the list was cleared) is dropped.
 - Fixed: English UI — about fifteen engine error messages still came back in Turkish (empty scope text, unknown check, active / DOM scan needs a scope, no URL to scan, `check_url`, `repeat`, `stop_on`, invalid regex, invalid header name, ...). They are translated now, and a test checks that every Turkish error the routes raise has an English text.
+- Fixed: UI — switching the language threw away an edit in the Intercept editor that was not forwarded yet (only the header line is redrawn now).
+- Fixed: UI — Intruder and the Tools jobs (Param Miner, DOM scanner, authorization test) kept their Start button locked for good when the job could no longer be read (404 or engine down); the buttons are freed and the reason shown. The Decoder and the WebSocket send no longer throw on an error answer that is not the expected JSON.
+- Fixed: UI — History lists only the newest 300 requests; it now says so under the list when the limit is reached.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.

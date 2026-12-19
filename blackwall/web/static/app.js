@@ -25,13 +25,15 @@ let selectedId = null;
 let current = null; // detail of the selected flow
 
 // ---- History ----------------------------------------------------------
+const HIST_LIMIT = 300;
 async function loadFlows() {
   const q = $("#search").value.trim();
-  const url = "/api/flows?limit=300" + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
+  const url = `/api/flows?limit=${HIST_LIMIT}` + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
   const res = await fetch(url);
   if (!res.ok) return;
   const data = await res.json();
   renderFlows(data.flows || []);
+  $("#flows-cap").hidden = (data.flows || []).length < HIST_LIMIT;   // older rows exist but are not listed
 }
 
 function fmtTime(ts) {
@@ -564,8 +566,13 @@ async function runDecoder() {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ input: $("#dec-input").value, ops: decPipeline }),
-  });
-  const data = await res.json();
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (!res || !res.ok || !Array.isArray(data.steps)) {
+    $("#dec-result").textContent = t("js.errPrefix") + (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+                                                                   : res ? "HTTP " + res.status : t("js.errorWord"));
+    return;
+  }
   renderPipeline(data.steps);
   const last = data.steps[data.steps.length - 1];
   $("#dec-result").textContent =
@@ -1235,9 +1242,15 @@ async function intruderStart() {
 
 async function pollIntruder() {
   if (!intr.jobId) return;
-  const res = await fetch("/api/intruder/status/" + intr.jobId);
-  if (!res.ok) return;
-  const data = await res.json();
+  const res = await fetch("/api/intruder/status/" + intr.jobId).catch(() => null);
+  const data = res && res.ok ? await res.json().catch(() => null) : null;
+  if (!data) {      // the job cannot be read any more: free the buttons instead of leaving them locked
+    const d = res ? await res.json().catch(() => ({})) : {};
+    $("#intr-progress").textContent = "⚠ " + (d.detail || t("js.jobGone"));
+    $("#intr-start").disabled = false;
+    $("#intr-cancel").disabled = true;
+    return;
+  }
   intr.results = data.results;
   ensureGrepUI(data.grep_terms || []);
   ensureExtractUI(data.extract || []);
@@ -2033,15 +2046,15 @@ $("#ws-send").onclick = async () => {
   const res = await fetch("/api/ws/inject", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) { $("#ws-inject-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (!res || !res.ok) { $("#ws-inject-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
   // enjeksiyon durumunu yokla
   const id = data.inject_id;
   let tries = 0;
   const check = async () => {
-    const r = await fetch("/api/ws/inject/" + id);
-    const s = await r.json();
+    const r = await fetch("/api/ws/inject/" + id).catch(() => null);
+    const s = r && r.ok ? await r.json().catch(() => ({ status: "error" })) : { status: "error", error: r ? "HTTP " + r.status : "" };
     if (s.status === "pending" && tries++ < 15) { setTimeout(check, 300); return; }
     const map = {
       done: t("js.wsSent"),
@@ -2094,7 +2107,7 @@ window.onLangChange = () => {
   if (lastRawData) renderRawResult(lastRawData);
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   icRenderToggles();
-  if (ic.selId != null) icSelect(ic.selId); else icRenderList();
+  icRenderHead(); icRenderList();      // not icSelect: it would reset an edit not yet forwarded
   if (typeof issLoad === "function") issLoad();
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) {
@@ -2196,14 +2209,20 @@ function icSelect(id) {
   if (!it) {
     ed.value = "";
     ic.original = "";
-    $("#ic-head").textContent = t("ic.headEmpty");
   } else {
     // textarea normalises CRLF to LF; keep the normalised form as the baseline.
     ed.value = it.text.replace(/\r\n/g, "\n");
     ic.original = ed.value;
-    $("#ic-head").textContent = `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`;
   }
+  icRenderHead();
   icRenderList();
+}
+// The header line only (the language switch redraws this, never the editor and its unsaved edit).
+function icRenderHead() {
+  const it = icSelected();
+  $("#ic-head").textContent = it
+    ? `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`
+    : t("ic.headEmpty");
 }
 
 async function icRefresh() {
@@ -3211,10 +3230,20 @@ const tl = { pmJob: null, azJob: null, poll: {} };
 
 function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
 
+// Start / cancel / status of each tool job: freed when the job cannot be read any more (404 after
+// the engine forgot it, engine down) instead of staying locked for good.
+const TL_CTRL = { pm: "#pm", ds: "#dsc", az: "#az" };
 async function tlPollJob(kind, id, render) {
   clearTimeout(tl.poll[kind]);
-  const { ok, data } = await ssJson("/api/tools/job/" + id);
-  if (!ok) return;
+  const { ok, data } = await ssJson("/api/tools/job/" + id).catch(() => ({ ok: false, data: {} }));
+  if (!ok) {
+    const p = TL_CTRL[kind];
+    if (p) {
+      $(p + "-start").disabled = false; $(p + "-cancel").disabled = true;
+      $(p + "-state").textContent = "⚠ " + (data.detail || t("js.jobGone"));
+    }
+    return;
+  }
   render(data);
   if (data.state === "running") tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), 800);
 }
