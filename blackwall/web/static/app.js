@@ -3160,17 +3160,17 @@ $("#pm-start").onclick = async () => {
 $("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
 
 // DOM scanner
-$("#ds-start").onclick = async () => {
+$("#dsc-start").onclick = async () => {
   let urls = $("#ds-urls").value.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!urls.length && current && current.url) urls = [current.url];
-  if (!urls.length) { $("#ds-state").textContent = t("js.selectFlowFirst"); return; }
+  if (!urls.length) { $("#dsc-state").textContent = t("js.selectFlowFirst"); return; }
   const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value);
   const { ok, data } = await ssJson("/api/tools/domscan", "POST", { urls, checks });
-  if (!ok) { $("#ds-state").textContent = "⚠ " + (data.detail || ""); return; }
+  if (!ok) { $("#dsc-state").textContent = "⚠ " + (data.detail || ""); return; }
   tl.dsJob = data.job_id;
-  $("#ds-start").disabled = true; $("#ds-cancel").disabled = false; $("#ds-detail").hidden = true;
+  $("#dsc-start").disabled = true; $("#dsc-cancel").disabled = false; $("#ds-detail").hidden = true;
   tlPollJob("ds", data.job_id, (j) => {
-    $("#ds-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
+    $("#dsc-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
       (j.current ? " · " + j.current : "") + (j.error ? " · ⚠ " + j.error : "");
     const tb = $("#ds-found");
     tb.innerHTML = "";
@@ -3182,10 +3182,10 @@ $("#ds-start").onclick = async () => {
       tb.appendChild(tr);
     }
     if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
-    if (j.state !== "running") { $("#ds-start").disabled = false; $("#ds-cancel").disabled = true; issLoad(); }
+    if (j.state !== "running") { $("#dsc-start").disabled = false; $("#dsc-cancel").disabled = true; issLoad(); }
   });
 };
-$("#ds-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
+$("#dsc-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
 
 // Authorization tester
 function azCell(x) {
@@ -3779,12 +3779,12 @@ $("#cj-gen").onclick = async () => {
 
 async function exSend(action) {
   const server = $("#ex-server").value.trim();
-  if (!server) { $("#ex-state").textContent = t("ex.needServer"); return; }
-  $("#ex-state").textContent = "…";
+  if (!server) { $("#exs-state").textContent = t("ex.needServer"); return; }
+  $("#exs-state").textContent = "…";
   const { ok, data } = await ssJson("/api/poc/exploit-server", "POST", {
     server, html: $("#ex-html").value, head: $("#ex-head").value, path: $("#ex-path").value.trim() || "/exploit", action });
-  if (!ok) { $("#ex-state").textContent = "⚠ " + (data.detail || ""); return null; }
-  $("#ex-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
+  if (!ok) { $("#exs-state").textContent = "⚠ " + (data.detail || ""); return null; }
+  $("#exs-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
   const logBox = $("#ex-log");
   logBox.hidden = action !== "ACCESS_LOG";
   if (action === "ACCESS_LOG") logBox.textContent = data.log_text || t("ex.logEmpty");
@@ -3798,7 +3798,7 @@ $("#ex-view").onclick = async () => {
 };
 $("#ex-deliver").onclick = () => exSend("DELIVER_TO_VICTIM");   // the POST carries the page; the server hop is followed in one call
 $("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
-$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#ex-state").textContent = t("ex.copied"); };
+$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#exs-state").textContent = t("ex.copied"); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------
 const h1 = { id: null };
