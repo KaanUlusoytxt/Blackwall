@@ -51,9 +51,10 @@ def _no_values(text: str) -> None:
 def test_bot_check_cookie_names():
     for n in ("cf_clearance", "__CF_BM", "_cfuvid", "cf_chl_rc_m", "__cflb", "datadome", "_px", "_px2", "_px3", "_pxhd",
               "_pxvid", "_abck", "ak_bmsc", "bm_sv", "bm_sz", "bm_mi", "incap_ses_123_45", "visid_incap_9", "nlbi_9",
-              "reese84", "__ddg1_", "__ddgid_"):
+              "reese84", "__ddg1_", "__ddgid_", "aws-waf-token", "bm_s", "bm_so", "bm_lso", "sbsd", "pxcts",
+              "KP_UIDz", "KP_UIDz-ssn"):
         assert agentbrowser.is_bot_check_cookie(n), n
-    for n in ("sid", "session", "cf", "px", "abck", "theme", "__Host-sid"):
+    for n in ("sid", "session", "cf", "px", "abck", "theme", "__Host-sid", "bm", "kp_uid", "aws-waf"):
         assert not agentbrowser.is_bot_check_cookie(n), n
 
 
