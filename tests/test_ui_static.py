@@ -115,3 +115,9 @@ def test_agent_findings_proof_is_shortened_and_the_table_wraps():
     css = (STATIC / "style.css").read_text(encoding="utf-8")
     assert ".ag-find-table th { white-space: normal; }" in css
     assert ".ag-find-table td.ag-proof {" in css
+
+
+def test_comparer_button_is_disabled_while_running_and_says_when_it_fell_back():
+    body = _fn(_app(), "async function cmpRun() {", "\n}\n")
+    assert body.index("btn.disabled = true") < body.index('ssJson("/api/compare"') < body.index("btn.disabled = false")
+    assert "data.fallback_from" in body and 't("cmp.fellBack"' in body

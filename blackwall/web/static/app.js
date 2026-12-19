@@ -2627,15 +2627,20 @@ function cmpRender(target, segs) {
   }
 }
 async function cmpRun() {
+  const btn = $("#cmp-run");
+  btn.disabled = true;
+  $("#cmp-state").textContent = "…";
   const { ok, data } = await ssJson("/api/compare", "POST", {
     a: $("#cmp-a").value, b: $("#cmp-b").value, mode: $("#cmp-mode").value,
-  });
+  }).catch(() => ({ ok: false, data: {} }));
+  btn.disabled = false;
   if (!ok) { $("#cmp-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
   cmpRender("#cmp-out-a", data.a);
   cmpRender("#cmp-out-b", data.b);
   $("#cmp-result").hidden = false;
-  $("#cmp-state").textContent = data.identical ? t("cmp.identical")
-    : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) });
+  $("#cmp-state").textContent = (data.identical ? t("cmp.identical")
+    : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) })) +
+    (data.fallback_from ? " · " + t("cmp.fellBack", { mode: t("cmp." + data.fallback_from), n: data.fallback_limit }) : "");
 }
 $("#cmp-run").onclick = cmpRun;
 $("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; };
