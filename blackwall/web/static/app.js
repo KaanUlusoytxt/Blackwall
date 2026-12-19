@@ -138,15 +138,35 @@ const rep = { tabs: [], activeId: null, seq: 0 };
 
 // Tabs are kept in the DB, and so in .bwproj project files (like Burp);
 // saved shortly after any change.
+// The stored copy keeps at most this many characters of each tab's response / sent request
+// (the tab in memory keeps all of it); 16 tabs of large responses went over the engine's limit
+// and every later change was lost without a word.
+const REP_PERSIST_BODY_MAX = 256 * 1024;
+function repPersistCopy(tab) {
+  const c = { ...tab };
+  for (const k of ["resp", "sent"]) {
+    if (typeof c[k] === "string" && c[k].length > REP_PERSIST_BODY_MAX)
+      c[k] = c[k].slice(0, REP_PERSIST_BODY_MAX) + "\n" + t("js.repTruncated", { n: c[k].length });
+  }
+  return c;
+}
 const repPersist = debounce(async () => {
   repSaveActive();
+  let msg = "";
   try {
-    await fetch("/api/repeater/tabs", {
+    const res = await fetch("/api/repeater/tabs", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tabs: rep.tabs, active_id: rep.activeId, seq: rep.seq }),
+      body: JSON.stringify({ tabs: rep.tabs.map(repPersistCopy), active_id: rep.activeId, seq: rep.seq }),
     });
-  } catch {}
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      msg = "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    }
+  } catch (e) {
+    msg = "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : "");
+  }
+  $("#rep-save-state").textContent = msg;
 }, 500);
 
 async function repLoadTabs() {

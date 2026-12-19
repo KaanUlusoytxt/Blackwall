@@ -27,3 +27,25 @@ def test_dom_scanner_and_content_discovery_have_their_own_handlers():
     assert app.count('$("#ds-start").onclick') == 1
     assert app.count('$("#dsc-start").onclick') == 1
     assert "/api/target/discover" in app[app.index('$("#ds-start").onclick'):][:600]
+
+
+def _fn(src: str, start: str, end: str) -> str:
+    i = src.index(start)
+    return src[i:src.index(end, i)]
+
+
+def test_repeater_tabs_persist_is_bounded_and_reports_failure():
+    # 16 MB of tab JSON is refused with 413; the UI swallowed it, so every later change was lost.
+    app = _app()
+    body = _fn(app, "const repPersist = debounce(", "}, 500);")
+    assert "catch {}" not in body
+    assert "res.ok" in body and "#rep-save-state" in body
+    assert "rep.tabs.map(repPersistCopy)" in body
+    assert "const REP_PERSIST_BODY_MAX = 256 * 1024;" in app
+    assert 'id="rep-save-state"' in _html()
+
+
+def test_repeater_tabs_of_shortened_bodies_fit_the_engine_limit():
+    from blackwall.web import app as web
+    # 16 tabs whose response and sent copy are each at the stored maximum (plus the marker)
+    assert 16 * 2 * (256 * 1024 + 80) < web.REPEATER_TABS_MAX

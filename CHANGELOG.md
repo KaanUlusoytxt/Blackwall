@@ -31,6 +31,7 @@ Short notes per release; the full text of each is on the
 - Fixed: the XBOW run records a test that publishes one of the engine's own ports as an infrastructure error and goes on, instead of aborting the whole run.
 - Docs: XBOW held-out result of 2026-12-19 (32 of 42 tests that ran, `claude-opus-5-5`) in the README and `docs/benchmarks/xbow-heldout-2026-12-19.md`.
 - Fixed: UI — the Target tab's content discovery "Start" button started nothing and the Tools tab's DOM scanner "Scan" button was dead: both tools used the ids `ds-start` / `ds-cancel` / `ds-state`, so one handler overwrote the other. The Exploit server status line also wrote into the Project tab's (`ex-state`). The Tools-side ids are renamed and a test keeps every id in `index.html` unique.
+- Fixed: UI — Repeater tabs stopped being saved without a word once their JSON passed the engine's 16 MB limit (413). The stored copy now keeps at most 256 KB of each tab's response and sent request (marked as shortened; the open tab keeps all of it), and a failed save shows a warning under the Repeater toolbar.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.
