@@ -469,8 +469,9 @@ def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, s
                                  f"into the browser: {', '.join(insecure)} need https (__Secure- / __Host- cookies "
                                  f"must be Secure)" + (f", and the bot-check cookies ({', '.join(skipped)}) are never "
                                                        f"handed over" if skipped else "")
-                                 + "; open the https url, or use send_request(session_from_flow_id=...), which sends "
-                                   "the flow's session headers as they are")
+                                 + "; hand over a flow of the site's https origin to its https url, or use "
+                                   "send_request(session_from_flow_id=...), which sends the flow's session headers as "
+                                   "they are")
     return origin, cookies, skipped, insecure
 
 

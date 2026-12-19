@@ -206,7 +206,8 @@ def handoff_cookies(cookie_headers: list[str]) -> tuple[list[tuple[str, str]], l
 # __Host- also needs Path=/ and no Domain, which every handed-over cookie has (set_cookies).
 SECURE_PREFIXES = ("__secure-", "__host-")
 SECURE_PREFIX_REASON = ("a __Secure- / __Host- cookie must be Secure, which a browser accepts only from https; this "
-                        "hand-over is to an http url, so it was left out (open the https url to hand it over too)")
+                        "hand-over is to an http url, so it was left out (only a hand-over to an https url, from a flow "
+                        "on that https origin, carries it)")
 _COOKIE_CTL = re.compile(r"[\x00-\x1f\x7f;]")
 MAX_COOKIE = 4096          # Chrome's limit for name + value (bytes)
 

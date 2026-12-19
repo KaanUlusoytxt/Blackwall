@@ -2034,7 +2034,8 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
     host, not the port, so the window also sends them to other ports of that host (and, for an http
     `url`, over https too; an https `url` sets them Secure); the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
     A browser takes __Secure- / __Host- cookies only as Secure: an http `url` leaves them out and lists
-    them in `cookies_skipped_secure_prefix` (the rest is set); open the https url to hand them over too.
+    them in `cookies_skipped_secure_prefix` (the rest is set); only an https `url` with a flow of that
+    https origin carries them.
     To find the human's login flow: your own window's flows have source "agent-proxy", the human's
     browser traffic "proxy" (get_history(host=..., source="proxy")).
     Bot-check cookies (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are never handed over, here or
