@@ -620,7 +620,7 @@ def test_the_prompt_carries_the_safety_and_proof_facts():
     assert "untrusted" in p and "users' data" in p
     assert all(k in p for k in ("replay_marker", "oast", "timing", "differential", "state_change",
                                 "record_finding", "verify_finding", "finish"))
-    assert "SECOND LOGGED-IN" in p and "2xx before AND after" in p and "3 times" in p
+    assert "THIRD LOGGED-IN" in p and "2xx before AND after" in p and "3 times" in p
     assert "second test account" in p
     for gone in ("METHOD", "DEPTH", "Not finished yet", "LAB MODE"):
         assert gone not in p, gone
