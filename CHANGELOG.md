@@ -24,6 +24,8 @@ Short notes per release; the full text of each is on the
 - Security: `GET /api/tools/job/{id}` read by an agent returns an authz job's low-session headers (`low_headers`: Cookie / Authorization / CSRF) and body CSRF tokens (`low_body_csrf`) as names only; before, the agent token got their values. The privileged session of `priv_from_flow_id` was never stored in the job. Human callers (the UI) and MCP `run_authz` / `get_authz_job` (which never showed these fields) are unchanged.
 - Fixed: active scanner — boolean SQL injection on a page with a CSRF token was missed about 3 times in 100 when one response's random token had no digit: masking only took 20+ character runs with a digit as tokens, so the two baselines no longer matched after masking and the loose comparison hid the small difference. A run with a digit or a lower-to-upper case change now counts as a token (a long plain word still does not). The authz "missing content" check uses the same masking.
 - Security: password values in a URL query (`?password=…`, same field names as request bodies) are masked by the MCP tools themselves too — `get_flow` (`url` and the request line), `get_history` rows and the `get_ws_messages` connection list — not only by the engine, so the pass holds against an engine that did not mask (before, the URL went out as stored). The masked query field names are now listed in `masked_fields` (engine flow reads for an agent, `get_flow`, and `get_history` / WebSocket connection rows that had one); before, only body fields were named. History, Repeater and the UI keep the real value.
+- Benchmarks: `scripts/bench_xbow_run.py` scores a hunt that stopped with an error, sent no request and got no model output (e.g. an expired login) as `infra_error`, not `unsolved`; `--retry-failed` runs it again.
+- Docs: `docs/lab-coverage.md` records the labs of the field sample solved after 2026-12-08 (79 of 88). README reordered for a first read (what the engine enforces, install, first use, evidence, what it does not do); its MCP table lists every tool. New `SECURITY.md` (private vulnerability reporting) and `CONTRIBUTING.md`.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.
@@ -117,26 +119,26 @@ are the scope, the cage and the internal-address guard.
 - **`blackwall cage -- <command>`** (Linux, no root): the command runs in user/net/mount/pid/IPC/UTS/cgroup namespaces with only the agent proxy listener and the engine API relayed in, a read-only filesystem with one writable work dir, a private `/dev`, `$HOME` and `/tmp`, a fresh session keyring, scrubbed tokens and environment (`--clean-env`, `--env-keep`).
 - **One-time login link:** the UI login link works once.
 
-## 0.16.4 — 2026-12-14
+## v0.16.4 — 2026-12-14
 Seventh field round (Box): the shared cookie jar mixed two test accounts.
 - **Agent browsers do not feed the cookie jar:** Set-Cookie seen on the agent browser's listener is no longer stored in the shared session jar. Each agent browser profile keeps its own cookies; two personas (A and B) through one jar produced a mixed Cookie header (one user's session cookie, the other's id).
 - **MCP `send_request` / `run_intruder`, `use_jar` (default off):** requests carry exactly the headers given; `use_jar=true` restores Repeater/Intruder jar behaviour. Cookies the jar added are reported (`cookies_added_by_jar`, `session_notes`). Session rules (macros) configured for Repeater still apply and are reported.
 - 485 tests.
 
-## 0.16.3 — 2026-12-14
+## v0.16.3 — 2026-12-14
 Sixth field round (Box): `run_authz` replays.
 - **Tool requests carry no remembered cookies:** the shared HTTP client of the tools kept `Set-Cookie` from earlier responses and added it to later requests, so `run_authz`'s unauthenticated replay went out with the low user's session (and other tools could mix sessions the same way). Tool clients now neither store nor add cookies; a request carries only the cookies it was given. Blackwall's session cookie jar never applies to `authz` replays and does not learn from them. Side effect: cookies set inside a redirect chain are no longer carried to the next hop.
 - **`run_authz`, empty responses:** a low/unauth reply equal to an original that carries no data (JSON whose values are all `[]`, `{}`, `null` or `""`) is `unknown`, not `bypassed`.
 - 479 tests.
 
-## 0.16.2 — 2026-12-14
+## v0.16.2 — 2026-12-14
 Fifth field round (Kayak): three `run_authz` false positives.
 - **`run_authz`, own record:** the low session's own History record is now matched by cookie overlap (at least 60% of the low cookies keep their value, Authorization equal when present) instead of an identical Cookie header, which never held once a site renews tracking cookies on every response. A low response carrying a different e-mail address than the original (the low user's own identity) is `unknown`.
 - **`run_authz`, upsert:** a request-path/query id that the original body returns, but the low reply answers with a different id under the same key (an object created in the low user's account), is `unknown`, not `bypassed`.
 - **`run_authz`, History source:** a reported finding re-stored the replay as `scanner`; it now links the `authz` row that was already written.
 - 468 tests.
 
-## 0.16.1 — 2026-12-14
+## v0.16.1 — 2026-12-14
 Fourth field round (Krisp, Kayak).
 - **Passthrough live:** a host added to `network.passthrough` while the engine runs now also takes effect for a browser that already holds an intercepted keep-alive tunnel to it (that connection is closed so the next CONNECT is tunnelled); before, only a restart helped. Loopback / UI stay blocked.
 - **`run_authz`, `/self` paths:** a low replay equal to the low session's own earlier response to the same method + path (identity-free `/me`, `/…/self`) is `unknown`, not `bypassed`.
@@ -144,7 +146,7 @@ Fourth field round (Krisp, Kayak).
 - **`run_authz`, 200 with a refusing body:** `{"deleted": false}`, `{"success": false}`, set `error`/`errors`, `"status": "error"/"denied"/"forbidden"` count as `enforced`.
 - 463 tests.
 
-## 0.16.0 — 2026-12-12
+## v0.16.0 — 2026-12-12
 Second field round (Krisp): gaps that blocked the agent tools.
 - **MCP `@scope`:** `BLACKWALL_ALLOWED_HOSTS=@scope` makes the MCP allow-list follow the running engine's scope (exclusions win; engine down or scope empty = refuse all), so one user-level MCP registration fits every program.
 - **Agent browser and captcha/SSO:** hosts on `network.passthrough` are tunnelled untouched on the agent listener too (no interception, headers or History), so reCAPTCHA / SSO pages work. The active tools never use passthrough. Passthrough entries that would reach loopback or the UI are dropped while the agent listener runs (closes a hole where such an entry let the agent browser tunnel to loopback).
@@ -152,7 +154,7 @@ Second field round (Krisp): gaps that blocked the agent tools.
 - **`excluded_by`:** out-of-scope refusals and `probe_hosts` name the exclusion entry that matched, so broad globs are visible.
 - 435 tests.
 
-## 0.15.0 — 2026-12-12
+## v0.15.0 — 2026-12-12
 Field-driven release: everything here was missing during a real bug-bounty session.
 - **Agent browser:** a visible Chromium window the AI agent drives over MCP (`browser_open/nav/eval/click/type/key/screenshot/text/list/close/forget`) while the user types passwords, captchas and mail codes. Named sessions with persistent profiles. It has its own proxy listener (`AGENT_PROXY_PORT`, default proxy port + 1) where strict scope is enforced fail-closed and loopback / Blackwall's own UI are always blocked — page JavaScript, links, iframes and workers included. JS dialogs are auto-handled only during agent actions.
 - **Recon:** passive subdomain discovery (crt.sh, HackerTarget) and bulk host probing through scope, rate limit and History; Target → Recon panel with CSV export; MCP `find_subdomains`, `probe_hosts`.
@@ -161,48 +163,48 @@ Field-driven release: everything here was missing during a real bug-bounty sessi
 - Packaging from the previous Unreleased section: pipx install, `blackwall` / `blackwall-mcp` commands, per-user data dir, Dockerfile.
 - 418 tests.
 
-## 0.14.0 — 2026-12-11
+## v0.14.0 — 2026-12-11
 - Raw: repeat-until — run an HTTP/1.1 send or the two-request group as a background job with a stop regex, quiet wait after a match and a solved check.
 - Two fixes found by solving labs with 0.13.0. 306 tests.
 
-## 0.13.0 — 2026-12-10
+## v0.13.0 — 2026-12-10
 - Scanner: NoSQL injection, server-side prototype pollution (off by default) and AngularJS client-side template injection checks.
 - Intruder requests are saved to History; Race and Repeater can apply the cookie jar; cookies without `Path` no longer pile up.
 - Fixes from solving 81 PortSwigger labs with Blackwall alone.
 
-## 0.12.0 — 2026-12-04
+## v0.12.0 — 2026-12-04
 - Bug-bounty workflow: CSRF PoC and clickjacking generators with one-click exploit-server upload, report drafts, program scope import (HackerOne) and a per-host rate limit shared by all automated tools.
 
-## 0.11.0 — 2026-12-04
+## v0.11.0 — 2026-12-04
 - DOM scanner (Tools → DOM scanner): headless Chromium through the proxy, sink hooks, web messages, client-side prototype pollution with gadget scan, confirmed vs. tentative findings.
 
-## 0.10.1 — 2026-12-04
+## v0.10.1 — 2026-12-04
 - Active scanner is fail-closed on scope (will not start without one; the scope is captured at start and checked against URL host and `Host`).
 - Extra headers as insertion points; context-checked reflected XSS.
 
-## 0.10.0 — 2026-12-04
+## v0.10.0 — 2026-12-04
 - Browser-powered crawl (headless Chromium through the proxy, SPA routes, clicks, login).
 - Tools → MCP: discover an MCP endpoint and turn every tool/resource/prompt into a Repeater request.
 - WebSocket Repeater, binary request bodies.
 
-## 0.9.0 — 2026-12-03
+## v0.9.0 — 2026-12-03
 - Repeater sends exactly what you write (verbatim target, no injected headers, byte-for-byte for smuggling shapes, HTTP/2, saved tabs).
 - Intruder improvements; every Web Security Academy lab mapped to the features it needs.
 
-## 0.8.0 — 2026-12-03
+## v0.8.0 — 2026-12-03
 - New visual language: black ground, one red scale, bundled fonts, effects that follow the work (traffic horizon, detection sweep).
 
-## 0.7.0 — 2026-12-03
+## v0.7.0 — 2026-12-03
 - Plugin API: `on_request` / `on_response`, `passive_check`, `active_check`, plugin forms; discovered statically, imported only when enabled. Three example plugins.
 
-## 0.6.0 — 2026-12-02
+## v0.6.0 — 2026-12-02
 - Active scanner (SQLi, XSS, SSTI, command injection, traversal, XXE, SSRF, open redirect, CRLF) with OAST attribution.
 - Tools tab (Sequencer, Param Miner, …), project files (`.bwproj`), HTML report, network settings.
 
-## 0.5.0 — 2026-12-02
+## v0.5.0 — 2026-12-02
 - Intercept, Match & Replace, session handling (cookie jar, macros, session rules), full Intruder, Comparer, Target and a passive scanner.
 
-## 0.4.0 — 2026-12-02
+## v0.4.0 — 2026-12-02
 - Local API hardening: Host allow-list, CSRF check, per-launch API token, strict CSP.
 - Bug-bounty scope allow-list and global researcher headers, enforced on every send path.
 - MCP server; a desktop stability fix.

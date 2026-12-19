@@ -1,12 +1,12 @@
 # Blackwall MCP Server
 
-[`mcp_server.py`](mcp_server.py) exposes Blackwall's tools over the
+`blackwall-mcp` (installed) or [`mcp_server.py`](mcp_server.py) (source checkout) exposes Blackwall's tools over the
 [Model Context Protocol](https://modelcontextprotocol.io/) so that MCP clients
-such as **Claude Desktop** can drive Blackwall with tool calls.
+such as **Claude Code** and **Claude Desktop** can drive Blackwall with tool calls.
 
 The MCP server is a thin client: it talks to a **running** Blackwall instance's
 HTTP API (default `http://127.0.0.1:8000`). It does **not** modify or embed
-Blackwall — start Blackwall separately (`python app.py` or `./run.sh`).
+Blackwall — start Blackwall separately (`blackwall --headless`, `python app.py` or `./run.sh`).
 
 ```
 Claude Desktop ──(MCP/stdio)──▶ mcp_server.py ──(HTTP)──▶ Blackwall API (127.0.0.1:8000)
@@ -14,7 +14,8 @@ Claude Desktop ──(MCP/stdio)──▶ mcp_server.py ──(HTTP)──▶ Bl
 
 ## Install
 
-The MCP SDK ships in `requirements.txt`:
+The MCP SDK is a dependency of Blackwall itself: `pipx install` gives you the `blackwall-mcp` command, and in a
+source checkout it comes with the editable install:
 
 ```bash
 python3 -m venv .venv
@@ -23,13 +24,14 @@ python3 -m venv .venv
 
 ## Security — read this first
 
-`send_request` and `run_intruder` actually send traffic to a target. To prevent
-accidentally attacking the wrong host, they are gated by an allow-list:
+The tools that send traffic to a target — `send_request`, `run_intruder`, `run_authz`, `exploit_server`,
+`probe_hosts`, `crawl`, `discover_content`, `record_finding` (its URL), `browser_open` and `browser_nav` — are
+gated by an allow-list, to prevent accidentally attacking the wrong host:
 
 - Set **`BLACKWALL_ALLOWED_HOSTS`** to a comma/space-separated list of allowed
   target hosts. Wildcards like `*.web-security-academy.net` are supported.
-- If the variable is **empty or unset, both tools refuse every target** and tell
-  you to configure it.
+- If the variable is **empty or unset, these tools refuse every target** and tell
+  you to configure it; the other browser tools that act on a page (`browser_eval`, `browser_click`, ...) refuse too.
 - Special value **`@scope`** (exactly that, opt-in): follow the *running engine's*
   scope instead of a fixed list — handy when the server is registered globally
   (user level) and every program has a different scope. At each call Blackwall's
@@ -38,7 +40,8 @@ accidentally attacking the wrong host, they are gated by an allow-list:
   (`excluded_hosts` win). Engine unreachable, or scope off/empty: everything is
   refused.
 - The read-only / offline tools (`get_history`, `get_flow`, `get_probe_job`, `decode`,
-  `jwt_decode`, `jwt_sign`, `check_oast`) are not gated.
+  `jwt_decode`, `jwt_sign`, `check_oast`, ...) and `browser_list` / `browser_close` / `browser_forget` are
+  not gated. The engine's strict scope and the agent policy apply to everything an agent sends, gated or not.
 
 Example:
 
@@ -48,24 +51,18 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 
 ## Tools
 
-| Tool | What it does |
-|------|--------------|
-| `get_history` | List captured requests from the proxy history (filterable, e.g. by `source` / `exclude_sources`). |
-| `get_flow` | Full request + response of one history entry by id, or only the selected `parts`. Password values in the request body and the URL query are shown as `«masked»` (listed in `masked_fields`); History keeps them. A body that is not UTF-8 is decoded for the agent with its charset (else UTF-8 with U+FFFD; `body_decoding` names the encoding and whether it is lossy); multipart/form-data shows part headers and fields, file parts as size + first bytes; real binary content stays `[binary N bytes]`. |
-| `send_request` | Send one request (Repeater) and return the response. **Allow-listed.** `session_from_flow_id` reuses the Cookie / Authorization / CSRF headers of a History flow on the same origin (scheme + host + port; another origin is refused, a redirect to another origin goes without them); headers you give win, and only the borrowed header names are returned. With `follow_redirects`, the Cookie / Authorization / CSRF headers you give in `headers` also go only to hops on the first request's origin (a hop elsewhere goes without them, a later hop back gets them again; the withheld names are in `headers_dropped_on_redirect`, never the values); other headers go on every hop, and every hop is still allow-list checked. `body` is sent as given; a JSON object or array is sent as compact JSON. |
-| `probe_hosts` | One `GET /` per host (or per subdomain of a `domain`); status, server, title. **Allow-listed.** Hosts over `max_hosts` are not sent and reported (`not_probed_max_hosts`, `warning`); a failed subdomain lookup is reported as such, not as "no subdomains". |
-| `get_probe_job` | Result of a `probe_hosts` job that was still running when it returned. Sends nothing; call it instead of `probe_hosts` again (which would send every request a second time). |
-| `run_intruder` | Fuzz a `§...§`-marked request with payload sets (sniper/pitchfork/cluster) + optional grep; returns the result table. **Allow-listed.** |
-| `decode` | Multi-layer encode/decode/hash pipeline (base64, url, html, hex, ascii, md5/sha…). |
-| `jwt_decode` | Decode a JWT (header/payload/alg/signature), no verification. |
-| `jwt_sign` | Forge/sign a JWT (`alg:none` or HS256 with a secret). |
-| `check_oast` | Status + captured out-of-band (interactsh) interactions. |
+The full list (37 tools, one line each) is the MCP table in the [README](README.md#mcp-server-use-blackwall-from-claude--ai-agents);
+each tool's description, as the model sees it, is its docstring in `blackwall/mcp_server.py`. The Raw sender and
+Race are not exposed as MCP tools.
 
-(Raw sender and Race are intentionally not exposed yet.)
+## Connect Claude Code
+
+See [Connect an AI agent (Claude Code)](README.md#connect-an-ai-agent-claude-code) in the README: a `.mcp.json`
+entry (or `claude mcp add`) that runs `blackwall-mcp` with `BLACKWALL_ALLOWED_HOSTS` set.
 
 ## Connect Claude Desktop
 
-1. Make sure Blackwall is running (`python app.py` or `./run.sh`).
+1. Make sure Blackwall is running (`blackwall --headless`, `python app.py` or `./run.sh`).
 2. Find the two absolute paths you'll need:
 
    ```bash
@@ -98,6 +95,8 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 
    On Windows use the venv path `...\\.venv\\Scripts\\python.exe` and escape
    backslashes in JSON.
+
+   Installed with pipx, use `"command": "blackwall-mcp"` and leave out `args`.
 
 5. Restart Claude Desktop. You should see the **blackwall** tools available. Try:
    *"List the last 10 requests in Blackwall's history"* → `get_history`.
@@ -132,12 +131,14 @@ Pick the transport via argument or env var; host/port/path are configurable:
 BLACKWALL_MCP_TRANSPORT=http BLACKWALL_MCP_PORT=9000 .venv/bin/python mcp_server.py
 ```
 
+Installed with pipx, `blackwall-mcp http ...` takes the same arguments.
+
 `http` is shorthand for the modern **streamable-http** transport; `sse` selects the
 older Server-Sent-Events transport (same tools, same security).
 
 **Connect in Claude Desktop:**
 
-1. Start Blackwall (`python app.py` or `./run.sh`).
+1. Start Blackwall (`blackwall --headless`, `python app.py` or `./run.sh`).
 2. Start this server in HTTP mode (command above), with `BLACKWALL_ALLOWED_HOSTS` set.
 3. In Claude Desktop → **Settings → Connectors → Add custom connector**, enter the URL:
 

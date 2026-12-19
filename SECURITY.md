@@ -1,0 +1,33 @@
+# Security policy
+
+## Reporting a vulnerability in Blackwall
+
+Please report a vulnerability in Blackwall itself **privately**, through GitHub's private vulnerability
+reporting: on the repository page open **Security → Advisories → Report a vulnerability**. Do not open a
+public issue or pull request for it.
+
+Useful in a report: the Blackwall version (`blackwall --version`) or commit, how you ran it (desktop,
+headless, Docker, `blackwall cage`, `blackwall hunt`), the steps to reproduce, and what you expected the
+engine to refuse.
+
+## What counts
+
+Blackwall is meant to be run against targets you are authorized to test, and to hold an AI agent to limits
+enforced in code. Reports that matter most:
+
+- an agent call or agent traffic that reaches a host outside a defined strict scope, Blackwall itself, or an
+  internal address the internal-address guard should refuse;
+- a way out of `blackwall cage` (network, filesystem, tokens, terminal);
+- a way for the agent token to change scope, policy or approvals, to get past the request budget or an `ask`
+  approval on the engine API, or to read values the tools mask;
+- a finding marked `proven`, or a retest marked `fixed`, that the engine's own replay does not support;
+- a way for another web page or local user to use the UI / API without the per-launch token or login link.
+
+The known limits are documented and are not vulnerabilities by themselves: the request budget and approvals
+cover engine API calls only, not agent-browser or caged proxy traffic (README, "Agent policy"); TLS
+pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage's listed known limits
+(README, "Agent cage").
+
+## Supported versions
+
+Report against the latest release or `main`; older releases do not get separate fixes.

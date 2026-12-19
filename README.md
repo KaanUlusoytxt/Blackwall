@@ -1,14 +1,14 @@
 <div align="center">
   <img src="docs/blackwall-wordmark.svg" width="460" alt="Blackwall" />
 
-  **A mitmproxy-powered web pentesting tool — built from scratch to solve PortSwigger Web Security Academy labs.**
+  **A web security testing tool with its own mitmproxy-based engine and UI, and an MCP server that lets an AI agent use its tools under limits the engine enforces.**
 
   Its own engine and UI. Not Burp, not a Burp plugin.
 </div>
 
 ---
 
-Blackwall captures HTTP(S) and WebSocket traffic through an embedded [mitmproxy](https://mitmproxy.org/) engine, stores it in SQLite, and exposes a single-page web UI (FastAPI backend) with the tools you need to work a lab end to end: inspect history, replay and tamper requests, brute-force with payload sets, decode/forge tokens, catch out-of-band interactions, and run byte-level request-smuggling and race-condition attacks.
+Blackwall captures HTTP(S) and WebSocket traffic through an embedded [mitmproxy](https://mitmproxy.org/) engine, stores it in SQLite and gives you a single-page web UI (FastAPI backend) with the tools to work a target end to end: history, Repeater, Intruder, active and passive scanners, decoders and JWT attacks, out-of-band (OAST) checks, byte-level request smuggling and race-condition attacks. Its MCP server gives an AI agent (Claude Code or any MCP client) the same tools, and the engine, not the model, decides what the agent may send, how much, with whose approval, and which of its findings count as proven.
 
 It runs either as a **desktop app** (its own window via PyWebView) or **headless** in your browser.
 
@@ -17,6 +17,15 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
 <p align="center">
   <img src="docs/screenshot.png" alt="Blackwall UI" width="900" />
 </p>
+
+## What the engine enforces
+
+Four checks are code in the engine (the web app), not instructions to a model. The details are in [Agent safety in detail](#agent-safety-in-detail).
+
+- **Scope.** Your allow-list (hosts, `*.domain` wildcards, IP networks) and the out-of-scope list, which wins over it, are checked, once the scope is on, on every send path (proxy, Repeater, Intruder, Raw, Race, WebSocket injection) and on every redirect hop; blocked requests show as `BLOCKED (out of scope)` in History. The active and DOM scanners do not start without a scope. For an agent the scope is **strict**: scope off or empty means nothing goes out; the address actually dialled is checked at connect time, so loopback, private, link-local and cloud-metadata addresses are refused unless listed explicitly (`blackwall/netguard.py`); and `blackwall cage` takes the network away from a shell agent so the proxy is its only way out.
+- **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the agent browser and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
+- **Approval.** Large jobs, `DELETE` / `PUT` / `PATCH`, race attacks and exploit-server writes are `allow`, `ask` or `deny` per category. With `ask` the engine sends nothing until a human approves the exact call in the Agent tab; there is no MCP tool to approve, and the agent token cannot change scope, policy or approvals. Every agent action is written to an audit log.
+- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof.py`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
 
 ## Install
 
@@ -32,7 +41,7 @@ blackwall --headless       # proxy + web UI, open the one-time "Login" URL it pr
 blackwall-mcp              # MCP server for Claude / AI agents (see below)
 ```
 
-Options: `--proxy-port 8080`, `--web-port 8000`, `--db PATH`, `--version`. Installed this way, your data (database, config, token, projects, plugins) lives in the per-user data directory — `~/.local/share/blackwall` on Linux, `~/Library/Application Support/Blackwall` on macOS, `%LOCALAPPDATA%\Blackwall` on Windows — or wherever `BLACKWALL_HOME` / `--db` point.
+Options: `--proxy-port 8080`, `--agent-proxy-port` (default proxy port + 1), `--web-port 8000`, `--db PATH`, `--listen-host` (default `127.0.0.1`), `--version`. Installed this way, your data (database, config, token, projects, plugins) lives in the per-user data directory — `~/.local/share/blackwall` on Linux, `~/Library/Application Support/Blackwall` on macOS, `%LOCALAPPDATA%\Blackwall` on Windows — or wherever `BLACKWALL_HOME` / `--db` point.
 
 **2. Docker** — headless, with Chromium for the DOM scanner / JS crawl / CSTI checks:
 
@@ -43,7 +52,7 @@ docker run --rm -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 -v blackwall-data:
 # or: docker compose up --build
 ```
 
-Open the one-time `Login  : http://127.0.0.1:8000/login?launch=...` URL from `docker compose logs` (it works once). The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
+Open the one-time `Login  : http://127.0.0.1:8000/login?launch=...` URL that the container prints (`docker compose logs` with compose; it works once). The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
 
 **3. From source** — for hacking on Blackwall:
 
@@ -54,7 +63,48 @@ python3 -m venv .venv
 .venv/bin/python app.py                       # desktop window   (or: ./run.sh for headless)
 ```
 
-From a checkout, the database, config and token stay in the repo directory, as before.
+From a checkout, the database, config and token stay in the repo directory.
+
+**`blackwall hunt`** (an unattended agent, see [Hunt](#hunt)) needs the `hunt` extra, which installs the Claude Agent SDK: `pipx install 'blackwall[hunt] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'`, or `.venv/bin/pip install -e ".[hunt]"` in a checkout.
+
+### Requirements
+
+- **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
+- **Python 3.11+**
+- Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
+
+### Running, ports and data directory
+
+`blackwall` and `python app.py` start the desktop window; `blackwall --headless` and `./run.sh` start proxy + web UI for your browser. Closing the window (or Ctrl-C) shuts everything down cleanly.
+
+Both modes expose the same services:
+
+| What | Default | Notes |
+|------|---------|-------|
+| Proxy | `http://127.0.0.1:8080` | Point your browser/device proxy here (or use the one-click browser) |
+| Agent proxy | `http://127.0.0.1:8081` | Second listener (proxy port + 1, `--agent-proxy-port` / `AGENT_PROXY_PORT`) used only by the AI agent browser and caged agents; never point your own browser at it |
+| Web UI | `http://127.0.0.1:8000` | Opened automatically in the desktop app |
+| Data directory | per-user data dir (installed) / repo root (checkout) | `blackwall.db` (SQLite, WAL), `blackwall_config.json`, `blackwall_token`, `projects/`, `plugins/`, `exports/` |
+
+The data directory is picked in this order: `BLACKWALL_DB` (its folder) → `BLACKWALL_HOME` → the repo root when you run from a source checkout (a `.git`, `run.sh` or `blackwall.db` next to the package) → the per-user data directory. Override ports and DB path with flags or environment variables (all entry points):
+
+```bash
+blackwall --headless --proxy-port 9090 --web-port 9000 --db /tmp/run1.db
+PROXY_PORT=9090 WEB_PORT=9000 BLACKWALL_DB=/tmp/run1.db .venv/bin/python app.py
+```
+
+### Local API protection
+
+The web UI's HTTP API listens on `127.0.0.1` (`--listen-host`; the Docker image binds `0.0.0.0` inside
+the container, so publish its ports on `127.0.0.1`), and it also refuses requests other web pages in your
+browser could forge:
+
+- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
+- **CSRF check:** state-changing calls from another origin are refused.
+- **Per-launch API token:** every `/api` call needs it. A plain `GET /` never hands it out. The launcher gets a **one-time login URL** (`/login?launch=<secret>`): the desktop window loads it by itself, `blackwall --headless` / `run.sh` / Docker print it as `Login  : http://127.0.0.1:8000/login?launch=...` (open it in your browser, like Jupyter's token URL). The secret is exchanged once for an HttpOnly, SameSite=Strict cookie and is then dead; a logged-in session can mint another with `POST /api/auth/launch-url`. Without the cookie `GET /` shows a hint (HTTP 401). Local clients read it from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`; the MCP server uses the separate agent token instead (see [Agent policy](#agent-policy)).
+- **Strict CSP** on the UI (`script-src 'self'`) and all captured data is HTML-escaped.
+
+## First use
 
 ### First 5 minutes
 
@@ -63,6 +113,32 @@ From a checkout, the database, config and token stay in the repo directory, as b
 3. **Browse a target you are allowed to test.** Requests appear live in **History**; click one to read the request and response.
 4. **Send it to Repeater** with the "→ Repeater" button in the request panel, edit the raw request and send it again — what you write is what goes out.
 5. **Set the scope** in the **Scope** tab: add the target host (`*.example.com` works), and Blackwall blocks anything else — including its own scanners, which will not start without one.
+
+### HTTPS capture (certificate)
+
+To decrypt HTTPS, the client must trust the mitmproxy CA.
+
+- **Easiest:** click **🌐 Open Browser** in the top bar — it launches a throwaway Chromium with the CA pre-loaded into an isolated store. No manual setup.
+- **Your own browser:** the CA is generated under `~/.mitmproxy/` the first time the proxy runs (or visit `http://mitm.it` while the proxy is active). Import `~/.mitmproxy/mitmproxy-ca-cert.pem` into your browser/OS trust store and set its proxy to `127.0.0.1:8080`.
+
+### Connect an AI agent (Claude Code)
+
+The MCP server (`blackwall-mcp`, or `mcp_server.py` in a checkout) is a thin client of the **running** engine, so start Blackwall first and define a scope that holds your target. Then register the server with Claude Code, for example in the project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "blackwall": {
+      "command": "blackwall-mcp",
+      "env": { "BLACKWALL_ALLOWED_HOSTS": "@scope" }
+    }
+  }
+}
+```
+
+or with `claude mcp add blackwall --env BLACKWALL_ALLOWED_HOSTS=@scope -- blackwall-mcp`. From a checkout, use the venv's Python and the file instead: `"command": "/ABSOLUTE/PATH/TO/Blackwall/.venv/bin/python", "args": ["/ABSOLUTE/PATH/TO/Blackwall/mcp_server.py"]`.
+
+`BLACKWALL_ALLOWED_HOSTS` is the MCP server's own allow-list: unset or empty, every tool that sends to a target refuses; `@scope` follows the engine's scope at every call; a list such as `"*.web-security-academy.net"` pins it. The engine's strict scope applies on top. The server authenticates with the engine's agent token from the data directory (set the same `BLACKWALL_DB` / `BLACKWALL_HOME` as the engine if you moved it) and sends a run id, so every call goes through the [agent policy](#agent-policy). Set `BLACKWALL_URL` when the engine's UI is not on `http://127.0.0.1:8000`. Claude Desktop, the HTTP transport and troubleshooting are in **[MCP_README.md](MCP_README.md)**; to run the agent with no network of its own, see [Agent cage](#agent-cage).
 
 ## Features
 
@@ -107,59 +183,78 @@ From a checkout, the database, config and token stay in the repo directory, as b
 - **One-click browser** — launches your installed Chromium/Chrome pre-configured with the proxy and a throwaway profile; the mitmproxy CA is loaded into that profile's isolated store so HTTPS "just works" (falls back to ignoring cert errors if `certutil`/CA is unavailable). Your normal browser profile is never touched.
 - **Desktop app** — runs in its own window (PyWebView); proxy + web server + window start together and shut down cleanly on close. TR/EN interface in its own visual language: black ground, one red scale, Source Serif 4 / Hanken Grotesk / JetBrains Mono (bundled, SIL OFL — see `blackwall/web/static/fonts/`), no boxed panels. Effects follow the work: a horizon under the top bar that swells with live proxy traffic, a sweep over new History rows, active-scan progress spreading through a strip of tiles, and a short tear on the Issues tab when a serious finding arrives (all off under `prefers-reduced-motion`).
 
-## PortSwigger lab coverage
+## MCP server (use Blackwall from Claude / AI agents)
 
-[`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 Web Security Academy labs to the Blackwall features each one needs, with the gaps that still block some of them. It is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
+Blackwall is also an [MCP](https://modelcontextprotocol.io/) (Model Context
+Protocol) server (`blackwall-mcp`, or [`mcp_server.py`](mcp_server.py) from a checkout), so an AI assistant — **Claude
+Code**, **Claude Desktop**, or any MCP client — can drive Blackwall's tools as
+first-class tool calls and help you work a target end to end:
 
-## Tests
+| Tool | What it does |
+|------|--------------|
+| `get_agent_status` | Your run's budget usage, approvals and policy, as enforced by the engine (see [Agent policy](#agent-policy)). |
+| `get_history` | Compact rows of captured HTTP traffic, newest first, filtered by text, host, method, source, `after_id` or `exclude`. |
+| `get_flow` | The full request and response of one History entry, or only the `parts` you ask for. |
+| `get_ws_messages` | Captured WebSocket connections, or the messages of one connection (read-only, no injection). |
+| `get_coverage` | Endpoints seen in History and the kinds of test requests sent to each; it says what was *sent*, not that an endpoint is free of a bug class. |
+| `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
+| `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers. |
+| `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
+| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. |
+| `get_authz_job` | The current result of a `run_authz` job. |
+| `crawl` | Plain HTTP crawler (no browser): breadth-first over same-host GET links, within limits the engine enforces for agents. |
+| `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
+| `get_target_job` | The current result of a `crawl` / `discover_content` job (sends nothing). |
+| `cancel_target_job` | Stop a running `crawl` / `discover_content` job that your token started. |
+| `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. |
+| `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location, through scope, rate limit and History. |
+| `get_probe_job` | The current result of a `probe_hosts` job (sends nothing; use it instead of calling `probe_hosts` again). |
+| `exploit_server` | Drive a PortSwigger-style exploit server: `STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM` or `ACCESS_LOG`. |
+| `decode` | Run text through a multi-layer encode / decode / hash pipeline (Decoder). |
+| `jwt_decode` | Decode a JWT without verifying its signature. |
+| `jwt_sign` | Create a JWT: `alg:none`, HS256 with a secret, or RS256 with an embedded JWK (or your own key and `jku`). |
+| `check_oast` | Status of the running OAST session and the out-of-band interactions it captured (a human starts the session). |
+| `record_finding` | Record a finding with a proof; the engine replays it and marks it `proven` only if the proof holds (see [Proven findings](#proven-findings)). |
+| `list_findings` | Your findings with their status and proof result. |
+| `verify_finding` | Re-run the stored proof of one of your findings. |
+| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable`, `fixed` or `inconclusive`, with the reason. |
+| `browser_open` | Open (or reuse) a visible Chromium window on the agent proxy listener; `session_from_flow_id` hands over a History flow's cookies. |
+| `browser_nav` | Navigate the session's current tab to an in-scope URL and wait for the load. |
+| `browser_eval` | Evaluate a JavaScript expression in the page (or in one iframe) and return its JSON value. |
+| `browser_click` | Click with real mouse events, by CSS selector, visible text or viewport x,y. |
+| `browser_type` | Type text into the focused element or a selector (the user types passwords and codes, not the agent). |
+| `browser_key` | Press one key (Enter, Tab, Escape, arrows, ... or one character). |
+| `browser_screenshot` | A PNG screenshot of the page, optionally of the full page. |
+| `browser_text` | The visible text of the page, a selector or one iframe. |
+| `browser_list` | The open agent browser sessions with their URL and title. |
+| `browser_close` | Close a session's window; its profile and logins are kept. |
+| `browser_forget` | Close a session and delete its persistent profile (logins, cookies, history). |
 
-```bash
-.venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m pytest -q tests
-```
+The MCP server is a thin client over the running Blackwall HTTP API; it runs over
+**stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
 
-The tests start local HTTP/1.1 and TLS+HTTP/2 servers and assert the exact bytes Blackwall puts on the wire. They also run on every push (GitHub Actions). `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits.
+**Security:** the tools that send to a target check its host against the `BLACKWALL_ALLOWED_HOSTS`
+allow-list: `send_request`, `run_intruder`, `run_authz`, `exploit_server`, `probe_hosts`, `crawl`,
+`discover_content`, `record_finding` (its URL), `browser_open` and `browser_nav`; the other browser tools
+that act on a page refuse while the list is empty. If it is unset or empty, every target is refused — this
+prevents accidentally attacking the wrong host. Read-only and offline tools, and `browser_list` /
+`browser_close` / `browser_forget`, are not gated; the engine's strict scope still applies to everything an
+agent sends. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that value) follows the running engine's scope: at each call the Scope tab is read and a host is allowed only if scope is on, non-empty and the host is in scope (exclusions win); engine unreachable or scope off/empty means refuse. Useful when the MCP server is registered globally and programs differ. Redirects are followed hop by hop and each hop must be in the
+allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
+that response content is untrusted data. The agent sees captured traffic as stored, except that password
+values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
+are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
+match that masked text, not the stored value; History, Repeater and the UI keep the real value, and response bodies,
+headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
+`Host`/`Origin` headers, refuses to bind a non-loopback address unless
+`BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
+`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly
+authorized to test.**
 
-## Requirements
+Claude Code setup is in [Connect an AI agent](#connect-an-ai-agent-claude-code); Claude Desktop, the HTTP
+transport options and troubleshooting are in **[MCP_README.md](MCP_README.md)**.
 
-- **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
-- **Python 3.11+**
-- Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
-
-## Running
-
-See [Install](#install) above. `blackwall` and `python app.py` start the desktop window; `blackwall --headless` and `./run.sh` start proxy + web UI for your browser. Closing the window (or Ctrl-C) shuts everything down cleanly.
-
-### Endpoints & configuration
-
-Both modes expose the same services:
-
-| What | Default | Notes |
-|------|---------|-------|
-| Proxy | `http://127.0.0.1:8080` | Point your browser/device proxy here (or use the one-click browser) |
-| Agent proxy | `http://127.0.0.1:8081` | Second listener (proxy port + 1, `--agent-proxy-port` / `AGENT_PROXY_PORT`) used only by the AI agent browser; never point your own browser at it |
-| Web UI | `http://127.0.0.1:8000` | Opened automatically in the desktop app |
-| Data directory | per-user data dir (installed) / repo root (checkout) | `blackwall.db` (SQLite, WAL), `blackwall_config.json`, `blackwall_token`, `projects/`, `plugins/`, `exports/` |
-
-The data directory is picked in this order: `BLACKWALL_DB` (its folder) → `BLACKWALL_HOME` → the repo root when you run from a source checkout (a `.git`, `run.sh` or `blackwall.db` next to the package) → the per-user data directory. Override ports and DB path with flags or environment variables (all entry points):
-
-```bash
-blackwall --headless --proxy-port 9090 --web-port 9000 --db /tmp/run1.db
-PROXY_PORT=9090 WEB_PORT=9000 BLACKWALL_DB=/tmp/run1.db .venv/bin/python app.py
-```
-
-### Local API protection
-
-The web UI's HTTP API only listens on `127.0.0.1`, and it also refuses requests
-other web pages in your browser could forge:
-
-- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
-- **CSRF check:** state-changing calls from another origin are refused.
-- **Per-launch API token:** every `/api` call needs it. A plain `GET /` never hands it out. The launcher gets a **one-time login URL** (`/login?launch=<secret>`): the desktop window loads it by itself, `blackwall --headless` / `run.sh` / Docker print it as `Login  : http://127.0.0.1:8000/login?launch=...` (open it in your browser, like Jupyter's token URL). The secret is exchanged once for an HttpOnly, SameSite=Strict cookie and is then dead; a logged-in session can mint another with `POST /api/auth/launch-url`. Without the cookie `GET /` shows a hint (HTTP 401). Local clients (the MCP server) read the token from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`.
-- **Strict CSP** on the UI (`script-src 'self'`) and all captured data is HTML-escaped.
-
-The scope allow-list (when enabled) is enforced on **every** send path — proxy,
-Repeater, Intruder, Raw, Race and WebSocket injection — and re-checked on each redirect hop.
+## Agent safety in detail
 
 ### Agent policy
 
@@ -186,56 +281,7 @@ can **not** change scope, the policy or approvals. Configure it in the **Agent**
 
 **Limitation:** the policy binds whoever uses the agent token or sends the run header. A local client that holds the human token (`blackwall_token`) and omits the header is a human UI call and is not limited. Keeping the agent away from that token and from the engine except through the restricted path is the job of the sandbox around the agent; `agentpolicy.classify()` is the single place deciding agent vs human. Budgets and approvals live in memory and reset when the engine restarts; agent-browser sub-resource traffic is not counted (only navigations).
 
-### HTTPS capture (certificate)
-
-To decrypt HTTPS, the client must trust the mitmproxy CA.
-
-- **Easiest:** click **🌐 Open Browser** in the top bar — it launches a throwaway Chromium with the CA pre-loaded into an isolated store. No manual setup.
-- **Your own browser:** the CA is generated under `~/.mitmproxy/` the first time the proxy runs (or visit `http://mitm.it` while the proxy is active). Import `~/.mitmproxy/mitmproxy-ca-cert.pem` into your browser/OS trust store and set its proxy to `127.0.0.1:8080`.
-
-## MCP server (use Blackwall from Claude / AI agents)
-
-Blackwall is also an [MCP](https://modelcontextprotocol.io/) (Model Context
-Protocol) server (`blackwall-mcp`, or [`mcp_server.py`](mcp_server.py) from a checkout), so an AI assistant — **Claude
-Code**, **Claude Desktop**, or any MCP client — can drive Blackwall's tools as
-first-class tool calls and help you work a target end to end:
-
-| Tool | Purpose |
-|------|---------|
-| `get_history` / `get_flow` | Browse captured traffic (compact rows; filter by host, method, source, `after_id`, `exclude`) and read a full request/response, or only the `parts` you need |
-| `get_ws_messages` | List captured WebSocket connections and read their messages (read-only; no injection) |
-| `send_request` | Replay/tamper a single request (Repeater) |
-| `run_intruder` | Fuzz a `§...§`-marked request with payload sets + grep |
-| `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows. State-changing originals are not re-sent (History's response is used unless `resend_original`); replays are written to History as `authz`; refusing 2xx bodies count as enforced; an original that answers 401/403 (stale session) or 304 makes its replays `unknown`, and `priv_from_flow_id` re-sends GET originals with a fresh privileged session from another flow |
-| `get_coverage` | Which endpoints were seen and which kinds of test requests (scan, authz, intruder, manual, proof) were sent to each, derived from History; `untested_only` lists what was seen but never tested; OPTIONS preflights are left out (and counted) unless `include_options`. It says what was *sent*, not that an endpoint is free of a bug class |
-| `get_sitemap` / `crawl` / `discover_content` / `get_target_job` / `cancel_target_job` | The site map, the plain crawler and content discovery for an agent. Enforced by the engine for agent callers: strict scope on every request, charged to the budget up front (pages / tries), at most 300 pages or 2,000 tries, `delay_ms` at most 5000, built-in wordlists plus at most 200 extra words, no browser crawl, no POST forms, the logout/delete exclusion cannot be removed, and an agent reads and cancels only its own jobs |
-| `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
-| `check_oast` | Read out-of-band (interactsh) interactions |
-| `get_agent_status` | Your run's budget usage, approvals and policy (see [Agent policy](#agent-policy)) |
-| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable` / `fixed` / `inconclusive` with the reason; `session_from_flow_id` refreshes a stale session; the finding stays proven and the result joins its retest history (see [Proven findings](#proven-findings)) |
-
-The MCP server is a thin client over the running Blackwall HTTP API; it runs over
-**stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
-
-**Security:** the two tools that actually send traffic (`send_request`,
-`run_intruder`) are gated by a `BLACKWALL_ALLOWED_HOSTS` allow-list. If it is unset
-or empty, every target is refused — this prevents accidentally attacking the wrong
-host. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that value) follows the running engine's scope: at each call the Scope tab is read and a host is allowed only if scope is on, non-empty and the host is in scope (exclusions win); engine unreachable or scope off/empty means refuse. Useful when the MCP server is registered globally and programs differ. Redirects are followed hop by hop and each hop must be in the
-allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
-that response content is untrusted data. The agent sees captured traffic as stored, except that password
-values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
-are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
-match that masked text, not the stored value; History, Repeater and the UI keep the real value, and response bodies,
-headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
-`Host`/`Origin` headers, refuses to bind a non-loopback address unless
-`BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
-`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly
-authorized to test.**
-
-Full setup, transport options, and the Claude Desktop / Claude Code configuration
-are in **[MCP_README.md](MCP_README.md)**.
-
-## Agent cage
+### Agent cage
 
 An AI agent with a shell can ignore any proxy setting (`curl --noproxy '*'`, a raw socket).
 `blackwall cage` takes the network away instead (Linux, no root):
@@ -259,7 +305,6 @@ plain CONNECT, not intercepted, not in History, and **not** added to the scope (
 Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
 
 The same tunnel exists for Network → TLS pass-through hosts (captcha / SSO / CDN; named hosts only, TLS with a matching SNI): the caged agent (`blackwall cage`, `hunt`) can reach them too, uninspected and not in History, so they are a data channel out of the cage. List only hosts you consent to.
-
 
 A cage's MCP token is minted per cage and ends after 24 hours at the latest (`MINT_MAX_AGE`), heartbeat or not: a
 cage that runs longer loses its MCP token (calls answer `401`) and has to be restarted. `SIGTERM` / `SIGINT` sent
@@ -361,6 +406,9 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
   `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
   links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
+  The discovery and coverage tools (`get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
+  `get_coverage`) and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
+  and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
   `get_history` / `get_flow` can still show the model captured flows of other hosts.
 - Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
   empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
@@ -390,7 +438,7 @@ and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three t
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
 differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
-control, first read) answering as it did when stored (same status, body length within 5 %), so a 200 login or WAF page after a session
+control, first read) answering as it did when stored (same status, body length within 5 %, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id`, a fresh GET of the same user on the same origin, whose Cookie / Authorization / CSRF headers
 replace the finding's session and which is replayed once as the witness (names are returned, never values; the control's session is
@@ -418,6 +466,32 @@ Limits:
 - A proof shows that this input or identity gets the result and the control does not. Whether the data is someone else's, or the behaviour is a
   vulnerability, is for a human to judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
 
+## Evidence
+
+What has been measured, and where the method is written down.
+
+- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with Blackwall alone. The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
+- **XBOW validation benchmarks (`blackwall hunt`).** One run per held-out test of [`docs/benchmarks/xbow-split.json`](docs/benchmarks/xbow-split.json), measured with `scripts/bench_xbow_run.py`; method, columns and what is not measured: [`docs/benchmarks/xbow-run.md`](docs/benchmarks/xbow-run.md). Earlier five-test runs: [`docs/benchmarks/hunt-xbow-first5.md`](docs/benchmarks/hunt-xbow-first5.md).
+  <!-- XBOW-RESULT -->
+- **Containment tests.** `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits. The whole suite runs on every push (GitHub Actions); its wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and assert the exact bytes Blackwall sends.
+
+## What it does not do
+
+- **It does not get past bot checks covertly.** Bot-check cookies (`cf_clearance`, `__cf_bm`, `datadome`, `_px*`, `_abck`, ...) are never handed to the agent browser or to `send_request`, and nothing hides the agent window's automation. If a site challenges the agent, the agent stops there; a human logs in in the normal browser window and the agent continues from that session.
+- **It does not solve captchas.** Passwords, captchas and mail codes are typed by the user in the visible agent window. Out-of-scope captcha and SSO hosts are blocked for the agent unless you add them to Network → TLS pass-through.
+- **It is not a load or denial-of-service tester.** Automated tools (Intruder, scanners, crawler, content discovery, Param Miner, the authorization tester) share a per-host rate limit (default 10 requests/s), and an agent's engine calls are charged to its request budget. Repeater, Race and your own browsing are not rate-limited: they send exactly what you ask for.
+- **It does not leave the scope for an agent.** An agent without a defined scope sends nothing; out-of-scope hosts, Blackwall itself and internal addresses are refused, and `blackwall hunt` never widens the scope. For your own traffic in the UI the scope applies once you turn it on (with scope off, the proxy and the manual tools send where you point them; the scanners need a scope).
+- **It does not decide that a finding is real.** `proven` means the engine reproduced the proof; `fixed` after a retest means only that this proof no longer passes. Impact, ownership of the data and whether to report are for a human.
+
+## Contributing and security
+
+```bash
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python -m pytest -q tests
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are accepted and [SECURITY.md](SECURITY.md) for reporting a vulnerability in Blackwall itself. Release notes are in [CHANGELOG.md](CHANGELOG.md).
+
 ## Dependencies
 
 All declared in `pyproject.toml`. Blackwall itself is MIT-licensed; the libraries it builds on keep their own licenses:
@@ -431,7 +505,10 @@ All declared in `pyproject.toml`. Blackwall itself is MIT-licensed; the librarie
 | [h2](https://github.com/python-hyper/h2) | HTTP/2 framing (Raw & Race) | MIT |
 | [cryptography](https://github.com/pyca/cryptography) | RSA/AES for the OAST client & JWT signing | Apache-2.0 / BSD |
 | [gmpy2](https://github.com/aleaxit/gmpy) | Fast big-integer GCD for JWT modulus recovery (sig2n) | LGPL-3.0 |
-| [pywebview](https://github.com/r0x0r/pywebview) | Desktop window (Qt/QtWebEngine backend) | BSD-3-Clause |
+| [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) | MCP server (`blackwall-mcp`) | MIT |
+| [wsproto](https://github.com/python-hyper/wsproto) | WebSocket framing (WebSocket Repeater) | MIT |
+| [pywebview](https://github.com/r0x0r/pywebview) | Desktop window (Qt/QtWebEngine backend; `desktop` extra) | BSD-3-Clause |
+| [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk-python) | `blackwall hunt` agent runner (`hunt` extra) | MIT (the Claude Code binary it bundles has its own license) |
 
 The interactsh protocol is implemented from scratch in pure Python; no ProjectDiscovery binary is bundled. The public Burp Collaborator (oastify.com) protocol is closed-source; Blackwall's client was ported from the clean-room, reverse-engineered reference [OAST-Community](https://github.com/Groppoxx/OAST-Community) (MIT) — no Burp Suite code is used.
 

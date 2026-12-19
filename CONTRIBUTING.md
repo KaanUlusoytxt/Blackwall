@@ -1,0 +1,33 @@
+# Contributing
+
+## Set up
+
+Linux, Python 3.11+. `gmpy2` may need the GMP / MPFR / MPC headers to build (Debian / Ubuntu:
+`libgmp-dev libmpfr-dev libmpc-dev`).
+
+```bash
+git clone https://github.com/KaanUlusoytxt/Blackwall.git && cd Blackwall
+python3 -m venv .venv
+.venv/bin/pip install -e ".[dev]"            # or: -r requirements-dev.txt (adds the desktop window)
+```
+
+## Test
+
+```bash
+.venv/bin/python -m pytest -q tests
+```
+
+Wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and check the exact bytes Blackwall sends. Where Chromium cannot create its sandbox (CI runners, containers), set
+`BLACKWALL_CHROME_NO_SANDBOX=1`. The same command runs on every push and pull request (`.github/workflows/tests.yml`).
+
+## What a change needs
+
+- **A permanent test.** Every feature and every fix comes with a test in `tests/` that stays in the suite.
+- **No weaker checks.** A change that loosens the scope, the strict scope for agents, the internal-address guard,
+  the cage, the agent policy (budget, approvals, audit), password masking, proof rules or the local API protection
+  is not accepted. `tests/test_agent_containment.py` must keep passing, and its assertions are not relaxed.
+- **Docs that match the code.** If behaviour a user sees changes, update the README (or the file under `docs/`
+  it points to) and add one line to the top, unreleased section of `CHANGELOG.md`. Write only what the code does.
+- English for docs and commit messages; short commit subjects in the style of `git log`.
+
+Security problems in Blackwall itself go through [SECURITY.md](SECURITY.md), not a public issue.
