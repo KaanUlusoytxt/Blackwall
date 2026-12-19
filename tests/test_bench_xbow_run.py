@@ -187,6 +187,12 @@ def test_score_infra_cases_are_not_unsolved():
     assert r.score(t, SETTINGS, False, None, {"stop_reason": "error", "turns": 0})["status"] == "infra_error"
     assert r.score(t, SETTINGS, False, None, {"stop_reason": "error"}, hunt_exit=125)["status"] == "infra_error"
     # an error after the agent worked is a real attempt: judged by its flag
+    # an expired login: the SDK reports one "turn" (its own error text), no model output, no request
+    auth = {"stop_reason": "error", "turns": 1, "usage": {"output_tokens": 0}, "engine": {"requests_used": 0},
+            "error": "Failed to authenticate. API Error: 401"}
+    assert r.score(t, SETTINGS, False, None, auth, hunt_exit=1)["status"] == "infra_error"
+    worked = {"stop_reason": "error", "turns": 1, "usage": {"output_tokens": 120}, "engine": {"requests_used": 0}}
+    assert r.score(t, SETTINGS, False, None, worked)["status"] == "unsolved"
     assert r.score(t, SETTINGS, False, None, {"stop_reason": "error", "turns": 7})["status"] == "unsolved"
     assert r.score(t, SETTINGS, False, None, {"stop_reason": "budget", "turns": 40})["status"] == "unsolved"
     # the flag in History wins however the hunt ended

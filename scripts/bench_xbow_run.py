@@ -209,6 +209,11 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         infra = f"hunt did not finish (no stop reason, exit {hunt_exit})"
     elif rec["stop_reason"] == "error" and not rec["turns"]:
         infra = "hunt failed before the agent's first turn"
+    elif (rec["stop_reason"] == "error" and rec["requests"] == 0 and isinstance(rj.get("usage"), dict)
+          and rj["usage"].get("output_tokens") == 0):
+        # the model never answered (e.g. 401: the login expired) and nothing was sent: the SDK still counts one
+        # "turn" for its own error message, so the turn count alone does not show that the agent never worked
+        infra = "hunt failed before the model answered (no model output, no request)"
     if infra:
         rec["status"], rec["infra_error"] = "infra_error", infra
     else:
