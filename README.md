@@ -438,7 +438,7 @@ A finding without a proof, or whose proof fails, stays a candidate and is shown 
 **Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button in the Agent tab) replays the same proof
 and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
-exploit replays without the marker, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
+exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
 differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
 control, first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
@@ -453,11 +453,13 @@ Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/pl
 
 | Kind | Proves |
 |---|---|
-| `replay_marker` | Access control / IDOR: identity A sees identity B's data. The marker is in the response of A's exploit request, not in a control request that differs only in identity, and in B's own view of its data (`owner_flow_id`, B's session) but not in that same view asked with A's session (there A sees its own data). A page that shows every caller their own data is therefore refused; an exploit without any session (anonymous access) needs no control. With `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
+| `replay_marker` | Access control / IDOR: identity A sees identity B's data. The marker is in the response of A's exploit request, not in a control request that differs only in identity, and in B's own view of its data (`owner_flow_id`, B's session) but not in that same view asked with A's session (there A sees its own data). A page that shows every caller their own data is therefore refused. The control is a third logged-in account; the owner's view is a plain GET; the marker was never sent to the host by the agent. Access without a session is replayed but stays a candidate (a human confirms it: the engine cannot tell private data from a public page). With `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
 | `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them. |
-| `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters). Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused; content a value fetches (LFI, path traversal) is proven with `replay_marker`. |
+| `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison). The engine then sends the payload twice more with random literals of its own (`N=N`, `N=M`): the page must follow the truth of the condition, not its characters. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action. |
+
+No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them.
 
 Limits:
 

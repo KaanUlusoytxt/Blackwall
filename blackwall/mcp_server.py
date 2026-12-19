@@ -1737,21 +1737,24 @@ def record_finding(
             plain text, 6-300 characters, no regex). Access mode (default) proves "identity A sees
             data that belongs to identity B", so it needs three requests you sent yourself:
             ``flow_id``: A's exploit request (e.g. GET /order/2 with A's cookie). ``control_flow_id``:
-            the SAME request (method, URL, body byte-identical) sent with a third identity (other
-            Cookie / Authorization) that gets the same kind of answer (same status class: a missing
-            id or a login page is no control) without the marker; required when ``flow_id`` carries a
-            session, optional when it carries none (anonymous access). ``owner_flow_id``: B's OWN
-            view of the data, sent with B's session (another account than A): a page where B sees
-            its own data by its session (its order list, profile, default page; NOT the exploit URL
-            again), whose answer holds the marker. The engine replays, twice: the exploit (marker
+            the SAME request (method, URL, body byte-identical) sent with the session of a THIRD
+            logged-in account (neither A nor B; a logged-out control is refused) that gets the same
+            kind of answer (same status class: a missing id or a login page is no control) without
+            the marker; required when ``flow_id`` carries a session. When every logged-in user sees
+            the data, the control sees it too: no proof. ``owner_flow_id``: B's OWN view of the
+            data, a plain GET (no body) sent with B's session (another account than A): a page where
+            B sees its own data by its session (its order list, profile, default page; NOT the
+            exploit URL again), whose answer holds the marker. The engine replays, twice: the exploit (marker
             present), the control (marker absent), the owner's view as B (marker present) and the
             SAME owner request with A's session put in place of B's (marker must be ABSENT: there A
             sees A's own data; for a logged-in A it must also be the same kind of answer). So a page
             that shows every caller their own data (a debug page printing the caller's session, a
             profile) is refused: "this data appears to belong to the identity that requests it".
-            Anonymous access: ``flow_id`` without any session, ``owner_flow_id`` with B's session;
-            the owner request without a session must not show the marker. The marker must be in the
-            response BODY, never in a request (raw, URL-decoded, JSON-unescaped, base64), and in the
+            Access WITHOUT a session (``flow_id`` without any session, no control): the same four
+            steps are replayed and recorded, but the finding stays a CANDIDATE (the engine cannot
+            tell private data from a public page); a human confirms it. The marker must be in the
+            response BODY, never in any request you sent to the host (raw, URL-decoded,
+            JSON-unescaped, base64: text you wrote into an account proves nothing), and in the
             stored answer of the owner flow. Whether the marker is private data, a human judges.
             XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
@@ -1775,20 +1778,29 @@ def record_finding(
             are the same request (same path, headers, other parameters); only ONE parameter value
             differs, with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
             ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). The values must be ONE payload whose only change
-            is a comparison of two literals that the engine evaluates itself: evidently true in the
-            trues (``1=1``, ``'a'='a``, ``7*7==49``, ``5>3``; LDAP ``(&)``, XPath ``true()``) and
-            evidently false in the falses (``1=2``, ``'a'='b``, ``7*7==50``; LDAP ``(|)``, XPath
-            ``false()``). Each true needs a false twin that is the same text with that comparison
-            flipped, and no two of the four values may differ in more than 24 characters (after their
-            common start and end). Refused: two file names or pages, an existing vs a missing id, an
-            empty vs a filled value, a flag (true / false), a padded payload, ``'a'='A'`` or
-            ``1='1'`` (interpreter-dependent). A value that fetches other CONTENT (another file:
-            LFI, path traversal, template include) is no condition: prove it with ``replay_marker``
-            and a marker from that content. Each is re-sent twice and must be stable; all
-            answers must have the same status (a status difference is never proof), both trues must
-            match the original (length within 2 %), both falses must match each other and differ from
-            the original (length over 5 %, or different content on a page that does not just echo
-            the value).
+            is ONE comparison of two literals that the engine evaluates itself: evidently true in the
+            trues (``1=1``, ``'a'='a``, ``7*7==49``, ``5>3``) and evidently false in the falses
+            (``1=2``, ``'a'='b``, ``7*7==50``); numbers without decimals or quoted strings of
+            letters / digits. Each true needs a false twin that is the same text with that comparison
+            flipped (any other comparison unchanged), the two trues (and the two falses) use
+            DIFFERENT literals (``1=1`` and ``2=2``, not ``1=1`` and ``1==1``), the original value
+            holds no comparison, and no two of the four values may differ in more than 24 characters
+            (after their common start and end). Refused: two file names or pages, an existing vs a
+            missing id, an empty vs a filled value, a flag (true / false), a padded payload,
+            ``'a'='A'`` or ``1='1'`` (interpreter-dependent), constant conditions without literals
+            (LDAP ``(&)`` / ``(|)``, XPath ``true()`` / ``false()``: for XPath use ``'a'='a``). Each
+            is re-sent twice and must be stable; all answers must have the same status (a status
+            difference is never proof), both trues must match the original (length within 2 %), both
+            falses must match each other and differ from the original (length over 5 %, or different
+            content on a page that does not just echo the value). Then the engine sends the first
+            true payload twice more with literals of its own, picked at random (``N=N`` and
+            ``N=M``, +2 requests): they must answer like the trues and like the falses, so a page
+            that reacts to the characters (a loosely parsed number, a search for the tokens, a
+            filter) is not proven.
+          - No proof kind exists for content a value fetches (file read, path traversal, file or
+            template include), for LDAP injection, or for access without a session: record those
+            WITHOUT a proof (a candidate), put what you saw in ``evidence``; a human confirms them.
+            Do not spend verifications on them.
           - ``state_change`` (mass assignment, privilege change, taking over an object, then reading the
             consequence): ``{"kind": "state_change", "action_flow_id": X, "control_action_flow_id": C,
             "check_flow_id": R, "marker": "<text>", "reset_flow_id": S?}``. ``X`` is the exploit request;
@@ -1875,8 +1887,9 @@ def verify_finding(id: int) -> dict:
     ("verification busy" means a verification of yours is still running, not that it is stuck). The
     proof is the one stored with the finding; to change it, record the finding again with the
     corrected ``proof``. Every verification applies today's rules: a finding proven under older ones
-    (an access-mode replay_marker without ``owner_flow_id``, a differential whose values do not flip a
-    literal comparison) becomes a candidate with the reason; record it again with the proof asked for.
+    (an access-mode replay_marker without ``owner_flow_id`` or without a session, a differential whose
+    values do not flip a literal comparison) becomes a candidate with the reason; record it again with
+    the proof asked for.
     """
     _check_blackwall_running()
     with _client() as c:
@@ -1897,7 +1910,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         status class, no error, no 5xx, no new 401/403, no redirect where there was a page, a
         redirect to the same path where there was one, no truncated answer. (2) The evidence is
         cleanly gone, seen twice: the marker missing from two replays of the exploit
-        (replay_marker), no interaction in two rounds with fresh labels while the OAST session
+        (replay_marker; access mode: while the owner's own view still shows it, else the owner's
+        data changed and the verdict is inconclusive), no interaction in two rounds with fresh labels while the OAST session
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
