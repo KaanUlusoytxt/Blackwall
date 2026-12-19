@@ -577,9 +577,10 @@ def get_history(
             flows follow, the last row carries "more": true; call again with after_id = that row's id.
         exclude: drop flows whose path contains any of these plain-text strings (optional).
         max_path_chars: cut longer paths to this many characters (default 200; 0 = no cut).
-        source: only flows recorded by this source (optional), e.g. "proxy" for browser traffic.
+        source: only flows recorded by this source (optional), e.g. "proxy" for the human's browser traffic.
         exclude_sources: drop flows of these sources (optional), e.g. ["authz", "intruder"].
-            Sources: proxy (browser/proxy traffic), blocked, repeater, intruder, authz, scanner,
+            Sources: proxy (the human's browser / proxy traffic), agent-proxy (the agent listener: your
+            browser_* window, a caged agent's own client), blocked, repeater, intruder, authz, scanner,
             crawler, crawler-js, discovery, dom-scan, probe, exploit, proof, mcp, import, ws-repeater.
     """
     _check_blackwall_running()
@@ -826,9 +827,13 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     get_coverage(host, untested_only=True) for endpoints seen but not tested yet; at the end call
     it again and report the gap that is left.
 
-    What it means: "tested" = requests of that kind were sent to the endpoint (scan = active scanner,
-    authz, intruder, manual = send_request / Repeater / MCP client, proof = proof replays). It does
-    NOT mean the endpoint is free of any vulnerability class or was tested completely.
+    What it means: "seen" = flows of browsing / discovery sources reached the endpoint (the human's
+    proxy traffic, your browser_* window, crawler, discovery, probe, import, dom-scan). "tested" =
+    requests of that kind were sent to it (scan = active scanner, authz, intruder, manual =
+    send_request / Repeater / MCP client, proof = proof replays). Your browser_* requests count as seen,
+    never as tested; send_request and proof replays count as tested, never as seen (an endpoint only
+    they reached has seen 0). It does NOT mean the endpoint is free of any vulnerability class or was
+    tested completely.
 
     Rows: {method, host ("name" or "name:port"; left out when it equals the `host` you gave),
     scheme (only when not https), path (query dropped, id-like segments as {id}), seen (flows that
@@ -838,8 +843,8 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     Untested first, most seen first.
 
     summary: endpoints / tested / untested / by_kind (endpoints per kind) always count ALL endpoints,
-    not only this page; rows: rows the filter gives; window_truncated: only the newest 20000 flows
-    were read. OPTIONS endpoints (mostly CORS preflights the browser sent on its own) are left out of
+    not only this page; rows: rows the filter gives; rows_truncated: more rows follow this page;
+    window_truncated: only the newest 20000 flows were read. OPTIONS endpoints (mostly CORS preflights the browser sent on its own) are left out of
     rows and counts; summary.options_excluded says how many (include_options=True lists them).
     Paging: `page` = {offset, shown, remaining}; when rows remain, `next` is the call for the next page.
     You see only hosts of the engine's scope.
@@ -1963,7 +1968,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     scope, the replays are charged to your budget up front (the unused part is refunded), follow the
     agent policy (state-changing replays may need approval; ``state_change`` replays change state on
     the target again), one verification or retest at a time, audited. At most 3 retests per finding
-    for an agent; a human can retest any finding from Blackwall's Agent tab. ``responses`` is a
+    for an agent; a human can retest any finding from Blackwall's Agent tab (there the reason names the
+    UI way, a History flow number in the retest's flow # box, not send_request). ``responses`` is a
     short summary (status, size, time per replay); read a replay with ``get_flow`` if needed.
     """
     _check_blackwall_running()
@@ -2027,8 +2033,14 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
     port), but the cookies are set as host-only browser cookies: like any cookie they are bound to the
     host, not the port, so the window also sends them to other ports of that host (and, for an http
     `url`, over https too; an https `url` sets them Secure); the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
+    A browser takes __Secure- / __Host- cookies only as Secure: an http `url` leaves them out and lists
+    them in `cookies_skipped_secure_prefix` (the rest is set); open the https url to hand them over too.
+    To find the human's login flow: your own window's flows have source "agent-proxy", the human's
+    browser traffic "proxy" (get_history(host=..., source="proxy")).
     Bot-check cookies (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are never handed over, here or
     by send_request(session_from_flow_id=...): if the site challenges this window again, stop there.
+    The filter goes by name, so a site's own cookie with such a prefix (_px*) is left out too and the
+    session may be incomplete (its name is listed).
     This is a rule of the hand-over, not a read barrier: get_flow shows an in-scope flow's request
     headers, Cookie included; do not copy bot-check cookies into a request yourself. A session kept in
     a header (Authorization / CSRF) cannot be put into a browser: use
