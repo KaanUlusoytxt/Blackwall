@@ -263,10 +263,15 @@ def _flows_for(host: str) -> int:
 
 
 def _wait_for(pred, timeout=15.0):
+    """True once ``pred()`` is truthy. A refused connection is "not yet": on a loaded runner the proxy's listener
+    can still be coming up when the first probe is sent."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        if pred():
-            return True
+        try:
+            if pred():
+                return True
+        except OSError:
+            pass
         time.sleep(0.25)
     return False
 
