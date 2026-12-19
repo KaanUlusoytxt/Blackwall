@@ -162,12 +162,14 @@ def test_real_sqli_is_proven_with_the_engines_own_probe(agent_api, tgt):
     r, ids = _record(agent_api, tgt, "/item", "id", ["1", "1 AND 1=1", "1 AND 2=2", "1 AND 1=2", "1 AND 2=3"])
     assert r.status_code == 200 and r.json()["status"] == "proven", r.text
     res = r.json()["proof_result"]
-    assert "fresh literals" in res["reason"] and len(res["replay_flow_ids"]) == 14      # 5 x 2 + four probes
+    assert "fresh literals" in res["reason"] and len(res["replay_flow_ids"]) == 22      # 5 x 2 + 3 rounds of four probes
     # the probes are the true payload with six-digit literals the test's seeded source picked: N=N, then N=M, then
-    # the same two fresh numbers in both orders: N<M, M<N
+    # the same two fresh numbers in both orders: N<M, M<N (round 1 of 3; each round has literals of its own)
     rng = random.Random(7)
     n = rng.randint(100000, 999999)
-    sent = [q["id"] for q in tgt.seen[-4:]]
+    rounds = [q["id"] for q in tgt.seen[-12:]]
+    assert len({re.search(r"AND (\d+)", v).group(1) for v in rounds[0::4]}) == 3, rounds
+    sent = rounds[:4]
     assert sent[0] == f"1 AND {n}={n}", sent
     a, b = re.fullmatch(r"1 AND (\d{6})=(\d{6})", sent[1]).groups()
     assert a != b, sent
@@ -204,9 +206,9 @@ def test_the_probes_appear_in_the_approval_text(agent_api, tgt, monkeypatch):
     assert r.json()["status"] == "proven", r.text
     d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))
     text = "\n".join(d["detail"])
-    assert d["cost"] == 14 and "these 14 request(s)" in text, text
+    assert d["cost"] == 22 and "these 22 request(s)" in text, text
     probe = [ln for ln in d["detail"] if "engine probe" in ln]
-    assert len(probe) == 4 and all(w in ln for w, ln in zip(("TRUE", "FALSE") * 2, probe)), text
+    assert len(probe) == 4 and all("[3x]" in ln for ln in probe) and all(w in ln for w, ln in zip(("TRUE", "FALSE") * 2, probe)), text
     assert "NNNNNN%3DNNNNNN" in probe[0] and "NNNNNN%3DMMMMMM" in probe[1], text
     assert "NNNNNN%3CMMMMMM" in probe[2] and "MMMMMM%3CNNNNNN" in probe[3], text
     assert any("fresh random" in ln for ln in d["detail"]), text

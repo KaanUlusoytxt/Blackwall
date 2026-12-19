@@ -121,14 +121,19 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   same request with that one parameter value changed.
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
 - timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
-  parameter value changed: delay d (1-8 s), twice d, none.
+  parameter value changed: delay d (1-8 s), twice d, none. The double must be slower than the single by
+  0.5 d (a fixed delay for any odd value is no proof); same status on all.
 - differential: {original_flow_id, true_flow_ids: [2], false_flow_ids: [2]}. Boolean-based injection only:
   the original, two true and two false variants, one parameter value changed, same status throughout.
   The values are one payload that differs only in ONE literal comparison the engine evaluates: true in
   the trues, false in the falses, each value with its own literals (a' AND 1=1-- / a' AND 2=2-- /
   a' AND 1=2-- / a' AND 2=3--; 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50); the original holds no comparison
   and each value starts with it. The engine sends the payload again with literals of its own (N=N, N=M;
-  two numbers also N<M, M<N): the page must follow the truth, not the characters. Other files, ids or empty values are no condition.
+  two numbers also N<M, M<N), 3 rounds: the page must follow the truth, not the characters. Other files, ids or empty values are no condition.
+- timing / differential: the one changed value may be a query / body parameter or ONE cookie's value
+  (Cookie: TrackingId=abc' AND 1=1--; session=x), every other cookie and header byte-identical, no double
+  quotes. Other headers
+  (User-Agent, Referer, X-Forwarded-For) cannot carry these proofs.
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.

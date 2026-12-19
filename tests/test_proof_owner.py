@@ -432,3 +432,18 @@ def test_a_marker_written_through_an_ownerless_listener_is_refused(agent_api, tg
     own = _flow(agent_api, tgt, "/bio", BOB)
     r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
     assert r.status_code == 400 and "stores no owner" in r.json()["detail"], r.text
+
+
+# -- the control identity sees the data too: say so in access terms (there is no payload) --------------------------
+def test_a_control_that_sees_the_data_is_reported_as_an_identity_problem(agent_api, tgt):
+    v = _flow(agent_api, tgt, "/order/2", ALICE)
+    ctl = _flow(agent_api, tgt, "/order/2", ALICE2)          # alice again, another session: sees the order too
+    own = _flow(agent_api, tgt, "/orders", BOB)
+    r = _post(agent_api, tgt, "/order/2", _rm(v, SECRET, ctl, own))
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["status"] == "candidate", j
+    why = j["proof_result"]["reason"]
+    assert f"marker also found in the control flow {ctl}" in why and "payload" not in why, why
+    assert "the control identity sees this data too" in why and "every logged-in user" in why, why
+    assert "meant to see it" in why, why
