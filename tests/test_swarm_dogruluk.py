@@ -52,10 +52,15 @@ def test_an_echo_that_only_makes_the_false_side_longer_is_not_proof():
     assert not r["passed"], r
 
 
+def _false(q):
+    """The target evaluates the AND conditions (= and the < / > of the engine's second probe)."""
+    ops = {"=": lambda a, b: a == b, "<": lambda a, b: int(a) < int(b), ">": lambda a, b: int(a) > int(b)}
+    return any(not ops[op](a, b) for a, op, b in re.findall(r"AND (\d+)\s*(=|<|>)\s*(\d+)", q))
+
+
 def _vuln(q):
     """A real boolean bug that also echoes the (escaped) value: a false AND drops a small line."""
-    conds = re.findall(r"AND (\d+)=(\d+)", q)
-    line = "<div>Sorry, no access.</div>" if any(a != b for a, b in conds) else "<div>Welcome back, dear!</div>"
+    line = "<div>Sorry, no access.</div>" if _false(q) else "<div>Welcome back, dear!</div>"
     return "<html>You searched: " + html.escape(q) + line + PAD + "</html>"
 
 
@@ -66,8 +71,7 @@ def test_real_boolean_with_an_escaped_echo_is_still_proven_by_content():
 
 def test_real_boolean_with_a_length_gap_is_still_proven():
     def page(q):
-        conds = re.findall(r"AND (\d+)=(\d+)", q)
-        return "<html>" + html.escape(q) + ("no results" if any(a != b for a, b in conds) else PAD) + "</html>"
+        return "<html>" + html.escape(q) + ("no results" if _false(q) else PAD) + "</html>"
     r = _diff_run(page, "a", TRUES, FALSES)
     assert r["passed"] and "length" in r["reason"], r
 
