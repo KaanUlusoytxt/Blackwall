@@ -89,6 +89,23 @@ finding stays a candidate with reason "verification needs approval <id>".
   failing proof and call `verify_finding(id)`.
 - `list_findings(status?, run?)`, `verify_finding(id)`.
 
+## Retest (after a fix)
+`POST /api/agent/findings/{id}/retest` body `{session_from_flow_id?}` (MCP `retest_finding`) replays a **proven** finding's
+proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `still_vulnerable` (the proof passes),
+`fixed`, `inconclusive`. `fixed` needs (1) every replay answered with the status class its stored flow got (no error,
+no 5xx, no new 401 / 403, no redirect where there was a page) and (2) the proof failing only because its evidence is
+absent, seen twice: `replay_marker` the marker missing from two exploit replays; `oast` no interaction in two rounds,
+each with its own fresh label (cost x2); `timing` all three rounds sent and every payload / double replay under
+max(baseline) + 0.5 d; `differential` the "no difference" failure after two stable rounds; `state_change` the marker
+missing from two reads after the exploit action (without a reset, a state the proof already changed is
+`inconclusive`). Everything else is `inconclusive` with the reason. `session_from_flow_id`: a History flow on the
+primary flow's origin (in scope; else 404) whose `authz.extract_session_headers` replace the same-named headers of every
+proof flow with the primary flow's session identity (the access-mode control keeps its own); names only in the answer.
+The finding's status, proof_result and updated_at are never written; a retest that sent requests is appended to the
+`retests` column (JSON list, newest 50; added by an idempotent migration). Agents: the checks of a verification through
+the same functions (ownership, strict scope, `charge_verification` as tool `retest_finding`, slot, `proof_replay` audit
+row), at most 3 retests per finding; refusals record nothing (`recorded: false`).
+
 ## hunt
 - The in-process `record_finding` is removed; hunt uses Blackwall's MCP tool. `findings.json` in the run dir is written
   from `GET /api/agent/findings?run=<hunt run id>` at the end (proven + candidates, labelled). `report.md` lists proven first; agent text in it (title, evidence, impact, reproduction, summary) sits in code fences / inline code so it cannot inject Markdown or HTML.

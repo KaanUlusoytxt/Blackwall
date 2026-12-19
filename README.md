@@ -212,6 +212,7 @@ first-class tool calls and help you work a target end to end:
 | `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
 | `check_oast` | Read out-of-band (interactsh) interactions |
 | `get_agent_status` | Your run's budget usage, approvals and policy (see [Agent policy](#agent-policy)) |
+| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable` / `fixed` / `inconclusive` with the reason; `session_from_flow_id` refreshes a stale session; the finding stays proven and the result joins its retest history (see [Proven findings](#proven-findings)) |
 
 The MCP server is a thin client over the running Blackwall HTTP API; it runs over
 **stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
@@ -383,6 +384,15 @@ An agent (a hunt, or Claude Code through the MCP server) records a finding with 
 `candidate` (with `proof_result.reason` saying why) and `false_positive` (set by a human). A slow proof that is still running is stored as a
 `candidate` with `proof_result.state: "verifying"`; `status: "verifying"` is only what `record_finding`/`verify_finding` return meanwhile.
 A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
+
+**Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button in the Agent tab) replays the same proof
+and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs the target to answer every replay as it answered the proven
+requests (same status class: no error, 5xx, 401/403 or login redirect) and the evidence to be cleanly gone twice (two exploit replays
+without the marker, two OAST rounds without an interaction, no delayed timing replay, two stable differential rounds, two reads after
+the exploit action). Anything else, including an unreachable target or a stale session, is `inconclusive` with the reason. For a stale
+session pass `session_from_flow_id`: a fresh flow of the same origin whose Cookie / Authorization / CSRF headers replace the finding's
+own session (names are returned, never values). The finding stays proven; retests are appended to its history (`list_findings`
+shows the newest as `last_retest`). `fixed` means only that this proof no longer passes, not that the vulnerability class is closed.
 
 Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
 
