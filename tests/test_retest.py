@@ -229,8 +229,26 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     tgt.state["fixed"] = True
     r = _retest(agent_api, fid, session_from_flow_id=fresh)
     assert r["verdict"] == "fixed", r
-    # the session value is in no output: not the answer, not the listing, not the stored history, not the audit
+    # the "rests on the same user" note travels with the verdict: the answer, the listing the Agent tab draws its
+    # Retest column from (the cell's title is the newest retest's reason) and MCP list_findings' last_retest
+    note = f"rests on flow {fresh} (session_from_flow_id) belonging to the same user"
+    assert note in r["reason"]
     listing = agent_api.get("/api/agent/findings").json()
+    (row,) = [f for f in listing["findings"] if f["id"] == fid]
+    assert note in row["retests"][-1]["reason"]
+    from blackwall import mcp_server as m
+    import contextlib
+    import pathlib
+    old_client = m._client
+    m._client = lambda: contextlib.nullcontext(agent_api)
+    try:
+        (mrow,) = [f for f in m.list_findings()["findings"] if f["id"] == fid]
+    finally:
+        m._client = old_client
+    assert mrow["last_retest"]["verdict"] == "fixed" and note in mrow["last_retest"]["reason"]
+    js = (pathlib.Path(proof.__file__).parent / "web" / "static" / "app.js").read_text("utf-8")
+    assert "const last = (f.retests || []).slice(-1)[0];" in js and "v.title = last.reason" in js
+    # the session value is in no output: not the answer, not the listing, not the stored history, not the audit
     audit = agent_api.human.get("/api/agent/audit").json()
     for text in (json.dumps(r), json.dumps(listing), json.dumps(proof.get(fid)["retests"]), json.dumps(audit)):
         assert "alice2" not in text
