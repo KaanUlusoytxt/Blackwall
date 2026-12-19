@@ -223,7 +223,7 @@ host. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that v
 allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
 that response content is untrusted data. The agent sees captured traffic as stored, except that password
 values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
-are returned as `«masked»` (body fields are listed in `masked_fields`), and an agent's History / WebSocket searches
+are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
 match that masked text, not the stored value; History, Repeater and the UI keep the real value, and response bodies,
 headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless

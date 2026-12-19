@@ -214,15 +214,25 @@ def mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
 def mask_url(url: Optional[str]) -> Optional[str]:
     """A URL (or a path with a query) as an agent may read it: password values in the query string
     are replaced by MASK (same field names as ``mask_passwords``). Unchanged when there is none."""
+    return mask_url_fields(url)[0]
+
+
+def mask_url_fields(url: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """``mask_url`` plus the names of the query fields it masked (URL-decoded). Idempotent: an already
+    masked value stays MASK and keeps its name, so a second pass (MCP over the engine) lists it too."""
     if not url or "?" not in url:
-        return url
+        return url, []
     head, _, query = url.partition("?")
+    masked: list[str] = []
 
     def form_pair(m: re.Match) -> str:
-        if is_password_field(unquote_plus(m.group(1))) and m.group(2):
+        name = unquote_plus(m.group(1))
+        if is_password_field(name) and m.group(2):
+            masked.append(name)
             return f"{m.group(1)}={MASK}"
         return m.group(0)
-    return head + "?" + _FORM_PAIR_RE.sub(form_pair, query)
+    out = head + "?" + _FORM_PAIR_RE.sub(form_pair, query)
+    return (out, sorted(set(masked))) if masked else (url, [])
 
 
 def search_text(value: Any) -> Optional[str]:
@@ -238,22 +248,26 @@ def search_text(value: Any) -> Optional[str]:
 
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
-    body and the URL query masked, the body's field names in ``masked_fields``. The stored flow is not
+    body and the URL query masked, their field names in ``masked_fields``. The stored flow is not
     changed (a copy is returned)."""
     flow = mask_flow_url(flow)
     body = flow.get("req_body") or {}
     text, masked = mask_passwords(body.get("text"))
     if not masked:
         return flow
-    return {**flow, "req_body": {**body, "text": text}, "masked_fields": masked}
+    return {**flow, "req_body": {**body, "text": text},
+            "masked_fields": sorted(set(masked) | set(flow.get("masked_fields") or ()))}
 
 
 def mask_flow_url(flow: dict) -> dict:
-    """``url`` and ``path`` of a flow / History row with password query values masked (a copy if changed)."""
-    url, path = mask_url(flow.get("url")), mask_url(flow.get("path"))
-    if url == flow.get("url") and path == flow.get("path"):
+    """``url`` and ``path`` of a flow / History row with password query values masked (a copy if changed);
+    the masked query field names go into ``masked_fields``."""
+    url, url_names = mask_url_fields(flow.get("url"))
+    path, path_names = mask_url_fields(flow.get("path"))
+    if not url_names and not path_names:
         return flow
-    return {**flow, "url": url, "path": path}
+    names = sorted(set(url_names) | set(path_names) | set(flow.get("masked_fields") or ()))
+    return {**flow, "url": url, "path": path, "masked_fields": names}
 
 
 def mask_ws_message(msg: dict) -> dict:

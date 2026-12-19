@@ -441,6 +441,7 @@ def _header_pairs(headers) -> list[list[str]]:
 from blackwall.agentpolicy import MASK, PASSWORD_FIELDS  # noqa: E402,F401  (re-exported for callers/tests)
 from blackwall.agentpolicy import is_password_field as _is_password_field  # noqa: E402,F401
 from blackwall.agentpolicy import mask_passwords as _mask_passwords  # noqa: E402
+from blackwall.agentpolicy import mask_url_fields as _mask_url_fields  # noqa: E402
 
 
 def _parse_target(target: str) -> tuple[str, str, int]:
@@ -548,6 +549,7 @@ def get_history(
     exist. Returns compact summaries only (no body, no full url: it is scheme + host +
     path; `scheme` appears only when it is not https and `port` only when it is not the
     scheme's default). A long path is cut at max_path_chars and marked `path_truncated`.
+    Password values in the path's query are shown as "«masked»" and named in `masked_fields`.
     Call get_flow with a returned id for the full request/response.
 
     Args:
@@ -592,7 +594,8 @@ def get_history(
     # at the 1000 cap the extra row cannot be asked: a full page then says "more" (the next call may be empty)
     more = paging and (len(flows) > limit or len(flows) >= 1000)
     for f in flows[:limit]:
-        path = f["path"] or ""
+        path, url_masked = _mask_url_fields(f["path"] or "")     # password query values (the engine masks too)
+        url_masked = sorted(set(url_masked) | set(f.get("masked_fields") or ()))
         row = {
             "id": f["id"], "method": f["method"], "status": f.get("status_code"),
             "host": f["host"], "path": path,
@@ -603,6 +606,8 @@ def get_history(
         if max_path_chars > 0 and len(path) > max_path_chars:
             row["path"] = path[:max_path_chars]
             row["path_truncated"] = True
+        if url_masked:
+            row["masked_fields"] = url_masked
         scheme = f.get("scheme") or "https"
         if scheme != "https":
             row["scheme"] = scheme
@@ -633,8 +638,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     (clipped to max_body_chars). A failed flow carries "error" instead of the response parts.
     Example: parts=["request_body"] to read just a JSON request body without the headers.
 
-    Password values in the request body (fields such as password, passwd, pwd, pass,
-    current_password, new_password, password_confirmation, passphrase) are shown as "«masked»"
+    Password values in the request body and in the URL query (fields such as password, passwd, pwd,
+    pass, current_password, new_password, password_confirmation, passphrase) are shown as "«masked»"
     and listed in "masked_fields"; History keeps the real value (the user's record, and
     Repeater replays it). Response bodies, cookies and tokens are never masked.
 
@@ -674,7 +679,11 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     masked: list[str] = []
     if req_text:
         req_text, masked = _mask_passwords(req_text)
-    masked = sorted(set(masked) | set(f.get("masked_fields") or ()))   # the engine masks agent reads too
+    # password values in the URL query too (same field names; History keeps them)
+    f["url"], url_masked = _mask_url_fields(f.get("url"))
+    f["path"], path_masked = _mask_url_fields(f.get("path"))
+    url_masked = sorted(set(url_masked) | set(path_masked))
+    masked = sorted(set(masked) | set(url_masked) | set(f.get("masked_fields") or ()))   # the engine masks too
     decoding = {k: v for k, v in (("request_body", req_dec), ("response_body", resp_dec)) if v}
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers", []))
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers", []))
@@ -687,8 +696,9 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         for p in FLOW_PARTS:
             if p in parts and not (p.startswith("response_") and f.get("error")):
                 out[p] = values[p]
-        if masked and "request_body" in parts:
-            out["masked_fields"] = masked
+        shown_masked = masked if "request_body" in parts else url_masked    # (the url is always shown)
+        if shown_masked:
+            out["masked_fields"] = shown_masked
         shown = {k: v for k, v in decoding.items() if k in out}
         if shown:
             out["body_decoding"] = shown
@@ -727,7 +737,7 @@ def get_ws_messages(
     connection, oldest first (id, direction c2s = client to server / s2c = server to
     client, type, content, injected). Binary content is shown as its size only. Read-only.
     In c2s messages password values are shown as "«masked»" and listed in "masked_fields" (as in
-    get_flow's request bodies).
+    get_flow's request bodies); so are password values in a connection's path query.
 
     Args:
         flow_id: a flow_id from the connection list (omit to list connections).
@@ -743,13 +753,16 @@ def get_ws_messages(
             r = c.get("/api/ws/flows", params={"limit": max(1, min(limit or 20, 1000)),
                                                **({"host": host} if host else {})})
         _raise_for(r)
-        return [
-            {"flow_id": f["flow_id"], "host": f["host"],
-             "path": (f.get("path") or "")[:100] + ("..." if len(f.get("path") or "") > 100 else ""),
-             "state": f["state"], "messages": f.get("msg_count") or 0,
-             "last_message_at": f.get("last_msg_at")}
-            for f in r.json().get("flows", [])
-        ]
+        rows = []
+        for f in r.json().get("flows", []):
+            path, url_masked = _mask_url_fields(f.get("path") or "")   # password query values (engine masks too)
+            url_masked = sorted(set(url_masked) | set(f.get("masked_fields") or ()))
+            rows.append({"flow_id": f["flow_id"], "host": f["host"],
+                         "path": path[:100] + ("..." if len(path) > 100 else ""),
+                         "state": f["state"], "messages": f.get("msg_count") or 0,
+                         "last_message_at": f.get("last_msg_at"),
+                         **({"masked_fields": url_masked} if url_masked else {})})
+        return rows
     if not flow_id or not all(ch.isalnum() or ch in "-_" for ch in flow_id):
         raise _RefusedValue("flow_id must be an id from the connection list")   # it goes into the URL path
     with _client() as c:
