@@ -95,6 +95,9 @@ def api_agent_policy_get():
 
 @router.post("/api/agent/policy")
 def api_agent_policy_set(body: dict):
+    for k in ("budget", "approval"):
+        if body.get(k) is not None and not isinstance(body[k], dict):
+            raise HTTPException(400, f"{k} must be an object")
     data = dict(config.load())
     cur = agentpolicy.policy()
     merged = {"budget": dict(cur["budget"], **(body.get("budget") or {})),
