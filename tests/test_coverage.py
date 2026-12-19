@@ -198,6 +198,28 @@ def test_untested_only_order_limit():
     assert one["summary"]["rows_truncated"] is True and one["summary"]["endpoints"] == 3
 
 
+def test_options_preflights_left_out_and_counted(api):
+    h = _host()
+    _flow(h, "/api/items")
+    _flow(h, "/api/items", method="OPTIONS", status=204)
+    _flow(h, "/api/users/7", method="OPTIONS", status=204)
+    _flow(h, "/api/users/7", method="OPTIONS", source="scanner")
+    out = _cov(host=h)
+    assert [(r["method"], r["path"]) for r in out["endpoints"]] == [("GET", "/api/items")]
+    s = out["summary"]
+    assert s["endpoints"] == 1 and s["untested"] == 1 and s["tested"] == 0 and s["by_kind"]["scan"] == 0
+    assert s["options_excluded"] == 2
+    full = _cov(host=h, include_options=True)
+    assert {(r["method"], r["path"]) for r in full["endpoints"]} == {
+        ("GET", "/api/items"), ("OPTIONS", "/api/items"), ("OPTIONS", "/api/users/{id}")}
+    assert full["summary"]["endpoints"] == 3 and full["summary"]["options_excluded"] == 0
+    assert full["summary"]["by_kind"]["scan"] == 1
+    d = api.get("/api/coverage", params={"host": h}).json()
+    assert d["summary"]["options_excluded"] == 2 and len(d["endpoints"]) == 1
+    d = api.get("/api/coverage", params={"host": h, "include_options": "true"}).json()
+    assert d["summary"]["endpoints"] == 3
+
+
 def test_window_truncated(monkeypatch):
     h = _host()
     monkeypatch.setattr(coverage, "WINDOW", 5)
@@ -285,6 +307,16 @@ def test_mcp_get_coverage_passes_engine_answer(engine):  # noqa: F811
     assert mcp_server.get_coverage(host=h) == engine.get("/api/coverage", params={"host": h}).json()
     un = mcp_server.get_coverage(host=h, untested_only=True, limit=5000)       # limit is clamped, not refused
     assert [r["path"] for r in un["endpoints"]] == ["/a"]
+
+
+def test_mcp_get_coverage_options(engine):  # noqa: F811
+    h = _host()
+    _flow(h, "/a")
+    _flow(h, "/a", method="OPTIONS")
+    out = mcp_server.get_coverage(host=h)
+    assert [r["method"] for r in out["endpoints"]] == ["GET"] and out["summary"]["options_excluded"] == 1
+    out = mcp_server.get_coverage(host=h, include_options=True)
+    assert {r["method"] for r in out["endpoints"]} == {"GET", "OPTIONS"}
 
 
 # -- performance guard ---------------------------------------------------------------------------------
