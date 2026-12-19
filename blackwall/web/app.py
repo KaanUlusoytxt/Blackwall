@@ -3518,6 +3518,7 @@ async def _oast_loop() -> None:
             if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
                 del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
             OAST_STATE["error"] = None
+            OAST_STATE["last_ok"] = time.time()          # a retest needs a successful poll after its replay
         except (oast.InteractshError, collaborator.CollaboratorError) as exc:
             OAST_STATE["error"] = str(exc)
         except Exception as exc:  # keep the loop alive

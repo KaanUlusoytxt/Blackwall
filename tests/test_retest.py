@@ -23,6 +23,7 @@ import pytest
 from blackwall import config, db, project, proof
 
 SECRET = "bobs-secret-7731"
+LOGIN = "<html><body>Please log in to continue. <form>user / password</form></body></html>"
 MARK = "role: administrator"
 USERS = {"alice": "alice", "alice2": "alice", "carol": "carol"}      # session id -> user (alice2: alice logged in again)
 
@@ -49,6 +50,8 @@ class _RH(BaseHTTPRequestHandler):
         status, body = 200, ""
         if st["error"]:
             status, body = 500, "internal error"
+        elif st.get("soft") and (user is None or u.path == "/o"):     # 200 login / WAF page instead of an error
+            body = LOGIN
         elif u.path.startswith("/order/"):            # IDOR: any logged-in user reads any order (until fixed)
             n = u.path.rsplit("/", 1)[1]
             if user is None:
@@ -176,18 +179,22 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     assert r["verdict"] == "still_vulnerable" and r["status"] == "proven" and r["recorded"] is True
     assert len(r["replay_flow_ids"]) == 4 and [x["status"] for x in r["responses"]] == [200] * 4
     tgt.state["fixed"] = True
-    r = _retest(agent_api, fid)
+    r = _retest(agent_api.human, fid)          # an access proof of a logged-in identity has no witness on its own
+    assert r["verdict"] == "inconclusive" and "witness" in r["reason"] and "session_from_flow_id" in r["reason"], r
+    fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)   # alice's own page, made now: the witness
+    r = _retest(agent_api, fid, session_from_flow_id=fresh)
     assert r["verdict"] == "fixed", r
     assert "2 replays" in r["reason"] and "does not mean the vulnerability class is closed" in r["reason"]
-    assert len(r["replay_flow_ids"]) == 2                     # the exploit, seen twice without the marker
-    r = _retest(agent_api.human, fid)                          # a human retests too
+    assert f"flow {fresh}" in r["reason"] and "same user" in r["reason"]
+    assert len(r["replay_flow_ids"]) == 3                     # the exploit, seen twice without the marker + the witness
+    r = _retest(agent_api.human, fid, session_from_flow_id=fresh)   # a human retests too
     assert r["verdict"] == "fixed" and r["by"] == "human"
     after = proof.get(fid)
     for k in ("status", "proof", "proof_result", "created_at", "updated_at", "flow_ids", "title"):
         assert after[k] == before[k], k
     hist = after["retests"]
-    assert [e["verdict"] for e in hist] == ["still_vulnerable", "fixed", "fixed"]
-    assert [e["by"] for e in hist] == ["agent", "agent", "human"] and hist[0]["run"]
+    assert [e["verdict"] for e in hist] == ["still_vulnerable", "inconclusive", "fixed", "fixed"]
+    assert [e["by"] for e in hist] == ["agent", "human", "agent", "human"] and hist[0]["run"]
     assert all(e["at"] >= before["created_at"] and e["kind"] == "replay_marker" for e in hist)
     listed = agent_api.get("/api/agent/findings").json()["findings"][0]
     assert listed["status"] == "proven" and listed["retests"][-1]["verdict"] == "fixed"
@@ -305,12 +312,13 @@ def test_budget_is_charged_up_front_and_refunded(agent_api, tgt):
     _retest(agent_api, fid)
     assert _used(agent_api) == used + 4                      # the four replays of the proof
     tgt.state["fixed"] = True
+    fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)
     used = _used(agent_api)
-    _retest(agent_api, fid)
-    assert _used(agent_api) == used + 2                      # 4 charged, 2 sent, 2 refunded
+    _retest(agent_api, fid, session_from_flow_id=fresh)
+    assert _used(agent_api) == used + 3          # 4 + 1 witness charged; 2 exploit replays + the witness sent
     rows = agent_api.human.get("/api/agent/audit").json()["audit"]
     rep = [a for a in rows if a["tool"] == "proof_replay" and a["path"].endswith("/retest")]
-    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 2
+    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 3
     assert any(a["tool"] == "retest_finding" for a in rows)
 
 
@@ -381,7 +389,7 @@ def test_reflected_xss_fixed_by_encoding(agent_api, tgt):
     assert _retest(agent_api, r["id"])["verdict"] == "still_vulnerable"
     tgt.state["fixed"] = True
     res = _retest(agent_api, r["id"])
-    assert res["verdict"] == "fixed" and "verbatim" in res["reason"]
+    assert res["verdict"] == "fixed" and "verbatim" in res["reason"], res["reason"]
 
 
 def _bool(c, t):
@@ -449,11 +457,12 @@ def test_redirect_where_the_proof_got_a_page_is_inconclusive():
     assert res["verdict"] == "inconclusive" and "redirect" in res["reason"]
 
 
-def _row(i, q, cookie=None):
-    hs = [["Cookie", cookie]] if cookie else []
+def _row(i, q, cookie=None, body=None, status=200, resp_headers=None, headers=None):
+    hs = ([["Cookie", cookie]] if cookie else []) + (headers or [])
     return {"id": i, "method": "GET", "url": f"http://127.0.0.1:9/x?q={q}", "scheme": "http", "host": "127.0.0.1",
-            "port": 9, "req_headers": json.dumps(hs), "req_body": None, "status_code": 200, "owner": None,
-            "source": "repeater"}
+            "port": 9, "req_headers": json.dumps(hs), "req_body": None, "status_code": status, "owner": None,
+            "source": "repeater", "resp_body": body.encode() if body is not None else None,
+            "resp_headers": json.dumps(resp_headers or [])}
 
 
 class _FakeInteractsh:
@@ -479,7 +488,15 @@ def fake_oast(monkeypatch):
     monkeypatch.setitem(proof._RUN, "oast", functools.partial(proof._oast, wait_s=1.0, poll_s=0.1))
     st = eng.OAST_STATE
     st["mine"], st["fake"] = client.issued[0], client
+    alive = {"on": True}
+
+    def polls():                                  # the OAST loop's successful polls (it stamps last_ok)
+        while alive["on"]:
+            st["last_ok"] = time.time()
+            time.sleep(0.1)
+    threading.Thread(target=polls, daemon=True).start()
     yield st
+    alive["on"] = False
     eng.OAST_STATE.clear()
     eng.OAST_STATE.update(saved)
 
@@ -655,3 +672,145 @@ def test_hunt_findings_and_report_show_the_last_retest(tmp_path):
     assert item["status"] == "proven" and item["last_retest"]["verdict"] == "fixed"
     lines = "\n".join(ha._finding_lines(item, True))
     assert "Last retest: ` fixed `: ` marker gone `" in lines
+
+
+# -- review round: a soft failure (200 login / WAF page, redirect to login, a borrowed identity, a broken OAST poll)
+# is never "fixed": "fixed" needs a witness, a replay of a flow the fix does not touch that answers as it did ------
+def _login(row, t):
+    return {"id": 5, "status_code": 200, "duration_ms": 30, "resp_body": {"text": LOGIN}}
+
+
+def test_soft_logout_is_not_fixed_replay_marker():
+    rows = {1: _row(1, "a", cookie="sid=a", body=f"order: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body="none")}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    res = proof.retest(p, rows, _login)
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
+
+
+def test_soft_logout_is_not_fixed_differential():
+    rows = {i: _row(i, q, cookie="sid=a", body=b) for i, q, b in (
+        (1, "x", "results: " + "r" * 600), (2, "x AND 1=1", "results: " + "r" * 600),
+        (3, "x AND 2=2", "results: " + "r" * 600), (4, "x AND 1=2", "no results"), (5, "x AND 3=4", "no results"))}
+    p = {"kind": "differential", "original_flow_id": 1, "true_flow_ids": [2, 3], "false_flow_ids": [4, 5]}
+    res = proof.retest(p, rows, _login)
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
+
+
+def test_soft_logout_is_not_fixed_timing():
+    rows = {i: _row(i, q, cookie="sid=a", body="ok") for i, q in ((1, "x"), (2, "SLEEP(2)"), (3, "SLEEP(4)"))}
+    p = {"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": 2.0}
+    res = proof.retest(p, rows, _login)
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
+
+
+def test_stored_status_unknown_is_inconclusive():
+    rows = {1: _row(1, "a", cookie="sid=a", status=None), 2: _row(2, "a", cookie="sid=b", body="none")}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 302, "resp_headers": [["Location", "/login"]],
+                                                "resp_body": {"text": ""}})
+    assert res["verdict"] == "inconclusive", res
+
+
+def test_redirect_to_another_place_than_the_proven_redirect_is_inconclusive():
+    loc = [["Location", "/order/view"]]
+    rows = {1: _row(1, "a", cookie="sid=a", status=302, resp_headers=loc, body=""),
+            2: _row(2, "a", cookie="sid=b", status=302, resp_headers=loc, body="")}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 302, "resp_headers": [["Location", "/login"]],
+                                                "resp_body": {"text": ""}})
+    assert res["verdict"] == "inconclusive" and "/login" in res["reason"], res
+
+
+def test_a_truncated_answer_is_inconclusive():
+    rows = {i: _row(i, q, cookie="sid=a", body="ok") for i, q in ((1, "x"), (2, "SLEEP(2)"), (3, "SLEEP(4)"))}
+    p = {"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": 2.0}
+    res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 30, "resp_body": {"text": "ok"},
+                                                "session_notes": ["body truncated: more than 1 bytes on the wire"]})
+    assert res["verdict"] == "inconclusive" and "truncated" in res["reason"], res
+
+
+def test_a_connection_cut_mid_body_has_no_status(api, wire, scan_scope):
+    """K7: the Repeater never hands back a half body with a status: a cut connection is an error (no status)."""
+    wire.responses[b"/cut"] = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nonly a part"
+    d = api.post("/api/repeater/send", json={"method": "GET", "url": wire.origin + "/cut", "timeout": 5}).json()
+    assert d["status_code"] is None and d["error"], d
+
+
+def test_with_session_refuses_a_primary_without_identity_and_a_mixed_session():
+    rows = {1: _row(1, "a"), 2: _row(2, "a", cookie="sid=b")}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    with pytest.raises(proof.ProofError, match="no session"):
+        proof.with_session(p, rows, _row(9, "z", cookie="sid=admin"))
+    rows = {1: _row(1, "a", cookie="sid=a", headers=[["Authorization", "Bearer old"]]), 2: _row(2, "a", cookie="sid=b")}
+    with pytest.raises(proof.ProofError, match="Authorization"):
+        proof.with_session(p, rows, _row(9, "z", cookie="sid=new"))
+
+
+def test_the_control_identity_is_refused_as_session(agent_api, tgt):
+    v = _flow(agent_api, tgt, "/order/2", headers=ALICE)
+    ctl = _flow(agent_api, tgt, "/order/2", headers=CAROL)
+    r = _record(agent_api, tgt, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET},
+                "/order/2")
+    other_carol = _flow(agent_api, tgt, "/order/1", headers=CAROL)
+    for sess in (ctl, other_carol):
+        res = agent_api.post(f"/api/agent/findings/{r['id']}/retest", json={"session_from_flow_id": sess})
+        assert res.status_code == 400 and "control" in res.json()["detail"], res.text
+    assert proof.get(r["id"])["retests"] == []
+
+
+def test_soft_logout_state_change_is_not_fixed(agent_api, tgt):
+    x = _flow(agent_api, tgt, "/profile", "POST", ALICE + FORM, "name=a&is_admin=1")
+    k = _flow(agent_api, tgt, "/profile", "POST", ALICE + FORM, "name=a")
+    chk = _flow(agent_api, tgt, "/profile", headers=ALICE)
+    rs = _flow(agent_api, tgt, "/profile/reset", "POST", ALICE)
+    p = {"kind": "state_change", "marker": MARK, "action_flow_id": x, "control_action_flow_id": k,
+         "check_flow_id": chk, "reset_flow_id": rs}
+    r = _record(agent_api, tgt, [x], p, "/profile", "mass-assignment")
+    assert r["status"] == "proven", r
+    tgt.state["valid"], tgt.state["soft"] = {"carol"}, True        # alice's session expired: 200 login pages
+    res = _retest(agent_api, r["id"])
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
+
+
+def test_waf_page_on_oast_is_not_fixed(agent_api, tgt, fake_oast):
+    mine = fake_oast["mine"]
+    fid = _flow(agent_api, tgt, f"/o?q={mine}.oast.example")
+    _calls_back(fake_oast, 1)
+    r = _record(agent_api, tgt, [fid], {"kind": "oast", "flow_id": fid, "oast_id": mine}, "/o", "ssrf")
+    assert r["status"] == "proven", r
+    tgt.state["soft"] = True                                      # a WAF answers 200 with its own page
+    res = _retest(agent_api, r["id"])
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
+
+
+def test_broken_oast_polling_is_not_fixed(agent_api, tgt, fake_oast):
+    mine = fake_oast["mine"]
+    fid = _flow(agent_api, tgt, f"/o?q={mine}.oast.example")
+    _calls_back(fake_oast, 1)
+    r = _record(agent_api, tgt, [fid], {"kind": "oast", "flow_id": fid, "oast_id": mine}, "/o", "ssrf")
+    assert r["status"] == "proven", r
+    fake_oast["error"] = "interactsh poll failed: connection refused"
+    res = _retest(agent_api, r["id"])
+    assert res["verdict"] == "inconclusive" and "poll" in res["reason"], res
+
+
+def test_a_retest_that_sent_nothing_is_not_recorded_or_counted(agent_api, tgt, fake_oast):
+    mine = fake_oast["mine"]
+    fid = _flow(agent_api, tgt, f"/o?q={mine}.oast.example")
+    _calls_back(fake_oast, 1)
+    r = _record(agent_api, tgt, [fid], {"kind": "oast", "flow_id": fid, "oast_id": mine}, "/o", "ssrf")
+    assert r["status"] == "proven", r
+    fake_oast["client"] = None                                    # no OAST session: nothing can be sent
+    for _ in range(proof.MAX_RETESTS + 1):
+        res = _retest(agent_api, r["id"])
+        assert res["verdict"] == "inconclusive" and res["recorded"] is False and res["replay_flow_ids"] == []
+    assert proof.get(r["id"])["retests"] == []
+
+
+def test_a_damaged_history_does_not_break_a_retest(agent_api, tgt):
+    fid = _idor(agent_api, tgt)
+    conn = proof._connect()
+    conn.execute("UPDATE agent_findings SET retests='[1, \"x\", null]' WHERE id=?", (fid,))
+    conn.close()
+    assert proof.get(fid)["retests"] == []
+    assert _retest(agent_api, fid)["verdict"] == "still_vulnerable"
