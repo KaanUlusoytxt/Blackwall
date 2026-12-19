@@ -440,7 +440,7 @@ and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three t
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
 differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
-control, first read) answering as it did when stored (same status, body length within 5 %, same redirect target), so a 200 login or WAF page after a session
+control, first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id`, a fresh GET of the same user on the same origin, whose Cookie / Authorization / CSRF headers
 replace the finding's session and which is replayed once as the witness (names are returned, never values; the control's session is

@@ -1878,7 +1878,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
         (state_change). (3) A WITNESS: a request the fix does not touch answers exactly as it did
-        when stored (same status, body length within 5 %, same redirect target), so the session is
+        when stored (same status, body length within 5 %, the same page once tokens / numbers are
+        masked, same redirect target), so the session is
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the
         baseline (timing), the original (differential), the first read or the control action
         (state_change), the control (reflection XSS; an access proof whose exploit carries no

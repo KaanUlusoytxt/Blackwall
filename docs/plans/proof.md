@@ -101,7 +101,10 @@ proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `
    `timing` all three rounds and every payload / double replay under max(baseline) + 0.5 d; `differential` "no
    difference" after two stable rounds; `state_change` two reads after the exploit action without the marker);
 3. a **witness**: a flow the fix does not touch, replayed (once more if the proof stopped before it, inside the plan)
-   and answering as stored: same status, same Location for a 3xx, body length within 5 %.
+   and answering as stored: same status, same Location for a 3xx, body length within 5 %, and the same page: at least
+   80 % (`WITNESS_SIMILARITY`) of the pieces (`active.chunks`: tags, text runs, lines, JSON items) of both bodies match
+   once dynamic values are masked (`active.mask_dynamic`, Dice share), so a login / WAF page of the same size is no
+   witness.
 
 | kind | witness |
 |---|---|
