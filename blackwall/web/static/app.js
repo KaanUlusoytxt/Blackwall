@@ -3191,7 +3191,9 @@ $("#ds-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/c
 function azCell(x) {
   if (!x) return el("td", { text: "—" });
   return el("td", { class: "az-" + x.verdict, title: (x.reason || "") + (x.snippet ? "\n" + x.snippet : ""),
-    text: `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
+    text: x.status == null && x.verdict === "unknown"      // not sent: the original gave nothing to compare
+      ? `— · ${t("az.v." + x.verdict, null, x.verdict)}`
+      : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
 }
 $("#az-start").onclick = async () => {
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),

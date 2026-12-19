@@ -45,6 +45,16 @@ def test_agent_low_from_flow_id_out_of_scope_looks_absent(lab, flow_cleanup):
     assert lab.out.hits == 0
 
 
+def test_agent_priv_from_flow_id_out_of_scope_looks_absent(lab, flow_cleanup):
+    inn = _history_flow("127.0.0.1", lab.inn.port)
+    fid = _history_flow("127.0.0.2", lab.out.port)
+    out = _authz(lab.api, flow_ids=[inn], priv_from_flow_id=fid)
+    missing = _authz(lab.api, flow_ids=[inn], priv_from_flow_id=_MISSING)
+    _same(out, missing)
+    assert "127.0.0.2" not in out.text
+    assert lab.out.hits == 0
+
+
 def test_human_out_of_scope_keeps_explicit_403(lab, flow_cleanup):
     fid = _history_flow("127.0.0.2", lab.out.port)
     inn = _history_flow("127.0.0.1", lab.inn.port)

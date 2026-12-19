@@ -83,6 +83,14 @@ class _App(BaseHTTPRequestHandler):
                 self.wfile.write(text.encode())
                 return
             return self._reply(200, "<html><body>" + "Space content. " * 600 + "</body></html>")
+        if path.startswith("/etag/") or path.startswith("/always304/"):   # conditional GET: 304 with no body
+            if path.startswith("/always304/") or self.headers.get("If-None-Match") \
+                    or self.headers.get("If-Modified-Since"):
+                self.send_response(304)
+                self.send_header("ETag", '"v1"')
+                self.end_headers()
+                return
+            return self._reply(200, json.dumps({"portal": pid, "secret": "data-of-" + pid, "notes": NOTES.get(pid, "n/a")}))
         if path.startswith("/api/files/delete"):   # 200 whatever happens; the body tells
             return self._reply(200, '{"deleted": true}' if me == "100" else '{"deleted": false}')
         if path == "/api/grant":           # state-changing: the 2nd grant by the owner fails
@@ -276,7 +284,8 @@ def test_mcp_run_authz_payload_mapping(monkeypatch):
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "*.example.com")
     mcp_server.run_authz(host="a.example.com", path_prefix="/api", low_from_flow_id=7, unauth=False,
                          replace=[{"from": "1", "to": "2"}], swap_with_privileged=True, enforce_regex="denied", max_requests=9,
-                         low_header_names=["cookie", "x-api-key"], csrf_patterns=["^x-csrf"])
+                         low_header_names=["cookie", "x-api-key"], csrf_patterns=["^x-csrf"], priv_from_flow_id=8)
+    assert sent["priv_from_flow_id"] == 8
     assert sent["low_header_names"] == ["cookie", "x-api-key"] and sent["csrf_patterns"] == ["^x-csrf"]
     assert sent["host"] == "a.example.com" and sent["low_from_flow_id"] == 7 and sent["unauth"] is False
     assert sent["replace"] == [{"from": "1", "to": "2"}] and sent["swap_with_privileged"] is True

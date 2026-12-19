@@ -237,6 +237,8 @@ _ERR_EN = {
     "Mesaj artık beklemede değil": "Message is no longer pending",
     "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı":
         "No session header (Cookie/Authorization/CSRF) found in the flow",
+    "priv_from_flow_id: akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı":
+        "priv_from_flow_id: no session header (Cookie/Authorization/CSRF) found in the flow",
     "swap_with_privileged için replace gerekli": "swap_with_privileged requires replace",
 }
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
@@ -2277,6 +2279,7 @@ class AuthzIn(BaseModel):
     path_prefix: Optional[str] = None
     low_headers: str = ""          # "Cookie: session=..." lines for the low-privileged user
     low_from_flow_id: Optional[int] = None   # take the low-privileged session from this History flow
+    priv_from_flow_id: Optional[int] = None  # fresh privileged session for re-sent originals (same rule as low)
     low_header_names: list[str] = Field(default_factory=lambda: list(authz.AUTH_HEADERS))
     csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
     replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
@@ -2324,6 +2327,23 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
         conn.close()
 
 
+def _authz_session_flow(fid: int, body: AuthzIn):
+    """(row, host, request headers, session headers) of the History flow an authz session is taken from
+    (``low_from_flow_id`` / ``priv_from_flow_id``): Cookie, Authorization and CSRF/XSRF headers by
+    ``low_header_names`` / ``csrf_patterns``. Out of an agent's scope it is as absent as an unknown id."""
+    conn = db.connect()
+    try:
+        r = db.get_flow_raw(conn, fid)
+    finally:
+        conn.close()
+    host = (httpx.URL(r["url"]).host or "").lower() if r is not None else ""
+    if r is None or not _agent_may_read(host):   # out of an agent's scope: as if absent
+        raise HTTPException(404, "Akış bulunamadı")
+    _require_scope(host)
+    fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
+    return r, host, fh, authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
+
+
 @app.post("/api/authz")
 async def api_authz(body: AuthzIn):
     low = authz.parse_header_lines(body.low_headers)
@@ -2334,17 +2354,7 @@ async def api_authz(body: AuthzIn):
     except re.error as exc:
         raise HTTPException(400, f"Geçersiz CSRF deseni: {exc}")
     if body.low_from_flow_id is not None:
-        conn = db.connect()
-        try:
-            r = db.get_flow_raw(conn, body.low_from_flow_id)
-        finally:
-            conn.close()
-        low_host = (httpx.URL(r["url"]).host or "").lower() if r is not None else ""
-        if r is None or not _agent_may_read(low_host):   # out of an agent's scope: as if absent
-            raise HTTPException(404, "Akış bulunamadı")
-        _require_scope(low_host)
-        fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
-        got = authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
+        r, low_host, fh, got = _authz_session_flow(body.low_from_flow_id, body)
         if not got and not low:
             raise HTTPException(400, "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
         typed = {k.lower() for k, _ in low}      # typed lines win over the flow's
@@ -2352,9 +2362,20 @@ async def api_authz(body: AuthzIn):
         # CSRF token(s) the low session sends in its body ({"_csrf": ...}): they replace the same-named
         # fields of the tested request's body in the low replay
         low_body_csrf = [list(x) for x in authz.body_csrf_fields(r["req_body"], fh, csrf_rx)]
+    # a fresh privileged session for re-sent originals: same rule, same checks as the low session's flow.
+    # Its header values stay in this request handler (never in the job, which is served as JSON)
+    priv: list[tuple[str, str]] = []
+    priv_host = ""
+    if body.priv_from_flow_id is not None:
+        _r, priv_host, _fh, priv = _authz_session_flow(body.priv_from_flow_id, body)
+        if not priv:
+            raise HTTPException(400, "priv_from_flow_id: akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
     # Headers removed from every replay before the low session is added (and from the
     # unauthenticated one): the privileged credentials must never leak into either.
-    strip = sorted({*authz.AUTH_HEADERS, *(n.lower() for n in body.low_header_names), *(k.lower() for k, _ in low)})
+    strip = sorted({*authz.AUTH_HEADERS, *(n.lower() for n in body.low_header_names), *(k.lower() for k, _ in low),
+                    *(k.lower() for k, _ in priv)})
+    # what the fresh privileged session replaces in a re-sent original (names only)
+    priv_strip = sorted({*authz.AUTH_HEADERS, *(n.lower() for n in body.low_header_names), *(k.lower() for k, _ in priv)})
     strip_rx = csrf_rx.pattern
     repl = [(x.from_, x.to) for x in body.replace if x.from_]
     if not low and not body.unauth and not (body.swap_with_privileged and repl):
@@ -2386,9 +2407,12 @@ async def api_authz(body: AuthzIn):
         if low_host and (httpx.URL(b.url).host or "").lower() != low_host:
             raise HTTPException(400, f"low_from_flow_id host '{low_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
+        if priv_host and (httpx.URL(b.url).host or "").lower() != priv_host:
+            raise HTTPException(400, f"priv_from_flow_id host '{priv_host}' differs from the tested request host "
+                                     f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
-                        low_body_csrf=low_body_csrf,
+                        low_body_csrf=low_body_csrf, priv_strip=priv_strip,
                         delay_ms=max(0, body.delay_ms), total=len(bases), rows=[],
                         selected=len(selected), not_tested=len(selected) - len(bases), **cut)
 
@@ -2402,7 +2426,7 @@ async def api_authz(body: AuthzIn):
                 def report(itype, b, evidence, r, confidence="firm", _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
                 stored, own = _authz_history(fid, base, low)
-                row = await authz.test_request(job, base, send, report, stored, own)
+                row = await authz.test_request(job, base, send, report, stored, own, priv or None)
                 row["flow_id"] = fid
                 job["rows"].append(row)
                 job["done"] += 1
