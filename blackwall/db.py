@@ -416,7 +416,7 @@ def list_flows(
     if path_prefix:
         where.append(f"{path_col} LIKE ? ESCAPE '\\'")
         args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
-    if after_id:
+    if after_id is not None:
         where.append("id > ?")
         args.append(after_id)
     for ex in exclude or ():
@@ -429,7 +429,7 @@ def list_flows(
     if where:
         sql += " WHERE " + " AND ".join(where)
     # after_id pages forward (oldest first, no gaps); otherwise newest first (History table)
-    sql += " ORDER BY id ASC" if after_id else " ORDER BY id DESC"
+    sql += " ORDER BY id ASC" if after_id is not None else " ORDER BY id DESC"
     out: list[dict] = []
     skipped = 0
     for r in conn.execute(sql, args):

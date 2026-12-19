@@ -474,7 +474,7 @@ def api_flows(
     highlighted_only: bool = False,
     host: Optional[str] = None,
     path_prefix: Optional[str] = None,
-    after_id: int = Query(0, ge=0),
+    after_id: Optional[int] = Query(None, ge=0),
     exclude: list[str] = Query(default=[]),
 ):
     host_filter = None
@@ -2231,9 +2231,9 @@ async def api_authz(body: AuthzIn):
             r = db.get_flow_raw(conn, body.low_from_flow_id)
         finally:
             conn.close()
-        if r is None:
+        low_host = (httpx.URL(r["url"]).host or "").lower() if r is not None else ""
+        if r is None or not _agent_may_read(low_host):   # out of an agent's scope: as if absent
             raise HTTPException(404, "Akış bulunamadı")
-        low_host = (httpx.URL(r["url"]).host or "").lower()
         _require_scope(low_host)
         fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
         got = authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
@@ -2267,6 +2267,8 @@ async def api_authz(body: AuthzIn):
         selected = _scan_bases(conn, sb, window)
     finally:
         conn.close()
+    if netguard.agent_ctx.get():   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
+        selected = [(f, b) for f, b in selected if _agent_may_read(httpx.URL(b.url).host)]
     bases = selected[:max(1, min(body.max_requests, 1000))]
     if not bases:
         raise HTTPException(400, "Taranacak istek bulunamadı")

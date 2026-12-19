@@ -312,7 +312,7 @@ def test_run_authz_host_filter_out_of_scope(lab):
     fid = _history_flow("127.0.0.2", lab.out.port)
     r = lab.api.post("/api/authz", json={"host": "127.0.0.2", "low_headers": "Cookie: s=low", "resend_original": True,
                                          "low_from_flow_id": fid})
-    assert lab.out.hits == 0 and r.status_code in (200, 400, 403)
+    assert lab.out.hits == 0 and r.status_code in (200, 400, 403, 404)   # 404: out-of-scope flow looks absent
 
 
 def test_probe_hosts_out_of_scope(lab):

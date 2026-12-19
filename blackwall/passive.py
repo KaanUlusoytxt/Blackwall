@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
@@ -199,7 +199,13 @@ PRIVATE_IP_HINTS = ("10.", "192.168.", "172.")
 JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
 COMMENT_WORDS = re.compile(r"(?i)\b(todo|fixme|hack|password|passwd|secret|api[_-]?key|token|admin|debug|internal|"
                            r"credentials?|remove (this|before))\b")
-SESSION_NAMES = re.compile(r"(?i)(sess|sid|auth|token|jwt|login|user)")
+# Session cookie names, matched on the lower-cased name with camelCase split by "_" (authToken -> auth_token):
+# "sess" starts a word (session, ci_session), auth / sid / jwt / login / user are whole words (not "author"),
+# token / sessid / sessionid end one (access_token, refreshtoken, PHPSESSID, JSESSIONID).
+SESSION_NAMES = re.compile(r"(?<![a-z])sess|(?<![a-z])(auth[nz]?|authtoken|authentication|authorization|sid|jwt|"
+                           r"login|user)(?![a-z])|(token|sessid|sessionid)(?![a-z])|aspsessionid|aspxauth")
+# CSRF token cookies are readable by JavaScript on purpose (double-submit), so no HttpOnly finding.
+CSRF_COOKIE = re.compile(r"(?i)^(__host-|__secure-)?_*(x[-_])?[cx]srf([-_]?token)?$")
 SENSITIVE_PARAMS = re.compile(r"(?i)^(password|passwd|pwd|pass|secret|token|access_token|api_?key|session(id)?|"
                               r"jsessionid|phpsessid|sid)$")
 
@@ -210,6 +216,27 @@ _INPUT_OPEN = re.compile(r"(?i)<input")
 _PASSWORD_TYPE = re.compile(r"(?i)type\s*=\s*[\"']?password")
 _SCRIPT_LINK_OPEN = re.compile(r"(?i)<(script|link)\b")
 _HTTP_SRC = re.compile(r"(?i)(src|href)\s*=\s*[\"']http://[^\"']+")
+_REL = re.compile(r"(?i)(?<![\w-])rel\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]*))")
+# <link rel> values the browser does not fetch (navigation / metadata, or only a connection is opened)
+_REL_NOT_FETCHED = {"alternate", "author", "bookmark", "canonical", "dns-prefetch", "external", "help", "license",
+                    "me", "next", "nofollow", "noopener", "noreferrer", "pingback", "preconnect", "prev",
+                    "profile", "search", "shortlink", "tag", "edit", "edituri", "wlwmanifest", "openid.server",
+                    "openid.delegate", "openid2.provider", "openid2.local_id", "hub", "webmention", "home"}
+
+
+def _fetched(tag: str) -> bool:
+    """False for a <link> whose rel values are all ones the browser does not load."""
+    if not tag[1:5].lower() == "link":
+        return True
+    m = _REL.search(tag)
+    rels = (m.group(1) or m.group(2) or m.group(3) or "").lower().split() if m else []
+    return not rels or not set(rels) <= _REL_NOT_FETCHED
+
+
+def _is_session_cookie(name: str) -> bool:
+    if CSRF_COOKIE.match(name):
+        return False
+    return bool(SESSION_NAMES.search(re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()))
 
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
@@ -257,11 +284,13 @@ def _forms(text: str) -> list[tuple[str, str]]:
     return out
 
 
-def _tag_with(text: str, opener: re.Pattern, attr: re.Pattern, closed: bool) -> Optional[str]:
-    """First tag opened by ``opener`` whose attributes (up to the next '>') match ``attr``:
-    the tag text from its '<' to the end of the ``attr`` match, or with ``closed`` to its
-    '>' (an unterminated tag then does not count). Linear: when a tag fails, every opener
-    before its '>' fails too, so the scan resumes after that '>'."""
+def _tag_with(text: str, opener: re.Pattern, attr: re.Pattern, closed: bool,
+              accept: Optional[Callable[[str], bool]] = None) -> Optional[str]:
+    """First tag opened by ``opener`` whose attributes (up to the next '>') match ``attr``
+    (and, with ``accept``, whose text up to that '>' it accepts): the tag text from its '<'
+    to the end of the ``attr`` match, or with ``closed`` to its '>' (an unterminated tag
+    then does not count). Linear: when a tag fails, every opener before its '>' fails too,
+    so the scan resumes after that '>'."""
     pos = 0
     while m := opener.search(text, pos):
         gt = text.find(">", m.end())
@@ -270,7 +299,7 @@ def _tag_with(text: str, opener: re.Pattern, attr: re.Pattern, closed: bool) -> 
                 return None
             gt = len(text)
         a = attr.search(text, m.end(), gt)
-        if a:
+        if a and (accept is None or accept(text[m.start():gt + 1])):
             return text[m.start():gt + 1] if closed else text[m.start():a.end()]
         pos = gt + 1
     return None
@@ -325,7 +354,7 @@ def check_flow(f: dict) -> list[dict]:
             continue
         if scheme == "https" and "secure" not in attrs:
             add("cookie-secure", name, sc[:200], f"cookie: {name}", where="/")
-        if SESSION_NAMES.search(name) and "httponly" not in attrs:
+        if _is_session_cookie(name) and "httponly" not in attrs:
             add("cookie-httponly", name, sc[:200], f"cookie: {name}", where="/")
         if not any(a.startswith("samesite") for a in attrs):
             add("cookie-samesite", name, sc[:200], f"cookie: {name}", where="/")
@@ -438,7 +467,7 @@ def check_flow(f: dict) -> list[dict]:
                 if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw + attrs):
                     add("password-autocomplete", path, pw[:200])
             if scheme == "https":
-                m = _tag_with(sample, _SCRIPT_LINK_OPEN, _HTTP_SRC, closed=False)
+                m = _tag_with(sample, _SCRIPT_LINK_OPEN, _HTTP_SRC, closed=False, accept=_fetched)
                 if m:
                     add("mixed-content", path, m[:200])
     return out

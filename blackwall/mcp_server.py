@@ -44,6 +44,8 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
 
 from blackwall import security
 
@@ -228,9 +230,21 @@ class _KeepStrings(FuncMetadata):
     for clients that send a list as '["a"]'). For a parameter that ACCEPTS a string
     (``Optional[str]``, ``Union[str, dict, list]``) that turns '{"jsonrpc": ...}' into a dict
     (a validation error for Optional[str]) or re-encodes it (changing the bytes). Such
-    parameters get the string exactly as sent; the others are pre-parsed as before."""
+    parameters get the string exactly as sent; the others are pre-parsed as before.
+
+    An argument the tool does not have is refused (the SDK would drop it silently, so an
+    agent passing e.g. ``max_requests`` to a tool without it would think a cap applied)."""
 
     def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
+        fields = self.arg_model.model_fields
+        known = {k for name, field in fields.items() for k in (name, field.alias) if k}
+        unknown = sorted(k for k in data if k not in known)
+        if unknown:
+            valid = ", ".join(sorted(fields))
+            raise ValidationError.from_exception_data(self.arg_model.__name__, [
+                {"type": PydanticCustomError("unknown_argument", "unknown argument {name}; valid arguments: {valid}",
+                                             {"name": k, "valid": valid}),
+                 "loc": (k,), "input": data[k]} for k in unknown])
         out = super().pre_parse_json(data)
         for name, field in self.arg_model.model_fields.items():
             for key in (name, field.alias):
@@ -554,7 +568,8 @@ def get_history(
     _check_blackwall_running()
     limit = max(1, min(limit, 1000))
     # with after_id ask one extra row: it only tells whether more flows follow (it is not returned)
-    params: dict[str, Any] = {"limit": min(limit + 1, 1000) if after_id else limit}
+    paging = after_id is not None                       # after_id=0 pages from the first flow
+    params: dict[str, Any] = {"limit": min(limit + 1, 1000) if paging else limit}
     if source:
         params["sources"] = source
     if exclude_sources:
@@ -565,7 +580,7 @@ def get_history(
         params["host"] = host
     if method:
         params["methods"] = method
-    if after_id:
+    if paging:
         params["after_id"] = after_id
     if exclude:
         params["exclude"] = [e for e in exclude if e]
@@ -575,7 +590,7 @@ def get_history(
     out = []
     flows = r.json().get("flows", [])
     # at the 1000 cap the extra row cannot be asked: a full page then says "more" (the next call may be empty)
-    more = bool(after_id) and (len(flows) > limit or len(flows) >= 1000)
+    more = paging and (len(flows) > limit or len(flows) >= 1000)
     for f in flows[:limit]:
         path = f["path"] or ""
         row = {
@@ -1447,12 +1462,15 @@ def exploit_server(
 
     DELIVER_TO_VICTIM completes in one call (the POST, then the 302 hop to
     /deliver-to-victim). ACCESS_LOG returns the log page text and parsed lines.
+    VIEW_EXPLOIT with html stores that page, then views it; with an empty html it only
+    views the stored page (GET of path). Neither ACCESS_LOG nor an empty-html VIEW_EXPLOIT
+    sends the form, so neither overwrites the stored exploit.
     SECURITY: the server host must be in BLACKWALL_ALLOWED_HOSTS.
 
     Args:
         server: exploit server origin (https://exploit-xxx.exploit-server.net).
         action: STORE | VIEW_EXPLOIT | DELIVER_TO_VICTIM | ACCESS_LOG.
-        html: response body to store (used by STORE / DELIVER_TO_VICTIM).
+        html: response body to store (needed by STORE / DELIVER_TO_VICTIM; optional for VIEW_EXPLOIT).
         head: response head (status line + headers).
         path: file path on the exploit server (default /exploit).
     """

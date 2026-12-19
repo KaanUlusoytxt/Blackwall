@@ -154,6 +154,17 @@ def test_get_history_after_id_pages_oldest_first(engine, seven_flows):  # noqa: 
     assert newest == seven_flows[::-1][:3]               # without after_id: newest first, unchanged
 
 
+def test_get_history_after_id_zero_pages_from_the_first_flow(engine, seven_flows):  # noqa: F811
+    seen, after = [], 0
+    while True:
+        page = mcp_server.get_history(host="page.test", after_id=after, limit=3)
+        seen += [r["id"] for r in page]
+        if not page or not page[-1].get("more"):
+            break
+        after = page[-1]["id"]
+    assert seen == seven_flows                           # after_id=0 is "from the start", oldest first
+
+
 def test_list_flows_order(seven_flows):
     conn = db.connect()
     try:
