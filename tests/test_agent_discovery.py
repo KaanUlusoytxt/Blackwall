@@ -211,6 +211,29 @@ def test_agent_crawl_refusals_and_human_unchanged(lab):
     assert r.status_code != 400                                     # the browser crawl is still the human's
 
 
+def test_agent_crawl_start_url_matching_the_exclusion_is_refused(lab):
+    for start, extra in ((lab.origin + "/logout", {}), (lab.origin + "/account/delete", {}),
+                         (lab.origin + "/skipme", {"exclude": "skipme"})):
+        r = _crawl(lab.api, start, max_pages=5, **extra)
+        assert r.status_code == 400 and "start_url matches the crawl exclusion" in r.json()["detail"], (start, r.text)
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    # the engine checks again by itself
+    from blackwall.web import app as eng
+    token = netguard.agent_ctx.set(True)
+    try:
+        with pytest.raises(Exception) as exc:
+            asyncio.run(eng.api_crawl(eng.CrawlIn(start_url=lab.origin + "/logout")))
+    finally:
+        netguard.agent_ctx.reset(token)
+    assert getattr(exc.value, "status_code", None) == 400
+    # human: unchanged
+    r = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/logout", "max_pages": 1,
+                                                  "robots": False})
+    assert r.status_code == 200, r.text
+    _wait(lab.human, r.json()["job_id"])
+    assert "GET /logout HTTP/1.1" in _paths(lab.inn)
+
+
 def test_agent_crawl_budget(lab):
     _set_policy(lab.api, budget={"max_requests": 10})
     r = _crawl(lab.api, lab.origin + "/", max_pages=20)

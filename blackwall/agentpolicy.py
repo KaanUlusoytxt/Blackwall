@@ -872,9 +872,12 @@ def crawl_refusal(b: dict) -> Optional[str]:
     if why:
         return why
     try:
-        agent_crawl_exclude(b.get("exclude"))
+        exclude = agent_crawl_exclude(b.get("exclude"))
     except ValueError as exc:
         return str(exc)
+    if re.search(exclude, str(b.get("start_url") or "").strip()):   # the start page too, not only queued links
+        return ("start_url matches the crawl exclusion (logout / sign-out / delete ... or one of your terms): an "
+                "agent crawl never fetches such a URL. Start from another page.")
     return None
 
 
