@@ -245,6 +245,15 @@ class BlackwallAddon:
             return f"agent policy {mode}: state-changing method ({ov}) refused on the agent listener{hint}"
         return None
 
+    @staticmethod
+    def _onboarding_answered(flow: http.HTTPFlow) -> bool:
+        """Did mitmproxy's onboarding app (the CA download page) already answer this flow locally?"""
+        try:
+            on, host = ctx.options.onboarding, ctx.options.onboarding_host
+        except (AttributeError, KeyError):
+            return False
+        return bool(on) and flow.response is not None and flow.request.pretty_host == host
+
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
@@ -264,6 +273,12 @@ class BlackwallAddon:
                 except Exception as exc:  # noqa: BLE001
                     ctx.log.warn(f"Blackwall: DOM event not stored: {exc}")
             flow.response = http.Response.make(204, b"", {"Access-Control-Allow-Origin": "*"})
+            return
+        if not agent and self._onboarding_answered(flow):
+            # mitmproxy's own CA page (http://mitm.it) was answered inside the proxy by its onboarding
+            # addon, which runs before this one; nothing goes out, so the scope 403 would only hide the
+            # certificate the user needs before any HTTPS works.
+            flow.metadata["bw_nostore"] = True
             return
         cfg = config.load()
         agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
