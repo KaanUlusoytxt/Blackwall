@@ -41,6 +41,7 @@ Short notes per release; the full text of each is on the
 - Fixed: proxy — the CA download page `http://mitm.it` answered 403 "out of scope" as soon as a scope was set, so the README's first-use path did not work. That page is served inside the proxy by mitmproxy's onboarding app (no request leaves the machine), so it is no longer replaced by the scope block on the normal listener; any other out-of-scope host, and `mitm.it` on the agent listener, is still blocked.
 - Fixed: Comparer — "words" mode on large texts ran for minutes (118 KB with 1 % changed: 84 s) and "bytes" mode near its limit too. Texts over 15,000 characters (words) or 10,000 (bytes) are now compared line by line and the result says so (the limits were 400,000 and 60,000); the Compare button is disabled while a comparison runs.
 - Fixed: `POST /api/agent/policy` with a `budget` or `approval` that is not an object (e.g. `{"budget": "x"}`) answered 500; it is now a 400 and nothing is saved.
+- Fixed: UI — WebSocket messages could be listed twice when two polls overlapped, and an answer for a connection no longer selected could land in the list. Messages already shown are skipped and a late answer for another connection (or from before the list was cleared) is dropped.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.

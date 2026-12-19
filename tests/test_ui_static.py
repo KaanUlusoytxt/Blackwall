@@ -121,3 +121,10 @@ def test_comparer_button_is_disabled_while_running_and_says_when_it_fell_back():
     body = _fn(_app(), "async function cmpRun() {", "\n}\n")
     assert body.index("btn.disabled = true") < body.index('ssJson("/api/compare"') < body.index("btn.disabled = false")
     assert "data.fallback_from" in body and 't("cmp.fellBack"' in body
+
+
+def test_websocket_messages_are_not_shown_twice():
+    body = _fn(_app(), "async function wsLoadMessages(reset) {", "\n}\n")
+    assert "if (m.id <= ws.lastId) continue;" in body
+    # an answer for another connection or from before a reset is dropped
+    assert body.count("flowId !== ws.flowId") >= 1 and body.count("gen !== ws.gen") >= 1

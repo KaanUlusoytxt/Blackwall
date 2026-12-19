@@ -1953,7 +1953,7 @@ $("#race-sync").onchange = () => {
 };
 
 // ---- WebSocket ---------------------------------------------------------
-const ws = { flowId: null, state: null, lastId: 0, poll: null };
+const ws = { flowId: null, state: null, lastId: 0, gen: 0, poll: null };
 
 async function wsLoadFlows() {
   const res = await fetch("/api/ws/flows");
@@ -1983,7 +1983,7 @@ function wsSelect(flowId, state) {
   const changed = flowId !== ws.flowId;
   ws.flowId = flowId;
   ws.state = state;
-  if (changed) { ws.lastId = 0; $("#ws-messages").innerHTML = ""; }
+  if (changed) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
   $("#ws-send").disabled = state !== "open";
   $("#ws-msg-head").textContent =
     `${flowId.slice(0, 8)}… · ${state}` + (state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -1993,14 +1993,19 @@ function wsSelect(flowId, state) {
 
 async function wsLoadMessages(reset) {
   if (!ws.flowId) return;
-  if (reset) { ws.lastId = 0; $("#ws-messages").innerHTML = ""; }
-  const res = await fetch(`/api/ws/flows/${ws.flowId}/messages?after_id=${ws.lastId}`);
-  if (!res.ok) return;
-  const data = await res.json();
+  if (reset) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
+  // Polls overlap (timer, select, send): an answer may come back after another one already showed
+  // its messages, after the list was cleared, or after another connection was selected.
+  const flowId = ws.flowId, gen = ws.gen;
+  const res = await fetch(`/api/ws/flows/${flowId}/messages?after_id=${ws.lastId}`).catch(() => null);
+  if (!res || !res.ok || flowId !== ws.flowId || gen !== ws.gen) return;
+  const data = await res.json().catch(() => null);
+  if (!data || flowId !== ws.flowId || gen !== ws.gen) return;
   const box = $("#ws-messages");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  for (const m of data.messages) {
-    ws.lastId = Math.max(ws.lastId, m.id);
+  for (const m of data.messages || []) {
+    if (m.id <= ws.lastId) continue;
+    ws.lastId = m.id;
     const div = document.createElement("div");
     div.className = "ws-msg " + m.direction + (m.injected ? " injected" : "");
     const arrow = m.direction === "c2s" ? "▲" : "▼";
