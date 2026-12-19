@@ -559,7 +559,7 @@ def api_flows(
 @app.get("/api/coverage")
 def api_coverage(host: Optional[str] = None, untested_only: bool = False,
                  limit: int = Query(coverage.DEFAULT_LIMIT, ge=1, le=coverage.MAX_LIMIT),
-                 include_options: bool = False):
+                 include_options: bool = False, offset: int = Query(0, ge=0)):
     """Endpoints seen in History and the kinds of test requests sent to each (see blackwall/coverage.py).
     OPTIONS endpoints (CORS preflights) only with ``include_options``; ``summary.options_excluded`` counts them.
     An agent sees only hosts of its strict scope: rows, counts and the window alike (``_agent_may_read``)."""
@@ -568,7 +568,7 @@ def api_coverage(host: Optional[str] = None, untested_only: bool = False,
     conn = db.connect()
     try:
         return coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
-                              include_options=include_options, host_filter=_agent_may_read if agent else None,
+                              include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
                               hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
     finally:
         conn.close()

@@ -777,7 +777,7 @@ def get_ws_messages(
 
 
 @mcp.tool()
-def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit: int = 200,
+def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit: int = 50, offset: int = 0,
                  include_options: bool = False) -> dict:
     """Which endpoints were seen in History, and which kinds of test requests were SENT to each.
 
@@ -792,24 +792,30 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     authz, intruder, manual = send_request / Repeater / MCP client, proof = proof replays). It does
     NOT mean the endpoint is free of any vulnerability class or was tested completely.
 
-    Rows: {method, host ("name" or "name:port"), scheme (only when not https), path (query dropped,
-    id-like segments as {id}), seen (flows that saw it), tested ({kind: flows}, {} when none),
-    statuses, params (query / form / top-level JSON parameter NAMES, no values), auth (a Cookie or
-    Authorization header was sent), last_flow_id (open it with get_flow)}. Untested first, most seen
-    first. summary: endpoints / tested / untested / by_kind (endpoints per kind) count all endpoints;
-    window_truncated: only the newest 20000 flows were read; rows_truncated: more rows than limit.
-    OPTIONS endpoints (mostly CORS preflights the browser sent on its own) are left out of rows and
-    counts; summary.options_excluded says how many (include_options=True lists them).
+    Rows: {method, host ("name" or "name:port"; left out when it equals the `host` you gave),
+    scheme (only when not https), path (query dropped, id-like segments as {id}), seen (flows that
+    saw it), tested ({kind: flows}; left out when none), statuses, params (query / form / top-level
+    JSON parameter NAMES, no values), auth (true: a Cookie or Authorization header was sent; left out
+    when false), last_flow_id (open it with get_flow)}. Empty statuses / params are left out too.
+    Untested first, most seen first.
+
+    summary: endpoints / tested / untested / by_kind (endpoints per kind) always count ALL endpoints,
+    not only this page; rows: rows the filter gives; window_truncated: only the newest 20000 flows
+    were read. OPTIONS endpoints (mostly CORS preflights the browser sent on its own) are left out of
+    rows and counts; summary.options_excluded says how many (include_options=True lists them).
+    Paging: `page` = {offset, shown, remaining}; when rows remain, `next` is the call for the next page.
     You see only hosts of the engine's scope.
 
     Args:
         host: only this host ("name" or "name:port", as rows show it) (optional).
         untested_only: only endpoints no test request was sent to yet.
-        limit: maximum rows (default 200, at most 1000).
+        limit: rows per page (default 50, at most 1000).
+        offset: rows to skip (paging; use `next`).
         include_options: also list OPTIONS endpoints (left out by default).
     """
     _check_blackwall_running()
-    params: dict[str, Any] = {"limit": max(1, min(limit, 1000))}
+    limit, offset = max(1, min(limit, 1000)), max(0, offset)
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
     if host:
         params["host"] = host
     if untested_only:
@@ -819,7 +825,24 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     with _client() as c:
         r = c.get("/api/coverage", params=params)
     _raise_for(r)
-    return r.json()
+    data = r.json()
+    summary = data.get("summary", {})
+    rows = []
+    for e in data.get("endpoints", []):
+        row = {k: v for k, v in e.items() if not (v is None or v is False or v == {} or v == [])}
+        if host and str(row.get("host", "")).lower() == host.strip().lower():
+            row.pop("host")
+        rows.append(row)
+    remaining = max(0, int(summary.get("rows", 0)) - offset - len(rows))
+    out: dict[str, Any] = {"summary": summary, "page": {"offset": offset, "shown": len(rows), "remaining": remaining},
+                           "endpoints": rows}
+    if remaining:
+        args = [f"host={host!r}"] if host else []
+        args += ["untested_only=True"] if untested_only else []
+        args += ["include_options=True"] if include_options else []
+        args += [f"limit={limit}", f"offset={offset + len(rows)}"]
+        out["next"] = f"{remaining} more row(s): get_coverage({', '.join(args)})"
+    return out
 
 
 @mcp.tool()

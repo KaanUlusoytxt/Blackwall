@@ -160,22 +160,26 @@ class _Ep:
 
 def _empty() -> dict:
     return {"summary": {"endpoints": 0, "tested": 0, "untested": 0, "by_kind": dict.fromkeys(KINDS, 0),
-                        "options_excluded": 0, "window_truncated": False, "rows_truncated": False},
+                        "options_excluded": 0, "rows": 0, "window_truncated": False, "rows_truncated": False},
             "endpoints": []}
 
 
 def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only: bool = False,
           limit: int = DEFAULT_LIMIT, host_filter: Optional[Callable[[str], bool]] = None,
-          hide: Optional[Callable[[str], bool]] = None, include_options: bool = False) -> dict:
+          hide: Optional[Callable[[str], bool]] = None, include_options: bool = False,
+          offset: int = 0) -> dict:
     """Coverage of History: ``{"summary": {...}, "endpoints": [rows]}``.
 
     ``host``: only this host (``name`` or ``name:port``). ``host_filter`` (agent callers): only hosts for
     which it returns True are read at all, so nothing of another host (rows, counts, the window) shows;
     a host it refuses gives the same answer as a host with no flows. ``hide(url)``: flows to leave out
     (an agent's hidden OAST labels). Rows: untested first, then by ``seen`` (most first); the summary
-    always counts every endpoint, also past ``limit`` and with ``untested_only``. OPTIONS endpoints are
+    always counts every endpoint, also past ``limit`` and with ``untested_only``. ``offset`` skips that many
+    rows (paging); ``summary.rows`` is the number of rows the filter gives, ``rows_truncated`` says more rows
+    follow this page. OPTIONS endpoints are
     left out of rows and counts unless ``include_options``; ``summary.options_excluded`` counts them."""
     limit = max(1, min(int(limit), MAX_LIMIT))
+    offset = max(0, int(offset))
     where, args = [], []
     port = None
     if host:
@@ -259,7 +263,7 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
     chosen = [ep for ep in all_eps if not (untested_only and ep.tested)]
     chosen.sort(key=lambda e: (bool(e.tested), -e.seen, e.host, e.port, e.path, e.method))
     return {"summary": {"endpoints": len(all_eps), "tested": n_tested, "untested": len(all_eps) - n_tested,
-                        "by_kind": by_kind, "options_excluded": options_excluded,
+                        "by_kind": by_kind, "options_excluded": options_excluded, "rows": len(chosen),
                         "window_truncated": window_truncated,
-                        "rows_truncated": len(chosen) > limit},
-            "endpoints": [ep.row() for ep in chosen[:limit]]}
+                        "rows_truncated": len(chosen) > offset + limit},
+            "endpoints": [ep.row() for ep in chosen[offset:offset + limit]]}
