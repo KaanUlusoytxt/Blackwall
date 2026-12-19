@@ -1802,34 +1802,51 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     Returns ``{"id", "status", "verdict", "reason", "replay_flow_ids", "responses", "recorded", ...}``.
     ``verdict`` is one of:
       - ``still_vulnerable``: the proof passed again.
-      - ``fixed``: the target answered every replay the way it answered the proven requests (same
-        status class: no error, no 5xx, no 401/403, no redirect where there was a page) and the
-        evidence is cleanly gone, seen twice: the marker is missing from two replays of the exploit
-        (replay_marker), no interaction in two rounds with fresh labels (oast), none of the six
-        payload replays is delayed (timing: each under 0.5 x the delay over the slowest baseline),
-        the false variants answer like the original in two stable rounds (differential), two reads
-        after the exploit action lack the marker (state_change). ``fixed`` means only that THIS
-        proof no longer passes. It does NOT mean the vulnerability class is closed: another
-        parameter, path, payload or identity may still work, so do not report "the bug is gone"
-        beyond what the proof covered.
-      - ``inconclusive``: nothing can be said. The target was not reached, timed out, answered 5xx,
-        401/403 or a redirect where the proven request got a page (often a stale session), the host
-        is no longer in scope, the retest needs a human's approval or was refused (budget, policy,
-        busy), the evidence was only partly gone (unstable), or a ``state_change`` finding without a
-        reset flow still shows its old change ("state already changed"). The reason says which and
-        what to do. A stale or unreachable target is never reported as fixed.
+      - ``fixed``: all three hold. (1) Every replay answered as its stored request did: same
+        status class, no error, no 5xx, no new 401/403, no redirect where there was a page, a
+        redirect to the same path where there was one, no truncated answer. (2) The evidence is
+        cleanly gone, seen twice: the marker missing from two replays of the exploit
+        (replay_marker), no interaction in two rounds with fresh labels while the OAST session
+        polls without error (oast), none of the six payload replays delayed (timing: each under
+        0.5 x the delay over the slowest baseline), the false variants answering like the original
+        in two stable rounds (differential), two reads after the exploit action without the marker
+        (state_change). (3) A WITNESS: a request the fix does not touch answers exactly as it did
+        when stored (same status, body length within 5 %, same redirect target), so the session is
+        alive and no login, WAF or rate-limit page stands in for the target. The witness is the
+        baseline (timing), the original (differential), the first read or the control action
+        (state_change), the control (reflection XSS; an access proof whose exploit carries no
+        session), the request itself (oast without a session). An access-mode replay_marker or an
+        oast whose request carries a session has no such request: there ``fixed`` needs
+        ``session_from_flow_id`` (a GET without a body, replayed once as the witness, +1 request).
+        ``fixed`` means only that THIS proof no longer passes. It does NOT mean the vulnerability
+        class is closed: another parameter, path, payload or identity may still work, so do not
+        report "the bug is gone" beyond what the proof covered.
+      - ``inconclusive``: nothing can be said. The target was not reached or timed out, answered
+        5xx, 401/403 or a redirect where the proven request got a page, redirected elsewhere,
+        answered a truncated body, the stored request has no answer to compare with, there is no
+        witness or it answered differently (a 200 login / WAF page after a session expired lands
+        here), the OAST poll failed, the host is no longer in scope, the retest needs a human's
+        approval or was refused (budget, policy, busy, no OAST session), the evidence was only
+        partly gone (unstable), or a ``state_change`` finding without a reset flow still shows its
+        old change ("state already changed"). The reason says which and what to do. A real fix
+        can also land here (an access fix that answers 403/404, an input fix that answers 400, a
+        page whose witness changed size): check the replays by hand.
     Stale session: the stored requests carry the cookies of the day the finding was proven. Pass
-    ``session_from_flow_id``: a History flow on the SAME origin (scheme + host + port) whose Cookie,
-    Authorization and CSRF/XSRF headers replace the session of every proof request made by the
-    finding's identity (the control of an access proof keeps its own identity). Make that flow with
-    ``send_request`` after logging in again. Header names are returned in ``session_headers``,
-    never their values. Even with a fresh session a 401/403 stays ``inconclusive`` (a refused
-    access and a bad session look the same).
+    ``session_from_flow_id``: a History flow on the SAME origin (scheme + host + port), made with
+    ``send_request`` after logging in again as the SAME user that showed the bug. Its Cookie,
+    Authorization and CSRF/XSRF headers replace all session headers of every proof request made by
+    the finding's identity (the control of an access proof keeps its own identity). Refused (400):
+    a flow without Cookie/Authorization, a finding whose own request has no session, the control
+    identity's session, or a flow that lacks a Cookie/Authorization the finding's requests carry
+    (no mix of old and new). The engine cannot tell users apart: a ``fixed`` with a borrowed
+    session says it rests on that flow being the same user. Header names are returned in
+    ``session_headers``, never their values. Even with a fresh session a 401/403 stays
+    ``inconclusive`` (a refused access and a bad session look the same).
 
     The finding's status and ``proof_result`` never change: it stays proven with its proof date. A
     retest that sent requests is appended to the finding's retest history (``list_findings`` shows
-    the newest as ``last_retest``); a refused one (approval, budget, scope, busy) records nothing
-    (``recorded: false``). Only proven findings can be retested (a candidate: prove it first with
+    the newest as ``last_retest``); one that sent nothing (approval, budget, scope, busy, no OAST
+    session) records nothing and does not count (``recorded: false``). Only proven findings can be retested (a candidate: prove it first with
     ``verify_finding``). Every check of ``verify_finding`` applies: your own findings only, strict
     scope, the replays are charged to your budget up front (the unused part is refunded), follow the
     agent policy (state-changing replays may need approval; ``state_change`` replays change state on

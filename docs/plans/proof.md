@@ -92,19 +92,36 @@ finding stays a candidate with reason "verification needs approval <id>".
 ## Retest (after a fix)
 `POST /api/agent/findings/{id}/retest` body `{session_from_flow_id?}` (MCP `retest_finding`) replays a **proven** finding's
 proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `still_vulnerable` (the proof passes),
-`fixed`, `inconclusive`. `fixed` needs (1) every replay answered with the status class its stored flow got (no error,
-no 5xx, no new 401 / 403, no redirect where there was a page) and (2) the proof failing only because its evidence is
-absent, seen twice: `replay_marker` the marker missing from two exploit replays; `oast` no interaction in two rounds,
-each with its own fresh label (cost x2); `timing` all three rounds sent and every payload / double replay under
-max(baseline) + 0.5 d; `differential` the "no difference" failure after two stable rounds; `state_change` the marker
-missing from two reads after the exploit action (without a reset, a state the proof already changed is
-`inconclusive`). Everything else is `inconclusive` with the reason. `session_from_flow_id`: a History flow on the
-primary flow's origin (in scope; else 404) whose `authz.extract_session_headers` replace the same-named headers of every
-proof flow with the primary flow's session identity (the access-mode control keeps its own); names only in the answer.
-The finding's status, proof_result and updated_at are never written; a retest that sent requests is appended to the
-`retests` column (JSON list, newest 50; added by an idempotent migration). Agents: the checks of a verification through
-the same functions (ownership, strict scope, `charge_verification` as tool `retest_finding`, slot, `proof_replay` audit
-row), at most 3 retests per finding; refusals record nothing (`recorded: false`).
+`fixed`, `inconclusive`. `fixed` needs all of:
+1. every replay answered with the status class its stored flow got (no error, no 5xx, no new 401 / 403, no redirect
+   where there was a page, the same Location path where there was a redirect, no truncated body); a stored flow
+   without a status is `inconclusive`;
+2. the proof failing only because its evidence is absent, seen twice (`replay_marker` two exploit replays without the
+   marker; `oast` two rounds with fresh labels and a successful, error-free OAST poll after each replay, cost x2;
+   `timing` all three rounds and every payload / double replay under max(baseline) + 0.5 d; `differential` "no
+   difference" after two stable rounds; `state_change` two reads after the exploit action without the marker);
+3. a **witness**: a flow the fix does not touch, replayed (once more if the proof stopped before it, inside the plan)
+   and answering as stored: same status, same Location for a 3xx, body length within 5 %.
+
+| kind | witness |
+|---|---|
+| `timing` | every baseline replay |
+| `differential` | both original replays |
+| `state_change` | the first read, or (either suffices) the control action replays |
+| `replay_marker` reflection | the control replays |
+| `replay_marker` access, `oast` | primary without a session: the control (access) / the request itself (oast); with a session: the `session_from_flow_id` flow (GET / HEAD, no body), replayed once (+1 request, planned and charged up front); without it no `fixed` |
+
+`session_from_flow_id`: a History flow on the primary flow's origin (in scope; else 404) whose
+`authz.extract_session_headers` replace ALL session headers of every proof flow with the primary flow's session
+identity (the access-mode control keeps its own). 400 when the flow has no Cookie / Authorization, the primary flow
+has no session identity, the flow has the session identity of a control (another identity of the proof), or the
+proof flows carry a Cookie / Authorization the flow lacks (no old / new mix). Names only in the answer; a `fixed`
+with it notes that it rests on the flow being the same user.
+The finding's status, proof_result and updated_at are never written; a retest that sent requests (replay_flow_ids not
+empty) is appended to the `retests` column (JSON list, newest 50; added by an idempotent migration; non-object
+entries are ignored when read). Agents: the checks of a verification through the same functions (ownership, strict
+scope, `charge_verification` as tool `retest_finding`, slot, `proof_replay` audit row), at most 3 retests per finding
+that sent requests (counted and stored while the slot is held); refusals record nothing (`recorded: false`).
 
 ## hunt
 - The in-process `record_finding` is removed; hunt uses Blackwall's MCP tool. `findings.json` in the run dir is written

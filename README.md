@@ -386,13 +386,17 @@ An agent (a hunt, or Claude Code through the MCP server) records a finding with 
 A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
 
 **Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button in the Agent tab) replays the same proof
-and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs the target to answer every replay as it answered the proven
-requests (same status class: no error, 5xx, 401/403 or login redirect) and the evidence to be cleanly gone twice (two exploit replays
-without the marker, two OAST rounds without an interaction, no delayed timing replay, two stable differential rounds, two reads after
-the exploit action). Anything else, including an unreachable target or a stale session, is `inconclusive` with the reason. For a stale
-session pass `session_from_flow_id`: a fresh flow of the same origin whose Cookie / Authorization / CSRF headers replace the finding's
-own session (names are returned, never values). The finding stays proven; retests are appended to its history (`list_findings`
-shows the newest as `last_retest`). `fixed` means only that this proof no longer passes, not that the vulnerability class is closed.
+and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
+(same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
+exploit replays without the marker, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
+differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
+control, first read) answering as it did when stored (same status, body length within 5 %), so a 200 login or WAF page after a session
+expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
+`fixed` needs `session_from_flow_id`, a fresh GET of the same user on the same origin, whose Cookie / Authorization / CSRF headers
+replace the finding's session and which is replayed once as the witness (names are returned, never values; the control's session is
+refused). Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
+proven; retests that sent requests are appended to its history (`list_findings` shows the newest as `last_retest`). `fixed` means only
+that this proof no longer passes, not that the vulnerability class is closed.
 
 Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
 
