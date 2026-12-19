@@ -31,6 +31,11 @@ PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
           "issues", "scan_meta", "dom_events", "ui_state", "agent_findings"]
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
+# Settings that belong to this machine, not to a project: opening a project file keeps the live values
+# (upstream proxy and its TLS verification, the agent cage, the agent policy), and a saved project never
+# holds the upstream proxy password.
+MACHINE_KEYS = ("cage_allow_hosts", "agent_policy")
+MACHINE_NETWORK_KEYS = ("upstream", "upstream_auth", "verify_upstream_tls")
 
 
 def _ensure_tables(conn) -> None:
@@ -78,7 +83,9 @@ def save(name: str) -> dict:
         for t in ("ws_inject", "intercepts"):
             out.execute(f"DROP TABLE IF EXISTS {t}")
         out.execute("CREATE TABLE IF NOT EXISTS project_meta (key TEXT PRIMARY KEY, value TEXT)")
-        meta = {"config": config.load(), "saved_at": time.time(), "format": 1}
+        cfg = json.loads(json.dumps(config.load()))    # a copy: the cached config is not touched
+        cfg["network"]["upstream_auth"] = ""
+        meta = {"config": cfg, "saved_at": time.time(), "format": 1}
         for k, v in meta.items():
             out.execute("INSERT OR REPLACE INTO project_meta (key, value) VALUES (?, ?)", (k, json.dumps(v)))
         out.commit()
@@ -111,7 +118,7 @@ def clear_all(conn) -> None:
 
 
 def open_project(name: str) -> dict:
-    """Replace the live data with the project's rows and restore its config."""
+    """Replace the live data with the project's rows and restore its config (except ``MACHINE_KEYS``)."""
     path = _path(name)
     if not path.exists():
         raise FileNotFoundError(name)
@@ -145,7 +152,12 @@ def open_project(name: str) -> dict:
     finally:
         conn.close()
     if "config" in meta:
-        config.save(json.loads(meta["config"]))
+        cfg, live = json.loads(meta["config"]), config.load()
+        cfg = cfg if isinstance(cfg, dict) else {}
+        net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
+        cfg["network"] = {**net, **{k: live["network"][k] for k in MACHINE_NETWORK_KEYS}}
+        cfg.update({k: live[k] for k in MACHINE_KEYS})
+        config.save(cfg)
     return {"name": path.stem, "rows": counts}
 
 

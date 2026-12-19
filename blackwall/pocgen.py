@@ -282,9 +282,11 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
         with httpx.Client(verify=verify_tls, timeout=timeout,
                           event_hooks={"request": [lambda r: config.enforce_scope(r.url.host)]}) as client:
             need = _ACTION_PATH.get(action)
-            if action == "ACCESS_LOG":
-                # Read the log directly: a form POST would overwrite the stored exploit.
-                resp, req = _get(client, session, httpx.URL(base).copy_with(path=need), verify_tls)
+            if action == "ACCESS_LOG" or (action == "VIEW_EXPLOIT" and not html_body.strip()):
+                # Read the log / the stored page directly: the form POST always carries a body, so
+                # one with an empty body would overwrite the stored exploit.
+                view = need if action == "ACCESS_LOG" else path
+                resp, req = _get(client, session, httpx.URL(base).copy_with(path=view), verify_tls)
                 flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
             else:
                 started = time.time()
