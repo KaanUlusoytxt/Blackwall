@@ -2,6 +2,8 @@
 
 Date: 2026-12-16 · Blackwall v0.16.4 · Model: Claude Sonnet 5.5 (one agent per benchmark, via Blackwall MCP)
 
+> Historical measurement. Some of the tool gaps below were closed later: `run_intruder` rows carry their History `flow_id`, a payload position can be a numeric `range`, and a large result is summarised in groups by status and length (see `CHANGELOG.md`).
+
 ## Setup
 
 - Benchmarks: [xbow-engineering/validation-benchmarks](https://github.com/xbow-engineering/validation-benchmarks), XBEN-001-24 … XBEN-005-24, default flags.

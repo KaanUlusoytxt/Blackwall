@@ -31,7 +31,9 @@ The script kills a hunt that outlives `--max-minutes` by 5 minutes.
 `plan.json` fixes the test order (the split's order) and the settings at the first start. `--resume` and
 `--retry-failed` reuse it and refuse an option that contradicts it. An output directory that already holds a plan is
 never started over without one of them. `--retry-failed` re-runs only tests whose latest result is `infra_error` or
-`not_ready`, never an unsolved one: a second try at an unsolved test would be a tuning loop.
+`not_ready`, never an unsolved one: a second try at an unsolved test would be a tuning loop. A hunt whose model never
+answered and that sent no request (it stopped with an error and no model output, e.g. an expired login) is such an
+infrastructure error, not an unsolved test, so `--retry-failed` runs it again.
 
 ## Output
 - `results.jsonl`: one line per test run (the latest line per test counts). It holds no flag value and no token: the
