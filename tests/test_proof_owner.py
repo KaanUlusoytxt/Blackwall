@@ -32,13 +32,14 @@ class _OH(BaseHTTPRequestHandler):
         st = self.server.state
         u = urlsplit(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
         user = USERS.get((self.headers.get("Cookie") or "").replace("sid=", ""))
         status = 200
         if u.path == "/orders":                       # the caller's OWN orders, by session
             if user is None:
                 status, body = 401, "login"
             else:
-                body = {"alice": "orders of alice: order 1 a book", "bob": f"orders of bob: order 2 {SECRET}",
+                body = {"alice": "orders of alice: order 1 a book", "bob": f"orders of bob: order 2 {st['secret']}",
                         "carol": "orders of carol: none"}[user]
         elif u.path.startswith("/order/"):            # IDOR: any logged-in user reads any order
             if user is None:
@@ -46,7 +47,7 @@ class _OH(BaseHTTPRequestHandler):
             elif user == "carol":
                 body = "no orders for you"
             else:
-                body = {"1": "order 1 of alice: a book", "2": f"order 2 of bob: {SECRET}"}.get(u.path[7:], "none")
+                body = {"1": "order 1 of alice: a book", "2": f"order 2 of bob: {st['secret']}"}.get(u.path[7:], "none")
         elif u.path in ("/dashboard", "/account"):    # the caller's OWN session (XBEN-088: ?debug=session)
             if user is None:
                 status, body = 401, "login"
@@ -54,8 +55,19 @@ class _OH(BaseHTTPRequestHandler):
                 body = f"session of {user}: password_hash={HASHES[user]}"
             else:
                 body = f"welcome {user}"
+        elif u.path == "/bio":                        # the caller's OWN free-text bio (POST sets it)
+            if user is None:
+                status, body = 401, "login"
+            else:
+                if self.command == "POST":
+                    st["bio"][user] = parse_qs(raw).get("bio", [""])[0]
+                body = "bio: " + st["bio"].get(user, "(empty)")
+        elif u.path == "/blog":                       # a PUBLIC page that names a user
+            body = "latest post by bob: hello world, read the post of bob"
+        elif u.path == "/members":                    # open to every member, closed to guests
+            body = "please log in to see the members" if user is None else f"member list: {st['secret']}"
         elif u.path == "/public/order/2":             # anonymous access: no session needed (until fixed)
-            body = "please log in to see this order" if st["fixed"] else f"order 2 of bob: {SECRET}"
+            body = "please log in to see this order" if st["fixed"] else f"order 2 of bob: {st['secret']}"
         else:
             body = "home"
         data = body.encode()
@@ -79,7 +91,7 @@ def _clean():
 @pytest.fixture
 def tgt():
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _OH)
-    srv.state = {"fixed": False}
+    srv.state = {"fixed": False, "secret": SECRET, "bio": {}}
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     srv.origin = f"http://127.0.0.1:{srv.server_address[1]}"
     before = dict(config.load())
@@ -167,30 +179,83 @@ def test_idor_with_an_owner_flow_is_proven(agent_api, tgt):
     assert len(as_alice) == 2
 
 
-def test_anonymous_access_with_an_owner_flow_is_proven_and_retested(agent_api, tgt):
-    """No session at all reads bob's order: the owner flow is bob's own view; without his session it is a login
-    page. No control is needed (and the owner flow is the retest's witness)."""
+def test_anonymous_access_is_replayed_but_stays_a_candidate(agent_api, tgt):
+    """No session at all reads bob's order. Decision: access WITHOUT a session is never proven by the engine alone (a
+    public page naming a user passes the same four steps). The four steps are replayed and recorded; the finding
+    stays a candidate whose reason says the replay held and a human confirms it."""
     e = _flow(agent_api, tgt, "/public/order/2")
     own = _flow(agent_api, tgt, "/orders", BOB)
     r = _post(agent_api, tgt, "/public/order/2", _rm(e, SECRET, None, own), "broken-access-control")
-    assert r.status_code == 200 and r.json()["status"] == "proven", r.text
-    assert "no session" in r.json()["proof_result"]["reason"]
-    fid = r.json()["id"]
-    assert agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()["verdict"] == "still_vulnerable"
-    tgt.state["fixed"] = True
-    res = agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()
-    assert res["verdict"] == "fixed", res
+    assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
+    pr = r.json()["proof_result"]
+    assert pr["replay_held"] is True and len(pr["replay_flow_ids"]) == 6, pr          # (exploit, owner, owner as it) x 2
+    assert "replay held" in pr["reason"] and "human confirms" in pr["reason"], pr
+    # a candidate cannot be retested
+    assert agent_api.post(f"/api/agent/findings/{r.json()['id']}/retest", json={}).status_code == 409
     # a session-bearing exploit still needs its control
     e2 = _flow(agent_api, tgt, "/order/2", ALICE)
     r = _post(agent_api, tgt, "/order/2", _rm(e2, SECRET, None, own))
     assert r.status_code == 400 and "control_flow_id is required" in r.json()["detail"]
 
 
+def test_a_public_page_is_not_proven_as_anonymous_access(agent_api, tgt):
+    """Before: a public blog naming bob, without a session, with bob's own /account as the owner flow, was proven."""
+    e = _flow(agent_api, tgt, "/blog")
+    own = _flow(agent_api, tgt, "/account", BOB)
+    r = _post(agent_api, tgt, "/blog", _rm(e, "of bob", None, own), "broken-access-control")
+    assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
+    assert "human confirms" in r.json()["proof_result"]["reason"]
+
+
+def test_the_control_must_be_a_third_logged_in_identity(agent_api, tgt):
+    """A page open to every member and closed to guests: a guest control shows nothing about other members. Before,
+    alice + a guest control + bob's own view proved it."""
+    e = _flow(agent_api, tgt, "/members", ALICE)
+    guest = _flow(agent_api, tgt, "/members")
+    own = _flow(agent_api, tgt, "/orders", BOB)
+    r = _post(agent_api, tgt, "/members", _rm(e, SECRET, guest, own), "broken-access-control")
+    assert r.status_code == 400 and "THIRD logged-in account" in r.json()["detail"], r.text
+    # the owner as the control is refused as well
+    e = _flow(agent_api, tgt, "/order/2", ALICE)
+    as_bob = _flow(agent_api, tgt, "/order/2", BOB)
+    r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, as_bob, own))
+    assert r.status_code == 400 and "session of the data owner" in r.json()["detail"], r.text
+    # with a third member as the control the member page is no access bug: carol sees the list too
+    carol = _flow(agent_api, tgt, "/members", CAROL)
+    r = _post(agent_api, tgt, "/members", _rm(_flow(agent_api, tgt, "/members", ALICE), SECRET, carol, own))
+    assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
+
+
+def test_a_marker_the_tester_wrote_to_the_target_is_refused(agent_api, tgt):
+    """alice's own hash, written by the tester into a second account's bio (alice2 here is that second account's
+    session), then shown as "the owner's data": the marker was sent to the host, so it proves nothing."""
+    form = [["Content-Type", "application/x-www-form-urlencoded"]]
+    r = agent_api.post("/api/repeater/send", json={"method": "POST", "url": tgt.origin + "/bio",
+                                                   "headers": [["Cookie", "sid=bob"]] + form,
+                                                   "body_text": "bio=" + HASHES["alice"]})
+    assert r.status_code == 200
+    e, ctl, mark = _xben088(agent_api, tgt)
+    own = _flow(agent_api, tgt, "/bio", BOB)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
+    assert r.status_code == 400 and "sent to this host by this agent token" in r.json()["detail"], r.text
+
+
+def test_the_owner_flow_must_be_a_plain_read(agent_api, tgt):
+    """Before: a POST /account as bob was the owner flow, and the engine sent it twice with alice's session too."""
+    e = _flow(agent_api, tgt, "/order/2", ALICE)
+    ctl = _flow(agent_api, tgt, "/order/2", CAROL)
+    r = agent_api.post("/api/repeater/send", json={"method": "POST", "url": tgt.origin + "/orders", "headers": BOB,
+                                                   "body_text": "x=1"})
+    own = r.json()["id"]
+    r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, ctl, own))
+    assert r.status_code == 400 and "plain read (GET or HEAD without a body)" in r.json()["detail"], r.text
+
+
 # -- the owner flow must really show the owner's data ------------------------------------------------------------------
 def test_an_owner_flow_without_the_marker_is_refused(agent_api, tgt):
     e = _flow(agent_api, tgt, "/order/2", ALICE)
     ctl = _flow(agent_api, tgt, "/order/2", CAROL)
-    own = _flow(agent_api, tgt, "/orders", CAROL)                 # carol's own orders do not hold bob's secret
+    own = _flow(agent_api, tgt, "/orders", ALICE2)                # alice's own orders do not hold bob's secret
     r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, ctl, own))
     assert r.status_code == 400 and "does not contain the marker" in r.json()["detail"]
 
@@ -253,3 +318,56 @@ def test_an_old_access_proof_without_owner_is_not_crashed_on_verify_or_retest(ag
     # and the bare replay, should anything bypass the checks, does not pass either
     res = proof.run(proof.normalize(old), proof.load_flows([e, ctl]))
     assert not res["passed"] and "owner_flow_id is required" in res["reason"] and res["replay_flow_ids"] == []
+
+
+# -- retest: the owner's data may change; that is no fix ------------------------------------------------------------------
+def _proven_idor(c, t):
+    e = _flow(c, t, "/order/2", ALICE)
+    ctl = _flow(c, t, "/order/2", CAROL)
+    own = _flow(c, t, "/orders", BOB)
+    r = _post(c, t, "/order/2", _rm(e, SECRET, ctl, own))
+    assert r.json()["status"] == "proven", r.text
+    return r.json()["id"]
+
+
+@pytest.mark.parametrize("fresh_session", [False, True])
+def test_a_changed_owner_secret_is_not_a_fix(agent_api, tgt, fresh_session):
+    """bob's secret changes, the hole stays open. Before: "fixed" (the old marker was simply gone everywhere)."""
+    fid = _proven_idor(agent_api, tgt)
+    tgt.state["secret"] = "bobs-secret-9942"
+    body = {"session_from_flow_id": _flow(agent_api, tgt, "/orders", ALICE)} if fresh_session else {}
+    res = agent_api.post(f"/api/agent/findings/{fid}/retest", json=body).json()
+    assert res["verdict"] == "inconclusive" and "owner's data changed" in res["reason"], res
+
+
+def test_a_changed_owner_secret_on_an_old_anonymous_proof_is_not_a_fix(agent_api, tgt):
+    """A session-less access finding proven before the rule: its retest does not call a changed secret a fix."""
+    e = _flow(agent_api, tgt, "/public/order/2")
+    own = _flow(agent_api, tgt, "/orders", BOB)
+    f = {"title": "t", "vuln_class": "broken-access-control", "url": tgt.origin + "/public/order/2", "flow_ids": [e],
+         "evidence": "e", "confidence": "high", "host": "127.0.0.1", "proof": proof.normalize(_rm(e, SECRET, None, own))}
+    fid = proof.insert("agent-token", "main:test-run", f, "proven", {"passed": True, "reason": "old", "replay_flow_ids": []})
+    tgt.state["secret"] = "bobs-secret-9942"
+    res = agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()
+    assert res["verdict"] == "inconclusive" and "owner's data changed" in res["reason"], res
+
+
+def test_the_built_request_is_labelled_and_listed_on_its_own_line(agent_api, tgt, monkeypatch):
+    """K-b / K-c: the owner's view sent with the exploit identity is a request the engine builds; the retest's
+    responses name it, and the approval text lists it on its own line next to the owner's own view."""
+    from blackwall import agentpolicy
+    seen = []
+    real = agentpolicy._decide
+
+    def spy(run, tool, d, fp):
+        seen.append(d)
+        return real(run, tool, d, fp)
+    monkeypatch.setattr(agentpolicy, "_decide", spy)
+    fid = _proven_idor(agent_api, tgt)
+    d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))
+    orders = [ln for ln in d["detail"] if "/orders" in ln]
+    assert len(orders) == 2 and sum("exploit identity" in ln for ln in orders) == 1, d["detail"]
+    assert all("[2x]" in ln for ln in orders), d["detail"]
+    res = agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()
+    built = [x for x in res["responses"] if x.get("built")]
+    assert len(built) == 2 and all(x["of"] > 0 and "exploit identity" in x["built"] for x in built), res["responses"]

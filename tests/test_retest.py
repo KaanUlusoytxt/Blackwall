@@ -193,7 +193,9 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     assert r["verdict"] == "fixed", r
     assert "2 replays" in r["reason"] and "does not mean the vulnerability class is closed" in r["reason"]
     assert f"flow {fresh}" in r["reason"] and "same user" in r["reason"]
-    assert len(r["replay_flow_ids"]) == 3                     # the exploit, seen twice without the marker + the witness
+    # the exploit, seen twice without the marker, the owner's own view (still showing it: the data did not change)
+    # and the witness
+    assert len(r["replay_flow_ids"]) == 4
     r = _retest(agent_api.human, fid, session_from_flow_id=fresh)   # a human retests too
     assert r["verdict"] == "fixed" and r["by"] == "human"
     after = proof.get(fid)
@@ -259,9 +261,9 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     audit = agent_api.human.get("/api/agent/audit").json()
     for text in (json.dumps(r), json.dumps(listing), json.dumps(proof.get(fid)["retests"]), json.dumps(audit)):
         assert "alice2" not in text
-    # the replays really carried the fresh session and the control kept its own identity
+    # the replays really carried the fresh session and the data owner kept its own identity
     hdrs = [json.dumps(agent_api.human.get(f"/api/flows/{i}").json()["req_headers"]) for i in r["replay_flow_ids"]]
-    assert all("sid=alice2" in h for h in hdrs)
+    assert all(("sid=alice2" in h) != ("sid=bob" in h) for h in hdrs) and sum("sid=bob" in h for h in hdrs) == 1
 
 
 def test_session_from_flow_id_must_be_on_the_findings_origin_and_carry_a_session(agent_api, tgt):
@@ -341,10 +343,10 @@ def test_budget_is_charged_up_front_and_refunded(agent_api, tgt):
     fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)
     used = _used(agent_api)
     _retest(agent_api, fid, session_from_flow_id=fresh)
-    assert _used(agent_api) == used + 3          # 8 + 1 witness charged; 2 exploit replays + the witness sent
+    assert _used(agent_api) == used + 4          # 8 + 1 witness charged; 2 exploit replays, the owner, the witness
     rows = agent_api.human.get("/api/agent/audit").json()["audit"]
     rep = [a for a in rows if a["tool"] == "proof_replay" and a["path"].endswith("/retest")]
-    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 3
+    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 4
     assert any(a["tool"] == "retest_finding" for a in rows)
 
 
@@ -491,6 +493,15 @@ def _row(i, q, cookie=None, body=None, status=200, resp_headers=None, headers=No
             "port": 9, "req_headers": json.dumps(hs), "req_body": None, "status_code": status, "owner": None,
             "source": "repeater", "resp_body": body.encode() if body is not None else None,
             "resp_headers": json.dumps(resp_headers or [])}
+
+
+def _owner_keeps(send):
+    """``send`` with the data owner's own view (flow 3) answering as stored: the owner's data did not change."""
+    def wrapped(row, t):
+        if row["id"] == 3:
+            return {"id": 6, "status_code": 200, "duration_ms": 9, "resp_body": {"text": f"my orders: {SECRET}"}}
+        return send(row, t)
+    return wrapped
 
 
 def _owner_row():
@@ -717,7 +728,7 @@ def test_soft_logout_is_not_fixed_replay_marker():
     rows = {1: _row(1, "a", cookie="sid=a", body=f"order: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body="none"), 3: _owner_row()}
     p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
          "owner_flow_id": 3}
-    res = proof.retest(p, rows, _login)
+    res = proof.retest(p, rows, _owner_keeps(_login))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
 
 
@@ -733,7 +744,7 @@ def test_soft_logout_is_not_fixed_differential():
 def test_soft_logout_is_not_fixed_timing():
     rows = {i: _row(i, q, cookie="sid=a", body="ok") for i, q in ((1, "x"), (2, "SLEEP(2)"), (3, "SLEEP(4)"))}
     p = {"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": 2.0}
-    res = proof.retest(p, rows, _login)
+    res = proof.retest(p, rows, _owner_keeps(_login))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
 
 
@@ -880,8 +891,8 @@ def test_a_same_size_login_page_is_no_witness():
     assert abs(len(SAME_SIZE_LOGIN) - len(STORED_PAGE)) <= 0.05 * len(STORED_PAGE)
     p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
          "owner_flow_id": 3}
-    res = proof.retest(p, _access_rows(), lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 9,
-                                                         "resp_body": {"text": SAME_SIZE_LOGIN}})
+    res = proof.retest(p, _access_rows(), _owner_keeps(lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 9,
+                                                                      "resp_body": {"text": SAME_SIZE_LOGIN}}))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"] and "another page" in res["reason"], res
 
 
@@ -895,6 +906,6 @@ def test_the_same_page_with_new_tokens_and_times_is_a_witness():
         return {"id": 5, "status_code": 200, "duration_ms": 9, "resp_body": {"text": body}}
     p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
          "owner_flow_id": 3}
-    res = proof.retest(p, _access_rows(), send)
+    res = proof.retest(p, _access_rows(), _owner_keeps(send))
     assert res["verdict"] == "fixed", res
     assert proof._page_similarity(again.encode(), STORED_PAGE.encode()) >= proof.WITNESS_SIMILARITY
