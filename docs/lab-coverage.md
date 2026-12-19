@@ -4,9 +4,9 @@ Every Web Security Academy lab, mapped to the Blackwall features it needs. Gener
 
 The status is an assessment from the code, **not** a record of solving the lab. The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.
 
-**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **64**
+**279 labs** — ✅ ready: **266** · 🟡 solvable with a workaround: **12** · ❌ blocked by a missing feature: **0** · ❓ needs checking: **1** · solved: **81**
 
-**Field sample (Faz 17):** 64 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
+**Field sample (Faz 17):** 79 of 88 solved — 2–3 labs per topic, marked ◆ below (`docs/labs/field-sample.txt`).
 
 - ✅ every feature the lab needs exists
 - 🟡 solvable today, but through the Raw tab, by hand, or with an external tool (see gap)
@@ -108,7 +108,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Apprentice | Stored XSS into anchor href attribute with double quotes HTML-encoded | ✅ | Repeater, exploit server |  |  |
 | Apprentice | Reflected XSS into a JavaScript string with angle brackets HTML encoded | ✅ | Repeater, exploit server |  |  |
 | Practitioner | DOM XSS in document.write sink using source location.search inside a select element | ✅ | DOM scanner, DOM XSS monitor, browser |  | 2026-12-05 ◆ |
-| Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
+| Practitioner | DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded | ✅ | DOM scanner, DOM XSS monitor, browser |  | 2026-12-11 |
 | Practitioner | Reflected DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Stored DOM XSS | ✅ | DOM scanner, DOM XSS monitor, browser |  |  |
 | Practitioner | Reflected XSS into HTML context with most tags and attributes blocked | ✅ | Intruder (built-in XSS tag / event lists), exploit server |  |  |
@@ -216,7 +216,7 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 | Practitioner | H2.CL request smuggling | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request smuggling via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
 | Practitioner | HTTP/2 request splitting via CRLF injection | ✅ | Raw (HTTP/2, malformed) |  |  |
-| Expert | 0.CL request smuggling | ❓ | Raw (sequential, pause), Repeater (verbatim) |  |  ◆ |
+| Expert | 0.CL request smuggling | ❓ | Raw (sequential, pause), Repeater (verbatim) |  | 2026-12-11 ◆ |
 | Practitioner | CL.0 request smuggling | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic CL.TE vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
 | Practitioner | HTTP request smuggling, basic TE.CL vulnerability | ✅ | Repeater (verbatim, Update Content-Length off), Raw (two requests on one socket) |  |  |
@@ -440,8 +440,8 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Accessing private GraphQL posts | ✅ | Repeater, Intruder |  |  ◆ |
-| Practitioner | Accidental exposure of private GraphQL fields | ✅ | Repeater, Intruder |  |  ◆ |
+| Apprentice | Accessing private GraphQL posts | ✅ | Repeater, Intruder |  | 2026-12-09 ◆ |
+| Practitioner | Accidental exposure of private GraphQL fields | ✅ | Repeater, Intruder |  | 2026-12-09 ◆ |
 | Practitioner | Finding a hidden GraphQL endpoint | ✅ | Repeater, Intruder |  |  |
 | Practitioner | Bypassing GraphQL brute force protections | ✅ | Repeater, Intruder |  |  |
 | Practitioner | Performing CSRF exploits over GraphQL | ✅ | Repeater, Intruder |  |  |
@@ -450,19 +450,19 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Limit overrun race conditions | ✅ | Race (single-packet) |  |  ◆ |
-| Practitioner | Bypassing rate limits via race conditions | ✅ | Race (payload list) |  |  ◆ |
+| Apprentice | Limit overrun race conditions | ✅ | Race (single-packet) |  | 2026-12-09 ◆ |
+| Practitioner | Bypassing rate limits via race conditions | ✅ | Race (payload list) |  | 2026-12-09 ◆ |
 | Practitioner | Multi-endpoint race conditions | ✅ | Race (request groups) |  |  |
 | Practitioner | Single-endpoint race conditions | ✅ | Race (request groups) |  |  |
 | Practitioner | Exploiting time-sensitive vulnerabilities | ✅ | Race (request groups) |  |  |
-| Expert | Partial construction race conditions | ✅ | Race (request groups) |  |  ◆ |
+| Expert | Partial construction race conditions | ✅ | Race (request groups) |  | 2026-12-09 ◆ |
 
 ### nosql-injection
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Detecting NoSQL injection | ✅ | Repeater, Intruder |  |  ◆ |
-| Apprentice | Exploiting NoSQL operator injection to bypass authentication | ✅ | Repeater, Intruder |  |  |
+| Apprentice | Detecting NoSQL injection | ✅ | Repeater, Intruder |  | 2026-12-09 ◆ |
+| Apprentice | Exploiting NoSQL operator injection to bypass authentication | ✅ | Repeater, Intruder |  | 2026-12-11 |
 | Practitioner | Exploiting NoSQL injection to extract data | ✅ | Repeater, Intruder |  |  ◆ |
 | Practitioner | Exploiting NoSQL operator injection to extract unknown fields | ✅ | Repeater, Intruder |  |  |
 
@@ -470,17 +470,17 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting an API endpoint using documentation | ✅ | Repeater, content discovery |  |  ◆ |
+| Apprentice | Exploiting an API endpoint using documentation | ✅ | Repeater, content discovery |  | 2026-12-09 ◆ |
 | Practitioner | Exploiting server-side parameter pollution in a query string | ✅ | Repeater, content discovery |  |  ◆ |
 | Practitioner | Finding and exploiting an unused API endpoint | ✅ | Repeater, content discovery |  |  |
 | Practitioner | Exploiting a mass assignment vulnerability | ✅ | Repeater, content discovery |  |  |
-| Expert | Exploiting server-side parameter pollution in a REST URL | ✅ | Repeater, content discovery |  |  ◆ |
+| Expert | Exploiting server-side parameter pollution in a REST URL | ✅ | Repeater, content discovery |  | 2026-12-09 ◆ |
 
 ### llm-attacks
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting LLM APIs with excessive agency | ✅ | Browser, exploit server |  |  ◆ |
+| Apprentice | Exploiting LLM APIs with excessive agency | ✅ | Browser, exploit server |  | 2026-12-09 ◆ |
 | Practitioner | Exploiting vulnerabilities in LLM APIs | ✅ | Browser, exploit server |  |  ◆ |
 | Practitioner | Indirect prompt injection | ✅ | Browser, exploit server |  |  |
 | Expert | Exploiting insecure output handling in LLMs | ✅ | Browser, exploit server |  |  ◆ |
@@ -493,19 +493,19 @@ The status is an assessment from the code, **not** a record of solving the lab. 
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | Exploiting path mapping for web cache deception | ✅ | Repeater, Intruder |  |  ◆ |
-| Practitioner | Exploiting path delimiters for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  ◆ |
+| Apprentice | Exploiting path mapping for web cache deception | ✅ | Repeater, Intruder |  | 2026-12-09 ◆ |
+| Practitioner | Exploiting path delimiters for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  | 2026-12-09 ◆ |
 | Practitioner | Exploiting origin server normalization for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
 | Practitioner | Exploiting cache server normalization for web cache deception | ✅ | Repeater, Intruder (verbatim request-target since Faz 11) |  |  |
-| Expert | Exploiting exact-match cache rules for web cache deception | ✅ | Repeater, Intruder |  |  ◆ |
+| Expert | Exploiting exact-match cache rules for web cache deception | ✅ | Repeater, Intruder |  | 2026-12-09 ◆ |
 
 ### mcp
 
 | Level | Lab | Status | Blackwall | Gap | Solved |
 |---|---|---|---|---|---|
-| Apprentice | SQL injection in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |
+| Apprentice | SQL injection in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  | 2026-12-09 ◆ |
 | Apprentice | Broken access control in an MCP server tool | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
 | Apprentice | MCP server hides tools without restricting them | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
-| Practitioner | MCP server authentication fails open | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |
+| Practitioner | MCP server authentication fails open | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  | 2026-12-09 ◆ |
 | Practitioner | MCP session ID used for authentication | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  |
 | Expert | MCP OAuth account takeover via dynamic client registration | ✅ | Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server |  |  ◆ |
