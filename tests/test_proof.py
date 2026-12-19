@@ -576,7 +576,8 @@ def _bool_flows(c, scope, path="/bool", name="q", orig="a", t=("1=1", "2=2"), f=
 def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_api, scope):
     o, ts, fs = _bool_flows(agent_api, scope)
     r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 10
+    # 5 flows twice, then the engine's own probe (the true payload with fresh literals: true, false)
+    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 12
     # swapped labels: the engine evaluates the literals itself, so "trues" that are evidently false are refused ...
     r2 = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, fs, ts), path="/bool", vuln_class="sqli"))
     assert r2.status_code == 400 and "evidently true in both trues" in r2.json()["detail"]
@@ -659,12 +660,14 @@ def test_differential_no_difference_and_unstable_side(agent_api, scope):
     fs2 = [_flow(agent_api, scope, f"/d?len=1000&z=0&w={n}") for n in (4, 5)]
     rows = proof.load_flows([o2, *ts2, *fs2])
     assert not proof.run(_diff(o2, ts2, fs2), rows)["passed"]
-    # a page whose length really changes for the false values
+    # a page whose length really changes for the false values passes the replay of the five flows, but values
+    # without a comparison leave the engine nothing to build its own probe from: not proven
     o = _flow(agent_api, scope, "/d?len=1000")
     ts = [_flow(agent_api, scope, f"/d?len={n}") for n in (1001, 1002)]
     fs2 = [_flow(agent_api, scope, f"/d?len={n}") for n in (100, 101)]
     rows = proof.load_flows([o, *ts, *fs2])
-    assert proof.run(_diff(o, ts, fs2), rows)["passed"]
+    res = proof.run(_diff(o, ts, fs2), rows)
+    assert not res["passed"] and "BOOLEAN injection" in res["reason"], res
     # a side whose length differs between its own replays is not a proof
     seen = {}
 

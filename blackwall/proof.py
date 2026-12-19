@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import html
 import json
+import random
 import re
 import sqlite3
 import threading
@@ -809,19 +810,30 @@ def _b_truth(left: str, op: str, right: str) -> Optional[bool]:
             "<": a < b and not eq, ">": a > b and not eq, "<=": a < b or eq, ">=": a > b or eq}[op]
 
 
+def _b_parts(text: str) -> list[tuple[int, int, bool, Optional[re.Match]]]:
+    """Every literal comparison (match) and constant condition (match None) of ``text`` the engine can evaluate, in
+    order, not overlapping: (start, end, truth, match)."""
+    found = [(m.start(), m.end(), _b_truth(m["l"], m["op"], m["r"]), m) for m in _B_CMP.finditer(text)]
+    found += [(m.start(), m.end(), m.group().lower() in ("(&)", "true()"), None) for m in _B_CONST.finditer(text)]
+    out, pos = [], 0
+    for s, e, t, m in sorted(found, key=lambda x: (x[0], x[1])):
+        if s < pos or t is None:
+            continue
+        out.append((s, e, t, m))
+        pos = e
+    return out
+
+
 def _b_shape(text: str) -> tuple[str, list[bool]]:
     """(skeleton, truths): ``text`` with every literal comparison the engine can evaluate replaced by one mark, and
     the truth of each, in order. A comparison it cannot evaluate stays text (so it must be identical everywhere)."""
-    found = [(m.start(), m.end(), _b_truth(m["l"], m["op"], m["r"])) for m in _B_CMP.finditer(text)]
-    found += [(m.start(), m.end(), m.group().lower() in ("(&)", "true()")) for m in _B_CONST.finditer(text)]
-    out, truths, pos = [], [], 0
-    for s, e, t in sorted(found):
-        if s < pos or t is None:
-            continue
-        out += [text[pos:s], "\x00"]
+    esc = lambda x: x.replace("\x00", "\x00n")      # noqa: E731 - a NUL of the value never reads as a mark
+    out, pos, truths = [], 0, []
+    for s, e, t, _m in _b_parts(text):
+        out += [esc(text[pos:s]), "\x00c"]
         truths.append(t)
         pos = e
-    out.append(text[pos:])
+    out.append(esc(text[pos:]))
     return "".join(out), truths
 
 
@@ -867,48 +879,232 @@ def _span(a: str, b: str) -> int:
     return max(len(a) - p - s, len(b) - p - s)
 
 
-BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values must be ONE payload in which a comparison "
-                 "of two literals is evidently true in both trues (1=1, 'a'='a', 7*7==49) and evidently false in both "
-                 "falses (1=2, 'a'='b', 7*7==50), everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / "
-                 "a' AND 1=2-- / a' AND 2=3-- (LDAP: (&) / (|), XPath: true() / false()). A value that only fetches "
-                 "other content (another file, page or record) is no condition: prove that with replay_marker and "
-                 "a marker from that content")
+BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values must be ONE payload in which ONE comparison "
+                 "of two literals is evidently true in both trues and evidently false in both falses, each value with "
+                 "its own literals, everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / a' AND 1=2-- / "
+                 "a' AND 2=3-- (numbers, or quoted strings of letters / digits: 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50), "
+                 "and an original value without any comparison. The engine then sends the same payload twice more "
+                 "with literals of its own (N=N and N=M). A value that only fetches other content (another file, page "
+                 "or record) is no condition, and there is no proof kind for that at present (path traversal, file "
+                 "include, template include): record it without a proof (a candidate), put what you saw in evidence, "
+                 "and a human confirms it")
+# LDAP (&) / (|) and XPath true() / false() have no literals the engine could replace with its own
+_CONST_NO_PROBE = ("the condition that flips is a constant (LDAP (&) / (|), XPath true() / false()): it has no literals, so "
+                   "the engine cannot send the same payload with fresh literals of its own to show that the difference "
+                   "follows the truth of the condition, not the characters. XPath: use a literal comparison instead "
+                   "(x' or 'a'='a / x' or 'a'='b). LDAP: there is no proof kind for it at present: record it without a "
+                   "proof (a candidate), put what you saw in evidence, and a human confirms it")
+_rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
+_PROBE_LABELS = ("engine probe: the comparison with fresh literals that make it TRUE",
+                 "engine probe: the comparison with fresh literals that make it FALSE")
 
 
-def _check_boolean(proof: dict, rows: dict, pname: str) -> None:
+def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
+    """The static rule of a differential (above). -> {pname, true, k}: the true flow the engine builds its own probe
+    from and the index of its comparison that flips. Raises ProofError."""
     trues, falses = proof["true_flow_ids"], proof["false_flow_ids"]
     vals = {i: _plain_value(rows[i], pname) for i in (*trues, *falses)}
+    parts = {i: _b_parts(v) for i, v in vals.items()}
     shapes = {i: _b_shape(v) for i, v in vals.items()}
     q = lambda i: _scrub(repr(vals[i]))[:70]          # noqa: E731
-    pname = pname.split(":", 1)[-1]
-    def flips(t: int, f: int) -> Optional[str]:
-        """None when the false value is the true one with a comparison flipped from true to false and nothing else
-        changed; else what is wrong."""
+    name = pname.split(":", 1)[-1]
+
+    def flips(t: int, f: int) -> tuple[Optional[int], str]:
+        """(index of THE comparison that flips, "") when the false value is the true one with exactly one comparison
+        flipped from true to false and nothing else changed; else (None, what is wrong)."""
         (st, tt), (sf, tf) = shapes[t], shapes[f]
-        if st != sf:
-            return "outside"
-        return None if any(a and not b for a, b in zip(tt, tf)) else "evidently"
+        if st != sf or len(tt) != len(tf):
+            return None, "outside"
+        ks = [n for n, (a, b) in enumerate(zip(tt, tf)) if a != b]
+        if len(ks) > 1:
+            return None, "several"
+        if len(ks) == 1 and tt[ks[0]] and not tf[ks[0]]:
+            return ks[0], ""
+        return None, "evidently"
 
     # each true has its own false twin: the same skeleton, one comparison flipped (t1/f1 and t2/f2, either pairing);
-    # the twins may differ from each other in a few characters (below), e.g. LDAP *)(&)(uid=a / *)(|)(uid=a
+    # the twins may differ from each other in a few characters (below)
     t1, t2 = trues
     f1, f2 = falses
     pairings = (((t1, f1), (t2, f2)), ((t1, f2), (t2, f1)))
-    if not any(flips(*x) is None and flips(*y) is None for x, y in pairings):
-        whys = {flips(t, f) for t in trues for f in falses}
-        if "evidently" in whys:
-            raise ProofError(f"no literal comparison in {pname} is evidently true in both trues and evidently false in "
+    good = next(((x, y) for x, y in pairings if flips(*x)[0] is not None and flips(*y)[0] is not None), None)
+    if good is None:
+        whys = {flips(t, f)[1] for t in trues for f in falses}
+        if "several" in whys and "evidently" not in whys:
+            raise ProofError(f"more than one comparison in {name} changes between a true and a false value ({q(t1)}, "
+                             f"{q(t2)} vs {q(f1)}, {q(f2)}): exactly ONE comparison may flip from true to false, the "
+                             f"others must stay as they are: {BOOLEAN_HOWTO}")
+        if "evidently" in whys or "several" in whys:
+            raise ProofError(f"no literal comparison in {name} is evidently true in both trues and evidently false in "
                              f"both falses ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}): {BOOLEAN_HOWTO}")
-        raise ProofError(f"the true and false values of {pname} ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}) differ outside "
+        raise ProofError(f"the true and false values of {name} ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}) differ outside "
                          f"a literal comparison the engine can evaluate: {BOOLEAN_HOWTO}")
     for a, b in [(t, f) for t in trues for f in falses] + [tuple(trues), tuple(falses)]:
         if (w := _span(vals[a], vals[b])) > DIFF_MAX_SPAN:
-            raise ProofError(f"the values of {pname} in flows {a} and {b} differ in {w} characters (at most "
+            raise ProofError(f"the values of {name} in flows {a} and {b} differ in {w} characters (at most "
                              f"{DIFF_MAX_SPAN}: only the condition may change, not the size of the payload): "
                              f"{BOOLEAN_HOWTO}")
+    flip = {}
+    for t, f in good:
+        k = flips(t, f)[0]
+        flip[t] = flip[f] = k
+    for i in (t1, *falses):
+        if parts[i][flip[i]][3] is None:
+            raise ProofError(_CONST_NO_PROBE)
+
+    # each value its own literals: 1=1 and 1==1 are the same condition twice (a value read as a number reads 1 both
+    # times), so they show nothing the first one did not
+    def lits(i: int) -> tuple[str, str]:
+        m = parts[i][flip[i]][3]
+        return (m["l"].replace(" ", ""), m["r"].replace(" ", "")) if m else ("", "")
+    for a, b, what in ((t1, t2, "true"), (f1, f2, "false")):
+        if lits(a) == lits(b):
+            raise ProofError(f"the two {what} values of {name} ({q(a)}, {q(b)}) compare the same literals "
+                             f"{lits(a)[0]!r} and {lits(a)[1]!r}: each value needs its own pair (1=1 and 2=2, "
+                             f"1=2 and 2=3), so that the literals themselves cannot be what the page reacts to: "
+                             f"{BOOLEAN_HOWTO}")
+    # the original value holds no condition: an answer that already reacts to a comparison in it (a filter that
+    # blocks 3=3) says nothing about the true / false values built from it
+    oid = proof.get("original_flow_id")
+    if oid in rows:
+        ov = _plain_value(rows[oid], pname)
+        if _b_parts(ov):
+            raise ProofError(f"the original value of {name} ({_scrub(repr(ov))[:70]}) already holds a comparison or "
+                             f"condition the engine evaluates: the original must be a plain value (the true and "
+                             f"false values add the condition to it): {BOOLEAN_HOWTO}")
+    info = {"pname": pname, "true": t1, "k": flip[t1]}
+    _probe_rows(rows, info, None)           # raises when the engine cannot build its own probe from this payload
+    return info
 
 
-def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
+def _probe_pieces(m: re.Match, want: bool, rng) -> Optional[list[tuple[int, int, str]]]:
+    """The literals of comparison ``m`` (positions in its value) replaced by fresh ones that make it ``want``:
+    [(start, end, new text)]. Numbers get random numbers (6 digits; 3 inside a product), quoted strings random
+    letters. ``rng`` None: placeholders (NNNNNN / MMMMMM) for the approval text. None when this comparison has no
+    literal the engine can replace (an empty string, a decimal, both sides sums)."""
+    l, r, op = m["l"], m["r"], m["op"]
+    ls, rs = m.start("l"), m.start("r")
+    if l[0] in "'\"" or r[0] in "'\"":
+        def inner(t: str, s: int) -> Optional[tuple[int, int]]:
+            stop = len(t) - 1 if len(t) >= 2 and t[-1] == t[0] else len(t)
+            return (s + 1, s + stop) if re.fullmatch(r"[A-Za-z0-9]{1,32}", t[1:stop]) else None
+        cl, cr = inner(l, ls), inner(r, rs)
+        if not cl or not cr:
+            return None
+        for _ in range(50):
+            a = "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6)) if rng else "nnnnnn"
+            b = a if want == (op in ("=", "==", "===")) else (
+                "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6)) if rng else "mmmmmm")
+            nl = l[:cl[0] - ls] + a + l[cl[1] - ls:]
+            nr = r[:cr[0] - rs] + b + r[cr[1] - rs:]
+            if rng is None or _b_truth(nl, op, nr) is want:
+                return [(cl[0], cl[1], a), (cr[0], cr[1], b)]
+        return None
+    if "." in l or "." in r:
+        return None
+    runs_l = [(ls + x.start(), ls + x.end()) for x in re.finditer(r"\d+", l)]
+    runs_r = [(rs + x.start(), rs + x.end()) for x in re.finditer(r"\d+", r)]
+    if len(runs_r) == 1:
+        free, fixed, fixed_left = runs_l, runs_r[0], False
+    elif len(runs_l) == 1:
+        free, fixed, fixed_left = runs_r, runs_l[0], True
+    else:
+        return None
+    width = 3 if "*" in l + r else 6
+    if rng is None:
+        return [(s, e, "N" * width) for s, e in free] + [(fixed[0], fixed[1], ("N" if want else "M") * 6)]
+    text, base = m.group(), m.start()
+
+    def put(pieces) -> str:
+        out = text
+        for s, e, new in sorted(pieces, reverse=True):
+            out = out[:s - base] + new + out[e - base:]
+        return out
+    for _ in range(50):
+        pieces = [(s, e, str(rng.randint(10 ** (width - 1), 10 ** width - 1))) for s, e in free]
+        mm = _B_CMP.fullmatch(put(pieces))
+        v = _arith(mm["r"] if fixed_left else mm["l"]) if mm else None
+        if v is None or v != int(v):
+            continue
+        neg = (l if fixed_left else r).lstrip().startswith("-")
+        d = rng.randint(1, 99999)
+        for x in (int(v), int(v) + d, int(v) - d):
+            if (x < 0) != neg or x == 0 and neg:
+                continue
+            got = pieces + [(fixed[0], fixed[1], str(abs(x)))]
+            mm = _B_CMP.fullmatch(put(got))
+            if mm and _b_truth(mm["l"], op, mm["r"]) is want:
+                return got
+    return None
+
+
+def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]]):
+    """A copy of ``row`` whose parameter ``pname`` reads ``plain`` with ``pieces`` replaced, every other parameter
+    unchanged. The replaced characters are letters and digits, which no URL / JSON / HTML encoding changes, so the same
+    characters are replaced in the raw URL / body, at the place that decodes to the right value (tried in turn). None
+    when there is none."""
+    cur, text = dict(row), plain
+    others = {k: v for k, v in _params_of(row).items() if k != pname}
+    for s, e, new in sorted(pieces, reverse=True):
+        old, want = text[s:e], text[:s] + new + text[e:]
+        hit = None
+        for field in ("url", "req_body"):
+            hay = cur[field]
+            if not hay:
+                continue
+            isb = isinstance(hay, (bytes, bytearray))
+            hay = bytes(hay) if isb else str(hay)
+            needle, repl = (old.encode(), new.encode()) if isb else (old, new)
+            pos, tries = hay.find(needle), 0
+            while pos >= 0 and tries < 500 and hit is None:
+                cand = dict(cur, **{field: hay[:pos] + repl + hay[pos + len(needle):]})
+                if _plain_value(cand, pname) == want and \
+                        {k: v for k, v in _params_of(cand).items() if k != pname} == others:
+                    hit = cand
+                pos, tries = hay.find(needle, pos + 1), tries + 1
+            if hit is not None:
+                break
+        if hit is None:
+            return None
+        cur, text = hit, want
+    return cur
+
+
+def _probe_rows(rows: dict, info: dict, rng) -> tuple[dict, dict]:
+    """The engine's own probe of a differential: the first true flow with its flipping comparison given fresh
+    literals, once true (N=N) and once false (N=M). ``rng`` None: placeholders, for the plan / approval text.
+    Raises ProofError when it cannot be built."""
+    t, pname = info["true"], info["pname"]
+    plain = _plain_value(rows[t], pname)
+    _s, _e, _t, m = _b_parts(plain)[info["k"]]
+    out = []
+    for want, label in zip((True, False), _PROBE_LABELS):
+        pieces = _probe_pieces(m, want, rng) if m else None
+        row = _with_value(rows[t], pname, plain, pieces) if pieces else None
+        if row is None:
+            raise ProofError(f"the engine cannot build its own probe from the comparison {_scrub(m.group() if m else '')!r} "
+                             f"of {pname.split(':', 1)[-1]} (it replaces the literals with fresh ones: numbers without "
+                             f"decimals, quoted strings of letters / digits, one side a single number): {BOOLEAN_HOWTO}")
+        row["id"] = -abs(int(rows[t]["id"])) if "id" in row else -t
+        row["_label"] = label
+        if rng is not None:                 # the value the target gets reads as intended, and nothing else changed
+            st, tt = _b_shape(_plain_value(rows[t], pname))
+            sp, tp = _b_shape(_plain_value(row, pname))
+            if sp != st or tp != [want if n == info["k"] else x for n, x in enumerate(tt)]:
+                raise ProofError(f"the engine's own probe of {pname.split(':', 1)[-1]} did not read as intended")
+        out.append(row)
+    return out[0], out[1]
+
+
+def _diff_info(proof: dict, rows: dict) -> dict:
+    """``_check_boolean``'s result for a proof whose flows were already checked."""
+    ch, _ = one_param_variant(rows[proof["original_flow_id"]], rows[proof["true_flow_ids"][0]])
+    if not ch:
+        raise ProofError("the true flow is not the original flow with one parameter value changed")
+    return _check_boolean(proof, rows, ch[0])
+
+
+def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Optional[str] = None) -> None:
     fid, cid, marker = proof["flow_id"], proof.get("control_flow_id"), proof["marker"]
     a, b = rows[fid], (rows[cid] if cid else None)
     if proof["reflection"]:
@@ -1136,9 +1332,14 @@ def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str
         verify_tls=False, follow_redirects=False, timeout=timeout, use_jar=False)
 
 
+_OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
+
+
 def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     """``{cost, facts, unsafe_ids, costs}`` of one verification, from ``agentpolicy._plan_send_request`` (the function
-    the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says."""
+    the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says. The
+    requests the engine builds itself (the owner's view as the exploit identity, a differential's own probe) are
+    planned from the request they send and get a line of their own in the approval text."""
     per: dict[int, tuple[int, dict]] = {}
     for fid in dict.fromkeys(schedule(proof)):
         try:
@@ -1161,14 +1362,38 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     if own and per[own][1]["unsafe"]:
         # the owner's view is replayed with the exploit identity's session too: it must be a read
         raise ProofError(f"the owner flow {own} is not a plain read ({'; '.join(per[own][1]['why']) or 'unsafe method'})")
+
+    def derived(row, label: str, key: int) -> tuple[int, dict]:
+        try:
+            c, facts, _summ = agentpolicy._plan_send_request(request_of(row))
+        except agentpolicy.BadArgs as exc:
+            raise ProofError(f"the request the engine builds from flow {key} cannot be sent: {exc}")
+        return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400))
     sched = schedule(proof)
-    return {"cost": sum(per[f][0] for f in sched), "facts": [per[f][1] for f in sched],
+    out = [per[f] for f in sched]
+    if own:                     # each round's second owner request is the owner's view as the exploit identity
+        d = derived(_as_identity(rows[own], rows[proof["flow_id"]]), _OWNER_AS_EXPLOIT, own)
+        seen = 0
+        for n, f in enumerate(sched):
+            if f == own:
+                seen += 1
+                if seen % 2 == 0:
+                    out[n] = d
+    if proof["kind"] == "differential":
+        t = proof["true_flow_ids"][0]
+        out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM: picked at random when sent)", t)
+                for r in _probe_rows(rows, _diff_info(proof, rows), None)]
+    return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
 
 
 def approval_notes(proof: dict, rows: dict) -> list[str]:
     """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
     value) and what the reset does. Scrubbed single lines."""
+    if proof["kind"] == "differential":
+        return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} twice "
+                f"more with the flipping comparison's literals replaced by fresh random ones it picks when it sends "
+                f"them (true: N=N, false: N=M); the page must follow the truth of the condition"]
     if proof["kind"] != "state_change":
         return []
     a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
@@ -1608,8 +1833,35 @@ def _differential(p: dict, rp: Replayer) -> dict:
         if not _differs(sides[i], o, content) or any(not _differs(sides[i], sides[t], content) for t in tids):
             return _fail(f"no difference: the false flow {i} answers like the original flow {oid} (status "
                          f"{o[0][0]}, same length +-5 %, same content once the echo of the value is removed)", rp) | GONE
+    # The engine's own probe: the same payload with literals it picks now (N=N, N=M). The page must follow the TRUTH
+    # of the condition, not the characters the agent chose (a number read loosely, a search for the tokens, a filter
+    # that blocks 3=3): the true probe answers like the trues, the false probe like the falses.
+    try:
+        probes = _probe_rows(rp.rows, _diff_info(p, rp.rows), _rng)
+    except ProofError as exc:
+        return _fail(str(exc), rp)
+    for row, want in zip(probes, (True, False)):
+        d = rp.replay(tids[0], row=row)
+        what = "true" if want else "false"
+        if (err := _failed(d)):
+            return _fail(f"the engine's own {what} probe (flow {tids[0]} with fresh literals) got no response: {err}", rp)
+        body = _body(d).decode("utf-8", "replace")
+        ch, _ = one_param_variant(rp.rows[oid], row)
+        if ch:
+            body, _amb = _uninject(body, ch[2], ch[1], orig_body)
+        got = [(d.get("status_code"), body)] * 2
+        like = (got[0][0] == o[0][0] and not _differs(got, o, content) and _len_close(len(body), len(o[0][1]), 0.02)
+                if want else
+                got[0][0] == o[0][0] and bool(_differs(got, o, content)) and _len_close(len(body), len(f1[0][1]), 0.02))
+        if not like:
+            return _fail(f"the engine's own {what} probe (the same payload with fresh literals, "
+                         f"{_scrub(_plain_value(row, _diff_info(p, rp.rows)['pname']))[:60]!r}) answered status "
+                         f"{got[0][0]}, length {len(body)}, not like the {what} values (status {o[0][0]}, length "
+                         f"~{len((o if want else f1)[0][1])}): the difference comes from the literal values themselves, "
+                         f"not from whether the condition is true", rp)
     return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{len(o[0][1])}), two false variants alike and "
-               f"different from it: {_differs(sides[fids[0]], o, content)}", rp)
+               f"different from it: {_differs(sides[fids[0]], o, content)}; the engine's own probe with fresh "
+               f"literals (true and false) answered the same way", rp)
 
 
 def _state_change(p: dict, rp: Replayer) -> dict:

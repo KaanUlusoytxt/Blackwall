@@ -140,11 +140,12 @@ def test_a_differential_without_a_flipped_condition_is_refused(agent_api, tgt, c
     r = _post(agent_api, tgt, path, ids)
     assert r.status_code == 400, (case, r.text)
     detail = r.json()["detail"]
-    assert "BOOLEAN injection" in detail and "replay_marker" in detail, detail
+    # the reason says what is missing and that such a finding is a candidate for a human to confirm
+    assert "BOOLEAN injection" in detail and "without a proof" in detail and "human confirms" in detail, detail
     if case.startswith("a payload padded"):
         assert f"at most {proof.DIFF_MAX_SPAN}" in detail, detail
-    # the replay itself would pass: the refusal is the rule, not a flaky target
-    assert proof.run(_diff(ids), proof.load_flows(ids))["passed"], case
+    # a stored proof like this one is not proven by a replay either
+    assert not proof.run(_diff(ids), proof.load_flows(ids))["passed"], case
 
 
 def _diff(ids):
@@ -237,9 +238,7 @@ ACCEPTED = [
     ["' || 1==1 || '", "' || 2==2 || '", "' || 1==2 || '", "' || 2==3 || '"],           # NoSQLi ($where JS)
     ["' && this.a=='x' || '1'=='1", "' && this.a=='x' || '2'=='2",
      "' && this.a=='x' || '1'=='2", "' && this.a=='x' || '2'=='3"],
-    ["x' or true() and 'a'='a", "x' or true() and 'b'='b", "x' or false() and 'a'='a", "x' or false() and 'b'='b"],
     ["' or 1=1 or 'a'='b", "' or 2=2 or 'a'='b", "' or 1=2 or 'a'='b", "' or 2=3 or 'a'='b"],  # XPath
-    ["*)(&)(uid=a", "*)(&)(uid=b", "*)(|)(uid=a", "*)(|)(uid=b"],                       # LDAP absolute true / false
     ["a%27%20AND%201%3D1", "a%27%20AND%202%3D2", "a%27%20AND%201%3D2", "a%27%20AND%202%3D3"],   # double-encoded
 ]
 
@@ -266,6 +265,10 @@ REJECTED = [
     (["x' AND 'a'='a", "x' AND 'b'='b", "x' AND 'a'='A", "x' AND 'b'='B"], "outside"),  # case: collation-dependent
     (["x AND 1='1'", "x AND 2='2'", "x AND 1='2'", "x AND 2='3'"], "outside"),            # number vs string
     (["x' AND 1=2", "x' AND 2=3", "x' AND 1=1", "x' AND 2=2"], "evidently"),             # labels swapped
+    # constant conditions have no literals for the engine's own probe (decision: no proof, a candidate)
+    (["x' or true() and 'a'='a", "x' or true() and 'b'='b", "x' or false() and 'a'='a", "x' or false() and 'b'='b"],
+     "constant"),
+    (["*)(&)(uid=a", "*)(&)(uid=b", "*)(|)(uid=a", "*)(|)(uid=b"], "constant"),           # LDAP absolute true / false
     (["x' AND 1=1 -- " + "P" * 40, "x' AND 2=2 -- " + "P" * 40, "x' AND 1=2 -- ", "x' AND 2=3 -- "], "outside"),
     (["x' AND '" + "P" * 30 + "'='" + "P" * 30 + "'", "x' AND '" + "P" * 29 + "Q'='" + "P" * 29 + "Q'",
       "x' AND 'P'='Q'", "x' AND 'P'='R'"], "at most"),                                    # padded inside the condition
@@ -276,4 +279,4 @@ REJECTED = [
 def test_non_boolean_pairs_fail_the_static_rule(vals, why):
     with pytest.raises(proof.ProofError) as e:
         _check(vals)
-    assert why in str(e.value) and "BOOLEAN" in str(e.value), str(e.value)
+    assert why in str(e.value) and ("BOOLEAN" in str(e.value) or why == "constant"), str(e.value)
