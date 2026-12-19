@@ -2057,6 +2057,11 @@ async def _run_tool(job: dict, coro) -> None:
             job["state"] = "done"
 
 
+# session values an authz job keeps for its own replays (the low session's Cookie / Authorization / CSRF
+# headers, its body CSRF tokens): an agent reading the job gets their names only
+_JOB_SESSION_FIELDS = ("low_headers", "low_body_csrf")
+
+
 @app.get("/api/tools/job/{job_id}")
 def api_tool_job(job_id: str):
     job = TOOL_JOBS.get(job_id)
@@ -2064,6 +2069,10 @@ def api_tool_job(job_id: str):
         raise HTTPException(404, "İş bulunamadı")
     out = dict(job)
     out["log"] = job["log"][-30:]
+    if netguard.agent_ctx.get():
+        for k in _JOB_SESSION_FIELDS:
+            if k in out:
+                out[k] = list(dict.fromkeys(str(p[0]) for p in out[k] or ()))
     return out
 
 
