@@ -331,6 +331,10 @@ def test_passthrough_added_live_drops_established_intercepted_tunnel(wire, tmp_p
                      network=dict(before["network"], upstream=f"http://127.0.0.1:{wire.port}", passthrough=[])))
     proc = start_mitm(tmp_path_factory.mktemp("mitm-live"), port, agent_port)
     try:
+        # The listener is open before the addon has applied the upstream setting, and applying it
+        # restarts the listener (a CONNECT sent in between is reset). Wait until a request for an
+        # in-scope host really goes through the upstream.
+        assert _wait_for(lambda: _upstream_applied(port, wire)), "the proxy never applied the upstream"
         s = socket.create_connection(("127.0.0.1", port), timeout=3)
         s.sendall(b"CONNECT www.google.com:443 HTTP/1.1\r\nHost: www.google.com:443\r\n\r\n")
         assert s.recv(200).startswith(b"HTTP/1.1 200")
@@ -350,6 +354,18 @@ def test_passthrough_added_live_drops_established_intercepted_tunnel(wire, tmp_p
         proc.terminate()
         proc.wait(timeout=10)
         config.save(before)
+
+
+def _upstream_applied(port: int, wire) -> bool:
+    """True once the proxy on ``port`` forwards an in-scope request (target.test) to the upstream wire:
+    the network settings are applied and the listener is no longer being restarted."""
+    wire.requests.clear()
+    try:
+        r = _talk(port, b"GET http://target.test/ready HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n",
+                  wait=0)
+    except OSError:          # refused / reset while the listener restarts
+        return False
+    return r.startswith(b"HTTP/1.1 200") and any(q.startswith(b"GET http://target.test/ready") for q in wire.requests)
 
 
 def _closed(sock) -> bool:
