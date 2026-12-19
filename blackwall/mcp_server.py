@@ -1222,6 +1222,7 @@ def _authz_compact(job: dict) -> dict:
         return {k: x.get(k) for k in ("status", "len", "verdict", "reason", "snippet", "csrf_body") if x.get(k) is not None}
 
     rows, summary = [], {"requests": 0, "skipped": 0, "errors": 0}
+    stale = 0
     for r in job.get("rows", []):
         sp = urlsplit(r.get("url", ""))
         row = {"flow_id": r.get("flow_id"), "method": r.get("method"),
@@ -1234,6 +1235,11 @@ def _authz_compact(job: dict) -> dict:
         if r.get("error"):
             row["error"] = r["error"]
             summary["errors"] += 1
+        if r.get("stale_original"):
+            row["orig"]["stale"] = True
+            stale += 1
+        if r.get("priv_session"):
+            row["orig"]["session_from_flow"] = r["priv_session"]      # header names, never values
         for mode in ("low", "unauth", "swap"):
             c = cell(r.get(mode))
             if c:
@@ -1244,6 +1250,8 @@ def _authz_compact(job: dict) -> dict:
             row["swap_skipped"] = r["swap_skipped"]
         summary["requests"] += 1
         rows.append(row)
+    if stale:
+        summary["stale_originals"] = stale
     out = {
         "job_id": job.get("id"), "state": job.get("state"), "done": job.get("done"), "total": job.get("total"),
         "summary": summary,
@@ -1259,6 +1267,11 @@ def _authz_compact(job: dict) -> dict:
         out["not_tested"] = job["not_tested"]
         out["truncated_note"] = (f"{job['not_tested']} of {job.get('selected')} selected requests were NOT tested "
                                  "(max_requests); raise max_requests or narrow path_prefix / flow_ids")
+    if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
+        out["stale_note"] = (f"{stale} original(s) answered 401/403: the privileged session they carry is stale, so "
+                             "their replays are unknown. Pass priv_from_flow_id=<a fresh flow of the privileged user "
+                             "on the same host> to re-send GET/HEAD/OPTIONS originals with that session (originals "
+                             "taken from History need a fresh capture)")
     if job.get("window_truncated"):   # host mode stopped at its History row window: older requests were never looked at
         out["truncated"] = True
         out["rows_not_examined"] = job.get("rows_not_examined")
@@ -1275,6 +1288,7 @@ def run_authz(
     path_prefix: Optional[str] = None,
     low_from_flow_id: Optional[int] = None,
     low_headers: Optional[str] = None,
+    priv_from_flow_id: Optional[int] = None,
     unauth: bool = True,
     replace: Optional[list[dict]] = None,
     swap_with_privileged: bool = False,
@@ -1325,8 +1339,19 @@ def run_authz(
     state and skew the comparison); without a recorded response the flow is "skipped". Row
     orig.source says "resent" or "history". Every request the tool sends is written to History
     with source "authz".
-    low_from_flow_id must be on the SAME host as every tested flow (a session is never sent to
-    another host) and in the allow-list.
+    A stale original proves nothing: when the privileged original (re-sent or from History)
+    answers 401/403, no replay is sent for it and every replay of the row is "unknown" ("original
+    is not authorized (401): its session is stale, nothing to compare"), with no issue; the row's
+    orig.stale is true, summary.stale_originals counts them and stale_note says what to do.
+    priv_from_flow_id=<a fresh flow of the privileged user> fixes it: the re-sent original (and the
+    swap_with_privileged replay) carries that flow's Cookie/Authorization/CSRF headers instead of its
+    own (same rule as low_from_flow_id; orig.session_from_flow lists the header names). It has no
+    effect on originals that are not re-sent (POST/PUT/PATCH/DELETE judged against History's response).
+    Conditional headers (If-None-Match, If-Modified-Since, If-Match, If-Unmodified-Since, If-Range)
+    are removed from the re-sent original and every replay, so a body comes back instead of 304; an
+    original that still answers 304 makes the row's replays "unknown" (no body, nothing to compare).
+    low_from_flow_id and priv_from_flow_id must be on the SAME host as every tested flow (a session
+    is never sent to another host) and in the allow-list; header values are never returned.
 
     SECURITY: targets must be in BLACKWALL_ALLOWED_HOSTS (and in Blackwall's scope); refused if empty.
 
@@ -1336,6 +1361,9 @@ def run_authz(
         path_prefix: only flows under this path (with host).
         low_from_flow_id: flow whose Cookie/Authorization/CSRF headers form the low-privileged session.
         low_headers: extra/overriding header lines, "Name: value" per line.
+        priv_from_flow_id: flow whose Cookie/Authorization/CSRF headers replace the tested flows' own
+            session in re-sent originals and the swap_with_privileged replay (a fresh privileged session
+            when the recorded one has expired). Same host, same header rules as low_from_flow_id.
         unauth: also replay without Cookie/Authorization.
         replace: list of {"from": str, "to": str} literal substitutions.
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
@@ -1364,8 +1392,10 @@ def run_authz(
             fr = c.get(f"/api/flows/{fid}")
             _raise_for(fr)
             _require_allowed(_url_host(fr.json().get("url", "")))
-        if low_from_flow_id is not None:     # its Cookie/Authorization travel to the targets
-            lr = c.get(f"/api/flows/{low_from_flow_id}")
+        for sfid in (low_from_flow_id, priv_from_flow_id):     # their Cookie/Authorization travel to the targets
+            if sfid is None:
+                continue
+            lr = c.get(f"/api/flows/{sfid}")
             _raise_for(lr)
             _require_allowed(_url_host(lr.json().get("url", "")))
         payload: dict[str, Any] = {
@@ -1375,6 +1405,8 @@ def run_authz(
             "swap_with_privileged": swap_with_privileged, "resend_original": resend_original, "enforce_regex": enforce_regex or "",
             "max_requests": max_requests,
         }
+        if priv_from_flow_id is not None:
+            payload["priv_from_flow_id"] = priv_from_flow_id
         if low_header_names is not None:
             payload["low_header_names"] = [str(n) for n in low_header_names]
         if csrf_patterns is not None:

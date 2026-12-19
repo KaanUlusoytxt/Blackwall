@@ -453,6 +453,20 @@ EMPTY_WHY = "empty response, carries no data: the same reply for every caller pr
 PUBLIC_WHY = ("same response without credentials, and it names neither an id from the request nor any e-mail: "
               "possibly a public response that is the same for everyone (a finding only if the content is not "
               "meant to be public)")
+# conditional request headers: dropped from the re-sent original and every replay, so a 304 with no body never
+# stands in for the page (a re-sent original's 304 would be compared as an empty response)
+CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range")
+NOT_MODIFIED_WHY = "original answered 304 Not Modified: no body, nothing to compare"
+
+
+def stale_why(status) -> str:
+    return f"original is not authorized ({status}): its session is stale, nothing to compare"
+
+
+def unconditional(base: active.Base) -> active.Base:
+    """``base`` without If-None-Match / If-Modified-Since / If-Match / If-Unmodified-Since / If-Range."""
+    hs = [(k, v) for k, v in base.headers if k.lower() not in CONDITIONAL_HEADERS]
+    return base if len(hs) == len(base.headers) else active.Base(base.method, base.url, hs, base.body)
 
 
 def names_object_or_user(url: str, text: str) -> bool:
@@ -575,16 +589,24 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
 
 async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitable[active.Resp]],
                        report: Callable[..., None], stored: Optional[active.Resp] = None,
-                       own: Optional[active.Resp] = None) -> dict:
+                       own: Optional[active.Resp] = None,
+                       priv_headers: Optional[list[tuple[str, str]]] = None) -> dict:
     """``stored``: the original response as History recorded it (used instead of re-sending a
-    state-changing original). ``own``: the low session's own response to this method + path."""
+    state-changing original). ``own``: the low session's own response to this method + path.
+    ``priv_headers``: a fresh privileged session (``priv_from_flow_id``): when the original is re-sent, it
+    and the privileged swapped-id replay carry these instead of the flow's own session headers. Kept out of
+    ``job`` on purpose: the job is served as JSON and must never carry their values.
+    An original that answers 401/403 (stale session) or 304 (no body) makes every replay of the row
+    ``unknown``; nothing else is sent for it and nothing is reported."""
+    base = unconditional(base)
     enforce_rx = TimedRegex(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
     repl = [tuple(x) for x in job.get("replace") or []]
     payloads = [v for a, b in repl for v in (a, b) if v]
     # every replay drops the privileged credentials: Cookie/Authorization, the configured names,
     # the names the low session sets, and anything matching the CSRF patterns
-    strip = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()), *(k.lower() for k, _ in low_headers)}
+    strip = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()), *(k.lower() for k, _ in low_headers),
+             *(k.lower() for k, _ in priv_headers or ())}
     strip_rx = TimedRegex(job["low_strip_rx"], ignorecase=True, on_timeout=True) if job.get("low_strip_rx") \
         else csrf_regex()
 
@@ -596,8 +618,16 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     if not any(k.lower() in AUTH_HEADERS for k, _ in base.headers):
         row["skipped"] = "original request carries no Cookie/Authorization"
         return row
+    pbase = base        # the privileged request as re-sent: the flow's session or the fresh one
     if base.method.upper() in ORIG_SAFE_METHODS or job.get("resend_original"):
-        orig, row["orig_source"] = await send(base.url, base.headers, base.body), "resent"
+        if priv_headers:
+            # same rule as the low session: the flow's session headers out, the fresh flow's in
+            # (the configured session names and CSRF patterns; not the names only the low session sets)
+            pstrip = {*AUTH_HEADERS, *(n.lower() for n in job.get("priv_strip") or ()), *(k.lower() for k, _ in priv_headers)}
+            kept = [(k, v) for k, v in base.headers if k.lower() not in pstrip and not strip_rx.search(k)]
+            pbase = active.Base(base.method, base.url, kept + list(priv_headers), base.body)
+            row["priv_session"] = sorted({k for k, _ in priv_headers}, key=str.lower)    # names only
+        orig, row["orig_source"] = await send(pbase.url, pbase.headers, pbase.body), "resent"
     elif stored is not None and not stored.error and stored.status is not None:
         # re-sending a POST/PUT/DELETE as the privileged user would change the target's state (a second
         # "grant" fails, a second "delete" finds nothing) and make the comparison meaningless
@@ -609,6 +639,21 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, 120))
     if orig.error:
         row["error"] = orig.error
+        return row
+    if orig.status in (401, 403, 304):
+        # the privileged original itself got no page (stale session) or no body (304): a replay compared with it
+        # proves nothing either way, so none is sent and every one the job asked for is "unknown"
+        why = NOT_MODIFIED_WHY if orig.status == 304 else stale_why(orig.status)
+        if orig.status != 304:
+            row["stale_original"] = True
+        modes = (["low"] if low_headers else []) + (["unauth"] if job["unauth"] else [])
+        if job.get("swap"):
+            if apply_replacements(base, repl)[1]:
+                modes.append("swap")
+            else:
+                row["swap_skipped"] = "no replacement matched this request"
+        for mode in modes:
+            row[mode] = {"status": None, "len": None, "verdict": "unknown", "reason": why, "snippet": ""}
         return row
     trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
     rbase, changed = apply_replacements(base, repl)
@@ -630,7 +675,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         if orig2 is None and changed and base.method.upper() in ORIG_SAFE_METHODS and not r.error \
                 and r.status is not None and 200 <= r.status < 300 and active.similar(orig, r, payloads) \
                 and active.strip_reflections(orig.text, payloads) != active.strip_reflections(r.text, payloads):
-            orig2 = await send(base.url, base.headers, base.body)
+            orig2 = await send(pbase.url, pbase.headers, pbase.body)
             row["orig_resent_twice"] = True
         return orig2
 
@@ -685,10 +730,11 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         if not changed:
             row["swap_skipped"] = "no replacement matched this request"
         else:
-            r = await send(rbase.url, rbase.headers, rbase.body)
+            sbase = apply_replacements(pbase, repl)[0] if pbase is not base else rbase   # the original's session
+            r = await send(sbase.url, sbase.headers, sbase.body)
             v, row["swap"] = cell(r, True, second=await second_original(r))
             if v == "bypassed" and not trivial:
-                report("authz-idor", rbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r,
+                report("authz-idor", sbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r,
                        "tentative" if row["swap"]["reason"].startswith(SMALL_DIFF_WHY) else "firm")
     _note_timeouts(job, row, base, enforce_rx, strip_rx)
     return row
