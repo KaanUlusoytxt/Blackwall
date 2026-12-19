@@ -322,15 +322,17 @@ def test_agent_macro_steps_are_charged_to_the_budget(lab, macro_rule):
 
 def test_agent_macro_step_over_budget_is_not_sent(lab, macro_rule):
     """When the budget is spent, a macro step is not sent and the crawl says why (no silent pass); the page
-    behind it is not fetched with a half-done login. A human's crawl with the same rule is unchanged."""
+    behind it is not fetched with a half-done login, and the request it was charged for up front is given back
+    (before: the counter kept it, one too many per refused page). A human's crawl with the same rule is unchanged."""
     macro_rule("127.0.0.1", lab.inn.port)
     _set_policy(lab, budget={"max_requests": 4})
     job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=3, max_depth=1, concurrency=1).json()["job_id"])
-    # the crawl is charged 3 up front; the first macro step takes the 4th request, the next one does not fit
-    assert lab.inn.hits == 2, _paths(lab.inn)                       # macro step + first page, nothing more
-    assert _used(lab.api) == 4
+    # the crawl is charged 3 up front; the first macro step takes the 4th request; the second page's macro step
+    # does not fit (that page is not sent: its request is refunded), so the third page's macro step fits again
+    assert lab.inn.hits == 4, _paths(lab.inn)                       # 2 x (macro step + page)
+    assert _used(lab.api) == lab.inn.hits                           # counted exactly: no unsent request kept
     errors = [p["error"] for p in job["pages"] if p["error"]]
-    assert errors and all("Agent budget exceeded" in e and "not sent" in e for e in errors), job["pages"]
+    assert len(errors) == 1 and all("Agent budget exceeded" in e and "not sent" in e for e in errors), job["pages"]
     rows = [a for a in _audit(lab) if a["tool"] == "session_macro"]
     assert any(a["decision"] == "blocked-budget" for a in rows)
     # human: no budget, macro runs before every page
@@ -340,6 +342,40 @@ def test_agent_macro_step_over_budget_is_not_sent(lab, macro_rule):
     hjob = _wait(lab.human, h.json()["job_id"])
     assert all(p["error"] is None for p in hjob["pages"]) and lab.inn.hits - before == 6
     assert _used(lab.api) == 4
+
+
+def _repeater_rule(macro_rule, port: int, **rule) -> None:
+    macro_rule("127.0.0.1", port)
+    cfg = config.load()
+    rules = [dict(r, tools=["repeater"], **rule) for r in cfg["session"]["rules"]]
+    config.save(dict(cfg, session={**cfg["session"], "rules": rules}))
+
+
+def test_agent_send_request_refused_macro_refunds_the_request(lab, macro_rule):
+    """send_request is charged 1 up front; when the macro before it does not fit the budget, neither is sent and
+    the 1 is given back (before: used stayed 1 with nothing sent)."""
+    _repeater_rule(macro_rule, lab.inn.port)
+    _set_policy(lab, budget={"max_requests": 1})
+    raw = f"GET /a HTTP/1.1\r\nHost: 127.0.0.1:{lab.inn.port}\r\n\r\n"
+    r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": lab.origin})
+    assert r.status_code == 200 and "Agent budget exceeded" in (r.json()["error"] or ""), r.text
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+
+
+def test_agent_invalid_session_retry_is_charged(lab, macro_rule):
+    """An "invalid session" rule re-sends the tool's request after its macro: that retry is a request of its own
+    and is charged (before: 3 requests reached the target, 2 were counted)."""
+    _repeater_rule(macro_rule, lab.inn.port, when="invalid", invalid_where="status", invalid_regex="^404$")
+    raw = f"GET /missing HTTP/1.1\r\nHost: 127.0.0.1:{lab.inn.port}\r\n\r\n"
+    r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": lab.origin})
+    assert r.status_code == 200 and r.json()["error"] is None, r.text
+    assert lab.inn.hits == 3, _paths(lab.inn)                        # request, macro step, retry
+    assert _used(lab.api) == 3
+    assert any(a["tool"] == "session_retry" and a["requests"] == 1 for a in _audit(lab))
+    # over budget the retry is not sent and the call says why
+    _set_policy(lab, budget={"max_requests": 5})                     # used 3: request 4 + macro 5, retry 6 refused
+    r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": lab.origin})
+    assert "Agent budget exceeded" in (r.json()["error"] or "") and lab.inn.hits == 5 and _used(lab.api) == 5
 
 
 def test_agent_send_request_macro_is_charged(lab, macro_rule):

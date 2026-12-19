@@ -1192,6 +1192,16 @@ def charge_extra(tool: str) -> None:
         raise BudgetExceeded(f"{reason} This {tool} request was not sent.")
 
 
+def refund_unsent() -> None:
+    """Give back ONE request of the current agent call: a tool request that the call's up-front cost already
+    covered and that is not sent after all (a session rule's login macro before it was refused by the budget,
+    ``session.send_sync``). Only for a request that is certainly not sent; when in doubt nothing is given back,
+    so the counter may count high, never low."""
+    cur = current.get()
+    if cur is not None:
+        refund(cur[0], 1)
+
+
 def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) -> None:
     """One audit row for the extra requests ``charge_extra`` charged for one piece of work (one macro run)."""
     cur = current.get()
