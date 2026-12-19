@@ -157,6 +157,19 @@ def test_boolean_sqli_on_a_page_with_csrf_token_and_time_is_found():
     assert h and "boolean-based" in h[0][3]
 
 
+def test_boolean_sqli_is_found_when_a_csrf_token_has_no_digit():
+    """A random alphanumeric token without any digit (about 1 in 280 for 32 characters) is still a token: before,
+    one such response made the baselines differ after masking and the small banner difference was missed."""
+    n = iter(range(10**6))
+    letters = lambda: "".join(random.choice(string.ascii_letters) for _ in range(31)) + "Ab"  # noqa: E731
+    extra = lambda: f"<input name=csrf value={letters() if next(n) == 0 else _rand()}>"  # noqa: E731
+    h = _sqli(_sqli_page(extra))
+    assert h and "boolean-based" in h[0][3]
+    tok = "pIPEnLCGiFJfWOQgUQudDfZFUWdGvIkg"
+    assert active.mask_dynamic(f"value={tok}>") == "value=\x00>"
+    assert active.mask_dynamic("<p>internationalization</p>") == "<p>internationalization</p>"   # a long word stays
+
+
 def test_no_sqli_on_a_dynamic_page_without_the_bug():
     extra = lambda: f"<input name=csrf value={_rand()}><span>{random.randint(10**9, 10**10)}</span>"  # noqa: E731
     page = lambda p: (200, "text/html", "<html>" + extra() + "you searched: " + html.escape(p.get("q", ""))  # noqa: E731
