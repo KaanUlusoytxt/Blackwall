@@ -200,19 +200,45 @@ Protocol) server (`blackwall-mcp`, or [`mcp_server.py`](mcp_server.py) from a ch
 Code**, **Claude Desktop**, or any MCP client — can drive Blackwall's tools as
 first-class tool calls and help you work a target end to end:
 
-| Tool | Purpose |
-|------|---------|
-| `get_history` / `get_flow` | Browse captured traffic (compact rows; filter by host, method, source, `after_id`, `exclude`) and read a full request/response, or only the `parts` you need |
-| `get_ws_messages` | List captured WebSocket connections and read their messages (read-only; no injection) |
-| `send_request` | Replay/tamper a single request (Repeater) |
-| `run_intruder` | Fuzz a `§...§`-marked request with payload sets + grep |
-| `run_authz` / `get_authz_job` | Autorize-style access-control test over History flows: other user's session (lifted from a flow), swapped object/tenant ids, unauthenticated; compact verdict rows. State-changing originals are not re-sent (History's response is used unless `resend_original`); replays are written to History as `authz`; refusing 2xx bodies count as enforced; an original that answers 401/403 (stale session) or 304 makes its replays `unknown`, and `priv_from_flow_id` re-sends GET originals with a fresh privileged session from another flow |
-| `get_coverage` | Which endpoints were seen and which kinds of test requests (scan, authz, intruder, manual, proof) were sent to each, derived from History; `untested_only` lists what was seen but never tested; OPTIONS preflights are left out (and counted) unless `include_options`. It says what was *sent*, not that an endpoint is free of a bug class |
-| `get_sitemap` / `crawl` / `discover_content` / `get_target_job` / `cancel_target_job` | The site map, the plain crawler and content discovery for an agent. Enforced by the engine for agent callers: strict scope on every request, charged to the budget up front (pages / tries), at most 300 pages or 2,000 tries, `delay_ms` at most 5000, built-in wordlists plus at most 200 extra words, no browser crawl, no POST forms, the logout/delete exclusion cannot be removed, and an agent reads and cancels only its own jobs |
-| `decode` / `jwt_decode` / `jwt_sign` | Encoding pipelines and JWT decode/forge |
-| `check_oast` | Read out-of-band (interactsh) interactions |
-| `get_agent_status` | Your run's budget usage, approvals and policy (see [Agent policy](#agent-policy)) |
-| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable` / `fixed` / `inconclusive` with the reason; `session_from_flow_id` refreshes a stale session; the finding stays proven and the result joins its retest history (see [Proven findings](#proven-findings)) |
+| Tool | What it does |
+|------|--------------|
+| `get_agent_status` | Your run's budget usage, approvals and policy, as enforced by the engine (see [Agent policy](#agent-policy)). |
+| `get_history` | Compact rows of captured HTTP traffic, newest first, filtered by text, host, method, source, `after_id` or `exclude`. |
+| `get_flow` | The full request and response of one History entry, or only the `parts` you ask for. |
+| `get_ws_messages` | Captured WebSocket connections, or the messages of one connection (read-only, no injection). |
+| `get_coverage` | Endpoints seen in History and the kinds of test requests sent to each; it says what was *sent*, not that an endpoint is free of a bug class. |
+| `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
+| `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers. |
+| `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
+| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. |
+| `get_authz_job` | The current result of a `run_authz` job. |
+| `crawl` | Plain HTTP crawler (no browser): breadth-first over same-host GET links, within limits the engine enforces for agents. |
+| `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
+| `get_target_job` | The current result of a `crawl` / `discover_content` job (sends nothing). |
+| `cancel_target_job` | Stop a running `crawl` / `discover_content` job that your token started. |
+| `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. |
+| `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location, through scope, rate limit and History. |
+| `get_probe_job` | The current result of a `probe_hosts` job (sends nothing; use it instead of calling `probe_hosts` again). |
+| `exploit_server` | Drive a PortSwigger-style exploit server: `STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM` or `ACCESS_LOG`. |
+| `decode` | Run text through a multi-layer encode / decode / hash pipeline (Decoder). |
+| `jwt_decode` | Decode a JWT without verifying its signature. |
+| `jwt_sign` | Create a JWT: `alg:none`, HS256 with a secret, or RS256 with an embedded JWK (or your own key and `jku`). |
+| `check_oast` | Status of the running OAST session and the out-of-band interactions it captured (a human starts the session). |
+| `record_finding` | Record a finding with a proof; the engine replays it and marks it `proven` only if the proof holds (see [Proven findings](#proven-findings)). |
+| `list_findings` | Your findings with their status and proof result. |
+| `verify_finding` | Re-run the stored proof of one of your findings. |
+| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable`, `fixed` or `inconclusive`, with the reason. |
+| `browser_open` | Open (or reuse) a visible Chromium window on the agent proxy listener; `session_from_flow_id` hands over a History flow's cookies. |
+| `browser_nav` | Navigate the session's current tab to an in-scope URL and wait for the load. |
+| `browser_eval` | Evaluate a JavaScript expression in the page (or in one iframe) and return its JSON value. |
+| `browser_click` | Click with real mouse events, by CSS selector, visible text or viewport x,y. |
+| `browser_type` | Type text into the focused element or a selector (the user types passwords and codes, not the agent). |
+| `browser_key` | Press one key (Enter, Tab, Escape, arrows, ... or one character). |
+| `browser_screenshot` | A PNG screenshot of the page, optionally of the full page. |
+| `browser_text` | The visible text of the page, a selector or one iframe. |
+| `browser_list` | The open agent browser sessions with their URL and title. |
+| `browser_close` | Close a session's window; its profile and logins are kept. |
+| `browser_forget` | Close a session and delete its persistent profile (logins, cookies, history). |
 
 The MCP server is a thin client over the running Blackwall HTTP API; it runs over
 **stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
