@@ -1772,7 +1772,9 @@ def record_finding(
             reported; DNS-only is weaker).
           - ``timing`` (time-based blind injection): ``{"kind": "timing", "flow_id": N,
             "double_flow_id": D, "baseline_flow_id": M, "min_delay_s": 3}`` (1 to 8). The three flows
-            are the SAME request; only ONE parameter value differs: ``flow_id`` asks for the delay
+            are the SAME request; only ONE parameter value differs (a query / body parameter, or ONE
+            cookie's value: same cookie names in the same order, every other cookie and header identical;
+            other headers such as User-Agent / Referer / X-Forwarded-For are not supported): ``flow_id`` asks for the delay
             (the value contains the number d, e.g. ``SLEEP(3)``), ``double_flow_id`` for twice that
             (``SLEEP(6)``), ``baseline_flow_id`` for none. Replayed in rounds, 3 times: payload must
             be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d. Timeouts and
@@ -1780,7 +1782,10 @@ def record_finding(
           - ``differential`` (boolean-based injection ONLY): ``{"kind": "differential",
             "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
             are the same request (same path, headers, other parameters); only ONE parameter value
-            differs, with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
+            differs, a query / body parameter or ONE cookie's value (``Cookie: TrackingId=abc' AND
+            1=1--; session=x``: same cookie names in the same order, every other cookie and header
+            identical; the engine's probes are written into that cookie; other headers are not
+            supported), with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
             ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). The values must be ONE payload whose only change
             is ONE comparison of two literals that the engine evaluates itself: evidently true in the
             trues (``1=1``, ``'a'='a``, ``7*7==49``, ``5>3``) and evidently false in the falses

@@ -129,6 +129,9 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   a' AND 1=2-- / a' AND 2=3--; 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50); the original holds no comparison
   and each value starts with it. The engine sends the payload again with literals of its own (N=N, N=M;
   two numbers also N<M, M<N): the page must follow the truth, not the characters. Other files, ids or empty values are no condition.
+- timing / differential: the one changed value may be a query / body parameter or ONE cookie's value
+  (Cookie: TrackingId=abc' AND 1=1--; session=x), every other cookie and header identical. Other headers
+  (User-Agent, Referer, X-Forwarded-For) cannot carry these proofs.
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.
