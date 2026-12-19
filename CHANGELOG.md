@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- Fixed: authz test with `resend_original` — a state-changing original (POST, PUT, DELETE, ...) could be sent a second time by the "is the small difference stable?" check of a swapped-id replay. That second copy is now sent for safe methods only; `resend_original` allows one re-send of a state-changing request, not two.
 - Security: authz test called by an agent — a flow outside the agent's scope given as `low_from_flow_id` or in `flow_ids` is treated like an id that does not exist (404 / dropped); before, the 403 named the host, so the agent could tell which flows exist and where they went. Human callers are unchanged.
 - Security: project files no longer hold the upstream proxy password, and opening a project keeps this machine's upstream proxy, upstream TLS verification, agent cage hosts and agent policy instead of taking them from the file. Scope and the other settings still come with the project; older project files open as before.
 - Fixed: MCP tools refuse an argument they do not have (`unknown argument max_requests; valid arguments: ...`) instead of dropping it silently and answering as if a cap had applied.

@@ -66,7 +66,7 @@ def test_baseline_with_and_without_stable_chunk():
 
 
 # -- test_request --------------------------------------------------------------------------------------------------
-def run(method: str, swapped_text: str, stored=None, body: bytes = b""):
+def run(method: str, swapped_text: str, stored=None, body: bytes = b"", resend: bool = False):
     sent = []
 
     async def send(url, headers, body_):
@@ -76,7 +76,7 @@ def run(method: str, swapped_text: str, stored=None, body: bytes = b""):
         return mk(WIENER)
 
     job = {"enforce_regex": None, "low_headers": [], "unauth": False, "swap": True, "log": [],
-           "replace": [["wiener", "carlos"]]}
+           "replace": [["wiener", "carlos"]], "resend_original": resend}
     base = active.Base(method, URL, [("Cookie", "s=high")], body)
     reported = []
     row = asyncio.run(authz.test_request(job, base, send, lambda *a: reported.append(a), stored))
@@ -101,6 +101,12 @@ def test_history_original_never_resent():
     row, reported, originals = run("POST", CARLOS, stored=mk(WIENER), body=b"id=wiener")
     assert row["orig_source"] == "history" and originals == [] and "orig_resent_twice" not in row
     assert row["swap"]["verdict"] == "unknown" and reported == []        # as before this change
+
+
+def test_allowed_resend_of_unsafe_method_is_sent_once():
+    row, reported, originals = run("POST", CARLOS, body=b"x=1", resend=True)
+    assert row["orig_source"] == "resent" and len(originals) == 1 and "orig_resent_twice" not in row
+    assert row["swap"]["verdict"] == "unknown" and reported == []
 
 
 def test_clearly_different_page_stays_firm():
