@@ -413,9 +413,10 @@ def _origin_of(u: httpx.URL) -> tuple[str, str, Optional[int]]:
 def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, str]], list[str]]:
     """Session hand-over for the agent browser: (origin, cookies, skipped bot-check cookie names) from the
     ``Cookie`` request header of History flow ``flow_id`` (e.g. a login the human did in Open Browser). Same
-    read rule as ``get_flow`` (an agent: out-of-scope flow = absent), same origin as ``u`` only (a session is
-    never sent to another host), and no bot-check cookie (see ``agentbrowser.BOT_CHECK_COOKIES``). Errors
-    name cookies, never their values."""
+    read rule as ``get_flow`` (an agent: out-of-scope flow = absent), the flow on ``u``'s origin (a session is
+    never sent to another host; the browser cookies set from it are host-only, so they reach every port of
+    that host), and no bot-check cookie (see ``agentbrowser.BOT_CHECK_COOKIES``). Errors name cookies, never
+    their values."""
     conn = db.connect()
     try:
         r = db.get_flow_raw(conn, flow_id)

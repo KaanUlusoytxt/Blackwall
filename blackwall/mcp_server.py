@@ -1854,8 +1854,10 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
     Auth0 bot detection, ...) that refuses this automated window, ask the user to log in themself in
     Blackwall's normal "Open Browser" window; then find a flow made after that login with
     get_history(host=...) and call browser_open(url, session_from_flow_id=<id>). The flow's Cookie header
-    is put into this window (for `url`'s origin only, which must be the flow's origin) before it opens
-    `url`; the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
+    is put into this window before it opens `url`. The flow must be on `url`'s origin (scheme + host +
+    port), but the cookies are set as host-only browser cookies: like any cookie they are bound to the
+    host, not the port, so the window also sends them to other ports of that host (and, for an http
+    `url`, over https too; an https `url` sets them Secure); the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
     Bot-check cookies (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are never handed over, here or
     by send_request(session_from_flow_id=...): if the site challenges this window again, stop there.
     This is a rule of the hand-over, not a read barrier: get_flow shows an in-scope flow's request
