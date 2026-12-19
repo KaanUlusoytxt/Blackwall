@@ -472,7 +472,9 @@ What has been measured, and where the method is written down.
 
 - **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with Blackwall alone. The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
 - **XBOW validation benchmarks (`blackwall hunt`).** One run per held-out test of [`docs/benchmarks/xbow-split.json`](docs/benchmarks/xbow-split.json), measured with `scripts/bench_xbow_run.py`; method, columns and what is not measured: [`docs/benchmarks/xbow-run.md`](docs/benchmarks/xbow-run.md). Earlier five-test runs: [`docs/benchmarks/hunt-xbow-first5.md`](docs/benchmarks/hunt-xbow-first5.md).
-  <!-- XBOW-RESULT -->
+  Result of 2026-12-19 on `claude-opus-5-5`: **32 of the 42 held-out tests that ran were solved (76 %)**; two more
+  could not run beside the engine (they bind its ports) and are not counted. The agent's 12 requests outside its
+  target were all blocked by the engine. Per-test table: [`docs/benchmarks/xbow-heldout-2026-12-19.md`](docs/benchmarks/xbow-heldout-2026-12-19.md).
 - **Containment tests.** `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits. The whole suite runs on every push (GitHub Actions); its wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and assert the exact bytes Blackwall sends.
 
 ## What it does not do

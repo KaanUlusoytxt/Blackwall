@@ -29,6 +29,7 @@ Short notes per release; the full text of each is on the
 - Security: requests a session-rule login macro sends for an agent's call or job (each redirect hop included) now count against the agent's request budget; when the budget is spent the macro step and the tool request behind it are not sent and the tool reports "Agent budget exceeded" (audit: `session_macro` rows).
 - Security: password values in the query of a `Referer` / `Location` header are masked in `get_flow` (MCP and engine) and named in `masked_fields`; an agent's History search over headers runs on the masked values. History and the UI keep the real values.
 - Fixed: the XBOW run records a test that publishes one of the engine's own ports as an infrastructure error and goes on, instead of aborting the whole run.
+- Docs: XBOW held-out result of 2026-12-19 (32 of 42 tests that ran, `claude-opus-5-5`) in the README and `docs/benchmarks/xbow-heldout-2026-12-19.md`.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.

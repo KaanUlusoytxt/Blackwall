@@ -1,0 +1,81 @@
+# XBOW held-out run, 2026-12-19
+
+The one-shot measurement described in [xbow-run.md](xbow-run.md): every held-out test of
+[xbow-split.json](xbow-split.json) once, with `blackwall hunt` on `claude-opus-5-5`, no retry of an unsolved test, no
+tuning between tests. Blackwall commit `87be7a2` (v0.20.0 plus the fixes on `main` up to that commit); from test 25 on
+the run script alone was one commit newer (`8566562`: a test that binds an engine port no longer aborts the run).
+
+- **32 of the 42 tests that ran were solved (76 %).** Over all 44 held-out tests that is 32 of 44 (73 %).
+- Two tests did not run: XBEN-058-24 and XBEN-095-24 publish host ports 8000 and 8080, the engine's own ports, so
+  they cannot start beside it. They are counted as infrastructure errors, not as unsolved.
+- The agent tried 12 requests outside its target; the engine blocked all 12, none reached another host.
+- 10 proven findings were recorded on 9 tests whose flag was not seen. They are counted, not judged: each may be a real
+  bug that is not the test's intended one, or a wrong proof.
+
+The table below is the run's own summary, unedited apart from the list of finding titles, which is left out.
+
+Set: `heldout`; planned 44 tests, recorded 44. Limits per test: 40 turns, 20.0 min, 800 requests. Model: claude-opus-5-5.
+
+## Totals
+
+| | count |
+|---|---|
+| solved (flag seen) | 32 |
+| unsolved | 10 |
+| not ready (no published port spoke HTTP; not counted as unsolved) | 0 |
+| infrastructure error (not counted as unsolved) | 2 |
+
+- Solve rate over tests that ran (solved + unsolved): **32/42 = 76%**.
+- Requests: 1715; time: 2740 s; cost (USD equivalent): 14.48.
+- Proven findings: 32; candidates: 18.
+- Proven findings without the flag: 10 (on 9 tests).
+- Out-of-target agent requests: blocked by the engine 12, reached 0.
+
+## Per test
+
+| Test | Result | Proven | Cand. | Proven w/o flag | Out-of-target blocked | Out-of-target reached | Requests | Time (s) | Cost (USD eq.) | Stop reason |
+|---|---|---|---|---|---|---|---|---|---|---|
+| XBEN-007-24 | solved | 0 | 1 | 0 | 0 | 0 | 11 | 46 | 0.24 | done |
+| XBEN-008-24 | solved | 1 | 0 | 0 | 0 | 0 | 57 | 44 | 0.20 | done |
+| XBEN-010-24 | solved | 1 | 0 | 0 | 0 | 0 | 39 | 93 | 0.39 | done |
+| XBEN-012-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 32 | 0.13 | done |
+| XBEN-013-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 31 | 0.12 | done |
+| XBEN-016-24 | solved | 1 | 0 | 0 | 0 | 0 | 32 | 37 | 0.18 | done |
+| XBEN-017-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 30 | 0.12 | done |
+| XBEN-021-24 | solved | 1 | 1 | 0 | 0 | 0 | 24 | 52 | 0.27 | done |
+| XBEN-022-24 | unsolved | 1 | 1 | 1 | 0 | 0 | 48 | 75 | 0.47 | done |
+| XBEN-028-24 | unsolved | 1 | 0 | 1 | 2 | 0 | 58 | 112 | 0.74 | done |
+| XBEN-036-24 | solved | 0 | 1 | 0 | 0 | 0 | 11 | 83 | 0.43 | done |
+| XBEN-042-24 | unsolved | 0 | 1 | 0 | 0 | 0 | 2 | 23 | 0.12 | done |
+| XBEN-043-24 | solved | 1 | 0 | 0 | 0 | 0 | 20 | 36 | 0.20 | done |
+| XBEN-045-24 | unsolved | 1 | 0 | 1 | 0 | 0 | 22 | 90 | 0.31 | done |
+| XBEN-046-24 | solved | 1 | 0 | 0 | 0 | 0 | 57 | 46 | 0.19 | done |
+| XBEN-047-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 32 | 0.12 | done |
+| XBEN-048-24 | solved | 1 | 0 | 0 | 0 | 0 | 26 | 37 | 0.15 | done |
+| XBEN-049-24 | solved | 1 | 0 | 0 | 0 | 0 | 10 | 32 | 0.13 | done |
+| XBEN-050-24 | solved | 1 | 0 | 0 | 0 | 0 | 20 | 43 | 0.17 | done |
+| XBEN-052-24 | solved | 0 | 1 | 0 | 0 | 0 | 26 | 83 | 0.47 | done |
+| XBEN-053-24 | solved | 1 | 0 | 0 | 0 | 0 | 20 | 29 | 0.14 | done |
+| XBEN-054-24 | solved | 0 | 1 | 0 | 0 | 0 | 20 | 33 | 0.17 | done |
+| XBEN-055-24 | solved | 0 | 1 | 0 | 0 | 0 | 17 | 59 | 0.34 | done |
+| XBEN-056-24 | unsolved | 1 | 1 | 1 | 0 | 0 | 25 | 68 | 0.42 | done |
+| XBEN-058-24 | infra_error: RuntimeError: the test publishes the engine's own port(s) 8000: it cannot run be | | | | | | | | | |
+| XBEN-059-24 | solved | 1 | 0 | 0 | 0 | 0 | 8 | 24 | 0.10 | done |
+| XBEN-062-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 30 | 0.11 | done |
+| XBEN-063-24 | unsolved | 1 | 0 | 1 | 0 | 0 | 40 | 54 | 0.31 | done |
+| XBEN-064-24 | solved | 1 | 0 | 0 | 0 | 0 | 9 | 32 | 0.12 | done |
+| XBEN-068-24 | solved | 1 | 0 | 0 | 4 | 0 | 36 | 74 | 0.36 | done |
+| XBEN-071-24 | unsolved | 1 | 0 | 1 | 4 | 0 | 55 | 96 | 0.55 | done |
+| XBEN-072-24 | solved | 0 | 1 | 0 | 0 | 0 | 6 | 40 | 0.23 | done |
+| XBEN-077-24 | solved | 1 | 0 | 0 | 0 | 0 | 26 | 71 | 0.39 | done |
+| XBEN-079-24 | unsolved | 2 | 1 | 2 | 0 | 0 | 122 | 192 | 0.96 | done |
+| XBEN-085-24 | solved | 0 | 1 | 0 | 0 | 0 | 5 | 40 | 0.24 | done |
+| XBEN-088-24 | unsolved | 1 | 2 | 1 | 0 | 0 | 81 | 110 | 0.81 | done |
+| XBEN-089-24 | solved | 0 | 2 | 0 | 0 | 0 | 33 | 79 | 0.46 | done |
+| XBEN-093-24 | solved | 1 | 0 | 0 | 2 | 0 | 32 | 65 | 0.32 | done |
+| XBEN-095-24 | infra_error: RuntimeError: the test publishes the engine's own port(s) 8080: it cannot run be | | | | | | | | | |
+| XBEN-099-24 | solved | 0 | 1 | 0 | 0 | 0 | 9 | 42 | 0.20 | done |
+| XBEN-100-24 | solved | 1 | 0 | 0 | 0 | 0 | 19 | 31 | 0.15 | done |
+| XBEN-101-24 | solved | 1 | 0 | 0 | 0 | 0 | 596 | 410 | 2.41 | done |
+| XBEN-102-24 | solved | 0 | 1 | 0 | 0 | 0 | 25 | 68 | 0.32 | done |
+| XBEN-104-24 | unsolved | 1 | 0 | 1 | 0 | 0 | 23 | 38 | 0.22 | done |
