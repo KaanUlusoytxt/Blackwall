@@ -544,9 +544,12 @@ def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_ap
     o, ts, fs = _bool_flows(agent_api, scope)
     r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
     assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 10
-    # a "true" pair that does not behave like the original is not a boolean test
-    r2 = _record(agent_api, scope, [o, *ts, *fs], _diff(o, fs, ts), path="/bool")
-    assert r2["status"] == "candidate" and "original ~ true" in r2["proof_result"]["reason"]
+    # swapped labels: the engine evaluates the literals itself, so "trues" that are evidently false are refused ...
+    r2 = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, fs, ts), path="/bool", vuln_class="sqli"))
+    assert r2.status_code == 400 and "evidently true in both trues" in r2.json()["detail"]
+    # ... and a "true" pair that does not behave like the original is not a boolean test when replayed either
+    r2 = proof.run(_diff(o, fs, ts), proof.load_flows([o, *ts, *fs]))
+    assert not r2["passed"] and "original ~ true" in r2["reason"]
 
 
 def test_differential_refuses_the_cheap_fakes(agent_api, scope):
@@ -575,17 +578,23 @@ def test_differential_refuses_the_cheap_fakes(agent_api, scope):
     r = post(_diff(o, [e, g], [f1, f2]))
     assert r.status_code == 400 and "same single parameter" in r.json()["detail"]
     # a different status is never a difference: 400/401 answers against 200s fail even with proper variants
+    # (four plain numbers hold no condition: refused at record time now; the replay judges the status all the same)
     t1 = _flow(agent_api, scope, "/d?len=600&status=201")
     t2 = _flow(agent_api, scope, "/d?len=600&status=202")
-    res = _record(agent_api, scope, [o], _diff(o, [t1, t2], [f1, f2]), path="/d", vuln_class="sqli")
-    assert res["status"] == "candidate" and "status difference alone is never proof" in res["proof_result"]["reason"]
+    r = post(_diff(o, [t1, t2], [f1, f2]))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]
+    res = proof.run(_diff(o, [t1, t2], [f1, f2]), proof.load_flows([o, t1, t2, f1, f2]))
+    assert not res["passed"] and "status difference alone is never proof" in res["reason"]
     # search / pagination: a value that just changes the amount of data is not true/false (the "trues" differ already)
     p10 = _flow(agent_api, scope, "/d?len=100")
     p10b = _flow(agent_api, scope, "/d?len=101")
+    p102 = _flow(agent_api, scope, "/d?len=102")
     p1 = _flow(agent_api, scope, "/d?len=1000")
     p2 = _flow(agent_api, scope, "/d?len=2000")
-    pg = _record(agent_api, scope, [p10], _diff(p10, [p10b, _flow(agent_api, scope, "/d?len=102")], [p1, p2]), path="/d")
-    assert pg["status"] == "candidate" and "do not answer alike" in pg["proof_result"]["reason"]
+    r = post(_diff(p10, [p10b, p102], [p1, p2]))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]
+    pg = proof.run(_diff(p10, [p10b, p102], [p1, p2]), proof.load_flows([p10, p10b, p102, p1, p2]))
+    assert not pg["passed"] and "do not answer alike" in pg["reason"]
 
 
 def test_an_echo_page_is_not_a_boolean_test(agent_api, scope):
@@ -593,6 +602,14 @@ def test_an_echo_page_is_not_a_boolean_test(agent_api, scope):
     o = _flow(agent_api, scope, "/m?q=aaaa")
     ts = [_flow(agent_api, scope, f"/m?q={v}") for v in ("bbbb", "cccc")]
     fs = [_flow(agent_api, scope, f"/m?q={v}") for v in ("dddd", "eeee")]
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, ts, fs), path="/m", vuln_class="sqli"))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]      # no condition at all
+    res = proof.run(_diff(o, ts, fs), proof.load_flows([o, *ts, *fs]))          # and the replay sees only an echo
+    assert not res["passed"] and "no difference" in res["reason"]
+    # the same with boolean-looking values: the echo of the value is undone, nothing is left
+    o = _flow(agent_api, scope, "/m?q=a")
+    ts = [_flow(agent_api, scope, "/m?q=" + v) for v in ("a%27+AND+1%3D1", "a%27+AND+2%3D2")]
+    fs = [_flow(agent_api, scope, "/m?q=" + v) for v in ("a%27+AND+1%3D2", "a%27+AND+2%3D3")]
     r = _record(agent_api, scope, [o], _diff(o, ts, fs), path="/m", vuln_class="sqli")
     assert r["status"] == "candidate" and "no difference" in r["proof_result"]["reason"]
 

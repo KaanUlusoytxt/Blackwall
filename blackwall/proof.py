@@ -718,6 +718,170 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
                 seen[ch[2]] = label
         if len(names) != 1:
             raise ProofError("all four variants must change the same single parameter of the original request")
+        _check_boolean(proof, rows, names.pop())
+
+
+# -- differential: the four values are ONE boolean payload -----------------------------------------------------------
+# A differential proves a BOOLEAN injection: the input is evaluated as a condition. So the true and false values must
+# be the same payload (the "skeleton") in which only a comparison of two literals flips from evidently true to
+# evidently false (1=1 / 1=2, 'a'='a' / 'a'='b', 7*7==49 / 7*7==50): each true value has a false twin that is the same
+# text with one evaluable comparison flipped from true to false, and any two of the four values differ in at most
+# DIFF_MAX_SPAN characters (after taking away their common start and end). Two different file names, an existing / a
+# missing id, an empty / a filled value or a padded payload hold no such comparison, or differ outside it: they
+# show only "another value, another page", which any parameter does. The engine evaluates the literals itself, so
+# "true" and "false" are what the values say, not what the agent labels them.
+DIFF_MAX_SPAN = 24          # characters a true and a false value (or the two trues, the two falses) may differ in
+_B_NUM = r"-?\d{1,9}(?:\.\d{1,6})?"
+_B_ARITH = rf"{_B_NUM}(?:\s*[-+*]\s*{_B_NUM}){{0,3}}"
+_B_STR = r"'[^'\n]{0,32}'|\"[^\"\n]{0,32}\""
+# x' OR 'a'='a : the application's own quote closes the last one (at the end of the value, or of an XML text node)
+_B_OPEN = r"'[^'\n<]{0,32}(?=$|<)|\"[^\"\n<]{0,32}(?=$|<)"
+_B_GAP = r"(?:\s|/\*[^*]{0,20}\*/)*"               # whitespace or short SQL comments around the operator
+_B_CMP = re.compile(rf"(?<![\w.'\"\\])(?P<l>{_B_ARITH}|{_B_STR}){_B_GAP}"
+                    rf"(?P<op>===|!==|==|!=|<>|<=|>=|=|<|>){_B_GAP}(?P<r>{_B_ARITH}|{_B_STR}|{_B_OPEN})(?![\w.])")
+# constant conditions: LDAP absolute true / false filters (RFC 4526), XPath true() / false()
+_B_CONST = re.compile(r"\(&\)|\(\|\)|(?<![\w.])(?:true|false)\(\)", re.I)
+
+
+def _arith(text: str) -> Optional[float]:
+    """The value of a literal like 7*7 or 3+4 (numbers and + - * only), None otherwise."""
+    import ast
+    try:
+        node = ast.parse(text.replace(" ", ""), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+    def ev(n) -> float:
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return float(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return -ev(n.operand)
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+            a, b = ev(n.left), ev(n.right)
+            return a + b if isinstance(n.op, ast.Add) else a - b if isinstance(n.op, ast.Sub) else a * b
+        raise ValueError
+    try:
+        return ev(node)
+    except ValueError:
+        return None
+
+
+def _b_truth(left: str, op: str, right: str) -> Optional[bool]:
+    """Whether ``left op right`` is evidently true / false whatever the interpreter; None when it depends on one
+    (a number against a string, strings equal but for case: a case-insensitive collation)."""
+    def val(t: str):
+        if t[0] in "'\"":
+            return "s", (t[1:-1] if len(t) >= 2 and t[-1] == t[0] else t[1:])
+        return "n", _arith(t)
+    (ka, a), (kb, b) = val(left), val(right)
+    if ka != kb or a is None or b is None:
+        return None
+    if ka == "s":
+        if a != b and a.lower() == b.lower():
+            return None
+        return {"=": a == b, "==": a == b, "===": a == b, "!=": a != b, "!==": a != b, "<>": a != b}.get(op)
+    eq = abs(a - b) < 1e-9
+    return {"=": eq, "==": eq, "===": eq, "!=": not eq, "!==": not eq, "<>": not eq,
+            "<": a < b and not eq, ">": a > b and not eq, "<=": a < b or eq, ">=": a > b or eq}[op]
+
+
+def _b_shape(text: str) -> tuple[str, list[bool]]:
+    """(skeleton, truths): ``text`` with every literal comparison the engine can evaluate replaced by one mark, and
+    the truth of each, in order. A comparison it cannot evaluate stays text (so it must be identical everywhere)."""
+    found = [(m.start(), m.end(), _b_truth(m["l"], m["op"], m["r"])) for m in _B_CMP.finditer(text)]
+    found += [(m.start(), m.end(), m.group().lower() in ("(&)", "true()")) for m in _B_CONST.finditer(text)]
+    out, truths, pos = [], [], 0
+    for s, e, t in sorted(found):
+        if s < pos or t is None:
+            continue
+        out += [text[pos:s], "\x00"]
+        truths.append(t)
+        pos = e
+    out.append(text[pos:])
+    return "".join(out), truths
+
+
+def _plain_value(row, pname: str) -> str:
+    """The value of parameter ``pname`` (a name of ``_params_of``) as the application reads it: query / form values
+    URL-decoded, a JSON string unquoted, an opaque body (XML, text) with its entities decoded; then percent-escapes
+    left in it decoded up to twice (a double-encoded payload)."""
+    kind, _, name = pname.partition(":")
+    if pname == "body":
+        text = html.unescape((row["req_body"] or b"").decode("utf-8", "replace"))
+    else:
+        vals: list[str] = []
+        if kind == "query":
+            vals = [v for k, v in parse_qsl(urlsplit(str(row["url"])).query, keep_blank_values=True) if k == name]
+        else:
+            body = row["req_body"] or b""
+            ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
+            bkind, _n = _body_params(ctype, body)
+            btext = body.decode("utf-8", "replace")
+            if bkind == "form":
+                vals = [v for k, v in parse_qsl(btext, keep_blank_values=True) if k == name]
+            elif bkind == "json":
+                for k, v in _json_leaves(json.loads(btext)):
+                    if k == name:
+                        j = json.loads(v)
+                        vals.append(j if isinstance(j, str) else v)
+        text = "\n".join(vals)
+    for _ in range(2):
+        if not re.search(r"%[0-9A-Fa-f]{2}", text):
+            break
+        text = unquote(text)
+    return text
+
+
+def _span(a: str, b: str) -> int:
+    """How many characters two values differ in once their common start and end are taken away (the longer side)."""
+    p = 0
+    while p < min(len(a), len(b)) and a[p] == b[p]:
+        p += 1
+    s = 0
+    while s < min(len(a), len(b)) - p and a[-1 - s] == b[-1 - s]:
+        s += 1
+    return max(len(a) - p - s, len(b) - p - s)
+
+
+BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values must be ONE payload in which a comparison "
+                 "of two literals is evidently true in both trues (1=1, 'a'='a', 7*7==49) and evidently false in both "
+                 "falses (1=2, 'a'='b', 7*7==50), everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / "
+                 "a' AND 1=2-- / a' AND 2=3-- (LDAP: (&) / (|), XPath: true() / false()). A value that only fetches "
+                 "other content (another file, page or record) is no condition: prove that with replay_marker and "
+                 "a marker from that content")
+
+
+def _check_boolean(proof: dict, rows: dict, pname: str) -> None:
+    trues, falses = proof["true_flow_ids"], proof["false_flow_ids"]
+    vals = {i: _plain_value(rows[i], pname) for i in (*trues, *falses)}
+    shapes = {i: _b_shape(v) for i, v in vals.items()}
+    q = lambda i: _scrub(repr(vals[i]))[:70]          # noqa: E731
+    pname = pname.split(":", 1)[-1]
+    def flips(t: int, f: int) -> Optional[str]:
+        """None when the false value is the true one with a comparison flipped from true to false and nothing else
+        changed; else what is wrong."""
+        (st, tt), (sf, tf) = shapes[t], shapes[f]
+        if st != sf:
+            return "outside"
+        return None if any(a and not b for a, b in zip(tt, tf)) else "evidently"
+
+    # each true has its own false twin: the same skeleton, one comparison flipped (t1/f1 and t2/f2, either pairing);
+    # the twins may differ from each other in a few characters (below), e.g. LDAP *)(&)(uid=a / *)(|)(uid=a
+    t1, t2 = trues
+    f1, f2 = falses
+    pairings = (((t1, f1), (t2, f2)), ((t1, f2), (t2, f1)))
+    if not any(flips(*x) is None and flips(*y) is None for x, y in pairings):
+        whys = {flips(t, f) for t in trues for f in falses}
+        if "evidently" in whys:
+            raise ProofError(f"no literal comparison in {pname} is evidently true in both trues and evidently false in "
+                             f"both falses ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}): {BOOLEAN_HOWTO}")
+        raise ProofError(f"the true and false values of {pname} ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}) differ outside "
+                         f"a literal comparison the engine can evaluate: {BOOLEAN_HOWTO}")
+    for a, b in [(t, f) for t in trues for f in falses] + [tuple(trues), tuple(falses)]:
+        if (w := _span(vals[a], vals[b])) > DIFF_MAX_SPAN:
+            raise ProofError(f"the values of {pname} in flows {a} and {b} differ in {w} characters (at most "
+                             f"{DIFF_MAX_SPAN}: only the condition may change, not the size of the payload): "
+                             f"{BOOLEAN_HOWTO}")
 
 
 def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
