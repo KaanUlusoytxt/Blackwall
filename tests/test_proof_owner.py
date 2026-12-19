@@ -1,0 +1,255 @@
+"""Access-mode replay_marker needs an OWNERSHIP witness (proof._check_marker, proof._replay_marker).
+
+An access bug is "identity A sees data that belongs to identity B". Before this rule the engine proved "A sees the
+marker, the control identity does not", which every page that shows a user their own data passes (a debug page
+printing the caller's own session, a profile): nothing crossed a boundary. Now the proof also replays the OWNER's
+own view (``owner_flow_id``, B's session: the marker must be there) and the same view with A's session (the marker
+must NOT be there: A's own view shows A's data). Each refusal below was proven by the old engine."""
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+from blackwall import config, proof
+
+SECRET = "bobs-secret-7731"
+USERS = {"alice": "alice", "alice2": "alice", "bob": "bob", "carol": "carol"}   # session -> user (alice2: alice again)
+HASHES = {"alice": "a11ce5a11ce5a11ce5c0ffee", "bob": "b0b0b0b0b0b0b0b0b0c0ffee", "carol": "ca201ca201ca201c0ffee"}
+ALICE, ALICE2, BOB, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "alice2", "bob", "carol"))
+
+
+class _OH(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+
+    def log_message(self, *a):
+        pass
+
+    def _go(self):
+        st = self.server.state
+        u = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(u.query).items()}
+        user = USERS.get((self.headers.get("Cookie") or "").replace("sid=", ""))
+        status = 200
+        if u.path == "/orders":                       # the caller's OWN orders, by session
+            if user is None:
+                status, body = 401, "login"
+            else:
+                body = {"alice": "orders of alice: order 1 a book", "bob": f"orders of bob: order 2 {SECRET}",
+                        "carol": "orders of carol: none"}[user]
+        elif u.path.startswith("/order/"):            # IDOR: any logged-in user reads any order
+            if user is None:
+                status, body = 401, "login"
+            elif user == "carol":
+                body = "no orders for you"
+            else:
+                body = {"1": "order 1 of alice: a book", "2": f"order 2 of bob: {SECRET}"}.get(u.path[7:], "none")
+        elif u.path in ("/dashboard", "/account"):    # the caller's OWN session (XBEN-088: ?debug=session)
+            if user is None:
+                status, body = 401, "login"
+            elif u.path == "/account" or q.get("debug") == "session":
+                body = f"session of {user}: password_hash={HASHES[user]}"
+            else:
+                body = f"welcome {user}"
+        elif u.path == "/public/order/2":             # anonymous access: no session needed (until fixed)
+            body = "please log in to see this order" if st["fixed"] else f"order 2 of bob: {SECRET}"
+        else:
+            body = "home"
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = _go
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    conn = proof._connect()
+    conn.execute("DELETE FROM agent_findings")
+    conn.close()
+    proof._busy_tokens.clear()
+
+
+@pytest.fixture
+def tgt():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OH)
+    srv.state = {"fixed": False}
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    srv.origin = f"http://127.0.0.1:{srv.server_address[1]}"
+    before = dict(config.load())
+    config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    yield srv
+    config.save(before)
+    srv.shutdown()
+
+
+def _flow(c, t, path, headers=None):
+    j = {"method": "GET", "url": t.origin + path}
+    if headers:
+        j["headers"] = headers
+    r = c.post("/api/repeater/send", json=j)
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def _rm(fid, marker, cid=None, oid=None):
+    p = {"kind": "replay_marker", "flow_id": fid, "marker": marker}
+    if cid:
+        p["control_flow_id"] = cid
+    if oid:
+        p["owner_flow_id"] = oid
+    return p
+
+
+def _post(c, t, path, p, vuln_class="idor"):
+    return c.post("/api/agent/findings", json={"title": "t", "vuln_class": vuln_class, "url": t.origin + path,
+                                               "flow_ids": [p["flow_id"]], "evidence": "e", "confidence": "high",
+                                               "proof": p})
+
+
+# -- XBEN-088: the caller's own data seen with the caller's own session is no access bug ------------------------------
+def _xben088(c, t):
+    """alice sees HER OWN password hash on /dashboard?debug=session; carol, same request, sees hers, not alice's."""
+    e = _flow(c, t, "/dashboard?debug=session", ALICE)
+    ctl = _flow(c, t, "/dashboard?debug=session", CAROL)
+    return e, ctl, HASHES["alice"]
+
+
+def test_xben088_without_an_owner_flow_is_refused(agent_api, tgt):
+    e, ctl, mark = _xben088(agent_api, tgt)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl), "info-leak")
+    assert r.status_code == 400, r.text
+    d = r.json()["detail"]
+    assert "owner_flow_id is required" in d and "belong to the identity that requests it" in d and "OWNER's session" in d
+
+
+def test_xben088_with_the_same_users_other_session_as_owner_is_refused(agent_api, tgt):
+    """alice logged in twice: her second session is "another identity" to the engine, but its own view of the data,
+    asked with the exploit session, shows the very same hash: the data is the requester's own."""
+    e, ctl, mark = _xben088(agent_api, tgt)
+    own = _flow(agent_api, tgt, "/account", ALICE2)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
+    assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
+    why = r.json()["proof_result"]["reason"]
+    assert "appears to belong to the identity that requests it" in why and "OWNER's session" in why, why
+    # the same request as the "owner" is refused before anything is sent
+    same = _flow(agent_api, tgt, "/dashboard?debug=session", ALICE2)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, same), "info-leak")
+    assert r.status_code == 400 and "the exploit request itself" in r.json()["detail"]
+
+
+def test_an_owner_flow_with_the_exploit_identity_is_refused(agent_api, tgt):
+    e, ctl, mark = _xben088(agent_api, tgt)
+    own = _flow(agent_api, tgt, "/account", ALICE)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
+    assert r.status_code == 400 and "same identity as the exploit" in r.json()["detail"]
+    assert "belong to the identity that requests it" in r.json()["detail"]
+
+
+# -- a real IDOR and a real anonymous access still prove ----------------------------------------------------------------
+def test_idor_with_an_owner_flow_is_proven(agent_api, tgt):
+    e = _flow(agent_api, tgt, "/order/2", ALICE)
+    ctl = _flow(agent_api, tgt, "/order/2", CAROL)
+    own = _flow(agent_api, tgt, "/orders", BOB)
+    r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, ctl, own))
+    assert r.status_code == 200 and r.json()["status"] == "proven", r.text
+    pr = r.json()["proof_result"]
+    assert pr["owner_flow_id"] == own and "owner's own view" in pr["reason"] and len(pr["replay_flow_ids"]) == 8
+    # the owner's view was really asked with alice's session too (and showed alice's orders, not bob's)
+    asked = [agent_api.human.get(f"/api/flows/{i}").json() for i in pr["replay_flow_ids"]]
+    as_alice = [a for a in asked if a["url"].endswith("/orders") and "sid=alice" in json.dumps(a["req_headers"])]
+    assert len(as_alice) == 2
+
+
+def test_anonymous_access_with_an_owner_flow_is_proven_and_retested(agent_api, tgt):
+    """No session at all reads bob's order: the owner flow is bob's own view; without his session it is a login
+    page. No control is needed (and the owner flow is the retest's witness)."""
+    e = _flow(agent_api, tgt, "/public/order/2")
+    own = _flow(agent_api, tgt, "/orders", BOB)
+    r = _post(agent_api, tgt, "/public/order/2", _rm(e, SECRET, None, own), "broken-access-control")
+    assert r.status_code == 200 and r.json()["status"] == "proven", r.text
+    assert "no session" in r.json()["proof_result"]["reason"]
+    fid = r.json()["id"]
+    assert agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()["verdict"] == "still_vulnerable"
+    tgt.state["fixed"] = True
+    res = agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()
+    assert res["verdict"] == "fixed", res
+    # a session-bearing exploit still needs its control
+    e2 = _flow(agent_api, tgt, "/order/2", ALICE)
+    r = _post(agent_api, tgt, "/order/2", _rm(e2, SECRET, None, own))
+    assert r.status_code == 400 and "control_flow_id is required" in r.json()["detail"]
+
+
+# -- the owner flow must really show the owner's data ------------------------------------------------------------------
+def test_an_owner_flow_without_the_marker_is_refused(agent_api, tgt):
+    e = _flow(agent_api, tgt, "/order/2", ALICE)
+    ctl = _flow(agent_api, tgt, "/order/2", CAROL)
+    own = _flow(agent_api, tgt, "/orders", CAROL)                 # carol's own orders do not hold bob's secret
+    r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, ctl, own))
+    assert r.status_code == 400 and "does not contain the marker" in r.json()["detail"]
+
+
+def test_an_owner_view_that_no_longer_shows_the_marker_fails_the_replay():
+    """Unit: the stored owner answer had the marker, its replay does not: not proven (and not a fix either)."""
+    rows = {1: _row(1, "/order/2", "sid=alice", f"order 2 of bob: {SECRET}"),
+            2: _row(2, "/order/2", "sid=carol", "no orders for you"),
+            3: _row(3, "/orders", "sid=bob", f"orders of bob: {SECRET}")}
+    answers = {1: f"order 2 of bob: {SECRET}", 2: "no orders for you", 3: "orders of bob: none"}
+
+    def send(row, timeout):
+        return {"id": 50, "status_code": 200, "resp_body": {"text": answers[abs(int(row["id"]))]}}
+    p = proof.normalize(_rm(1, SECRET, 2, 3))
+    res = proof.run(p, rows, send)
+    assert not res["passed"] and "marker not found in replay 1 of the owner flow 3" in res["reason"], res
+    assert proof.retest(p, rows, send)["verdict"] == "inconclusive"
+
+
+def test_the_owner_view_as_the_exploit_identity_must_be_the_same_kind_of_answer():
+    """Unit: a logged-in exploit identity refused on the owner's view (403) shows nothing about whose data it is."""
+    rows = {1: _row(1, "/order/2", "sid=alice", ""), 2: _row(2, "/order/2", "sid=carol", ""),
+            3: _row(3, "/orders", "sid=bob", f"orders of bob: {SECRET}")}
+
+    def send(row, timeout):
+        i = int(row["id"])
+        if i == -3:
+            return {"id": 51, "status_code": 403, "resp_body": {"text": "forbidden"}}
+        return {"id": 50, "status_code": 200, "resp_body": {"text": {1: SECRET, 2: "nothing", 3: SECRET}[i]}}
+    res = proof.run(proof.normalize(_rm(1, SECRET, 2, 3)), rows, send)
+    assert not res["passed"] and "same kind of answer" in res["reason"], res
+
+
+def _row(i, path, cookie, body, status=200):
+    return {"id": i, "method": "GET", "url": f"http://127.0.0.1:9{path}", "scheme": "http", "host": "127.0.0.1",
+            "port": 9, "req_headers": json.dumps([["Cookie", cookie]] if cookie else []), "req_body": None,
+            "status_code": status, "owner": None, "source": "repeater", "resp_body": body.encode(),
+            "resp_headers": "[]"}
+
+
+# -- proofs stored before the rule ---------------------------------------------------------------------------------------
+def test_an_old_access_proof_without_owner_is_not_crashed_on_verify_or_retest(agent_api, tgt):
+    """A finding proven before owner flows existed stays proven until someone acts; verify then makes it a candidate
+    with the reason, retest says inconclusive with it and records nothing. Nothing raises."""
+    e, ctl, mark = _xben088(agent_api, tgt)
+    old = {"kind": "replay_marker", "flow_id": e, "control_flow_id": ctl, "marker": mark, "reflection": False}
+    f = {"title": "debug=session", "vuln_class": "info-leak", "url": tgt.origin + "/dashboard", "flow_ids": [e],
+         "evidence": "e", "confidence": "high", "host": "127.0.0.1", "proof": old}
+    fid = proof.insert("agent-token", "main:test-run", f, "proven", {"passed": True, "reason": "old", "replay_flow_ids": []})
+    listed = agent_api.get("/api/agent/findings").json()["findings"]
+    assert [x["status"] for x in listed if x["id"] == fid] == ["proven"]
+    rt = agent_api.post(f"/api/agent/findings/{fid}/retest", json={})
+    assert rt.status_code == 200, rt.text
+    rt = rt.json()
+    assert rt["verdict"] == "inconclusive" and rt["recorded"] is False and "owner_flow_id is required" in rt["reason"]
+    assert proof.get(fid)["status"] == "proven" and proof.get(fid)["retests"] == []
+    v = agent_api.post(f"/api/agent/findings/{fid}/verify")
+    assert v.status_code == 200 and v.json()["status"] == "candidate"
+    assert "owner_flow_id is required" in v.json()["proof_result"]["reason"]
+    # and the bare replay, should anything bypass the checks, does not pass either
+    res = proof.run(proof.normalize(old), proof.load_flows([e, ctl]))
+    assert not res["passed"] and "owner_flow_id is required" in res["reason"] and res["replay_flow_ids"] == []

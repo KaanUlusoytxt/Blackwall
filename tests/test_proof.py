@@ -43,8 +43,24 @@ class _H(BaseHTTPRequestHandler):
             m = re.search(r"SLEEP\((\d+)\)", q.get("q", ""))      # ... or a SQL-style one
             if m:
                 time.sleep(float(m.group(1)))
-        if u.path.startswith("/order/"):              # IDOR: needs a session, never checks WHOSE order it is
-            sid = (self.headers.get("Cookie") or "").replace("sid=", "")
+        sid = (self.headers.get("Cookie") or "").replace("sid=", "")
+        user = USERS.get(sid)
+        if u.path == "/orders":                       # the caller's OWN orders, by session (the owner's own view)
+            if user is None:
+                status, body = 401, "login"
+            else:
+                body = {"alice": "orders of alice: order 1 a book", "bob": f"orders of bob: order 2 {SECRET}",
+                        "carol": "orders of carol: none"}[user]
+        elif u.path in ("/dashboard", "/account"):    # the caller's OWN session data (debug=session shows its hash)
+            if user is None:
+                status, body = 401, "login"
+            elif u.path == "/account" or q.get("debug") == "session":
+                body = f"session of {user}: password_hash={HASHES[user]}"
+            else:
+                body = f"welcome {user}"
+        elif u.path == "/public/order/2":             # anonymous access: anyone reads bob's order without a session
+            body = f"order 2 of bob: {SECRET}"
+        elif u.path.startswith("/order/"):            # IDOR: needs a session, never checks WHOSE order it is
             n = u.path.rsplit("/", 1)[1]
             if sid not in ("alice", "bob", "carol"):
                 status, body = 401, "login"
@@ -137,15 +153,24 @@ def _rm(fid, cid, marker, **kw):
 
 OWNER = "agent-token|main:test-run"          # the agent_api fixture: shared token + run header test-run
 ALICE, BOB, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "bob", "carol"))
+ALICE2 = [["Cookie", "sid=alice2"]]          # alice logged in a second time: another session, the same user
 SECRET = "bobs-secret-7731"
+USERS = {"alice": "alice", "alice2": "alice", "bob": "bob", "carol": "carol"}
+HASHES = {u: f"{n:x}" * 3 + "c0ffee" for n, u in ((0xa11ce5, "alice"), (0xb0b0b0, "bob"), (0xca201, "carol"))}
 
 
 # -- replay_marker: real bugs still prove --------------------------------------------------
+def _bob_view(c, scope):
+    """Bob's own view of his data (his order list, by his session): the owner flow of an access proof."""
+    return _flow(c, scope, "/orders", headers=BOB)
+
+
 def _idor(c, scope):
-    """Alice (the attacker) reads Bob's order; the control is the SAME request as Carol, who sees an empty page."""
+    """Alice (the attacker) reads Bob's order; the control is the SAME request as Carol, who sees an empty page; the
+    owner flow is Bob's own order list, which shows the secret to Bob and not to Alice."""
     v = _flow(c, scope, "/order/2", headers=ALICE)
     ctl = _flow(c, scope, "/order/2", headers=CAROL)
-    return v, _rm(v, ctl, SECRET)
+    return v, _rm(v, ctl, SECRET, owner_flow_id=_bob_view(c, scope))
 
 
 def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api, scope):
@@ -153,9 +178,9 @@ def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api
     r = _record(agent_api, scope, [victim], p, path="/order/2", vuln_class="idor")
     pr = r["proof_result"]
     assert r["status"] == "proven" and pr["passed"] and pr["mode"] == "access"
-    assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"]
+    assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"] and pr["owner_flow_id"] == p["owner_flow_id"]
     ids = pr["replay_flow_ids"]
-    assert len(ids) == 4 and victim not in ids
+    assert len(ids) == 8 and victim not in ids          # per round: exploit, control, owner, owner's view as alice
     for i in ids:
         d = agent_api.human.get(f"/api/flows/{i}").json()
         assert d["source"] == "proof" and d["status_code"] == 200
@@ -171,7 +196,8 @@ def test_idor_control_must_be_the_same_request_and_the_same_kind_of_answer(agent
     assert r.status_code == 400 and "byte-identical" in r.json()["detail"]
     v = _flow(agent_api, scope, "/order/2", headers=ALICE)
     nobody = _flow(agent_api, scope, "/order/2", headers=[["Cookie", "sid=nobody"]])      # 401: a login page
-    res = _record(agent_api, scope, [v], _rm(v, nobody, SECRET), path="/order/2", vuln_class="idor")
+    res = _record(agent_api, scope, [v], _rm(v, nobody, SECRET, owner_flow_id=_bob_view(agent_api, scope)),
+                  path="/order/2", vuln_class="idor")
     assert res["status"] == "candidate" and "same kind of answer" in res["proof_result"]["reason"]
     same = _flow(agent_api, scope, "/order/2", headers=ALICE)                # the identical request is no control
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], _rm(v, same, SECRET), path="/order/2"))
@@ -232,15 +258,21 @@ def test_static_marker_needs_a_control_and_fails_against_one(agent_api, scope):
                                                                              "marker": "hello a"}))
     assert r.status_code == 400 and "control_flow_id is required" in r.json()["detail"]
     ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)             # the page holds the text whoever asks
-    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello a"))
+    own = _flow(agent_api, scope, "/m?q=a&o=1", headers=BOB)
+    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello a", owner_flow_id=own))
     assert res["status"] == "candidate" and "control flow" in res["proof_result"]["reason"]
 
 
 def test_marker_only_in_a_response_header_does_not_count(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=a", headers=ALICE)
     ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)
-    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "pocmarker-hdr"))
-    assert r["status"] == "candidate" and "marker not found in the response body of replay 1" in r["proof_result"]["reason"]
+    own = _flow(agent_api, scope, "/m?q=b", headers=BOB)
+    # refused at record time already: the owner's stored answer has the marker only in a header, not in its body
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], _rm(fid, ctl, "pocmarker-hdr", owner_flow_id=own)))
+    assert r.status_code == 400 and "does not contain the marker" in r.json()["detail"]
+    # and the replay itself searches bodies only
+    res = proof.run(proof.normalize(_rm(fid, ctl, "pocmarker-hdr", owner_flow_id=own)), proof.load_flows([fid, ctl, own]))
+    assert not res["passed"] and "marker not found in the response body of replay 1" in res["reason"]
 
 
 def test_marker_that_is_an_echo_of_the_request_is_refused_in_any_cheap_encoding(agent_api, scope):
@@ -288,7 +320,8 @@ def test_regex_is_gone_and_the_marker_is_plain_text_of_six_characters(agent_api,
 def test_marker_missing_names_the_replay(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=abc", headers=ALICE)
     ctl = _flow(agent_api, scope, "/m?q=abc", headers=CAROL)
-    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "NOPE-NOPE"))
+    own = _flow(agent_api, scope, "/orders", headers=BOB)
+    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "orders of bob", owner_flow_id=own))
     assert r["status"] == "candidate"
     assert r["proof_result"]["reason"] == f"marker not found in the response body of replay 1 of flow {fid}"
     assert len(r["proof_result"]["replay_flow_ids"]) == 1
@@ -861,8 +894,9 @@ def test_an_agent_cannot_prove_with_a_human_proxy_flow_or_another_tokens_flow(ag
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [theirs], _rm(theirs, ctl, SECRET), path="/order/2"))
     assert r.status_code == 400 and "not sent by this agent token" in r.json()["detail"]
     # a human may use any flow
-    ok = agent_api.human.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, SECRET),
-                                                                    path="/order/2"))
+    ok = agent_api.human.post("/api/agent/findings", json=_finding(
+        scope, [human_repeater], _rm(human_repeater, ctl, SECRET, owner_flow_id=_bob_view(agent_api.human, scope)),
+        path="/order/2"))
     assert ok.status_code == 200 and ok.json()["status"] == "proven"
 
 
@@ -1080,13 +1114,14 @@ def test_replays_are_charged_and_audited(agent_api, scope):
     v, p = _idor(agent_api, scope)
     base = _used(agent_api)
     _record(agent_api, scope, [v], p, path="/order/2")
-    assert _used(agent_api) == base + 4
-    bad = _record(agent_api, scope, [v], p | {"marker": "NOPE-NOPE"}, path="/order/2")
-    assert bad["status"] == "candidate" and _used(agent_api) == base + 5      # failed on replay 1: 1 sent, 3 refunded
+    assert _used(agent_api) == base + 8
+    # "orders of bob" is in the owner's view only: the exploit misses it on replay 1
+    bad = _record(agent_api, scope, [v], p | {"marker": "orders of bob"}, path="/order/2")
+    assert bad["status"] == "candidate" and _used(agent_api) == base + 9      # failed on replay 1: 1 sent, 7 refunded
     rows = agent_api.human.get("/api/agent/audit", params={"limit": 50}).json()["audit"]
     tools = [r["tool"] for r in rows]
     assert "record_finding" in tools and tools.count("proof_replay") == 2
-    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 4]
+    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 8]
 
 
 def test_budget_429_keeps_the_candidate(agent_api, scope):
@@ -1104,7 +1139,7 @@ def test_budget_429_keeps_the_candidate(agent_api, scope):
 def test_unsafe_method_follows_the_policy(agent_api, scope):
     fid = _flow(agent_api, scope, "/order/2", method="DELETE", headers=ALICE)
     ctl = _flow(agent_api, scope, "/order/2", method="DELETE", headers=CAROL)
-    p = _rm(fid, ctl, SECRET)
+    p = _rm(fid, ctl, SECRET, owner_flow_id=_bob_view(agent_api, scope))
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
     r = _record(agent_api, scope, [fid], p, path="/order/2")
     assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification needs approval ")
@@ -1118,7 +1153,7 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
     assert aid in again["proof_result"]["reason"]
     assert agent_api.human.post(f"/api/agent/approvals/{aid}/approve").status_code == 200
     ok = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 4 and _used(agent_api) == used + 4
+    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 8 and _used(agent_api) == used + 8
     # deny
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
     d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
@@ -1134,8 +1169,9 @@ def test_te_flows_are_unsafe_and_cost_what_the_gate_says(agent_api, scope):
     smuggle = "0\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: x\r\n\r\n"
     fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body=smuggle)
     ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body=smuggle)
-    rows = proof.load_flows([fid, ctl])
-    p = _rm(fid, ctl, SECRET)
+    own = _bob_view(agent_api, scope)
+    rows = proof.load_flows([fid, ctl, own])
+    p = _rm(fid, ctl, SECRET, owner_flow_id=own)
     pl = proof.plan(p, rows)
     for i in (fid, ctl):
         gate_cost, facts, _ = agentpolicy._plan_send_request(proof.request_of(rows[i]))
@@ -1157,7 +1193,7 @@ def test_approval_text_shows_every_request_the_verification_will_send(agent_api,
     fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body="0\r\n\r\n")
     ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body="0\r\n\r\n")
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
-    _record(agent_api, scope, [fid], _rm(fid, ctl, SECRET), path="/order/2")
+    _record(agent_api, scope, [fid], _rm(fid, ctl, SECRET, owner_flow_id=_bob_view(agent_api, scope)), path="/order/2")
     pend = agent_api.human.get("/api/agent/approvals", params={"status": "pending"}).json()["approvals"]
     text = pend[0]["what"]
     host = scope.origin.split("//", 1)[1]
@@ -1176,8 +1212,9 @@ def test_human_verification_is_not_charged(agent_api, scope):
 def test_time_cap_stops_the_proof(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=ZQ7x1ab")
     ctl = _flow(agent_api, scope, "/m?q=plain00")
-    rows = proof.load_flows([fid, ctl])
-    res = proof.run(proof.normalize(_rm(fid, ctl, "ZQ7x1ab", reflection=False)), rows, total_cap=0.0)
+    own = _bob_view(agent_api, scope)
+    rows = proof.load_flows([fid, ctl, own])
+    res = proof.run(proof.normalize(_rm(fid, ctl, "ZQ7x1ab", reflection=False, owner_flow_id=own)), rows, total_cap=0.0)
     assert not res["passed"] and "time cap" in res["reason"]
 
 
