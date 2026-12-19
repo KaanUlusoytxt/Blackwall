@@ -1,0 +1,421 @@
+"""Discovery tools for agents: site map, crawler, content discovery (engine rules + MCP tools).
+
+The rules are enforced by the ENGINE for agent-token calls (agentpolicy + the target endpoints); a human's
+crawl / discovery is unchanged. Every scope test asserts that the out-of-scope server got no request.
+127.0.0.2 is "the out-of-scope host" next to the in-scope 127.0.0.1 (Linux loopback is a /8).
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from blackwall import agentpolicy, config, db, netguard, target
+from test_agent_containment import Srv, _set_scope
+
+
+# -- lab ------------------------------------------------------------------------------------------
+def _paths(srv) -> list[str]:
+    return [r.split(b"\r\n", 1)[0].decode("latin-1") for r in srv.requests]
+
+
+def _site(out_port: int):
+    """A small site: / links to in-scope pages, logout / delete links, an out-of-scope link and forms."""
+    def respond(req: bytes) -> bytes:
+        line = req.split(b"\r\n", 1)[0].decode("latin-1")
+        method, path = line.split(" ")[:2]
+        html = "text/html"
+        if path == "/":
+            body = (f'<a href="/a">a</a><a href="/b?x=1">b</a><a href="/logout">out</a>'
+                    f'<a href="/account/delete">del</a><a href="/skipme">s</a>'
+                    f'<a href="http://127.0.0.2:{out_port}/secret">ext</a>'
+                    f'<form method="post" action="/post-form"><input name="q"></form>'
+                    f'<form method="get" action="/search"><input name="q"></form>').encode()
+        elif path in ("/a", "/b?x=1", "/logout", "/account/delete", "/skipme", "/admin", "/secret.bak") \
+                or path.startswith(("/search", "/p")):
+            body = f'<a href="/p{len(path)}">more</a> page {path}'.encode()
+        else:
+            return Srv.reply(b"nope", "404 Not Found", "Content-Type: text/plain\r\n")
+        return Srv.reply(body, extra=f"Content-Type: {html}\r\n")
+    return respond
+
+
+@pytest.fixture(autouse=True)
+def _clean():
+    db.init_db()
+    conn = db.connect()
+    target.init(conn)
+    mark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM flows").fetchone()[0]
+    conn.close()
+    yield
+    conn = db.connect()
+    conn.execute("DELETE FROM flows WHERE id > ?", (mark,))
+    conn.execute("DELETE FROM discovered")
+    conn.execute("DELETE FROM target_meta")
+    conn.close()
+
+
+@pytest.fixture
+def lab(agent_api):
+    out = Srv("127.0.0.2")
+    inn = Srv("127.0.0.1", _site(out.port))
+    _set_scope("127.0.0.1")
+    from fastapi.testclient import TestClient
+    from blackwall.web.app import app
+    from conftest import TOKEN
+    # a human client whose event loop stays up (the crawl / discovery job is a task on it)
+    with TestClient(app, base_url="http://127.0.0.1:8000") as human:
+        human.headers["X-Blackwall-Token"] = TOKEN
+        from blackwall import security
+        agent_api.headers["X-Blackwall-Token"] = security.agent_token()     # (startup wrote a new one)
+        yield SimpleNamespace(api=agent_api, human=human, inn=inn, out=out, origin=f"http://127.0.0.1:{inn.port}")
+    inn.close()
+    out.close()
+
+
+def _wait(client, job_id: str, timeout: float = 20.0) -> dict:
+    end = time.time() + timeout
+    while time.time() < end:
+        r = client.get(f"/api/target/job/{job_id}")
+        assert r.status_code == 200, r.text
+        job = r.json()
+        if job["state"] != "running":
+            return job
+        time.sleep(0.1)
+    raise AssertionError("job did not finish")
+
+
+def _crawl(api, start, **kw):
+    return api.post("/api/target/crawl", json={"start_url": start, "robots": False, **kw})
+
+
+def _used(api) -> int:
+    return api.get("/api/agent/status").json()["requests"]["used"]
+
+
+def _audit(api) -> list[dict]:
+    return api.human.get("/api/agent/audit", params={"limit": 200}).json()["audit"]
+
+
+def _set_policy(api, **kw):
+    r = api.human.post("/api/agent/policy", json=kw)
+    assert r.status_code == 200, r.text
+
+
+# -- crawler: scope, exclusions, forms -------------------------------------------------------------
+def test_agent_crawl_visits_in_scope_pages_only(lab):
+    r = _crawl(lab.api, lab.origin + "/", max_pages=50, max_depth=2, submit_get_forms=True)
+    assert r.status_code == 200, r.text
+    job = _wait(lab.api, r.json()["job_id"])
+    assert job["state"] == "done"
+    seen = _paths(lab.inn)
+    assert "GET / HTTP/1.1" in seen and "GET /a HTTP/1.1" in seen and "GET /b?x=1 HTTP/1.1" in seen
+    assert any(p.startswith("GET /search?q=") for p in seen)        # GET form: the existing behaviour
+    assert lab.out.hits == 0                                         # the out-of-scope link: 0 requests
+    assert not any("logout" in p or "delete" in p for p in seen)    # default exclusion
+    assert all(p.startswith("GET ") for p in seen)                  # never a POST (a form action is a plain link)
+    assert len(seen) <= 50
+    # the crawler's flows belong to the agent (its context reached the background task)
+    conn = db.connect()
+    owners = {r[0] for r in conn.execute("SELECT owner FROM flows WHERE source='crawler'")}
+    conn.close()
+    assert owners and all(o and o.startswith("agent-token") for o in owners), owners
+
+
+def test_agent_context_is_set_inside_the_background_crawl(lab, monkeypatch):
+    """Every request of an agent crawl is made with netguard.agent_ctx set (strict scope + internal-address
+    guard at connect time), although the crawl runs in its own asyncio task."""
+    seen: list[bool] = []
+    real = target._fetch
+
+    async def spy(client, tool, url, verify_tls):
+        seen.append(bool(netguard.agent_ctx.get()))
+        return await real(client, tool, url, verify_tls)
+    monkeypatch.setattr(target, "_fetch", spy)
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=5, max_depth=1).json()["job_id"])
+    assert job["done"] >= 2 and seen and all(seen)
+    seen.clear()
+    h = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 3, "robots": False})
+    _wait(lab.human, h.json()["job_id"])
+    assert seen and not any(seen)                                   # a human crawl: human rules
+
+
+def test_agent_crawl_uses_strict_scope_for_every_request(lab):
+    """The scope is re-checked (strictly) for every request of the running job: when the human turns the
+    scope OFF mid-crawl (for a human that means everything is in scope) the agent's crawl sends nothing more."""
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=600, concurrency=1)
+    assert r.status_code == 200, r.text
+    end = time.time() + 5
+    while lab.inn.hits < 1 and time.time() < end:
+        time.sleep(0.01)
+    config.save(dict(config.load(), scope_enabled=False))
+    job = _wait(lab.human, r.json()["job_id"], timeout=30)
+    assert lab.inn.hits == 1, _paths(lab.inn)
+    assert any(p.get("error") for p in job["pages"])
+    # a human crawl in the same situation goes on (scope off = everything in scope for a human)
+    n = lab.inn.hits
+    h = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 3, "robots": False})
+    _wait(lab.human, h.json()["job_id"])
+    assert lab.inn.hits > n
+
+
+def test_agent_exclude_cannot_remove_the_default(lab):
+    for exclude in ("", "skipme"):
+        lab.inn.requests.clear()
+        r = _crawl(lab.api, lab.origin + "/", max_pages=30, max_depth=1, exclude=exclude)
+        assert r.status_code == 200, r.text
+        job = _wait(lab.api, r.json()["job_id"])
+        seen = _paths(lab.inn)
+        assert not any("logout" in p or "delete" in p for p in seen), (exclude, seen)
+        assert ("skipme" in " ".join(seen)) == (exclude == ""), seen
+        assert job["skipped"] >= 2
+    # a regex is not accepted from an agent (it would run in the engine): literal terms only
+    for bad in ("(a+)+$", ".*", "x|(?i)y", "a b"):
+        r = _crawl(lab.api, lab.origin + "/", max_pages=5, exclude=bad)
+        assert r.status_code == 400 and "literal terms" in r.json()["detail"], (bad, r.text)
+
+
+def test_agent_crawl_refusals_and_human_unchanged(lab):
+    before = lab.inn.hits
+    cases = [({"js": True}, "browser crawler"), ({"submit_post_forms": True}, "POST forms"),
+             ({"max_pages": agentpolicy.AGENT_MAX_CRAWL_PAGES + 1}, "at most 300"),
+             ({"login_url": lab.origin + "/login", "username": "u", "password": "p"}, "browser crawler")]
+    for extra, why in cases:
+        r = _crawl(lab.api, lab.origin + "/", **extra)
+        assert r.status_code == 400 and why in r.json()["detail"], (extra, r.text)
+    assert lab.inn.hits == before and lab.out.hits == 0
+    assert _used(lab.api) == 0
+    denied = [a for a in _audit(lab.api) if a["tool"] == "crawl"]
+    assert len(denied) == len(cases) and all(a["decision"] == "denied" for a in denied)
+    # the engine checks again by itself (a call that reached it without the policy, e.g. a future route)
+    from blackwall.web import app as eng
+    with pytest.raises(Exception) as exc:
+        token = netguard.agent_ctx.set(True)
+        try:
+            asyncio.run(eng.api_crawl(eng.CrawlIn(start_url=lab.origin + "/", js=True)))
+        finally:
+            netguard.agent_ctx.reset(token)
+    assert getattr(exc.value, "status_code", None) == 400
+    # human: unchanged (300+ pages, POST-form flag, empty exclude = no exclusion)
+    h = lab.human
+    r = h.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 301, "max_depth": 1,
+                                         "exclude": "", "robots": False, "submit_post_forms": True})
+    assert r.status_code == 200, r.text
+    _wait(h, r.json()["job_id"])
+    assert any("logout" in p for p in _paths(lab.inn))
+    r = h.post("/api/target/crawl", json={"start_url": lab.origin + "/", "js": True})
+    assert r.status_code != 400                                     # the browser crawl is still the human's
+
+
+def test_agent_crawl_budget(lab):
+    _set_policy(lab.api, budget={"max_requests": 10})
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20)
+    assert r.status_code == 429 and "needs 20" in r.json()["detail"], r.text
+    assert lab.inn.hits == 0                                        # refused before anything was sent
+    r = _crawl(lab.api, lab.origin + "/", max_pages=4, max_depth=3, concurrency=4)
+    assert r.status_code == 200, r.text
+    _wait(lab.api, r.json()["job_id"])
+    assert _used(lab.api) == 4 and lab.inn.hits <= 4                # never more than max_pages, even concurrently
+    # robots.txt is one request more
+    r = _crawl(lab.api, lab.origin + "/", max_pages=6, robots=True)
+    assert r.status_code == 429 and "needs 7" in r.json()["detail"], r.text
+
+
+def test_crawl_never_exceeds_max_pages_with_concurrency(lab):
+    h = lab.human
+    r = h.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 3, "max_depth": 5,
+                                         "concurrency": 10, "robots": False, "exclude": ""})
+    _wait(h, r.json()["job_id"])
+    assert lab.inn.hits == 3, _paths(lab.inn)
+
+
+def test_agent_crawl_out_of_scope_start_is_refused(lab):
+    r = _crawl(lab.api, f"http://127.0.0.2:{lab.out.port}/", max_pages=5)
+    assert r.status_code == 403
+    assert lab.out.hits == 0 and _used(lab.api) == 0
+
+
+# -- content discovery ---------------------------------------------------------------------------
+def _discover(api, base, **kw):
+    return api.post("/api/target/discover", json={"base_url": base, "robots": False, **kw})
+
+
+def test_agent_discovery_runs_and_is_charged(lab):
+    r = _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin", "nothing"], extensions=["bak"])
+    assert r.status_code == 200, r.text
+    job = _wait(lab.api, r.json()["job_id"])
+    assert [h["url"] for h in job["hits"]] == [lab.origin + "/admin"]
+    assert lab.inn.hits == 2 * 2 + 1                                # words x (bare + .bak) + baseline
+    assert all(p.startswith("GET ") for p in _paths(lab.inn))
+    assert _used(lab.api) == 5
+    assert lab.out.hits == 0
+
+
+def test_agent_discovery_limits_and_human_unchanged(lab):
+    common = len(target.load_wordlist("common"))
+    n_ext = agentpolicy.AGENT_MAX_DISCOVERY // common          # common x (n_ext + 1) > 2000
+    cases = [({"extensions": [f"e{i}" for i in range(n_ext)]}, "at most 2000"),
+             ({"wordlist": "params"}, "built-in wordlists"),
+             ({"wordlist": "../../etc/passwd"}, "unknown wordlist"),
+             ({"wordlist": None, "words": [f"w{i}" for i in range(201)]}, "at most 200 extra words"),
+             ({"recursion": 1}, "recursion"),
+             ({"robots": True}, "robots"),
+             ({"wordlist": None, "words": ["x" * 101]}, "at most 100 characters")]
+    for extra, why in cases:
+        r = _discover(lab.api, lab.origin + "/", **extra)
+        assert r.status_code == 400 and why in r.json()["detail"], (extra, r.text)
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    # out of scope
+    r = _discover(lab.api, f"http://127.0.0.2:{lab.out.port}/", wordlist=None, words=["admin"])
+    assert r.status_code == 403 and lab.out.hits == 0
+    # the largest allowed job passes the policy (it needs approval as a large job by default)
+    r = _discover(lab.api, lab.origin + "/", extensions=[f"e{i}" for i in range(n_ext - 1)])
+    assert r.status_code == 428, r.text
+    assert lab.inn.hits == 0
+    # human: own wordlist choice, recursion and robots still work
+    r = lab.human.post("/api/target/discover", json={"base_url": lab.origin + "/", "wordlist": "params",
+                                                          "words": ["admin"], "recursion": 1, "robots": True})
+    assert r.status_code == 200, r.text
+    _wait(lab.human, r.json()["job_id"])
+
+
+# -- job ownership -------------------------------------------------------------------------------
+def test_agent_reads_and_cancels_only_its_own_target_jobs(lab):
+    from test_agent_policy_r2 import _minted_client
+    mine = _crawl(lab.api, lab.origin + "/", max_pages=3).json()["job_id"]
+    _wait(lab.api, mine)
+    assert lab.api.post(f"/api/target/job/{mine}/cancel").status_code == 200
+    human_job = lab.human.post("/api/target/discover", json={"base_url": lab.origin + "/", "wordlist": None,
+                                                                  "words": ["admin"], "robots": False}).json()["job_id"]
+    _t, other = _minted_client(lab.api.human, "other")
+    other_job = other.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 2,
+                                                      "robots": False}).json()["job_id"]
+    answers = set()
+    for jid in (human_job, other_job, "000000000000"):
+        r1 = lab.api.get(f"/api/target/job/{jid}")
+        r2 = lab.api.post(f"/api/target/job/{jid}/cancel")
+        assert r1.status_code == 403 and r2.status_code == 403
+        answers.add((r1.text, r2.text))
+    assert len(answers) == 1                         # someone else's job and an unknown id: the same answer
+    assert other.get(f"/api/target/job/{other_job}").status_code == 200
+    assert lab.human.get(f"/api/target/job/{other_job}").status_code == 200
+    # the job counts for max_concurrent_jobs / token end
+    from blackwall.web import app as eng
+    assert eng._agent_job_state("target", mine) == eng.TARGET_JOBS[mine]["state"]
+
+
+# -- site map ------------------------------------------------------------------------------------
+def _flow(host: str, path: str, body: bytes = b"") -> None:
+    conn = db.connect()
+    db.insert_flow(conn, source="proxy", method="GET", scheme="http", host=host, port=80, path=path,
+                   url=f"http://{host}{path}", http_version="HTTP/1.1", req_headers=[], req_body=None,
+                   status_code=200, reason="OK", resp_headers=[["Content-Type", "text/html"]], resp_body=body)
+    conn.close()
+
+
+def test_agent_sitemap_hides_out_of_scope_hosts(lab):
+    _flow("127.0.0.1", "/in?id=1", b'<a href="http://127.0.0.2/leak-path">x</a><a href="/linked">y</a>')
+    _flow("127.0.0.2", "/secret-path?token=abc", b'<a href="/other-secret">z</a>')
+    human = lab.api.human.get("/api/sitemap").json()
+    assert {"127.0.0.1", "127.0.0.2"} <= {h["host"] for h in human["hosts"]}
+    agent = lab.api.get("/api/sitemap")
+    assert agent.status_code == 200
+    assert [h["host"] for h in agent.json()["hosts"]] == ["127.0.0.1"]
+    nodes = {n["path"]: n for n in lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"]}
+    assert nodes["/in"]["requested"] and nodes["/in"]["params"] == ["id"] and not nodes["/linked"]["requested"]
+    out = lab.api.get("/api/sitemap", params={"host": "127.0.0.2"}).json()
+    none = lab.api.get("/api/sitemap", params={"host": "nothing.invalid"}).json()
+    assert out["nodes"] == [] and {k: v for k, v in out.items() if k != "host"} == \
+        {k: v for k, v in none.items() if k != "host"}
+    text = json.dumps(out)
+    assert "secret" not in text and "leak" not in text and text.count("127.0.0.2") == 1    # only the echoed input
+    assert lab.api.human.get("/api/sitemap", params={"host": "127.0.0.2"}).json()["nodes"]   # human unchanged
+    assert _used(lab.api) == 0
+    tools = {a["tool"] for a in _audit(lab.api)}
+    assert "get_sitemap" in tools
+
+
+def test_agent_sitemap_without_scope_shows_nothing(lab):
+    _flow("127.0.0.1", "/in")
+    config.save(dict(config.load(), scope_enabled=False))
+    assert lab.api.get("/api/sitemap").json()["hosts"] == []
+    assert lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"] == []
+
+
+# -- audit ---------------------------------------------------------------------------------------
+def test_audit_names_the_new_tools(lab):
+    _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=2).json()["job_id"])
+    _wait(lab.api, _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin"]).json()["job_id"])
+    lab.api.get("/api/sitemap")
+    lab.api.get("/api/target/job/000")
+    rows = _audit(lab.api)
+    by_tool = {a["tool"]: a for a in rows}
+    assert {"crawl", "discover_content", "get_sitemap", "target_job"} <= set(by_tool)
+    assert by_tool["crawl"]["requests"] == 2 and by_tool["discover_content"]["requests"] == 2
+    assert by_tool["target_job"]["decision"] == "denied"
+    assert agentpolicy.route("GET", "/api/target/wordlists") == ("target_wordlists", True)
+    assert lab.api.get("/api/target/wordlists").json()["wordlists"] == target.wordlists()
+
+
+# -- MCP -----------------------------------------------------------------------------------------
+@pytest.fixture
+def mcp_engine(monkeypatch):
+    """Fake engine behind the MCP server's ``_client()``: records calls, the job stays 'running'."""
+    from blackwall import mcp_server as m
+    calls: list = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else None
+        calls.append((req.method, req.url.path, body, dict(req.url.params)))
+        if req.url.path in ("/api/target/crawl", "/api/target/discover"):
+            return httpx.Response(200, json={"job_id": "abc123"})
+        if req.url.path == "/api/target/job/abc123":
+            return httpx.Response(200, json={"kind": "crawl", "state": "running", "done": 1, "start_url": "x",
+                                             "pages": [{"url": "http://app.test/", "status": 200}] * 5})
+        if req.url.path == "/api/target/job/abc123/cancel":
+            return httpx.Response(200, json={"state": "cancelled"})
+        if req.url.path == "/api/sitemap":
+            return httpx.Response(200, json={"hosts": [], "host": "app.test", "nodes": [
+                {"path": f"/p{i}", "requested": True, "methods": ["GET"], "statuses": [200], "params": [],
+                 "count": 1, "last_id": i} for i in range(5)]})
+        return httpx.Response(200, json={"flows": []})
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "app.test")
+    return m, calls
+
+
+def test_mcp_crawl_passes_parameters_and_points_to_get_target_job(mcp_engine):
+    m, calls = mcp_engine
+    out = m.crawl("http://app.test/", max_pages=50, exclude=["admin", "reset"], timeout=1, max_items=2)
+    post = next(c for c in calls if c[0] == "POST")
+    assert post[1] == "/api/target/crawl"
+    assert post[2]["max_pages"] == 50 and post[2]["exclude"] == "admin|reset"
+    assert post[2]["js"] is False and post[2]["submit_post_forms"] is False
+    assert out["state"] == "running" and "get_target_job('abc123')" in out["hint"] and "do NOT call crawl" in out["hint"]
+    assert len(out["pages"]) == 2 and out["pages_more"] == 3
+    assert m.get_target_job("abc123")["job_id"] == "abc123"
+    assert m.cancel_target_job("abc123")["state"] == "cancelled"
+    with pytest.raises(Exception):
+        m.get_target_job("../flows")
+    with pytest.raises(ValueError):
+        m.crawl("http://other.test/")                              # the MCP allow-list, before the engine
+    assert not any(c[2] and c[2].get("start_url") == "http://other.test/" for c in calls)
+
+
+def test_mcp_discover_and_sitemap(mcp_engine):
+    m, calls = mcp_engine
+    m.discover_content("http://app.test/dir/", extra_words=["admin"], extensions=["php"], timeout=1)
+    post = next(c for c in calls if c[1] == "/api/target/discover")
+    assert post[2]["words"] == ["admin"] and post[2]["extensions"] == ["php"] and post[2]["wordlist"] == "common"
+    assert post[2]["recursion"] == 0 and post[2]["robots"] is False
+    sm = m.get_sitemap("app.test", max_nodes=2)
+    assert calls[-1][3] == {"host": "app.test"} and len(sm["nodes"]) == 2 and sm["more"] == 3
+    names = {t.name for t in asyncio.run(m.mcp.list_tools())}
+    assert {"get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job"} <= names
+    for name in ("get_sitemap", "crawl", "discover_content", "get_target_job"):
+        assert "UNTRUSTED DATA" in m.mcp._tool_manager.get_tool(name).description
