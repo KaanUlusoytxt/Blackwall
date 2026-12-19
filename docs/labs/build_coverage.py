@@ -194,6 +194,23 @@ SOLVED: dict[str, str] = {
     "Scanning non-standard data structures": "2026-12-08",
     "Client-side prototype pollution via browser APIs": "2026-12-08",
     "Exfiltrating sensitive data via server-side prototype pollution": "2026-12-08",
+    "Accessing private GraphQL posts": "2026-12-09",
+    "Accidental exposure of private GraphQL fields": "2026-12-09",
+    "Limit overrun race conditions": "2026-12-09",
+    "Bypassing rate limits via race conditions": "2026-12-09",
+    "Partial construction race conditions": "2026-12-09",
+    "Detecting NoSQL injection": "2026-12-09",
+    "Exploiting an API endpoint using documentation": "2026-12-09",
+    "Exploiting server-side parameter pollution in a REST URL": "2026-12-09",
+    "Exploiting LLM APIs with excessive agency": "2026-12-09",
+    "Exploiting path mapping for web cache deception": "2026-12-09",
+    "Exploiting path delimiters for web cache deception": "2026-12-09",
+    "Exploiting exact-match cache rules for web cache deception": "2026-12-09",
+    "SQL injection in an MCP server tool": "2026-12-09",
+    "MCP server authentication fails open": "2026-12-09",
+    "0.CL request smuggling": "2026-12-11",
+    "Exploiting NoSQL operator injection to bypass authentication": "2026-12-11",
+    "DOM XSS in AngularJS expression with angle brackets and double quotes HTML-encoded": "2026-12-11",
 }
 
 
