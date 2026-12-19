@@ -1851,8 +1851,14 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             if (err := _failed(c)):
                 return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp) | extra
             if marker in _text(c):
-                return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
-                             f"payload", rp) | extra
+                if refl:
+                    return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
+                                 f"payload", rp) | extra
+                return _fail(f"marker also found in the control flow {cid} replay {n}: the control identity sees this "
+                             f"data too. Either every logged-in user sees it (then there is no access bug to prove: "
+                             f"it stays a candidate) or the control is an account that is meant to see it (the "
+                             f"owner, an admin, a member of the same team): give a control identity that must not "
+                             f"see it", rp) | extra
             if d["status_code"] // 100 != c["status_code"] // 100:
                 return _fail(f"exploit and control answered {d['status_code']} and {c['status_code']}: a control must "
                              f"be the same kind of answer (a missing object or a login page proves nothing)", rp) | extra
