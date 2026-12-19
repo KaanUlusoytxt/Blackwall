@@ -1354,7 +1354,14 @@ def api_sitemap(host: Optional[str] = None):
             return target.sitemap(conn, host)
         # an agent sees only hosts in its strict scope: an out-of-scope host is answered exactly like a host
         # that has no data (its name and paths appear in no field)
-        out = target.sitemap(conn, host if host and _agent_may_read(host) else None)
+        # a discovered link counts only when it was found in a response the agent may read itself
+        readable: dict = {}
+
+        def source_ok(src: Optional[str]) -> bool:
+            if src not in readable:
+                readable[src] = bool(src) and _agent_may_read(src)
+            return readable[src]
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, source_ok=source_ok)
     finally:
         conn.close()
     return _agent_sitemap(out, host)

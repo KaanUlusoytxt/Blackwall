@@ -20,7 +20,7 @@ import string
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 import httpx
@@ -216,15 +216,31 @@ def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int])
                      " VALUES (?,?,?,?,?,?)", (url, sp.hostname.lower(), path, kind, source_flow, now))
 
 
-def sitemap(conn, host: Optional[str] = None) -> dict:
-    """Hosts with counts; with ``host``, its nodes (requested + discovered)."""
+def _discovered(conn, source_ok: Optional[Callable[[Optional[str]], bool]], host: Optional[str] = None):
+    """Rows of ``discovered`` (of ``host``, else all). With ``source_ok``, only the links whose source flow's
+    host it accepts (None: no source flow known, e.g. the browser crawl, or the flow was deleted)."""
+    where, args = ("WHERE d.host=?", (host,)) if host else ("", ())
+    rows = conn.execute("SELECT d.url, d.host, d.path, d.kind, f.host AS src_host FROM discovered d"
+                        f" LEFT JOIN flows f ON f.id = d.source_flow {where} ORDER BY d.id", args)
+    return [r for r in rows if source_ok is None or source_ok(r["src_host"])]
+
+
+def sitemap(conn, host: Optional[str] = None,
+            source_ok: Optional[Callable[[Optional[str]], bool]] = None) -> dict:
+    """Hosts with counts; with ``host``, its nodes (requested + discovered). ``source_ok`` (an agent caller)
+    keeps only the discovered links found in a response of a host it accepts: a link seen on a page the
+    caller may not read (e.g. a reset link in an out-of-scope webmail) is not shown."""
     init(conn)
     analyze_new(conn)
     hosts: dict[str, dict] = {}
     for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows WHERE source<>'intruder' GROUP BY host"):
         hosts[r["host"]] = {"host": r["host"], "requests": r["n"], "discovered": 0}
-    for r in conn.execute("SELECT host, COUNT(*) AS n FROM discovered GROUP BY host"):
-        hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] = r["n"]
+    if source_ok is None:
+        for r in conn.execute("SELECT host, COUNT(*) AS n FROM discovered GROUP BY host"):
+            hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] = r["n"]
+    else:
+        for r in _discovered(conn, source_ok):
+            hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] += 1
     out: dict[str, Any] = {"hosts": sorted(hosts.values(), key=lambda h: h["host"])}
     if not host:
         return out
@@ -246,7 +262,7 @@ def sitemap(conn, host: Optional[str] = None) -> dict:
             name = kv.split("=", 1)[0]
             if name and name not in n["params"]:
                 n["params"].append(name)
-    for r in conn.execute("SELECT url, path, kind FROM discovered WHERE host=?", (host,)):
+    for r in _discovered(conn, source_ok, host):
         p = (r["path"] or "/").split("?", 1)[0]
         if p not in nodes:
             sp = urlsplit(r["url"])

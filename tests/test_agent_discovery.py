@@ -375,6 +375,20 @@ def test_agent_sitemap_hides_out_of_scope_hosts(lab):
     assert "get_sitemap" in tools
 
 
+def test_agent_sitemap_shows_only_links_found_in_readable_responses(lab):
+    """A link to the in-scope host seen in an OUT-of-scope response (e.g. a reset link in a webmail the human
+    read) is not a site map node for an agent; the same link from an in-scope page is. Human: unchanged."""
+    _flow("127.0.0.1", "/home", b'<a href="/from-in-scope">x</a>')
+    _flow("127.0.0.2", "/inbox", b'<a href="http://127.0.0.1/reset/TOKEN123">reset</a>')
+    nodes = {n["path"] for n in lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"]}
+    assert "/from-in-scope" in nodes and not any("reset" in p for p in nodes), nodes
+    hosts = {h["host"]: h for h in lab.api.get("/api/sitemap").json()["hosts"]}
+    assert hosts["127.0.0.1"]["discovered"] == 1
+    human = lab.human.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
+    assert "/reset/TOKEN123" in {n["path"] for n in human["nodes"]}
+    assert {h["host"]: h for h in lab.human.get("/api/sitemap").json()["hosts"]}["127.0.0.1"]["discovered"] == 2
+
+
 def test_agent_sitemap_without_scope_shows_nothing(lab):
     _flow("127.0.0.1", "/in")
     config.save(dict(config.load(), scope_enabled=False))
