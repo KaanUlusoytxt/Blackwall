@@ -1438,7 +1438,7 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
                     out[n] = d
     if proof["kind"] == "differential":
         t = proof["true_flow_ids"][0]
-        out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM: picked at random when sent)", t)
+        out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: picked at random when sent)", t)
                 for r in _probe_rows(rows, _diff_info(proof, rows), None)]
     return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
