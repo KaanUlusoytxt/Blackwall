@@ -45,6 +45,13 @@ DIALOG_GRACE = 3.0         # JS dialogs are auto-handled during an agent action 
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
+# Bot-check cookies (Cloudflare, DataDome, PerimeterX/HUMAN, Akamai, Imperva/Incapsula, DDoS-Guard): never
+# handed to the agent window. The check the human passed is not carried over to the automated window; if the
+# site challenges the agent window again, the agent stops there. Matched case-insensitively.
+BOT_CHECK_COOKIES = frozenset({"cf_clearance", "__cf_bm", "_cfuvid", "__cflb", "datadome", "_abck", "ak_bmsc",
+                               "bm_sv", "bm_sz", "bm_mi", "reese84"})
+BOT_CHECK_PREFIXES = ("cf_chl_", "_px", "incap_ses_", "visid_incap_", "nlbi_", "__ddg")
+
 # key name -> (key, code, windowsVirtualKeyCode, text)
 _KEYS: dict[str, tuple[str, str, int, str]] = {
     "enter": ("Enter", "Enter", 13, "\r"),
@@ -133,6 +140,32 @@ def check_viewport(w: int, h: int) -> tuple[int, int]:
     if not (100 <= w <= MAX_SIDE and 100 <= h <= MAX_SIDE):
         raise AgentBrowserError(f"Viewport must be between 100 and {MAX_SIDE} px per side.")
     return int(w), int(h)
+
+
+def is_bot_check_cookie(name: str) -> bool:
+    n = name.lower()
+    return n in BOT_CHECK_COOKIES or n.startswith(BOT_CHECK_PREFIXES)
+
+
+def handoff_cookies(cookie_headers: list[str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split the ``Cookie`` request header(s) of a recorded flow into (cookies to hand to the agent window,
+    names of the bot-check cookies left out). The first value of a repeated name wins (the browser sends
+    the most specific path first); a part without a name is dropped."""
+    keep: list[tuple[str, str]] = []
+    skipped: list[str] = []
+    seen: set[str] = set()
+    for header in cookie_headers:
+        for part in header.split(";"):
+            name, eq, value = part.strip().partition("=")
+            name = name.strip()
+            if not eq or not name or name in seen:
+                continue
+            seen.add(name)
+            if is_bot_check_cookie(name):
+                skipped.append(name)
+            else:
+                keep.append((name, value.strip()))
+    return keep, sorted(skipped)
 
 
 def _check_name(name: str) -> str:
@@ -443,6 +476,21 @@ class AgentSession:
         return out
 
     # -- actions -------------------------------------------------------------------
+    def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> None:
+        """Put session cookies into this window's profile for ``origin`` (``scheme://host[:port]``) only:
+        host-only (no domain), path "/", ``secure`` on https, no expiry, not httpOnly. Errors carry no value."""
+        secure = origin.lower().startswith("https:")
+        params = [{"name": n, "value": v, "url": origin.rstrip("/") + "/", "path": "/", "secure": secure}
+                  for n, v in cookies]
+        with self.lock:
+            if not self.b.alive():
+                raise AgentBrowserError(f"Session '{self.name}' browser window was closed; open it again.")
+            try:
+                self.b.call("Storage.setCookies", {"cookies": params})
+            except cdp.CDPError as exc:
+                raise AgentBrowserError(f"Could not set the handed-over cookies ({', '.join(n for n, _ in cookies)}): "
+                                        f"{exc}") from None
+
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
         with self.lock, self._acting():
             sid = self._ensure_page()
@@ -566,8 +614,13 @@ class Manager:
         self._lock = threading.Lock()
 
     def open(self, name: str, url: Optional[str], proxy: str,
-             viewport: Optional[tuple[int, int]] = None) -> dict:
+             viewport: Optional[tuple[int, int]] = None,
+             cookies: Optional[tuple[str, list[tuple[str, str]]]] = None) -> dict:
+        """``cookies``: (origin, [(name, value)]) set in the window before it navigates to ``url``
+        (the session hand-over; the caller checked the origin and dropped the bot-check cookies)."""
         _check_name(name)
+        if cookies and not url:
+            raise AgentBrowserError("Handed-over cookies need a url to open.")
         if not _listening(proxy):
             raise AgentBrowserError(
                 f"The agent proxy listener {proxy} is not up: the agent browser refuses to run without it "
@@ -592,6 +645,8 @@ class Manager:
                 except cdp.CDPError as exc:
                     raise AgentBrowserError(f"Could not start the browser: {exc}")
                 self._sessions[name] = s
+        if cookies:
+            s.set_cookies(*cookies)
         if url:
             return s.nav(url)
         with s.lock:

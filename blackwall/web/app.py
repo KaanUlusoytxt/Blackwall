@@ -309,6 +309,7 @@ class AgentOpenIn(BaseModel):
     url: Optional[str] = None
     width: Optional[int] = None
     height: Optional[int] = None
+    session_from_flow_id: Optional[int] = None
 
 
 class AgentNameIn(BaseModel):
@@ -390,10 +391,53 @@ def api_agent_browser_open(b: AgentOpenIn):
     if not _proxy_listening(port):
         raise HTTPException(409, f"The agent browser runs through Blackwall's own agent proxy listener (AGENT_PROXY_PORT, "
                                  f"default proxy port + 1), but nothing listens on 127.0.0.1:{port}.")
-    if b.url:
-        _agent_url(b.url)    # validates scheme, scope, loopback / own UI
+    if b.session_from_flow_id is not None and not b.url:
+        raise HTTPException(400, "session_from_flow_id needs a url (on the same origin as the flow)")
+    u = _agent_url(b.url) if b.url else None    # validates scheme, scope, loopback / own UI
     vp = (b.width, b.height) if b.width and b.height else None
-    return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
+    if b.session_from_flow_id is None:
+        return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
+    origin, cookies, skipped = _handoff_cookies(b.session_from_flow_id, u)
+    out = _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp, (origin, cookies)))
+    return {**out, "cookies_set": sorted(n for n, _ in cookies), "cookies_skipped_bot_check": skipped}
+
+
+def _origin_of(u: httpx.URL) -> tuple[str, str, Optional[int]]:
+    scheme = (u.scheme or "").lower()
+    return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
+
+
+def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, str]], list[str]]:
+    """Session hand-over for the agent browser: (origin, cookies, skipped bot-check cookie names) from the
+    ``Cookie`` request header of History flow ``flow_id`` (e.g. a login the human did in Open Browser). Same
+    read rule as ``get_flow`` (an agent: out-of-scope flow = absent), same origin as ``u`` only (a session is
+    never sent to another host), and no bot-check cookie (see ``agentbrowser.BOT_CHECK_COOKIES``). Errors
+    name cookies, never their values."""
+    conn = db.connect()
+    try:
+        r = db.get_flow_raw(conn, flow_id)
+    finally:
+        conn.close()
+    fu = httpx.URL(r["url"]) if r is not None else None
+    if fu is None or not _agent_may_read((fu.host or "").lower()):   # out of an agent's scope: as if absent
+        raise HTTPException(404, "Akış bulunamadı")
+    _require_scope(fu.host)
+    if _origin_of(fu) != _origin_of(u):
+        s, h, p = _origin_of(fu)
+        raise HTTPException(400, f"session_from_flow_id={flow_id} is on another origin ({s}://{h}:{p}) than the "
+                                 f"url: a session is never sent to another host")
+    values = [v for k, v in json.loads(r["req_headers"] or "[]") if k.lower() == "cookie"]
+    if not values:
+        raise HTTPException(400, f"session_from_flow_id={flow_id}: the flow has no Cookie header (only cookies can be "
+                                 "put into a browser); if its session is in a header (Authorization / CSRF), use "
+                                 "send_request(session_from_flow_id=...) instead")
+    cookies, skipped = agentbrowser.handoff_cookies(values)
+    if not cookies:
+        raise HTTPException(400, f"session_from_flow_id={flow_id}: the flow carries only bot-check cookies "
+                                 f"({', '.join(skipped)}), which are never handed to the agent browser")
+    s, h, p = _origin_of(u)
+    default = {"http": 80, "https": 443}.get(s)
+    return f"{s}://{h if ':' not in h else f'[{h}]'}{'' if p == default else f':{p}'}", cookies, skipped
 
 
 @app.post("/api/agent-browser/nav")
