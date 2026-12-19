@@ -1191,15 +1191,18 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     sent = marker_sent(marker, a, owner_key, [_session_identity(rows[i]) for i in (fid, cid, oid) if i])
     if sent is not None:
         raise ProofError(f"proof.marker appears in the request of flow {sent}, which was sent to this host "
-                         f"{'by this agent token / run' if owner_key is not None else 'with an identity of this proof'} "
+                         f"{_SENT_BY if owner_key is not None else 'with an identity of this proof'} "
                          f"(raw, URL-decoded, JSON-unescaped or base64): text written to the target by the tester "
                          f"cannot show whose data it is. Pick text of the owner's that was never sent")
 
 
+_SENT_BY = "by this agent token / run (or by a listener that stores no owner: the agent browser, the proxy)"
+
+
 def marker_sent(marker: str, a, owner_key: Optional[str], idents: list) -> Optional[int]:
     """The id of a flow to the host / port of ``a`` whose request carries ``marker`` (``marker_in_request``), among the
-    flows of ownership key ``owner_key`` (an agent: everything that token / run sent), or for a human (None) the flows
-    with one of the session identities ``idents``. None when there is none."""
+    flows of ownership key ``owner_key`` (an agent: everything that token / run sent, and every flow without an owner,
+    such as the agent listener's), or for a human (None) the flows with one of the session identities ``idents``. None when there is none."""
     m = marker.lower()
     b64 = [e.decode().rstrip("=") for e in (base64.b64encode(marker.encode()), base64.urlsafe_b64encode(marker.encode()))]
     conn = db.connect()
@@ -1207,7 +1210,9 @@ def marker_sent(marker: str, a, owner_key: Optional[str], idents: list) -> Optio
         q = "SELECT id, url, req_headers, req_body FROM flows WHERE host=? AND port=?"
         args: list = [str(a["host"]).lower(), int(a["port"])]
         if owner_key is not None:
-            q, args = q + " AND owner=?", args + [owner_key]
+            # with the flows that have no owner: the agent listener (agent browser, a caged agent's curl) stores its
+            # traffic without one, so a write the agent made there counts too (this can only refuse more)
+            q, args = q + " AND (owner=? OR owner IS NULL)", args + [owner_key]
         for r in conn.execute(q, args):
             if owner_key is None and _session_identity(r) not in idents:
                 continue

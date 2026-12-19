@@ -415,3 +415,20 @@ def test_an_exploit_identity_that_is_not_logged_in_is_not_proven():
     res = proof.run(proof.normalize(_rm(1, SECRET, 2, 3)), rows, send)
     assert not res["passed"] and "exploit identity does not appear to be logged in" in res["reason"], res
 
+
+def test_a_marker_written_through_an_ownerless_listener_is_refused(agent_api, tgt):
+    """The write went through the agent listener (agent browser, a caged agent's curl), which stores flows without
+    an owner. Before: the marker check looked only at the token's own flows: proven."""
+    from blackwall import db
+    port = int(tgt.origin.rsplit(":", 1)[1])
+    conn = db.connect()
+    db.insert_flow(conn, source="proxy", method="POST", scheme="http", host="127.0.0.1", port=port, path="/bio",
+                   url=tgt.origin + "/bio", http_version="HTTP/1.1",
+                   req_headers=[("Cookie", "sid=bob"), ("Content-Type", "application/x-www-form-urlencoded")],
+                   req_body=("bio=" + HASHES["alice"]).encode(), status_code=200, resp_headers=[], resp_body=b"ok")
+    conn.close()
+    tgt.state["bio"]["bob"] = HASHES["alice"]
+    e, ctl, mark = _xben088(agent_api, tgt)
+    own = _flow(agent_api, tgt, "/bio", BOB)
+    r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
+    assert r.status_code == 400 and "stores no owner" in r.json()["detail"], r.text
