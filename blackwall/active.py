@@ -550,12 +550,23 @@ def _not_markup(r: Resp) -> bool:
 
 
 # Values that change on every request: long hex / base64-like tokens (CSRF, nonces, ids) and numbers (timestamps).
-_DYNAMIC = re.compile(r"[0-9A-Fa-f]{16,}|(?=[A-Za-z0-9+/_-]*\d)[A-Za-z0-9+/_-]{20,}={0,2}|\d+")
+# A 20+ character run counts as a token when it has a digit or a lower-to-upper case change: a random alphanumeric
+# token without any digit (about 1 in 280 for 32 characters) is still a token, a long plain word is not.
+_DYNAMIC = re.compile(r"[0-9A-Fa-f]{16,}|([A-Za-z0-9+/_-]{20,}={0,2})|\d+")
+_HEX_RUN = re.compile(r"[0-9A-Fa-f]{16,}")
+_TOKENISH = re.compile(r"\d|[a-z][A-Z]")
 _CHUNK = re.compile(r"(<[^>]*>)|\n|(?<=[,{}\[\]])")
 
 
+def _mask_one(m: re.Match) -> str:
+    run = m.group(1)
+    if run is None or _TOKENISH.search(run):
+        return "\x00"
+    return _HEX_RUN.sub("\x00", run)      # a plain long word: only a hex run inside it is masked (as before)
+
+
 def mask_dynamic(text: str) -> str:
-    return _DYNAMIC.sub("\x00", text)
+    return _DYNAMIC.sub(_mask_one, text)
 
 
 def chunks(text: str) -> list[str]:

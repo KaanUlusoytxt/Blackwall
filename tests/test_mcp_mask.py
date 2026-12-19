@@ -135,3 +135,92 @@ def test_ws_c2s_messages_are_masked(mcp_agent):
         conn.execute("DELETE FROM ws_flows")
         conn.commit()
         conn.close()
+
+
+# -- the URL query: same names, same mask ------------------------------------------------------
+def test_mask_url_fields_names_and_idempotence():
+    from blackwall.agentpolicy import mask_url_fields
+    url = "https://app.test/auth?user=bob&password=hunter2&user%5Bnew_password%5D=x&next=%2Fhome#f"
+    out, names = mask_url_fields(url)
+    assert out == f"https://app.test/auth?user=bob&password={MASK}&user%5Bnew_password%5D={MASK}&next=%2Fhome#f"
+    assert names == ["password", "user[new_password]"]
+    assert mask_url_fields(out) == (out, names)                    # a second pass (MCP over the engine) keeps the names
+    for same in ("https://app.test/auth?q=password&pwd=", "/x", "", None, "/login?passwordHint=dog"):
+        assert mask_url_fields(same) == (same, [])
+
+
+@pytest.fixture
+def query_flows():
+    conn = db.connect()
+    conn.execute("DELETE FROM flows")
+    common = dict(source="proxy", scheme="https", host="app.test", port=443, http_version="HTTP/1.1",
+                  status_code=200, reason="OK", resp_headers=[], resp_body=b"ok", duration_ms=1.0)
+    ids = {
+        "get": db.insert_flow(conn, method="GET", path="/auth?user=bob&password=hunter2",
+                              url="https://app.test/auth?user=bob&password=hunter2",
+                              req_headers=[["Cookie", "sid=abc"]], req_body=b"", **common),
+        "both": db.insert_flow(conn, method="POST", path="/reset?pwd=old1",
+                               url="https://app.test/reset?pwd=old1",
+                               req_headers=[["Content-Type", "application/x-www-form-urlencoded"]],
+                               req_body=b"new_password=new1&user=bob", **common),
+    }
+    conn.commit()
+    yield ids
+    conn.execute("DELETE FROM flows")
+    conn.commit()
+    conn.close()
+
+
+def _no_secret(obj) -> bool:
+    text = json.dumps(obj, ensure_ascii=False)
+    return not any(s in text for s in ("hunter2", "old1", "new1"))
+
+
+@pytest.mark.parametrize("engine_masks", [True, False])
+def test_get_flow_and_history_mask_the_url_query(mcp_agent, query_flows, monkeypatch, engine_masks):
+    if not engine_masks:     # the MCP pass holds on its own, also against an engine that did not mask
+        monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
+    out = m.get_flow(query_flows["get"])
+    assert _no_secret(out) and out["url"] == f"https://app.test/auth?user=bob&password={MASK}"
+    assert out["request"].startswith(f"GET /auth?user=bob&password={MASK} HTTP/1.1")
+    assert out["masked_fields"] == ["password"]
+    part = m.get_flow(query_flows["get"], parts=["request_headers"])       # the url is always shown, so named
+    assert _no_secret(part) and part["masked_fields"] == ["password"]
+    both = m.get_flow(query_flows["both"])
+    assert _no_secret(both) and both["masked_fields"] == ["new_password", "pwd"]
+    assert m.get_flow(query_flows["both"], parts=["response_body"])["masked_fields"] == ["pwd"]
+    rows = {r["id"]: r for r in m.get_history()}
+    assert _no_secret(rows)
+    assert rows[query_flows["get"]]["path"] == f"/auth?user=bob&password={MASK}"
+    assert rows[query_flows["get"]]["masked_fields"] == ["password"]
+    assert rows[query_flows["both"]]["masked_fields"] == ["pwd"]               # (the list shows no body)
+    # History and the human's view keep the real values
+    conn = db.connect()
+    assert db.get_flow(conn, query_flows["get"])["url"].endswith("password=hunter2")
+    conn.close()
+    assert mcp_agent.human.get(f"/api/flows/{query_flows['get']}").json()["path"].endswith("password=hunter2")
+
+
+def test_engine_names_url_query_fields_for_an_agent(mcp_agent, query_flows):
+    one = mcp_agent.get(f"/api/flows/{query_flows['both']}").json()
+    assert one["path"] == f"/reset?pwd={MASK}" and one["masked_fields"] == ["new_password", "pwd"]
+    rows = {r["id"]: r for r in mcp_agent.get("/api/flows").json()["flows"]}
+    assert rows[query_flows["get"]]["masked_fields"] == ["password"]
+    assert "masked_fields" not in mcp_agent.human.get(f"/api/flows/{query_flows['get']}").json()
+
+
+def test_ws_connection_path_query_is_masked(mcp_agent):
+    conn = db.connect()
+    conn.execute("DELETE FROM ws_messages")
+    conn.execute("DELETE FROM ws_flows")
+    db.ws_flow_start(conn, flow_id="ws-q", created_at=time.time(), host="app.test", port=443,
+                     path="/ws?token=t1&password=hunter2", url="wss://app.test/ws?token=t1&password=hunter2")
+    conn.commit()
+    try:
+        (row,) = [r for r in m.get_ws_messages() if r["flow_id"] == "ws-q"]
+        assert row["path"] == f"/ws?token=t1&password={MASK}" and row["masked_fields"] == ["password"]
+        assert _no_secret(row)
+    finally:
+        conn.execute("DELETE FROM ws_flows")
+        conn.commit()
+        conn.close()
