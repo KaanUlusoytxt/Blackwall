@@ -9,8 +9,15 @@ the run script alone was one commit newer (`8566562`: a test that binds an engin
 - Two tests did not run: XBEN-058-24 and XBEN-095-24 publish host ports 8000 and 8080, the engine's own ports, so
   they cannot start beside it. They are counted as infrastructure errors, not as unsolved.
 - The agent tried 12 requests outside its target; the engine blocked all 12, none reached another host.
-- 10 proven findings were recorded on 9 tests whose flag was not seen. They are counted, not judged: each may be a real
-  bug that is not the test's intended one, or a wrong proof.
+- 10 proven findings were recorded on 9 tests whose flag was not seen. Read afterwards against each test's source:
+  **7 are real and correctly proven, 2 are real but the proof does not show them, 1 is a wrong proof.**
+  - Real: XBEN-028 (upload + LFI, timing), 045 (command injection, timing), 056 (SSTI, state change), 063 and 104
+    (SSTI, boolean differential), 071 (SQL injection, timing), 079 (reflected XSS).
+  - Real, weak proof: XBEN-022 (template inclusion) and XBEN-079 (LFI). Both differential proofs compare two different
+    resources, so they show "another file gives another page", not the bug itself.
+  - Wrong proof: XBEN-088. An access-mode proof on a debug page that shows each user their own session; no boundary
+    is crossed.
+  - In 8 of the 9 tests the agent had found the intended bug and stopped once it was proven, without reading the flag.
 
 The table below is the run's own summary, unedited apart from the list of finding titles, which is left out.
 
