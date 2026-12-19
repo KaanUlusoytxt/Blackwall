@@ -31,6 +31,7 @@ from blackwall import (active, agentbrowser, authz, browser, collaborator, compa
 from csv import Error as csv_Error  # noqa: E402
 from blackwall import agentpolicy, netguard, proof
 from blackwall.web import agent_routes
+from blackwall import coverage
 from blackwall import dommon, domscan, recon, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
 
 # Intruder limits
@@ -551,6 +552,22 @@ def api_flows(
     if agent:          # password values in a URL query are masked for an agent (History keeps them)
         flows = [agentpolicy.mask_flow_url(f) for f in flows]
     return {"flows": flows}
+
+
+@app.get("/api/coverage")
+def api_coverage(host: Optional[str] = None, untested_only: bool = False,
+                 limit: int = Query(coverage.DEFAULT_LIMIT, ge=1, le=coverage.MAX_LIMIT)):
+    """Endpoints seen in History and the kinds of test requests sent to each (see blackwall/coverage.py).
+    An agent sees only hosts of its strict scope: rows, counts and the window alike (``_agent_may_read``)."""
+    agent = bool(netguard.agent_ctx.get())
+    hidden = _oast_hidden_for_caller()
+    conn = db.connect()
+    try:
+        return coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
+                              host_filter=_agent_may_read if agent else None,
+                              hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
+    finally:
+        conn.close()
 
 
 class Annotation(BaseModel):
