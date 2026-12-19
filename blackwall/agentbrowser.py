@@ -76,31 +76,62 @@ class AgentBrowserError(Exception):
     """A user-facing failure (bad selector, no such session, ...)."""
 
 
-# Resolve the click target in the page: scroll it into view, return its centre in viewport px.
+# Resolve the click target in the page: scroll it into view, return the point to click in viewport px.
+# Where browser_click(selector= / text=) clicks. By text: the innermost visible element carrying the text
+# (shortest text; on a tie the element inside the current best wins, since ancestors come first in document
+# order and a wide wrapper with the same text is not what was meant), then its clickable ancestor if any.
+# The click goes to the middle of the text itself (a Range over it) when that point lands on the element,
+# else to the middle of the element's box: a link at the edge of a wide block is hit, not the block's middle.
 _FIND_JS = r"""
 (function (sel, text) {
+  var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
   function visible(e) {
     var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
   }
-  var el = null;
+  function firstRect(range) {
+    var rs = range.getClientRects();
+    for (var i = 0; i < rs.length; i++) { if (rs[i].width > 0 && rs[i].height > 0) return rs[i]; }
+    return null;
+  }
+  function textBox(e, want) {
+    var w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), n, range = document.createRange();
+    while ((n = w.nextNode())) {
+      var k = n.data.toLowerCase().indexOf(want);
+      if (k >= 0) {
+        range.setStart(n, k); range.setEnd(n, k + want.length);
+        var r = firstRect(range);
+        if (r) return r;
+      }
+    }
+    range.selectNodeContents(e);       // the text spans several nodes: the first line box of the element's text
+    return firstRect(range);
+  }
+  var el = null, hit = null, want = '';
   if (sel) { el = document.querySelector(sel); }
   else {
-    var want = text.trim().toLowerCase(), best = null, bestLen = 1e9;
-    var all = document.querySelectorAll('a,button,input,select,textarea,label,summary,[role=button],[role=link],[onclick],*');
+    want = text.trim().toLowerCase();
+    var best = null, bestLen = 1e9;
+    var all = document.querySelectorAll('*');
     for (var i = 0; i < all.length; i++) {
       var e = all[i];
       if (!visible(e)) continue;
       var t = ((e.innerText || e.value || e.getAttribute('aria-label') || e.title || e.placeholder || '') + '').trim().toLowerCase();
       if (t.indexOf(want) < 0) continue;
-      if (t.length < bestLen) { best = e; bestLen = t.length; }
+      if (t.length < bestLen || (t.length === bestLen && best.contains(e))) { best = e; bestLen = t.length; }
     }
-    el = best;
+    hit = best;
+    el = best && (best.closest(CLICKABLE) || best);
   }
   if (!el) return null;
   el.scrollIntoView({block: 'center', inline: 'center'});
-  var r = el.getBoundingClientRect();
-  return {x: r.left + r.width / 2, y: r.top + r.height / 2, tag: el.tagName.toLowerCase(), visible: visible(el)};
+  var r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, on = 'element';
+  var box = hit && want ? textBox(hit, want) : null;
+  if (box) {
+    var tx = box.left + box.width / 2, ty = box.top + box.height / 2, at = document.elementFromPoint(tx, ty);
+    if (at && (at === el || el.contains(at))) { x = tx; y = ty; on = 'text'; }
+  }
+  return {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
 })(%s, %s)
 """
 
@@ -521,11 +552,12 @@ class AgentSession:
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
         with self.lock, self._acting():
             sid = self._ensure_page()
+            on = None
             if selector or text:
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
                 if not pos:
                     raise AgentBrowserError(f"No element found for {'selector ' + repr(selector) if selector else 'text ' + repr(text)}.")
-                x, y = pos["x"], pos["y"]
+                x, y, on = pos["x"], pos["y"], pos.get("on")
             elif x is None or y is None:
                 raise AgentBrowserError("Give a selector, text, or both x and y.")
             before = {t["targetId"] for t in self._pages()}
@@ -535,7 +567,7 @@ class AgentSession:
                 self.b.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **extra}, sid)
             self._follow_new_tab(before)
             time.sleep(0.15)
-            return {"clicked": {"x": round(x, 1), "y": round(y, 1)}, **self.info()}
+            return {"clicked": {"x": round(x, 1), "y": round(y, 1), **({"on": on} if on else {})}, **self.info()}
 
     def type(self, text: str, selector: Optional[str] = None, clear: bool = False,
              submit: bool = False) -> dict:

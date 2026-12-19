@@ -196,6 +196,33 @@ def test_untested_only_order_limit():
     one = _cov(host=h, limit=1)
     assert [r["path"] for r in one["endpoints"]] == ["/popular"]
     assert one["summary"]["rows_truncated"] is True and one["summary"]["endpoints"] == 3
+    two = _cov(host=h, limit=1, offset=1)
+    assert [r["path"] for r in two["endpoints"]] == ["/rare"] and two["summary"]["rows"] == 3
+    assert two["summary"]["rows_truncated"] is True
+    assert _cov(host=h, limit=1, offset=2)["summary"]["rows_truncated"] is False
+    assert _cov(host=h, offset=9)["endpoints"] == []
+
+
+def test_options_preflights_left_out_and_counted(api):
+    h = _host()
+    _flow(h, "/api/items")
+    _flow(h, "/api/items", method="OPTIONS", status=204)
+    _flow(h, "/api/users/7", method="OPTIONS", status=204)
+    _flow(h, "/api/users/7", method="OPTIONS", source="scanner")
+    out = _cov(host=h)
+    assert [(r["method"], r["path"]) for r in out["endpoints"]] == [("GET", "/api/items")]
+    s = out["summary"]
+    assert s["endpoints"] == 1 and s["untested"] == 1 and s["tested"] == 0 and s["by_kind"]["scan"] == 0
+    assert s["options_excluded"] == 2
+    full = _cov(host=h, include_options=True)
+    assert {(r["method"], r["path"]) for r in full["endpoints"]} == {
+        ("GET", "/api/items"), ("OPTIONS", "/api/items"), ("OPTIONS", "/api/users/{id}")}
+    assert full["summary"]["endpoints"] == 3 and full["summary"]["options_excluded"] == 0
+    assert full["summary"]["by_kind"]["scan"] == 1
+    d = api.get("/api/coverage", params={"host": h}).json()
+    assert d["summary"]["options_excluded"] == 2 and len(d["endpoints"]) == 1
+    d = api.get("/api/coverage", params={"host": h, "include_options": "true"}).json()
+    assert d["summary"]["endpoints"] == 3
 
 
 def test_window_truncated(monkeypatch):
@@ -220,6 +247,7 @@ def test_human_sees_every_host(api):
     hosts = {r["host"] for r in d["endpoints"]}
     assert {a, b} <= hosts
     assert api.get("/api/coverage", params={"limit": 1001}).status_code == 422
+    assert api.get("/api/coverage", params={"offset": -1}).status_code == 422
 
 
 def test_agent_sees_only_strict_scope(agent_api):
@@ -277,14 +305,54 @@ def test_agent_hidden_oast_label_left_out(agent_api, monkeypatch):
 
 
 # -- MCP ----------------------------------------------------------------------------------------------
-def test_mcp_get_coverage_passes_engine_answer(engine):  # noqa: F811
+def test_mcp_get_coverage_compacts_engine_answer(engine):  # noqa: F811
     h = _host()
     _flow(h, "/a")
-    _flow(h, "/b")
+    _flow(h, "/b?q=1", headers=[("Cookie", "s=1")])
     _flow(h, "/b", source="repeater")
-    assert mcp_server.get_coverage(host=h) == engine.get("/api/coverage", params={"host": h}).json()
+    eng = engine.get("/api/coverage", params={"host": h}).json()
+    out = mcp_server.get_coverage(host=h)
+    assert out["summary"] == eng["summary"]
+    assert out["page"] == {"offset": 0, "shown": 2, "remaining": 0} and "next" not in out
+    rows = {r["path"]: r for r in out["endpoints"]}
+    assert rows["/a"] == {"method": "GET", "path": "/a", "seen": 1, "statuses": [200],
+                          "last_flow_id": eng["endpoints"][0]["last_flow_id"]}       # no host, {}, [], False
+    assert rows["/b"]["tested"] == {"manual": 1} and rows["/b"]["params"] == ["q"] and rows["/b"]["auth"] is True
+    assert "host" not in rows["/b"]
     un = mcp_server.get_coverage(host=h, untested_only=True, limit=5000)       # limit is clamped, not refused
     assert [r["path"] for r in un["endpoints"]] == ["/a"]
+    # no host filter: every row names its host
+    assert all(r.get("host") for r in mcp_server.get_coverage(limit=5)["endpoints"])
+
+
+def test_mcp_get_coverage_pages(engine):  # noqa: F811
+    h = _host()
+    for i in range(7):
+        _flow(h, f"/p{i}")
+    _flow(h, "/done", source="scanner")
+    first = mcp_server.get_coverage(host=h)
+    assert first["page"] == {"offset": 0, "shown": 8, "remaining": 0}          # default page holds 50
+    page = mcp_server.get_coverage(host=h, untested_only=True, limit=3)
+    assert page["page"] == {"offset": 0, "shown": 3, "remaining": 4}
+    assert page["summary"]["endpoints"] == 8 and page["summary"]["rows"] == 7  # counts are not paged
+    assert page["next"] == f"4 more row(s): get_coverage(host={h!r}, untested_only=True, limit=3, offset=3)"
+    seen = [r["path"] for r in page["endpoints"]]
+    nxt = mcp_server.get_coverage(host=h, untested_only=True, limit=3, offset=3)
+    last = mcp_server.get_coverage(host=h, untested_only=True, limit=3, offset=6)
+    seen += [r["path"] for r in nxt["endpoints"]] + [r["path"] for r in last["endpoints"]]
+    assert sorted(seen) == [f"/p{i}" for i in range(7)]
+    assert last["page"] == {"offset": 6, "shown": 1, "remaining": 0} and "next" not in last
+    assert last["summary"]["rows_truncated"] is False and nxt["summary"]["rows_truncated"] is True
+
+
+def test_mcp_get_coverage_options(engine):  # noqa: F811
+    h = _host()
+    _flow(h, "/a")
+    _flow(h, "/a", method="OPTIONS")
+    out = mcp_server.get_coverage(host=h)
+    assert [r["method"] for r in out["endpoints"]] == ["GET"] and out["summary"]["options_excluded"] == 1
+    out = mcp_server.get_coverage(host=h, include_options=True)
+    assert {r["method"] for r in out["endpoints"]} == {"GET", "OPTIONS"}
 
 
 # -- performance guard ---------------------------------------------------------------------------------

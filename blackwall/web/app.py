@@ -558,15 +558,17 @@ def api_flows(
 
 @app.get("/api/coverage")
 def api_coverage(host: Optional[str] = None, untested_only: bool = False,
-                 limit: int = Query(coverage.DEFAULT_LIMIT, ge=1, le=coverage.MAX_LIMIT)):
+                 limit: int = Query(coverage.DEFAULT_LIMIT, ge=1, le=coverage.MAX_LIMIT),
+                 include_options: bool = False, offset: int = Query(0, ge=0)):
     """Endpoints seen in History and the kinds of test requests sent to each (see blackwall/coverage.py).
+    OPTIONS endpoints (CORS preflights) only with ``include_options``; ``summary.options_excluded`` counts them.
     An agent sees only hosts of its strict scope: rows, counts and the window alike (``_agent_may_read``)."""
     agent = bool(netguard.agent_ctx.get())
     hidden = _oast_hidden_for_caller()
     conn = db.connect()
     try:
         return coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
-                              host_filter=_agent_may_read if agent else None,
+                              include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
                               hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
     finally:
         conn.close()
@@ -2055,6 +2057,11 @@ async def _run_tool(job: dict, coro) -> None:
             job["state"] = "done"
 
 
+# session values an authz job keeps for its own replays (the low session's Cookie / Authorization / CSRF
+# headers, its body CSRF tokens): an agent reading the job gets their names only
+_JOB_SESSION_FIELDS = ("low_headers", "low_body_csrf")
+
+
 @app.get("/api/tools/job/{job_id}")
 def api_tool_job(job_id: str):
     job = TOOL_JOBS.get(job_id)
@@ -2062,6 +2069,10 @@ def api_tool_job(job_id: str):
         raise HTTPException(404, "İş bulunamadı")
     out = dict(job)
     out["log"] = job["log"][-30:]
+    if netguard.agent_ctx.get():
+        for k in _JOB_SESSION_FIELDS:
+            if k in out:
+                out[k] = list(dict.fromkeys(str(p[0]) for p in out[k] or ()))
     return out
 
 
