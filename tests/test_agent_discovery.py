@@ -262,6 +262,52 @@ def test_agent_crawl_out_of_scope_start_is_refused(lab):
     assert lab.out.hits == 0 and _used(lab.api) == 0
 
 
+@pytest.fixture
+def macro_rule():
+    """A session rule for the crawler / discovery on 127.0.0.1 whose macro step goes to ``host:port``."""
+    from blackwall import session
+    made: list[int] = []
+
+    def make(host: str, port: int) -> None:
+        m = session.normalize_macro({"name": "login", "steps": [{
+            "scheme": "http", "host": host, "port": port,
+            "request_text": f"GET /macro-step HTTP/1.1\r\nHost: {host}\r\n\r\n"}]})
+        conn = db.connect()
+        made.append(db.macro_save(conn, m))
+        conn.close()
+        cfg = config.load()
+        config.save(dict(cfg, session={**cfg["session"], "rules": [
+            {"name": "r", "tools": ["crawler", "discovery"], "hosts": ["127.0.0.1"], "macro_id": made[-1],
+             "when": "always"}]}))
+    yield make
+    conn = db.connect()
+    for mid in made:
+        db.macro_delete(conn, mid)
+    conn.close()
+
+
+def test_agent_job_macro_steps_use_the_strict_scope(lab, macro_rule, monkeypatch):
+    """A session-rule macro run for an agent's crawl judges its steps by the STRICT scope. With an upstream
+    proxy the connect-time check does not see the target (simulated: netguard exempts every endpoint), so
+    when the human turns the scope off mid-crawl, the macro's out-of-scope step must still not be sent."""
+    macro_rule("127.0.0.2", lab.out.port)
+    monkeypatch.setattr(netguard, "_exempt", lambda host, port: True)
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=600, concurrency=1)
+    assert r.status_code == 200, r.text
+    end = time.time() + 5
+    while lab.inn.hits < 1 and time.time() < end:
+        time.sleep(0.01)
+    config.save(dict(config.load(), scope_enabled=False))
+    _wait(lab.human, r.json()["job_id"], timeout=30)
+    assert lab.out.hits == 0, _paths(lab.out)
+    # a human's macro: unchanged (scope off = everything in scope for a human)
+    from blackwall import session
+    conn = db.connect()
+    macro = db.macro_get(conn, db.macro_list(conn)[-1]["id"])
+    conn.close()
+    assert session.run_macro(macro)["steps"][0]["status"] is not None and lab.out.hits == 1
+
+
 # -- content discovery ---------------------------------------------------------------------------
 def _discover(api, base, **kw):
     return api.post("/api/target/discover", json={"base_url": base, "robots": False, **kw})

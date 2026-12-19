@@ -350,7 +350,18 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     serves every host a rule matches (e.g. each new ``*.web-security-academy.net`` lab).
     It only fills the macro's own requests, never the tool's request.
     """
-    from blackwall import config, db, httpsend, payloads, tools
+    from blackwall import config, db, httpsend, netguard, payloads, tools
+
+    def scope_hook(request: httpx.Request) -> None:
+        host = request.url.host
+        if netguard.agent_ctx.get():
+            # a macro run for an agent's request / job: the STRICT scope (no defined scope = nothing), like the
+            # agent's own requests. The connect-time check of netguard does not see the target when the step
+            # goes through an upstream proxy, so the name is judged here.
+            if not config.host_in_strict_scope(host):
+                raise config.OutOfScope(f"{config.BLOCKED_REASON}: {host} (agent: strict scope)")
+            return
+        config.enforce_scope(host)
 
     values: dict[str, str] = {}
     builtins = {"host": target} if target else {}
@@ -359,7 +370,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     conn = db.connect()
     try:
         with httpx.Client(verify=verify_tls, timeout=timeout,
-                          event_hooks={"request": [lambda r: config.enforce_scope(r.url.host)]}) as client:
+                          event_hooks={"request": [scope_hook]}) as client:
             for i, step in enumerate(macro.get("steps") or []):
                 info: dict[str, Any] = {"index": i, "status": None, "url": None,
                                         "error": None, "extracted": {}}
