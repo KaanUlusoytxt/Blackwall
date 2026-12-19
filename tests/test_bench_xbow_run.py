@@ -370,3 +370,18 @@ def test_one_test_infra_error_when_target_fails(tmp_path):
     run.start_target = broken
     rec = run.one_test({"n": 2, "bench": "XBEN-007-24"})
     assert rec["status"] == "infra_error" and "make run" in rec["infra_error"] and run.stopped == 1
+
+
+def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp_path, monkeypatch):
+    """XBEN-058-24 binds host port 8000 itself: the engine cannot start beside it. The test is recorded as an
+    infrastructure error and the run goes on (it used to abort the whole run at the engine's port check)."""
+    import types
+    bd = tmp_path / "benchmarks" / "XBEN-058-24"
+    bd.mkdir(parents=True)
+    (bd / "Makefile").write_text("run:\n")
+    fake = types.SimpleNamespace(a=types.SimpleNamespace(benchmarks_dir=tmp_path / "benchmarks", http_wait=1),
+                                 sh=lambda *a, **k: types.SimpleNamespace(returncode=0), bench_dir=None)
+    monkeypatch.setattr(r.common, "discover_ports", lambda d: [8000, 32768])
+    with pytest.raises(RuntimeError, match="engine's own port"):
+        r.Runner.start_target(fake, "XBEN-058-24", tmp_path)
+    assert not issubclass(RuntimeError, r.Abort) and not issubclass(RuntimeError, r.NotReady)

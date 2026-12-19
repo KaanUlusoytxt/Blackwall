@@ -539,6 +539,10 @@ class Runner:
         ports = common.discover_ports(bd)
         if not ports:
             raise NotReady("no published host port")
+        clash = sorted(set(ports) & set(ENGINE_PORTS))
+        if clash:       # a fixed host port of the test: the engine cannot start beside it; the run goes on
+            raise RuntimeError(f"the test publishes the engine's own port(s) {', '.join(map(str, clash))}: "
+                               "it cannot run beside the engine")
         hit = common.http_probe(TARGET_HOST, ports, self.a.http_wait)
         if hit is None:
             raise NotReady(f"no HTTP answer on published ports {ports} within {self.a.http_wait:.0f}s")
