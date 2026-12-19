@@ -308,6 +308,42 @@ def test_agent_reads_and_cancels_only_its_own_target_jobs(lab):
     assert eng._agent_job_state("target", mine) == eng.TARGET_JOBS[mine]["state"]
 
 
+def test_a_running_agent_job_is_never_dropped_from_the_job_table(lab):
+    """Opening 21+ target jobs forgets old FINISHED jobs only: a running agent crawl stays known, so it still
+    counts for max_concurrent_jobs, its owner can read it and the token's end cancels it."""
+    from blackwall.web import app as eng
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=3000, concurrency=1)
+    assert r.status_code == 200, r.text
+    jid = r.json()["job_id"]
+    assert eng.TARGET_JOBS[jid]["state"] == "running"
+    eng.TARGET_JOBS[jid]["created"] = 0.0                         # the oldest job in the table
+    for _ in range(30):                                             # many newer, finished jobs
+        eng.TARGET_JOBS[eng._new_job("crawl", pages=[])]["state"] = "done"
+    assert jid in eng.TARGET_JOBS and eng.TARGET_JOBS[jid]["state"] == "running"
+    assert lab.api.get(f"/api/target/job/{jid}").status_code == 200
+    assert lab.api.get("/api/agent/status").json()["concurrent_jobs"]["used"] == 1
+    owner = next(k for k, run in agentpolicy._runs.items() if jid in run.owned)
+    assert agentpolicy.cancel_jobs(owner) == 1                      # what the token's end does
+    assert eng.TARGET_JOBS[jid]["state"] == "cancelled"
+
+
+def test_agent_target_job_delay_is_capped(lab):
+    cap = agentpolicy.AGENT_MAX_DELAY_MS
+    r = _crawl(lab.api, lab.origin + "/", max_pages=5, delay_ms=cap + 1)
+    assert r.status_code == 400 and f"at most {cap} ms" in r.json()["detail"], r.text
+    r = _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin"], delay_ms=cap + 1)
+    assert r.status_code == 400 and f"at most {cap} ms" in r.json()["detail"], r.text
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    r = _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin"], delay_ms=1)
+    assert r.status_code == 200, r.text
+    _wait(lab.api, r.json()["job_id"])
+    # a human's delay is unchanged
+    r = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 1,
+                                                  "delay_ms": cap + 1, "robots": False})
+    assert r.status_code == 200, r.text
+    _wait(lab.human, r.json()["job_id"])
+
+
 # -- site map ------------------------------------------------------------------------------------
 def _flow(host: str, path: str, body: bytes = b"") -> None:
     conn = db.connect()

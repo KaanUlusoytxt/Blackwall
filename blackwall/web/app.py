@@ -1435,8 +1435,11 @@ def _target_url(url: str) -> httpx.URL:
 def _new_job(kind: str, **fields) -> str:
     job_id = uuid.uuid4().hex[:12]
     if len(TARGET_JOBS) > 20:
-        for jid, _ in sorted(TARGET_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
-            TARGET_JOBS.pop(jid, None)
+        # only finished jobs are forgotten: a running job dropped from the table would keep sending while no
+        # one could see, count (agent max_concurrent_jobs) or cancel it (token end)
+        for jid, j in sorted(TARGET_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
+            if j["state"] != "running":
+                TARGET_JOBS.pop(jid, None)
     TARGET_JOBS[job_id] = {"kind": kind, "created": time.time(), "state": "running", "done": 0,
                            "_next": 0.0, "_busy": 0, **fields}
     return job_id
