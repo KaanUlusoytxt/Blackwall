@@ -849,6 +849,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     elif tool in ("browser_open", "browser_nav"):
         cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
         summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
+        if b.get("session_from_flow_id") is not None:     # the flow id only, never its cookies
+            summ["session_from_flow_id"] = b["session_from_flow_id"]
     elif tool.startswith("browser_"):
         summ = {"session": b.get("name")}
         if tool == "browser_eval":

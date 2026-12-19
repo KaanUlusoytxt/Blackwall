@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- Added: session hand-over to the agent browser. MCP `browser_open(url, session_from_flow_id=<id>)` (engine: `/api/agent-browser/open`) puts the `Cookie` header of a History flow into the agent window before it opens `url`: for a login behind a bot check that refuses the automated window, the user logs in themself in the normal Open Browser window and the agent continues from a flow made after it. Same origin as `url` only; an agent can use only flows in its scope (an out-of-scope flow looks absent). Bot-check cookies (`cf_clearance`, `__cf_bm`, `datadome`, `_px*`, `_abck`, ...) are never handed over, so the check the human passed is not carried to the automated window. The result lists `cookies_set` and `cookies_skipped_bot_check` by name; values are never returned or logged.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.
