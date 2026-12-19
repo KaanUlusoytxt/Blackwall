@@ -42,6 +42,7 @@ Short notes per release; the full text of each is on the
 - Fixed: Comparer — "words" mode on large texts ran for minutes (118 KB with 1 % changed: 84 s) and "bytes" mode near its limit too. Texts over 15,000 characters (words) or 10,000 (bytes) are now compared line by line and the result says so (the limits were 400,000 and 60,000); the Compare button is disabled while a comparison runs.
 - Fixed: `POST /api/agent/policy` with a `budget` or `approval` that is not an object (e.g. `{"budget": "x"}`) answered 500; it is now a 400 and nothing is saved.
 - Fixed: UI — WebSocket messages could be listed twice when two polls overlapped, and an answer for a connection no longer selected could land in the list. Messages already shown are skipped and a late answer for another connection (or from before the list was cleared) is dropped.
+- Fixed: English UI — about fifteen engine error messages still came back in Turkish (empty scope text, unknown check, active / DOM scan needs a scope, no URL to scan, `check_url`, `repeat`, `stop_on`, invalid regex, invalid header name, ...). They are translated now, and a test checks that every Turkish error the routes raise has an English text.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.

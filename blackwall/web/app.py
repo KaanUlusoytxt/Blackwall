@@ -240,6 +240,16 @@ _ERR_EN = {
     "priv_from_flow_id: akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı":
         "priv_from_flow_id: no session header (Cookie/Authorization/CSRF) found in the flow",
     "swap_with_privileged için replace gerekli": "swap_with_privileged requires replace",
+    "Scope metni boş": "The scope text is empty",
+    "İçe alınacak web varlığı yok": "No web assets to import",
+    "Aktif tarama kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.":
+        "Active scanning needs a scope: turn the scope on in the Scope tab and add at least one host.",
+    "DOM taraması kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.":
+        "DOM scanning needs a scope: turn the scope on in the Scope tab and add at least one host.",
+    "Taranacak URL yok": "No URL to scan",
+    "check_url http(s) olmalı": "check_url must be an http(s) URL",
+    "check_url için check_regex gerekli": "check_url requires check_regex",
+    "stop_on response1 | response2 | any | last olmalı": "stop_on must be response1 | response2 | any | last",
 }
 # Messages with a dynamic tail: Turkish prefix -> English prefix (tail kept as-is).
 _ERR_EN_PREFIX = {
@@ -256,11 +266,17 @@ _ERR_EN_PREFIX = {
     "JWK→PEM dönüşümü başarısız: ": "JWK→PEM conversion failed: ",
     "Modülüs türetme başarısız: ": "Modulus recovery failed: ",
     "Geçersiz CSRF deseni: ": "Invalid CSRF pattern: ",
+    "geçersiz regex: ": "invalid regex: ",
+    "Geçersiz ya da yasak header adı: ": "Invalid or forbidden header name: ",
+    "Bilinmeyen kontrol: ": "Unknown check: ",
+    "Scope okunamadı: ": "Could not read the scope: ",
+    "http(s) URL olmalı: ": "Must be an http(s) URL: ",
 }
 _ERR_RE = (
     (re.compile(r"^Toplam istek sayısı (\d+), üst sınır (\d+)\. "
                 r"Payload listelerini küçültün\.$"),
      r"Total requests \1, limit \2. Reduce your payload lists."),
+    (re.compile(r"^repeat en çok (\d+) olabilir$"), r"repeat can be at most \1"),
 )
 
 
