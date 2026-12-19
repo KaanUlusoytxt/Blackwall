@@ -109,23 +109,32 @@ PROOF
 A finding is only a candidate until Blackwall's engine reproduces its proof by replaying flows you sent
 with the request tools; only proven findings count. Record it with record_finding(title, vuln_class, url,
 flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
-- replay_marker: {flow_id, control_flow_id, marker}. The exploit request and the same request sent with
-  another identity (control); marker = text only the exploit's response body holds (6-300 chars, in no
-  request). XSS: add "reflection": true, the marker is the payload in the request, the control is the
-  same request with that one parameter value changed.
+- replay_marker: {flow_id, control_flow_id, owner_flow_id, marker}. Access: identity A's exploit request,
+  the same request sent with a third identity (control), and owner_flow_id: the data owner B's OWN view
+  of the data with B's session (B's order list / profile / default page, not the exploit URL), whose
+  answer holds the marker; marker = text of B's data that only the exploit's and the owner's response
+  bodies hold (6-300 chars, in no request). The engine also sends the owner's request with A's session:
+  the marker must be absent there (data A sees on its own view is A's own, not an access bug). Anonymous
+  access: flow_id without a session, no control needed. XSS: add "reflection": true, the marker is the
+  payload in the request, the control is the same request with that one parameter value changed.
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
 - timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
   parameter value changed: delay d (1-8 s), twice d, none.
-- differential: {original_flow_id, true_flow_ids: [2], false_flow_ids: [2]}. Boolean-based injection: the
-  original, two true and two false variants, one parameter value changed, same status throughout.
+- differential: {original_flow_id, true_flow_ids: [2], false_flow_ids: [2]}. Boolean-based injection only:
+  the original, two true and two false variants, one parameter value changed, same status throughout.
+  The values are one payload that differs only in a literal comparison the engine evaluates: true in
+  the trues, false in the falses (a' AND 1=1-- / a' AND 2=2-- / a' AND 1=2-- / a' AND 2=3--; 'a'='a' /
+  'a'='b'; 7*7==49 / 7*7==50). Other files, ids or empty values are no condition: a bug that reveals
+  content (LFI, path traversal) is proven with replay_marker and a marker from that content.
 - state_change: {action_flow_id, control_action_flow_id, check_flow_id, marker, reset_flow_id?}. The
   exploit action, the same action differing in exactly ONE parameter (control), and a separate GET
   (same identity) whose page shows a marker that is a consequence of the change and appears in no
   request.
 Rules the engine enforces:
 - An access proof (replay_marker) needs a SECOND LOGGED-IN identity as the control, not a logged-out
-  request (that gets a login redirect or 401, which the engine refuses). If the app allows registration
-  or documents test credentials, create or use them.
+  request (that gets a login redirect or 401, which the engine refuses), and the data owner's own
+  logged-in view as owner_flow_id. If the app allows registration or documents test credentials, create
+  or use them.
 - state_change: prove it on an object of YOUR OWN second test account, never on a real user's data
   (every verification re-sends the exploit). The read must answer 2xx before AND after the change.
 - The engine verifies each proof up to 3 times per finding.

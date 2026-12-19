@@ -443,8 +443,9 @@ differential rounds, two reads after the exploit action); and a **witness**, a r
 control, first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id`, a fresh GET of the same user on the same origin, whose Cookie / Authorization / CSRF headers
-replace the finding's session and which is replayed once as the witness (names are returned, never values; the control's session is
-refused). Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
+replace the finding's session and which is replayed once as the witness (names are returned, never values; the session of the control
+or of the data owner is refused). An access proof whose exploit carries no session uses its control, or without one the owner's own
+view, as the witness. Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
 proven; retests that sent requests are appended to its history (`list_findings` shows the newest as `last_retest`). `fixed` means only
 that this proof no longer passes, not that the vulnerability class is closed.
 
@@ -452,10 +453,10 @@ Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/pl
 
 | Kind | Proves |
 |---|---|
-| `replay_marker` | A marker string is in the response of the exploit request but not in a control request that differs only in identity (access control / IDOR); with `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
+| `replay_marker` | Access control / IDOR: identity A sees identity B's data. The marker is in the response of A's exploit request, not in a control request that differs only in identity, and in B's own view of its data (`owner_flow_id`, B's session) but not in that same view asked with A's session (there A sees its own data). A page that shows every caller their own data is therefore refused; an exploit without any session (anonymous access) needs no control. With `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
 | `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them. |
-| `differential` | Two "true" and two "false" variants of one parameter give stable, distinguishable answers (boolean-based injection). |
+| `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters). Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused; content a value fetches (LFI, path traversal) is proven with `replay_marker`. |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action. |
 
 Limits:
@@ -465,8 +466,10 @@ Limits:
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
 - A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
   candidate with `proof_result.state: "verifying"` until it finishes.
-- A proof shows that this input or identity gets the result and the control does not. Whether the data is someone else's, or the behaviour is a
-  vulnerability, is for a human to judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
+- A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
+  data is shown to another identity as its own and not to the exploit identity on its own view; it still cannot tell users apart (two accounts
+  of one person look like two identities) or tell whether the data is private, and whether the behaviour is a vulnerability is for a human to
+  judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
 
 ## Evidence
 

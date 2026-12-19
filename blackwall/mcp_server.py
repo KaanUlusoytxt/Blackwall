@@ -1733,15 +1733,27 @@ def record_finding(
         confidence: "low", "medium" or "high".
         proof: object ``{"kind": ..., ...}``; pick the kind that fits the bug:
           - ``replay_marker`` (access control / IDOR / data exposure; XSS): ``{"kind": "replay_marker",
-            "flow_id": N, "control_flow_id": M, "marker": "<text>"}`` (marker: plain text, 6-300
-            characters, no regex). Access mode (default): ``control_flow_id`` is the SAME request
-            (method, URL, body byte-identical) sent with another identity (other Cookie /
-            Authorization, or none) that gets the same kind of answer (same status class: a missing
-            id or a login page is no control). Each is re-sent twice, alternating; the marker must be
-            in the response BODY of both exploit replays, in neither control body, and in neither
-            request (raw, URL-decoded, JSON-unescaped, base64). The result shows the mode and what
-            differs; it proves "this identity sees X, that one does not": whose data it is, a human
-            judges. XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
+            "flow_id": N, "control_flow_id": M, "owner_flow_id": W, "marker": "<text>"}`` (marker:
+            plain text, 6-300 characters, no regex). Access mode (default) proves "identity A sees
+            data that belongs to identity B", so it needs three requests you sent yourself:
+            ``flow_id``: A's exploit request (e.g. GET /order/2 with A's cookie). ``control_flow_id``:
+            the SAME request (method, URL, body byte-identical) sent with a third identity (other
+            Cookie / Authorization) that gets the same kind of answer (same status class: a missing
+            id or a login page is no control) without the marker; required when ``flow_id`` carries a
+            session, optional when it carries none (anonymous access). ``owner_flow_id``: B's OWN
+            view of the data, sent with B's session (another account than A): a page where B sees
+            its own data by its session (its order list, profile, default page; NOT the exploit URL
+            again), whose answer holds the marker. The engine replays, twice: the exploit (marker
+            present), the control (marker absent), the owner's view as B (marker present) and the
+            SAME owner request with A's session put in place of B's (marker must be ABSENT: there A
+            sees A's own data; for a logged-in A it must also be the same kind of answer). So a page
+            that shows every caller their own data (a debug page printing the caller's session, a
+            profile) is refused: "this data appears to belong to the identity that requests it".
+            Anonymous access: ``flow_id`` without any session, ``owner_flow_id`` with B's session;
+            the owner request without a session must not show the marker. The marker must be in the
+            response BODY, never in a request (raw, URL-decoded, JSON-unescaped, base64), and in the
+            stored answer of the owner flow. Whether the marker is private data, a human judges.
+            XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
             come back verbatim, unencoded, in a text/html response and not in the control.
@@ -1758,11 +1770,21 @@ def record_finding(
             (``SLEEP(6)``), ``baseline_flow_id`` for none. Replayed in rounds, 3 times: payload must
             be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d. Timeouts and
             errors never count.
-          - ``differential`` (boolean-based injection): ``{"kind": "differential",
+          - ``differential`` (boolean-based injection ONLY): ``{"kind": "differential",
             "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
             are the same request (same path, headers, other parameters); only ONE parameter value
             differs, with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
-            ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). Each is re-sent twice and must be stable; all
+            ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). The values must be ONE payload whose only change
+            is a comparison of two literals that the engine evaluates itself: evidently true in the
+            trues (``1=1``, ``'a'='a``, ``7*7==49``, ``5>3``; LDAP ``(&)``, XPath ``true()``) and
+            evidently false in the falses (``1=2``, ``'a'='b``, ``7*7==50``; LDAP ``(|)``, XPath
+            ``false()``). Each true needs a false twin that is the same text with that comparison
+            flipped, and no two of the four values may differ in more than 24 characters (after their
+            common start and end). Refused: two file names or pages, an existing vs a missing id, an
+            empty vs a filled value, a flag (true / false), a padded payload, ``'a'='A'`` or
+            ``1='1'`` (interpreter-dependent). A value that fetches other CONTENT (another file:
+            LFI, path traversal, template include) is no condition: prove it with ``replay_marker``
+            and a marker from that content. Each is re-sent twice and must be stable; all
             answers must have the same status (a status difference is never proof), both trues must
             match the original (length within 2 %), both falses must match each other and differ from
             the original (length over 5 %, or different content on a page that does not just echo
@@ -1852,7 +1874,9 @@ def verify_finding(id: int) -> dict:
     background: its result will appear in ``list_findings``; keep testing instead of calling this again
     ("verification busy" means a verification of yours is still running, not that it is stuck). The
     proof is the one stored with the finding; to change it, record the finding again with the
-    corrected ``proof``.
+    corrected ``proof``. Every verification applies today's rules: a finding proven under older ones
+    (an access-mode replay_marker without ``owner_flow_id``, a differential whose values do not flip a
+    literal comparison) becomes a candidate with the reason; record it again with the proof asked for.
     """
     _check_blackwall_running()
     with _client() as c:
@@ -1883,7 +1907,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the
         baseline (timing), the original (differential), the first read or the control action
         (state_change), the control (reflection XSS; an access proof whose exploit carries no
-        session), the request itself (oast without a session). An access-mode replay_marker or an
+        session; without a control: the owner flow), the request itself (oast without a session). An access-mode replay_marker or an
         oast whose request carries a session has no such request: there ``fixed`` needs
         ``session_from_flow_id`` (a GET without a body, replayed once as the witness, +1 request).
         ``fixed`` means only that THIS proof no longer passes. It does NOT mean the vulnerability
@@ -1903,9 +1927,9 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     ``session_from_flow_id``: a History flow on the SAME origin (scheme + host + port), made with
     ``send_request`` after logging in again as the SAME user that showed the bug. Its Cookie,
     Authorization and CSRF/XSRF headers replace all session headers of every proof request made by
-    the finding's identity (the control of an access proof keeps its own identity). Refused (400):
-    a flow without Cookie/Authorization, a finding whose own request has no session, the control
-    identity's session, or a flow that lacks a Cookie/Authorization the finding's requests carry
+    the finding's identity (the control and the owner flow of an access proof keep their own
+    identity). Refused (400): a flow without Cookie/Authorization, a finding whose own request has
+    no session, the session of the control or the owner identity, or a flow that lacks a Cookie/Authorization the finding's requests carry
     (no mix of old and new). The engine cannot tell users apart: a ``fixed`` with a borrowed
     session says it rests on that flow being the same user. Header names are returned in
     ``session_headers``, never their values. Even with a fresh session a 401/403 stays
