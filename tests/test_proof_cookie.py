@@ -324,3 +324,25 @@ def test_a_retest_whose_payload_is_gone_is_never_fixed(agent_api, tgt):
     assert res["verdict"] == "inconclusive" and "no longer carry its payload" in res["reason"], res
     assert res["requests_sent"] == 0
 
+
+# -- the approval text of the engine's own probes: Content-Length of the body really sent ------------------------
+def test_the_probe_lines_of_the_approval_text_show_the_probe_body_length(agent_api, tgt):
+    ids = []
+    for v in ("1", "1 AND 1=1", "1 AND 2=2", "1 AND 1=2", "1 AND 2=3"):
+        body = "q=" + v.replace(" ", "+") + "&x=1"
+        r = agent_api.post("/api/repeater/send", json={
+            "method": "POST", "url": tgt.origin + "/form", "body_text": body,
+            "headers": [["Content-Type", "application/x-www-form-urlencoded"], ["Content-Length", str(len(body))],
+                        ["Cookie", "session=s1"]]})
+        assert r.status_code == 200, r.text
+        ids.append(r.json()["id"])
+    p = proof.normalize(_diff(*ids))
+    rows = proof.load_flows(ids)
+    a, b = proof.plan(p, rows), proof.plan(p, rows)
+    assert a["facts"] == b["facts"]                         # the approval fingerprint does not depend on the run
+    built = [f for f in a["facts"] if "engine probe" in f["line"]]
+    assert len(built) == 4
+    for f in built:
+        cl = [x for x in f["framing"] if x.lower().startswith("content-length")]
+        assert cl == [f"Content-Length: {f['body']}"], (f["framing"], f["body"])
+    assert any(f["body"] != rows[ids[1]]["req_body"].__len__() for f in built)   # the probe's body is another size

@@ -1264,6 +1264,7 @@ def _probe_rows(rows: dict, info: dict, rng) -> list[dict]:
             raise ProofError(why)
         row["id"] = -abs(int(rows[t]["id"])) if "id" in row else -t
         row["_label"] = label
+        _fit_length(row)
         if rng is not None:                 # the value the target gets reads as intended, and nothing else changed
             st, tt = _b_shape(_plain_value(rows[t], pname))
             sp, tp = _b_shape(_plain_value(row, pname))
@@ -1271,6 +1272,16 @@ def _probe_rows(rows: dict, info: dict, rng) -> list[dict]:
                 raise ProofError(f"the engine's own probe of {pname.split(':', 1)[-1]} did not read as intended")
         out.append(row)
     return out
+
+
+def _fit_length(row: dict) -> None:
+    """A request the engine built with another body: its Content-Length header (if it has one) says the size of
+    THAT body, so the approval line and the request agree (the probe's literals have the width of its placeholders,
+    so the approval text stays the same for every run)."""
+    hs = _headers_of(row)
+    if any(k.lower() == "content-length" for k, _ in hs):
+        n = str(len(row.get("req_body") or b""))
+        row["req_headers"] = json.dumps([[k, n if k.lower() == "content-length" else v] for k, v in hs])
 
 
 def _diff_info(proof: dict, rows: dict) -> dict:
