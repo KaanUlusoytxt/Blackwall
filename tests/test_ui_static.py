@@ -102,3 +102,16 @@ def test_retest_session_field_is_translated():
     js = (STATIC / "i18n.js").read_text(encoding="utf-8")
     for k in ("ag.rtSessPh", "ag.rtSessTitle", "ag.rtNotRecorded"):
         assert js.count(f'"{k}":') == 2, k
+
+
+def test_agent_findings_proof_is_shortened_and_the_table_wraps():
+    # In a ~500 px panel the proof column stacked a long reason one word per line and the
+    # retest column was cut off on the right.
+    app = _app()
+    body = _fn(app, "async function agLoadFindings() {", "\nasync function agLoad() {")
+    assert "proofText.slice(0, 77)" in body and "pc.title = proofText" in body and "pc.onclick" in body
+    assert 'marginRight = "6px"' not in body
+    assert 'class="ss-table ag-find-table"' in _html()
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert ".ag-find-table th { white-space: normal; }" in css
+    assert ".ag-find-table td.ag-proof {" in css

@@ -3983,13 +3983,22 @@ async function agLoadFindings() {
     const tr = document.createElement("tr");
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
-    agCell(tr, f.host); agCell(tr, f.run_label || f.token_id);
+    agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id, "ag-host");
     const pr = f.proof_result || {};
-    agCell(tr, `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`, "ag-what");
+    // the proof's reason can be several hundred characters: shortened in the row (full text in the
+    // tooltip, a click opens / closes it) so a narrow panel does not stack it one word per line
+    const proofText = `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`;
+    const proofShort = proofText.length > 80 ? proofText.slice(0, 77) + "…" : proofText;
+    const pc = agCell(tr, proofShort, "ag-proof");
+    pc.title = proofText;
+    if (proofShort !== proofText) {
+      pc.classList.add("ag-toggle");
+      pc.onclick = () => { pc.textContent = pc.textContent === proofText ? proofShort : proofText; };
+    }
     const rp = document.createElement("td");
     for (const id of pr.replay_flow_ids || []) {
       const a = document.createElement("a");
-      a.href = "#"; a.textContent = "#" + id; a.style.marginRight = "6px";
+      a.href = "#"; a.textContent = "#" + id;
       a.onclick = (e) => { e.preventDefault(); document.querySelector('.tab[data-pane="req"]')?.click(); selectFlow(id); };
       rp.appendChild(a);
     }
