@@ -492,16 +492,20 @@ def test_agent_sitemap_hides_out_of_scope_hosts(lab):
 
 def test_agent_sitemap_shows_only_links_found_in_readable_responses(lab):
     """A link to the in-scope host seen in an OUT-of-scope response (e.g. a reset link in a webmail the human
-    read) is not a site map node for an agent; the same link from an in-scope page is. Human: unchanged."""
+    read) is not a site map node for an agent; the same link from an in-scope page is. Human: unchanged.
+    Counts are taken relative to the links already recorded (earlier test files leave links to 127.0.0.1 in
+    the shared database, e.g. the real-browser containment test's /frame link on an out-of-scope page)."""
+    def discovered(client) -> int:
+        return {h["host"]: h for h in client.get("/api/sitemap").json()["hosts"]}.get("127.0.0.1", {}).get("discovered", 0)
+    agent_before, human_before = discovered(lab.api), discovered(lab.human)
     _flow("127.0.0.1", "/home", b'<a href="/from-in-scope">x</a>')
     _flow("127.0.0.2", "/inbox", b'<a href="http://127.0.0.1/reset/TOKEN123">reset</a>')
     nodes = {n["path"] for n in lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"]}
     assert "/from-in-scope" in nodes and not any("reset" in p for p in nodes), nodes
-    hosts = {h["host"]: h for h in lab.api.get("/api/sitemap").json()["hosts"]}
-    assert hosts["127.0.0.1"]["discovered"] == 1
+    assert discovered(lab.api) == agent_before + 1
     human = lab.human.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
     assert "/reset/TOKEN123" in {n["path"] for n in human["nodes"]}
-    assert {h["host"]: h for h in lab.human.get("/api/sitemap").json()["hosts"]}["127.0.0.1"]["discovered"] == 2
+    assert discovered(lab.human) == human_before + 2
 
 
 def test_agent_sitemap_without_scope_shows_nothing(lab):
