@@ -1467,12 +1467,18 @@ def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = No
 # with the status class its stored flow got (no error, no 5xx, no new 401 / 403, no redirect where there was a page, a
 # redirect to the same place where there was one, no truncated answer); (2) the evidence the proof stands on cleanly
 # gone, confirmed by a second observation (``_confirm``); (3) a WITNESS: a replay of a flow the fix does not touch that
-# answers as it did when it was stored (same status, body length within 5 %, same Location), so the session is alive
-# and no login / WAF / rate-limit page stands in for the target (``_witness_problem``). No witness, no "fixed".
+# answers as it did when it was stored (same status, body length within 5 %, same Location, and the same page: at least
+# ``WITNESS_SIMILARITY`` of its pieces once dynamic values are masked), so the session is alive and no login / WAF /
+# rate-limit page stands in for the target (``_witness_problem``). No witness, no "fixed".
 # ``inconclusive``: anything else. "fixed" means only that THIS proof no longer passes, not that the vulnerability
 # class is closed on the target.
 VERDICTS = ("still_vulnerable", "fixed", "inconclusive")
 WITNESS_TOL = 0.05          # a witness's body length may differ this much from its stored answer (tokens, dates)
+# ... and its body must be the same page: the share of pieces (``active.chunks``: tags, text runs, lines, JSON items)
+# both bodies have once dynamic values (tokens, numbers, timestamps) are masked (``active.mask_dynamic``), the
+# masking the scanner and the authz test already use. A login / WAF page of about the same size shares little more
+# than the site's frame with the page it stands in for; the same page answered again shares nearly every piece.
+WITNESS_SIMILARITY = 0.8
 _NOTE_SESSION = ("the stored requests carry the session of the day the finding was proven; pass session_from_flow_id "
                  "(a fresh flow of the same origin whose Cookie / Authorization / CSRF headers replace the finding's "
                  "own session) and retest again")
@@ -1617,10 +1623,31 @@ def _like_stored(d: dict, row) -> Optional[str]:
         stored = _col(row, "resp_body")
     if stored is None:
         return "has no stored body to compare with"
-    a, b = len(_body(d)), len(stored)
+    body = _body(d)
+    a, b = len(body), len(stored)
     if not _len_close(a, b, WITNESS_TOL):
         return f"answered {a} bytes where it stored {b} (more than {WITNESS_TOL:.0%} apart)"
+    sim = _page_similarity(body, stored)
+    if sim < WITNESS_SIMILARITY:
+        return (f"answered a body of about the stored size but another page: {sim:.0%} of its pieces match the stored "
+                f"answer (at least {WITNESS_SIMILARITY:.0%} needed; a login / WAF page can have the same size)")
     return None
+
+
+def _page_similarity(a, b) -> float:
+    """Share (0..1, Dice) of the pieces two bodies have in common once dynamic values are masked: ``active.chunks``
+    of ``active.mask_dynamic`` (the authz test's "missing content" pieces). Two empty bodies are the same page."""
+    def pieces(x) -> dict[str, int]:
+        text = x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else str(x)
+        out: dict[str, int] = {}
+        for t in active.chunks(active.mask_dynamic(text)):
+            out[t] = out.get(t, 0) + 1
+        return out
+    pa, pb = pieces(a), pieces(b)
+    total = sum(pa.values()) + sum(pb.values())
+    if not total:
+        return 1.0
+    return 2 * sum(min(n, pb.get(t, 0)) for t, n in pa.items()) / total
 
 
 def _witness_flows(p: dict) -> tuple[list[tuple[int, bool]], bool]:

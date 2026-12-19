@@ -229,8 +229,26 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     tgt.state["fixed"] = True
     r = _retest(agent_api, fid, session_from_flow_id=fresh)
     assert r["verdict"] == "fixed", r
-    # the session value is in no output: not the answer, not the listing, not the stored history, not the audit
+    # the "rests on the same user" note travels with the verdict: the answer, the listing the Agent tab draws its
+    # Retest column from (the cell's title is the newest retest's reason) and MCP list_findings' last_retest
+    note = f"rests on flow {fresh} (session_from_flow_id) belonging to the same user"
+    assert note in r["reason"]
     listing = agent_api.get("/api/agent/findings").json()
+    (row,) = [f for f in listing["findings"] if f["id"] == fid]
+    assert note in row["retests"][-1]["reason"]
+    from blackwall import mcp_server as m
+    import contextlib
+    import pathlib
+    old_client = m._client
+    m._client = lambda: contextlib.nullcontext(agent_api)
+    try:
+        (mrow,) = [f for f in m.list_findings()["findings"] if f["id"] == fid]
+    finally:
+        m._client = old_client
+    assert mrow["last_retest"]["verdict"] == "fixed" and note in mrow["last_retest"]["reason"]
+    js = (pathlib.Path(proof.__file__).parent / "web" / "static" / "app.js").read_text("utf-8")
+    assert "const last = (f.retests || []).slice(-1)[0];" in js and "v.title = last.reason" in js
+    # the session value is in no output: not the answer, not the listing, not the stored history, not the audit
     audit = agent_api.human.get("/api/agent/audit").json()
     for text in (json.dumps(r), json.dumps(listing), json.dumps(proof.get(fid)["retests"]), json.dumps(audit)):
         assert "alice2" not in text
@@ -814,3 +832,46 @@ def test_a_damaged_history_does_not_break_a_retest(agent_api, tgt):
     conn.close()
     assert proof.get(fid)["retests"] == []
     assert _retest(agent_api, fid)["verdict"] == "still_vulnerable"
+
+
+# -- the witness is the same page, not only the same size -------------------------------------------------------------
+def _page(token: str, stamp: str) -> str:
+    return ("<html><head><title>Orders</title></head><body><nav><a href=\"/\">Home</a><a href=\"/orders\">Orders</a>"
+            "</nav><h1>Your orders</h1><ul><li>Order 1: a book</li><li>Order 3: a lamp</li><li>Order 4: a pen</li></ul>"
+            f"<form><input type=\"hidden\" name=\"csrf\" value=\"{token}\"><button>Refresh</button></form>"
+            f"<footer>Rendered at {stamp}</footer></body></html>")
+
+
+STORED_PAGE = _page("9f86d081884c7d659a2feaa0c55ad015", "2026-12-01 10:00:00")
+SAME_SIZE_LOGIN = ("<html><body><h1>Sign in</h1><p>Your session has ended. Please sign in again to continue.</p>"
+                   "<form method=\"post\"><input name=\"user\"><input name=\"password\" type=\"password\"></form>")
+SAME_SIZE_LOGIN += "<!--" + "x" * (len(STORED_PAGE) - len(SAME_SIZE_LOGIN) - 21) + "--></body></html>"
+
+
+def _access_rows():
+    """An access proof whose primary carries no session: its control is the witness."""
+    return {1: _row(1, "a", body=f"order 2 of bob: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body=STORED_PAGE)}
+
+
+def test_a_same_size_login_page_is_no_witness():
+    """A login / WAF page of the stored witness's size (within 5 %) is not the witness answering as before: the
+    retest is inconclusive (before: the length check alone passed it and the retest said fixed)."""
+    assert abs(len(SAME_SIZE_LOGIN) - len(STORED_PAGE)) <= 0.05 * len(STORED_PAGE)
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    res = proof.retest(p, _access_rows(), lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 9,
+                                                         "resp_body": {"text": SAME_SIZE_LOGIN}})
+    assert res["verdict"] == "inconclusive" and "witness" in res["reason"] and "another page" in res["reason"], res
+
+
+def test_the_same_page_with_new_tokens_and_times_is_a_witness():
+    """The witness page answered again with a new CSRF token, a new timestamp and one item changed is still the same
+    page: the fix is confirmed."""
+    again = _page("2c26b46b68ffc68ff99b453c1d304134", "2026-12-19 18:41:07").replace("a lamp", "a cup")
+
+    def send(row, t):
+        body = again if row["id"] == 2 else "no such order"
+        return {"id": 5, "status_code": 200, "duration_ms": 9, "resp_body": {"text": body}}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    res = proof.retest(p, _access_rows(), send)
+    assert res["verdict"] == "fixed", res
+    assert proof._page_similarity(again.encode(), STORED_PAGE.encode()) >= proof.WITNESS_SIMILARITY

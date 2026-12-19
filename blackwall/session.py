@@ -353,7 +353,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     Run for an agent's call or job, every request a step really sends (redirect hops and the JSON retry included)
     is charged to that agent's request budget (``agentpolicy.charge_extra``). A request that does not fit is not
     sent and ``agentpolicy.BudgetExceeded`` is raised to the caller: the tool's own request is not sent with a
-    half-done login, and the refusal shows where the tool reports errors (flow error, crawl page error).
+    half-done login (an "always" rule's refusal gives back the one request the tool's call was charged for up
+    front, ``send_sync``), and the refusal shows where the tool reports errors (flow error, crawl page error).
     """
     from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, tools
     charged = [0]
@@ -589,7 +590,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     notes: list[str] = []
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
-    results = _run_rule_macros(always, notes, verify_tls, target) if always else []
+    results = _always_macros(always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = _prepare(cfg, tool, url, headers, body, results, notes if attempt == 0 else [], keep, jar)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
@@ -603,9 +604,36 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             results = results + _run_rule_macros(bad, notes, verify_tls, target)
+            _charge_retry()
             continue
         return resp, req, sent_raw, notes
     raise AssertionError("unreachable")
+
+
+def _always_macros(rules: list[dict], notes: list[str], verify_tls: bool, target: Optional[str]) -> list[dict]:
+    """The "always" rules' macros, run before the tool's request. When the agent budget refuses a macro step,
+    the tool's request is not sent either: the one request its call was charged for up front is given back
+    (``agentpolicy.refund_unsent``) and the refusal goes on to the tool."""
+    from blackwall import agentpolicy
+    try:
+        return _run_rule_macros(rules, notes, verify_tls, target)
+    except agentpolicy.BudgetExceeded:
+        agentpolicy.refund_unsent()
+        raise
+
+
+def _charge_retry() -> None:
+    """The retry after an "invalid session" macro is a second request the tool's up-front cost did not cover:
+    for an agent it is charged (``agentpolicy.charge_extra``) and, over budget, not sent (BudgetExceeded)."""
+    from blackwall import agentpolicy, netguard
+    if not netguard.agent_ctx.get():
+        return
+    try:
+        agentpolicy.charge_extra("session_retry")
+    except agentpolicy.BudgetExceeded as exc:
+        agentpolicy.audit_extra("session_retry", "retry after an invalid session", 0, str(exc))
+        raise
+    agentpolicy.audit_extra("session_retry", "retry after an invalid session", 1)
 
 
 async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: str,
@@ -633,7 +661,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         return resp, req, sent_raw, notes
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
-    results = await asyncio.to_thread(_run_rule_macros, always, notes, verify_tls, target) if always else []
+    results = await asyncio.to_thread(_always_macros, always, notes, verify_tls, target) if always else []
     for attempt in (0, 1):
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
                                           notes if attempt == 0 else [], keep, jar)
@@ -648,6 +676,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls, target)
+            _charge_retry()
             continue
         return resp, req, sent_raw, notes
     raise AssertionError("unreachable")
