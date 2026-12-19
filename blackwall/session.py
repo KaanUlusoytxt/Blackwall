@@ -349,8 +349,14 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     ``{{host}}`` in a step's host field or Host header becomes it, so one login macro
     serves every host a rule matches (e.g. each new ``*.web-security-academy.net`` lab).
     It only fills the macro's own requests, never the tool's request.
+
+    Run for an agent's call or job, every request a step really sends (redirect hops and the JSON retry included)
+    is charged to that agent's request budget (``agentpolicy.charge_extra``). A request that does not fit is not
+    sent and ``agentpolicy.BudgetExceeded`` is raised to the caller: the tool's own request is not sent with a
+    half-done login, and the refusal shows where the tool reports errors (flow error, crawl page error).
     """
-    from blackwall import config, db, httpsend, netguard, payloads, tools
+    from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, tools
+    charged = [0]
 
     def scope_hook(request: httpx.Request) -> None:
         host = request.url.host
@@ -360,6 +366,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
             # goes through an upstream proxy, so the name is judged here.
             if not config.host_in_strict_scope(host):
                 raise config.OutOfScope(f"{config.BLOCKED_REASON}: {host} (agent: strict scope)")
+            agentpolicy.charge_extra("session_macro")      # raises when the budget is spent: not sent
+            charged[0] += 1
             return
         config.enforce_scope(host)
 
@@ -428,11 +436,16 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     if timed_out:
                         info["error"] = f"extract regex hit the time limit: {', '.join(timed_out)}"
                         break
+                except agentpolicy.BudgetExceeded as exc:
+                    agentpolicy.audit_extra("session_macro", macro.get("name") or "macro", charged[0], str(exc))
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     info["error"] = f"{type(exc).__name__}: {exc}"
                     break
     finally:
         conn.close()
+    if netguard.agent_ctx.get():
+        agentpolicy.audit_extra("session_macro", macro.get("name") or "macro", charged[0])
     ok = all(s["error"] is None for s in steps_out) and all(
         v is not None for s in steps_out for v in s["extracted"].values())
     return {"values": values, "cookies": cookies, "steps": steps_out, "ok": ok}

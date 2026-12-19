@@ -364,14 +364,19 @@ def list_flows(
     exclude: Optional[list[str]] = None,       # plain-text substrings: rows whose path contains one are dropped
     mask_body=None,                            # callable(stored request body) -> text searched by body_q
     mask_url=None,                             # callable(url or path) -> text searched by q / path filters
+    mask_headers=None,                         # callable(stored headers JSON) -> text searched by body_q
 ) -> list[dict]:
     """Summary rows for the History table (bodies excluded), with filters.
 
-    ``mask_body`` / ``mask_url`` (agent callers): the searches and path filters run on what the
+    ``mask_body`` / ``mask_url`` / ``mask_headers`` (agent callers): the searches and path filters run on what the
     caller is shown (password values masked), not on the stored text; they are SQLite functions,
     so limit / offset / after_id page exactly as without them."""
     where, args = [], []
     body_col, url_col, path_col = "CAST(req_body AS TEXT)", "url", "path"
+    req_hdr_col, resp_hdr_col = "req_headers", "resp_headers"
+    if mask_headers is not None:
+        conn.create_function("bw_mask_headers", 1, mask_headers, deterministic=True)
+        req_hdr_col, resp_hdr_col = "bw_mask_headers(req_headers)", "bw_mask_headers(resp_headers)"
     if mask_body is not None:
         conn.create_function("bw_mask_body", 1, mask_body, deterministic=True)
         body_col = "bw_mask_body(req_body)"
@@ -385,7 +390,7 @@ def list_flows(
     if body_q:
         like = f"%{body_q}%"
         where.append(f"({body_col} LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
-                     " OR req_headers LIKE ? OR resp_headers LIKE ?)")
+                     f" OR {req_hdr_col} LIKE ? OR {resp_hdr_col} LIKE ?)")
         args += [like] * 4
     if methods:
         where.append(f"UPPER(method) IN ({','.join('?' * len(methods))})")

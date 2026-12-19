@@ -42,6 +42,7 @@ a SQLite table in the current project database.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import re
@@ -235,6 +236,40 @@ def mask_url_fields(url: Optional[str]) -> tuple[Optional[str], list[str]]:
     return (out, sorted(set(masked))) if masked else (url, [])
 
 
+# Headers whose value is a URL: a password in its query is the same password as in the flow's own URL (the
+# next request's Referer, a redirect's Location), so it is masked the same way.
+URL_HEADERS = frozenset({"referer", "location"})
+
+
+def mask_header_urls(headers) -> tuple[Any, list[str]]:
+    """Header pairs (``[[name, value], ...]``) with password query values masked in the URL-valued headers
+    (``URL_HEADERS``), as ``mask_url_fields`` does; plus the masked field names. Unchanged when there is none."""
+    if not headers:
+        return headers, []
+    out, masked = [], []
+    for pair in headers:
+        if len(pair) == 2 and str(pair[0]).lower() in URL_HEADERS and isinstance(pair[1], str):
+            value, names = mask_url_fields(pair[1])
+            if names:
+                masked += names
+                pair = [pair[0], value]
+        out.append(pair)
+    return (out, sorted(set(masked))) if masked else (headers, [])
+
+
+def search_headers(value: Any) -> Optional[str]:
+    """Stored request / response headers (JSON text) as the text an agent may search: ``mask_header_urls``
+    applied, so a History search never matches a value the agent is shown masked."""
+    if value is None:
+        return None
+    try:
+        headers = json.loads(value)
+    except (TypeError, ValueError):
+        return value
+    out, masked = mask_header_urls(headers if isinstance(headers, list) else None)
+    return json.dumps(out, ensure_ascii=False) if masked else value
+
+
 def search_text(value: Any) -> Optional[str]:
     """A stored request body / client message (bytes or text) as the text an agent may search:
     ``mask_passwords`` applied, so a search never matches a value the agent is shown masked.
@@ -248,15 +283,21 @@ def search_text(value: Any) -> Optional[str]:
 
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
-    body and the URL query masked, their field names in ``masked_fields``. The stored flow is not
-    changed (a copy is returned)."""
+    body, the URL query and the URL-valued headers (Referer, Location) masked, their field names in
+    ``masked_fields``. The stored flow is not changed (a copy is returned)."""
     flow = mask_flow_url(flow)
     body = flow.get("req_body") or {}
     text, masked = mask_passwords(body.get("text"))
-    if not masked:
+    req_headers, req_names = mask_header_urls(flow.get("req_headers"))
+    resp_headers, resp_names = mask_header_urls(flow.get("resp_headers"))
+    if not (masked or req_names or resp_names):
         return flow
-    return {**flow, "req_body": {**body, "text": text},
-            "masked_fields": sorted(set(masked) | set(flow.get("masked_fields") or ()))}
+    flow = {**flow, "req_headers": req_headers, "resp_headers": resp_headers,
+            "masked_fields": sorted(set(masked) | set(req_names) | set(resp_names)
+                                    | set(flow.get("masked_fields") or ()))}
+    if masked:
+        flow["req_body"] = {**body, "text": text}
+    return flow
 
 
 def mask_flow_url(flow: dict) -> dict:
@@ -419,6 +460,11 @@ class Run:
 
 _lock = threading.RLock()
 _runs: dict[str, Run] = {}
+# The token of the agent call in progress, (budget key, audit label): ``handle`` sets it; like ``netguard.agent_ctx``
+# it follows tasks and ``to_thread``, so a request the engine sends for the call beyond its planned cost (a session
+# rule's login macro) is charged to the same budget (``charge_extra``).
+current: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar("blackwall_agent_budget",
+                                                                                     default=None)
 _approvals: dict[str, dict] = {}
 _job_state: Callable[[str, str], Optional[str]] = lambda kind, job_id: None
 _job_cancel: Callable[[str, str], None] = lambda kind, job_id: None
@@ -1090,6 +1136,37 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     return decision, reason, approval_id
 
 
+class BudgetExceeded(RuntimeError):
+    """An extra request of an agent call (``charge_extra``) did not fit the budget: it was not sent."""
+
+
+def charge_extra(tool: str) -> None:
+    """Charge ONE request the engine is about to send for the current agent call outside the call's own plan (a
+    session rule's macro step, each redirect hop included). The same ``_decide`` as every call (wall clock, request
+    budget), so these requests count like the agent's own. Raises ``BudgetExceeded`` when the request does not fit
+    or no agent call is known (an agent request that cannot be counted is not sent)."""
+    cur = current.get()
+    if cur is None:
+        raise BudgetExceeded(f"{tool}: no agent budget to charge this request to; it was not sent")
+    key = cur[0]
+    d = {"cost": 1, "categories": [], "job": False, "summary": {}}
+    decision, _refusal, reason, _aid = _decide(get_run(key), tool, d, "")
+    if decision != "allowed":
+        raise BudgetExceeded(f"{reason} This {tool} request was not sent.")
+
+
+def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) -> None:
+    """One audit row for the extra requests ``charge_extra`` charged for one piece of work (one macro run)."""
+    cur = current.get()
+    if cur is None or not (sent or refused):
+        return
+    key, label = cur
+    _audit_insert({"ts": time.time(), "run_id": label or key, "tool": tool, "method": "-", "path": "-",
+                   "summary": {"macro": clean_text(what, 80), "token": key},
+                   "decision": "blocked-budget" if refused else "allowed", "reason": refused,
+                   "requests": sent, "status": None})
+
+
 def refund(key: str, n: int) -> None:
     """Give back requests that were charged for replays that were never sent."""
     if n > 0:
@@ -1381,6 +1458,7 @@ async def handle(request, call_next, key: str, label: str = ""):
     t0 = time.time()
     label = label or key
     run = get_run(key, label)
+    current.set((key, label))
     r = route(method, path) if path.startswith("/api") else None
     if r is None:
         run.blocked += 1

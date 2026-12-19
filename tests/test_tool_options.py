@@ -51,16 +51,25 @@ def _cookie_of(raw: bytes):
 
 
 # -- 1. Intruder requests land in History ---------------------------------------------
+def _last_flow_id() -> int:
+    conn = db.connect()
+    try:
+        return conn.execute("SELECT COALESCE(MAX(id), 0) FROM flows").fetchone()[0]
+    finally:
+        conn.close()
+
+
 def test_intruder_writes_every_request_to_history(api, wire):
-    before = len(_flows(api, "intruder"))
+    # only the rows this test writes: earlier tests (test_intruder_grup3) leave /item/p* Intruder flows in the
+    # shared test database, and a count over a capped list breaks once History holds 1000 of them
+    mark = _last_flow_id()
     n = 230                                    # > one write batch: exercises the batching
     st = _intruder(api, wire, [f"p{i}" for i in range(n)])
     assert st["state"] == "done" and len(st["results"]) == n
-    rows = _flows(api, "intruder")
-    assert len(rows) - before == n
-    assert {r["source"] for r in rows} == {"intruder"}
-    mine = [r for r in rows if r["path"].startswith("/item/p")]
-    assert sorted(r["path"] for r in mine)[:2] == sorted(f"/item/p{i}" for i in range(n))[:2]
+    mine = api.get("/api/flows", params={"sources": "intruder", "after_id": mark, "limit": 1000}).json()["flows"]
+    assert len(mine) == n
+    assert {r["source"] for r in mine} == {"intruder"}
+    assert sorted(r["path"] for r in mine) == sorted(f"/item/p{i}" for i in range(n))
     assert all(r["status_code"] == 200 for r in mine)
     full = api.get(f"/api/flows/{mine[0]['id']}").json()
     assert any(h[0] == "X-T" for h in full["req_headers"]) and full["resp_body"] is not None

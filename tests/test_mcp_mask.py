@@ -224,3 +224,73 @@ def test_ws_connection_path_query_is_masked(mcp_agent):
         conn.execute("DELETE FROM ws_flows")
         conn.commit()
         conn.close()
+
+
+# -- the same URL in a Referer / Location header -----------------------------------------------
+@pytest.fixture
+def header_flows():
+    conn = db.connect()
+    conn.execute("DELETE FROM flows")
+    common = dict(source="proxy", scheme="https", host="app.test", port=443, http_version="HTTP/1.1",
+                  req_body=b"", resp_body=b"ok", duration_ms=1.0)
+    ids = {
+        # the page after a GET login form: the password is in the Referer only
+        "referer": db.insert_flow(conn, method="GET", path="/home", url="https://app.test/home",
+                                  req_headers=[["Referer", "https://app.test/auth?user=bob&password=hunter2"],
+                                               ["Cookie", "sid=abc"]],
+                                  status_code=200, reason="OK", resp_headers=[["Content-Type", "text/html"]],
+                                  **common),
+        # a redirect that carries it on: Location (relative) in the response
+        "location": db.insert_flow(conn, method="GET", path="/go", url="https://app.test/go",
+                                   req_headers=[["Cookie", "sid=abc"]], status_code=302, reason="Found",
+                                   resp_headers=[["location", "/auth?pwd=old1&next=%2F"]], **common),
+    }
+    conn.commit()
+    yield ids
+    conn.execute("DELETE FROM flows")
+    conn.commit()
+    conn.close()
+
+
+def test_mask_header_urls():
+    from blackwall.agentpolicy import mask_header_urls
+    hdrs = [["Referer", "https://app.test/a?password=hunter2&x=1"], ["X-Other", "/a?password=keep"]]
+    out, names = mask_header_urls(hdrs)
+    assert out == [["Referer", f"https://app.test/a?password={MASK}&x=1"], ["X-Other", "/a?password=keep"]]
+    assert names == ["password"] and mask_header_urls(out) == (out, names)          # idempotent, names kept
+    assert mask_header_urls([["Referer", "https://app.test/a?q=1"]]) == ([["Referer", "https://app.test/a?q=1"]], [])
+    assert mask_header_urls(None) == (None, [])
+
+
+@pytest.mark.parametrize("engine_masks", [True, False])
+def test_get_flow_masks_referer_and_location(mcp_agent, header_flows, monkeypatch, engine_masks):
+    if not engine_masks:     # the MCP pass holds on its own, also against an engine that did not mask
+        monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
+    ref = m.get_flow(header_flows["referer"])
+    assert _no_secret(ref) and f"Referer: https://app.test/auth?user=bob&password={MASK}" in ref["request"]
+    assert ref["masked_fields"] == ["password"]
+    part = m.get_flow(header_flows["referer"], parts=["request_headers"])
+    assert _no_secret(part) and part["masked_fields"] == ["password"]
+    assert "masked_fields" not in m.get_flow(header_flows["referer"], parts=["response_body"])
+    loc = m.get_flow(header_flows["location"])
+    assert _no_secret(loc) and f"location: /auth?pwd={MASK}&next=%2F" in loc["response"]
+    assert loc["masked_fields"] == ["pwd"]
+    assert m.get_flow(header_flows["location"], parts=["response_headers"])["masked_fields"] == ["pwd"]
+    # History and the human's view keep the real values
+    human = mcp_agent.human.get(f"/api/flows/{header_flows['referer']}").json()
+    assert "password=hunter2" in json.dumps(human) and "masked_fields" not in human
+
+
+def test_engine_masks_referer_for_an_agent_and_search_is_no_oracle(mcp_agent, header_flows):
+    one = mcp_agent.get(f"/api/flows/{header_flows['referer']}").json()
+    assert _no_secret(one) and one["masked_fields"] == ["password"]
+    assert one["req_headers"][0] == ["Referer", f"https://app.test/auth?user=bob&password={MASK}"]
+    assert one["req_headers"][1] == ["Cookie", "sid=abc"]
+    loc = mcp_agent.get(f"/api/flows/{header_flows['location']}").json()
+    assert _no_secret(loc) and loc["masked_fields"] == ["pwd"]
+    # a header search runs on what the agent is shown: the real value matches nothing, the masked one does
+    assert mcp_agent.get("/api/flows", params={"body_q": "hunter2"}).json()["flows"] == []
+    assert mcp_agent.get("/api/flows", params={"body_q": "pwd=old1"}).json()["flows"] == []
+    hits = mcp_agent.get("/api/flows", params={"body_q": f"password={MASK}"}).json()["flows"]
+    assert [f["id"] for f in hits] == [header_flows["referer"]]
+    assert len(mcp_agent.human.get("/api/flows", params={"body_q": "hunter2"}).json()["flows"]) == 1

@@ -308,6 +308,52 @@ def test_agent_job_macro_steps_use_the_strict_scope(lab, macro_rule, monkeypatch
     assert session.run_macro(macro)["steps"][0]["status"] is not None and lab.out.hits == 1
 
 
+def test_agent_macro_steps_are_charged_to_the_budget(lab, macro_rule):
+    """A session-rule macro run for an agent's crawl sends requests of its own: each one counts against the
+    agent's request budget (before: a 3-page crawl was charged 3 while 6 requests reached the target)."""
+    macro_rule("127.0.0.1", lab.inn.port)
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=3, max_depth=1, concurrency=1).json()["job_id"])
+    assert job["state"] == "done" and all(p["error"] is None for p in job["pages"]), job["pages"]
+    assert lab.inn.hits == 6, _paths(lab.inn)                       # 3 pages + 3 macro steps
+    assert _used(lab.api) == lab.inn.hits
+    rows = [a for a in _audit(lab) if a["tool"] == "session_macro"]
+    assert sum(a["requests"] for a in rows) == 3 and all(a["decision"] == "allowed" for a in rows)
+
+
+def test_agent_macro_step_over_budget_is_not_sent(lab, macro_rule):
+    """When the budget is spent, a macro step is not sent and the crawl says why (no silent pass); the page
+    behind it is not fetched with a half-done login. A human's crawl with the same rule is unchanged."""
+    macro_rule("127.0.0.1", lab.inn.port)
+    _set_policy(lab, budget={"max_requests": 4})
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=3, max_depth=1, concurrency=1).json()["job_id"])
+    # the crawl is charged 3 up front; the first macro step takes the 4th request, the next one does not fit
+    assert lab.inn.hits == 2, _paths(lab.inn)                       # macro step + first page, nothing more
+    assert _used(lab.api) == 4
+    errors = [p["error"] for p in job["pages"] if p["error"]]
+    assert errors and all("Agent budget exceeded" in e and "not sent" in e for e in errors), job["pages"]
+    rows = [a for a in _audit(lab) if a["tool"] == "session_macro"]
+    assert any(a["decision"] == "blocked-budget" for a in rows)
+    # human: no budget, macro runs before every page
+    before = lab.inn.hits
+    h = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 3, "max_depth": 1,
+                                                  "concurrency": 1, "robots": False})
+    hjob = _wait(lab.human, h.json()["job_id"])
+    assert all(p["error"] is None for p in hjob["pages"]) and lab.inn.hits - before == 6
+    assert _used(lab.api) == 4
+
+
+def test_agent_send_request_macro_is_charged(lab, macro_rule):
+    """The synchronous path (send_request -> Repeater, session rule for 'repeater') charges the macro too."""
+    macro_rule("127.0.0.1", lab.inn.port)
+    cfg = config.load()
+    rules = [dict(r, tools=["repeater"]) for r in cfg["session"]["rules"]]
+    config.save(dict(cfg, session={**cfg["session"], "rules": rules}))
+    raw = f"GET /a HTTP/1.1\r\nHost: 127.0.0.1:{lab.inn.port}\r\n\r\n"
+    r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": lab.origin})
+    assert r.status_code == 200 and r.json()["error"] is None, r.text
+    assert lab.inn.hits == 2 and _used(lab.api) == 2
+
+
 # -- content discovery ---------------------------------------------------------------------------
 def _discover(api, base, **kw):
     return api.post("/api/target/discover", json={"base_url": base, "robots": False, **kw})
