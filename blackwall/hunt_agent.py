@@ -126,9 +126,9 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   the original, two true and two false variants, one parameter value changed, same status throughout.
   The values are one payload that differs only in ONE literal comparison the engine evaluates: true in
   the trues, false in the falses, each value with its own literals (a' AND 1=1-- / a' AND 2=2-- /
-  a' AND 1=2-- / a' AND 2=3--; 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50); the original holds no comparison.
-  The engine sends the payload twice more with literals of its own (N=N, N=M): the page must follow
-  the truth, not the characters. Other files, ids or empty values are no condition.
+  a' AND 1=2-- / a' AND 2=3--; 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50); the original holds no comparison
+  and each value starts with it. The engine sends the payload again with literals of its own (N=N, N=M;
+  two numbers also N<M, M<N): the page must follow the truth, not the characters. Other files, ids or empty values are no condition.
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.
@@ -139,8 +139,9 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
 Rules the engine enforces:
 - An access proof (replay_marker) needs a THIRD LOGGED-IN identity as the control (neither the exploit
   identity nor the data owner; a logged-out control is refused), and the data owner's own logged-in
-  view as owner_flow_id. When every logged-in user sees the data, the control sees it too: that is no
-  proof. If the app allows registration or documents test credentials, create
+  view as owner_flow_id. The engine checks that both sessions are real: the owner's view sent with
+  the control's (and your) session must differ from it sent with no session. When every logged-in user
+  sees the data, the control sees it too: that is no proof. If the app allows registration or documents test credentials, create
   or use them.
 - state_change: prove it on an object of YOUR OWN second test account, never on a real user's data
   (every verification re-sends the exploit). The read must answer 2xx before AND after the change.

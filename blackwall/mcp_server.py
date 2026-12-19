@@ -1750,6 +1750,10 @@ def record_finding(
             sees A's own data; for a logged-in A it must also be the same kind of answer). So a page
             that shows every caller their own data (a debug page printing the caller's session, a
             profile) is refused: "this data appears to belong to the identity that requests it".
+            Once, the engine also sends the owner's request with the control's session and with no
+            session at all: the control's answer must be 2xx without the marker and differ from the
+            no-session answer (and so must A's): a junk cookie or token is no logged-in account
+            (10 requests with a control).
             Access WITHOUT a session (``flow_id`` without any session, no control): the same four
             steps are replayed and recorded, but the finding stays a CANDIDATE (the engine cannot
             tell private data from a public page); a human confirms it. The marker must be in the
@@ -1784,7 +1788,8 @@ def record_finding(
             letters / digits. Each true needs a false twin that is the same text with that comparison
             flipped (any other comparison unchanged), the two trues (and the two falses) use
             DIFFERENT literals (``1=1`` and ``2=2``, not ``1=1`` and ``1==1``), the original value
-            holds no comparison, and no two of the four values may differ in more than 24 characters
+            holds no comparison and each of the four values STARTS with it (the payload is the original
+            with the condition added: ``1`` / ``1 AND 1=1``), and no two of the four values may differ in more than 24 characters
             (after their common start and end). Refused: two file names or pages, an existing vs a
             missing id, an empty vs a filled value, a flag (true / false), a padded payload,
             ``'a'='A'`` or ``1='1'`` (interpreter-dependent), constant conditions without literals
@@ -1793,10 +1798,11 @@ def record_finding(
             difference is never proof), both trues must match the original (length within 2 %), both
             falses must match each other and differ from the original (length over 5 %, or different
             content on a page that does not just echo the value). Then the engine sends the first
-            true payload twice more with literals of its own, picked at random (``N=N`` and
-            ``N=M``, +2 requests): they must answer like the trues and like the falses, so a page
-            that reacts to the characters (a loosely parsed number, a search for the tokens, a
-            filter) is not proven.
+            true payload again with literals of its own, picked at random (``N=N`` and ``N=M``;
+            for two single numbers also the same two numbers in both orders, ``N<M`` and ``M<N``;
+            +4 requests, +2 for strings): they must answer like the trues and like the falses, so
+            a page that reacts to the characters (a loosely parsed number, a search for the tokens
+            or their count, a filter) is not proven.
           - No proof kind exists for content a value fetches (file read, path traversal, file or
             template include), for LDAP injection, or for access without a session: record those
             WITHOUT a proof (a candidate), put what you saw in ``evidence``; a human confirms them.
