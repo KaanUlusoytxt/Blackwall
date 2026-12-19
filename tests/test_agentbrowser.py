@@ -275,6 +275,7 @@ def test_info_leaves_an_unresponsive_tab_or_names_it(fake, tmp_path):
     s.target = "T1"
     out = s.info()                       # nothing answers: the error names the tabs
     assert out["alive"] is False and "T1" in out["error"] and "http://t2/" in out["error"]
+    assert s.target == "T1"              # and the session stays on the agent's own tab, not the last one tried
     s.close()
 
 
