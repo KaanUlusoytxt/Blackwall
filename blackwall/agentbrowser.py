@@ -401,6 +401,7 @@ class AgentSession:
         """The current tab does not answer: move to another tab that does, so one frozen tab cannot
         leave the whole session dead. If none answers, name the stuck tab(s) in the error."""
         stuck = []
+        first = self.target
         order = [self.target] + [t["targetId"] for t in reversed(self._pages()) if t["targetId"] != self.target]
         urls = {t["targetId"]: t.get("url", "") for t in self._pages()}
         for tid in order:
@@ -415,6 +416,9 @@ class AgentSession:
                 return self.sid, self._eval("location.href")
             except cdp.CDPError:
                 stuck.append(tid)
+        if self.target != first:     # nothing answers (e.g. a dialog left open for the user): stay on the agent's tab
+            with contextlib.suppress(cdp.CDPError):
+                self._attach(first)
         raise AgentBrowserError(f"{exc}; unresponsive tab(s): " +
                                 ", ".join(f"{t} ({_clip(urls.get(t, ''), 80)})" for t in stuck))
 

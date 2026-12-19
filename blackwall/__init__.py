@@ -1,3 +1,3 @@
 """Blackwall — a mitmproxy-powered web pentesting tool."""
 
-__version__ = "0.19.0"
+__version__ = "0.20.0"

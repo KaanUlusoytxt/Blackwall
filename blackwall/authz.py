@@ -624,9 +624,10 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     async def second_original(r):
         # a swapped reply loosely like the original but not equal to it: is the small difference in a part of the page
-        # that is stable for the original? Sent once per request, only for a re-sent (safe / allowed) original
+        # that is stable for the original? Sent once per request, only for a safe method: resend_original allows one
+        # re-send of a state-changing request, not two
         nonlocal orig2
-        if orig2 is None and changed and row["orig_source"] == "resent" and not r.error \
+        if orig2 is None and changed and base.method.upper() in ORIG_SAFE_METHODS and not r.error \
                 and r.status is not None and 200 <= r.status < 300 and active.similar(orig, r, payloads) \
                 and active.strip_reflections(orig.text, payloads) != active.strip_reflections(r.text, payloads):
             orig2 = await send(base.url, base.headers, base.body)
