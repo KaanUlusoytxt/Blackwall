@@ -379,11 +379,15 @@ def schedule(proof: dict) -> list[int]:
     k = proof["kind"]
     if k == "replay_marker":
         # access mode, per round: exploit, control (when given), the owner's own view as the owner, then the same
-        # view as the exploit identity (built from the owner flow: charged as one more owner request)
+        # view as the exploit identity (built from the owner flow: charged as one more owner request); in round 1
+        # with a control also the owner's view as the control identity and without any session (the session
+        # witness: both identities are really logged in). See _owner_rows.
         rnd = [proof["flow_id"]] + ([proof["control_flow_id"]] if proof.get("control_flow_id") else [])
-        if not proof.get("reflection") and proof.get("owner_flow_id"):
-            rnd += [proof["owner_flow_id"]] * 2
-        return rnd * 2
+        if proof.get("reflection") or not proof.get("owner_flow_id"):
+            return rnd * 2
+        own = proof["owner_flow_id"]
+        extra = [own, own] if proof.get("control_flow_id") else []
+        return rnd + [own, own] + extra + rnd + [own, own]
     if k == "oast":
         return [proof["flow_id"]]
     if k == "state_change":
@@ -1230,17 +1234,30 @@ OWNER_REQUIRED = ("proof.owner_flow_id is required in access mode: the marker mu
                   "their own session or profile is not an access bug). " + OWNER_HOWTO)
 
 
-def _as_identity(row, ident_row) -> dict:
+def _as_identity(row, ident_row, label: str = "") -> dict:
     """A copy of ``row`` sent as the identity of ``ident_row``: its Cookie / Authorization / identity headers replaced
-    by those of ``ident_row`` (none when it has none). Its id is the negative of the row's (a derived request with no
-    stored answer of its own)."""
+    by those of ``ident_row`` (none when it has none, or when ``ident_row`` is None). Its id is the negative of the
+    row's (a derived request with no stored answer of its own)."""
     d = dict(row)
     hs = [[k, v] for k, v in _headers_of(row) if k.lower() not in IDENTITY_HEADERS]
-    hs += [[k, v] for k, v in _headers_of(ident_row) if k.lower() in IDENTITY_HEADERS]
+    if ident_row is not None:
+        hs += [[k, v] for k, v in _headers_of(ident_row) if k.lower() in IDENTITY_HEADERS]
     d["req_headers"] = json.dumps(hs)
     d["id"] = -abs(int(row["id"]))
-    d["_label"] = _OWNER_AS_EXPLOIT
+    d["_label"] = label or _OWNER_AS_EXPLOIT
     return d
+
+
+def _owner_rows(proof: dict, rows: dict) -> list:
+    """The owner-flow requests of one access verification, in the order of ``schedule``: None for the stored owner
+    request itself, else the request the engine builds from it (as the exploit identity; in round 1 with a control
+    also as the control identity and without any session)."""
+    own, fid, cid = proof["owner_flow_id"], proof["flow_id"], proof.get("control_flow_id")
+    oa = _as_identity(rows[own], rows[fid], _OWNER_AS_EXPLOIT)
+    first = [None, oa]
+    if cid:
+        first += [_as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL), _as_identity(rows[own], None, _OWNER_AS_GUEST)]
+    return first + [None, oa]
 
 
 # -- state_change: binding ---------------------------------------------------------------------------------------
@@ -1390,6 +1407,8 @@ def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str
 
 
 _OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
+_OWNER_AS_CONTROL = "the owner's view sent with the control identity's session (built by the engine)"
+_OWNER_AS_GUEST = "the owner's view sent without any session (built by the engine)"
 
 
 def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
@@ -1428,14 +1447,11 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
         return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400))
     sched = schedule(proof)
     out = [per[f] for f in sched]
-    if own:                     # each round's second owner request is the owner's view as the exploit identity
-        d = derived(_as_identity(rows[own], rows[proof["flow_id"]]), _OWNER_AS_EXPLOIT, own)
-        seen = 0
+    if own:                     # the owner requests the engine builds itself (see _owner_rows)
+        built = iter(_owner_rows(proof, rows))
         for n, f in enumerate(sched):
-            if f == own:
-                seen += 1
-                if seen % 2 == 0:
-                    out[n] = d
+            if f == own and (r := next(built)) is not None:
+                out[n] = derived(r, r["_label"], own)
     if proof["kind"] == "differential":
         t = proof["true_flow_ids"][0]
         out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: picked at random when sent)", t)
@@ -1631,6 +1647,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
     if oid:
         extra["owner_flow_id"] = oid
     anon = not _session_identity(rp.rows[fid])
+    built = _owner_rows(p, rp.rows) if oid else []
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
@@ -1661,7 +1678,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             if marker not in _text(o):
                 return _fail(f"marker not found in replay {n} of the owner flow {oid}: the owner's own view must show "
                              f"the data the exploit reveals. " + OWNER_HOWTO, rp) | extra
-            oa = rp.replay(oid, row=_as_identity(rp.rows[oid], rp.rows[fid]))
+            oa = rp.replay(oid, row=built[1])
             if (err := _failed(oa)):
                 return _fail(f"the owner flow {oid} sent with the exploit identity (round {n}) got no response: "
                              f"{err}", rp) | extra
@@ -1674,6 +1691,29 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                              f"{oa['status_code']} (round {n}): the exploit identity's own view must be the same kind "
                              f"of answer (a refusal or a login page shows nothing about whose data it is). "
                              + OWNER_HOWTO, rp) | extra
+            if n == 1 and cid:
+                # Session witness: a session header is not a session (sid=doesnotexist, Bearer x). The owner's view
+                # asked as the control identity must be a page of its own (2xx, without the marker) and not the
+                # page a visitor without any session gets; the same for the exploit identity.
+                oc = rp.replay(oid, row=built[2])
+                on = rp.replay(oid, row=built[3])
+                for what, x in (("the control identity", oc), ("no session", on)):
+                    if (err := _failed(x)):
+                        return _fail(f"the owner flow {oid} sent with {what} got no response: {err}", rp) | extra
+                if oc["status_code"] // 100 != 2:
+                    return _fail(f"the owner flow {oid} sent with the control identity's session answered "
+                                 f"{oc['status_code']}: " + CONTROL_NOT_LOGGED_IN, rp) | extra
+                if marker in _text(oc):
+                    return _fail(f"the owner flow {oid} sent with the control identity's session shows the marker: the "
+                                 f"control identity sees this data as its own; the control must be a third account",
+                                 rp) | extra
+                if _same_answer(oc, on):
+                    return _fail(f"the owner flow {oid} answers the control identity's session as it answers a "
+                                 f"request without any session: " + CONTROL_NOT_LOGGED_IN, rp) | extra
+                if not anon and _same_answer(oa, on):
+                    return _fail(f"the owner flow {oid} answers the exploit identity's session as it answers a request "
+                                 f"without any session: the exploit identity does not appear to be logged in, so "
+                                 f"its access shows nothing a visitor without a session would not get", rp) | extra
     if refl:
         return _ok(f"marker came back verbatim (unencoded, text/html) in both replays of flow {fid} and is absent from "
                    f"control flow {cid} ({diff})", rp, **extra)
@@ -1688,6 +1728,17 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                f"{cid} ({diff}); it is the owner's data: shown by the owner's own view (flow {oid}) and absent from "
                f"that view asked with the exploit identity's session; whether that data is private is for a human to "
                f"judge", rp, **extra)
+
+
+CONTROL_NOT_LOGGED_IN = ("the control identity does not appear to be logged in (its session header is not a valid "
+                         "session there). Give a control flow sent with the session of a valid THIRD account (neither "
+                         "the exploit identity nor the data owner)")
+
+
+def _same_answer(a: dict, b: dict) -> bool:
+    """Two answers are the same page: the same status class and at least ``WITNESS_SIMILARITY`` of their pieces in
+    common once dynamic values are masked (``_page_similarity``)."""
+    return a["status_code"] // 100 == b["status_code"] // 100 and _page_similarity(_body(a), _body(b)) >= WITNESS_SIMILARITY
 
 
 def _oast_hit(fresh: str, since: float) -> Optional[dict]:

@@ -180,10 +180,15 @@ def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api
     assert r["status"] == "proven" and pr["passed"] and pr["mode"] == "access"
     assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"] and pr["owner_flow_id"] == p["owner_flow_id"]
     ids = pr["replay_flow_ids"]
-    assert len(ids) == 8 and victim not in ids          # per round: exploit, control, owner, owner's view as alice
+    # per round: exploit, control, owner, owner's view as alice; round 1 also the owner's view as the control and
+    # without a session (the session witness: a visitor gets another answer)
+    assert len(ids) == 10 and victim not in ids
+    codes = []
     for i in ids:
         d = agent_api.human.get(f"/api/flows/{i}").json()
-        assert d["source"] == "proof" and d["status_code"] == 200
+        assert d["source"] == "proof"
+        codes.append(d["status_code"])
+    assert codes.count(200) == 9 and codes[5] != 200, codes
     got = agent_api.get("/api/agent/findings").json()["findings"]
     assert got[-1]["id"] == r["id"] and got[-1]["status"] == "proven" and got[-1]["token_id"] == "agent-token"
 
@@ -1117,14 +1122,14 @@ def test_replays_are_charged_and_audited(agent_api, scope):
     v, p = _idor(agent_api, scope)
     base = _used(agent_api)
     _record(agent_api, scope, [v], p, path="/order/2")
-    assert _used(agent_api) == base + 8
+    assert _used(agent_api) == base + 10
     # "orders of bob" is in the owner's view only: the exploit misses it on replay 1
     bad = _record(agent_api, scope, [v], p | {"marker": "orders of bob"}, path="/order/2")
-    assert bad["status"] == "candidate" and _used(agent_api) == base + 9      # failed on replay 1: 1 sent, 7 refunded
+    assert bad["status"] == "candidate" and _used(agent_api) == base + 11     # failed on replay 1: 1 sent, 9 refunded
     rows = agent_api.human.get("/api/agent/audit", params={"limit": 50}).json()["audit"]
     tools = [r["tool"] for r in rows]
     assert "record_finding" in tools and tools.count("proof_replay") == 2
-    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 8]
+    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 10]
 
 
 def test_budget_429_keeps_the_candidate(agent_api, scope):
@@ -1156,7 +1161,7 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
     assert aid in again["proof_result"]["reason"]
     assert agent_api.human.post(f"/api/agent/approvals/{aid}/approve").status_code == 200
     ok = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 8 and _used(agent_api) == used + 8
+    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 10 and _used(agent_api) == used + 10
     # deny
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
     d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()

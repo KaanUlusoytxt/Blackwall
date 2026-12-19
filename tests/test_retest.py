@@ -184,7 +184,9 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     before = proof.get(fid)
     r = _retest(agent_api, fid)
     assert r["verdict"] == "still_vulnerable" and r["status"] == "proven" and r["recorded"] is True
-    assert len(r["replay_flow_ids"]) == 8 and [x["status"] for x in r["responses"]] == [200] * 8
+    # 10 replays: round 1 also asks the owner's view as the control and without a session (the visitor: 401)
+    codes = [x["status"] for x in r["responses"]]
+    assert len(r["replay_flow_ids"]) == 10 and codes.count(200) == 9 and codes[5] == 401, codes
     tgt.state["fixed"] = True
     r = _retest(agent_api.human, fid)          # an access proof of a logged-in identity has no witness on its own
     assert r["verdict"] == "inconclusive" and "witness" in r["reason"] and "session_from_flow_id" in r["reason"], r
@@ -338,7 +340,7 @@ def test_budget_is_charged_up_front_and_refunded(agent_api, tgt):
     fid = _idor(agent_api, tgt)
     used = _used(agent_api)
     _retest(agent_api, fid)
-    assert _used(agent_api) == used + 8                      # the eight replays of the proof
+    assert _used(agent_api) == used + 10                     # the ten replays of the proof
     tgt.state["fixed"] = True
     fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)
     used = _used(agent_api)

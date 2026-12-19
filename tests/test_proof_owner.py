@@ -66,6 +66,8 @@ class _OH(BaseHTTPRequestHandler):
             body = "latest post by bob: hello world, read the post of bob"
         elif u.path == "/members":                    # open to every member, closed to guests
             body = "please log in to see the members" if user is None else f"member list: {st['secret']}"
+        elif u.path == "/me":                         # the caller's own profile; a visitor gets a 200 login page
+            body = f"your profile: motto {st['secret'] if user == 'bob' else 'none-set'}" if user else "please log in"
         elif u.path == "/public/order/2":             # anonymous access: no session needed (until fixed)
             body = "please log in to see this order" if st["fixed"] else f"order 2 of bob: {st['secret']}"
         else:
@@ -172,7 +174,7 @@ def test_idor_with_an_owner_flow_is_proven(agent_api, tgt):
     r = _post(agent_api, tgt, "/order/2", _rm(e, SECRET, ctl, own))
     assert r.status_code == 200 and r.json()["status"] == "proven", r.text
     pr = r.json()["proof_result"]
-    assert pr["owner_flow_id"] == own and "owner's own view" in pr["reason"] and len(pr["replay_flow_ids"]) == 8
+    assert pr["owner_flow_id"] == own and "owner's own view" in pr["reason"] and len(pr["replay_flow_ids"]) == 10
     # the owner's view was really asked with alice's session too (and showed alice's orders, not bob's)
     asked = [agent_api.human.get(f"/api/flows/{i}").json() for i in pr["replay_flow_ids"]]
     as_alice = [a for a in asked if a["url"].endswith("/orders") and "sid=alice" in json.dumps(a["req_headers"])]
@@ -365,9 +367,51 @@ def test_the_built_request_is_labelled_and_listed_on_its_own_line(agent_api, tgt
     monkeypatch.setattr(agentpolicy, "_decide", spy)
     fid = _proven_idor(agent_api, tgt)
     d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))
+    # the owner's own view x2, as the exploit identity x2, as the control identity x1, without a session x1
     orders = [ln for ln in d["detail"] if "/orders" in ln]
-    assert len(orders) == 2 and sum("exploit identity" in ln for ln in orders) == 1, d["detail"]
-    assert all("[2x]" in ln for ln in orders), d["detail"]
+    assert len(orders) == 4, d["detail"]
+    for what, n in (("exploit identity", 2), ("control identity", 1), ("without any session", 1)):
+        assert [f"[{n}x]" in ln for ln in orders if what in ln] == [True], (what, d["detail"])
     res = agent_api.post(f"/api/agent/findings/{fid}/retest", json={}).json()
     built = [x for x in res["responses"] if x.get("built")]
-    assert len(built) == 2 and all(x["of"] > 0 and "exploit identity" in x["built"] for x in built), res["responses"]
+    assert len(built) == 4 and all(x["of"] > 0 and "built by the engine" in x["built"] for x in built), res["responses"]
+
+
+# -- a session header is not a session: the control (and the exploit identity) must really be logged in -----------------
+@pytest.mark.parametrize("bogus", [[["Cookie", "sid=doesnotexist"]], [["Cookie", "a=2"]], [["Authorization", "Bearer x"]],
+                                   [["X-Api-Key", "x"]]])
+@pytest.mark.parametrize("owner_path", ["/orders", "/me"])     # a visitor gets a 401 / a 200 login page there
+def test_a_control_with_a_bogus_session_is_not_proven(agent_api, tgt, bogus, owner_path):
+    """The member page is open to every member and shows a visitor a 200 login page. Before: a control with an
+    invalid session header (it is a visitor to the target) counted as the third logged-in account: proven."""
+    e = _flow(agent_api, tgt, "/members", ALICE)
+    c = _flow(agent_api, tgt, "/members", bogus)
+    own = _flow(agent_api, tgt, owner_path, BOB)
+    r = _post(agent_api, tgt, "/members", _rm(e, SECRET, c, own), "broken-access-control")
+    assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
+    assert "control identity does not appear to be logged in" in r.json()["proof_result"]["reason"], r.text
+
+
+def test_an_exploit_identity_that_is_not_logged_in_is_not_proven():
+    """Unit: the owner's view asked with the exploit identity's session answers as it answers a visitor: the
+    exploit identity is no logged-in user, so its access shows nothing a visitor would not get."""
+    rows = {1: _row(1, "/order/2", "sid=nobody", f"order 2 of bob: {SECRET}"),
+            2: _row(2, "/order/2", "sid=carol", "no orders for you"),
+            3: _row(3, "/orders", "sid=bob", f"orders of bob: {SECRET}")}
+
+    def send(row, timeout):
+        cookie = json.dumps(row["req_headers"])
+        if int(row["id"]) == 1:
+            text = f"order 2 of bob: {SECRET}"
+        elif int(row["id"]) == 2:
+            text = "no orders for you"
+        elif "sid=bob" in cookie:
+            text = f"orders of bob: {SECRET}"
+        elif "sid=carol" in cookie:
+            text = "orders of carol: none"
+        else:                                   # sid=nobody and no session: the same login page
+            text = "please log in"
+        return {"id": 50, "status_code": 200, "resp_body": {"text": text}}
+    res = proof.run(proof.normalize(_rm(1, SECRET, 2, 3)), rows, send)
+    assert not res["passed"] and "exploit identity does not appear to be logged in" in res["reason"], res
+
