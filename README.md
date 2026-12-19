@@ -438,13 +438,14 @@ A finding without a proof, or whose proof fails, stays a candidate and is shown 
 **Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button in the Agent tab) replays the same proof
 and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
-exploit replays without the marker, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
+exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
 differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
 control, first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id`, a fresh GET of the same user on the same origin, whose Cookie / Authorization / CSRF headers
-replace the finding's session and which is replayed once as the witness (names are returned, never values; the control's session is
-refused). Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
+replace the finding's session and which is replayed once as the witness (names are returned, never values; the session of the control
+or of the data owner is refused). An access proof whose exploit carries no session uses its control, or without one the owner's own
+view, as the witness. Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
 proven; retests that sent requests are appended to its history (`list_findings` shows the newest as `last_retest`). `fixed` means only
 that this proof no longer passes, not that the vulnerability class is closed.
 
@@ -452,11 +453,13 @@ Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/pl
 
 | Kind | Proves |
 |---|---|
-| `replay_marker` | A marker string is in the response of the exploit request but not in a control request that differs only in identity (access control / IDOR); with `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
+| `replay_marker` | Access control / IDOR: identity A sees identity B's data. The marker is in the response of A's exploit request, not in a control request that differs only in identity, and in B's own view of its data (`owner_flow_id`, B's session) but not in that same view asked with A's session (there A sees its own data). A page that shows every caller their own data is therefore refused. The control is a third logged-in account, and the engine checks both sessions are real (the owner's view sent with the control's and with A's session must differ from it sent with no session: a junk cookie is no account); the owner's view is a plain GET; the marker was never sent to the host by the agent (nor through the agent's browser / proxy listener). Access without a session is replayed but stays a candidate (a human confirms it: the engine cannot tell private data from a public page). With `reflection`, an XSS payload comes back unencoded in an HTML response and not in the control. |
 | `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them. |
-| `differential` | Two "true" and two "false" variants of one parameter give stable, distinguishable answers (boolean-based injection). |
+| `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders): the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action. |
+
+No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
 
 Limits:
 
@@ -465,8 +468,10 @@ Limits:
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
 - A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
   candidate with `proof_result.state: "verifying"` until it finishes.
-- A proof shows that this input or identity gets the result and the control does not. Whether the data is someone else's, or the behaviour is a
-  vulnerability, is for a human to judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
+- A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
+  data is shown to another identity as its own and not to the exploit identity on its own view; it still cannot tell users apart (two accounts
+  of one person look like two identities) or tell whether the data is private, and whether the behaviour is a vulnerability is for a human to
+  judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
 
 ## Evidence
 

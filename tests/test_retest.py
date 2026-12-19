@@ -25,11 +25,11 @@ from blackwall import config, db, project, proof
 SECRET = "bobs-secret-7731"
 LOGIN = "<html><body>Please log in to continue. <form>user / password</form></body></html>"
 MARK = "role: administrator"
-USERS = {"alice": "alice", "alice2": "alice", "carol": "carol"}      # session id -> user (alice2: alice logged in again)
+USERS = {"alice": "alice", "alice2": "alice", "bob": "bob", "carol": "carol"}  # session id -> user (alice2: alice again)
 
 
 def _state():
-    return {"fixed": False, "error": False, "valid": {"alice", "carol"}, "admin": False}
+    return {"fixed": False, "error": False, "valid": {"alice", "bob", "carol"}, "admin": False}
 
 
 class _RH(BaseHTTPRequestHandler):
@@ -52,6 +52,12 @@ class _RH(BaseHTTPRequestHandler):
             status, body = 500, "internal error"
         elif st.get("soft") and (user is None or u.path == "/o"):     # 200 login / WAF page instead of an error
             body = LOGIN
+        elif u.path == "/orders":                     # the caller's own orders by session (the owner's own view)
+            if user is None:
+                status, body = 401, "login"
+            else:
+                body = {"alice": "orders of alice: order 1", "bob": f"orders of bob: order 2 {SECRET}",
+                        "carol": "orders of carol: none"}[user]
         elif u.path.startswith("/order/"):            # IDOR: any logged-in user reads any order (until fixed)
             n = u.path.rsplit("/", 1)[1]
             if user is None:
@@ -66,8 +72,9 @@ class _RH(BaseHTTPRequestHandler):
             v = q.get("q", "")
             body = f"hello {html.escape(v) if st['fixed'] else v} end"
         elif u.path == "/bool":                       # boolean-based injection (fixed: the condition is ignored)
-            conds = re.findall(r"AND (\d+)=(\d+)", q.get("q", ""))
-            body = "no results" if not st["fixed"] and any(a != b for a, b in conds) else "results: " + "r" * 600
+            conds = re.findall(r"AND (\d+)\s*(=|<|>)\s*(\d+)", q.get("q", ""))       # the target evaluates them
+            body = ("no results" if not st["fixed"] and any(not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op] for a, op, b in conds)
+                    else "results: " + "r" * 600)
         elif u.path == "/t":                          # time-based injection (fixed: no sleep)
             m = re.search(r"SLEEP\((\d+)\)", q.get("q", ""))
             if m and not st["fixed"]:
@@ -122,7 +129,7 @@ def tgt():
         srv.shutdown()
 
 
-ALICE, ALICE2, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "alice2", "carol"))
+ALICE, ALICE2, BOB, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "alice2", "bob", "carol"))
 FORM = [["Content-Type", "application/x-www-form-urlencoded"]]
 
 
@@ -147,8 +154,9 @@ def _record(client, t, flows, p, path, vuln_class="idor"):
 def _idor(c, t):
     v = _flow(c, t, "/order/2", headers=ALICE)
     ctl = _flow(c, t, "/order/2", headers=CAROL)
-    r = _record(c, t, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET},
-                "/order/2")
+    own = _flow(c, t, "/orders", headers=BOB)                 # bob's own view of his order: the owner flow
+    r = _record(c, t, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET,
+                            "owner_flow_id": own}, "/order/2")
     assert r["status"] == "proven", r
     return r["id"]
 
@@ -177,7 +185,9 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     before = proof.get(fid)
     r = _retest(agent_api, fid)
     assert r["verdict"] == "still_vulnerable" and r["status"] == "proven" and r["recorded"] is True
-    assert len(r["replay_flow_ids"]) == 4 and [x["status"] for x in r["responses"]] == [200] * 4
+    # 10 replays: round 1 also asks the owner's view as the control and without a session (the visitor: 401)
+    codes = [x["status"] for x in r["responses"]]
+    assert len(r["replay_flow_ids"]) == 10 and codes.count(200) == 9 and codes[5] == 401, codes
     tgt.state["fixed"] = True
     r = _retest(agent_api.human, fid)          # an access proof of a logged-in identity has no witness on its own
     assert r["verdict"] == "inconclusive" and "witness" in r["reason"] and "session_from_flow_id" in r["reason"], r
@@ -186,7 +196,9 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     assert r["verdict"] == "fixed", r
     assert "2 replays" in r["reason"] and "does not mean the vulnerability class is closed" in r["reason"]
     assert f"flow {fresh}" in r["reason"] and "same user" in r["reason"]
-    assert len(r["replay_flow_ids"]) == 3                     # the exploit, seen twice without the marker + the witness
+    # the exploit, seen twice without the marker, the owner's own view (still showing it: the data did not change)
+    # and the witness
+    assert len(r["replay_flow_ids"]) == 4
     r = _retest(agent_api.human, fid, session_from_flow_id=fresh)   # a human retests too
     assert r["verdict"] == "fixed" and r["by"] == "human"
     after = proof.get(fid)
@@ -219,7 +231,7 @@ def test_server_error_is_inconclusive(agent_api, tgt):
 
 def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_api, tgt):
     fid = _idor(agent_api, tgt)
-    tgt.state["valid"] = {"alice2", "carol"}                  # alice's old session expired; she logged in again
+    tgt.state["valid"] = {"alice2", "bob", "carol"}           # alice's old session expired; she logged in again
     r = _retest(agent_api, fid)
     assert r["verdict"] == "inconclusive" and "401" in r["reason"] and "session_from_flow_id" in r["reason"], r
     fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE2)
@@ -252,9 +264,9 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     audit = agent_api.human.get("/api/agent/audit").json()
     for text in (json.dumps(r), json.dumps(listing), json.dumps(proof.get(fid)["retests"]), json.dumps(audit)):
         assert "alice2" not in text
-    # the replays really carried the fresh session and the control kept its own identity
+    # the replays really carried the fresh session and the data owner kept its own identity
     hdrs = [json.dumps(agent_api.human.get(f"/api/flows/{i}").json()["req_headers"]) for i in r["replay_flow_ids"]]
-    assert all("sid=alice2" in h for h in hdrs)
+    assert all(("sid=alice2" in h) != ("sid=bob" in h) for h in hdrs) and sum("sid=bob" in h for h in hdrs) == 1
 
 
 def test_session_from_flow_id_must_be_on_the_findings_origin_and_carry_a_session(agent_api, tgt):
@@ -302,8 +314,9 @@ def test_an_agent_retests_only_its_own_findings(agent_api, tgt):
     h = agent_api.human
     v = _flow(h, tgt, "/order/2", headers=ALICE)
     ctl = _flow(h, tgt, "/order/2", headers=CAROL)
-    human = _record(h, tgt, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET},
-                    "/order/2")
+    own = _flow(h, tgt, "/orders", headers=BOB)
+    human = _record(h, tgt, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET,
+                                  "owner_flow_id": own}, "/order/2")
     assert human["status"] == "proven"
     assert agent_api.post(f"/api/agent/findings/{human['id']}/retest", json={}).status_code == 404
     tok = h.post("/api/agent/tokens", json={"label": "other"}).json()
@@ -328,15 +341,15 @@ def test_budget_is_charged_up_front_and_refunded(agent_api, tgt):
     fid = _idor(agent_api, tgt)
     used = _used(agent_api)
     _retest(agent_api, fid)
-    assert _used(agent_api) == used + 4                      # the four replays of the proof
+    assert _used(agent_api) == used + 10                     # the ten replays of the proof
     tgt.state["fixed"] = True
     fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)
     used = _used(agent_api)
     _retest(agent_api, fid, session_from_flow_id=fresh)
-    assert _used(agent_api) == used + 3          # 4 + 1 witness charged; 2 exploit replays + the witness sent
+    assert _used(agent_api) == used + 4          # 8 + 1 witness charged; 2 exploit replays, the owner, the witness
     rows = agent_api.human.get("/api/agent/audit").json()["audit"]
     rep = [a for a in rows if a["tool"] == "proof_replay" and a["path"].endswith("/retest")]
-    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 3
+    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 4
     assert any(a["tool"] == "retest_finding" for a in rows)
 
 
@@ -456,8 +469,9 @@ def test_timing_with_one_slow_payload_is_inconclusive():
 
 def test_flaky_marker_is_inconclusive():
     """Unit: the marker missing from one replay of the exploit but back in the next is not a fix."""
-    rows = {1: _row(1, "a", cookie="sid=a"), 2: _row(2, "a", cookie="sid=b")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    rows = {1: _row(1, "a", cookie="sid=a"), 2: _row(2, "a", cookie="sid=b"), 3: _owner_row()}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
     n = {"i": 0}
 
     def send(row, timeout):
@@ -469,8 +483,9 @@ def test_flaky_marker_is_inconclusive():
 
 
 def test_redirect_where_the_proof_got_a_page_is_inconclusive():
-    rows = {1: _row(1, "a", cookie="sid=a"), 2: _row(2, "a", cookie="sid=b")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    rows = {1: _row(1, "a", cookie="sid=a"), 2: _row(2, "a", cookie="sid=b"), 3: _owner_row()}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
     res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 302, "resp_body": {"text": ""}})
     assert res["verdict"] == "inconclusive" and "redirect" in res["reason"]
 
@@ -481,6 +496,20 @@ def _row(i, q, cookie=None, body=None, status=200, resp_headers=None, headers=No
             "port": 9, "req_headers": json.dumps(hs), "req_body": None, "status_code": status, "owner": None,
             "source": "repeater", "resp_body": body.encode() if body is not None else None,
             "resp_headers": json.dumps(resp_headers or [])}
+
+
+def _owner_keeps(send):
+    """``send`` with the data owner's own view (flow 3) answering as stored: the owner's data did not change."""
+    def wrapped(row, t):
+        if row["id"] == 3:
+            return {"id": 6, "status_code": 200, "duration_ms": 9, "resp_body": {"text": f"my orders: {SECRET}"}}
+        return send(row, t)
+    return wrapped
+
+
+def _owner_row():
+    """The data owner's own view (another session) whose answer shows the marker: the owner flow of an access proof."""
+    return _row(3, "me", cookie="sid=owner", body=f"my orders: {SECRET}")
 
 
 class _FakeInteractsh:
@@ -699,9 +728,10 @@ def _login(row, t):
 
 
 def test_soft_logout_is_not_fixed_replay_marker():
-    rows = {1: _row(1, "a", cookie="sid=a", body=f"order: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body="none")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
-    res = proof.retest(p, rows, _login)
+    rows = {1: _row(1, "a", cookie="sid=a", body=f"order: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body="none"), 3: _owner_row()}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
+    res = proof.retest(p, rows, _owner_keeps(_login))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
 
 
@@ -717,13 +747,14 @@ def test_soft_logout_is_not_fixed_differential():
 def test_soft_logout_is_not_fixed_timing():
     rows = {i: _row(i, q, cookie="sid=a", body="ok") for i, q in ((1, "x"), (2, "SLEEP(2)"), (3, "SLEEP(4)"))}
     p = {"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": 2.0}
-    res = proof.retest(p, rows, _login)
+    res = proof.retest(p, rows, _owner_keeps(_login))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"], res
 
 
 def test_stored_status_unknown_is_inconclusive():
-    rows = {1: _row(1, "a", cookie="sid=a", status=None), 2: _row(2, "a", cookie="sid=b", body="none")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    rows = {1: _row(1, "a", cookie="sid=a", status=None), 2: _row(2, "a", cookie="sid=b", body="none"), 3: _owner_row()}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
     res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 302, "resp_headers": [["Location", "/login"]],
                                                 "resp_body": {"text": ""}})
     assert res["verdict"] == "inconclusive", res
@@ -732,8 +763,9 @@ def test_stored_status_unknown_is_inconclusive():
 def test_redirect_to_another_place_than_the_proven_redirect_is_inconclusive():
     loc = [["Location", "/order/view"]]
     rows = {1: _row(1, "a", cookie="sid=a", status=302, resp_headers=loc, body=""),
-            2: _row(2, "a", cookie="sid=b", status=302, resp_headers=loc, body="")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+            2: _row(2, "a", cookie="sid=b", status=302, resp_headers=loc, body=""), 3: _owner_row()}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
     res = proof.retest(p, rows, lambda row, t: {"id": 5, "status_code": 302, "resp_headers": [["Location", "/login"]],
                                                 "resp_body": {"text": ""}})
     assert res["verdict"] == "inconclusive" and "/login" in res["reason"], res
@@ -756,7 +788,8 @@ def test_a_connection_cut_mid_body_has_no_status(api, wire, scan_scope):
 
 def test_with_session_refuses_a_primary_without_identity_and_a_mixed_session():
     rows = {1: _row(1, "a"), 2: _row(2, "a", cookie="sid=b")}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
     with pytest.raises(proof.ProofError, match="no session"):
         proof.with_session(p, rows, _row(9, "z", cookie="sid=admin"))
     rows = {1: _row(1, "a", cookie="sid=a", headers=[["Authorization", "Bearer old"]]), 2: _row(2, "a", cookie="sid=b")}
@@ -767,8 +800,9 @@ def test_with_session_refuses_a_primary_without_identity_and_a_mixed_session():
 def test_the_control_identity_is_refused_as_session(agent_api, tgt):
     v = _flow(agent_api, tgt, "/order/2", headers=ALICE)
     ctl = _flow(agent_api, tgt, "/order/2", headers=CAROL)
-    r = _record(agent_api, tgt, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET},
-                "/order/2")
+    own = _flow(agent_api, tgt, "/orders", headers=BOB)
+    r = _record(agent_api, tgt, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl, "marker": SECRET,
+                                      "owner_flow_id": own}, "/order/2")
     other_carol = _flow(agent_api, tgt, "/order/1", headers=CAROL)
     for sess in (ctl, other_carol):
         res = agent_api.post(f"/api/agent/findings/{r['id']}/retest", json={"session_from_flow_id": sess})
@@ -850,16 +884,18 @@ SAME_SIZE_LOGIN += "<!--" + "x" * (len(STORED_PAGE) - len(SAME_SIZE_LOGIN) - 21)
 
 def _access_rows():
     """An access proof whose primary carries no session: its control is the witness."""
-    return {1: _row(1, "a", body=f"order 2 of bob: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body=STORED_PAGE)}
+    return {1: _row(1, "a", body=f"order 2 of bob: {SECRET}"), 2: _row(2, "a", cookie="sid=b", body=STORED_PAGE),
+            3: _owner_row()}
 
 
 def test_a_same_size_login_page_is_no_witness():
     """A login / WAF page of the stored witness's size (within 5 %) is not the witness answering as before: the
     retest is inconclusive (before: the length check alone passed it and the retest said fixed)."""
     assert abs(len(SAME_SIZE_LOGIN) - len(STORED_PAGE)) <= 0.05 * len(STORED_PAGE)
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
-    res = proof.retest(p, _access_rows(), lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 9,
-                                                         "resp_body": {"text": SAME_SIZE_LOGIN}})
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
+    res = proof.retest(p, _access_rows(), _owner_keeps(lambda row, t: {"id": 5, "status_code": 200, "duration_ms": 9,
+                                                                      "resp_body": {"text": SAME_SIZE_LOGIN}}))
     assert res["verdict"] == "inconclusive" and "witness" in res["reason"] and "another page" in res["reason"], res
 
 
@@ -871,7 +907,8 @@ def test_the_same_page_with_new_tokens_and_times_is_a_witness():
     def send(row, t):
         body = again if row["id"] == 2 else "no such order"
         return {"id": 5, "status_code": 200, "duration_ms": 9, "resp_body": {"text": body}}
-    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False}
-    res = proof.retest(p, _access_rows(), send)
+    p = {"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": SECRET, "reflection": False,
+         "owner_flow_id": 3}
+    res = proof.retest(p, _access_rows(), _owner_keeps(send))
     assert res["verdict"] == "fixed", res
     assert proof._page_similarity(again.encode(), STORED_PAGE.encode()) >= proof.WITNESS_SIMILARITY

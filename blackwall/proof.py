@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import html
 import json
+import random
 import re
 import sqlite3
 import threading
@@ -291,7 +292,10 @@ def normalize(proof: Any) -> dict:
         if "regex" in proof:
             raise ProofError("proof.regex was removed: the marker is plain text")
         out["flow_id"] = _flow_id(proof, "flow_id")
-        out["control_flow_id"] = _flow_id(proof, "control_flow_id")
+        # access mode: the control is required unless the exploit carries no session (checked against the flows in
+        # _check_marker); reflection mode: always required
+        out["control_flow_id"] = _flow_id(proof, "control_flow_id", required=False)
+        owner = _flow_id(proof, "owner_flow_id", required=False)
         marker = proof.get("marker")
         if not isinstance(marker, str) or not MIN_MARKER <= len(marker) <= MAX_MARKER:
             raise ProofError(f"proof.marker must be a string of {MIN_MARKER} to {MAX_MARKER} characters")
@@ -301,6 +305,17 @@ def normalize(proof: Any) -> dict:
         if refl and not any(c in marker for c in REFLECTION_CHARS):
             raise ProofError("proof.reflection needs a marker with at least one of < > \" ' "
                              "(an echo only proves something when markup characters come back unencoded)")
+        if refl and out["control_flow_id"] is None:
+            raise ProofError("proof.control_flow_id is required")
+        if refl and owner is not None:
+            raise ProofError("proof.owner_flow_id is for access mode only (whose data the marker is); a reflection "
+                             "proof has no owner")
+        if owner is not None:
+            if owner in (out["flow_id"], out["control_flow_id"]):
+                raise ProofError("proof.owner_flow_id must be another flow than flow_id and control_flow_id")
+            out["owner_flow_id"] = owner
+        if out["control_flow_id"] is not None and out["control_flow_id"] == out["flow_id"]:
+            raise ProofError("proof.control_flow_id must be another flow than flow_id")
         out.update(marker=marker, reflection=refl)
     elif kind == "oast":
         out["flow_id"] = _flow_id(proof, "flow_id")
@@ -343,7 +358,8 @@ def normalize(proof: Any) -> dict:
 
 
 _STATE_KEYS = ("action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id")
-_ID_KEYS = ("flow_id", "control_flow_id", "baseline_flow_id", "double_flow_id", "original_flow_id") + _STATE_KEYS
+_ID_KEYS = ("flow_id", "control_flow_id", "owner_flow_id", "baseline_flow_id", "double_flow_id",
+            "original_flow_id") + _STATE_KEYS
 
 
 def proof_flow_ids(proof: dict) -> list[int]:
@@ -362,7 +378,16 @@ def schedule(proof: dict) -> list[int]:
     """The flows of one verification in the order they are replayed (one entry per request)."""
     k = proof["kind"]
     if k == "replay_marker":
-        return [proof["flow_id"], proof["control_flow_id"]] * 2
+        # access mode, per round: exploit, control (when given), the owner's own view as the owner, then the same
+        # view as the exploit identity (built from the owner flow: charged as one more owner request); in round 1
+        # with a control also the owner's view as the control identity and without any session (the session
+        # witness: both identities are really logged in). See _owner_rows.
+        rnd = [proof["flow_id"]] + ([proof["control_flow_id"]] if proof.get("control_flow_id") else [])
+        if proof.get("reflection") or not proof.get("owner_flow_id"):
+            return rnd * 2
+        own = proof["owner_flow_id"]
+        extra = [own, own] if proof.get("control_flow_id") else []
+        return rnd + [own, own] + extra + rnd + [own, own]
     if k == "oast":
         return [proof["flow_id"]]
     if k == "state_change":
@@ -592,6 +617,8 @@ def identity_only_variant(a, b) -> tuple[Optional[str], str]:
 
 def describe_diff(proof: dict, rows: dict) -> str:
     """Short text of how the control differs from the exploit request (for proof_result / the report)."""
+    if not proof.get("control_flow_id"):
+        return "no control: the exploit request carries no session (the owner's view without its session is the check)"
     a, b = rows[proof["flow_id"]], rows[proof["control_flow_id"]]
     ch, _ = one_param_variant(a, b)
     if ch:
@@ -672,12 +699,14 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
                              f"{scheme}://{host}:{port}{path}: the proof must replay the finding's own request")
     kind = proof["kind"]
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
-        for n, a in enumerate(ids):
-            for b in ids[n + 1:]:
+        # the owner flow of an access proof is the OWNER's own view (another request): bound in _check_marker
+        bound = [i for i in ids if i != proof.get("owner_flow_id")]
+        for n, a in enumerate(bound):
+            for b in bound[n + 1:]:
                 if (why := bind_reason(a, rows[a], b, rows[b])):
                     raise ProofError(why)
     if kind == "replay_marker":
-        _check_marker(proof, rows, vuln_class)
+        _check_marker(proof, rows, vuln_class, owner)
     elif kind == "state_change":
         _check_state(proof, rows)
     elif kind == "oast":
@@ -718,11 +747,422 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
                 seen[ch[2]] = label
         if len(names) != 1:
             raise ProofError("all four variants must change the same single parameter of the original request")
+        _check_boolean(proof, rows, names.pop())
 
 
-def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
-    fid, cid, marker = proof["flow_id"], proof["control_flow_id"], proof["marker"]
-    a, b = rows[fid], rows[cid]
+# -- differential: the four values are ONE boolean payload -----------------------------------------------------------
+# A differential proves a BOOLEAN injection: the input is evaluated as a condition. So the true and false values must
+# be the same payload (the "skeleton") in which only a comparison of two literals flips from evidently true to
+# evidently false (1=1 / 1=2, 'a'='a' / 'a'='b', 7*7==49 / 7*7==50): each true value has a false twin that is the same
+# text with one evaluable comparison flipped from true to false, and any two of the four values differ in at most
+# DIFF_MAX_SPAN characters (after taking away their common start and end). Two different file names, an existing / a
+# missing id, an empty / a filled value or a padded payload hold no such comparison, or differ outside it: they
+# show only "another value, another page", which any parameter does. The engine evaluates the literals itself, so
+# "true" and "false" are what the values say, not what the agent labels them.
+DIFF_MAX_SPAN = 24          # characters a true and a false value (or the two trues, the two falses) may differ in
+_B_NUM = r"-?\d{1,9}(?:\.\d{1,6})?"
+_B_ARITH = rf"{_B_NUM}(?:\s*[-+*]\s*{_B_NUM}){{0,3}}"
+_B_STR = r"'[^'\n]{0,32}'|\"[^\"\n]{0,32}\""
+# x' OR 'a'='a : the application's own quote closes the last one (at the end of the value, or of an XML text node)
+_B_OPEN = r"'[^'\n<]{0,32}(?=$|<)|\"[^\"\n<]{0,32}(?=$|<)"
+_B_GAP = r"(?:\s|/\*[^*]{0,20}\*/)*"               # whitespace or short SQL comments around the operator
+_B_CMP = re.compile(rf"(?<![\w.'\"\\])(?P<l>{_B_ARITH}|{_B_STR}){_B_GAP}"
+                    rf"(?P<op>===|!==|==|!=|<>|<=|>=|=|<|>){_B_GAP}(?P<r>{_B_ARITH}|{_B_STR}|{_B_OPEN})(?![\w.])")
+# constant conditions: LDAP absolute true / false filters (RFC 4526), XPath true() / false()
+_B_CONST = re.compile(r"\(&\)|\(\|\)|(?<![\w.])(?:true|false)\(\)", re.I)
+
+
+def _arith(text: str) -> Optional[float]:
+    """The value of a literal like 7*7 or 3+4 (numbers and + - * only), None otherwise."""
+    import ast
+    try:
+        node = ast.parse(text.replace(" ", ""), mode="eval").body
+    except (SyntaxError, ValueError):
+        return None
+
+    def ev(n) -> float:
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return float(n.value)
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            return -ev(n.operand)
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+            a, b = ev(n.left), ev(n.right)
+            return a + b if isinstance(n.op, ast.Add) else a - b if isinstance(n.op, ast.Sub) else a * b
+        raise ValueError
+    try:
+        return ev(node)
+    except ValueError:
+        return None
+
+
+def _b_truth(left: str, op: str, right: str) -> Optional[bool]:
+    """Whether ``left op right`` is evidently true / false whatever the interpreter; None when it depends on one
+    (a number against a string, strings equal but for case: a case-insensitive collation)."""
+    def val(t: str):
+        if t[0] in "'\"":
+            return "s", (t[1:-1] if len(t) >= 2 and t[-1] == t[0] else t[1:])
+        return "n", _arith(t)
+    (ka, a), (kb, b) = val(left), val(right)
+    if ka != kb or a is None or b is None:
+        return None
+    if ka == "s":
+        if a != b and a.lower() == b.lower():
+            return None
+        return {"=": a == b, "==": a == b, "===": a == b, "!=": a != b, "!==": a != b, "<>": a != b}.get(op)
+    eq = abs(a - b) < 1e-9
+    return {"=": eq, "==": eq, "===": eq, "!=": not eq, "!==": not eq, "<>": not eq,
+            "<": a < b and not eq, ">": a > b and not eq, "<=": a < b or eq, ">=": a > b or eq}[op]
+
+
+def _b_parts(text: str) -> list[tuple[int, int, bool, Optional[re.Match]]]:
+    """Every literal comparison (match) and constant condition (match None) of ``text`` the engine can evaluate, in
+    order, not overlapping: (start, end, truth, match)."""
+    found = [(m.start(), m.end(), _b_truth(m["l"], m["op"], m["r"]), m) for m in _B_CMP.finditer(text)]
+    found += [(m.start(), m.end(), m.group().lower() in ("(&)", "true()"), None) for m in _B_CONST.finditer(text)]
+    out, pos = [], 0
+    for s, e, t, m in sorted(found, key=lambda x: (x[0], x[1])):
+        if s < pos or t is None:
+            continue
+        out.append((s, e, t, m))
+        pos = e
+    return out
+
+
+def _b_shape(text: str) -> tuple[str, list[bool]]:
+    """(skeleton, truths): ``text`` with every literal comparison the engine can evaluate replaced by one mark, and
+    the truth of each, in order. A comparison it cannot evaluate stays text (so it must be identical everywhere)."""
+    esc = lambda x: x.replace("\x00", "\x00n")      # noqa: E731 - a NUL of the value never reads as a mark
+    out, pos, truths = [], 0, []
+    for s, e, t, _m in _b_parts(text):
+        out += [esc(text[pos:s]), "\x00c"]
+        truths.append(t)
+        pos = e
+    out.append(esc(text[pos:]))
+    return "".join(out), truths
+
+
+def _plain_value(row, pname: str) -> str:
+    """The value of parameter ``pname`` (a name of ``_params_of``) as the application reads it: query / form values
+    URL-decoded, a JSON string unquoted, an opaque body (XML, text) with its entities decoded; then percent-escapes
+    left in it decoded up to twice (a double-encoded payload)."""
+    kind, _, name = pname.partition(":")
+    if pname == "body":
+        text = html.unescape((row["req_body"] or b"").decode("utf-8", "replace"))
+    else:
+        vals: list[str] = []
+        if kind == "query":
+            vals = [v for k, v in parse_qsl(urlsplit(str(row["url"])).query, keep_blank_values=True) if k == name]
+        else:
+            body = row["req_body"] or b""
+            ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
+            bkind, _n = _body_params(ctype, body)
+            btext = body.decode("utf-8", "replace")
+            if bkind == "form":
+                vals = [v for k, v in parse_qsl(btext, keep_blank_values=True) if k == name]
+            elif bkind == "json":
+                for k, v in _json_leaves(json.loads(btext)):
+                    if k == name:
+                        j = json.loads(v)
+                        vals.append(j if isinstance(j, str) else v)
+        text = "\n".join(vals)
+    for _ in range(2):
+        if not re.search(r"%[0-9A-Fa-f]{2}", text):
+            break
+        text = unquote(text)
+    return text
+
+
+def _span(a: str, b: str) -> int:
+    """How many characters two values differ in once their common start and end are taken away (the longer side)."""
+    p = 0
+    while p < min(len(a), len(b)) and a[p] == b[p]:
+        p += 1
+    s = 0
+    while s < min(len(a), len(b)) - p and a[-1 - s] == b[-1 - s]:
+        s += 1
+    return max(len(a) - p - s, len(b) - p - s)
+
+
+BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values must be ONE payload in which ONE comparison "
+                 "of two literals is evidently true in both trues and evidently false in both falses, each value with "
+                 "its own literals, everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / a' AND 1=2-- / "
+                 "a' AND 2=3-- (numbers, or quoted strings of letters / digits: 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50), "
+                 "and an original value without any comparison that each of the four values starts with. The engine "
+                 "then sends the same payload again with literals of its own (N=N and N=M; for two single numbers "
+                 "also N<M and M<N). A value that only fetches other content (another file, page "
+                 "or record) is no condition, and there is no proof kind for that at present (path traversal, file "
+                 "include, template include): record it without a proof (a candidate), put what you saw in evidence, "
+                 "and a human confirms it")
+# LDAP (&) / (|) and XPath true() / false() have no literals the engine could replace with its own
+_CONST_NO_PROBE = ("the condition that flips is a constant (LDAP (&) / (|), XPath true() / false()): it has no literals, so "
+                   "the engine cannot send the same payload with fresh literals of its own to show that the difference "
+                   "follows the truth of the condition, not the characters. XPath: use a literal comparison instead "
+                   "(x' or 'a'='a / x' or 'a'='b). LDAP: there is no proof kind for it at present: record it without a "
+                   "proof (a candidate), put what you saw in evidence, and a human confirms it")
+_rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
+_PROBE_LABELS = ("engine probe: the comparison with fresh literals that make it TRUE",
+                 "engine probe: the comparison with fresh literals that make it FALSE",
+                 "engine probe 2: the same two fresh numbers in the order that makes it TRUE",
+                 "engine probe 2: the same two fresh numbers in the order that makes it FALSE")
+
+
+def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
+    """The static rule of a differential (above). -> {pname, true, k}: the true flow the engine builds its own probe
+    from and the index of its comparison that flips. Raises ProofError."""
+    trues, falses = proof["true_flow_ids"], proof["false_flow_ids"]
+    vals = {i: _plain_value(rows[i], pname) for i in (*trues, *falses)}
+    parts = {i: _b_parts(v) for i, v in vals.items()}
+    shapes = {i: _b_shape(v) for i, v in vals.items()}
+    q = lambda i: _scrub(repr(vals[i]))[:70]          # noqa: E731
+    name = pname.split(":", 1)[-1]
+
+    def flips(t: int, f: int) -> tuple[Optional[int], str]:
+        """(index of THE comparison that flips, "") when the false value is the true one with exactly one comparison
+        flipped from true to false and nothing else changed; else (None, what is wrong)."""
+        (st, tt), (sf, tf) = shapes[t], shapes[f]
+        if st != sf or len(tt) != len(tf):
+            return None, "outside"
+        ks = [n for n, (a, b) in enumerate(zip(tt, tf)) if a != b]
+        if len(ks) > 1:
+            return None, "several"
+        if len(ks) == 1 and tt[ks[0]] and not tf[ks[0]]:
+            return ks[0], ""
+        return None, "evidently"
+
+    # each true has its own false twin: the same skeleton, one comparison flipped (t1/f1 and t2/f2, either pairing);
+    # the twins may differ from each other in a few characters (below)
+    t1, t2 = trues
+    f1, f2 = falses
+    pairings = (((t1, f1), (t2, f2)), ((t1, f2), (t2, f1)))
+    good = next(((x, y) for x, y in pairings if flips(*x)[0] is not None and flips(*y)[0] is not None), None)
+    if good is None:
+        whys = {flips(t, f)[1] for t in trues for f in falses}
+        if "several" in whys and "evidently" not in whys:
+            raise ProofError(f"more than one comparison in {name} changes between a true and a false value ({q(t1)}, "
+                             f"{q(t2)} vs {q(f1)}, {q(f2)}): exactly ONE comparison may flip from true to false, the "
+                             f"others must stay as they are: {BOOLEAN_HOWTO}")
+        if "evidently" in whys or "several" in whys:
+            raise ProofError(f"no literal comparison in {name} is evidently true in both trues and evidently false in "
+                             f"both falses ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}): {BOOLEAN_HOWTO}")
+        raise ProofError(f"the true and false values of {name} ({q(t1)}, {q(t2)} vs {q(f1)}, {q(f2)}) differ outside "
+                         f"a literal comparison the engine can evaluate: {BOOLEAN_HOWTO}")
+    for a, b in [(t, f) for t in trues for f in falses] + [tuple(trues), tuple(falses)]:
+        if (w := _span(vals[a], vals[b])) > DIFF_MAX_SPAN:
+            raise ProofError(f"the values of {name} in flows {a} and {b} differ in {w} characters (at most "
+                             f"{DIFF_MAX_SPAN}: only the condition may change, not the size of the payload): "
+                             f"{BOOLEAN_HOWTO}")
+    flip = {}
+    for t, f in good:
+        k = flips(t, f)[0]
+        flip[t] = flip[f] = k
+    for i in (t1, *falses):
+        if parts[i][flip[i]][3] is None:
+            raise ProofError(_CONST_NO_PROBE)
+
+    # each value its own literals: 1=1 and 1==1 are the same condition twice (a value read as a number reads 1 both
+    # times), so they show nothing the first one did not
+    def lits(i: int) -> tuple[str, str]:
+        m = parts[i][flip[i]][3]
+        return (m["l"].replace(" ", ""), m["r"].replace(" ", "")) if m else ("", "")
+    for a, b, what in ((t1, t2, "true"), (f1, f2, "false")):
+        if lits(a) == lits(b):
+            raise ProofError(f"the two {what} values of {name} ({q(a)}, {q(b)}) compare the same literals "
+                             f"{lits(a)[0]!r} and {lits(a)[1]!r}: each value needs its own pair (1=1 and 2=2, "
+                             f"1=2 and 2=3), so that the literals themselves cannot be what the page reacts to: "
+                             f"{BOOLEAN_HOWTO}")
+    # the original value holds no condition: an answer that already reacts to a comparison in it (a filter that
+    # blocks 3=3) says nothing about the true / false values built from it
+    oid = proof.get("original_flow_id")
+    if oid in rows:
+        ov = _plain_value(rows[oid], pname)
+        if _b_parts(ov):
+            raise ProofError(f"the original value of {name} ({_scrub(repr(ov))[:70]}) already holds a comparison or "
+                             f"condition the engine evaluates: the original must be a plain value (the true and "
+                             f"false values add the condition to it): {BOOLEAN_HOWTO}")
+        # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
+        # word a filter blocks) says nothing about how the page answers the payload
+        if ov and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
+            raise ProofError(f"the {'true' if bad[0] in trues else 'false'} value of {name} ({q(bad[0])}) does not start "
+                             f"with the original value ({_scrub(repr(ov))[:70]}): each of the four values must be the "
+                             f"original with the condition added to it (1 / 1 AND 1=1, bob / bob' AND 'a'='a): "
+                             f"{BOOLEAN_HOWTO}")
+    info = {"pname": pname, "true": t1, "k": flip[t1]}
+    _probe_rows(rows, info, None)           # raises when the engine cannot build its own probe from this payload
+    return info
+
+
+def _probe_pieces(m: re.Match, want: bool, rng) -> Optional[list[tuple[int, int, str]]]:
+    """The literals of comparison ``m`` (positions in its value) replaced by fresh ones that make it ``want``:
+    [(start, end, new text)]. Numbers get random numbers (6 digits; 3 inside a product), quoted strings random
+    letters. ``rng`` None: placeholders (NNNNNN / MMMMMM) for the approval text. None when this comparison has no
+    literal the engine can replace (an empty string, a decimal, both sides sums)."""
+    l, r, op = m["l"], m["r"], m["op"]
+    ls, rs = m.start("l"), m.start("r")
+    if l[0] in "'\"" or r[0] in "'\"":
+        def inner(t: str, s: int) -> Optional[tuple[int, int]]:
+            stop = len(t) - 1 if len(t) >= 2 and t[-1] == t[0] else len(t)
+            return (s + 1, s + stop) if re.fullmatch(r"[A-Za-z0-9]{1,32}", t[1:stop]) else None
+        cl, cr = inner(l, ls), inner(r, rs)
+        if not cl or not cr:
+            return None
+        for _ in range(50):
+            a = "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6)) if rng else "nnnnnn"
+            b = a if want == (op in ("=", "==", "===")) else (
+                "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6)) if rng else "mmmmmm")
+            nl = l[:cl[0] - ls] + a + l[cl[1] - ls:]
+            nr = r[:cr[0] - rs] + b + r[cr[1] - rs:]
+            if rng is None or _b_truth(nl, op, nr) is want:
+                return [(cl[0], cl[1], a), (cr[0], cr[1], b)]
+        return None
+    if "." in l or "." in r:
+        return None
+    runs_l = [(ls + x.start(), ls + x.end()) for x in re.finditer(r"\d+", l)]
+    runs_r = [(rs + x.start(), rs + x.end()) for x in re.finditer(r"\d+", r)]
+    if len(runs_r) == 1:
+        free, fixed, fixed_left = runs_l, runs_r[0], False
+    elif len(runs_l) == 1:
+        free, fixed, fixed_left = runs_r, runs_l[0], True
+    else:
+        return None
+    width = 3 if "*" in l + r else 6
+    if rng is None:
+        return [(s, e, "N" * width) for s, e in free] + [(fixed[0], fixed[1], ("N" if want else "M") * 6)]
+    text, base = m.group(), m.start()
+
+    def put(pieces) -> str:
+        out = text
+        for s, e, new in sorted(pieces, reverse=True):
+            out = out[:s - base] + new + out[e - base:]
+        return out
+    for _ in range(50):
+        pieces = [(s, e, str(rng.randint(10 ** (width - 1), 10 ** width - 1))) for s, e in free]
+        mm = _B_CMP.fullmatch(put(pieces))
+        v = _arith(mm["r"] if fixed_left else mm["l"]) if mm else None
+        if v is None or v != int(v):
+            continue
+        neg = (l if fixed_left else r).lstrip().startswith("-")
+        d = rng.randint(1, 99999)
+        for x in (int(v), int(v) + d, int(v) - d):
+            if (x < 0) != neg or x == 0 and neg:
+                continue
+            got = pieces + [(fixed[0], fixed[1], str(abs(x)))]
+            mm = _B_CMP.fullmatch(put(got))
+            if mm and _b_truth(mm["l"], op, mm["r"]) is want:
+                return got
+    return None
+
+
+def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]]):
+    """A copy of ``row`` whose parameter ``pname`` reads ``plain`` with ``pieces`` replaced, every other parameter
+    unchanged. The replaced characters are letters and digits, which no URL / JSON / HTML encoding changes, so the same
+    characters are replaced in the raw URL / body, at the place that decodes to the right value (tried in turn). None
+    when there is none."""
+    cur, text = dict(row), plain
+    others = {k: v for k, v in _params_of(row).items() if k != pname}
+    alnum = re.compile(r"[A-Za-z0-9]+")
+    for s, e, new in sorted(pieces, reverse=True):
+        old, want = text[s:e], text[:s] + new + text[e:]
+        if alnum.fullmatch(old) and alnum.fullmatch(new):
+            forms = [(old, new)]
+        else:                           # an operator: in the encoding it has in the raw request (an XML body: &lt;)
+            encs = _OP_ENCODINGS[::-1] if pname == "body" else _OP_ENCODINGS
+            forms = list(dict.fromkeys((f(old), f(new)) for f in encs))
+        hit = None
+        for (fo, fn), field in [(x, y) for x in forms for y in ("url", "req_body")]:
+            hay = cur[field]
+            if not hay or hit is not None:
+                continue
+            isb = isinstance(hay, (bytes, bytearray))
+            hay = bytes(hay) if isb else str(hay)
+            needle, repl = (fo.encode(), fn.encode()) if isb else (fo, fn)
+            pos, tries = hay.find(needle), 0
+            while pos >= 0 and tries < 500 and hit is None:
+                cand = dict(cur, **{field: hay[:pos] + repl + hay[pos + len(needle):]})
+                if _plain_value(cand, pname) == want and \
+                        {k: v for k, v in _params_of(cand).items() if k != pname} == others:
+                    hit = cand
+                pos, tries = hay.find(needle, pos + 1), tries + 1
+        if hit is None:
+            return None
+        cur, text = hit, want
+    return cur
+
+
+def _order_pieces(m: re.Match, want: bool, rng, nm: tuple[str, str]) -> Optional[list[tuple[int, int, str]]]:
+    """The second probe of a comparison of two single numbers: the SAME two fresh numbers ``nm`` (N < M) on both
+    probes, only their order swapped, with an ordering operator (the proof's own when it is one, else ``<``):
+    ``N<M`` true, ``M<N`` false. Both carry the same tokens, so a page that reacts to how many different terms the
+    value holds (a search that lists its distinct terms) answers both alike. None when it cannot read ``want``."""
+    l, r, op = m["l"], m["r"], m["op"]
+    rl, rr = list(re.finditer(r"\d+", l)), list(re.finditer(r"\d+", r))
+    if len(rl) != 1 or len(rr) != 1 or "." in l + r:
+        return None
+    new_op = op if op in ("<", ">", "<=", ">=") else "<"
+    ls, rs = m.start("l"), m.start("r")
+    for a, b in (nm, nm[::-1]):
+        nl, nr = l[:rl[0].start()] + a + l[rl[0].end():], r[:rr[0].start()] + b + r[rr[0].end():]
+        if rng is None and (a, b) == (nm if want else nm[::-1]) or rng is not None and _b_truth(nl, new_op, nr) is want:
+            out = [(ls + rl[0].start(), ls + rl[0].end(), a), (rs + rr[0].start(), rs + rr[0].end(), b)]
+            if new_op != op:
+                out.append((m.start("op"), m.end("op"), new_op))
+            return out
+    return None
+
+
+# the encodings an operator character may have in the raw request (tried in turn; the decoded value decides)
+_OP_ENCODINGS = (lambda x: x, lambda x: quote(x, safe=""), lambda x: quote(x, safe="").lower(),
+                 lambda x: quote(quote(x, safe=""), safe=""), lambda x: quote(quote(x, safe=""), safe="").lower(),
+                 lambda x: html.escape(x, quote=False))
+
+
+def _probe_rows(rows: dict, info: dict, rng) -> list[dict]:
+    """The engine's own probe of a differential, built from the first true flow's flipping comparison: (1) fresh
+    literals, once true (N=N) and once false (N=M); (2) for a comparison of two single numbers also the same two
+    fresh numbers in both orders (N<M true, M<N false). ``rng`` None: placeholders, for the plan / approval text.
+    Raises ProofError when it cannot be built."""
+    t, pname = info["true"], info["pname"]
+    plain = _plain_value(rows[t], pname)
+    _s, _e, _t, m = _b_parts(plain)[info["k"]]
+    why = (f"the engine cannot build its own probe from the comparison {_scrub(m.group() if m else '')!r} of "
+           f"{pname.split(':', 1)[-1]} (it replaces the literals with fresh ones: numbers without decimals, quoted "
+           f"strings of letters / digits, one side a single number; two single numbers also in both orders with < "
+           f"or the proof's own ordering operator): {BOOLEAN_HOWTO}")
+    plans = [(want, label, _probe_pieces(m, want, rng) if m else None) for want, label in zip((True, False), _PROBE_LABELS)]
+    numeric = m is not None and m["l"][0] not in "'\"" and m["r"][0] not in "'\""
+    if numeric and len(re.findall(r"\d+", m["l"])) == 1 and len(re.findall(r"\d+", m["r"])) == 1:
+        if rng is None:
+            nm = ("N" * 6, "M" * 6)
+        else:
+            a, b = sorted(rng.sample(range(100000, 1000000), 2))
+            nm = (str(a), str(b))
+        plans += [(want, label, _order_pieces(m, want, rng, nm)) for want, label in zip((True, False), _PROBE_LABELS[2:])]
+    out = []
+    for want, label, pieces in plans:
+        row = _with_value(rows[t], pname, plain, pieces) if pieces else None
+        if row is None:
+            raise ProofError(why)
+        row["id"] = -abs(int(rows[t]["id"])) if "id" in row else -t
+        row["_label"] = label
+        if rng is not None:                 # the value the target gets reads as intended, and nothing else changed
+            st, tt = _b_shape(_plain_value(rows[t], pname))
+            sp, tp = _b_shape(_plain_value(row, pname))
+            if sp != st or tp != [want if n == info["k"] else x for n, x in enumerate(tt)]:
+                raise ProofError(f"the engine's own probe of {pname.split(':', 1)[-1]} did not read as intended")
+        out.append(row)
+    return out
+
+
+def _diff_info(proof: dict, rows: dict) -> dict:
+    """``_check_boolean``'s result for a proof whose flows were already checked."""
+    ch, _ = one_param_variant(rows[proof["original_flow_id"]], rows[proof["true_flow_ids"][0]])
+    if not ch:
+        raise ProofError("the true flow is not the original flow with one parameter value changed")
+    return _check_boolean(proof, rows, ch[0])
+
+
+def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Optional[str] = None) -> None:
+    fid, cid, marker = proof["flow_id"], proof.get("control_flow_id"), proof["marker"]
+    a, b = rows[fid], (rows[cid] if cid else None)
     if proof["reflection"]:
         if "xss" not in (vuln_class or "").lower():
             raise ProofError("proof.reflection is only for XSS findings (vuln_class containing 'xss'): for other "
@@ -736,15 +1176,145 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "") -> None:
         if not ch:
             raise ProofError(f"the control flow {cid} must be flow {fid} with ONE parameter value changed: {why}")
         return
-    for i in (fid, cid):
+    oid = proof.get("owner_flow_id")
+    mine = _session_identity(a)
+    if cid is None and mine:
+        raise ProofError(f"proof.control_flow_id is required: flow {fid} carries a session, so the control is the same "
+                         f"request sent with another identity that must NOT see the marker")
+    for i in [x for x in (fid, cid, oid) if x]:
         if marker_in_request(rows[i], marker):
             raise ProofError(
                 f"proof.marker appears in the request of flow {i} (raw, URL-decoded, JSON-unescaped or base64): an "
                 f"echo of your own input proves nothing (pick text only the response can contain; for XSS use "
                 f"reflection: true)")
-    desc, why = identity_only_variant(a, b)
-    if not desc:
-        raise ProofError(f"the control flow {cid} must be the same request as flow {fid} with another identity: {why}")
+    if cid is not None:
+        desc, why = identity_only_variant(a, b)
+        if not desc:
+            raise ProofError(f"the control flow {cid} must be the same request as flow {fid} with another identity: "
+                             f"{why}")
+    if mine:
+        # the control is a THIRD logged-in identity: a guest control only shows the page is closed to guests (a
+        # page every member may read would pass), the owner as control can never be "another identity"
+        ctl = _session_identity(b)
+        if not ctl:
+            raise ProofError(f"the control flow {cid} carries no session: the control must be the same request sent "
+                             f"with the session of a THIRD logged-in account (neither the exploit identity nor the "
+                             f"data owner) that must NOT see the marker; a guest seeing nothing only shows that the page "
+                             f"is closed to guests, not that it is closed to other members")
+        if ctl == mine:
+            raise ProofError(f"the control flow {cid} has the same session as the exploit flow {fid}: the control must "
+                             f"be a third logged-in account")
+    # Ownership witness: an access bug is "identity A sees data of identity B". Without B's own view of the data
+    # the engine cannot tell it from A seeing A's own data (a profile, a debug page showing the caller's session).
+    if not oid:
+        raise ProofError(OWNER_REQUIRED)
+    o = rows[oid]
+    if (str(o["scheme"]).lower(), str(o["host"]).lower(), int(o["port"])) != (
+            str(a["scheme"]).lower(), str(a["host"]).lower(), int(a["port"])):
+        raise ProofError(f"the owner flow {oid} is not on the scheme / host / port of flow {fid}")
+    if not plain_read(o):
+        raise ProofError(f"the owner flow {oid} is a {o['method']}{' with a body' if o['req_body'] else ''}: it must be "
+                         f"a plain read (GET or HEAD without a body), because the engine also sends it with the exploit "
+                         f"identity's session. " + OWNER_HOWTO)
+    owner = _session_identity(o)
+    if not owner:
+        raise ProofError(f"the owner flow {oid} carries no session (Cookie / Authorization / identity header): it must "
+                         f"be the data owner's own logged-in view of the data. " + OWNER_HOWTO)
+    if owner == mine:
+        raise ProofError(f"the owner flow {oid} has the same identity as the exploit flow {fid}: this data appears to "
+                         f"belong to the identity that requests it. " + OWNER_HOWTO)
+    if str(o["method"]).upper() == str(a["method"]).upper() and str(o["url"]) == str(a["url"]) \
+            and (o["req_body"] or b"") == (a["req_body"] or b""):
+        raise ProofError(f"the owner flow {oid} is the exploit request itself sent with another identity: two "
+                         f"identities that both see the data at the same address may share it or be the same user. "
+                         + OWNER_HOWTO)
+    if cid is not None and _session_identity(b) == owner:
+        raise ProofError(f"the control flow {cid} has the session of the data owner (flow {oid}): the owner may see "
+                         f"its own data; the control must be a third logged-in account")
+    stored = _col(o, "resp_plain")
+    if stored is None:
+        stored = _col(o, "resp_body")
+    if stored is None or marker.encode() not in bytes(stored)[:MAX_BODY]:
+        raise ProofError(f"the stored answer of the owner flow {oid} does not contain the marker: the owner's own view "
+                         f"must show the data the exploit reveals. " + OWNER_HOWTO)
+    # The marker was never SENT to this host (by this token / run; for a human, with an identity of this proof):
+    # otherwise the "owner's data" may be text the tester wrote into an account of its own (a second account's
+    # profile holding the first account's own session hash)
+    sent = marker_sent(marker, a, owner_key, [_session_identity(rows[i]) for i in (fid, cid, oid) if i])
+    if sent is not None:
+        raise ProofError(f"proof.marker appears in the request of flow {sent}, which was sent to this host "
+                         f"{_SENT_BY if owner_key is not None else 'with an identity of this proof'} "
+                         f"(raw, URL-decoded, JSON-unescaped or base64): text written to the target by the tester "
+                         f"cannot show whose data it is. Pick text of the owner's that was never sent")
+
+
+_SENT_BY = "by this agent token / run (or by a listener that stores no owner: the agent browser, the proxy)"
+
+
+def marker_sent(marker: str, a, owner_key: Optional[str], idents: list) -> Optional[int]:
+    """The id of a flow to the host / port of ``a`` whose request carries ``marker`` (``marker_in_request``), among the
+    flows of ownership key ``owner_key`` (an agent: everything that token / run sent, and every flow without an owner,
+    such as the agent listener's), or for a human (None) the flows with one of the session identities ``idents``. None when there is none."""
+    m = marker.lower()
+    b64 = [e.decode().rstrip("=") for e in (base64.b64encode(marker.encode()), base64.urlsafe_b64encode(marker.encode()))]
+    conn = db.connect()
+    try:
+        q = "SELECT id, url, req_headers, req_body FROM flows WHERE host=? AND port=?"
+        args: list = [str(a["host"]).lower(), int(a["port"])]
+        if owner_key is not None:
+            # with the flows that have no owner: the agent listener (agent browser, a caged agent's curl) stores its
+            # traffic without one, so a write the agent made there counts too (this can only refuse more)
+            q, args = q + " AND (owner=? OR owner IS NULL)", args + [owner_key]
+        for r in conn.execute(q, args):
+            if owner_key is None and _session_identity(r) not in idents:
+                continue
+            raw = " ".join([str(r["url"]), str(r["req_headers"] or ""),
+                            (r["req_body"] or b"").decode("utf-8", "replace")])
+            if not any(c in raw for c in "%\\+"):          # nothing to decode: the plain text is every variant
+                if m in raw.lower() or any(e in raw for e in b64):
+                    return int(r["id"])
+                continue
+            if marker_in_request(r, marker):
+                return int(r["id"])
+    finally:
+        conn.close()
+    return None
+
+
+OWNER_HOWTO = ("Give owner_flow_id: a request you sent with the OWNER's session (another account than the exploit "
+               "identity) to a page where the owner sees its OWN data by its session (its profile, its order list, its "
+               "default page), whose answer holds the marker; the engine replays it as the owner (marker present) "
+               "and with the exploit identity's session (marker must be absent: there the exploit identity sees its "
+               "own data, not the owner's)")
+OWNER_REQUIRED = ("proof.owner_flow_id is required in access mode: the marker must be shown to be ANOTHER identity's "
+                  "data, otherwise this data may belong to the identity that requests it (a page that shows every user "
+                  "their own session or profile is not an access bug). " + OWNER_HOWTO)
+
+
+def _as_identity(row, ident_row, label: str = "") -> dict:
+    """A copy of ``row`` sent as the identity of ``ident_row``: its Cookie / Authorization / identity headers replaced
+    by those of ``ident_row`` (none when it has none, or when ``ident_row`` is None). Its id is the negative of the
+    row's (a derived request with no stored answer of its own)."""
+    d = dict(row)
+    hs = [[k, v] for k, v in _headers_of(row) if k.lower() not in IDENTITY_HEADERS]
+    if ident_row is not None:
+        hs += [[k, v] for k, v in _headers_of(ident_row) if k.lower() in IDENTITY_HEADERS]
+    d["req_headers"] = json.dumps(hs)
+    d["id"] = -abs(int(row["id"]))
+    d["_label"] = label or _OWNER_AS_EXPLOIT
+    return d
+
+
+def _owner_rows(proof: dict, rows: dict) -> list:
+    """The owner-flow requests of one access verification, in the order of ``schedule``: None for the stored owner
+    request itself, else the request the engine builds from it (as the exploit identity; in round 1 with a control
+    also as the control identity and without any session)."""
+    own, fid, cid = proof["owner_flow_id"], proof["flow_id"], proof.get("control_flow_id")
+    oa = _as_identity(rows[own], rows[fid], _OWNER_AS_EXPLOIT)
+    first = [None, oa]
+    if cid:
+        first += [_as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL), _as_identity(rows[own], None, _OWNER_AS_GUEST)]
+    return first + [None, oa]
 
 
 # -- state_change: binding ---------------------------------------------------------------------------------------
@@ -893,9 +1463,16 @@ def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str
         verify_tls=False, follow_redirects=False, timeout=timeout, use_jar=False)
 
 
+_OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
+_OWNER_AS_CONTROL = "the owner's view sent with the control identity's session (built by the engine)"
+_OWNER_AS_GUEST = "the owner's view sent without any session (built by the engine)"
+
+
 def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     """``{cost, facts, unsafe_ids, costs}`` of one verification, from ``agentpolicy._plan_send_request`` (the function
-    the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says."""
+    the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says. The
+    requests the engine builds itself (the owner's view as the exploit identity, a differential's own probe) are
+    planned from the request they send and get a line of their own in the approval text."""
     per: dict[int, tuple[int, dict]] = {}
     for fid in dict.fromkeys(schedule(proof)):
         try:
@@ -914,14 +1491,40 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
                 c, f = per[fid]
                 per[fid] = (c, dict(f, unsafe=True, why=tuple(dict.fromkeys(
                     (*f["why"], "state_change proof: this replay changes state on the target")))))
+    own = proof.get("owner_flow_id") if proof["kind"] == "replay_marker" and not proof.get("reflection") else None
+    if own and per[own][1]["unsafe"]:
+        # the owner's view is replayed with the exploit identity's session too: it must be a read
+        raise ProofError(f"the owner flow {own} is not a plain read ({'; '.join(per[own][1]['why']) or 'unsafe method'})")
+
+    def derived(row, label: str, key: int) -> tuple[int, dict]:
+        try:
+            c, facts, _summ = agentpolicy._plan_send_request(request_of(row))
+        except agentpolicy.BadArgs as exc:
+            raise ProofError(f"the request the engine builds from flow {key} cannot be sent: {exc}")
+        return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400))
     sched = schedule(proof)
-    return {"cost": sum(per[f][0] for f in sched), "facts": [per[f][1] for f in sched],
+    out = [per[f] for f in sched]
+    if own:                     # the owner requests the engine builds itself (see _owner_rows)
+        built = iter(_owner_rows(proof, rows))
+        for n, f in enumerate(sched):
+            if f == own and (r := next(built)) is not None:
+                out[n] = derived(r, r["_label"], own)
+    if proof["kind"] == "differential":
+        t = proof["true_flow_ids"][0]
+        out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: picked at random when sent)", t)
+                for r in _probe_rows(rows, _diff_info(proof, rows), None)]
+    return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
 
 
 def approval_notes(proof: dict, rows: dict) -> list[str]:
     """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
     value) and what the reset does. Scrubbed single lines."""
+    if proof["kind"] == "differential":
+        return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
+                f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
+                f"(true: N=N, false: N=M; for two single numbers also N<M and M<N); the page must follow the truth of "
+                f"the condition"]
     if proof["kind"] != "state_change":
         return []
     a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
@@ -1089,11 +1692,20 @@ def _is_html(d: dict) -> bool:
 
 
 def _replay_marker(p: dict, rp: Replayer) -> dict:
-    fid, cid, marker = p["flow_id"], p["control_flow_id"], p["marker"]
+    fid, cid, marker = p["flow_id"], p.get("control_flow_id"), p["marker"]
+    oid = None if p["reflection"] else p.get("owner_flow_id")
     refl = p["reflection"]
     mode = "reflection" if refl else "access"
     diff = describe_diff(p, rp.rows)
     extra = {"mode": mode, "diff": diff}
+    if not refl and not oid:                      # an old stored proof reaches here only past the checks: never
+        return _fail(OWNER_REQUIRED, rp) | extra
+    if refl and not cid:
+        return _fail("proof.control_flow_id is required", rp) | extra
+    if oid:
+        extra["owner_flow_id"] = oid
+    anon = not _session_identity(rp.rows[fid])
+    built = _owner_rows(p, rp.rows) if oid else []
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
@@ -1105,20 +1717,86 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                          f"attachment): a browser never renders that body, so an echo in it is not XSS", rp) | extra
         if refl and not _is_html(d):
             return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
-        c = rp.replay(cid)
-        if (err := _failed(c)):
-            return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp) | extra
-        if marker in _text(c):
-            return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
-                         f"payload", rp) | extra
-        if d["status_code"] // 100 != c["status_code"] // 100:
-            return _fail(f"exploit and control answered {d['status_code']} and {c['status_code']}: a control must be "
-                         f"the same kind of answer (a missing object or a login page proves nothing)", rp) | extra
+        if cid:
+            c = rp.replay(cid)
+            if (err := _failed(c)):
+                return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp) | extra
+            if marker in _text(c):
+                return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
+                             f"payload", rp) | extra
+            if d["status_code"] // 100 != c["status_code"] // 100:
+                return _fail(f"exploit and control answered {d['status_code']} and {c['status_code']}: a control must "
+                             f"be the same kind of answer (a missing object or a login page proves nothing)", rp) | extra
+        if oid:
+            # (1) the marker is the OWNER's data: the owner's own view shows it; (3) it is not the exploit
+            # identity's own data: the same view, asked with the exploit identity's session, does not show it
+            o = rp.replay(oid)
+            if (err := _failed(o)):
+                return _fail(f"owner replay {n} of flow {oid} got no response: {err}", rp) | extra
+            if marker not in _text(o):
+                return _fail(f"marker not found in replay {n} of the owner flow {oid}: the owner's own view must show "
+                             f"the data the exploit reveals. " + OWNER_HOWTO, rp) | extra
+            oa = rp.replay(oid, row=built[1])
+            if (err := _failed(oa)):
+                return _fail(f"the owner flow {oid} sent with the exploit identity (round {n}) got no response: "
+                             f"{err}", rp) | extra
+            if marker in _text(oa):
+                return _fail(f"the owner flow {oid} sent with the exploit identity's session (round {n}) shows the "
+                             f"marker too: this data appears to belong to the identity that requests it (its own view "
+                             f"shows it), so seeing it is no access bug. " + OWNER_HOWTO, rp) | extra
+            if not anon and oa["status_code"] // 100 != o["status_code"] // 100:
+                return _fail(f"the owner flow {oid} answered the owner {o['status_code']} and the exploit identity "
+                             f"{oa['status_code']} (round {n}): the exploit identity's own view must be the same kind "
+                             f"of answer (a refusal or a login page shows nothing about whose data it is). "
+                             + OWNER_HOWTO, rp) | extra
+            if n == 1 and cid:
+                # Session witness: a session header is not a session (sid=doesnotexist, Bearer x). The owner's view
+                # asked as the control identity must be a page of its own (2xx, without the marker) and not the
+                # page a visitor without any session gets; the same for the exploit identity.
+                oc = rp.replay(oid, row=built[2])
+                on = rp.replay(oid, row=built[3])
+                for what, x in (("the control identity", oc), ("no session", on)):
+                    if (err := _failed(x)):
+                        return _fail(f"the owner flow {oid} sent with {what} got no response: {err}", rp) | extra
+                if oc["status_code"] // 100 != 2:
+                    return _fail(f"the owner flow {oid} sent with the control identity's session answered "
+                                 f"{oc['status_code']}: " + CONTROL_NOT_LOGGED_IN, rp) | extra
+                if marker in _text(oc):
+                    return _fail(f"the owner flow {oid} sent with the control identity's session shows the marker: the "
+                                 f"control identity sees this data as its own; the control must be a third account",
+                                 rp) | extra
+                if _same_answer(oc, on):
+                    return _fail(f"the owner flow {oid} answers the control identity's session as it answers a "
+                                 f"request without any session: " + CONTROL_NOT_LOGGED_IN, rp) | extra
+                if not anon and _same_answer(oa, on):
+                    return _fail(f"the owner flow {oid} answers the exploit identity's session as it answers a request "
+                                 f"without any session: the exploit identity does not appear to be logged in, so "
+                                 f"its access shows nothing a visitor without a session would not get", rp) | extra
     if refl:
         return _ok(f"marker came back verbatim (unencoded, text/html) in both replays of flow {fid} and is absent from "
                    f"control flow {cid} ({diff})", rp, **extra)
-    return _ok(f"marker seen by this identity in both replays of flow {fid} and absent for the control identity of "
-               f"flow {cid} ({diff}); whether that data is the other party's is for a human to judge", rp, **extra)
+    if anon:
+        # Without a session there is no "other identity" the data is kept from: a public page (a blog naming its
+        # author) shows the owner's data to everyone by design. The replay is recorded, the verdict stays a candidate.
+        return _fail(f"the replay held (the marker came back without a session in both replays of flow {fid}, the "
+                     f"owner's own view (flow {oid}) shows it and that view without a session does not), but this is "
+                     f"access without a session: whether the data is meant to be public the engine cannot decide, a "
+                     f"human confirms it. Not proven", rp) | extra | {"replay_held": True}
+    return _ok(f"marker seen by this identity in both replays of flow {fid}, absent for the control identity of flow "
+               f"{cid} ({diff}); it is the owner's data: shown by the owner's own view (flow {oid}) and absent from "
+               f"that view asked with the exploit identity's session; whether that data is private is for a human to "
+               f"judge", rp, **extra)
+
+
+CONTROL_NOT_LOGGED_IN = ("the control identity does not appear to be logged in (its session header is not a valid "
+                         "session there). Give a control flow sent with the session of a valid THIRD account (neither "
+                         "the exploit identity nor the data owner)")
+
+
+def _same_answer(a: dict, b: dict) -> bool:
+    """Two answers are the same page: the same status class and at least ``WITNESS_SIMILARITY`` of their pieces in
+    common once dynamic values are masked (``_page_similarity``)."""
+    return a["status_code"] // 100 == b["status_code"] // 100 and _page_similarity(_body(a), _body(b)) >= WITNESS_SIMILARITY
 
 
 def _oast_hit(fresh: str, since: float) -> Optional[dict]:
@@ -1326,8 +2004,36 @@ def _differential(p: dict, rp: Replayer) -> dict:
         if not _differs(sides[i], o, content) or any(not _differs(sides[i], sides[t], content) for t in tids):
             return _fail(f"no difference: the false flow {i} answers like the original flow {oid} (status "
                          f"{o[0][0]}, same length +-5 %, same content once the echo of the value is removed)", rp) | GONE
+    # The engine's own probe: the same payload with literals it picks now (N=N, N=M). The page must follow the TRUTH
+    # of the condition, not the characters the agent chose (a number read loosely, a search for the tokens, a filter
+    # that blocks 3=3): the true probe answers like the trues, the false probe like the falses.
+    try:
+        probes = _probe_rows(rp.rows, _diff_info(p, rp.rows), _rng)
+    except ProofError as exc:
+        return _fail(str(exc), rp)
+    for row, want in zip(probes, (True, False) * 2):
+        d = rp.replay(tids[0], row=row)
+        what = "true" if want else "false"
+        if (err := _failed(d)):
+            return _fail(f"the engine's own {what} probe (flow {tids[0]} with fresh literals) got no response: {err}", rp)
+        body = _body(d).decode("utf-8", "replace")
+        ch, _ = one_param_variant(rp.rows[oid], row)
+        if ch:
+            body, _amb = _uninject(body, ch[2], ch[1], orig_body)
+        got = [(d.get("status_code"), body)] * 2
+        like = (got[0][0] == o[0][0] and not _differs(got, o, content) and _len_close(len(body), len(o[0][1]), 0.02)
+                if want else
+                got[0][0] == o[0][0] and bool(_differs(got, o, content)) and _len_close(len(body), len(f1[0][1]), 0.02))
+        if not like:
+            return _fail(f"the engine's own {what} probe ({row['_label'].split(':')[0]}: the same payload with fresh "
+                         f"literals, "
+                         f"{_scrub(_plain_value(row, _diff_info(p, rp.rows)['pname']))[:60]!r}) answered status "
+                         f"{got[0][0]}, length {len(body)}, not like the {what} values (status {o[0][0]}, length "
+                         f"~{len((o if want else f1)[0][1])}): the difference comes from the literal values themselves, "
+                         f"not from whether the condition is true", rp)
     return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{len(o[0][1])}), two false variants alike and "
-               f"different from it: {_differs(sides[fids[0]], o, content)}", rp)
+               f"different from it: {_differs(sides[fids[0]], o, content)}; the engine's own probe with fresh "
+               f"literals (true and false) answered the same way", rp)
 
 
 def _state_change(p: dict, rp: Replayer) -> dict:
@@ -1535,9 +2241,9 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
     for i, r in rows.items():
         other = _session_identity(r)
         if other != ident and other and other == mine:
-            raise ProofError(f"session_from_flow_id={sid} carries the session of flow {i}, the control identity of this "
-                             f"proof: a retest as the control would always look fixed. Give a flow of the identity "
-                             f"that showed the bug")
+            raise ProofError(f"session_from_flow_id={sid} carries the session of flow {i}, another identity of this "
+                             f"proof (the control or the data owner): a retest as that identity would always look "
+                             f"fixed. Give a flow of the identity that showed the bug")
     out = {}
     for i, r in rows.items():
         d = dict(r)
@@ -1582,6 +2288,9 @@ def _answer_problem(seen: list[tuple[int, dict]], rows: dict, fresh_session: boo
         notes = [n for n in (d.get("session_notes") or []) if isinstance(n, str)]
         if any("truncated" in n or "still open" in n for n in notes):
             return f"the answer to the replay of flow {fid} was cut short (truncated): a partial body says nothing about a fix"
+        if fid < 0:
+            continue        # a request the proof builds itself (the owner's view as the exploit identity): no stored
+                            # answer; the proof judges it (no response or another kind of answer is a failure there)
         before = _col(rows[fid], "status_code")
         if before is None:
             return (f"the stored request of flow {fid} has no answer to compare with: the engine cannot tell whether the "
@@ -1660,8 +2369,10 @@ def _witness_flows(p: dict) -> tuple[list[tuple[int, bool]], bool]:
         return [(p["original_flow_id"], False)], False
     if k == "state_change":                     # the first read (before any action) or the control action
         return [(p["check_flow_id"], True), (p["control_action_flow_id"], False)], True
-    if k == "replay_marker":                     # reflection: the benign control; access without a session: the control
-        return [(p["control_flow_id"], False)], False
+    if k == "replay_marker":                     # reflection: the benign control; access without a session: the
+        if p.get("control_flow_id"):             # control, or (no control given) the owner's own view
+            return [(p["control_flow_id"], False)], False
+        return [(p["owner_flow_id"], False)], False
     return [(p["flow_id"], False)], False        # oast without a session: its own request answers as before
 
 
@@ -1733,6 +2444,18 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
             return "inconclusive", (f"the marker was in {sum(marker in _text(d) for d in mine)} of {len(mine)} replays "
                                     f"of flow {fid}: unstable, neither proven nor gone")
         what = "verbatim (unencoded) " if p["reflection"] else ""
+        oid = None if p["reflection"] else p.get("owner_flow_id")
+        if oid:
+            # the marker is the owner's data: it may simply have changed (a new secret, a renamed order). Only when
+            # the owner still sees it can its absence for the exploit identity mean a fix
+            own = [d for i, d in seen if i == oid] or [rp.replay(oid)]
+            o = own[-1]
+            if o.get("status_code") is None or marker not in _text(o):
+                return "inconclusive", (f"the marker is no longer in the replays of flow {fid}, but the owner's own view "
+                                        f"(flow {oid}) does not show it either: the owner's data changed (or the target "
+                                        f"no longer answers the owner as before), the marker is no longer valid, so its "
+                                        f"absence says nothing about a fix (record a new proof with the owner's current "
+                                        f"data)")
         return "fixed", f"the marker is no longer {what}in the response body of {len(mine)} replays of flow {fid}"
     if kind == "oast":
         if (why := _oast_unpolled(seen[-1][1].get("_sent_at", 0.0))):
@@ -1779,8 +2502,11 @@ def _summary(seen: list[tuple[int, dict]]) -> list[dict]:
     History flow id, the status, the body size and the time. No headers, no bodies."""
     out = []
     for fid, d in seen[:30]:
-        out.append({"of": fid, "flow_id": d.get("id"), "status": d.get("status_code"),
-                    "bytes": len(_body(d)), "ms": round(float(d.get("duration_ms") or 0.0))})
+        e = {"of": abs(fid), "flow_id": d.get("id"), "status": d.get("status_code"),
+             "bytes": len(_body(d)), "ms": round(float(d.get("duration_ms") or 0.0))}
+        if fid < 0:                 # a request the engine built from that flow (not the stored request itself)
+            e["built"] = d.get("_label") or "a request the engine built from this flow"
+        out.append(e)
     return out
 
 
@@ -1796,6 +2522,8 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
         t = time.time()
         d = inner(row, timeout)
         d["_sent_at"] = t
+        if isinstance(row, dict) and row.get("_label"):
+            d["_label"] = row["_label"]
         seen.append((int(row["id"]), d))
         return d
 

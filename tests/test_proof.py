@@ -43,8 +43,24 @@ class _H(BaseHTTPRequestHandler):
             m = re.search(r"SLEEP\((\d+)\)", q.get("q", ""))      # ... or a SQL-style one
             if m:
                 time.sleep(float(m.group(1)))
-        if u.path.startswith("/order/"):              # IDOR: needs a session, never checks WHOSE order it is
-            sid = (self.headers.get("Cookie") or "").replace("sid=", "")
+        sid = (self.headers.get("Cookie") or "").replace("sid=", "")
+        user = USERS.get(sid)
+        if u.path == "/orders":                       # the caller's OWN orders, by session (the owner's own view)
+            if user is None:
+                status, body = 401, "login"
+            else:
+                body = {"alice": "orders of alice: order 1 a book", "bob": f"orders of bob: order 2 {SECRET}",
+                        "carol": "orders of carol: none"}[user]
+        elif u.path in ("/dashboard", "/account"):    # the caller's OWN session data (debug=session shows its hash)
+            if user is None:
+                status, body = 401, "login"
+            elif u.path == "/account" or q.get("debug") == "session":
+                body = f"session of {user}: password_hash={HASHES[user]}"
+            else:
+                body = f"welcome {user}"
+        elif u.path == "/public/order/2":             # anonymous access: anyone reads bob's order without a session
+            body = f"order 2 of bob: {SECRET}"
+        elif u.path.startswith("/order/"):            # IDOR: needs a session, never checks WHOSE order it is
             n = u.path.rsplit("/", 1)[1]
             if sid not in ("alice", "bob", "carol"):
                 status, body = 401, "login"
@@ -53,8 +69,8 @@ class _H(BaseHTTPRequestHandler):
             else:
                 body = {"1": "order 1 of alice: a book", "2": "order 2 of bob: bobs-secret-7731"}.get(n, "no such order")
         elif u.path == "/bool":                        # boolean-based injection: a false AND condition empties the result
-            conds = re.findall(r"AND (\d+)=(\d+)", q.get("q", ""))
-            body = "no results" if any(a != b for a, b in conds) else "results: " + "r" * 600
+            conds = re.findall(r"AND (\d+)\s*(=|<|>)\s*(\d+)", q.get("q", ""))       # the target evaluates them
+            body = "no results" if any(not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op] for a, op, b in conds) else "results: " + "r" * 600
         elif u.path == "/json":                        # echoes as JSON (not HTML)
             ctype, body = "application/json", json.dumps({"q": q.get("q", "")})
         elif u.path == "/enc":                         # a page that HTML-encodes what it reflects
@@ -137,15 +153,24 @@ def _rm(fid, cid, marker, **kw):
 
 OWNER = "agent-token|main:test-run"          # the agent_api fixture: shared token + run header test-run
 ALICE, BOB, CAROL = ([["Cookie", f"sid={n}"]] for n in ("alice", "bob", "carol"))
+ALICE2 = [["Cookie", "sid=alice2"]]          # alice logged in a second time: another session, the same user
 SECRET = "bobs-secret-7731"
+USERS = {"alice": "alice", "alice2": "alice", "bob": "bob", "carol": "carol"}
+HASHES = {u: f"{n:x}" * 3 + "c0ffee" for n, u in ((0xa11ce5, "alice"), (0xb0b0b0, "bob"), (0xca201, "carol"))}
 
 
 # -- replay_marker: real bugs still prove --------------------------------------------------
+def _bob_view(c, scope):
+    """Bob's own view of his data (his order list, by his session): the owner flow of an access proof."""
+    return _flow(c, scope, "/orders", headers=BOB)
+
+
 def _idor(c, scope):
-    """Alice (the attacker) reads Bob's order; the control is the SAME request as Carol, who sees an empty page."""
+    """Alice (the attacker) reads Bob's order; the control is the SAME request as Carol, who sees an empty page; the
+    owner flow is Bob's own order list, which shows the secret to Bob and not to Alice."""
     v = _flow(c, scope, "/order/2", headers=ALICE)
     ctl = _flow(c, scope, "/order/2", headers=CAROL)
-    return v, _rm(v, ctl, SECRET)
+    return v, _rm(v, ctl, SECRET, owner_flow_id=_bob_view(c, scope))
 
 
 def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api, scope):
@@ -153,12 +178,17 @@ def test_idor_with_two_identities_is_proven_and_replays_are_in_history(agent_api
     r = _record(agent_api, scope, [victim], p, path="/order/2", vuln_class="idor")
     pr = r["proof_result"]
     assert r["status"] == "proven" and pr["passed"] and pr["mode"] == "access"
-    assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"]
+    assert "Cookie" in pr["diff"] and "human to judge" in pr["reason"] and pr["owner_flow_id"] == p["owner_flow_id"]
     ids = pr["replay_flow_ids"]
-    assert len(ids) == 4 and victim not in ids
+    # per round: exploit, control, owner, owner's view as alice; round 1 also the owner's view as the control and
+    # without a session (the session witness: a visitor gets another answer)
+    assert len(ids) == 10 and victim not in ids
+    codes = []
     for i in ids:
         d = agent_api.human.get(f"/api/flows/{i}").json()
-        assert d["source"] == "proof" and d["status_code"] == 200
+        assert d["source"] == "proof"
+        codes.append(d["status_code"])
+    assert codes.count(200) == 9 and codes[5] != 200, codes
     got = agent_api.get("/api/agent/findings").json()["findings"]
     assert got[-1]["id"] == r["id"] and got[-1]["status"] == "proven" and got[-1]["token_id"] == "agent-token"
 
@@ -171,7 +201,8 @@ def test_idor_control_must_be_the_same_request_and_the_same_kind_of_answer(agent
     assert r.status_code == 400 and "byte-identical" in r.json()["detail"]
     v = _flow(agent_api, scope, "/order/2", headers=ALICE)
     nobody = _flow(agent_api, scope, "/order/2", headers=[["Cookie", "sid=nobody"]])      # 401: a login page
-    res = _record(agent_api, scope, [v], _rm(v, nobody, SECRET), path="/order/2", vuln_class="idor")
+    res = _record(agent_api, scope, [v], _rm(v, nobody, SECRET, owner_flow_id=_bob_view(agent_api, scope)),
+                  path="/order/2", vuln_class="idor")
     assert res["status"] == "candidate" and "same kind of answer" in res["proof_result"]["reason"]
     same = _flow(agent_api, scope, "/order/2", headers=ALICE)                # the identical request is no control
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], _rm(v, same, SECRET), path="/order/2"))
@@ -232,15 +263,21 @@ def test_static_marker_needs_a_control_and_fails_against_one(agent_api, scope):
                                                                              "marker": "hello a"}))
     assert r.status_code == 400 and "control_flow_id is required" in r.json()["detail"]
     ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)             # the page holds the text whoever asks
-    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello a"))
+    own = _flow(agent_api, scope, "/m?q=a&o=1", headers=BOB)
+    res = _record(agent_api, scope, [fid], _rm(fid, ctl, "hello a", owner_flow_id=own))
     assert res["status"] == "candidate" and "control flow" in res["proof_result"]["reason"]
 
 
 def test_marker_only_in_a_response_header_does_not_count(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=a", headers=ALICE)
     ctl = _flow(agent_api, scope, "/m?q=a", headers=CAROL)
-    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "pocmarker-hdr"))
-    assert r["status"] == "candidate" and "marker not found in the response body of replay 1" in r["proof_result"]["reason"]
+    own = _flow(agent_api, scope, "/m?q=b", headers=BOB)
+    # refused at record time already: the owner's stored answer has the marker only in a header, not in its body
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid], _rm(fid, ctl, "pocmarker-hdr", owner_flow_id=own)))
+    assert r.status_code == 400 and "does not contain the marker" in r.json()["detail"]
+    # and the replay itself searches bodies only
+    res = proof.run(proof.normalize(_rm(fid, ctl, "pocmarker-hdr", owner_flow_id=own)), proof.load_flows([fid, ctl, own]))
+    assert not res["passed"] and "marker not found in the response body of replay 1" in res["reason"]
 
 
 def test_marker_that_is_an_echo_of_the_request_is_refused_in_any_cheap_encoding(agent_api, scope):
@@ -288,7 +325,8 @@ def test_regex_is_gone_and_the_marker_is_plain_text_of_six_characters(agent_api,
 def test_marker_missing_names_the_replay(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=abc", headers=ALICE)
     ctl = _flow(agent_api, scope, "/m?q=abc", headers=CAROL)
-    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "NOPE-NOPE"))
+    own = _flow(agent_api, scope, "/orders", headers=BOB)
+    r = _record(agent_api, scope, [fid], _rm(fid, ctl, "orders of bob", owner_flow_id=own))
     assert r["status"] == "candidate"
     assert r["proof_result"]["reason"] == f"marker not found in the response body of replay 1 of flow {fid}"
     assert len(r["proof_result"]["replay_flow_ids"]) == 1
@@ -543,10 +581,14 @@ def _bool_flows(c, scope, path="/bool", name="q", orig="a", t=("1=1", "2=2"), f=
 def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_api, scope):
     o, ts, fs = _bool_flows(agent_api, scope)
     r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 10
-    # a "true" pair that does not behave like the original is not a boolean test
-    r2 = _record(agent_api, scope, [o, *ts, *fs], _diff(o, fs, ts), path="/bool")
-    assert r2["status"] == "candidate" and "original ~ true" in r2["proof_result"]["reason"]
+    # 5 flows twice, then the engine's own probe (the true payload with fresh literals: N=N, N=M, N<M, M<N)
+    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 14
+    # swapped labels: the engine evaluates the literals itself, so "trues" that are evidently false are refused ...
+    r2 = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, fs, ts), path="/bool", vuln_class="sqli"))
+    assert r2.status_code == 400 and "evidently true in both trues" in r2.json()["detail"]
+    # ... and a "true" pair that does not behave like the original is not a boolean test when replayed either
+    r2 = proof.run(_diff(o, fs, ts), proof.load_flows([o, *ts, *fs]))
+    assert not r2["passed"] and "original ~ true" in r2["reason"]
 
 
 def test_differential_refuses_the_cheap_fakes(agent_api, scope):
@@ -575,17 +617,23 @@ def test_differential_refuses_the_cheap_fakes(agent_api, scope):
     r = post(_diff(o, [e, g], [f1, f2]))
     assert r.status_code == 400 and "same single parameter" in r.json()["detail"]
     # a different status is never a difference: 400/401 answers against 200s fail even with proper variants
+    # (four plain numbers hold no condition: refused at record time now; the replay judges the status all the same)
     t1 = _flow(agent_api, scope, "/d?len=600&status=201")
     t2 = _flow(agent_api, scope, "/d?len=600&status=202")
-    res = _record(agent_api, scope, [o], _diff(o, [t1, t2], [f1, f2]), path="/d", vuln_class="sqli")
-    assert res["status"] == "candidate" and "status difference alone is never proof" in res["proof_result"]["reason"]
+    r = post(_diff(o, [t1, t2], [f1, f2]))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]
+    res = proof.run(_diff(o, [t1, t2], [f1, f2]), proof.load_flows([o, t1, t2, f1, f2]))
+    assert not res["passed"] and "status difference alone is never proof" in res["reason"]
     # search / pagination: a value that just changes the amount of data is not true/false (the "trues" differ already)
     p10 = _flow(agent_api, scope, "/d?len=100")
     p10b = _flow(agent_api, scope, "/d?len=101")
+    p102 = _flow(agent_api, scope, "/d?len=102")
     p1 = _flow(agent_api, scope, "/d?len=1000")
     p2 = _flow(agent_api, scope, "/d?len=2000")
-    pg = _record(agent_api, scope, [p10], _diff(p10, [p10b, _flow(agent_api, scope, "/d?len=102")], [p1, p2]), path="/d")
-    assert pg["status"] == "candidate" and "do not answer alike" in pg["proof_result"]["reason"]
+    r = post(_diff(p10, [p10b, p102], [p1, p2]))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]
+    pg = proof.run(_diff(p10, [p10b, p102], [p1, p2]), proof.load_flows([p10, p10b, p102, p1, p2]))
+    assert not pg["passed"] and "do not answer alike" in pg["reason"]
 
 
 def test_an_echo_page_is_not_a_boolean_test(agent_api, scope):
@@ -593,6 +641,14 @@ def test_an_echo_page_is_not_a_boolean_test(agent_api, scope):
     o = _flow(agent_api, scope, "/m?q=aaaa")
     ts = [_flow(agent_api, scope, f"/m?q={v}") for v in ("bbbb", "cccc")]
     fs = [_flow(agent_api, scope, f"/m?q={v}") for v in ("dddd", "eeee")]
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, ts, fs), path="/m", vuln_class="sqli"))
+    assert r.status_code == 400 and "BOOLEAN injection" in r.json()["detail"]      # no condition at all
+    res = proof.run(_diff(o, ts, fs), proof.load_flows([o, *ts, *fs]))          # and the replay sees only an echo
+    assert not res["passed"] and "no difference" in res["reason"]
+    # the same with boolean-looking values: the echo of the value is undone, nothing is left
+    o = _flow(agent_api, scope, "/m?q=a")
+    ts = [_flow(agent_api, scope, "/m?q=" + v) for v in ("a%27+AND+1%3D1", "a%27+AND+2%3D2")]
+    fs = [_flow(agent_api, scope, "/m?q=" + v) for v in ("a%27+AND+1%3D2", "a%27+AND+2%3D3")]
     r = _record(agent_api, scope, [o], _diff(o, ts, fs), path="/m", vuln_class="sqli")
     assert r["status"] == "candidate" and "no difference" in r["proof_result"]["reason"]
 
@@ -609,12 +665,14 @@ def test_differential_no_difference_and_unstable_side(agent_api, scope):
     fs2 = [_flow(agent_api, scope, f"/d?len=1000&z=0&w={n}") for n in (4, 5)]
     rows = proof.load_flows([o2, *ts2, *fs2])
     assert not proof.run(_diff(o2, ts2, fs2), rows)["passed"]
-    # a page whose length really changes for the false values
+    # a page whose length really changes for the false values passes the replay of the five flows, but values
+    # without a comparison leave the engine nothing to build its own probe from: not proven
     o = _flow(agent_api, scope, "/d?len=1000")
     ts = [_flow(agent_api, scope, f"/d?len={n}") for n in (1001, 1002)]
     fs2 = [_flow(agent_api, scope, f"/d?len={n}") for n in (100, 101)]
     rows = proof.load_flows([o, *ts, *fs2])
-    assert proof.run(_diff(o, ts, fs2), rows)["passed"]
+    res = proof.run(_diff(o, ts, fs2), rows)
+    assert not res["passed"] and "BOOLEAN injection" in res["reason"], res
     # a side whose length differs between its own replays is not a proof
     seen = {}
 
@@ -844,8 +902,9 @@ def test_an_agent_cannot_prove_with_a_human_proxy_flow_or_another_tokens_flow(ag
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [theirs], _rm(theirs, ctl, SECRET), path="/order/2"))
     assert r.status_code == 400 and "not sent by this agent token" in r.json()["detail"]
     # a human may use any flow
-    ok = agent_api.human.post("/api/agent/findings", json=_finding(scope, [human_repeater], _rm(human_repeater, ctl, SECRET),
-                                                                    path="/order/2"))
+    ok = agent_api.human.post("/api/agent/findings", json=_finding(
+        scope, [human_repeater], _rm(human_repeater, ctl, SECRET, owner_flow_id=_bob_view(agent_api.human, scope)),
+        path="/order/2"))
     assert ok.status_code == 200 and ok.json()["status"] == "proven"
 
 
@@ -1063,13 +1122,14 @@ def test_replays_are_charged_and_audited(agent_api, scope):
     v, p = _idor(agent_api, scope)
     base = _used(agent_api)
     _record(agent_api, scope, [v], p, path="/order/2")
-    assert _used(agent_api) == base + 4
-    bad = _record(agent_api, scope, [v], p | {"marker": "NOPE-NOPE"}, path="/order/2")
-    assert bad["status"] == "candidate" and _used(agent_api) == base + 5      # failed on replay 1: 1 sent, 3 refunded
+    assert _used(agent_api) == base + 10
+    # "orders of bob" is in the owner's view only: the exploit misses it on replay 1
+    bad = _record(agent_api, scope, [v], p | {"marker": "orders of bob"}, path="/order/2")
+    assert bad["status"] == "candidate" and _used(agent_api) == base + 11     # failed on replay 1: 1 sent, 9 refunded
     rows = agent_api.human.get("/api/agent/audit", params={"limit": 50}).json()["audit"]
     tools = [r["tool"] for r in rows]
     assert "record_finding" in tools and tools.count("proof_replay") == 2
-    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 4]
+    assert sorted(r["requests"] for r in rows if r["tool"] == "proof_replay") == [1, 10]
 
 
 def test_budget_429_keeps_the_candidate(agent_api, scope):
@@ -1087,7 +1147,7 @@ def test_budget_429_keeps_the_candidate(agent_api, scope):
 def test_unsafe_method_follows_the_policy(agent_api, scope):
     fid = _flow(agent_api, scope, "/order/2", method="DELETE", headers=ALICE)
     ctl = _flow(agent_api, scope, "/order/2", method="DELETE", headers=CAROL)
-    p = _rm(fid, ctl, SECRET)
+    p = _rm(fid, ctl, SECRET, owner_flow_id=_bob_view(agent_api, scope))
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
     r = _record(agent_api, scope, [fid], p, path="/order/2")
     assert r["status"] == "candidate" and r["proof_result"]["reason"].startswith("verification needs approval ")
@@ -1101,7 +1161,7 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
     assert aid in again["proof_result"]["reason"]
     assert agent_api.human.post(f"/api/agent/approvals/{aid}/approve").status_code == 200
     ok = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 4 and _used(agent_api) == used + 4
+    assert ok["status"] == "proven" and len(ok["proof_result"]["replay_flow_ids"]) == 10 and _used(agent_api) == used + 10
     # deny
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
     d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
@@ -1117,8 +1177,9 @@ def test_te_flows_are_unsafe_and_cost_what_the_gate_says(agent_api, scope):
     smuggle = "0\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: x\r\n\r\n"
     fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body=smuggle)
     ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body=smuggle)
-    rows = proof.load_flows([fid, ctl])
-    p = _rm(fid, ctl, SECRET)
+    own = _bob_view(agent_api, scope)
+    rows = proof.load_flows([fid, ctl, own])
+    p = _rm(fid, ctl, SECRET, owner_flow_id=own)
     pl = proof.plan(p, rows)
     for i in (fid, ctl):
         gate_cost, facts, _ = agentpolicy._plan_send_request(proof.request_of(rows[i]))
@@ -1140,7 +1201,7 @@ def test_approval_text_shows_every_request_the_verification_will_send(agent_api,
     fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body="0\r\n\r\n")
     ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body="0\r\n\r\n")
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "ask"}})
-    _record(agent_api, scope, [fid], _rm(fid, ctl, SECRET), path="/order/2")
+    _record(agent_api, scope, [fid], _rm(fid, ctl, SECRET, owner_flow_id=_bob_view(agent_api, scope)), path="/order/2")
     pend = agent_api.human.get("/api/agent/approvals", params={"status": "pending"}).json()["approvals"]
     text = pend[0]["what"]
     host = scope.origin.split("//", 1)[1]
@@ -1159,8 +1220,9 @@ def test_human_verification_is_not_charged(agent_api, scope):
 def test_time_cap_stops_the_proof(agent_api, scope):
     fid = _flow(agent_api, scope, "/m?q=ZQ7x1ab")
     ctl = _flow(agent_api, scope, "/m?q=plain00")
-    rows = proof.load_flows([fid, ctl])
-    res = proof.run(proof.normalize(_rm(fid, ctl, "ZQ7x1ab", reflection=False)), rows, total_cap=0.0)
+    own = _bob_view(agent_api, scope)
+    rows = proof.load_flows([fid, ctl, own])
+    res = proof.run(proof.normalize(_rm(fid, ctl, "ZQ7x1ab", reflection=False, owner_flow_id=own)), rows, total_cap=0.0)
     assert not res["passed"] and "time cap" in res["reason"]
 
 

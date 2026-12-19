@@ -1158,6 +1158,8 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
         detail.insert(0, "this proof will change state on the target: " + ", ".join(changes))
         for n, line in enumerate(notes or ()):          # what changes (parameter, control vs exploit value), the reset
             detail.insert(1 + n, clean_text(line, 300))
+    else:                                               # e.g. the requests the engine builds itself (differential)
+        detail[1:1] = [clean_text(line, 300) for line in notes or ()]
     d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}
