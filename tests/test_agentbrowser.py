@@ -342,6 +342,58 @@ def test_real_click_opening_popup_follows_new_tab(tmp_path, monkeypatch):
         srv.shutdown()
 
 
+_EDGE_PAGE = (b"<title>login</title><style>body{margin:0;font:16px sans-serif} .row{width:700px;padding:20px 0}"
+              b" .wide{display:block;width:700px;text-align:left;position:relative}"
+              b" .cover{position:absolute;left:300px;top:0;width:400px;height:60px}</style>"
+              b"<h1>Sign in faster with passkeys</h1>"
+              b"<div class=row><div><a href='#' onclick=\"document.title='link';return false\">"
+              b"Continue without passkeys</a></div></div>"
+              b"<div class=row style='position:relative'><button class=wide style='height:60px'"
+              b" onclick=\"document.title='button'\">Use a password</button>"
+              b"<div class=cover onclick=\"document.title='cover'\"></div></div>")
+
+
+@pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+def test_real_click_by_text_hits_the_text_not_the_block(tmp_path, monkeypatch):
+    """Field (Auth0): browser_click(text="Continue without passkeys") missed the link. Its wrapper blocks have
+    the same innerText and come first in document order, so the widest one (up to <html>) was taken and its
+    middle clicked, far right of the left-aligned link. Now the innermost element is taken (its clickable
+    ancestor), and the click goes to the middle of the text itself: a wide button whose right part is
+    covered by another element is clicked on its text, not on the cover."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):      # also the "proxy": the browser sends absolute URLs
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(_EDGE_PAGE)))
+            self.end_headers()
+            self.wfile.write(_EDGE_PAGE)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True, "timeout": 10.0}))
+    s = agentbrowser.AgentSession("E", f"127.0.0.1:{srv.server_address[1]}", profile=tmp_path / "prof")
+    try:
+        s.nav("http://site.test/")
+        out = s.click(text="Continue without passkeys")
+        assert out["title"] == "link", out
+        assert out["clicked"]["x"] < 300 and out["clicked"]["on"] == "text"    # not the 700px block's middle
+        out = s.click(text="use a password")
+        assert out["title"] == "button" and out["clicked"]["on"] == "text", out
+        assert s.click(text="Continue without passkeys")["title"] == "link"
+        out = s.click(selector="button.wide")            # a selector still clicks the element's middle
+        assert out["title"] == "cover" and out["clicked"]["x"] == 350.0 and out["clicked"]["on"] == "element"
+    finally:
+        s.close()
+        srv.shutdown()
+
+
 def test_watcher_keeps_only_the_iframe_targets_it_attached_itself(fake, tmp_path):
     """Auto-attached workers/frames are dropped; an iframe target that _frame_eval is attaching is not."""
     s = agentbrowser.AgentSession("W", "127.0.0.1:8081", profile=tmp_path / "p")

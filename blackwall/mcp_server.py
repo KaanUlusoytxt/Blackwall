@@ -1894,7 +1894,11 @@ def browser_click(name: str = "A", selector: Optional[str] = None, text: Optiona
                   x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
     """Click with real mouse events. Target by CSS `selector`, by visible `text`, or by viewport x,y.
 
-    The element is scrolled into view first. If the click opens a new tab, the session follows it.
+    The element is scrolled into view first. `selector` clicks the middle of the element. `text` takes
+    the innermost visible element carrying the text (case-insensitive; the shortest such text wins), or
+    its clickable ancestor (a, button, role=button/link, label, ...), and clicks the middle of the text
+    itself when that point lands on the element, else the element's middle (`clicked.on` = "text" or
+    "element"). If the click opens a new tab, the session follows it.
     """
     return _ab("/click", {"name": name, "selector": selector, "text": text, "x": x, "y": y, "double": double})
 
