@@ -314,11 +314,21 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("POST", r"/api/agent/findings", "record_finding", False),
         ("GET", r"/api/agent/findings", "list_findings", True),
         ("POST", r"/api/agent/findings/\d+/verify", "verify_finding", False),
+        ("GET", r"/api/sitemap", "get_sitemap", False),
+        ("GET", r"/api/target/wordlists", "target_wordlists", True),
+        ("POST", r"/api/target/crawl", "crawl", False),
+        ("POST", r"/api/target/discover", "discover_content", False),
+        ("GET", r"/api/target/job/[\w-]+", "target_job", True),
+        ("POST", r"/api/target/job/[\w-]+/cancel", "target_job_cancel", False),
     ]
 ]
-_CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/cancel|recon/probe/([\w-]+)/cancel)$")
+_CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/cancel|recon/probe/([\w-]+)/cancel"
+                        r"|target/job/([\w-]+)/cancel)$")
 # Which routes start a background job (for max_concurrent_jobs) and where its id is returned.
 _JOB_TOOLS = {"run_intruder": "intruder", "run_authz": "tool", "probe_hosts": "tool"}
+_JOB_TOOLS.update({"crawl": "target", "discover_content": "target"})
+# Crawl / content discovery jobs (``/api/target/job/<id>``): an agent reads and cancels only its own.
+_TARGET_JOB_ID = re.compile(r"^/api/target/job/([\w-]+)(?:/cancel)?$")
 
 
 def route(method: str, path: str) -> Optional[tuple[str, bool]]:
@@ -807,6 +817,107 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
+# -- crawler / content discovery (Target) ------------------------------------------------
+# The rules below hold for AGENT callers only (a human's crawl / discovery is unchanged). They are checked
+# twice: here, before anything is charged or sent (400 + audit row), and again by the engine endpoint
+# (``web.app.api_crawl`` / ``api_discover``, agent context), which also applies the exclude pattern.
+AGENT_MAX_CRAWL_PAGES = 300       # most pages one agent crawl may fetch (more is refused, never clipped)
+AGENT_MAX_DISCOVERY = 2000        # most tries (words x extensions) one agent content discovery may send
+AGENT_MAX_EXTRA_WORDS = 200       # most words an agent may add to a built-in wordlist
+AGENT_MAX_WORD_LEN = 100          # longest extra word / extension an agent may give
+AGENT_MAX_EXCLUDE_TERMS = 20
+_EXCLUDE_TERM = re.compile(r"[A-Za-z0-9_\-./%=~]{1,64}")
+
+
+def agent_crawl_exclude(value: Any) -> str:
+    """The exclude pattern of an AGENT crawl: the default one (logout / sign-out / delete ...) ALWAYS, plus the
+    literal terms the agent gave ('|'-separated, matched case-insensitively anywhere in the URL). An agent can
+    add exclusions but never remove the default; its terms are escaped, so no regex of its own runs in the engine
+    (no catastrophic backtracking). Empty / missing / the default itself: the default only. ValueError if a term
+    is not a plain word."""
+    from blackwall import target
+    raw = "" if value is None else str(value)
+    if raw.strip() in ("", target.DEFAULT_EXCLUDE):
+        return target.DEFAULT_EXCLUDE
+    terms = [t for t in raw.split("|")]
+    if len(terms) > AGENT_MAX_EXCLUDE_TERMS or not all(_EXCLUDE_TERM.fullmatch(t) for t in terms):
+        raise ValueError(f"exclude: an agent gives at most {AGENT_MAX_EXCLUDE_TERMS} literal terms separated by '|' "
+                         "(letters, digits and - _ . / % = ~ only; no regex). They are added to the default "
+                         "exclusion (logout, sign-out, delete ...), which always applies.")
+    return target.DEFAULT_EXCLUDE + "|" + "|".join(re.escape(t) for t in dict.fromkeys(terms))
+
+
+def crawl_refusal(b: dict) -> Optional[str]:
+    """Why an AGENT may not start this crawl (``b``: the validated CrawlIn as a dict), or None."""
+    if b.get("js"):
+        return ("the browser crawler (js=true) is not available to an agent: its Chromium sends through the "
+                "proxy listener, outside the agent's send limits. Use the plain crawler (js=false).")
+    if b.get("submit_post_forms"):
+        return "an agent crawl never submits POST forms (submit_post_forms must be false)"
+    if b.get("login_url") or b.get("username") or b.get("password"):
+        return "login_url / username / password belong to the browser crawler, which an agent cannot use"
+    if int(b.get("max_pages") or 0) > AGENT_MAX_CRAWL_PAGES:
+        return f"max_pages={b.get('max_pages')}: an agent crawl may fetch at most {AGENT_MAX_CRAWL_PAGES} pages"
+    try:
+        agent_crawl_exclude(b.get("exclude"))
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def crawl_cost(b: dict) -> int:
+    """Requests one crawl can send: ``max_pages`` (the engine never fetches more) plus robots.txt itself (its
+    paths are pages and count against ``max_pages``; it is not fetched at max_depth 0)."""
+    pages = max(1, min(int(b.get("max_pages") or 0), 5000))
+    return pages + (1 if b.get("robots") and max(0, min(int(b.get("max_depth") or 0), 20)) > 0 else 0)
+
+
+def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
+    """Why an AGENT may not start this content discovery (``b``: the validated DiscoverIn as a dict; ``words`` /
+    ``exts``: what the engine will try, from ``web.app._discover_words``), or None."""
+    from blackwall import target
+    if b.get("wordlist") and b["wordlist"] not in target.wordlists():
+        return f"wordlist: an agent may use only the built-in wordlists ({', '.join(target.wordlists())})"
+    extra = b.get("words") or []
+    if len(extra) > AGENT_MAX_EXTRA_WORDS:
+        return f"an agent may add at most {AGENT_MAX_EXTRA_WORDS} extra words (got {len(extra)})"
+    if any(len(str(w)) > AGENT_MAX_WORD_LEN for w in extra) or \
+            any(len(str(e)) > AGENT_MAX_WORD_LEN for e in (b.get("extensions") or [])):
+        return f"extra words and extensions may be at most {AGENT_MAX_WORD_LEN} characters long"
+    if int(b.get("recursion") or 0) != 0:
+        return "recursion is not available to an agent (its request count is not known in advance): use 0"
+    if b.get("robots"):
+        return ("robots=true is not available to an agent (robots.txt decides how many paths are fetched): "
+                "use robots=false")
+    total = len(words) * len(exts)
+    if total > AGENT_MAX_DISCOVERY:
+        return (f"{len(words)} words x {len(exts)} extension(s) = {total} tries; an agent content discovery may "
+                f"send at most {AGENT_MAX_DISCOVERY}")
+    return None
+
+
+def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
+    """(cost, summary) of an agent crawl / content discovery; BadArgs if the agent rules refuse it."""
+    if tool == "crawl":
+        why = crawl_refusal(b)
+        if why:
+            raise BadArgs(why)
+        cost = crawl_cost(b)
+        return cost, {"start_url": _url_summary(b.get("start_url") or ""), "max_pages": b.get("max_pages"),
+                      "max_depth": b.get("max_depth"), "robots": bool(b.get("robots")),
+                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost}
+    try:
+        words, exts = _engine()._discover_words(m)
+    except ValueError as exc:
+        raise BadArgs(str(exc))
+    why = discover_refusal(b, words, exts)
+    if why:
+        raise BadArgs(why)
+    cost = len(words) * len(exts) + 1               # + the "not found" baseline request
+    return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
+                  "words": len(words), "extensions": exts[:10], "max_requests_est": cost}
+
+
 def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
@@ -837,6 +948,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         hosts = len(f["entries"]) or max_hosts
         cost = hosts * len(f["schemes"]) * _hops(bool(b["follow_redirects"]))   # a redirect hop is a request too
         summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
+    elif tool in ("crawl", "discover_content"):
+        cost, summ = _plan_target(tool, m, b)
     elif tool == "exploit_server":
         action = str(b.get("action", "STORE"))
         # STORE / ACCESS_LOG: one request. VIEW_EXPLOIT / DELIVER_TO_VICTIM: the POST, up to 3 redirect hops
@@ -868,6 +981,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     elif tool in ("get_history", "get_flow", "get_ws_messages", "check_oast", "job_status", "scope_read", "get_agent_status",
                   "list_findings", "verify_finding"):
         summ = {"query": redact(query, 120)} if query else {}
+    elif tool in ("get_sitemap", "target_job", "target_wordlists"):
+        summ = {"query": redact(query, 120)} if query else {}
     else:
         summ = {}
     detail: list[str] = []
@@ -879,6 +994,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
             cats.append("unsafe_method")
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
+        cats.append("large_job")
+    if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
     return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
             "canon": b if m is not None else None}
@@ -1240,6 +1357,15 @@ async def handle(request, call_next, key: str, label: str = ""):
         if jid not in run.owned:                    # an agent stops only the jobs its own token started
             run.blocked += 1
             msg = "An agent token may cancel only the jobs it started itself. Nothing was cancelled."
+            row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
+                   "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
+            await asyncio.to_thread(_audit_insert, row)
+            return _refuse(403, msg)
+    if tool in ("target_job", "target_job_cancel"):
+        m = _TARGET_JOB_ID.match(path.rstrip("/"))
+        if not m or run.owned.get(m.group(1)) != "target":    # someone else's job and an unknown id: same answer
+            run.blocked += 1
+            msg = "An agent token may read or cancel only the crawl / discovery jobs it started itself."
             row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
                    "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
             await asyncio.to_thread(_audit_insert, row)

@@ -1326,11 +1326,27 @@ TARGET_JOBS: dict[str, dict] = {}
 
 @app.get("/api/sitemap")
 def api_sitemap(host: Optional[str] = None):
+    agent = bool(netguard.agent_ctx.get())
     conn = db.connect()
     try:
-        return target.sitemap(conn, host)
+        if not agent:
+            return target.sitemap(conn, host)
+        # an agent sees only hosts in its strict scope: an out-of-scope host is answered exactly like a host
+        # that has no data (its name and paths appear in no field)
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None)
     finally:
         conn.close()
+    return _agent_sitemap(out, host)
+
+
+def _agent_sitemap(out: dict, host: Optional[str]) -> dict:
+    hidden = _oast_hidden_for_caller()      # a proof's fresh OAST label stays hidden until it is verified
+    out["hosts"] = [h for h in out["hosts"] if _agent_may_read(h["host"]) and not _oast_is_hidden(hidden, h["host"])]
+    if host:
+        nodes = out.get("nodes") if out.get("host") == host else []
+        out["host"] = host
+        out["nodes"] = [n for n in nodes or [] if not _oast_is_hidden(hidden, n.get("path"), *n.get("params", []))]
+    return out
 
 
 @app.get("/api/target/find")
@@ -1406,6 +1422,11 @@ def _new_job(kind: str, **fields) -> str:
 
 
 async def _run_target_job(job: dict, coro) -> None:
+    if job.get("agent"):
+        # The task already runs with the caller's context (asyncio copies it), so the agent flag is set; it is
+        # set again from the job itself, so an agent's job can never run with human rules (netguard: strict
+        # scope + internal addresses at connect time; max redirects; History owner stays the caller's).
+        netguard.agent_ctx.set(True)
     try:
         await coro
     except Exception as exc:  # noqa: BLE001
@@ -1421,15 +1442,24 @@ async def api_crawl(c: CrawlIn):
             re.compile(c.exclude)
         except re.error as exc:
             raise HTTPException(400, f"Geçersiz regex: {exc}")
+    agent = bool(netguard.agent_ctx.get())
+    exclude = c.exclude
+    if agent:    # the agent rules (agentpolicy.crawl_refusal), again here: no browser crawl, no POST forms, page cap
+        why = agentpolicy.crawl_refusal(c.model_dump())
+        if why:
+            raise HTTPException(400, why)
+        exclude = agentpolicy.agent_crawl_exclude(c.exclude)     # the default exclusion always applies
     if c.js:
         return _start_js_crawl(c, u)
     job_id = _new_job(
         "crawl", start_url=str(u), max_pages=max(1, min(c.max_pages, 5000)),
         max_depth=max(0, min(c.max_depth, 20)), concurrency=max(1, min(c.concurrency, 20)),
-        delay_ms=max(0, c.delay_ms), timeout=c.timeout, verify_tls=c.verify_tls, exclude=c.exclude,
+        delay_ms=max(0, c.delay_ms), timeout=c.timeout, verify_tls=c.verify_tls, exclude=exclude,
         robots=c.robots, fetch_resources=c.fetch_resources, submit_get_forms=c.submit_get_forms,
         pages=[], queued=0, skipped=0)
     job = TARGET_JOBS[job_id]
+    if agent:
+        job["agent"] = True
     asyncio.create_task(_run_target_job(job, target.crawl(job)))
     return {"job_id": job_id}
 
@@ -1470,16 +1500,16 @@ async def api_discover(d: DiscoverIn):
         # ".../file.ext" -> its directory; ".../dir" -> ".../dir/"
         path = path.rsplit("/", 1)[0] + "/" if "." in path.rsplit("/", 1)[-1] else path + "/"
     base = str(u.copy_with(path=path, query=None, fragment=None))
-    words: list[str] = []
     try:
-        if d.wordlist:
-            words += target.load_wordlist(d.wordlist)
+        words, exts = _discover_words(d)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    words += [w.strip().lstrip("/") for w in d.words if w.strip() and not w.startswith("#")]
-    words = list(dict.fromkeys(words))
-    exts = list(dict.fromkeys([""] + [e.strip().lstrip(".") for e in d.extensions if e.strip()]))
     total = len(words) * len(exts)
+    agent = bool(netguard.agent_ctx.get())
+    if agent:    # the agent rules (agentpolicy.discover_refusal), again here: built-in lists, no recursion, caps
+        why = agentpolicy.discover_refusal(d.model_dump(), words, exts)
+        if why:
+            raise HTTPException(400, why)
     if not words:
         raise HTTPException(400, "Kelime listesi boş")
     if total > MAX_REQUESTS:
@@ -1490,8 +1520,22 @@ async def api_discover(d: DiscoverIn):
         concurrency=max(1, min(d.concurrency, 50)), delay_ms=max(0, d.delay_ms), timeout=d.timeout,
         verify_tls=d.verify_tls, robots=d.robots, total=total, hits=[], errors=[], baselines={})
     job = TARGET_JOBS[job_id]
+    if agent:
+        job["agent"] = True
     asyncio.create_task(_run_target_job(job, target.discover(job)))
     return {"job_id": job_id, "total": total}
+
+
+def _discover_words(d: "DiscoverIn") -> tuple[list[str], list[str]]:
+    """(words, extensions) a content discovery tries: the wordlist plus the extra words, deduplicated, and ""
+    (no extension) first. The agent policy charges ``len(words) * len(exts)`` (+1 baseline) from this."""
+    words: list[str] = []
+    if d.wordlist:
+        words += target.load_wordlist(d.wordlist)
+    words += [w.strip().lstrip("/") for w in d.words if w.strip() and not w.startswith("#")]
+    words = list(dict.fromkeys(words))
+    exts = list(dict.fromkeys([""] + [e.strip().lstrip(".") for e in d.extensions if e.strip()]))
+    return words, exts
 
 
 @app.get("/api/target/job/{job_id}")
@@ -1503,6 +1547,9 @@ def api_target_job(job_id: str):
     if job["kind"] == "discover":
         out["errors"] = job["errors"][-20:]
         out["error_count"] = len(job["errors"])
+    if netguard.agent_ctx.get():     # (the policy lets an agent read only its own jobs) password query values masked
+        out = {**out, **{k: [{**r, "url": agentpolicy.mask_url(r.get("url"))} for r in out[k]]
+                         for k in ("pages", "hits") if isinstance(out.get(k), list)}}
     return out
 
 
@@ -2927,7 +2974,7 @@ INTRUDER_JOBS: dict[str, dict] = {}
 
 def _agent_job_state(kind: str, job_id: str) -> Optional[str]:
     """State of a job an agent started (for the max_concurrent_jobs budget)."""
-    job = (INTRUDER_JOBS if kind == "intruder" else TOOL_JOBS).get(job_id)
+    job = (INTRUDER_JOBS if kind == "intruder" else TARGET_JOBS if kind == "target" else TOOL_JOBS).get(job_id)
     return job["state"] if job else None
 
 
@@ -2936,7 +2983,7 @@ agentpolicy.set_job_lookup(_agent_job_state)
 
 def _agent_job_cancel(kind: str, job_id: str) -> None:
     """Stop a job the agent policy says must end (its token was revoked or expired)."""
-    job = (INTRUDER_JOBS if kind == "intruder" else TOOL_JOBS).get(job_id)
+    job = (INTRUDER_JOBS if kind == "intruder" else TARGET_JOBS if kind == "target" else TOOL_JOBS).get(job_id)
     if job and job["state"] == "running":
         job["state"] = "cancelled"
 
@@ -4191,4 +4238,5 @@ AGENT_MODELS: dict[str, type] = {
     "browser_forget": AgentNameIn, "browser_close": AgentNameIn,
     "record_finding": agent_routes.FindingIn,
 }
+AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn})
 security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))
