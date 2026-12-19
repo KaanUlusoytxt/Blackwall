@@ -74,3 +74,15 @@ def test_select_flow_failure_drops_the_stale_flow():
     assert 'clearDetail("")' in _fn(app, '$("#clear").onclick', "\n};\n")
     rep = _fn(app, '$("#is-repeater").onclick', "\n  };\n")
     assert "Number(current.id) !== Number(it.flow_id)" in rep
+
+
+def test_saving_a_macro_keeps_unsaved_session_rules_and_its_message():
+    app = _app()
+    load = _fn(app, "async function macroLoad(selectId) {", "\n}\n")
+    assert "srRender()" not in load          # re-rendering from saved settings dropped unsaved rule rows
+    assert "srMacroOptionsUpdate()" in load
+    upd = _fn(app, "function srMacroOptionsUpdate() {", "\n}\n")
+    assert "#sr-rows .sr-macro" in upd and "dataset.macro" in upd
+    save = _fn(app, '$("#macro-save").onclick', "\n};\n")
+    # the "saved" message comes after macroLoad (whose macroShow empties the status line)
+    assert save.index("await macroLoad(") < save.index('ssMsg("#macro-state"')

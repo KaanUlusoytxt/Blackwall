@@ -2486,7 +2486,7 @@ async function macroLoad(selectId) {
   sel.appendChild(el("option", { value: "", text: ssMacros.length ? t("ss.pickMacro") : t("ss.noMacros") }));
   for (const m of ssMacros) sel.appendChild(el("option", { value: String(m.id), text: `#${m.id} ${m.name}` }));
   if (selectId != null) { sel.value = String(selectId); macroShow(ssMacros.find((m) => m.id === selectId) || null); }
-  srRender();
+  srMacroOptionsUpdate();
 }
 $("#macro-select").onchange = () => {
   const id = parseInt($("#macro-select").value, 10);
@@ -2514,8 +2514,8 @@ $("#macro-save").onclick = async () => {
   const r = macroCur.id
     ? await ssJson(`/api/macros/${macroCur.id}`, "PUT", body)
     : await ssJson("/api/macros", "POST", body);
+  if (r.ok) await macroLoad(r.data.id);   // macroShow empties the status line: show the result after it
   ssMsg("#macro-state", r.ok, r.data);
-  if (r.ok) macroLoad(r.data.id);
 };
 $("#macro-delete").onclick = async () => {
   if (!macroCur || !macroCur.id || !confirm(t("ss.deleteMacroConfirm"))) return;
@@ -2543,20 +2543,42 @@ $("#macro-run").onclick = async () => {
 function srRow(r) {
   r = r || { enabled: true, name: "", tools: ["repeater", "intruder"], hosts: [], macro_id: null,
              when: "always", invalid_where: "any", invalid_regex: "", update_params: true };
-  const macroOpts = [["", t("ss.pickMacro")]].concat(ssMacros.map((m) => [String(m.id), `#${m.id} ${m.name}`]));
+  const macroOpts = srMacroOpts();
   const row = el("div", { class: "ss-row" },
     el("input", { type: "checkbox", class: "sr-en", checked: !!r.enabled, title: t("ss.enabled") }),
     el("input", { type: "text", class: "sr-name ss-narrow", value: r.name, placeholder: t("ss.ruleName") }),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-rep", checked: r.tools.includes("repeater") }), " Repeater"),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-intr", checked: r.tools.includes("intruder") }), " Intruder"),
     el("input", { type: "text", class: "sr-hosts", value: r.hosts.join(" "), placeholder: t("ss.hostsAll") }),
-    elSelect(macroOpts, r.macro_id != null ? String(r.macro_id) : "", "sr-macro"),
+    srMacroSelect(macroOpts, r.macro_id != null ? String(r.macro_id) : ""),
     elSelect([["always", t("ss.whenAlways")], ["invalid", t("ss.whenInvalid")]], r.when, "sr-when"),
     elSelect([["any", t("ss.whereAny")], ["body", t("ss.whereBody")], ["status", t("ss.whereStatus")], ["location", "Location"]], r.invalid_where, "sr-where"),
     el("input", { type: "text", class: "sr-regex", value: r.invalid_regex, placeholder: t("ss.invalidRegexPh") }),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-upd", checked: !!r.update_params }), " " + t("ss.updateParams")),
     el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
   return row;
+}
+function srMacroOpts() {
+  return [["", t("ss.pickMacro")]].concat(ssMacros.map((m) => [String(m.id), `#${m.id} ${m.name}`]));
+}
+// The chosen macro id is kept on the element too: a rule drawn before the macro list arrived
+// has no option for its macro yet, so its select cannot hold the value by itself.
+function srMacroSelect(opts, value) {
+  const s = elSelect(opts, value, "sr-macro");
+  s.dataset.macro = value;
+  s.addEventListener("change", () => { s.dataset.macro = s.value; });
+  return s;
+}
+// Refresh only the macro choices of the rule rows on screen: re-rendering them from the last
+// saved settings threw away rules the user had added or edited but not saved yet.
+function srMacroOptionsUpdate() {
+  const opts = srMacroOpts();
+  for (const s of document.querySelectorAll("#sr-rows .sr-macro")) {
+    const v = s.dataset.macro != null ? s.dataset.macro : s.value;
+    s.innerHTML = "";
+    for (const [val, label] of opts) s.appendChild(el("option", { value: val, text: label }));
+    s.value = v;
+  }
 }
 function srRender() {
   if (!ssSettings) return;
