@@ -152,9 +152,9 @@ def _candidate(r):
 def test_boolean_sqli_in_a_cookie_is_proven_and_the_engine_probes_write_only_that_cookie(agent_api, tgt):
     r, ids = _record(agent_api, tgt, "/track")
     j = _proven(r)
-    assert len(j["proof_result"]["replay_flow_ids"]) == 14            # 2 x 5 replays + 4 engine probes
-    seen = [(p, dict(h)) for p, h in tgt.seen if p == "/track"][-14:]
-    probes = seen[-4:]
+    assert len(j["proof_result"]["replay_flow_ids"]) == 22            # 2 x 5 replays + 3 rounds of 4 engine probes
+    seen = [(p, dict(h)) for p, h in tgt.seen if p == "/track"][-22:]
+    probes = seen[-12:]
     for _p, h in probes:                    # each probe: TrackingId=<the payload with fresh literals>; session=s1
         m = re.fullmatch(r"TrackingId=abc' AND (\d+)(=|<)(\d+)--; session=s1", h["Cookie"])
         assert m, h["Cookie"]
@@ -162,7 +162,9 @@ def test_boolean_sqli_in_a_cookie_is_proven_and_the_engine_probes_write_only_tha
     ref = {k: v for k, v in seen[1][1].items() if k != "Cookie"}           # the first true replay
     assert all({k: v for k, v in h.items() if k != "Cookie"} == ref for _p, h in probes)
     ops = [re.search(r"\d+(=|<)\d+", h["Cookie"]).group(1) for _p, h in probes]
-    assert ops == ["=", "=", "<", "<"]
+    assert ops == ["=", "=", "<", "<"] * 3
+    lits = [re.search(r"AND (\d+)", h["Cookie"]).group(1) for _p, h in probes]
+    assert len(set(lits[0::4])) == 3                                  # each round with literals of its own
 
 
 def test_the_engine_probe_rows_change_only_the_cookie_value_byte_for_byte(agent_api, tgt):
@@ -341,8 +343,95 @@ def test_the_probe_lines_of_the_approval_text_show_the_probe_body_length(agent_a
     a, b = proof.plan(p, rows), proof.plan(p, rows)
     assert a["facts"] == b["facts"]                         # the approval fingerprint does not depend on the run
     built = [f for f in a["facts"] if "engine probe" in f["line"]]
-    assert len(built) == 4
+    assert len(built) == 4 * proof.PROBE_ROUNDS
     for f in built:
         cl = [x for x in f["framing"] if x.lower().startswith("content-length")]
         assert cl == [f"Content-Length: {f['body']}"], (f["framing"], f["body"])
     assert any(f["body"] != rows[ids[1]]["req_body"].__len__() for f in built)   # the probe's body is another size
+
+
+# -- every byte of the Cookie header outside the changed value stays -----------------------------------------------
+def _r(cookie, query="1"):
+    return {"method": "GET", "scheme": "http", "host": "h", "port": 80, "url": f"http://h/p?q={query}",
+            "req_body": b"", "req_headers": json.dumps([["Cookie", cookie]])}
+
+
+@pytest.mark.parametrize("cb", ["t=1; session =s1", "t=1;session= s1", "t=1; ; session=s1;", "t=1;\tsession\t=\ts1",
+                                "t=1;  session=s1", 't=1; session="s1"'])
+def test_cookie_header_formatting_counts_as_a_change(cb):
+    a = _r("t=1; session=s1")
+    ch, why = proof.one_param_variant(a, _r(cb, "2"), cookies=True)
+    assert ch is None, (cb, ch)
+    ch, why = proof.one_param_variant(a, _r(cb.replace("t=1", "t=2"), "1"), cookies=True)
+    assert ch is None, (cb, ch)
+
+
+def test_only_the_changed_value_may_differ_in_the_cookie_header():
+    a = _r("t=1;  session=s1 ;x=2")
+    assert proof.one_param_variant(a, _r("t=1;  session=s1' AND 1=1-- ;x=2"), cookies=True)[0] == \
+        ("cookie:session", "s1", "s1' AND 1=1--")
+    assert proof.one_param_variant(a, _r("t=1;  session=s1;x=2"), cookies=True)[0] is None
+
+
+# -- a session token as the original value is not written into reasons or the approval text ----------------------
+TOKEN = "SECRETSESSIONTOKEN9"
+
+
+def _tok_rows(vals, other="lang=en"):
+    return {i: dict(_r(f"{other}; session={v}"), id=i, source="repeater", owner=None, status_code=200,
+                    resp_body=b"x", resp_headers="[]") for i, v in enumerate(vals, 1)}
+
+
+@pytest.mark.parametrize("vals", [
+    [TOKEN, f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 1==1--", f"{TOKEN}' AND 2=1--", f"{TOKEN}' AND 2==1--"],  # same lits
+    [f"{TOKEN}' AND 3=3--", f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 2=2--", f"{TOKEN}' AND 1=2--", f"{TOKEN}' AND 2=3--"],
+    [TOKEN, f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 1=2--", f"{TOKEN}' AND 2=3--"],   # repeated
+    [TOKEN, f"{TOKEN}' OR 1=1--", f"{TOKEN}' AND 2=2--", f"{TOKEN}' AND 1=2--", f"{TOKEN}' AND 2=3--"],     # outside
+])
+def test_reasons_do_not_show_the_original_cookie_value(vals):
+    rows = _tok_rows(vals)
+    with pytest.raises(proof.ProofError) as e:
+        proof._check_one_param(_diff(1, 2, 3, 4, 5), rows)
+    assert TOKEN not in str(e.value) and "…" in str(e.value), str(e.value)
+
+
+def test_timing_reason_and_approval_text_do_not_show_the_original_cookie_value():
+    rows = _tok_rows([f"{TOKEN}' AND SLEEP(3)--", f"{TOKEN}' AND SLEEP(2)--", TOKEN])
+    p = {"kind": "timing", "flow_id": 1, "double_flow_id": 2, "baseline_flow_id": 3, "min_delay_s": 1.0}
+    with pytest.raises(proof.ProofError) as e:
+        proof._check_one_param(p, rows)
+    assert TOKEN not in str(e.value) and "…' AND SLEEP(3)--" in str(e.value), str(e.value)
+
+
+def test_the_probe_line_of_the_approval_text_names_the_cookie_with_placeholders(agent_api, tgt):
+    vals = [TOKEN, f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 2=2--", f"{TOKEN}' AND 1=2--", f"{TOKEN}' AND 2=3--"]
+    ids = [_flow(agent_api, tgt, "/track", f"TrackingId=abc; session={v}") for v in vals]
+    p = proof.normalize(_diff(*ids))
+    rows = proof.load_flows(ids)
+    pl = proof.plan(p, rows)
+    built = [f["line"] for f in pl["facts"] if "engine probe" in f["line"]]
+    assert built and all("cookie:session = …' AND " in ln for ln in built), built
+    assert any("NNNNNN=NNNNNN" in ln for ln in built) and any("MMMMMM<NNNNNN" in ln for ln in built), built
+    txt = json.dumps(pl["facts"]) + json.dumps(proof.approval_notes(p, rows))
+    assert TOKEN not in txt and "TrackingId=abc" not in txt
+    assert pl["cost"] == 10 + 4 * proof.PROBE_ROUNDS == 22
+
+
+def test_a_failed_probe_reason_does_not_show_the_original_cookie_value(agent_api, tgt):
+    tgt.state["valid"] = {TOKEN, "s1"}
+    vals = [TOKEN, f"{TOKEN}' AND 1=1--", f"{TOKEN}' AND 2=2--", f"{TOKEN}' AND 1=2--", f"{TOKEN}' AND 2=3--"]
+    # the payload is in the session cookie the page gates on: the trues are not valid sessions (a login page), the
+    # proof fails, and its reason must not carry the token
+    ids = [_flow(agent_api, tgt, "/track", f"TrackingId=abc; session={v}") for v in vals]
+    r = _post(agent_api, tgt, "/track", ids, _diff(*ids))
+    assert r.status_code == 200, r.text
+    assert TOKEN not in json.dumps(r.json()["proof_result"]), r.json()["proof_result"]
+
+
+# -- with_session: a session flow whose Cookie header cannot be split plainly is refused ---------------------------
+def test_with_session_refuses_a_quoted_or_odd_session_cookie(agent_api, tgt):
+    fid = _proven(_record(agent_api, tgt, "/track")[0])["id"]
+    for ck in ['TrackingId="z;z"; session=s2', "session=s2; TrackingId", "session=s2; x=1; x=2"]:
+        sess = _flow(agent_api, tgt, "/", ck)
+        r = agent_api.post(f"/api/agent/findings/{fid}/retest", json={"session_from_flow_id": sess})
+        assert r.status_code == 400 and "plain name=value pairs" in r.json()["detail"], (ck, r.text)

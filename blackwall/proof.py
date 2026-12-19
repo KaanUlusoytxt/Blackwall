@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import html
 import json
+import os
 import random
 import re
 import sqlite3
@@ -601,11 +602,16 @@ def _cookie_header(row) -> Optional[tuple[int, str]]:
 
 def _cookies_of(row) -> Optional[list[tuple[str, str]]]:
     """[(name, raw value)] of the request's Cookie header, in order; None when the cookies cannot be one parameter
-    each (several Cookie headers, a name twice: which value the application reads is not known)."""
+    each (several Cookie headers, a name twice: which value the application reads is not known; a piece without a
+    name, a double quote anywhere: a quoted value may hold ';', which parsers split differently)."""
     ch = _cookie_header(row)
     if ch is None:
         return None if any(k.lower() == "cookie" for k, _ in _headers_of(row)) else []
+    if '"' in ch[1]:
+        return None
     out = [(n, ch[1][s:e]) for n, s, e in _cookie_spans(ch[1])]
+    if any(not n for n, _ in out):
+        return None
     return out if len({n for n, _ in out}) == len(out) else None
 
 
@@ -619,11 +625,25 @@ def _cookie_diff(a, b) -> tuple[Optional[list[tuple[str, str, str]]], str]:
                       f"body (all other headers identical, identity headers included)")
     ca, cb = _cookies_of(a), _cookies_of(b)
     if ca is None or cb is None:
-        return None, ("the Cookie header is sent several times or names a cookie twice: a cookie value can be the "
-                      "changed parameter only in one Cookie header with distinct names")
+        return None, ("the Cookie header is sent several times, names a cookie twice, has a piece without a name or "
+                      "a double quote: a cookie value can be the changed parameter only in one Cookie header of plain "
+                      "name=value pairs with distinct names")
     if [n for n, _ in ca] != [n for n, _ in cb]:
         return None, "the Cookie headers name other cookies or in another order: only ONE cookie value may change"
-    return [(n, va, vb) for (n, va), (_m, vb) in zip(ca, cb) if va != vb], ""
+    changed = [(n, va, vb) for (n, va), (_m, vb) in zip(ca, cb) if va != vb]
+    # every byte of the Cookie header outside the changed value stays (spaces, separators, an empty piece)
+    ha, hb = (_cookie_header(a) or (0, None))[1], (_cookie_header(b) or (0, None))[1]
+    if len(changed) == 1:
+        n = changed[0][0]
+        sa = next((x, y) for m, x, y in _cookie_spans(ha) if m == n)
+        sb = next((x, y) for m, x, y in _cookie_spans(hb) if m == n)
+        same = ha[:sa[0]] == hb[:sb[0]] and ha[sa[1]:] == hb[sb[1]:]
+    else:
+        same = len(changed) > 1 or ha == hb
+    if not same:
+        return None, ("the Cookie headers differ outside the changed cookie value (spaces, separators, an empty "
+                      "piece): only ONE cookie value may change, every other byte of the header stays")
+    return changed, ""
 
 
 def one_param_variant(a, b, cookies: bool = False) -> tuple[Optional[tuple[str, str, str]], str]:
@@ -799,7 +819,8 @@ def _check_one_param(proof: dict, rows: dict) -> None:
                 raise ProofError(f"the {what} flow {proof[key]} must be the baseline flow {proof['baseline_flow_id']} "
                                  f"with ONE parameter value changed: {why}")
             if not _num_in(ch[2], d * mult):
-                raise ProofError(f"the changed value of the {what} ({ch[0]} = {ch[2][:80]!r}) must contain the delay "
+                raise ProofError(f"the changed value of the {what} ({ch[0]} = {_shown(ch[0], ch[2], ch[1])[:80]!r}) must "
+                                 f"contain the delay "
                                  f"{d * mult:g} (e.g. SLEEP({d * mult:g})): the claimed delay has to be what was asked for")
             names.add(ch[0])
         if len(names) != 1:
@@ -819,7 +840,8 @@ def _check_one_param(proof: dict, rows: dict) -> None:
                     raise ProofError(f"the true flow {i} is the original request again: it must differ")
                 names.add(ch[0])
                 if ch[2] in seen or ch[2] == ch[1]:
-                    raise ProofError(f"the {label} flow {i} repeats a value ({ch[2][:60]!r}): the four variants need four "
+                    raise ProofError(f"the {label} flow {i} repeats a value ({_shown(ch[0], ch[2], ch[1])[:60]!r}): the "
+                                     f"four variants need four "
                                      f"different values")
                 seen[ch[2]] = label
         if len(names) != 1:
@@ -979,11 +1001,22 @@ _CONST_NO_PROBE = ("the condition that flips is a constant (LDAP (&) / (|), XPat
                    "follows the truth of the condition, not the characters. XPath: use a literal comparison instead "
                    "(x' or 'a'='a / x' or 'a'='b). LDAP: there is no proof kind for it at present: record it without a "
                    "proof (a candidate), put what you saw in evidence, and a human confirms it")
+PROBE_ROUNDS = 3            # the engine's own probes are sent this many times, each round with fresh literals
 _rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
 _PROBE_LABELS = ("engine probe: the comparison with fresh literals that make it TRUE",
                  "engine probe: the comparison with fresh literals that make it FALSE",
                  "engine probe 2: the same two fresh numbers in the order that makes it TRUE",
                  "engine probe 2: the same two fresh numbers in the order that makes it FALSE")
+
+
+def _shown(pname: str, value: str, orig: Optional[str]) -> str:
+    """``value`` for a reason / approval text. A cookie's original value may be a session token: for ``cookie:``
+    parameters the start ``value`` shares with the original is shown as '…' (the condition added to it stays)."""
+    if pname.startswith("cookie:") and orig:
+        n = len(os.path.commonprefix([value, orig]))
+        if n:
+            return "…" + value[n:]
+    return value
 
 
 def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
@@ -993,7 +1026,10 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
     vals = {i: _plain_value(rows[i], pname) for i in (*trues, *falses)}
     parts = {i: _b_parts(v) for i, v in vals.items()}
     shapes = {i: _b_shape(v) for i, v in vals.items()}
-    q = lambda i: _scrub(repr(vals[i]))[:70]          # noqa: E731
+    oid = proof.get("original_flow_id")
+    ov = _plain_value(rows[oid], pname) if oid in rows else None
+    q = lambda i: _scrub(repr(_shown(pname, vals[i], ov)))[:70]          # noqa: E731
+    qo = _scrub(repr(_shown(pname, ov or "", ov)))[:70]
     name = pname.split(":", 1)[-1]
 
     def flips(t: int, f: int) -> tuple[Optional[int], str]:
@@ -1052,18 +1088,16 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
                              f"{BOOLEAN_HOWTO}")
     # the original value holds no condition: an answer that already reacts to a comparison in it (a filter that
     # blocks 3=3) says nothing about the true / false values built from it
-    oid = proof.get("original_flow_id")
-    if oid in rows:
-        ov = _plain_value(rows[oid], pname)
+    if ov is not None:
         if _b_parts(ov):
-            raise ProofError(f"the original value of {name} ({_scrub(repr(ov))[:70]}) already holds a comparison or "
+            raise ProofError(f"the original value of {name} ({qo}) already holds a comparison or "
                              f"condition the engine evaluates: the original must be a plain value (the true and "
                              f"false values add the condition to it): {BOOLEAN_HOWTO}")
         # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
         # word a filter blocks) says nothing about how the page answers the payload
         if ov and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
             raise ProofError(f"the {'true' if bad[0] in trues else 'false'} value of {name} ({q(bad[0])}) does not start "
-                             f"with the original value ({_scrub(repr(ov))[:70]}): each of the four values must be the "
+                             f"with the original value ({qo}): each of the four values must be the "
                              f"original with the condition added to it (1 / 1 AND 1=1, bob / bob' AND 'a'='a): "
                              f"{BOOLEAN_HOWTO}")
     info = {"pname": pname, "true": t1, "k": flip[t1]}
@@ -1651,8 +1685,17 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
                 out[n] = derived(r, r["_label"], own)
     if proof["kind"] == "differential":
         t = proof["true_flow_ids"][0]
-        out += [derived(r, r["_label"] + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: picked at random when sent)", t)
-                for r in _probe_rows(rows, _diff_info(proof, rows), None)]
+        info = _diff_info(proof, rows)
+        ov = _plain_value(rows[proof["original_flow_id"]], info["pname"])
+        shown = ""
+        if info["pname"].startswith("cookie:"):          # the request line does not show the cookie the probe writes
+            shown = "; " + info["pname"] + " = "
+        probe = []
+        for r in _probe_rows(rows, info, None):
+            what = shown + _scrub(_shown(info["pname"], _plain_value(r, info["pname"]), ov))[:80] if shown else ""
+            probe.append(derived(r, r["_label"] + what + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: "
+                                 "picked at random when sent)", t))
+        out += probe * PROBE_ROUNDS
     return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
 
@@ -1663,8 +1706,8 @@ def approval_notes(proof: dict, rows: dict) -> list[str]:
     if proof["kind"] == "differential":
         return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
                 f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
-                f"(true: N=N, false: N=M; for two single numbers also N<M and M<N); the page must follow the truth of "
-                f"the condition"]
+                f"(true: N=N, false: N=M; for two single numbers also N<M and M<N), {PROBE_ROUNDS} rounds, each with "
+                f"literals of its own; the page must follow the truth of the condition every time"]
     if proof["kind"] != "state_change":
         return []
     a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
@@ -2029,6 +2072,7 @@ def _timing(p: dict, rp: Replayer) -> dict:
     base: list[float] = []
     pay: list[float] = []
     dbl: list[float] = []
+    codes: dict[int, set] = {bid: set(), fid: set(), did: set()}
     for n in (1, 2, 3):
         for name, flow, acc in (("baseline", bid, base), ("payload", fid, pay), ("double-delay payload", did, dbl)):
             d = rp.replay(flow, tmo)
@@ -2036,9 +2080,15 @@ def _timing(p: dict, rp: Replayer) -> dict:
                 return _fail(f"{name} replay {n} of flow {flow} got no response ({err}): a timeout or an error is "
                              f"never counted as a delay", rp)
             acc.append((d.get("duration_ms") or 0.0) / 1000.0)
+            codes[flow].add(d.get("status_code"))
             if name == "baseline" and acc[-1] >= delay:
                 return _fail(f"baseline too slow: flow {bid} took {acc[-1]:.2f} s, not below the claimed delay of "
                              f"{delay:g} s", rp)
+    # the same kind of answer throughout: a slow error / login page for the payload is another code path, not a delay
+    if len(set().union(*codes.values())) != 1:
+        return _fail("the baseline, payload and double-delay replays answered different status codes ("
+                     + ", ".join(f"flow {f}: {'/'.join(str(c) for c in sorted(codes[f], key=str))}" for f in (bid, fid, did))
+                     + "): a delay is compared only between answers of the same kind", rp)
     slow = max(base)
     gap1, gap2 = min(pay) - slow, min(dbl) - slow
     if gap1 < 0.8 * delay:
@@ -2048,8 +2098,18 @@ def _timing(p: dict, rp: Replayer) -> dict:
         return _fail(f"double-delay payload not slow enough: fastest {min(dbl):.2f} s - slowest baseline {slow:.2f} s "
                      f"= {gap2:.2f} s, needs >= {1.6 * delay:.2f} s (1.6 x {delay:g} s): the delay must scale with "
                      f"the payload", rp) | GONE
+    # ... and the double delay is really LONGER than the single one: a fixed penalty (a tarpit for an unknown session,
+    # a slow lookup of any unknown value) makes both payloads equally slow, whatever delay they ask for. Not GONE:
+    # the payloads ARE slow, so a retest must not read this as "fixed"
+    step = min(dbl) - max(pay)
+    if step < 0.5 * delay:
+        return _fail(f"the delay does not grow with the requested time: fastest double-delay payload {min(dbl):.2f} s - "
+                     f"slowest payload {max(pay):.2f} s = {step:.2f} s, needs >= {0.5 * delay:.2f} s (0.5 x {delay:g} "
+                     f"s): it looks like a fixed penalty / delay for any unusual value, not the delay that was asked "
+                     f"for", rp)
     return _ok(f"payload +{gap1:.2f} s and double-delay payload +{gap2:.2f} s over the slowest baseline "
-               f"({slow:.2f} s); needed >= {0.8 * delay:.2f} s and >= {1.6 * delay:.2f} s", rp)
+               f"({slow:.2f} s), double-delay +{step:.2f} s over the slowest payload; needed >= {0.8 * delay:.2f} s, "
+               f">= {1.6 * delay:.2f} s and >= {0.5 * delay:.2f} s", rp)
 
 
 def _echo_forms(value: str) -> list[str]:
@@ -2153,11 +2213,15 @@ def _differential(p: dict, rp: Replayer) -> dict:
     # The engine's own probe: the same payload with literals it picks now (N=N, N=M). The page must follow the TRUTH
     # of the condition, not the characters the agent chose (a number read loosely, a search for the tokens, a filter
     # that blocks 3=3): the true probe answers like the trues, the false probe like the falses.
+    # PROBE_ROUNDS times, each round with literals of its own: a safe page that splits values into two buckets by
+    # some property of the text (a hash of the cookie, an A/B test) agrees with one round by chance (1 in 4 per pair)
     try:
-        probes = _probe_rows(rp.rows, _diff_info(p, rp.rows), _rng)
+        info = _diff_info(p, rp.rows)
+        probes = [(n, r) for n in range(1, PROBE_ROUNDS + 1) for r in _probe_rows(rp.rows, info, _rng)]
     except ProofError as exc:
         return _fail(str(exc), rp)
-    for row, want in zip(probes, (True, False) * 2):
+    ov = _plain_value(rp.rows[oid], info["pname"])
+    for (rnd, row), want in zip(probes, (True, False) * (2 * PROBE_ROUNDS)):
         d = rp.replay(tids[0], row=row)
         what = "true" if want else "false"
         if (err := _failed(d)):
@@ -2171,15 +2235,15 @@ def _differential(p: dict, rp: Replayer) -> dict:
                 if want else
                 got[0][0] == o[0][0] and bool(_differs(got, o, content)) and _len_close(len(body), len(f1[0][1]), 0.02))
         if not like:
-            return _fail(f"the engine's own {what} probe ({row['_label'].split(':')[0]}: the same payload with fresh "
-                         f"literals, "
-                         f"{_scrub(_plain_value(row, _diff_info(p, rp.rows)['pname']))[:60]!r}) answered status "
+            return _fail(f"the engine's own {what} probe, round {rnd} of {PROBE_ROUNDS} ({row['_label'].split(':')[0]}: "
+                         f"the same payload with fresh literals, "
+                         f"{_scrub(repr(_shown(info['pname'], _plain_value(row, info['pname']), ov)))[:60]}) answered status "
                          f"{got[0][0]}, length {len(body)}, not like the {what} values (status {o[0][0]}, length "
                          f"~{len((o if want else f1)[0][1])}): the difference comes from the literal values themselves, "
                          f"not from whether the condition is true", rp)
     return _ok(f"two true variants ~ original (status {o[0][0]}, length ~{len(o[0][1])}), two false variants alike and "
                f"different from it: {_differs(sides[fids[0]], o, content)}; the engine's own probe with fresh "
-               f"literals (true and false) answered the same way", rp)
+               f"literals (true and false, {PROBE_ROUNDS} rounds) answered the same way", rp)
 
 
 def _state_change(p: dict, rp: Replayer) -> dict:
@@ -2424,6 +2488,11 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
                          + (f" besides the cookie {inj} the payload is in" if inj else "") +
                          "): there is no session to refresh, retest without session_from_flow_id")
     mine = _session_identity(sess_row, inj)
+    if inj and _cookies_of(sess_row) is None:
+        raise ProofError(f"session_from_flow_id={sid}: its Cookie header cannot be split into plain name=value pairs "
+                         f"(several Cookie headers, a cookie named twice, a piece without a name or a quoted value): "
+                         f"the engine would have to rewrite it to keep the injected cookie {inj} in it. Give a flow "
+                         f"with a plain Cookie header")
     if inj and not mine:
         raise ProofError(f"session_from_flow_id={sid} carries no session besides the cookie {inj}, which is the "
                          f"parameter this proof injects into (each flow keeps its own value of it): there is nothing "

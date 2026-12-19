@@ -1777,15 +1777,17 @@ def record_finding(
             other headers such as User-Agent / Referer / X-Forwarded-For are not supported): ``flow_id`` asks for the delay
             (the value contains the number d, e.g. ``SLEEP(3)``), ``double_flow_id`` for twice that
             (``SLEEP(6)``), ``baseline_flow_id`` for none. Replayed in rounds, 3 times: payload must
-            be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d. Timeouts and
+            be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d, the double
+            slower than the slowest payload by 0.5 x d (a fixed penalty for any odd value does not
+            grow with the delay asked for), and all nine answers the same status. Timeouts and
             errors never count.
           - ``differential`` (boolean-based injection ONLY): ``{"kind": "differential",
             "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
             are the same request (same path, headers, other parameters); only ONE parameter value
             differs, a query / body parameter or ONE cookie's value (``Cookie: TrackingId=abc' AND
             1=1--; session=x``: same cookie names in the same order, every other cookie and header
-            identical; the engine's probes are written into that cookie; other headers are not
-            supported), with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
+            identical, byte for byte outside the changed value; no double quotes; the engine's
+            probes are written into that cookie; other headers are not supported), with four different values (e.g. ``a' AND 1=1-- ``, ``a' AND 2=2-- ``,
             ``a' AND 1=2-- ``, ``a' AND 2=3-- ``). The values must be ONE payload whose only change
             is ONE comparison of two literals that the engine evaluates itself: evidently true in the
             trues (``1=1``, ``'a'='a``, ``7*7==49``, ``5>3``) and evidently false in the falses
@@ -1804,8 +1806,9 @@ def record_finding(
             falses must match each other and differ from the original (length over 5 %, or different
             content on a page that does not just echo the value). Then the engine sends the first
             true payload again with literals of its own, picked at random (``N=N`` and ``N=M``;
-            for two single numbers also the same two numbers in both orders, ``N<M`` and ``M<N``;
-            +4 requests, +2 for strings): they must answer like the trues and like the falses, so
+            for two single numbers also the same two numbers in both orders, ``N<M`` and ``M<N``),
+            in 3 rounds, each with fresh literals (+12 requests: 22 in all; quoted strings +6: 16):
+            every round must answer like the trues and like the falses, so
             a page that reacts to the characters (a loosely parsed number, a search for the tokens
             or their count, a filter) is not proven.
           - No proof kind exists for content a value fetches (file read, path traversal, file or

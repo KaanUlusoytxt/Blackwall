@@ -581,8 +581,8 @@ def _bool_flows(c, scope, path="/bool", name="q", orig="a", t=("1=1", "2=2"), f=
 def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_api, scope):
     o, ts, fs = _bool_flows(agent_api, scope)
     r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
-    # 5 flows twice, then the engine's own probe (the true payload with fresh literals: N=N, N=M, N<M, M<N)
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 14
+    # 5 flows twice, then the engine's own probe, 3 rounds (the true payload with fresh literals: N=N, N=M, N<M, M<N)
+    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 22
     # swapped labels: the engine evaluates the literals itself, so "trues" that are evidently false are refused ...
     r2 = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, fs, ts), path="/bool", vuln_class="sqli"))
     assert r2.status_code == 400 and "evidently true in both trues" in r2.json()["detail"]
