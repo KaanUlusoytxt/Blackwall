@@ -61,3 +61,16 @@ def test_repeater_answer_goes_to_the_tab_that_sent_it():
     head, tail = body.split("if (rep.activeId === tabId)", 1)
     assert '$("#rep-resp").textContent' not in head
     assert "res.json().catch(" in body
+
+
+def test_select_flow_failure_drops_the_stale_flow():
+    # A finding whose flow was deleted opened the previously selected request in Repeater.
+    app = _app()
+    sel = _fn(app, "async function selectFlow(id) {", "renderInspector(current);")
+    fail = sel[sel.index("if (!res || !res.ok)"):sel.index("current = await res.json();")]
+    assert "clearDetail(" in fail and "return;" in fail
+    clear = _fn(app, "function clearDetail(msg) {", "\n}\n")
+    assert "current = null;" in clear and "renderInspector(null)" in clear
+    assert 'clearDetail("")' in _fn(app, '$("#clear").onclick', "\n};\n")
+    rep = _fn(app, '$("#is-repeater").onclick', "\n  };\n")
+    assert "Number(current.id) !== Number(it.flow_id)" in rep

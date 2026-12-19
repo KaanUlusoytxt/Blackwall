@@ -81,10 +81,24 @@ function escapeHtml(s) {
 }
 
 // ---- Detail ------------------------------------------------------------
+// Empty the detail panel; `current` must not keep a flow that is no longer shown (or exists).
+function clearDetail(msg) {
+  current = null;
+  $("#ann-hl").value = "";
+  $("#ann-note").value = "";
+  $("#req-view").textContent = msg || "";
+  $("#resp-view").textContent = "";
+  renderInspector(null);
+}
+
 async function selectFlow(id) {
   selectedId = id;
-  const res = await fetch("/api/flows/" + id);
-  if (!res.ok) return;
+  const res = await fetch("/api/flows/" + id).catch(() => null);
+  if (!res || !res.ok) {
+    clearDetail(t("js.flowGone", { id }));
+    for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
+    return;
+  }
   current = await res.json();
   renderDetail(current);
   for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
@@ -438,6 +452,7 @@ $("#clear").onclick = async () => {
   if (!confirm(t("js.confirmClear"))) return;
   await fetch("/api/flows", { method: "DELETE" });
   selectedId = null;
+  clearDetail("");
   loadFlows();
 };
 
@@ -3049,7 +3064,7 @@ function issShow(it) {
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
-    if (!current) return;
+    if (!current || Number(current.id) !== Number(it.flow_id)) { alert(t("js.flowGone", { id: it.flow_id })); return; }
     repNewTab(repInitFromFlow(current));
     const tab = document.querySelector('.tab[data-pane="repeater"]');
     if (tab) tab.click();

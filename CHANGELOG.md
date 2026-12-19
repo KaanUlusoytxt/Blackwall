@@ -34,6 +34,7 @@ Short notes per release; the full text of each is on the
 - Fixed: UI — Repeater tabs stopped being saved without a word once their JSON passed the engine's 16 MB limit (413). The stored copy now keeps at most 256 KB of each tab's response and sent request (marked as shortened; the open tab keeps all of it), and a failed save shows a warning under the Repeater toolbar.
 - Fixed: Decoder — binary data in a chain was turned into text between the steps, so a byte that is not UTF-8 became U+FFFD: `/w==` -> base64-decode -> hex-encode gave `efbfbd`, now `ff`. Bytes travel between the steps (base64, URL, hex decode and encode, hashes); the replacement character is used only to show a step's output.
 - Fixed: UI — a slow Repeater answer was written into whichever tab was open when it arrived (and saved there). It now goes to the tab that sent the request; the screen is updated only if that tab is still open. A response that is not JSON or a network error is shown in the tab instead of leaving an uncaught error.
+- Fixed: UI — "→ Repeater" on a finding whose History flow was deleted opened the previously selected request instead. When a flow cannot be loaded the detail panel is emptied with a message and nothing stale is kept; clearing History empties it too.
 
 ## v0.20.0 — 2026-12-19
 Field fixes and two review rounds since v0.19.0: fewer false findings, authz verdicts that hold on real pages, agent tools that say what they left out, and tighter limits on what an agent can read, search and exhaust.
