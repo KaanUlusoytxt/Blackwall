@@ -4022,7 +4022,7 @@ async function agLoadFindings() {
     const tr = document.createElement("tr");
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
-    agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id, "ag-host");
+    agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id);
     const pr = f.proof_result || {};
     // the proof's reason can be several hundred characters: shortened in the row (full text in the
     // tooltip, a click opens / closes it) so a narrow panel does not stack it one word per line

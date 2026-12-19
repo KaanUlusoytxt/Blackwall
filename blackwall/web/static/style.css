@@ -395,9 +395,9 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .ss-table td.ag-what { white-space: pre-wrap; word-break: break-word; }
 /* Agent findings: fits a narrow (~500 px) panel; long cells wrap inside their column */
 .ag-find-table th { white-space: normal; }
-.ag-find-table td, .ag-find-table th { padding: 3px 3px; }
-.ag-find-table td.ag-what { min-width: 5em; word-break: normal; overflow-wrap: anywhere; }
-.ag-find-table td.ag-proof { min-width: 6.5em; overflow-wrap: anywhere; }
+.ag-find-table td, .ag-find-table th { padding: 3px 2px; }
+.ag-find-table td.ag-what { min-width: 4.5em; word-break: normal; overflow-wrap: anywhere; }
+.ag-find-table td.ag-proof { min-width: 5.5em; overflow-wrap: anywhere; }
 .ag-find-table td.ag-host { overflow-wrap: anywhere; }
 .ag-find-table td a { display: inline-block; margin-right: 4px; }
 .ss-table td.ag-toggle { cursor: pointer; }
