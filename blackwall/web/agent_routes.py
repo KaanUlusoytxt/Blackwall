@@ -440,6 +440,24 @@ def _session_row(fid: int, f: dict, prim, in_scope):
     return r
 
 
+# A human retests from the Agent tab, not with the agent's tools: the reasons proof.py writes for an agent
+# ("pass session_from_flow_id", "made with send_request") are told the UI way instead. Text only.
+_HUMAN_FLOW = ("enter in this finding's retest 'flow #' box (Agent tab) the number of a fresh History flow on the "
+               "finding's origin")
+_FOR_HUMAN = (
+    ("pass session_from_flow_id (a fresh GET of the same user made with send_request)",
+     _HUMAN_FLOW + " (session_from_flow_id): a GET without a body that the same user made after logging in again "
+                   "(e.g. in Blackwall's Open Browser window or Repeater),"),
+    ("pass session_from_flow_id", _HUMAN_FLOW + " (session_from_flow_id)"),
+)
+
+
+def _for_human(text: str) -> str:
+    for old, new in _FOR_HUMAN:
+        text = text.replace(old, new)
+    return text
+
+
 def _agent_retests(f: dict) -> int:
     """Retests an agent made of this finding that sent requests (the per-finding limit counts only these)."""
     return sum(1 for e in f["retests"] if e.get("by") == "agent" and e.get("replay_flow_ids"))
@@ -514,6 +532,8 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                 agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["verdict"] == "still_vulnerable"),
                                           sent, approval_id, verdict=res["verdict"] if res else "inconclusive")
         res.pop("requests_sent", None)
+        if not agent and isinstance(res.get("reason"), str):
+            res["reason"] = _for_human(res["reason"])      # stored too: the Agent tab shows it
         if sess_id is not None:
             res["session_from_flow_id"], res["session_headers"] = sess_id, names
         entry = base | res
@@ -538,6 +558,8 @@ def api_finding_retest(finding_id: int, request: Request, body: Optional[RetestI
     if agent and _agent_retests(f) >= proof.MAX_RETESTS:
         raise _limit_reached()
     entry = _retest(f, agent, key, label if agent else "human", body.session_from_flow_id if body else None)
+    if not agent and isinstance(entry.get("reason"), str):
+        entry["reason"] = _for_human(entry["reason"])
     return {"id": finding_id, "status": f["status"], **entry}
 
 
