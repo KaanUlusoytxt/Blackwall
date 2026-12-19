@@ -408,6 +408,117 @@ def api_finding_verify(finding_id: int, request: Request):
     return _result(finding_id, status, res)
 
 
+# ---------------------------------------------------------------------------
+# Retest (proof.retest): after the owner fixed a PROVEN finding, the engine replays the same proof and says
+# still_vulnerable / fixed / inconclusive. The finding's status and proof_result are never touched; each retest that
+# ran is appended to its ``retests`` history. Same checks as a verification (scope, ownership, budget charged up front,
+# approval policy, one slot per token, audit), through the same functions.
+# ---------------------------------------------------------------------------
+class RetestIn(BaseModel):
+    session_from_flow_id: Optional[int] = Field(None, ge=1)
+
+
+def _inconclusive(reason: str) -> dict:
+    return {"verdict": "inconclusive", "reason": reason, "replay_flow_ids": [], "responses": []}
+
+
+def _session_row(fid: int, f: dict, prim, in_scope):
+    """The History flow a retest takes its fresh session from: it exists, its host is in scope (for an agent an
+    out-of-scope flow is as absent as an unknown id) and it is on the origin of the finding's own request."""
+    rows = proof.load_flows([fid])
+    r = rows.get(fid)
+    if r is None or not in_scope(str(r["host"]).lower()):
+        raise HTTPException(404, f"session_from_flow_id={fid}: no such flow in History")
+    want = (str(prim["scheme"]).lower(), str(prim["host"]).lower(), int(prim["port"]))
+    got = (str(r["scheme"]).lower(), str(r["host"]).lower(), int(r["port"]))
+    if got != want:
+        raise HTTPException(400, f"session_from_flow_id={fid} is on another origin ({got[0]}://{got[1]}:{got[2]}) than "
+                                 f"the finding ({want[0]}://{want[1]}:{want[2]}): a session is never sent to another host")
+    return r
+
+
+def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) -> tuple[dict, bool]:
+    """(result, ran). ``ran``: the engine was allowed to send (the result is then stored in the history)."""
+    in_scope = _eng()._in_scope
+    owner = agentpolicy.owner_key(key, label) if agent else (
+        agentpolicy.owner_key(f["token_id"], f["run_label"]) if f["token_id"] != "human" else None)
+    try:
+        p = proof.normalize(f["proof"])
+        ids = proof.proof_flow_ids(p)
+        rows = proof.check_flows(ids, f["host"], in_scope)
+        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
+    except proof.ProofError as exc:
+        return _inconclusive(f"the proof cannot be replayed now: {exc}"), False
+    names: list[str] = []
+    if sess_id is not None:
+        sess = _session_row(sess_id, f, rows[proof.primary_flow(p)], in_scope)
+        try:
+            rows, names = proof.with_session(p, rows, sess)
+        except proof.ProofError as exc:
+            raise HTTPException(400, str(exc))
+    try:
+        sched = proof.retest_schedule(p)
+        pl = proof.plan(p, rows)
+        mult = len(sched) // len(proof.schedule(p))           # oast: two rounds
+        cost, facts = pl["cost"] * mult, pl["facts"] * mult
+    except proof.ProofError as exc:
+        return _inconclusive(f"the proof cannot be replayed now: {exc}"), False
+    try:
+        release = proof.acquire(agentpolicy.owner_key(key, label) if agent else key, f"finding #{f['id']} (retest)")
+    except proof.Busy as exc:
+        return _inconclusive(str(exc).replace("verify_finding", "retest_finding")), False
+    approval_id = None
+    try:
+        if agent:
+            extra = {"session_from_flow_id": sess_id} if sess_id is not None else {}
+            decision, reason, approval_id = agentpolicy.charge_verification(
+                key, label, f["id"], p, ids, cost, facts, proof.approval_notes(p, rows), tool="retest_finding",
+                extra=extra)
+            if decision == "pending":
+                return _inconclusive(f"the retest needs approval {approval_id}: a human must approve it in Blackwall's "
+                                     f"Agent tab, then call retest_finding again; nothing was sent"), False
+            if decision != "allowed":
+                return _inconclusive(reason or f"retest refused ({decision}); nothing was sent"), False
+        res = None
+        try:
+            res = proof.retest(p, rows, costs=pl["costs"], fresh_session=sess_id is not None)
+        finally:
+            if agent:
+                sent = res["requests_sent"] if res else cost
+                agentpolicy.refund(key, cost - sent)
+                agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["verdict"] == "still_vulnerable"),
+                                          sent, approval_id, verdict=res["verdict"] if res else "inconclusive")
+    finally:
+        release()
+    res.pop("requests_sent", None)
+    if sess_id is not None:
+        res["session_from_flow_id"], res["session_headers"] = sess_id, names
+    return res, True
+
+
+@router.post("/api/agent/findings/{finding_id}/retest")
+def api_finding_retest(finding_id: int, request: Request, body: Optional[RetestIn] = None):
+    """Retest a PROVEN finding after a fix: replay its proof and answer ``{id, status, verdict, reason, ...}``
+    (verdict still_vulnerable | fixed | inconclusive). The finding's status and proof result stay as proven; a retest
+    that sent requests is appended to ``retests``. Agents: own findings only, at most ``proof.MAX_RETESTS`` per finding."""
+    agent, key, label = _caller(request)
+    f = _own(finding_id, agent, key)
+    if f["status"] != "proven":
+        raise HTTPException(409, f"only a proven finding can be retested; this one is {f['status']}"
+                                 + (": prove it first (verify_finding)" if f["status"] == "candidate" else ""))
+    if agent and sum(1 for e in f["retests"] if e.get("by") == "agent") >= proof.MAX_RETESTS:
+        raise HTTPException(429, f"retest limit reached: an agent may retest a finding at most {proof.MAX_RETESTS} "
+                                 f"times; a human can retest it from Blackwall's Agent tab")
+    sess_id = body.session_from_flow_id if body else None
+    res, ran = _retest(f, agent, key, label if agent else "human", sess_id)
+    entry = {"at": time.time(), "by": "agent" if agent else "human", **res, "kind": f["proof"]["kind"]}
+    if agent:
+        entry["run"] = label
+    if ran:
+        proof.add_retest(finding_id, entry)
+    return {"id": finding_id, "status": f["status"], **entry, "recorded": ran}
+
+
 @router.post("/api/agent/findings/{finding_id}/status")
 def api_finding_status(finding_id: int, body: FindingStatusIn, request: Request):
     """Human only (the agent gate refuses it; checked here as well). ``open`` restores proven/candidate

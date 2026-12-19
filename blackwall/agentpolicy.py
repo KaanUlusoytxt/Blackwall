@@ -315,6 +315,7 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("POST", r"/api/agent/findings", "record_finding", False),
         ("GET", r"/api/agent/findings", "list_findings", True),
         ("POST", r"/api/agent/findings/\d+/verify", "verify_finding", False),
+        ("POST", r"/api/agent/findings/\d+/retest", "retest_finding", False),
         ("GET", r"/api/sitemap", "get_sitemap", False),
         ("GET", r"/api/target/wordlists", "target_wordlists", True),
         ("POST", r"/api/target/crawl", "crawl", False),
@@ -982,6 +983,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     elif tool in ("get_history", "get_flow", "get_ws_messages", "check_oast", "job_status", "scope_read", "get_agent_status",
                   "list_findings", "verify_finding"):
         summ = {"query": redact(query, 120)} if query else {}
+    elif tool == "retest_finding":
+        summ = {"session_from_flow_id": b.get("session_from_flow_id")} if b.get("session_from_flow_id") else {}
     elif tool in ("get_coverage", "get_sitemap", "target_job", "target_wordlists"):   # reads: nothing charged
         summ = {"query": redact(query, 120)} if query else {}
     else:
@@ -1017,17 +1020,20 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
 
 # -- proof verification (blackwall/proof.py) -------------------------------------------
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
-                        facts: list[dict], notes: Optional[list[str]] = None) -> tuple[str, Optional[str], Optional[str]]:
+                        facts: list[dict], notes: Optional[list[str]] = None, tool: str = "verify_finding",
+                        extra: Optional[dict] = None) -> tuple[str, Optional[str], Optional[str]]:
     """Charge the replays of a proof to the token's budget and apply the approval policy when a replayed
     request is state-changing / non-standard. ``facts``: one ``_fact`` per request the verification will send,
     from ``_plan_send_request`` (the send_request gate's own plan), so the cost, the unsafe decision and the
     approval text (method + full target + framing of every request) come from the same rule as a direct call.
     Returns (decision, reason, approval id): decision 'allowed' (``cost`` charged), 'pending' (needs approval),
     'denied' or 'blocked-budget'. The same ``_decide`` as every other call, so the budget, the pending-approval
-    table and the audit see one rule. An audit row is written for a refusal."""
+    table and the audit see one rule. An audit row is written for a refusal. ``tool`` is ``retest_finding`` for a
+    retest (its own approvals); ``extra`` (ids only, e.g. the session flow) joins the summary and the fingerprint."""
+    action = "retest" if tool == "retest_finding" else "verify"
     lines, summ = _render(facts)
     unsafe = summ["unsafe_requests"]
-    detail = [f"verify_finding {finding_id}: the engine will send these {len(facts)} request(s) "
+    detail = [f"{tool} {finding_id}: the engine will send these {len(facts)} request(s) "
               f"({proof.get('kind')} proof, {cost} counted against the budget):"] + lines
     if proof.get("kind") == "state_change":
         # one entry per state-changing request, in the order they are sent (exploit and control hit the same URL
@@ -1039,14 +1045,14 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
             detail.insert(1 + n, clean_text(line, 300))
     d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
-                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"]}}
-    fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/verify", b"",
-                     {"proof": proof, "flows": flow_ids, "plan": lines})
+                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}
+    fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/{action}", b"",
+                     {"proof": proof, "flows": flow_ids, "plan": lines, **(extra or {})})
     run = get_run(key, label)
-    decision, refusal, reason, approval_id = _decide(run, "verify_finding", d, fp)
+    decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     if decision != "allowed":
-        _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "verify_finding", "method": "POST",
-                       "path": f"/api/agent/findings/{finding_id}/verify",
+        _audit_insert({"ts": time.time(), "run_id": label or key, "tool": tool, "method": "POST",
+                       "path": f"/api/agent/findings/{finding_id}/{action}",
                        "summary": {**d["summary"], "token": key}, "decision": decision, "reason": reason,
                        "approval_id": approval_id, "status": refusal.status_code if refusal is not None else None})
     return decision, reason, approval_id
@@ -1061,11 +1067,13 @@ def refund(key: str, n: int) -> None:
                 run.requests = max(0, run.requests - n)
 
 
-def audit_replays(key: str, label: str, finding_id: int, kind: str, passed: bool, sent: int, approval_id=None) -> None:
-    """One audit row for the replays a verification actually sent."""
+def audit_replays(key: str, label: str, finding_id: int, kind: str, passed: bool, sent: int, approval_id=None,
+                  verdict: Optional[str] = None) -> None:
+    """One audit row for the replays a verification (or, with ``verdict``, a retest) actually sent."""
     _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "proof_replay", "method": "POST",
-                   "path": f"/api/agent/findings/{finding_id}/verify",
-                   "summary": {"finding": finding_id, "proof_kind": kind, "passed": passed, "token": key},
+                   "path": f"/api/agent/findings/{finding_id}/{'retest' if verdict else 'verify'}",
+                   "summary": {"finding": finding_id, "proof_kind": kind, "passed": passed, "token": key,
+                               **({"retest": verdict} if verdict else {})},
                    "decision": "allowed", "requests": sent, "approval_id": approval_id, "status": 200})
 
 
