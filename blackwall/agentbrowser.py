@@ -11,7 +11,8 @@ AGENT proxy listener (``AGENT_PROXY_PORT``, default proxy port + 1; mitmproxy ``
 The proxy classifies by listener, not by a header: everything this browser loads on that port
 - navigations, fetch/XHR, iframes, workers, service-worker scripts, CORS preflights, restored
 tabs - is refused for loopback / Blackwall's own UI and needs a STRICT scope (no scope = nothing
-goes out). No header is added, so pages see no extra CORS preflight and no fingerprint.
+goes out). The browser adds no header, so pages see no extra CORS preflight and no fingerprint; the
+proxy still applies the configured global (researcher) headers to in-scope requests, as on the normal listener.
 Consequence of the strict scope: out-of-scope third parties (captcha, SSO / identity provider,
 CDNs, analytics) are blocked too and show as BLOCKED in History; add the hosts a login really
 needs to the scope first. The window refuses to open when the agent listener is not up.

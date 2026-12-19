@@ -307,6 +307,13 @@ def test_real_proxy_passthrough_on_both_listeners(wire, tmp_path, tmp_path_facto
             wire.requests.clear()
             r = _talk(p, b"GET http://www.google.com/x HTTP/1.1\r\nHost: www.google.com\r\nConnection: close\r\n\r\n")
             assert r.startswith(b"HTTP/1.1 403") and wire.requests == [], name
+        # an in-scope request on either listener carries the global (researcher) headers: the agent browser adds
+        # none itself, the proxy does, as the README says
+        for name, p in (("normal", port), ("agent", agent_port)):
+            wire.requests.clear()
+            r = _talk(p, b"GET http://target.test/hdr HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n")
+            got = [q for q in wire.requests if q.startswith(b"GET http://target.test/hdr")]
+            assert r.startswith(b"HTTP/1.1 200") and got and b"x-researcher: me" in got[0].lower(), name
         # loopback / the UI stay unreachable for the agent even with a passthrough entry for them
         wire.requests.clear()
         _talk(agent_port, (f"CONNECT 127.0.0.1:{wire.port} HTTP/1.1\r\nHost: 127.0.0.1:{wire.port}\r\n\r\n"
