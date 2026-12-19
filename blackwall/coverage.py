@@ -3,7 +3,8 @@
 Derived from History (the ``flows`` table) on every call: no table, no bookkeeping of its own. A flow's
 ``source`` says who sent it, so an endpoint is
 
-* *seen* when a flow of a discovery / browsing source reached it (proxy, crawler, discovery, ...), and
+* *seen* when a flow of a discovery / browsing source reached it (proxy, agent-proxy = the agent browser,
+  crawler, discovery, ...), and
 * *tested* (per kind) when a flow of a testing tool did (scanner -> scan, authz, intruder, Repeater /
   ``send_request`` / MCP client -> manual, proof replays -> proof).
 
@@ -33,7 +34,7 @@ from urllib.parse import parse_qsl, urlsplit
 from blackwall import db
 
 # -- source classes (the single place that decides what a History source means here) -----------------
-SEEN_SOURCES = ("proxy", "crawler", "crawler-js", "discovery", "probe", "import", "dom-scan")
+SEEN_SOURCES = ("proxy", "agent-proxy", "crawler", "crawler-js", "discovery", "probe", "import", "dom-scan")
 TEST_KINDS = {
     "scanner": "scan",
     "authz": "authz",

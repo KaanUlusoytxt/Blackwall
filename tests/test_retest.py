@@ -212,6 +212,23 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     assert listed["status"] == "proven" and listed["retests"][-1]["verdict"] == "fixed"
 
 
+def test_the_reason_a_human_reads_names_the_ui_not_the_agent_tool(agent_api, tgt):
+    """No witness / a stale session: an agent is told session_from_flow_id + send_request; a human retesting from the
+    Agent tab is told the UI way (a History flow number in the retest's flow # box), never send_request."""
+    fid = _idor(agent_api, tgt)
+    tgt.state["fixed"] = True
+    agent = _retest(agent_api, fid)["reason"]
+    assert "session_from_flow_id" in agent and "send_request" in agent
+    human = _retest(agent_api.human, fid)["reason"]
+    assert "witness" in human and "send_request" not in human and "pass session_from_flow_id" not in human
+    assert "flow #" in human and "History" in human and "Open Browser" in human
+    assert human.endswith("so the engine can replay it as the witness")
+    from blackwall.web import agent_routes
+    stale = agent_routes._for_human("the replay of flow 3 answered 401 (the proven request got 200): "
+                                    + proof._NOTE_SESSION)
+    assert "pass session_from_flow_id" not in stale and "flow #" in stale and "retest again" in stale
+
+
 def test_unreachable_target_is_inconclusive(agent_api, tgt):
     fid = _idor(agent_api, tgt)
     tgt.shutdown()

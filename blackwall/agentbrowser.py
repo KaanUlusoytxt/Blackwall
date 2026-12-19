@@ -202,6 +202,42 @@ def handoff_cookies(cookie_headers: list[str]) -> tuple[list[tuple[str, str]], l
     return keep, sorted(skipped)
 
 
+# Cookie name prefixes Chrome accepts only on a Secure cookie (matched case-insensitively, as Chrome does);
+# __Host- also needs Path=/ and no Domain, which every handed-over cookie has (set_cookies).
+SECURE_PREFIXES = ("__secure-", "__host-")
+SECURE_PREFIX_REASON = ("a __Secure- / __Host- cookie must be Secure, which a browser accepts only from https; this "
+                        "hand-over is to an http url, so it was left out (only a hand-over to an https url, from a flow "
+                        "on that https origin, carries it)")
+_COOKIE_CTL = re.compile(r"[\x00-\x1f\x7f;]")
+MAX_COOKIE = 4096          # Chrome's limit for name + value (bytes)
+
+
+def split_secure_prefixed(origin: str, cookies: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], list[str]]:
+    """(cookies to set, names left out): on an http ``origin`` the __Secure- / __Host- cookies, which Chrome
+    refuses without Secure (and Storage.setCookies then sets none of the batch). https keeps them all."""
+    if origin.lower().startswith("https:"):
+        return list(cookies), []
+    keep = [(n, v) for n, v in cookies if not n.lower().startswith(SECURE_PREFIXES)]
+    return keep, sorted(n for n, _ in cookies if n.lower().startswith(SECURE_PREFIXES))
+
+
+def cookie_problem(name: str, value: str, secure: bool) -> Optional[str]:
+    """Why Chrome would refuse this cookie as set_cookies sets it, or None. Never quotes the value."""
+    if name.lower().startswith(SECURE_PREFIXES) and not secure:
+        return "a __Secure- / __Host- name needs a Secure cookie, which only an https url gets"
+    if _COOKIE_CTL.search(name) or _COOKIE_CTL.search(value):
+        return "its name or value holds a control character or ';'"
+    if len(name.encode()) + len(value.encode()) > MAX_COOKIE:
+        return f"name + value are longer than {MAX_COOKIE} bytes"
+    if not name and not value:
+        return "empty name and value"
+    return None
+
+
+_HANDOFF_ALT = ("send_request(session_from_flow_id=...) still works: it sends the flow's session headers as they "
+                "are, without a browser")
+
+
 def _check_name(name: str) -> str:
     if not _NAME_RE.match(name or ""):
         raise AgentBrowserError("Session name must be 1-40 chars of letters, digits, '-' or '_'.")
@@ -512,8 +548,15 @@ class AgentSession:
     # -- actions -------------------------------------------------------------------
     def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> None:
         """Put session cookies into this window's profile for ``origin`` (``scheme://host[:port]``) only:
-        host-only (no domain), path "/", ``secure`` on https, no expiry, not httpOnly. Errors carry no value."""
+        host-only (no domain), path "/", ``secure`` on https, no expiry, not httpOnly. Chrome sets the batch
+        all or none, so a cookie it would refuse is named (with the reason) before anything is set. Errors
+        carry no value."""
         secure = origin.lower().startswith("https:")
+        bad = [(n, why) for n, v in cookies if (why := cookie_problem(n, v, secure))]
+        if bad:
+            raise AgentBrowserError("Could not hand over the session: the browser would refuse "
+                                    + "; ".join(f"cookie {n!r} ({why})" for n, why in bad)
+                                    + f". No cookie was set. {_HANDOFF_ALT}.")
         params = [{"name": n, "value": v, "url": origin.rstrip("/") + "/", "path": "/", "secure": secure}
                   for n, v in cookies]
         with self.lock:
@@ -523,7 +566,8 @@ class AgentSession:
                 self.b.call("Storage.setCookies", {"cookies": params})
             except cdp.CDPError as exc:
                 raise AgentBrowserError(f"Could not set the handed-over cookies ({', '.join(n for n, _ in cookies)}): "
-                                        f"{exc}") from None
+                                        f"{exc}. The browser sets them all or none and does not say which one it "
+                                        f"refused; none was set. {_HANDOFF_ALT}.") from None
 
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
         with self.lock, self._acting():

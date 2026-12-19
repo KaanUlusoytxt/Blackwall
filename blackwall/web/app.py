@@ -416,9 +416,13 @@ def api_agent_browser_open(b: AgentOpenIn):
     vp = (b.width, b.height) if b.width and b.height else None
     if b.session_from_flow_id is None:
         return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
-    origin, cookies, skipped = _handoff_cookies(b.session_from_flow_id, u)
+    origin, cookies, skipped, insecure = _handoff_cookies(b.session_from_flow_id, u)
     out = _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp, (origin, cookies)))
-    return {**out, "cookies_set": sorted(n for n, _ in cookies), "cookies_skipped_bot_check": skipped}
+    out = {**out, "cookies_set": sorted(n for n, _ in cookies), "cookies_skipped_bot_check": skipped}
+    if insecure:
+        out["cookies_skipped_secure_prefix"] = insecure
+        out["cookies_skipped_secure_prefix_reason"] = agentbrowser.SECURE_PREFIX_REASON
+    return out
 
 
 def _origin_of(u: httpx.URL) -> tuple[str, str, Optional[int]]:
@@ -426,8 +430,9 @@ def _origin_of(u: httpx.URL) -> tuple[str, str, Optional[int]]:
     return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
 
 
-def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, str]], list[str]]:
-    """Session hand-over for the agent browser: (origin, cookies, skipped bot-check cookie names) from the
+def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, str]], list[str], list[str]]:
+    """Session hand-over for the agent browser: (origin, cookies, skipped bot-check cookie names, skipped
+    __Secure- / __Host- cookie names: an http ``u`` cannot carry them, see ``agentbrowser.split_secure_prefixed``) from the
     ``Cookie`` request header of History flow ``flow_id`` (e.g. a login the human did in Open Browser). Same
     read rule as ``get_flow`` (an agent: out-of-scope flow = absent), the flow on ``u``'s origin (a session is
     never sent to another host; the browser cookies set from it are host-only, so they reach every port of
@@ -457,7 +462,17 @@ def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, s
                                  f"({', '.join(skipped)}), which are never handed to the agent browser")
     s, h, p = _origin_of(u)
     default = {"http": 80, "https": 443}.get(s)
-    return f"{s}://{h if ':' not in h else f'[{h}]'}{'' if p == default else f':{p}'}", cookies, skipped
+    origin = f"{s}://{h if ':' not in h else f'[{h}]'}{'' if p == default else f':{p}'}"
+    cookies, insecure = agentbrowser.split_secure_prefixed(origin, cookies)
+    if not cookies:
+        raise HTTPException(400, f"session_from_flow_id={flow_id}: on this http url no cookie of the flow can be put "
+                                 f"into the browser: {', '.join(insecure)} need https (__Secure- / __Host- cookies "
+                                 f"must be Secure)" + (f", and the bot-check cookies ({', '.join(skipped)}) are never "
+                                                       f"handed over" if skipped else "")
+                                 + "; hand over a flow of the site's https origin to its https url, or use "
+                                   "send_request(session_from_flow_id=...), which sends the flow's session headers as "
+                                   "they are")
+    return origin, cookies, skipped, insecure
 
 
 @app.post("/api/agent-browser/nav")
