@@ -25,13 +25,15 @@ let selectedId = null;
 let current = null; // detail of the selected flow
 
 // ---- History ----------------------------------------------------------
+const HIST_LIMIT = 300;
 async function loadFlows() {
   const q = $("#search").value.trim();
-  const url = "/api/flows?limit=300" + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
+  const url = `/api/flows?limit=${HIST_LIMIT}` + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
   const res = await fetch(url);
   if (!res.ok) return;
   const data = await res.json();
   renderFlows(data.flows || []);
+  $("#flows-cap").hidden = (data.flows || []).length < HIST_LIMIT;   // older rows exist but are not listed
 }
 
 function fmtTime(ts) {
@@ -81,10 +83,24 @@ function escapeHtml(s) {
 }
 
 // ---- Detail ------------------------------------------------------------
+// Empty the detail panel; `current` must not keep a flow that is no longer shown (or exists).
+function clearDetail(msg) {
+  current = null;
+  $("#ann-hl").value = "";
+  $("#ann-note").value = "";
+  $("#req-view").textContent = msg || "";
+  $("#resp-view").textContent = "";
+  renderInspector(null);
+}
+
 async function selectFlow(id) {
   selectedId = id;
-  const res = await fetch("/api/flows/" + id);
-  if (!res.ok) return;
+  const res = await fetch("/api/flows/" + id).catch(() => null);
+  if (!res || !res.ok) {
+    clearDetail(t("js.flowGone", { id }));
+    for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
+    return;
+  }
   current = await res.json();
   renderDetail(current);
   for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
@@ -138,15 +154,35 @@ const rep = { tabs: [], activeId: null, seq: 0 };
 
 // Tabs are kept in the DB, and so in .bwproj project files (like Burp);
 // saved shortly after any change.
+// The stored copy keeps at most this many characters of each tab's response / sent request
+// (the tab in memory keeps all of it); 16 tabs of large responses went over the engine's limit
+// and every later change was lost without a word.
+const REP_PERSIST_BODY_MAX = 256 * 1024;
+function repPersistCopy(tab) {
+  const c = { ...tab };
+  for (const k of ["resp", "sent"]) {
+    if (typeof c[k] === "string" && c[k].length > REP_PERSIST_BODY_MAX)
+      c[k] = c[k].slice(0, REP_PERSIST_BODY_MAX) + "\n" + t("js.repTruncated", { n: c[k].length });
+  }
+  return c;
+}
 const repPersist = debounce(async () => {
   repSaveActive();
+  let msg = "";
   try {
-    await fetch("/api/repeater/tabs", {
+    const res = await fetch("/api/repeater/tabs", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tabs: rep.tabs, active_id: rep.activeId, seq: rep.seq }),
+      body: JSON.stringify({ tabs: rep.tabs.map(repPersistCopy), active_id: rep.activeId, seq: rep.seq }),
     });
-  } catch {}
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      msg = "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    }
+  } catch (e) {
+    msg = "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : "");
+  }
+  $("#rep-save-state").textContent = msg;
 }, 500);
 
 async function repLoadTabs() {
@@ -338,6 +374,10 @@ async function sendRepeater() {
   const btn = $("#rep-send");
   btn.disabled = true;
   btn.textContent = "…";
+  // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
+  repSaveActive();
+  const tabId = rep.activeId;
+  let resp = null, sent = null;
   try {
     const payload = {
       target: $("#rep-target").value.trim() || null,
@@ -353,24 +393,34 @@ async function sendRepeater() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const f = await res.json();
+    const f = await res.json().catch(() => ({ detail: "HTTP " + res.status }));
     if (!res.ok) {
-      $("#rep-resp").textContent = t("js.requestFailed") + JSON.stringify(f);
+      resp = t("js.requestFailed") + JSON.stringify(f);
       return;
     }
-    $("#rep-sent").textContent = f.sent_raw || "";
+    sent = f.sent_raw || "";
     if (f.error) {
-      $("#rep-resp").textContent = t("js.errPrefix") + f.error;
+      resp = t("js.errPrefix") + f.error;
     } else {
       const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
       const notes = (f.session_notes || []).map((n) => "# " + n).join("\n");
-      $("#rep-resp").textContent = (notes ? notes + "\n\n" : "") +
+      resp = (notes ? notes + "\n\n" : "") +
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
-    repSaveActive();   // store the response in the active tab
-    repPersist();
     loadFlows();
+  } catch (e) {
+    resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
   } finally {
+    const tab = rep.tabs.find((x) => x.id === tabId);
+    if (tab && resp != null) {
+      tab.resp = resp;
+      if (sent != null) tab.sent = sent;
+      if (rep.activeId === tabId) {
+        $("#rep-resp").textContent = resp;
+        if (sent != null) $("#rep-sent").textContent = sent;
+      }
+      repPersist();
+    }
     btn.disabled = false;
     btn.textContent = t("rep.send");
   }
@@ -404,6 +454,7 @@ $("#clear").onclick = async () => {
   if (!confirm(t("js.confirmClear"))) return;
   await fetch("/api/flows", { method: "DELETE" });
   selectedId = null;
+  clearDetail("");
   loadFlows();
 };
 
@@ -515,8 +566,13 @@ async function runDecoder() {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ input: $("#dec-input").value, ops: decPipeline }),
-  });
-  const data = await res.json();
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (!res || !res.ok || !Array.isArray(data.steps)) {
+    $("#dec-result").textContent = t("js.errPrefix") + (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+                                                                   : res ? "HTTP " + res.status : t("js.errorWord"));
+    return;
+  }
   renderPipeline(data.steps);
   const last = data.steps[data.steps.length - 1];
   $("#dec-result").textContent =
@@ -1186,9 +1242,15 @@ async function intruderStart() {
 
 async function pollIntruder() {
   if (!intr.jobId) return;
-  const res = await fetch("/api/intruder/status/" + intr.jobId);
-  if (!res.ok) return;
-  const data = await res.json();
+  const res = await fetch("/api/intruder/status/" + intr.jobId).catch(() => null);
+  const data = res && res.ok ? await res.json().catch(() => null) : null;
+  if (!data) {      // the job cannot be read any more: free the buttons instead of leaving them locked
+    const d = res ? await res.json().catch(() => ({})) : {};
+    $("#intr-progress").textContent = "⚠ " + (d.detail || t("js.jobGone"));
+    $("#intr-start").disabled = false;
+    $("#intr-cancel").disabled = true;
+    return;
+  }
   intr.results = data.results;
   ensureGrepUI(data.grep_terms || []);
   ensureExtractUI(data.extract || []);
@@ -1904,7 +1966,7 @@ $("#race-sync").onchange = () => {
 };
 
 // ---- WebSocket ---------------------------------------------------------
-const ws = { flowId: null, state: null, lastId: 0, poll: null };
+const ws = { flowId: null, state: null, lastId: 0, gen: 0, poll: null };
 
 async function wsLoadFlows() {
   const res = await fetch("/api/ws/flows");
@@ -1934,7 +1996,7 @@ function wsSelect(flowId, state) {
   const changed = flowId !== ws.flowId;
   ws.flowId = flowId;
   ws.state = state;
-  if (changed) { ws.lastId = 0; $("#ws-messages").innerHTML = ""; }
+  if (changed) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
   $("#ws-send").disabled = state !== "open";
   $("#ws-msg-head").textContent =
     `${flowId.slice(0, 8)}… · ${state}` + (state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
@@ -1944,14 +2006,19 @@ function wsSelect(flowId, state) {
 
 async function wsLoadMessages(reset) {
   if (!ws.flowId) return;
-  if (reset) { ws.lastId = 0; $("#ws-messages").innerHTML = ""; }
-  const res = await fetch(`/api/ws/flows/${ws.flowId}/messages?after_id=${ws.lastId}`);
-  if (!res.ok) return;
-  const data = await res.json();
+  if (reset) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
+  // Polls overlap (timer, select, send): an answer may come back after another one already showed
+  // its messages, after the list was cleared, or after another connection was selected.
+  const flowId = ws.flowId, gen = ws.gen;
+  const res = await fetch(`/api/ws/flows/${flowId}/messages?after_id=${ws.lastId}`).catch(() => null);
+  if (!res || !res.ok || flowId !== ws.flowId || gen !== ws.gen) return;
+  const data = await res.json().catch(() => null);
+  if (!data || flowId !== ws.flowId || gen !== ws.gen) return;
   const box = $("#ws-messages");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  for (const m of data.messages) {
-    ws.lastId = Math.max(ws.lastId, m.id);
+  for (const m of data.messages || []) {
+    if (m.id <= ws.lastId) continue;
+    ws.lastId = m.id;
     const div = document.createElement("div");
     div.className = "ws-msg " + m.direction + (m.injected ? " injected" : "");
     const arrow = m.direction === "c2s" ? "▲" : "▼";
@@ -1979,15 +2046,15 @@ $("#ws-send").onclick = async () => {
   const res = await fetch("/api/ws/inject", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) { $("#ws-inject-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (!res || !res.ok) { $("#ws-inject-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
   // enjeksiyon durumunu yokla
   const id = data.inject_id;
   let tries = 0;
   const check = async () => {
-    const r = await fetch("/api/ws/inject/" + id);
-    const s = await r.json();
+    const r = await fetch("/api/ws/inject/" + id).catch(() => null);
+    const s = r && r.ok ? await r.json().catch(() => ({ status: "error" })) : { status: "error", error: r ? "HTTP " + r.status : "" };
     if (s.status === "pending" && tries++ < 15) { setTimeout(check, 300); return; }
     const map = {
       done: t("js.wsSent"),
@@ -2040,7 +2107,7 @@ window.onLangChange = () => {
   if (lastRawData) renderRawResult(lastRawData);
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   icRenderToggles();
-  if (ic.selId != null) icSelect(ic.selId); else icRenderList();
+  icRenderHead(); icRenderList();      // not icSelect: it would reset an edit not yet forwarded
   if (typeof issLoad === "function") issLoad();
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) {
@@ -2142,14 +2209,20 @@ function icSelect(id) {
   if (!it) {
     ed.value = "";
     ic.original = "";
-    $("#ic-head").textContent = t("ic.headEmpty");
   } else {
     // textarea normalises CRLF to LF; keep the normalised form as the baseline.
     ed.value = it.text.replace(/\r\n/g, "\n");
     ic.original = ed.value;
-    $("#ic-head").textContent = `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`;
   }
+  icRenderHead();
   icRenderList();
+}
+// The header line only (the language switch redraws this, never the editor and its unsaved edit).
+function icRenderHead() {
+  const it = icSelected();
+  $("#ic-head").textContent = it
+    ? `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`
+    : t("ic.headEmpty");
 }
 
 async function icRefresh() {
@@ -2437,7 +2510,7 @@ async function macroLoad(selectId) {
   sel.appendChild(el("option", { value: "", text: ssMacros.length ? t("ss.pickMacro") : t("ss.noMacros") }));
   for (const m of ssMacros) sel.appendChild(el("option", { value: String(m.id), text: `#${m.id} ${m.name}` }));
   if (selectId != null) { sel.value = String(selectId); macroShow(ssMacros.find((m) => m.id === selectId) || null); }
-  srRender();
+  srMacroOptionsUpdate();
 }
 $("#macro-select").onchange = () => {
   const id = parseInt($("#macro-select").value, 10);
@@ -2465,8 +2538,8 @@ $("#macro-save").onclick = async () => {
   const r = macroCur.id
     ? await ssJson(`/api/macros/${macroCur.id}`, "PUT", body)
     : await ssJson("/api/macros", "POST", body);
+  if (r.ok) await macroLoad(r.data.id);   // macroShow empties the status line: show the result after it
   ssMsg("#macro-state", r.ok, r.data);
-  if (r.ok) macroLoad(r.data.id);
 };
 $("#macro-delete").onclick = async () => {
   if (!macroCur || !macroCur.id || !confirm(t("ss.deleteMacroConfirm"))) return;
@@ -2494,20 +2567,42 @@ $("#macro-run").onclick = async () => {
 function srRow(r) {
   r = r || { enabled: true, name: "", tools: ["repeater", "intruder"], hosts: [], macro_id: null,
              when: "always", invalid_where: "any", invalid_regex: "", update_params: true };
-  const macroOpts = [["", t("ss.pickMacro")]].concat(ssMacros.map((m) => [String(m.id), `#${m.id} ${m.name}`]));
+  const macroOpts = srMacroOpts();
   const row = el("div", { class: "ss-row" },
     el("input", { type: "checkbox", class: "sr-en", checked: !!r.enabled, title: t("ss.enabled") }),
     el("input", { type: "text", class: "sr-name ss-narrow", value: r.name, placeholder: t("ss.ruleName") }),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-rep", checked: r.tools.includes("repeater") }), " Repeater"),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-intr", checked: r.tools.includes("intruder") }), " Intruder"),
     el("input", { type: "text", class: "sr-hosts", value: r.hosts.join(" "), placeholder: t("ss.hostsAll") }),
-    elSelect(macroOpts, r.macro_id != null ? String(r.macro_id) : "", "sr-macro"),
+    srMacroSelect(macroOpts, r.macro_id != null ? String(r.macro_id) : ""),
     elSelect([["always", t("ss.whenAlways")], ["invalid", t("ss.whenInvalid")]], r.when, "sr-when"),
     elSelect([["any", t("ss.whereAny")], ["body", t("ss.whereBody")], ["status", t("ss.whereStatus")], ["location", "Location"]], r.invalid_where, "sr-where"),
     el("input", { type: "text", class: "sr-regex", value: r.invalid_regex, placeholder: t("ss.invalidRegexPh") }),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-upd", checked: !!r.update_params }), " " + t("ss.updateParams")),
     el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
   return row;
+}
+function srMacroOpts() {
+  return [["", t("ss.pickMacro")]].concat(ssMacros.map((m) => [String(m.id), `#${m.id} ${m.name}`]));
+}
+// The chosen macro id is kept on the element too: a rule drawn before the macro list arrived
+// has no option for its macro yet, so its select cannot hold the value by itself.
+function srMacroSelect(opts, value) {
+  const s = elSelect(opts, value, "sr-macro");
+  s.dataset.macro = value;
+  s.addEventListener("change", () => { s.dataset.macro = s.value; });
+  return s;
+}
+// Refresh only the macro choices of the rule rows on screen: re-rendering them from the last
+// saved settings threw away rules the user had added or edited but not saved yet.
+function srMacroOptionsUpdate() {
+  const opts = srMacroOpts();
+  for (const s of document.querySelectorAll("#sr-rows .sr-macro")) {
+    const v = s.dataset.macro != null ? s.dataset.macro : s.value;
+    s.innerHTML = "";
+    for (const [val, label] of opts) s.appendChild(el("option", { value: val, text: label }));
+    s.value = v;
+  }
 }
 function srRender() {
   if (!ssSettings) return;
@@ -2556,15 +2651,20 @@ function cmpRender(target, segs) {
   }
 }
 async function cmpRun() {
+  const btn = $("#cmp-run");
+  btn.disabled = true;
+  $("#cmp-state").textContent = "…";
   const { ok, data } = await ssJson("/api/compare", "POST", {
     a: $("#cmp-a").value, b: $("#cmp-b").value, mode: $("#cmp-mode").value,
-  });
+  }).catch(() => ({ ok: false, data: {} }));
+  btn.disabled = false;
   if (!ok) { $("#cmp-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
   cmpRender("#cmp-out-a", data.a);
   cmpRender("#cmp-out-b", data.b);
   $("#cmp-result").hidden = false;
-  $("#cmp-state").textContent = data.identical ? t("cmp.identical")
-    : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) });
+  $("#cmp-state").textContent = (data.identical ? t("cmp.identical")
+    : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) })) +
+    (data.fallback_from ? " · " + t("cmp.fellBack", { mode: t("cmp." + data.fallback_from), n: data.fallback_limit }) : "");
 }
 $("#cmp-run").onclick = cmpRun;
 $("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; };
@@ -3015,7 +3115,7 @@ function issShow(it) {
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
-    if (!current) return;
+    if (!current || Number(current.id) !== Number(it.flow_id)) { alert(t("js.flowGone", { id: it.flow_id })); return; }
     repNewTab(repInitFromFlow(current));
     const tab = document.querySelector('.tab[data-pane="repeater"]');
     if (tab) tab.click();
@@ -3130,10 +3230,20 @@ const tl = { pmJob: null, azJob: null, poll: {} };
 
 function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
 
+// Start / cancel / status of each tool job: freed when the job cannot be read any more (404 after
+// the engine forgot it, engine down) instead of staying locked for good.
+const TL_CTRL = { pm: "#pm", ds: "#dsc", az: "#az" };
 async function tlPollJob(kind, id, render) {
   clearTimeout(tl.poll[kind]);
-  const { ok, data } = await ssJson("/api/tools/job/" + id);
-  if (!ok) return;
+  const { ok, data } = await ssJson("/api/tools/job/" + id).catch(() => ({ ok: false, data: {} }));
+  if (!ok) {
+    const p = TL_CTRL[kind];
+    if (p) {
+      $(p + "-start").disabled = false; $(p + "-cancel").disabled = true;
+      $(p + "-state").textContent = "⚠ " + (data.detail || t("js.jobGone"));
+    }
+    return;
+  }
   render(data);
   if (data.state === "running") tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), 800);
 }
@@ -3160,17 +3270,17 @@ $("#pm-start").onclick = async () => {
 $("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
 
 // DOM scanner
-$("#ds-start").onclick = async () => {
+$("#dsc-start").onclick = async () => {
   let urls = $("#ds-urls").value.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!urls.length && current && current.url) urls = [current.url];
-  if (!urls.length) { $("#ds-state").textContent = t("js.selectFlowFirst"); return; }
+  if (!urls.length) { $("#dsc-state").textContent = t("js.selectFlowFirst"); return; }
   const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value);
   const { ok, data } = await ssJson("/api/tools/domscan", "POST", { urls, checks });
-  if (!ok) { $("#ds-state").textContent = "⚠ " + (data.detail || ""); return; }
+  if (!ok) { $("#dsc-state").textContent = "⚠ " + (data.detail || ""); return; }
   tl.dsJob = data.job_id;
-  $("#ds-start").disabled = true; $("#ds-cancel").disabled = false; $("#ds-detail").hidden = true;
+  $("#dsc-start").disabled = true; $("#dsc-cancel").disabled = false; $("#ds-detail").hidden = true;
   tlPollJob("ds", data.job_id, (j) => {
-    $("#ds-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
+    $("#dsc-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
       (j.current ? " · " + j.current : "") + (j.error ? " · ⚠ " + j.error : "");
     const tb = $("#ds-found");
     tb.innerHTML = "";
@@ -3182,10 +3292,10 @@ $("#ds-start").onclick = async () => {
       tb.appendChild(tr);
     }
     if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
-    if (j.state !== "running") { $("#ds-start").disabled = false; $("#ds-cancel").disabled = true; issLoad(); }
+    if (j.state !== "running") { $("#dsc-start").disabled = false; $("#dsc-cancel").disabled = true; issLoad(); }
   });
 };
-$("#ds-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
+$("#dsc-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
 
 // Authorization tester
 function azCell(x) {
@@ -3779,12 +3889,12 @@ $("#cj-gen").onclick = async () => {
 
 async function exSend(action) {
   const server = $("#ex-server").value.trim();
-  if (!server) { $("#ex-state").textContent = t("ex.needServer"); return; }
-  $("#ex-state").textContent = "…";
+  if (!server) { $("#exs-state").textContent = t("ex.needServer"); return; }
+  $("#exs-state").textContent = "…";
   const { ok, data } = await ssJson("/api/poc/exploit-server", "POST", {
     server, html: $("#ex-html").value, head: $("#ex-head").value, path: $("#ex-path").value.trim() || "/exploit", action });
-  if (!ok) { $("#ex-state").textContent = "⚠ " + (data.detail || ""); return null; }
-  $("#ex-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
+  if (!ok) { $("#exs-state").textContent = "⚠ " + (data.detail || ""); return null; }
+  $("#exs-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
   const logBox = $("#ex-log");
   logBox.hidden = action !== "ACCESS_LOG";
   if (action === "ACCESS_LOG") logBox.textContent = data.log_text || t("ex.logEmpty");
@@ -3798,7 +3908,7 @@ $("#ex-view").onclick = async () => {
 };
 $("#ex-deliver").onclick = () => exSend("DELIVER_TO_VICTIM");   // the POST carries the page; the server hop is followed in one call
 $("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
-$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#ex-state").textContent = t("ex.copied"); };
+$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#exs-state").textContent = t("ex.copied"); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------
 const h1 = { id: null };
@@ -3853,8 +3963,19 @@ function agBtn(label, cls, fn) {
   return b;
 }
 
+// An HTTP error's `detail`: a string, or FastAPI's list of validation errors.
+function agDetail(d) {
+  const x = d && d.detail;
+  if (!x) return "";
+  return typeof x === "string" ? x : Array.isArray(x) ? x.map((e) => e.msg || JSON.stringify(e)).join("; ") : JSON.stringify(x);
+}
+
 async function agDecide(id, verb) {
-  await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" });
+  const res = await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" }).catch(() => null);
+  if (!res || !res.ok) {
+    const d = res ? await res.json().catch(() => ({})) : {};
+    $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
+  }
   agLoad();
 }
 
@@ -3901,13 +4022,22 @@ async function agLoadFindings() {
     const tr = document.createElement("tr");
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
-    agCell(tr, f.host); agCell(tr, f.run_label || f.token_id);
+    agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id);
     const pr = f.proof_result || {};
-    agCell(tr, `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`, "ag-what");
+    // the proof's reason can be several hundred characters: shortened in the row (full text in the
+    // tooltip, a click opens / closes it) so a narrow panel does not stack it one word per line
+    const proofText = `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`;
+    const proofShort = proofText.length > 80 ? proofText.slice(0, 77) + "…" : proofText;
+    const pc = agCell(tr, proofShort, "ag-proof");
+    pc.title = proofText;
+    if (proofShort !== proofText) {
+      pc.classList.add("ag-toggle");
+      pc.onclick = () => { pc.textContent = pc.textContent === proofText ? proofShort : proofText; };
+    }
     const rp = document.createElement("td");
     for (const id of pr.replay_flow_ids || []) {
       const a = document.createElement("a");
-      a.href = "#"; a.textContent = "#" + id; a.style.marginRight = "6px";
+      a.href = "#"; a.textContent = "#" + id;
       a.onclick = (e) => { e.preventDefault(); document.querySelector('.tab[data-pane="req"]')?.click(); selectFlow(id); };
       rp.appendChild(a);
     }
@@ -3923,15 +4053,23 @@ async function agLoadFindings() {
       rt.appendChild(v);
     }
     if (f.status === "proven") {
+      // optional fresh session: an access (IDOR) or OAST proof that carries a session needs one for "fixed"
+      const sess = document.createElement("input");
+      sess.type = "text"; sess.className = "ag-rt-sess"; sess.inputMode = "numeric";
+      sess.placeholder = t("ag.rtSessPh"); sess.title = t("ag.rtSessTitle");
       const b = agBtn(t("ag.retest"), "", async () => {
+        const n = parseInt(sess.value.replace(/^#/, ""), 10);
         b.disabled = true; b.textContent = t("ag.retesting");
         const res = await fetch(`/api/agent/findings/${f.id}/retest`, { method: "POST",
-          headers: { "content-type": "application/json" }, body: "{}" });
-        const d = await res.json().catch(() => ({}));
-        if (!res.ok || !d.recorded) $("#ag-state").textContent = res.ok ? `#${f.id}: ${d.reason || ""}` : t("ag.error", { n: res.status });
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(n > 0 ? { session_from_flow_id: n } : {}) }).catch(() => null);
+        const d = res ? await res.json().catch(() => ({})) : {};
+        $("#ag-state").textContent = res && res.ok
+          ? `#${f.id}: ${t("ag.rt." + d.verdict, null, d.verdict || "")}${d.recorded ? "" : " (" + t("ag.rtNotRecorded") + ")"} — ${d.reason || ""}`
+          : `⚠ #${f.id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
         agLoadFindings();
       });
-      rt.appendChild(b);
+      rt.append(sess, b);
     }
     tr.appendChild(rt);
     const td = document.createElement("td");

@@ -58,6 +58,7 @@
         </thead>
         <tbody id="flows-body"></tbody>
       </table>
+      <p id="flows-cap" class="hint" hidden data-i18n="hist.cap">Yalnız en yeni 300 istek gösteriliyor; daha eskileri için arama ya da filtre kullanın.</p>
     </section>
 
     <section class="detail">
@@ -438,6 +439,7 @@
           <label class="mini btn-file" data-i18n-title="rep.fileTitle" title="Dosyayı imlecin olduğu yere {{b64:…}} olarak ekle; gönderirken baytlara çevrilir (ör. multipart içinde görsel)"><input id="rep-file" type="file" hidden /><span data-i18n="rep.file">Dosya ekle</span></label>
         </div>
         <span id="rep-oob-state" class="hint"></span>
+        <span id="rep-save-state" class="hint"></span>
         <div class="rep-opts">
           <label><input id="rep-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
           <label><input id="rep-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
@@ -850,7 +852,7 @@
             <button id="ex-deliver" data-i18n="ex.deliver">Kurbana gönder</button>
             <button id="ex-log-btn" class="mini" data-i18n="ex.log">Erişim günlüğü</button>
             <button id="ex-copy" class="mini" data-i18n="ex.copy">HTML'i kopyala</button>
-            <span id="ex-state" class="hint"></span>
+            <span id="exs-state" class="hint"></span>
           </div>
           <label class="lbl" data-i18n="ex.head">Yanıt başlığı</label>
           <textarea id="ex-head" rows="2" spellcheck="false">HTTP/1.1 200 OK
@@ -907,9 +909,9 @@ Content-Type: text/html; charset=utf-8</textarea>
             <label class="inline"><input type="checkbox" class="ds-chk" value="messages" checked /> postMessage</label>
             <label class="inline"><input type="checkbox" class="ds-chk" value="proto" checked /> prototype pollution</label>
             <label class="inline"><input type="checkbox" class="ds-chk" value="clobbering" checked /> DOM clobbering</label>
-            <button id="ds-start" data-i18n="ds.start">Tara</button>
-            <button id="ds-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
-            <span id="ds-state" class="hint"></span>
+            <button id="dsc-start" data-i18n="ds.start">Tara</button>
+            <button id="dsc-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
+            <span id="dsc-state" class="hint"></span>
           </div>
           <table class="ss-table"><thead><tr><th data-i18n="is.name">bulgu</th><th data-i18n="dm.source">kaynak</th><th>sink</th><th data-i18n="is.conf">güven</th><th data-i18n="dm.page">sayfa</th></tr></thead><tbody id="ds-found"></tbody></table>
           <pre id="ds-detail" class="raw" hidden></pre>
@@ -1100,7 +1102,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 
         <label class="lbl"><span data-i18n="ag.findings">Bulgular</span> <span id="ag-find-count" class="hint"></span></label>
         <p class="hint" data-i18n-html="ag.findingsHint">Ajanın bulgusu, motor kanıtını yeniden üretene kadar bir <b>adaydır</b> (tekrarlar History'de, kaynak <code>proof</code>); yalnız <b>kanıtlanmış</b> bulgular sayılır. Yanlış olanı <b>yanlış pozitif</b> işaretle.</p>
-        <table class="ss-table"><thead><tr><th data-i18n="ag.th.status">durum</th><th data-i18n="ag.th.title">başlık</th><th>host</th><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.proof">kanıt</th><th data-i18n="ag.th.replays">tekrarlar</th><th data-i18n="ag.th.retest">tekrar test</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table>
+        <table class="ss-table ag-find-table"><thead><tr><th data-i18n="ag.th.status">durum</th><th data-i18n="ag.th.title">başlık</th><th>host</th><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.proof">kanıt</th><th data-i18n="ag.th.replays">tekrarlar</th><th data-i18n="ag.th.retest">tekrar test</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table>
 
         <label class="lbl" data-i18n="ag.runs">Çalıştırmalar</label>
         <table class="ss-table"><thead><tr><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.requests">istek</th><th data-i18n="ag.th.seconds">saniye</th><th data-i18n="ag.th.jobs">iş</th><th data-i18n="ag.th.blocked">bloklanan</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table>

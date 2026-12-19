@@ -5,7 +5,10 @@ import difflib
 import re
 
 MODES = ("words", "bytes", "lines")
-LIMITS = {"words": 400_000, "bytes": 60_000, "lines": 2_000_000}
+# difflib's matcher grows about quadratically with the token count when tokens repeat (spaces,
+# punctuation, the same few characters): 92 KB in words mode took 85 s, 30 KB in bytes mode 22 s.
+# Above these sizes words / bytes fall back to a line diff (a few seconds at most) and say so.
+LIMITS = {"words": 15_000, "bytes": 10_000, "lines": 2_000_000}
 _WORDS = re.compile(r"\s+|\w+|[^\w\s]", re.UNICODE)
 
 
@@ -25,8 +28,11 @@ def diff(a: str, b: str, mode: str = "words") -> dict:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
     limit = LIMITS[mode]
+    if (len(a) > limit or len(b) > limit) and mode != "lines":
+        out = diff(a, b, "lines")
+        return out | {"mode": "lines", "fallback_from": mode, "fallback_limit": limit}
     if len(a) > limit or len(b) > limit:
-        raise ValueError(f"text too large for '{mode}' mode (limit {limit} characters); try 'lines'")
+        raise ValueError(f"text too large for '{mode}' mode (limit {limit} characters)")
     ta, tb = _tokens(a, mode), _tokens(b, mode)
     sm = difflib.SequenceMatcher(None, ta, tb, autojunk=False)
     left, right = [], []
@@ -55,7 +61,7 @@ def diff(a: str, b: str, mode: str = "words") -> dict:
             push(left, "chg", ta[i1:i2])
             push(right, "chg", tb[j1:j2])
     return {
-        "a": left, "b": right, "changes": changes,
+        "a": left, "b": right, "changes": changes, "mode": mode,
         "len_a": len(a), "len_b": len(b),
         "identical": a == b, "ratio": round(sm.ratio(), 4),
     }
