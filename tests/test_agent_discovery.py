@@ -211,6 +211,29 @@ def test_agent_crawl_refusals_and_human_unchanged(lab):
     assert r.status_code != 400                                     # the browser crawl is still the human's
 
 
+def test_agent_crawl_start_url_matching_the_exclusion_is_refused(lab):
+    for start, extra in ((lab.origin + "/logout", {}), (lab.origin + "/account/delete", {}),
+                         (lab.origin + "/skipme", {"exclude": "skipme"})):
+        r = _crawl(lab.api, start, max_pages=5, **extra)
+        assert r.status_code == 400 and "start_url matches the crawl exclusion" in r.json()["detail"], (start, r.text)
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    # the engine checks again by itself
+    from blackwall.web import app as eng
+    token = netguard.agent_ctx.set(True)
+    try:
+        with pytest.raises(Exception) as exc:
+            asyncio.run(eng.api_crawl(eng.CrawlIn(start_url=lab.origin + "/logout")))
+    finally:
+        netguard.agent_ctx.reset(token)
+    assert getattr(exc.value, "status_code", None) == 400
+    # human: unchanged
+    r = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/logout", "max_pages": 1,
+                                                  "robots": False})
+    assert r.status_code == 200, r.text
+    _wait(lab.human, r.json()["job_id"])
+    assert "GET /logout HTTP/1.1" in _paths(lab.inn)
+
+
 def test_agent_crawl_budget(lab):
     _set_policy(lab.api, budget={"max_requests": 10})
     r = _crawl(lab.api, lab.origin + "/", max_pages=20)
@@ -237,6 +260,52 @@ def test_agent_crawl_out_of_scope_start_is_refused(lab):
     r = _crawl(lab.api, f"http://127.0.0.2:{lab.out.port}/", max_pages=5)
     assert r.status_code == 403
     assert lab.out.hits == 0 and _used(lab.api) == 0
+
+
+@pytest.fixture
+def macro_rule():
+    """A session rule for the crawler / discovery on 127.0.0.1 whose macro step goes to ``host:port``."""
+    from blackwall import session
+    made: list[int] = []
+
+    def make(host: str, port: int) -> None:
+        m = session.normalize_macro({"name": "login", "steps": [{
+            "scheme": "http", "host": host, "port": port,
+            "request_text": f"GET /macro-step HTTP/1.1\r\nHost: {host}\r\n\r\n"}]})
+        conn = db.connect()
+        made.append(db.macro_save(conn, m))
+        conn.close()
+        cfg = config.load()
+        config.save(dict(cfg, session={**cfg["session"], "rules": [
+            {"name": "r", "tools": ["crawler", "discovery"], "hosts": ["127.0.0.1"], "macro_id": made[-1],
+             "when": "always"}]}))
+    yield make
+    conn = db.connect()
+    for mid in made:
+        db.macro_delete(conn, mid)
+    conn.close()
+
+
+def test_agent_job_macro_steps_use_the_strict_scope(lab, macro_rule, monkeypatch):
+    """A session-rule macro run for an agent's crawl judges its steps by the STRICT scope. With an upstream
+    proxy the connect-time check does not see the target (simulated: netguard exempts every endpoint), so
+    when the human turns the scope off mid-crawl, the macro's out-of-scope step must still not be sent."""
+    macro_rule("127.0.0.2", lab.out.port)
+    monkeypatch.setattr(netguard, "_exempt", lambda host, port: True)
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=600, concurrency=1)
+    assert r.status_code == 200, r.text
+    end = time.time() + 5
+    while lab.inn.hits < 1 and time.time() < end:
+        time.sleep(0.01)
+    config.save(dict(config.load(), scope_enabled=False))
+    _wait(lab.human, r.json()["job_id"], timeout=30)
+    assert lab.out.hits == 0, _paths(lab.out)
+    # a human's macro: unchanged (scope off = everything in scope for a human)
+    from blackwall import session
+    conn = db.connect()
+    macro = db.macro_get(conn, db.macro_list(conn)[-1]["id"])
+    conn.close()
+    assert session.run_macro(macro)["steps"][0]["status"] is not None and lab.out.hits == 1
 
 
 # -- content discovery ---------------------------------------------------------------------------
@@ -308,6 +377,42 @@ def test_agent_reads_and_cancels_only_its_own_target_jobs(lab):
     assert eng._agent_job_state("target", mine) == eng.TARGET_JOBS[mine]["state"]
 
 
+def test_a_running_agent_job_is_never_dropped_from_the_job_table(lab):
+    """Opening 21+ target jobs forgets old FINISHED jobs only: a running agent crawl stays known, so it still
+    counts for max_concurrent_jobs, its owner can read it and the token's end cancels it."""
+    from blackwall.web import app as eng
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=3000, concurrency=1)
+    assert r.status_code == 200, r.text
+    jid = r.json()["job_id"]
+    assert eng.TARGET_JOBS[jid]["state"] == "running"
+    eng.TARGET_JOBS[jid]["created"] = 0.0                         # the oldest job in the table
+    for _ in range(30):                                             # many newer, finished jobs
+        eng.TARGET_JOBS[eng._new_job("crawl", pages=[])]["state"] = "done"
+    assert jid in eng.TARGET_JOBS and eng.TARGET_JOBS[jid]["state"] == "running"
+    assert lab.api.get(f"/api/target/job/{jid}").status_code == 200
+    assert lab.api.get("/api/agent/status").json()["concurrent_jobs"]["used"] == 1
+    owner = next(k for k, run in agentpolicy._runs.items() if jid in run.owned)
+    assert agentpolicy.cancel_jobs(owner) == 1                      # what the token's end does
+    assert eng.TARGET_JOBS[jid]["state"] == "cancelled"
+
+
+def test_agent_target_job_delay_is_capped(lab):
+    cap = agentpolicy.AGENT_MAX_DELAY_MS
+    r = _crawl(lab.api, lab.origin + "/", max_pages=5, delay_ms=cap + 1)
+    assert r.status_code == 400 and f"at most {cap} ms" in r.json()["detail"], r.text
+    r = _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin"], delay_ms=cap + 1)
+    assert r.status_code == 400 and f"at most {cap} ms" in r.json()["detail"], r.text
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    r = _discover(lab.api, lab.origin + "/", wordlist=None, words=["admin"], delay_ms=1)
+    assert r.status_code == 200, r.text
+    _wait(lab.api, r.json()["job_id"])
+    # a human's delay is unchanged
+    r = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 1,
+                                                  "delay_ms": cap + 1, "robots": False})
+    assert r.status_code == 200, r.text
+    _wait(lab.human, r.json()["job_id"])
+
+
 # -- site map ------------------------------------------------------------------------------------
 def _flow(host: str, path: str, body: bytes = b"") -> None:
     conn = db.connect()
@@ -337,6 +442,20 @@ def test_agent_sitemap_hides_out_of_scope_hosts(lab):
     assert _used(lab.api) == 0
     tools = {a["tool"] for a in _audit(lab.api)}
     assert "get_sitemap" in tools
+
+
+def test_agent_sitemap_shows_only_links_found_in_readable_responses(lab):
+    """A link to the in-scope host seen in an OUT-of-scope response (e.g. a reset link in a webmail the human
+    read) is not a site map node for an agent; the same link from an in-scope page is. Human: unchanged."""
+    _flow("127.0.0.1", "/home", b'<a href="/from-in-scope">x</a>')
+    _flow("127.0.0.2", "/inbox", b'<a href="http://127.0.0.1/reset/TOKEN123">reset</a>')
+    nodes = {n["path"] for n in lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"]}
+    assert "/from-in-scope" in nodes and not any("reset" in p for p in nodes), nodes
+    hosts = {h["host"]: h for h in lab.api.get("/api/sitemap").json()["hosts"]}
+    assert hosts["127.0.0.1"]["discovered"] == 1
+    human = lab.human.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
+    assert "/reset/TOKEN123" in {n["path"] for n in human["nodes"]}
+    assert {h["host"]: h for h in lab.human.get("/api/sitemap").json()["hosts"]}["127.0.0.1"]["discovered"] == 2
 
 
 def test_agent_sitemap_without_scope_shows_nothing(lab):

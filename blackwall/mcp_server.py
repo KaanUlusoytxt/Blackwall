@@ -388,12 +388,16 @@ def _origin(url: str) -> tuple[str, str, Optional[int]]:
     return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
 
 
-def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> list[list[str]]:
-    """The session headers (Cookie, Authorization, CSRF/XSRF; the same rule as run_authz's
-    low_from_flow_id) of History flow ``flow_id``, minus the names the caller typed. The flow
-    must be on the SAME origin (scheme + host + port) as ``url``: a session never goes to
-    another host. The allow-list is checked by the caller's send loop as usual."""
-    from blackwall import authz
+def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> tuple[list[list[str]], list[str]]:
+    """(session headers, names of the bot-check cookies left out) of History flow ``flow_id``: its
+    Cookie, Authorization and CSRF/XSRF headers (the same rule as run_authz's low_from_flow_id),
+    minus the names the caller typed. The flow must be on the SAME origin (scheme + host + port)
+    as ``url``: a session never goes to another host. The allow-list is checked by the caller's
+    send loop as usual. Bot-check cookies (cf_clearance, datadome, _abck, ...) are left out of
+    the borrowed Cookie header by the same filter as browser_open's hand-over
+    (``agentbrowser.handoff_cookies``). run_authz's low_from_flow_id / priv_from_flow_id do NOT
+    filter: an authz verdict compares whole sessions, so they replay the session as recorded."""
+    from blackwall import agentbrowser, authz
     r = c.get(f"/api/flows/{flow_id}")
     if r.status_code == 404:
         raise ValueError(f"session_from_flow_id={flow_id}: no such flow in History")
@@ -409,7 +413,16 @@ def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> lis
     if not got:
         raise ValueError(f"session_from_flow_id={flow_id}: the flow carries no Cookie/Authorization/CSRF header")
     names = {k.lower() for k, _ in typed}
-    return [[k, v] for k, v in got if k.lower() not in names]
+    cookies = [v for k, v in got if k.lower() == "cookie"] if "cookie" not in names else []
+    kept, skipped = agentbrowser.handoff_cookies(cookies) if cookies else ([], [])
+    if skipped:      # the Cookie header(s) rebuilt without them; untouched when there is nothing to leave out
+        got = [(k, v) for k, v in got if k.lower() != "cookie"]
+        if kept:
+            got.append(("Cookie", "; ".join(f"{n}={v}" for n, v in kept)))
+        if not got:
+            raise ValueError(f"session_from_flow_id={flow_id}: the flow carries only bot-check cookies "
+                             f"({', '.join(skipped)}), which are never handed over")
+    return [[k, v] for k, v in got if k.lower() not in names], skipped
 
 
 def _header(pairs, name: str) -> str:
@@ -915,6 +928,10 @@ def send_request(
             the borrowed headers are sent only on hops to that origin (a hop elsewhere goes
             without them; its URL is listed in session_headers_dropped_on_redirect). The result lists the
             borrowed header NAMES in session_headers_from_flow (values are never returned).
+            Bot-check cookies (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are left out
+            of the borrowed Cookie header (the same filter as browser_open's hand-over); their
+            names are listed in cookies_skipped_bot_check. (run_authz's low_from_flow_id /
+            priv_from_flow_id replay the recorded session whole, bot-check cookies included.)
     """
     if body is not None and body_base64 is not None:
         raise ValueError("give body or body_base64, not both")
@@ -935,11 +952,12 @@ def send_request(
     cur_url, cur_method, cur_body, cur_b64 = url, method, body, body_base64
     redirects: list[str] = []
     borrowed: list[list[str]] = []
+    bot_skipped: list[str] = []
     dropped: list[str] = []
     dropped_typed: set[str] = set()
     with _client() as c:
         if session_from_flow_id is not None:
-            borrowed = _session_from_flow(c, session_from_flow_id, url, header_pairs)
+            borrowed, bot_skipped = _session_from_flow(c, session_from_flow_id, url, header_pairs)
         while True:
             _require_allowed(_url_host(cur_url))
             if _origin(cur_url) == _origin(url):
@@ -986,6 +1004,7 @@ def send_request(
                                   "{\"Content-Type\": \"application/json\"} if the target needs it")
     if session_from_flow_id is not None:
         extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
+        extra["cookies_skipped_bot_check"] = bot_skipped
     if dropped:
         extra["session_headers_dropped_on_redirect"] = dropped
     if dropped_typed:
@@ -1406,6 +1425,9 @@ def run_authz(
         priv_from_flow_id: flow whose Cookie/Authorization/CSRF headers replace the tested flows' own
             session in re-sent originals and the swap_with_privileged replay (a fresh privileged session
             when the recorded one has expired). Same host, same header rules as low_from_flow_id.
+            Unlike send_request(session_from_flow_id=...) and browser_open's hand-over, these two keep
+            bot-check cookies (cf_clearance, datadome, ...): the verdict compares whole sessions, so the
+            session is replayed as recorded.
         unauth: also replay without Cookie/Authorization.
         replace: list of {"from": str, "to": str} literal substitutions.
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
@@ -1845,11 +1867,16 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
     Auth0 bot detection, ...) that refuses this automated window, ask the user to log in themself in
     Blackwall's normal "Open Browser" window; then find a flow made after that login with
     get_history(host=...) and call browser_open(url, session_from_flow_id=<id>). The flow's Cookie header
-    is put into this window (for `url`'s origin only, which must be the flow's origin) before it opens
-    `url`; the result lists `cookies_set` and `cookies_skipped_bot_check` (names only). Bot-check cookies
-    (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are never handed over: if the site challenges this
-    window again, stop there. A session kept in a header (Authorization / CSRF) cannot be put into a
-    browser: use send_request(session_from_flow_id=...) for that.
+    is put into this window before it opens `url`. The flow must be on `url`'s origin (scheme + host +
+    port), but the cookies are set as host-only browser cookies: like any cookie they are bound to the
+    host, not the port, so the window also sends them to other ports of that host (and, for an http
+    `url`, over https too; an https `url` sets them Secure); the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
+    Bot-check cookies (cf_clearance, __cf_bm, datadome, _px*, _abck, ...) are never handed over, here or
+    by send_request(session_from_flow_id=...): if the site challenges this window again, stop there.
+    This is a rule of the hand-over, not a read barrier: get_flow shows an in-scope flow's request
+    headers, Cookie included; do not copy bot-check cookies into a request yourself. A session kept in
+    a header (Authorization / CSRF) cannot be put into a browser: use
+    send_request(session_from_flow_id=...) for that.
     """
     _ab_guard()
     if url:

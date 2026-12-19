@@ -841,6 +841,7 @@ AGENT_MAX_DISCOVERY = 2000        # most tries (words x extensions) one agent co
 AGENT_MAX_EXTRA_WORDS = 200       # most words an agent may add to a built-in wordlist
 AGENT_MAX_WORD_LEN = 100          # longest extra word / extension an agent may give
 AGENT_MAX_EXCLUDE_TERMS = 20
+AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery may ask between requests (more is refused)
 _EXCLUDE_TERM = re.compile(r"[A-Za-z0-9_\-./%=~]{1,64}")
 
 
@@ -862,6 +863,14 @@ def agent_crawl_exclude(value: Any) -> str:
     return target.DEFAULT_EXCLUDE + "|" + "|".join(re.escape(t) for t in dict.fromkeys(terms))
 
 
+def _delay_refusal(b: dict) -> Optional[str]:
+    """An agent's background job may not be stretched without end by a huge ``delay_ms`` (it would keep a
+    max_concurrent_jobs slot and keep sending long after the agent stopped looking)."""
+    if int(b.get("delay_ms") or 0) > AGENT_MAX_DELAY_MS:
+        return f"delay_ms={b.get('delay_ms')}: an agent crawl / discovery may wait at most {AGENT_MAX_DELAY_MS} ms between requests"
+    return None
+
+
 def crawl_refusal(b: dict) -> Optional[str]:
     """Why an AGENT may not start this crawl (``b``: the validated CrawlIn as a dict), or None."""
     if b.get("js"):
@@ -873,10 +882,16 @@ def crawl_refusal(b: dict) -> Optional[str]:
         return "login_url / username / password belong to the browser crawler, which an agent cannot use"
     if int(b.get("max_pages") or 0) > AGENT_MAX_CRAWL_PAGES:
         return f"max_pages={b.get('max_pages')}: an agent crawl may fetch at most {AGENT_MAX_CRAWL_PAGES} pages"
+    why = _delay_refusal(b)
+    if why:
+        return why
     try:
-        agent_crawl_exclude(b.get("exclude"))
+        exclude = agent_crawl_exclude(b.get("exclude"))
     except ValueError as exc:
         return str(exc)
+    if re.search(exclude, str(b.get("start_url") or "").strip()):   # the start page too, not only queued links
+        return ("start_url matches the crawl exclusion (logout / sign-out / delete ... or one of your terms): an "
+                "agent crawl never fetches such a URL. Start from another page.")
     return None
 
 
@@ -899,6 +914,9 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
     if any(len(str(w)) > AGENT_MAX_WORD_LEN for w in extra) or \
             any(len(str(e)) > AGENT_MAX_WORD_LEN for e in (b.get("extensions") or [])):
         return f"extra words and extensions may be at most {AGENT_MAX_WORD_LEN} characters long"
+    why = _delay_refusal(b)
+    if why:
+        return why
     if int(b.get("recursion") or 0) != 0:
         return "recursion is not available to an agent (its request count is not known in advance): use 0"
     if b.get("robots"):

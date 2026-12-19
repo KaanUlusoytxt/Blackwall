@@ -46,12 +46,14 @@ DIALOG_GRACE = 3.0         # JS dialogs are auto-handled during an agent action 
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 
-# Bot-check cookies (Cloudflare, DataDome, PerimeterX/HUMAN, Akamai, Imperva/Incapsula, DDoS-Guard): never
-# handed to the agent window. The check the human passed is not carried over to the automated window; if the
-# site challenges the agent window again, the agent stops there. Matched case-insensitively.
+# Bot-check cookies (Cloudflare, DataDome, PerimeterX/HUMAN, Akamai, Imperva/Incapsula, DDoS-Guard, AWS WAF,
+# Kasada): never handed over (agent window, send_request(session_from_flow_id)). The check the human passed is
+# not carried over to the automated client; if the site challenges it again, the agent stops there. Matched
+# case-insensitively.
 BOT_CHECK_COOKIES = frozenset({"cf_clearance", "__cf_bm", "_cfuvid", "__cflb", "datadome", "_abck", "ak_bmsc",
-                               "bm_sv", "bm_sz", "bm_mi", "reese84"})
-BOT_CHECK_PREFIXES = ("cf_chl_", "_px", "incap_ses_", "visid_incap_", "nlbi_", "__ddg")
+                               "bm_sv", "bm_sz", "bm_mi", "bm_s", "bm_so", "bm_lso", "sbsd", "reese84", "pxcts",
+                               "aws-waf-token"})
+BOT_CHECK_PREFIXES = ("cf_chl_", "_px", "incap_ses_", "visid_incap_", "nlbi_", "__ddg", "kp_uidz")
 
 # key name -> (key, code, windowsVirtualKeyCode, text)
 _KEYS: dict[str, tuple[str, str, int, str]] = {

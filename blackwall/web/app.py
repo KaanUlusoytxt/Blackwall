@@ -413,9 +413,10 @@ def _origin_of(u: httpx.URL) -> tuple[str, str, Optional[int]]:
 def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, str]], list[str]]:
     """Session hand-over for the agent browser: (origin, cookies, skipped bot-check cookie names) from the
     ``Cookie`` request header of History flow ``flow_id`` (e.g. a login the human did in Open Browser). Same
-    read rule as ``get_flow`` (an agent: out-of-scope flow = absent), same origin as ``u`` only (a session is
-    never sent to another host), and no bot-check cookie (see ``agentbrowser.BOT_CHECK_COOKIES``). Errors
-    name cookies, never their values."""
+    read rule as ``get_flow`` (an agent: out-of-scope flow = absent), the flow on ``u``'s origin (a session is
+    never sent to another host; the browser cookies set from it are host-only, so they reach every port of
+    that host), and no bot-check cookie (see ``agentbrowser.BOT_CHECK_COOKIES``). Errors name cookies, never
+    their values."""
     conn = db.connect()
     try:
         r = db.get_flow_raw(conn, flow_id)
@@ -1354,7 +1355,14 @@ def api_sitemap(host: Optional[str] = None):
             return target.sitemap(conn, host)
         # an agent sees only hosts in its strict scope: an out-of-scope host is answered exactly like a host
         # that has no data (its name and paths appear in no field)
-        out = target.sitemap(conn, host if host and _agent_may_read(host) else None)
+        # a discovered link counts only when it was found in a response the agent may read itself
+        readable: dict = {}
+
+        def source_ok(src: Optional[str]) -> bool:
+            if src not in readable:
+                readable[src] = bool(src) and _agent_may_read(src)
+            return readable[src]
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, source_ok=source_ok)
     finally:
         conn.close()
     return _agent_sitemap(out, host)
@@ -1435,8 +1443,11 @@ def _target_url(url: str) -> httpx.URL:
 def _new_job(kind: str, **fields) -> str:
     job_id = uuid.uuid4().hex[:12]
     if len(TARGET_JOBS) > 20:
-        for jid, _ in sorted(TARGET_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
-            TARGET_JOBS.pop(jid, None)
+        # only finished jobs are forgotten: a running job dropped from the table would keep sending while no
+        # one could see, count (agent max_concurrent_jobs) or cancel it (token end)
+        for jid, j in sorted(TARGET_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
+            if j["state"] != "running":
+                TARGET_JOBS.pop(jid, None)
     TARGET_JOBS[job_id] = {"kind": kind, "created": time.time(), "state": "running", "done": 0,
                            "_next": 0.0, "_busy": 0, **fields}
     return job_id

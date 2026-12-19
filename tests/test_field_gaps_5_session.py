@@ -85,6 +85,27 @@ def test_session_from_flow_unknown_or_sessionless_flow(sender):
     assert sender.requests == []
 
 
+def test_session_from_flow_leaves_bot_check_cookies_out_and_names_them(sender):
+    """The same bot-check filter as browser_open's hand-over: the borrowed Cookie header carries no
+    cf_clearance / _px* / ..., their names (never values) are reported. A flow with nothing else is refused."""
+    fid = _flow(sender.origin + "/me", [("Cookie", "sid=abc; cf_clearance=CF-SECRET; theme=dark; _px3=PX-SECRET"),
+                                        ("Authorization", f"Bearer {JWT}")])
+    r = mcp_server.send_request(sender.origin + "/p", session_from_flow_id=fid)
+    h = _hdrs(sender.requests[-1])
+    assert h["cookie"] == "sid=abc; theme=dark" and h["authorization"] == f"Bearer {JWT}"
+    assert r["cookies_skipped_bot_check"] == ["_px3", "cf_clearance"]
+    assert "SECRET" not in json.dumps(r)
+    # nothing to leave out: the Cookie header goes exactly as recorded
+    plain = _flow(sender.origin + "/me", [("Cookie", "sid=abc; sid=old")])
+    r = mcp_server.send_request(sender.origin + "/p", session_from_flow_id=plain)
+    assert _hdrs(sender.requests[-1])["cookie"] == "sid=abc; sid=old" and r["cookies_skipped_bot_check"] == []
+    n = len(sender.requests)
+    only_bot = _flow(sender.origin + "/me", [("Cookie", "datadome=DD-SECRET; __cf_bm=BM-SECRET")])
+    with pytest.raises(ValueError, match="only bot-check cookies") as exc:
+        mcp_server.send_request(sender.origin + "/p", session_from_flow_id=only_bot)
+    assert "SECRET" not in str(exc.value) and len(sender.requests) == n
+
+
 def test_session_from_flow_is_dropped_when_a_redirect_leaves_the_origin(sender):
     other = WireServer()
     try:
