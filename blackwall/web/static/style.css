@@ -393,6 +393,7 @@ table.kv .empty, td.empty { color: var(--muted); font-style: italic; font-family
 .ss-table td, .ss-table th { padding: 3px 8px; white-space: normal; overflow-wrap: break-word; max-width: none; }
 .ss-table th { white-space: nowrap; }
 .ss-table td.ag-what { white-space: pre-wrap; word-break: break-word; }
+.ss-table input.ag-rt-sess { width: 5.5em; margin: 0 4px 2px 0; font-family: var(--mono); font-size: 12px; background: #000; }
 .ss-step { padding: 6px 0 6px 12px; margin: 10px 0; background: var(--seep-faint); }
 .ss-step textarea { width: 100%; background: #000; }
 .ss-step .ss-step-head { color: var(--fg-strong); font: 500 14px var(--serif); margin: 2px 0 4px; }

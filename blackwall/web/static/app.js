@@ -3924,8 +3924,19 @@ function agBtn(label, cls, fn) {
   return b;
 }
 
+// An HTTP error's `detail`: a string, or FastAPI's list of validation errors.
+function agDetail(d) {
+  const x = d && d.detail;
+  if (!x) return "";
+  return typeof x === "string" ? x : Array.isArray(x) ? x.map((e) => e.msg || JSON.stringify(e)).join("; ") : JSON.stringify(x);
+}
+
 async function agDecide(id, verb) {
-  await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" });
+  const res = await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" }).catch(() => null);
+  if (!res || !res.ok) {
+    const d = res ? await res.json().catch(() => ({})) : {};
+    $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
+  }
   agLoad();
 }
 
@@ -3994,15 +4005,23 @@ async function agLoadFindings() {
       rt.appendChild(v);
     }
     if (f.status === "proven") {
+      // optional fresh session: an access (IDOR) or OAST proof that carries a session needs one for "fixed"
+      const sess = document.createElement("input");
+      sess.type = "text"; sess.className = "ag-rt-sess"; sess.inputMode = "numeric";
+      sess.placeholder = t("ag.rtSessPh"); sess.title = t("ag.rtSessTitle");
       const b = agBtn(t("ag.retest"), "", async () => {
+        const n = parseInt(sess.value.replace(/^#/, ""), 10);
         b.disabled = true; b.textContent = t("ag.retesting");
         const res = await fetch(`/api/agent/findings/${f.id}/retest`, { method: "POST",
-          headers: { "content-type": "application/json" }, body: "{}" });
-        const d = await res.json().catch(() => ({}));
-        if (!res.ok || !d.recorded) $("#ag-state").textContent = res.ok ? `#${f.id}: ${d.reason || ""}` : t("ag.error", { n: res.status });
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(n > 0 ? { session_from_flow_id: n } : {}) }).catch(() => null);
+        const d = res ? await res.json().catch(() => ({})) : {};
+        $("#ag-state").textContent = res && res.ok
+          ? `#${f.id}: ${t("ag.rt." + d.verdict, null, d.verdict || "")}${d.recorded ? "" : " (" + t("ag.rtNotRecorded") + ")"} — ${d.reason || ""}`
+          : `⚠ #${f.id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
         agLoadFindings();
       });
-      rt.appendChild(b);
+      rt.append(sess, b);
     }
     tr.appendChild(rt);
     const td = document.createElement("td");

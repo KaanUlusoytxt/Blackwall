@@ -86,3 +86,19 @@ def test_saving_a_macro_keeps_unsaved_session_rules_and_its_message():
     save = _fn(app, '$("#macro-save").onclick', "\n};\n")
     # the "saved" message comes after macroLoad (whose macroShow empties the status line)
     assert save.index("await macroLoad(") < save.index('ssMsg("#macro-state"')
+
+
+def test_retest_button_can_send_a_session_flow_and_shows_the_verdict():
+    app = _app()
+    body = _fn(app, 'const b = agBtn(t("ag.retest")', "agLoadFindings();")
+    assert "session_from_flow_id: n" in body             # a human can give the fresh session an IDOR proof needs
+    assert 'body: "{}"' not in body
+    assert '$("#ag-state").textContent' in body and "d.reason" in body and "agDetail(d)" in body
+    dec = _fn(app, "async function agDecide(id, verb) {", "\n}\n")
+    assert "res.ok" in dec and "agDetail(d)" in dec        # a second "approve" (409) says why
+
+
+def test_retest_session_field_is_translated():
+    js = (STATIC / "i18n.js").read_text(encoding="utf-8")
+    for k in ("ag.rtSessPh", "ag.rtSessTitle", "ag.rtNotRecorded"):
+        assert js.count(f'"{k}":') == 2, k
