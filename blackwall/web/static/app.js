@@ -3912,6 +3912,28 @@ async function agLoadFindings() {
       rp.appendChild(a);
     }
     tr.appendChild(rp);
+    // retest of a proven finding: the newest result (verdict, when, reason); the proof's own status stays
+    const rt = document.createElement("td");
+    const last = (f.retests || []).slice(-1)[0];
+    if (last) {
+      const v = document.createElement("div");
+      v.textContent = `${t("ag.rt." + last.verdict, null, last.verdict)} · ${new Date(last.at * 1000).toLocaleString()}`;
+      rt.className = last.verdict === "fixed" ? "" : last.verdict === "still_vulnerable" ? "bad" : "hint";
+      v.title = last.reason || "";
+      rt.appendChild(v);
+    }
+    if (f.status === "proven") {
+      const b = agBtn(t("ag.retest"), "", async () => {
+        b.disabled = true; b.textContent = t("ag.retesting");
+        const res = await fetch(`/api/agent/findings/${f.id}/retest`, { method: "POST",
+          headers: { "content-type": "application/json" }, body: "{}" });
+        const d = await res.json().catch(() => ({}));
+        if (!res.ok || !d.recorded) $("#ag-state").textContent = res.ok ? `#${f.id}: ${d.reason || ""}` : t("ag.error", { n: res.status });
+        agLoadFindings();
+      });
+      rt.appendChild(b);
+    }
+    tr.appendChild(rt);
     const td = document.createElement("td");
     if (f.status === "false_positive") td.appendChild(agBtn(t("ag.reopen"), "", () => agSetFinding(f.id, "open")));
     else td.appendChild(agBtn(t("ag.fp"), "danger", () => agSetFinding(f.id, "false_positive")));
