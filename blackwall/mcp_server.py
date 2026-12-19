@@ -1796,7 +1796,18 @@ def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> di
     _raise_for(r)
     d = r.json()
     items = d.get("findings", []) if isinstance(d, dict) else []
-    return {"findings": [{k: f[k] for k in _FINDING_LIST_KEYS if k in f} for f in items if isinstance(f, dict)]}
+    return {"findings": [_finding_row(f) for f in items if isinstance(f, dict)]}
+
+
+def _finding_row(f: dict) -> dict:
+    """A finding for list_findings: the listed keys and, once it was retested, ``last_retest`` (the newest retest:
+    at, verdict, reason, by) and ``retests`` (how many there are)."""
+    row = {k: f[k] for k in _FINDING_LIST_KEYS if k in f}
+    hist = f.get("retests") if isinstance(f.get("retests"), list) else []
+    if hist and isinstance(hist[-1], dict):
+        row["last_retest"] = {k: hist[-1][k] for k in ("at", "verdict", "reason", "by") if k in hist[-1]}
+        row["retests"] = len(hist)
+    return row
 
 
 @mcp.tool()
@@ -1814,6 +1825,74 @@ def verify_finding(id: int) -> dict:
     _check_blackwall_running()
     with _client() as c:
         r = c.post(f"/api/agent/findings/{int(id)}/verify")
+    _raise_for(r)
+    return r.json()
+
+
+@mcp.tool()
+def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
+    """Retest one of your PROVEN findings after its owner says it is fixed: the engine replays the
+    finding's stored proof (the same requests, the same rules) and tells you whether it still holds.
+
+    Returns ``{"id", "status", "verdict", "reason", "replay_flow_ids", "responses", "recorded", ...}``.
+    ``verdict`` is one of:
+      - ``still_vulnerable``: the proof passed again.
+      - ``fixed``: all three hold. (1) Every replay answered as its stored request did: same
+        status class, no error, no 5xx, no new 401/403, no redirect where there was a page, a
+        redirect to the same path where there was one, no truncated answer. (2) The evidence is
+        cleanly gone, seen twice: the marker missing from two replays of the exploit
+        (replay_marker), no interaction in two rounds with fresh labels while the OAST session
+        polls without error (oast), none of the six payload replays delayed (timing: each under
+        0.5 x the delay over the slowest baseline), the false variants answering like the original
+        in two stable rounds (differential), two reads after the exploit action without the marker
+        (state_change). (3) A WITNESS: a request the fix does not touch answers exactly as it did
+        when stored (same status, body length within 5 %, same redirect target), so the session is
+        alive and no login, WAF or rate-limit page stands in for the target. The witness is the
+        baseline (timing), the original (differential), the first read or the control action
+        (state_change), the control (reflection XSS; an access proof whose exploit carries no
+        session), the request itself (oast without a session). An access-mode replay_marker or an
+        oast whose request carries a session has no such request: there ``fixed`` needs
+        ``session_from_flow_id`` (a GET without a body, replayed once as the witness, +1 request).
+        ``fixed`` means only that THIS proof no longer passes. It does NOT mean the vulnerability
+        class is closed: another parameter, path, payload or identity may still work, so do not
+        report "the bug is gone" beyond what the proof covered.
+      - ``inconclusive``: nothing can be said. The target was not reached or timed out, answered
+        5xx, 401/403 or a redirect where the proven request got a page, redirected elsewhere,
+        answered a truncated body, the stored request has no answer to compare with, there is no
+        witness or it answered differently (a 200 login / WAF page after a session expired lands
+        here), the OAST poll failed, the host is no longer in scope, the retest needs a human's
+        approval or was refused (budget, policy, busy, no OAST session), the evidence was only
+        partly gone (unstable), or a ``state_change`` finding without a reset flow still shows its
+        old change ("state already changed"). The reason says which and what to do. A real fix
+        can also land here (an access fix that answers 403/404, an input fix that answers 400, a
+        page whose witness changed size): check the replays by hand.
+    Stale session: the stored requests carry the cookies of the day the finding was proven. Pass
+    ``session_from_flow_id``: a History flow on the SAME origin (scheme + host + port), made with
+    ``send_request`` after logging in again as the SAME user that showed the bug. Its Cookie,
+    Authorization and CSRF/XSRF headers replace all session headers of every proof request made by
+    the finding's identity (the control of an access proof keeps its own identity). Refused (400):
+    a flow without Cookie/Authorization, a finding whose own request has no session, the control
+    identity's session, or a flow that lacks a Cookie/Authorization the finding's requests carry
+    (no mix of old and new). The engine cannot tell users apart: a ``fixed`` with a borrowed
+    session says it rests on that flow being the same user. Header names are returned in
+    ``session_headers``, never their values. Even with a fresh session a 401/403 stays
+    ``inconclusive`` (a refused access and a bad session look the same).
+
+    The finding's status and ``proof_result`` never change: it stays proven with its proof date. A
+    retest that sent requests is appended to the finding's retest history (``list_findings`` shows
+    the newest as ``last_retest``); one that sent nothing (approval, budget, scope, busy, no OAST
+    session) records nothing and does not count (``recorded: false``). Only proven findings can be retested (a candidate: prove it first with
+    ``verify_finding``). Every check of ``verify_finding`` applies: your own findings only, strict
+    scope, the replays are charged to your budget up front (the unused part is refunded), follow the
+    agent policy (state-changing replays may need approval; ``state_change`` replays change state on
+    the target again), one verification or retest at a time, audited. At most 3 retests per finding
+    for an agent; a human can retest any finding from Blackwall's Agent tab. ``responses`` is a
+    short summary (status, size, time per replay); read a replay with ``get_flow`` if needed.
+    """
+    _check_blackwall_running()
+    body = {"session_from_flow_id": int(session_from_flow_id)} if session_from_flow_id is not None else {}
+    with _client() as c:
+        r = c.post(f"/api/agent/findings/{int(id)}/retest", json=body)
     _raise_for(r)
     return r.json()
 

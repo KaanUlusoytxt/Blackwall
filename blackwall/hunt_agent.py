@@ -74,6 +74,7 @@ HUNT_DROPPED_BLACKWALL_TOOLS = (
     # crawl / discover_content stay on the start host (engine scope + the MCP allow-list on the start URL) and
     # get_sitemap / get_target_job / cancel_target_job only read or stop them; left out until benchmarked
     "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job", "get_coverage",
+    "retest_finding",      # a hunt finds bugs; retesting a fix is a later, separate step
 )
 HUNT_OWN_TOOLS = ("finish",)
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
@@ -346,6 +347,11 @@ class Findings:
             "proof_result": r.obj(f.get("proof_result")) if isinstance(f.get("proof_result"), dict) else None,
             "recorded_at": f.get("created_at"),
         }
+        hist = f.get("retests") if isinstance(f.get("retests"), list) else []
+        if hist and isinstance(hist[-1], dict):          # the newest retest (the finding's own status is unchanged)
+            last = hist[-1]
+            item["last_retest"] = {"at": last.get("at"), "verdict": str(last.get("verdict") or ""),
+                                   "reason": r.prose(last.get("reason")), "by": str(last.get("by") or "")}
         return item
 
     def refresh(self, fetch: Callable[[], list[dict]]) -> None:
@@ -580,6 +586,9 @@ def _finding_lines(f: dict, proven: bool) -> list[str]:
         f"- Confidence: {_inline(f['confidence'], 20)}", f"- Status: {_inline(f['status'], 20)}" + ("" if proven else " (unverified)"),
         _proof_line(f),
     ]
+    rt = f.get("last_retest")
+    if isinstance(rt, dict) and rt.get("verdict"):
+        lines.append(f"- Last retest: {_inline(rt['verdict'], 40)}: {_inline(rt.get('reason'), 400)}")
     if pr.get("mode"):
         lines.append(f"- Proof mode: {_inline(pr['mode'], 40)}" + (f" (control differs: {_inline(pr['diff'], 300)})" if pr.get("diff") else ""))
     if proven:

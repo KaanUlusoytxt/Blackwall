@@ -3529,6 +3529,7 @@ async def _oast_loop() -> None:
             if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
                 del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
             OAST_STATE["error"] = None
+            OAST_STATE["last_ok"] = time.time()          # a retest needs a successful poll after its replay
         except (oast.InteractshError, collaborator.CollaboratorError) as exc:
             OAST_STATE["error"] = str(exc)
         except Exception as exc:  # keep the loop alive
@@ -4299,7 +4300,7 @@ AGENT_MODELS: dict[str, type] = {
     "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
     "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,
     "browser_forget": AgentNameIn, "browser_close": AgentNameIn,
-    "record_finding": agent_routes.FindingIn,
+    "record_finding": agent_routes.FindingIn, "retest_finding": agent_routes.RetestIn,
 }
 AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn})
 security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))
