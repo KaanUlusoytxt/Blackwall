@@ -181,4 +181,6 @@ The MCP server authenticates to the engine with the **agent token** (`blackwall_
 engine then enforces the budget, the approval policy and the audit log for the run; see
 "Agent policy" in the README. `get_agent_status` shows used/limit and approvals. A tool that
 answers "pending approval <id>" sent nothing: ask the user to approve it in Blackwall's Agent tab,
-then repeat the same call.
+then repeat the same call. A session rule's login macro that runs for an agent's call or job counts
+every request it sends against the same budget; when the budget is spent the macro step and the
+request behind it are not sent, and the tool reports "Agent budget exceeded".

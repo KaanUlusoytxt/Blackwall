@@ -42,6 +42,7 @@ a SQLite table in the current project database.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import json
 import re
@@ -419,6 +420,11 @@ class Run:
 
 _lock = threading.RLock()
 _runs: dict[str, Run] = {}
+# The token of the agent call in progress, (budget key, audit label): ``handle`` sets it; like ``netguard.agent_ctx``
+# it follows tasks and ``to_thread``, so a request the engine sends for the call beyond its planned cost (a session
+# rule's login macro) is charged to the same budget (``charge_extra``).
+current: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar("blackwall_agent_budget",
+                                                                                     default=None)
 _approvals: dict[str, dict] = {}
 _job_state: Callable[[str, str], Optional[str]] = lambda kind, job_id: None
 _job_cancel: Callable[[str, str], None] = lambda kind, job_id: None
@@ -1090,6 +1096,37 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     return decision, reason, approval_id
 
 
+class BudgetExceeded(RuntimeError):
+    """An extra request of an agent call (``charge_extra``) did not fit the budget: it was not sent."""
+
+
+def charge_extra(tool: str) -> None:
+    """Charge ONE request the engine is about to send for the current agent call outside the call's own plan (a
+    session rule's macro step, each redirect hop included). The same ``_decide`` as every call (wall clock, request
+    budget), so these requests count like the agent's own. Raises ``BudgetExceeded`` when the request does not fit
+    or no agent call is known (an agent request that cannot be counted is not sent)."""
+    cur = current.get()
+    if cur is None:
+        raise BudgetExceeded(f"{tool}: no agent budget to charge this request to; it was not sent")
+    key = cur[0]
+    d = {"cost": 1, "categories": [], "job": False, "summary": {}}
+    decision, _refusal, reason, _aid = _decide(get_run(key), tool, d, "")
+    if decision != "allowed":
+        raise BudgetExceeded(f"{reason} This {tool} request was not sent.")
+
+
+def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) -> None:
+    """One audit row for the extra requests ``charge_extra`` charged for one piece of work (one macro run)."""
+    cur = current.get()
+    if cur is None or not (sent or refused):
+        return
+    key, label = cur
+    _audit_insert({"ts": time.time(), "run_id": label or key, "tool": tool, "method": "-", "path": "-",
+                   "summary": {"macro": clean_text(what, 80), "token": key},
+                   "decision": "blocked-budget" if refused else "allowed", "reason": refused,
+                   "requests": sent, "status": None})
+
+
 def refund(key: str, n: int) -> None:
     """Give back requests that were charged for replays that were never sent."""
     if n > 0:
@@ -1381,6 +1418,7 @@ async def handle(request, call_next, key: str, label: str = ""):
     t0 = time.time()
     label = label or key
     run = get_run(key, label)
+    current.set((key, label))
     r = route(method, path) if path.startswith("/api") else None
     if r is None:
         run.blocked += 1
