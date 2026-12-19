@@ -71,6 +71,9 @@ HUNT_DROPPED_BLACKWALL_TOOLS = (
     "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget",
     "probe_hosts", "get_probe_job", "find_subdomains", "exploit_server",
     "get_ws_messages",     # read-only and harmless; left out only so a hunt's tools stay as benchmarked
+    # crawl / discover_content stay on the start host (engine scope + the MCP allow-list on the start URL) and
+    # get_sitemap / get_target_job / cancel_target_job only read or stop them; left out until benchmarked
+    "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job", "get_coverage",
 )
 HUNT_OWN_TOOLS = ("finish",)
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)

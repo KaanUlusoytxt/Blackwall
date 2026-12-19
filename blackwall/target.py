@@ -338,6 +338,13 @@ def _client(job: dict) -> httpx.AsyncClient:
     from blackwall import config
 
     async def hook(request: httpx.Request) -> None:
+        if job.get("agent"):
+            # an agent's job: the STRICT scope (no defined scope = nothing), re-read for every request, so a
+            # host the human takes out of scope mid-job is not contacted any more (netguard checks it again
+            # at connect time, with the internal-address rules)
+            if not config.host_in_strict_scope(request.url.host):
+                raise config.OutOfScope(f"{config.BLOCKED_REASON}: {request.url.host} (agent job: strict scope)")
+            return
         config.enforce_scope(request.url.host)
 
     return httpx.AsyncClient(verify=job["verify_tls"], timeout=job["timeout"],
@@ -424,8 +431,11 @@ async def crawl(job: dict) -> None:
                 continue
             job["_busy"] += 1
             try:
-                if job["done"] >= job["max_pages"]:
+                if job["done"] >= job["max_pages"] or job.get("_sent", 0) >= job["max_pages"]:
                     continue
+                # a slot is taken BEFORE the first await: concurrent workers could otherwise all pass the
+                # check above and fetch more than max_pages (the agent budget charges exactly max_pages)
+                job["_sent"] = job.get("_sent", 0) + 1
                 await _pace(job, lock)
                 started = time.time()
                 try:
