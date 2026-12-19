@@ -358,6 +358,10 @@ async function sendRepeater() {
   const btn = $("#rep-send");
   btn.disabled = true;
   btn.textContent = "…";
+  // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
+  repSaveActive();
+  const tabId = rep.activeId;
+  let resp = null, sent = null;
   try {
     const payload = {
       target: $("#rep-target").value.trim() || null,
@@ -373,24 +377,34 @@ async function sendRepeater() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const f = await res.json();
+    const f = await res.json().catch(() => ({ detail: "HTTP " + res.status }));
     if (!res.ok) {
-      $("#rep-resp").textContent = t("js.requestFailed") + JSON.stringify(f);
+      resp = t("js.requestFailed") + JSON.stringify(f);
       return;
     }
-    $("#rep-sent").textContent = f.sent_raw || "";
+    sent = f.sent_raw || "";
     if (f.error) {
-      $("#rep-resp").textContent = t("js.errPrefix") + f.error;
+      resp = t("js.errPrefix") + f.error;
     } else {
       const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
       const notes = (f.session_notes || []).map((n) => "# " + n).join("\n");
-      $("#rep-resp").textContent = (notes ? notes + "\n\n" : "") +
+      resp = (notes ? notes + "\n\n" : "") +
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
-    repSaveActive();   // store the response in the active tab
-    repPersist();
     loadFlows();
+  } catch (e) {
+    resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
   } finally {
+    const tab = rep.tabs.find((x) => x.id === tabId);
+    if (tab && resp != null) {
+      tab.resp = resp;
+      if (sent != null) tab.sent = sent;
+      if (rep.activeId === tabId) {
+        $("#rep-resp").textContent = resp;
+        if (sent != null) $("#rep-sent").textContent = sent;
+      }
+      repPersist();
+    }
     btn.disabled = false;
     btn.textContent = t("rep.send");
   }

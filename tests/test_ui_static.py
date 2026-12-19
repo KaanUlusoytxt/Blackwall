@@ -49,3 +49,15 @@ def test_repeater_tabs_of_shortened_bodies_fit_the_engine_limit():
     from blackwall.web import app as web
     # 16 tabs whose response and sent copy are each at the stored maximum (plus the marker)
     assert 16 * 2 * (256 * 1024 + 80) < web.REPEATER_TABS_MAX
+
+
+def test_repeater_answer_goes_to_the_tab_that_sent_it():
+    # A slow answer was written into whichever tab was open when it arrived.
+    body = _fn(_app(), "async function sendRepeater() {", '$("#req-to-repeater").onclick')
+    assert "const tabId = rep.activeId;" in body
+    assert "rep.tabs.find((x) => x.id === tabId)" in body
+    assert "if (rep.activeId === tabId)" in body
+    # the DOM is written only under the still-active check
+    head, tail = body.split("if (rep.activeId === tabId)", 1)
+    assert '$("#rep-resp").textContent' not in head
+    assert "res.json().catch(" in body
