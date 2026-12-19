@@ -23,8 +23,8 @@ def _false_cond(v: str) -> bool:
     for a, b in re.findall(r"'(\w*)'\s*=\s*'(\w*)", v) + re.findall(r'"(\w*)"\s*=\s*"(\w*)', v):
         if a != b:
             return True
-    for a, b in re.findall(r"(?<!['\w])(\d+)\s*=\s*(\d+)", v):
-        if a != b:
+    for a, op, b in re.findall(r"(?<!['\w])(\d+)\s*(=|<|>)\s*(\d+)", v):
+        if not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op]:
             return True
     return False
 

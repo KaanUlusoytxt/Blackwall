@@ -51,7 +51,8 @@ class _PH(BaseHTTPRequestHandler):
             body = json.dumps({"terms": ["x" * 6 for _ in toks], "results": []})
         elif u.path == "/item":                     # REAL numeric SQLi: WHERE id = <input>
             v = q.get("id", "")
-            false = any(a != b for a, b in re.findall(r"(\d+)\s*=\s*(\d+)", v))
+            false = any(not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op]
+                        for a, op, b in re.findall(r"(\d+)\s*(=|<|>)\s*(\d+)", v))
             body = "no results" if false else ("item: " + "r" * 600 if re.match(r"1\b", v) else "not found")
         else:
             body = "home"
@@ -145,19 +146,33 @@ def test_an_unrelated_original_is_refused(agent_api, tgt, orig):
     assert r.status_code == 400 and "does not start with the original value" in r.json()["detail"], r.text
 
 
+# -- (Y3) a page that answers the NUMBER of distinct terms: N=N (1 term) / N=M (2 terms) -------------------------
+def test_a_page_that_counts_distinct_terms_is_not_proven(agent_api, tgt):
+    """The first probe pair (N=N / N=M) passes such a page; the second (the same N and M: N<M / M<N) carries the
+    same terms in both and shows the page does not follow the truth."""
+    vals = ["555555 OR 111111", "555555 OR 111111=111111", "555555 OR 1111112=1111112",
+            "555555 OR 111111=222222", "555555 OR 1111112=333333"]
+    r, _ids = _record(agent_api, tgt, "/terms", "q", vals)
+    _not_proven_by_the_probe(r)
+    assert "engine probe 2" in r.json()["proof_result"]["reason"], r.text     # the first pair passed it
+
+
 # -- a real boolean injection is still proven, with the engine's own literals on the wire ----------------------------
 def test_real_sqli_is_proven_with_the_engines_own_probe(agent_api, tgt):
     r, ids = _record(agent_api, tgt, "/item", "id", ["1", "1 AND 1=1", "1 AND 2=2", "1 AND 1=2", "1 AND 2=3"])
     assert r.status_code == 200 and r.json()["status"] == "proven", r.text
     res = r.json()["proof_result"]
-    assert "fresh literals" in res["reason"] and len(res["replay_flow_ids"]) == 12      # 5 x 2 + the two probes
-    # the probes are the true payload with six-digit literals the test's seeded source picked: N=N, then N=M
+    assert "fresh literals" in res["reason"] and len(res["replay_flow_ids"]) == 14      # 5 x 2 + four probes
+    # the probes are the true payload with six-digit literals the test's seeded source picked: N=N, then N=M, then
+    # the same two fresh numbers in both orders: N<M, M<N
     rng = random.Random(7)
     n = rng.randint(100000, 999999)
-    sent = [q["id"] for q in tgt.seen[-2:]]
+    sent = [q["id"] for q in tgt.seen[-4:]]
     assert sent[0] == f"1 AND {n}={n}", sent
     a, b = re.fullmatch(r"1 AND (\d{6})=(\d{6})", sent[1]).groups()
     assert a != b, sent
+    x, y = re.fullmatch(r"1 AND (\d{6})<(\d{6})", sent[2]).groups()
+    assert int(x) < int(y) and sent[3] == f"1 AND {y}<{x}", sent
 
 
 # -- exactly one comparison flips, true -> false (K-a) -----------------------------------------------------------------
@@ -189,8 +204,9 @@ def test_the_probes_appear_in_the_approval_text(agent_api, tgt, monkeypatch):
     assert r.json()["status"] == "proven", r.text
     d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))
     text = "\n".join(d["detail"])
-    assert d["cost"] == 12 and "these 12 request(s)" in text, text
+    assert d["cost"] == 14 and "these 14 request(s)" in text, text
     probe = [ln for ln in d["detail"] if "engine probe" in ln]
-    assert len(probe) == 2 and "TRUE" in probe[0] and "FALSE" in probe[1], text
+    assert len(probe) == 4 and all(w in ln for w, ln in zip(("TRUE", "FALSE") * 2, probe)), text
     assert "NNNNNN%3DNNNNNN" in probe[0] and "NNNNNN%3DMMMMMM" in probe[1], text
+    assert "NNNNNN%3CMMMMMM" in probe[2] and "MMMMMM%3CNNNNNN" in probe[3], text
     assert any("fresh random" in ln for ln in d["detail"]), text

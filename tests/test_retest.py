@@ -72,8 +72,9 @@ class _RH(BaseHTTPRequestHandler):
             v = q.get("q", "")
             body = f"hello {html.escape(v) if st['fixed'] else v} end"
         elif u.path == "/bool":                       # boolean-based injection (fixed: the condition is ignored)
-            conds = re.findall(r"AND (\d+)=(\d+)", q.get("q", ""))
-            body = "no results" if not st["fixed"] and any(a != b for a, b in conds) else "results: " + "r" * 600
+            conds = re.findall(r"AND (\d+)\s*(=|<|>)\s*(\d+)", q.get("q", ""))       # the target evaluates them
+            body = ("no results" if not st["fixed"] and any(not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op] for a, op, b in conds)
+                    else "results: " + "r" * 600)
         elif u.path == "/t":                          # time-based injection (fixed: no sleep)
             m = re.search(r"SLEEP\((\d+)\)", q.get("q", ""))
             if m and not st["fixed"]:

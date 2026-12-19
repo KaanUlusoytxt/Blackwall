@@ -69,8 +69,8 @@ class _H(BaseHTTPRequestHandler):
             else:
                 body = {"1": "order 1 of alice: a book", "2": "order 2 of bob: bobs-secret-7731"}.get(n, "no such order")
         elif u.path == "/bool":                        # boolean-based injection: a false AND condition empties the result
-            conds = re.findall(r"AND (\d+)=(\d+)", q.get("q", ""))
-            body = "no results" if any(a != b for a, b in conds) else "results: " + "r" * 600
+            conds = re.findall(r"AND (\d+)\s*(=|<|>)\s*(\d+)", q.get("q", ""))       # the target evaluates them
+            body = "no results" if any(not {"=": a == b, "<": int(a) < int(b), ">": int(a) > int(b)}[op] for a, op, b in conds) else "results: " + "r" * 600
         elif u.path == "/json":                        # echoes as JSON (not HTML)
             ctype, body = "application/json", json.dumps({"q": q.get("q", "")})
         elif u.path == "/enc":                         # a page that HTML-encodes what it reflects
@@ -581,8 +581,8 @@ def _bool_flows(c, scope, path="/bool", name="q", orig="a", t=("1=1", "2=2"), f=
 def test_real_boolean_parameter_is_proven_with_two_trues_and_two_falses(agent_api, scope):
     o, ts, fs = _bool_flows(agent_api, scope)
     r = _record(agent_api, scope, [o, *ts, *fs], _diff(o, ts, fs), path="/bool", vuln_class="sqli")
-    # 5 flows twice, then the engine's own probe (the true payload with fresh literals: true, false)
-    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 12
+    # 5 flows twice, then the engine's own probe (the true payload with fresh literals: N=N, N=M, N<M, M<N)
+    assert r["status"] == "proven" and len(r["proof_result"]["replay_flow_ids"]) == 14
     # swapped labels: the engine evaluates the literals itself, so "trues" that are evidently false are refused ...
     r2 = agent_api.post("/api/agent/findings", json=_finding(scope, [o], _diff(o, fs, ts), path="/bool", vuln_class="sqli"))
     assert r2.status_code == 400 and "evidently true in both trues" in r2.json()["detail"]

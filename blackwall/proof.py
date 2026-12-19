@@ -887,8 +887,9 @@ BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values mus
                  "of two literals is evidently true in both trues and evidently false in both falses, each value with "
                  "its own literals, everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / a' AND 1=2-- / "
                  "a' AND 2=3-- (numbers, or quoted strings of letters / digits: 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50), "
-                 "and an original value without any comparison. The engine then sends the same payload twice more "
-                 "with literals of its own (N=N and N=M). A value that only fetches other content (another file, page "
+                 "and an original value without any comparison that each of the four values starts with. The engine "
+                 "then sends the same payload again with literals of its own (N=N and N=M; for two single numbers "
+                 "also N<M and M<N). A value that only fetches other content (another file, page "
                  "or record) is no condition, and there is no proof kind for that at present (path traversal, file "
                  "include, template include): record it without a proof (a candidate), put what you saw in evidence, "
                  "and a human confirms it")
@@ -900,7 +901,9 @@ _CONST_NO_PROBE = ("the condition that flips is a constant (LDAP (&) / (|), XPat
                    "proof (a candidate), put what you saw in evidence, and a human confirms it")
 _rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
 _PROBE_LABELS = ("engine probe: the comparison with fresh literals that make it TRUE",
-                 "engine probe: the comparison with fresh literals that make it FALSE")
+                 "engine probe: the comparison with fresh literals that make it FALSE",
+                 "engine probe 2: the same two fresh numbers in the order that makes it TRUE",
+                 "engine probe 2: the same two fresh numbers in the order that makes it FALSE")
 
 
 def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
@@ -1056,16 +1059,22 @@ def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]])
     when there is none."""
     cur, text = dict(row), plain
     others = {k: v for k, v in _params_of(row).items() if k != pname}
+    alnum = re.compile(r"[A-Za-z0-9]+")
     for s, e, new in sorted(pieces, reverse=True):
         old, want = text[s:e], text[:s] + new + text[e:]
+        if alnum.fullmatch(old) and alnum.fullmatch(new):
+            forms = [(old, new)]
+        else:                           # an operator: in the encoding it has in the raw request (an XML body: &lt;)
+            encs = _OP_ENCODINGS[::-1] if pname == "body" else _OP_ENCODINGS
+            forms = list(dict.fromkeys((f(old), f(new)) for f in encs))
         hit = None
-        for field in ("url", "req_body"):
+        for (fo, fn), field in [(x, y) for x in forms for y in ("url", "req_body")]:
             hay = cur[field]
-            if not hay:
+            if not hay or hit is not None:
                 continue
             isb = isinstance(hay, (bytes, bytearray))
             hay = bytes(hay) if isb else str(hay)
-            needle, repl = (old.encode(), new.encode()) if isb else (old, new)
+            needle, repl = (fo.encode(), fn.encode()) if isb else (fo, fn)
             pos, tries = hay.find(needle), 0
             while pos >= 0 and tries < 500 and hit is None:
                 cand = dict(cur, **{field: hay[:pos] + repl + hay[pos + len(needle):]})
@@ -1073,29 +1082,65 @@ def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]])
                         {k: v for k, v in _params_of(cand).items() if k != pname} == others:
                     hit = cand
                 pos, tries = hay.find(needle, pos + 1), tries + 1
-            if hit is not None:
-                break
         if hit is None:
             return None
         cur, text = hit, want
     return cur
 
 
-def _probe_rows(rows: dict, info: dict, rng) -> tuple[dict, dict]:
-    """The engine's own probe of a differential: the first true flow with its flipping comparison given fresh
-    literals, once true (N=N) and once false (N=M). ``rng`` None: placeholders, for the plan / approval text.
+def _order_pieces(m: re.Match, want: bool, rng, nm: tuple[str, str]) -> Optional[list[tuple[int, int, str]]]:
+    """The second probe of a comparison of two single numbers: the SAME two fresh numbers ``nm`` (N < M) on both
+    probes, only their order swapped, with an ordering operator (the proof's own when it is one, else ``<``):
+    ``N<M`` true, ``M<N`` false. Both carry the same tokens, so a page that reacts to how many different terms the
+    value holds (a search that lists its distinct terms) answers both alike. None when it cannot read ``want``."""
+    l, r, op = m["l"], m["r"], m["op"]
+    rl, rr = list(re.finditer(r"\d+", l)), list(re.finditer(r"\d+", r))
+    if len(rl) != 1 or len(rr) != 1 or "." in l + r:
+        return None
+    new_op = op if op in ("<", ">", "<=", ">=") else "<"
+    ls, rs = m.start("l"), m.start("r")
+    for a, b in (nm, nm[::-1]):
+        nl, nr = l[:rl[0].start()] + a + l[rl[0].end():], r[:rr[0].start()] + b + r[rr[0].end():]
+        if rng is None and (a, b) == (nm if want else nm[::-1]) or rng is not None and _b_truth(nl, new_op, nr) is want:
+            out = [(ls + rl[0].start(), ls + rl[0].end(), a), (rs + rr[0].start(), rs + rr[0].end(), b)]
+            if new_op != op:
+                out.append((m.start("op"), m.end("op"), new_op))
+            return out
+    return None
+
+
+# the encodings an operator character may have in the raw request (tried in turn; the decoded value decides)
+_OP_ENCODINGS = (lambda x: x, lambda x: quote(x, safe=""), lambda x: quote(x, safe="").lower(),
+                 lambda x: quote(quote(x, safe=""), safe=""), lambda x: quote(quote(x, safe=""), safe="").lower(),
+                 lambda x: html.escape(x, quote=False))
+
+
+def _probe_rows(rows: dict, info: dict, rng) -> list[dict]:
+    """The engine's own probe of a differential, built from the first true flow's flipping comparison: (1) fresh
+    literals, once true (N=N) and once false (N=M); (2) for a comparison of two single numbers also the same two
+    fresh numbers in both orders (N<M true, M<N false). ``rng`` None: placeholders, for the plan / approval text.
     Raises ProofError when it cannot be built."""
     t, pname = info["true"], info["pname"]
     plain = _plain_value(rows[t], pname)
     _s, _e, _t, m = _b_parts(plain)[info["k"]]
+    why = (f"the engine cannot build its own probe from the comparison {_scrub(m.group() if m else '')!r} of "
+           f"{pname.split(':', 1)[-1]} (it replaces the literals with fresh ones: numbers without decimals, quoted "
+           f"strings of letters / digits, one side a single number; two single numbers also in both orders with < "
+           f"or the proof's own ordering operator): {BOOLEAN_HOWTO}")
+    plans = [(want, label, _probe_pieces(m, want, rng) if m else None) for want, label in zip((True, False), _PROBE_LABELS)]
+    numeric = m is not None and m["l"][0] not in "'\"" and m["r"][0] not in "'\""
+    if numeric and len(re.findall(r"\d+", m["l"])) == 1 and len(re.findall(r"\d+", m["r"])) == 1:
+        if rng is None:
+            nm = ("N" * 6, "M" * 6)
+        else:
+            a, b = sorted(rng.sample(range(100000, 1000000), 2))
+            nm = (str(a), str(b))
+        plans += [(want, label, _order_pieces(m, want, rng, nm)) for want, label in zip((True, False), _PROBE_LABELS[2:])]
     out = []
-    for want, label in zip((True, False), _PROBE_LABELS):
-        pieces = _probe_pieces(m, want, rng) if m else None
+    for want, label, pieces in plans:
         row = _with_value(rows[t], pname, plain, pieces) if pieces else None
         if row is None:
-            raise ProofError(f"the engine cannot build its own probe from the comparison {_scrub(m.group() if m else '')!r} "
-                             f"of {pname.split(':', 1)[-1]} (it replaces the literals with fresh ones: numbers without "
-                             f"decimals, quoted strings of letters / digits, one side a single number): {BOOLEAN_HOWTO}")
+            raise ProofError(why)
         row["id"] = -abs(int(rows[t]["id"])) if "id" in row else -t
         row["_label"] = label
         if rng is not None:                 # the value the target gets reads as intended, and nothing else changed
@@ -1104,7 +1149,7 @@ def _probe_rows(rows: dict, info: dict, rng) -> tuple[dict, dict]:
             if sp != st or tp != [want if n == info["k"] else x for n, x in enumerate(tt)]:
                 raise ProofError(f"the engine's own probe of {pname.split(':', 1)[-1]} did not read as intended")
         out.append(row)
-    return out[0], out[1]
+    return out
 
 
 def _diff_info(proof: dict, rows: dict) -> dict:
@@ -1476,9 +1521,10 @@ def approval_notes(proof: dict, rows: dict) -> list[str]:
     """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
     value) and what the reset does. Scrubbed single lines."""
     if proof["kind"] == "differential":
-        return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} twice "
-                f"more with the flipping comparison's literals replaced by fresh random ones it picks when it sends "
-                f"them (true: N=N, false: N=M); the page must follow the truth of the condition"]
+        return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
+                f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
+                f"(true: N=N, false: N=M; for two single numbers also N<M and M<N); the page must follow the truth of "
+                f"the condition"]
     if proof["kind"] != "state_change":
         return []
     a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
@@ -1965,7 +2011,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
         probes = _probe_rows(rp.rows, _diff_info(p, rp.rows), _rng)
     except ProofError as exc:
         return _fail(str(exc), rp)
-    for row, want in zip(probes, (True, False)):
+    for row, want in zip(probes, (True, False) * 2):
         d = rp.replay(tids[0], row=row)
         what = "true" if want else "false"
         if (err := _failed(d)):
@@ -1979,7 +2025,8 @@ def _differential(p: dict, rp: Replayer) -> dict:
                 if want else
                 got[0][0] == o[0][0] and bool(_differs(got, o, content)) and _len_close(len(body), len(f1[0][1]), 0.02))
         if not like:
-            return _fail(f"the engine's own {what} probe (the same payload with fresh literals, "
+            return _fail(f"the engine's own {what} probe ({row['_label'].split(':')[0]}: the same payload with fresh "
+                         f"literals, "
                          f"{_scrub(_plain_value(row, _diff_info(p, rp.rows)['pname']))[:60]!r}) answered status "
                          f"{got[0][0]}, length {len(body)}, not like the {what} values (status {o[0][0]}, length "
                          f"~{len((o if want else f1)[0][1])}): the difference comes from the literal values themselves, "
