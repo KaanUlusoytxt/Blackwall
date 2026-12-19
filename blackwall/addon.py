@@ -42,6 +42,9 @@ TOOL_SOURCES = {"crawler-js", "dom-scan"}
 # The agent browser (the AI-driven window) has its own proxy listener (AGENT_PROXY_PORT). Every
 # flow that arrives on it is contained: never loopback or Blackwall's own UI, and only hosts of
 # a defined strict scope (fail closed). No header is involved, so nothing can be missed.
+# Its flows are stored with this source (never "proxy", never a tool tag a page could send), so History
+# tells them from the human's traffic. No owner is written: the listener has no agent token.
+AGENT_SOURCE = "agent-proxy"
 
 
 class BlackwallAddon:
@@ -370,7 +373,8 @@ class BlackwallAddon:
         try:
             db.insert_flow(
                 self.conn,
-                source="blocked" if blocked else flow.metadata.get("bw_source", "proxy"),
+                source="blocked" if blocked else (AGENT_SOURCE if self.is_agent_flow(flow)
+                                                  else flow.metadata.get("bw_source", "proxy")),
                 method=req.method,
                 scheme=req.scheme,
                 host=req.host,

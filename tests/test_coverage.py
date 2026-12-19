@@ -123,8 +123,21 @@ def test_every_known_source_is_classified():
     """A source the code writes is either seen, tested or ignored (a new one must be added on purpose)."""
     known = set(coverage.SEEN_SOURCES) | set(coverage.TEST_KINDS) | set(coverage.IGNORED_SOURCES)
     assert {"proxy", "blocked", "repeater", "dom-scan", "intruder", "authz", "exploit", "probe", "scanner", "mcp",
-            "discovery", "ws-repeater", "crawler", "crawler-js", "proof", "import"} <= known
+            "discovery", "ws-repeater", "crawler", "crawler-js", "proof", "import", "agent-proxy"} <= known
     assert not set(coverage.SEEN_SOURCES) & set(coverage.TEST_KINDS)
+
+
+def test_agent_browser_traffic_is_seen_not_tested():
+    """The agent listener's flows (source agent-proxy) count as seen like the human's proxy traffic; send_request
+    (repeater) and proof replays count as tested only, never as seen."""
+    h = _host()
+    _flow(h, "/a", source="agent-proxy")
+    _flow(h, "/a", source="proxy")
+    _flow(h, "/b", source="repeater")
+    _flow(h, "/b", source="proof")
+    rows = _rows(_cov(host=h))
+    assert rows[("GET", "/a")]["seen"] == 2 and rows[("GET", "/a")]["tested"] == {}
+    assert rows[("GET", "/b")]["seen"] == 0 and rows[("GET", "/b")]["tested"] == {"manual": 1, "proof": 1}
 
 
 def test_statuses_auth_last_flow():

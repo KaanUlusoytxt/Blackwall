@@ -188,6 +188,30 @@ def test_addon_ui_hosts_blocked_for_the_agent_listener(agent_port_env, monkeypat
     assert _run_request("bw.lan", False, on).response is None
 
 
+@pytest.mark.parametrize("how", ["mode", "sockname"])
+def test_agent_listener_flows_are_stored_as_agent_proxy(agent_port_env, how):
+    """History tells the agent listener's flows (agent browser, a caged agent's client) from the human's proxy
+    traffic: source ``agent-proxy``; no owner is written (the listener has no token); a tool-source header a page
+    sends cannot relabel them; blocked stays ``blocked``; the regular listener keeps ``proxy`` / its tool tags."""
+    from blackwall import addon, db
+    on = _cfg(scope_enabled=True, allowed_hosts=["target.test"])
+    a = addon.BlackwallAddon.__new__(addon.BlackwallAddon)
+    a.conn = db.connect()
+    try:
+        def stored(flow):
+            a._store(flow)
+            return a.conn.execute("SELECT source, owner FROM flows ORDER BY id DESC LIMIT 1").fetchone()
+        assert tuple(stored(_run_request("target.test", True, on, how=how))) == ("agent-proxy", None)
+        spoof = _run_request("target.test", True, on, how=how, extra_headers={addon.SOURCE_HEADER: "crawler-js"})
+        assert tuple(stored(spoof)) == ("agent-proxy", None)
+        assert stored(_run_request("other.test", True, on, how=how))["source"] == "blocked"
+        assert stored(_run_request("target.test", False, on, how=how))["source"] == "proxy"
+        tool = _run_request("target.test", False, on, how=how, extra_headers={addon.SOURCE_HEADER: "crawler-js"})
+        assert stored(tool)["source"] == "crawler-js"
+    finally:
+        a.conn.close()
+
+
 def test_without_a_configured_agent_port_nothing_is_agent_traffic(monkeypatch):
     monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
     assert _run_request("127.0.0.1", True, _cfg(scope_enabled=False)).response is None
