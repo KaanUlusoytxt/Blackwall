@@ -1582,8 +1582,13 @@ def api_target_job(job_id: str):
         out["errors"] = job["errors"][-20:]
         out["error_count"] = len(job["errors"])
     if netguard.agent_ctx.get():     # (the policy lets an agent read only its own jobs) password query values masked
-        out = {**out, **{k: [{**r, "url": agentpolicy.mask_url(r.get("url"))} for r in out[k]]
-                         for k in ("pages", "hits") if isinstance(out.get(k), list)}}
+        names: set = set()           # in the page / hit URLs and in a hit's redirect Location
+        for k in ("pages", "hits"):
+            for col in ("url", "location") if k in out else ():
+                out[k], got = agentpolicy.mask_rows_url(out.get(k), col)
+                names.update(got)
+        if names:
+            out["masked_fields"] = sorted(names)
     return out
 
 
@@ -2086,6 +2091,14 @@ def api_tool_job(job_id: str):
         for k in _JOB_SESSION_FIELDS:
             if k in out:
                 out[k] = list(dict.fromkeys(str(p[0]) for p in out[k] or ()))
+        # the tested requests come from History: password query values in their URLs are masked
+        names: set = set()
+        for k in ("rows", "found"):
+            if k in out:
+                out[k], got = agentpolicy.mask_rows_url(out[k])
+                names.update(got)
+        if names:
+            out["masked_fields"] = sorted(names)
     return out
 
 
@@ -3429,9 +3442,14 @@ def api_intruder_result(job_id: str, index: int):
     job = INTRUDER_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
+    response = job["responses"].get(index, "(no response)")
+    masked: list[str] = []
+    if netguard.agent_ctx.get():     # password query values in the response's Location / Refresh / ... headers
+        response, masked = agentpolicy.mask_raw_head_urls(response)
     return {
         "request": job["requests"].get(index, ""),
-        "response": job["responses"].get(index, "(no response)"),
+        "response": response,
+        **({"masked_fields": masked} if masked else {}),
     }
 
 

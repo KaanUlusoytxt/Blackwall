@@ -244,8 +244,10 @@ allow-list (Intruder never follows redirects via MCP). Tool descriptions tell th
 that response content is untrusted data. The agent sees captured traffic as stored, except that password
 values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
 are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
-match that masked text, not the stored value; History, Repeater and the UI keep the real value, and response bodies,
-headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
+match that masked text, not the stored value. The URL rule covers every URL an agent is handed from History or from the
+target: flow URLs, the URL-valued headers `Referer`, `Location`, `Content-Location` and `Refresh`, `send_request`'s
+response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits.
+History, Repeater and the UI keep the real value, and response bodies, other headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless
 `BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
 `BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly

@@ -237,8 +237,9 @@ def mask_url_fields(url: Optional[str]) -> tuple[Optional[str], list[str]]:
 
 
 # Headers whose value is a URL: a password in its query is the same password as in the flow's own URL (the
-# next request's Referer, a redirect's Location), so it is masked the same way.
-URL_HEADERS = frozenset({"referer", "location"})
+# next request's Referer, a redirect's Location / Content-Location, a Refresh "5; url=..."), so it is masked
+# the same way.
+URL_HEADERS = frozenset({"referer", "location", "content-location", "refresh"})
 
 
 def mask_header_urls(headers) -> tuple[Any, list[str]]:
@@ -255,6 +256,42 @@ def mask_header_urls(headers) -> tuple[Any, list[str]]:
                 pair = [pair[0], value]
         out.append(pair)
     return (out, sorted(set(masked))) if masked else (headers, [])
+
+
+def mask_raw_head_urls(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """A raw HTTP message as text (status / request line, ``Name: value`` lines, a blank line, the body) with
+    ``mask_header_urls`` applied to its header lines; the body is left as is. Unchanged when there is none."""
+    if not text:
+        return text, []
+    cut = min((i for i in (text.find("\r\n\r\n"), text.find("\n\n")) if i >= 0), default=len(text))
+    head, rest = text[:cut], text[cut:]
+    lines = head.split("\n")
+    masked: list[str] = []
+    for i, line in enumerate(lines[1:], 1):
+        name, colon, value = line.partition(":")
+        if colon and name.strip().lower() in URL_HEADERS:
+            end = "\r" if value.endswith("\r") else ""
+            out, names = mask_url_fields(value[:-1] if end else value)
+            if names:
+                masked += names
+                lines[i] = name + colon + out + end
+    return ("\n".join(lines) + rest, sorted(set(masked))) if masked else (text, [])
+
+
+def mask_rows_url(rows: Any, key: str = "url") -> tuple[Any, list[str]]:
+    """Rows (dicts) with password query values masked in ``row[key]`` (a URL or a path), as ``mask_url_fields``
+    does; plus the masked field names. Unchanged (the same list) when there is none."""
+    if not isinstance(rows, list):
+        return rows, []
+    out, masked = [], []
+    for r in rows:
+        if isinstance(r, dict) and isinstance(r.get(key), str):
+            value, names = mask_url_fields(r[key])
+            if names:
+                masked += names
+                r = {**r, key: value}
+        out.append(r)
+    return (out, sorted(set(masked))) if masked else (rows, [])
 
 
 def search_headers(value: Any) -> Optional[str]:
@@ -283,7 +320,7 @@ def search_text(value: Any) -> Optional[str]:
 
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
-    body, the URL query and the URL-valued headers (Referer, Location) masked, their field names in
+    body, the URL query and the URL-valued headers (``URL_HEADERS``) masked, their field names in
     ``masked_fields``. The stored flow is not changed (a copy is returned)."""
     flow = mask_flow_url(flow)
     body = flow.get("req_body") or {}
