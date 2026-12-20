@@ -464,18 +464,24 @@ def _cookie_pairs(headers) -> dict[str, str]:
     return out
 
 
-def same_session(low, rec) -> bool:
+def same_session(low, rec, names=None) -> bool:
     """A History record was made by the low session: Authorization (if the low session has one) is equal and
     at least ``OWN_COOKIE_RATIO`` of the low cookies hold the same value in the record. Exact Cookie equality is
     useless: sites renew tracking cookies on every response, while session-less cookies (consent...) are shared by
-    every user and only the ratio keeps another user's record out."""
+    every user and only the ratio keeps another user's record out. ``names``: further session header names
+    (``low_header_names``, e.g. X-Api-Key): each one the low session carries must be equal in the record."""
     la = next((v for k, v in low if k.lower() == "authorization"), None)
     ra = next((v for k, v in rec if k.lower() == "authorization"), None)
     if la is not None and la != ra:
         return False
+    extra = {n.lower() for n in names or ()} - set(AUTH_HEADERS)
+    lx = {k.lower(): v for k, v in low if k.lower() in extra}
+    rx = {k.lower(): v for k, v in rec if k.lower() in extra}
+    if any(rx.get(k) != v for k, v in lx.items()):
+        return False
     lc, rc = _cookie_pairs(low), _cookie_pairs(rec)
     if not lc:
-        return la is not None
+        return la is not None or bool(lx)
     return sum(1 for n, v in lc.items() if rc.get(n) == v) / len(lc) >= OWN_COOKIE_RATIO
 
 
@@ -731,8 +737,11 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None,
            "low": None, "unauth": None, "swap": None}
-    if not any(k.lower() in AUTH_HEADERS for k, _ in base.headers):
-        row["skipped"] = "original request carries no Cookie/Authorization"
+    # a session is Cookie/Authorization or a configured session header (low_header_names, e.g. X-Api-Key)
+    session_names = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()),
+                     *(n.lower() for n in job.get("priv_strip") or ())}
+    if not any(k.lower() in session_names for k, _ in base.headers):
+        row["skipped"] = "original request carries no session header (Cookie/Authorization/low_header_names)"
         return row
     pbase = base        # the privileged request as re-sent: the flow's session or the fresh one
     if base.method.upper() in ORIG_SAFE_METHODS or job.get("resend_original"):

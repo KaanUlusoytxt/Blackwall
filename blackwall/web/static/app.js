@@ -2781,11 +2781,27 @@ function tgBuildTree() {
       acc += "/" + seg;
       if (!cur.children.has(seg)) cur.children.set(seg, { name: seg, path: acc, children: new Map(), node: null });
       cur = cur.children.get(seg);
-      if (i === segs.length - 1) cur.node = n;
+      if (i === segs.length - 1) cur.node = tgMergeNode(cur.node, n);
     });
-    if (!segs.length) root.node = n;
+    if (!segs.length) root.node = tgMergeNode(root.node, n);
   }
   return root;
+}
+
+// one tree entry per path: the same path on several origins (http:80, https:443, another port) is one entry
+// whose methods / statuses / params are the union; requested when any origin's node is
+function tgMergeNode(a, b) {
+  if (!a) return b;
+  const uni = (x, y) => [...new Set([...(x || []), ...(y || [])])];
+  return { ...a, requested: a.requested || b.requested, methods: uni(a.methods, b.methods),
+           statuses: uni(a.statuses, b.statuses), params: uni(a.params, b.params),
+           count: (a.count || 0) + (b.count || 0) };
+}
+
+function tgOrigin(n) {
+  const scheme = (n && n.scheme) || "https";
+  const port = n && n.port && !((scheme === "https" && n.port === 443) || (scheme === "http" && n.port === 80)) ? ":" + n.port : "";
+  return `${scheme}://${tg.host}${port}`;
 }
 
 function tgRenderTree() {
@@ -2825,14 +2841,16 @@ function tgRenderTree() {
 }
 
 function tgNodeUrl(path) {
-  const n = tg.nodes.find((x) => x.path === path) || tg.nodes[0];
-  const scheme = (n && n.scheme) || "https";
-  const port = n && n.port && !((scheme === "https" && n.port === 443) || (scheme === "http" && n.port === 80)) ? ":" + n.port : "";
-  return `${scheme}://${tg.host}${port}${path}`;
+  // a requested origin of the path first, else any node of it, else the host's first node
+  const same = tg.nodes.filter((x) => x.path === path);
+  const n = same.find((x) => x.requested) || same[0] || tg.nodes.find((x) => x.requested) || tg.nodes[0];
+  return tgOrigin(n) + path;
 }
 
 async function tgShowNode(tn) {
-  $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "");
+  const origins = [...new Set(tg.nodes.filter((x) => x.path === tn.path).map(tgOrigin))];
+  $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
+    + (origins.length > 1 ? "  · " + origins.join(" ") : "");
   const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
   const { ok, data } = await ssJson(q);
   const tb = $("#tg-flows");
@@ -3412,8 +3430,9 @@ $("#pj-save").onclick = async () => {
   pjLoad();
 };
 $("#pj-new").onclick = async () => {
-  if (!confirm(t("pj.newConfirm"))) return;
-  await ssJson("/api/project/new", "POST", { keep_config: $("#pj-keep").checked });
+  const keep = $("#pj-keep").checked;
+  if (!confirm(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
+  await ssJson("/api/project/new", "POST", { keep_config: keep });
   $("#pj-state").textContent = t("pj.cleared");
   loadFlows(); issLoad(); loadScope(); repLoadTabs();
 };

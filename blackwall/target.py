@@ -216,42 +216,57 @@ def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int])
                      " VALUES (?,?,?,?,?,?)", (url, sp.hostname.lower(), path, kind, source_flow, now))
 
 
-def _discovered(conn, source_ok: Optional[Callable[[Optional[str]], bool]], host: Optional[str] = None):
-    """Rows of ``discovered`` (of ``host``, else all). With ``source_ok``, only the links whose source flow's
-    host it accepts (None: no source flow known, e.g. the browser crawl, or the flow was deleted)."""
+def _default_port(scheme: Optional[str]) -> int:
+    return 443 if (scheme or "").lower() in ("https", "wss") else 80
+
+
+def _discovered(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]], host: Optional[str] = None):
+    """Rows of ``discovered`` (of ``host``, else all). With ``flow_ok``, only the links whose source flow it
+    accepts (it gets ``{"host", "url"}`` of the flow, or None: no source flow known, e.g. the browser crawl, or
+    the flow was deleted)."""
     where, args = ("WHERE d.host=?", (host,)) if host else ("", ())
-    rows = conn.execute("SELECT d.url, d.host, d.path, d.kind, f.host AS src_host FROM discovered d"
+    rows = conn.execute("SELECT d.url, d.host, d.path, d.kind, f.host AS src_host, f.url AS src_url FROM discovered d"
                         f" LEFT JOIN flows f ON f.id = d.source_flow {where} ORDER BY d.id", args)
-    return [r for r in rows if source_ok is None or source_ok(r["src_host"])]
+    if flow_ok is None:
+        return list(rows)
+    return [r for r in rows
+            if flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)]
 
 
 def sitemap(conn, host: Optional[str] = None,
-            source_ok: Optional[Callable[[Optional[str]], bool]] = None) -> dict:
-    """Hosts with counts; with ``host``, its nodes (requested + discovered). ``source_ok`` (an agent caller)
-    keeps only the discovered links found in a response of a host it accepts: a link seen on a page the
-    caller may not read (e.g. a reset link in an out-of-scope webmail) is not shown."""
+            flow_ok: Optional[Callable[[Optional[dict]], bool]] = None) -> dict:
+    """Hosts with counts; with ``host``, its nodes (requested + discovered), one per origin (scheme + port) and
+    path: ``/a`` on http:80 and on https:443 are two nodes. ``flow_ok`` (an agent caller) is asked about every
+    flow (``{"host", "url"}``): a flow it refuses adds no node, parameter or count, and a link found in its
+    response is not shown (e.g. a reset link in an out-of-scope webmail reached with ``Host: other``)."""
     init(conn)
     analyze_new(conn)
     hosts: dict[str, dict] = {}
-    for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows WHERE source<>'intruder' GROUP BY host"):
-        hosts[r["host"]] = {"host": r["host"], "requests": r["n"], "discovered": 0}
-    if source_ok is None:
+    if flow_ok is None:
+        for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows WHERE source<>'intruder' GROUP BY host"):
+            hosts[r["host"]] = {"host": r["host"], "requests": r["n"], "discovered": 0}
         for r in conn.execute("SELECT host, COUNT(*) AS n FROM discovered GROUP BY host"):
             hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] = r["n"]
     else:
-        for r in _discovered(conn, source_ok):
+        for r in conn.execute("SELECT host, url FROM flows WHERE source<>'intruder'"):
+            if flow_ok({"host": r["host"], "url": r["url"]}):
+                hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["requests"] += 1
+        for r in _discovered(conn, flow_ok):
             hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] += 1
     out: dict[str, Any] = {"hosts": sorted(hosts.values(), key=lambda h: h["host"])}
     if not host:
         return out
-    nodes: dict[str, dict] = {}
-    for r in conn.execute("SELECT id, method, scheme, port, path, status_code FROM flows WHERE host=?"
+    nodes: dict[tuple, dict] = {}
+    for r in conn.execute("SELECT id, method, scheme, port, path, url, status_code FROM flows WHERE host=?"
                           " AND source<>'intruder' ORDER BY id", (host,)):
+        if flow_ok is not None and not flow_ok({"host": host, "url": r["url"]}):
+            continue
         p, _, query = (r["path"] or "/").partition("?")
-        n = nodes.setdefault(p, {"path": p, "requested": True, "methods": [], "statuses": [],
-                                 "params": [], "count": 0, "last_id": None, "scheme": r["scheme"],
-                                 "port": r["port"]})
-        n["requested"] = True
+        scheme = (r["scheme"] or "").lower()
+        port = r["port"] or _default_port(scheme)
+        n = nodes.setdefault((scheme, port, p), {
+            "path": p, "requested": True, "methods": [], "statuses": [], "params": [], "count": 0,
+            "last_id": None, "scheme": scheme, "port": port})
         n["count"] += 1
         n["last_id"] = r["id"]
         if r["method"] not in n["methods"]:
@@ -262,15 +277,20 @@ def sitemap(conn, host: Optional[str] = None,
             name = kv.split("=", 1)[0]
             if name and name not in n["params"]:
                 n["params"].append(name)
-    for r in _discovered(conn, source_ok, host):
+    for r in _discovered(conn, flow_ok, host):
         p = (r["path"] or "/").split("?", 1)[0]
-        if p not in nodes:
-            sp = urlsplit(r["url"])
-            nodes[p] = {"path": p, "requested": False, "methods": [], "statuses": [], "params": [],
-                        "count": 0, "last_id": None, "scheme": sp.scheme,
-                        "port": sp.port or (443 if sp.scheme == "https" else 80), "kind": r["kind"]}
+        sp = urlsplit(r["url"])
+        scheme = (sp.scheme or "").lower()
+        try:
+            port = sp.port or _default_port(scheme)
+        except ValueError:          # a port outside 0-65535 in a page's link
+            continue
+        if (scheme, port, p) not in nodes:
+            nodes[(scheme, port, p)] = {"path": p, "requested": False, "methods": [], "statuses": [], "params": [],
+                                        "count": 0, "last_id": None, "scheme": scheme, "port": port,
+                                        "kind": r["kind"]}
     out["host"] = host
-    out["nodes"] = sorted(nodes.values(), key=lambda n: n["path"])
+    out["nodes"] = sorted(nodes.values(), key=lambda n: (n["path"], n["scheme"], n["port"]))
     return out
 
 
