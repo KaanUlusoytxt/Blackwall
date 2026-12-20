@@ -132,6 +132,10 @@ def open_project(name: str) -> dict:
         _ensure_tables(conn)
         conn.execute("ATTACH DATABASE ? AS p", (str(path),))
         src_tables = {r[0] for r in conn.execute("SELECT name FROM p.sqlite_master WHERE type='table'")}
+        # The project's config is parsed and checked BEFORE anything changes: a broken one is a clean refusal
+        # (it used to fail after the tables were committed: History of the new project, scope of the old one).
+        meta = dict(conn.execute("SELECT key, value FROM p.project_meta").fetchall())
+        new_cfg = _project_config(meta, config.load()) if "config" in meta else None
         conn.execute("BEGIN")
         try:
             clear_all(conn)
@@ -146,20 +150,39 @@ def open_project(name: str) -> dict:
                 if t == "cookie_jar" and "path_default" not in src_cols:
                     db.jar_flag_legacy_defaults(conn, "main")   # project saved before path_default existed
                 counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
-            meta = dict(conn.execute("SELECT key, value FROM p.project_meta").fetchall())
-            conn.execute("COMMIT")
+            old_cfg = config.load()
+            if new_cfg is not None:
+                config.save(new_cfg)        # before COMMIT: a failed write rolls the tables back too
+            try:
+                conn.execute("COMMIT")
+            except Exception:
+                if new_cfg is not None:
+                    config.save(old_cfg)
+                raise
         except Exception:
-            conn.execute("ROLLBACK")
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         conn.execute("DETACH DATABASE p")
     finally:
         conn.close()
-    if "config" in meta:
-        cfg, live = json.loads(meta["config"]), config.load()
-        cfg = cfg if isinstance(cfg, dict) else {}
-        cfg.update({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})    # "network" whole, as it is live
-        config.save(cfg)
     return {"name": path.stem, "rows": counts}
+
+
+def _project_config(meta: dict, live: dict) -> dict:
+    """The config a project restores (its own settings + this machine's ``MACHINE_KEYS``), parsed and normalized
+    without writing anything. ValueError when it is not a JSON object or does not normalize."""
+    try:
+        cfg = json.loads(meta["config"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"project config is not valid JSON: {exc}") from None
+    if not isinstance(cfg, dict):
+        raise ValueError("project config is not a JSON object")
+    cfg.update({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})    # "network" whole, as it is live
+    try:
+        return config._normalize(cfg)
+    except Exception as exc:  # noqa: BLE001 - any normalizer failure means the stored config is unusable
+        raise ValueError(f"project config is invalid ({type(exc).__name__}: {str(exc)[:120]})") from None
 
 
 def new_project(keep_config: bool = True) -> None:
