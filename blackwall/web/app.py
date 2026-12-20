@@ -2462,15 +2462,16 @@ def _resp_of_row(r) -> Optional[active.Resp]:
     return active.Resp(r["status_code"], (raw or b"").decode("utf-8", "replace")[:400_000], hdrs, 0.0)
 
 
-def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
+def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], names=None):
     """(stored, own) for one authz request: ``stored`` is the response History recorded for the original
     flow; ``own`` the response to the low-privileged session's own request for the same method + path + query
-    (a recorded flow whose Cookie/Authorization are the low session's), if any. The query must be equal: with an
+    (a recorded flow whose Cookie/Authorization and ``names`` session headers are the low session's), if any. The query must be equal: with an
     id in it (``/account?id=1`` against the low user's ``/account?id=2``) the two are different objects."""
     conn = db.connect()
     try:
         stored = _resp_of_row(db.get_flow_raw(conn, fid))
-        creds = {k.lower(): v for k, v in low if k.lower() in authz.AUTH_HEADERS}
+        session_names = {*authz.AUTH_HEADERS, *(n.lower() for n in names or ())}
+        creds = {k.lower(): v for k, v in low if k.lower() in session_names}
         if not creds:
             return stored, None
         sp = urlsplit(base.url)
@@ -2482,7 +2483,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
             rp = urlsplit(r["url"])
             if (rp.path, rp.query) != (sp.path, sp.query):
                 continue
-            if authz.same_session(low, json.loads(r["req_headers"] or "[]")):
+            if authz.same_session(low, json.loads(r["req_headers"] or "[]"), names):
                 return stored, _resp_of_row(r)
         return stored, None
     finally:
@@ -2619,7 +2620,7 @@ async def api_authz(body: AuthzIn):
 
                 def report(itype, b, evidence, r, confidence="firm", _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
-                stored, own = _authz_history(fid, base, low)
+                stored, own = _authz_history(fid, base, low, body.low_header_names)
                 # a replay addresses a name outside the scope only when this agent sent the original with
                 # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
                 tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
