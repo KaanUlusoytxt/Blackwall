@@ -118,7 +118,7 @@ browser could forge:
 
 To decrypt HTTPS, the client must trust the mitmproxy CA.
 
-- **Easiest:** click **🌐 Open Browser** in the top bar — it launches a throwaway Chromium with the CA pre-loaded into an isolated store. No manual setup.
+- **Easiest:** click **🌐 Open Browser** in the top bar — it launches a throwaway Chromium with the CA pre-loaded into an isolated store. No manual setup. On Wayland, if Chromium dies at start or logs `'--ozone-platform=wayland' is not compatible with Vulkan` (it can then stay alive without a usable window), it is stopped and started once more with `--ozone-platform=x11` (XWayland); if that dies too, the error shows the last lines of `browser.log`. `POST /api/browser/open` takes an optional JSON body `{"url": "https://…"}` (http/https only) to open that page instead of `about:blank`.
 - **Your own browser:** the CA is generated under `~/.mitmproxy/` the first time the proxy runs (or visit `http://mitm.it` through the proxy; the proxy answers that page itself, so it works with a scope set). Import `~/.mitmproxy/mitmproxy-ca-cert.pem` into your browser/OS trust store and set its proxy to `127.0.0.1:8080`.
 
 ### Connect an AI agent (Claude Code)

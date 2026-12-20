@@ -85,13 +85,15 @@ def _ca_spki_hash(ca_path: Path | None) -> str | None:
 
 
 def build_args(binary: str, user_data: Path, proxy_host: str, proxy_port: int,
-               spki: str | None) -> tuple[list[str], str]:
+               spki: str | None, url: str = "about:blank",
+               extra: list[str] | None = None) -> tuple[list[str], str]:
     """Chromium command line for "Open Browser" and how its HTTPS trust is arranged.
 
     The mitmproxy CA is trusted through `--ignore-certificate-errors-spki-list` (a
     chain containing that CA key is accepted), so neither HOME nor the NSS store is
     touched and the desktop environment (Wayland, dbus, fontconfig, XDG dirs) stays
-    intact. Without a CA, all certificate errors are ignored. Returns (args, cert_method).
+    intact. Without a CA, all certificate errors are ignored. ``extra`` flags (e.g.
+    ``--ozone-platform=x11``) go before the start ``url``. Returns (args, cert_method).
     """
     args = [
         binary,
@@ -112,7 +114,8 @@ def build_args(binary: str, user_data: Path, proxy_host: str, proxy_port: int,
     else:
         args += ["--ignore-certificate-errors", "--test-type"]
         method = "ignore"
-    args.append("about:blank")
+    args += list(extra or [])
+    args.append(url)
     return args, method
 
 
@@ -135,43 +138,62 @@ def log_path() -> Path:
     return d / "browser.log"
 
 
-def _log_tail(path: Path, n: int = 1500) -> str:
+def _log_tail(path: Path, n: int = 1500, start: int = 0) -> str:
+    """Last ``n`` bytes of the log written after offset ``start`` (one line, ``|`` separated)."""
     try:
-        return path.read_bytes()[-n:].decode("utf-8", "replace").strip().replace("\n", " | ")
+        data = path.read_bytes()[start:]
+        return data[-n:].decode("utf-8", "replace").strip().replace("\n", " | ")
     except OSError:
         return ""
 
 
-def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
-                 settle: float = 1.5) -> dict:
-    """Launch a browser pre-configured with the proxy and a throwaway profile.
+# Chromium's message when its Wayland backend cannot use Vulkan. The browser may die
+# right away or stay alive without a usable window; either way an X11 (XWayland)
+# start works on such machines.
+WAYLAND_VULKAN_MARK = b"'--ozone-platform=wayland' is not compatible with Vulkan"
+X11_FLAG = "--ozone-platform=x11"
 
-    The environment is passed through unchanged. Chromium's output goes to
-    `browser.log` in the data dir; if the process dies within `settle` seconds a
-    BrowserLaunchError carries the reason instead of a fake success.
 
-    Returns: {browser, pid, cert_method, ca_found, profile, log}
-    Raises BrowserNotFound if no browser is available.
-    """
-    binary = find_browser()
-    if not binary:
-        raise BrowserNotFound(
-            "No Chromium/Chrome found on the system. "
-            "Please install chromium or google-chrome."
-        )
+def is_wayland_session(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    return bool(env.get("WAYLAND_DISPLAY")) or env.get("XDG_SESSION_TYPE", "").lower() == "wayland"
 
-    profile_dir = Path(tempfile.mkdtemp(prefix="blackwall-browser-"))
-    user_data = profile_dir / "chrome"
-    user_data.mkdir(parents=True, exist_ok=True)
 
-    ca = _mitm_ca()
-    args, cert_method = build_args(binary, user_data, proxy_host, proxy_port, _ca_spki_hash(ca))
+def check_url(url: str | None) -> str:
+    """Start page for Open Browser: ``about:blank`` by default, otherwise an absolute
+    http(s) URL with a host (no other scheme, no whitespace / control characters, so the
+    value can never be read by Chromium as a flag or a local file)."""
+    if url is None or url == "":
+        return "about:blank"
+    from urllib.parse import urlsplit
+    if not isinstance(url, str) or len(url) > 4096 or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ValueError("url must be an absolute http(s) URL")
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        raise ValueError("url must be an absolute http(s) URL")
+    return url
 
-    logf = log_path()
+
+def _stop(proc) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _launch(args: list[str], logf: Path):
+    """Start Chromium with its output appended to ``logf``; returns (proc, log offset)."""
     _rotate_log(logf)
     with open(logf, "ab") as out:
         out.write(f"\n--- {time.strftime('%F %T')} launching {' '.join(args)}\n".encode())
         out.flush()
+        start = out.tell()
         proc = subprocess.Popen(
             args,
             env=dict(os.environ),
@@ -180,17 +202,86 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
             stderr=out,
             start_new_session=True,
         )
+    return proc, start
 
+
+def _settle(proc, logf: Path, start: int, settle: float) -> tuple[int | None, bool]:
+    """Watch the new process for ``settle`` seconds: (exit code or None, Wayland/Vulkan mark seen)."""
     deadline = time.monotonic() + settle
-    while time.monotonic() < deadline:
+    while True:
         code = proc.poll()
         if code is not None:
-            shutil.rmtree(profile_dir, ignore_errors=True)
-            tail = _log_tail(logf)
-            raise BrowserLaunchError(
-                f"{os.path.basename(binary)} exited immediately (code {code}); see {logf}"
-                + (f" — {tail}" if tail else ""))
+            break
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.05)
+    try:
+        with open(logf, "rb") as f:
+            f.seek(start)
+            mark = WAYLAND_VULKAN_MARK in f.read()
+    except OSError:
+        mark = False
+    return code, mark
+
+
+def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
+                 settle: float = 1.5, url: str | None = None) -> dict:
+    """Launch a browser pre-configured with the proxy and a throwaway profile.
+
+    The environment is passed through unchanged. Chromium's output goes to
+    `browser.log` in the data dir. After the start the process is watched for
+    `settle` seconds. In a Wayland session, if it died or logged Chromium's
+    "--ozone-platform=wayland is not compatible with Vulkan" error (the browser can
+    then stay alive without a usable window), it is stopped and started ONCE more with
+    `--ozone-platform=x11` (XWayland) in a fresh profile directory: a second Chromium
+    on the same profile would hand over to the first process and ignore its own flags.
+    If the (last) start died, a BrowserLaunchError carries the log's last lines
+    instead of a fake success.
+
+    `url` (optional, absolute http/https only) is opened instead of `about:blank`.
+
+    Returns: {browser, pid, cert_method, ca_found, profile, log, url, ozone_x11_retry}
+    Raises BrowserNotFound if no browser is available, ValueError for a bad `url`.
+    """
+    start_url = check_url(url)
+    binary = find_browser()
+    if not binary:
+        raise BrowserNotFound(
+            "No Chromium/Chrome found on the system. "
+            "Please install chromium or google-chrome."
+        )
+
+    ca = _mitm_ca()
+    spki = _ca_spki_hash(ca)
+    logf = log_path()
+    wayland = is_wayland_session()
+    extra: list[str] = []
+    retried = False
+
+    while True:
+        profile_dir = Path(tempfile.mkdtemp(prefix="blackwall-browser-"))
+        user_data = profile_dir / "chrome"
+        user_data.mkdir(parents=True, exist_ok=True)
+        args, cert_method = build_args(binary, user_data, proxy_host, proxy_port, spki,
+                                       start_url, extra)
+        proc, start = _launch(args, logf)
+        code, mark = _settle(proc, logf, start, settle)
+        if (code is not None or mark) and wayland and not retried:
+            # Wayland backend failed (died, or the Vulkan error that leaves no usable
+            # window): stop this one completely and try XWayland once.
+            _stop(proc)
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            extra = [X11_FLAG]
+            retried = True
+            continue
+        if code is not None:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            tail = _log_tail(logf, start=start)
+            raise BrowserLaunchError(
+                f"{os.path.basename(binary)} exited immediately (code {code})"
+                + (" after a retry with --ozone-platform=x11" if retried else "")
+                + f"; see {logf}" + (f" — {tail}" if tail else ""))
+        break
 
     with _lock:
         _procs.append((proc, profile_dir))
@@ -202,6 +293,8 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
         "ca_found": ca is not None,
         "profile": str(profile_dir),
         "log": str(logf),
+        "url": start_url,
+        "ozone_x11_retry": retried,
     }
 
 

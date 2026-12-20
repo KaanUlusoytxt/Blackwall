@@ -307,11 +307,22 @@ async def _localized_http_exception(request: Request, exc: HTTPException):
 # ---------------------------------------------------------------------------
 # Browser (equivalent of Burp's "Open Browser")
 # ---------------------------------------------------------------------------
+class BrowserOpenIn(BaseModel):
+    url: Optional[str] = None
+
+
 @app.post("/api/browser/open")
-def api_browser_open():
+def api_browser_open(b: Optional[BrowserOpenIn] = None):
+    """Open Browser. Optional JSON body ``{"url": "https://..."}`` (http/https only)
+    opens that page instead of ``about:blank``; no body keeps the button's behaviour."""
     port = int(os.environ.get("PROXY_PORT", "8080"))
+    url = b.url if b else None
     try:
-        return browser.open_browser(proxy_port=port)
+        browser.check_url(url)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    try:
+        return browser.open_browser(proxy_port=port, url=url)
     except browser.BrowserNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
     except browser.BrowserLaunchError as e:
