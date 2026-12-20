@@ -1463,14 +1463,19 @@ def api_sitemap(host: Optional[str] = None):
             return target.sitemap(conn, host)
         # an agent sees only hosts in its strict scope: an out-of-scope host is answered exactly like a host
         # that has no data (its name and paths appear in no field)
-        # a discovered link counts only when it was found in a response the agent may read itself
+        # a flow adds a node only when the agent may read it itself (get_flow / get_history: the host it was sent to
+        # AND the name it addressed, Host header / :authority); a discovered link counts only when it was found in
+        # such a flow's response
         readable: dict = {}
 
-        def source_ok(src: Optional[str]) -> bool:
-            if src not in readable:
-                readable[src] = bool(src) and _agent_may_read(src)
-            return readable[src]
-        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, source_ok=source_ok)
+        def flow_ok(f: Optional[dict]) -> bool:
+            # cached per sent-to host and the URL's text up to its path: the authority (where the URL's host is read)
+            # ends at the first "/", so the same text names the same host
+            key = (f["host"], "/".join(str(f.get("url") or "").split("/", 3)[:3])) if f else None
+            if key not in readable:
+                readable[key] = bool(f and f.get("host")) and _agent_may_read_flow(f)
+            return readable[key]
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, flow_ok=flow_ok)
     finally:
         conn.close()
     return _agent_sitemap(out, host)
