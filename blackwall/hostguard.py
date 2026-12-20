@@ -13,8 +13,9 @@ reaches ``other`` (domain fronting). For agent traffic (``netguard.agent_ctx``) 
     written to the agent audit log and reported in the result (``foreign_host``);
 (c) a different name that IS in the strict scope goes (virtual-host testing) and is reported (``virtual_host``).
 
-A value is well-formed only when it is strictly ``host[:port]`` (``formed``): ``[IPv6]`` or a name of
-dot-separated ``[a-z0-9_-]`` labels after IDNA (none empty), then optionally ``:`` and 1-5 digits. Anything else
+A value is well-formed only when it is strictly ``host[:port]`` (``formed``): ASCII, ``[IPv6]`` or a name of
+dot-separated ``[a-z0-9_-]`` labels (none empty), then optionally ``:`` and 1-5 digits. A Unicode name is malformed
+on the wire (a front end that does not IDNA-map ``a。b`` reads another name); its IDNA form is one of its readings. Anything else
 (``a, b``, ``a@b``, ``a:1:b``, ``a;b``, ``%61``, whitespace ...) is malformed. Malformed and repeated values are not
 refused as such: they are request smuggling / Host header test techniques. But a front end may read a host out of
 them in many ways (up to the first or last ``:``, the first or last comma piece, percent-decoded, NFKC-mapped,
@@ -301,6 +302,7 @@ _PORTISH = re.compile(r"[0-9]{1,5}")
 _IGNORED = dict.fromkeys(map(ord, "\u00ad\u034f\u1806\u180b\u180c\u180d\u200b\u200c\u200d\u2060\ufeff"
                               "\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c"
                               "\ufe0d\ufe0e\ufe0f"))
+_IGNORED.update({0x3002: ".", 0xff0e: ".", 0xff61: "."})       # IDNA's label separators
 _MAX_CUT = 512          # a before / after-a-separator reading longer than this is not tried (runs still are)
 
 
@@ -308,8 +310,8 @@ def formed(value: str) -> Optional[str]:
     """The one host a well-formed ``host[:port]`` / ``[IPv6][:port]`` value names (canonical spelling), else None
     (malformed). The engine's agent sends and the agent listener (``addon``) use this one rule."""
     v = (value or "").strip(" \t")
-    if not v or not _FORMED.fullmatch(v):
-        return None
+    if not v or not v.isascii() or not _FORMED.fullmatch(v):
+        return None           # non-ASCII: a front end that does not IDNA-map it reads another name (``a。b``)
     return config.bare_host(v) or None
 
 
@@ -426,12 +428,8 @@ def hard_reason(value: str, data: dict) -> Optional[tuple[str, str]]:
     seen: set[str] = set()
     v = (value or "").strip(" \t")
     canon = formed(v)
-    if canon is None:
-        cands = _candidates(v)
-    elif v.startswith("[") or v.isascii():
-        cands = {canon}            # an IPv6 literal / an ASCII name: the value has no other reading
-    else:
-        cands = _candidates(v.rsplit(":", 1)[0] if ":" in v else v) | {canon}    # a Unicode name: its pieces too
+    # a well-formed value (ASCII host[:port] / [IPv6][:port]) has no other reading; any other value has many
+    cands = _candidates(v) if canon is None else {canon}
     for c in sorted(cands, key=len):
         for h in _spellings(c):
             if h in seen or _is_port_piece(h):
