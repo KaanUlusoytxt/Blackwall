@@ -106,3 +106,28 @@ def test_unauth_replay_is_not_softened_by_the_self_scope():
     assert v == "bypassed"           # judge itself only softens with self_scope=True (low replay)
     v, why = authz.judge(mk(SAME), mk(SAME), None, url="https://x/api/v2/users/me/mfa", self_scope=True)
     assert (v, why) == ("unknown", authz.SELF_SCOPED_WHY)
+
+
+# -- MCP output: no body snippet on "enforced" replays by default -------------------------------------------------
+def _job():
+    return {"id": "j", "state": "done", "found": [], "log": [], "rows": [
+        {"flow_id": 1, "method": "GET", "url": "https://t.test/a", "orig_status": 200, "orig_len": 900,
+         "low": {"status": 403, "len": 30, "verdict": "enforced", "reason": "denied (403)", "snippet": "DENIED PAGE"},
+         "unauth": {"status": 401, "len": 30, "verdict": "enforced", "reason": "denied (401)", "snippet": "LOGIN PAGE"}},
+        {"flow_id": 2, "method": "GET", "url": "https://t.test/b", "orig_status": 200, "orig_len": 900,
+         "low": {"status": 200, "len": 900, "verdict": "bypassed", "reason": "same", "snippet": "LEAKED"},
+         "unauth": {"status": 200, "len": 50, "verdict": "unknown", "reason": "x", "snippet": "MAYBE"}},
+        {"flow_id": 3, "method": "GET", "url": "https://t.test/c", "orig_status": 200, "orig_len": 900,
+         "low": {"status": None, "len": 0, "verdict": "error", "reason": "timeout", "snippet": "ERR"}}]}
+
+
+def test_authz_compact_drops_enforced_snippets_by_default():
+    from blackwall import mcp_server
+    out = mcp_server._authz_compact(_job())
+    r1, r2, r3 = out["rows"]
+    assert r1["low"] == {"status": 403, "len": 30, "verdict": "enforced", "reason": "denied (403)"}
+    assert "snippet" not in r1["unauth"]
+    assert r2["low"]["snippet"] == "LEAKED" and r2["unauth"]["snippet"] == "MAYBE" and r3["low"]["snippet"] == "ERR"
+    assert out["summary"]["low"] == {"enforced": 1, "bypassed": 1, "error": 1}
+    old = mcp_server._authz_compact(_job(), enforced_snippets=True)
+    assert old["rows"][0]["low"]["snippet"] == "DENIED PAGE" and old["rows"][0]["unauth"]["snippet"] == "LOGIN PAGE"
