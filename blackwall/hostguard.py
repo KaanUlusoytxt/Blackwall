@@ -188,7 +188,7 @@ _HOST_LINE = re.compile(r"[ \t]*host[ \t]*:(.*)", re.IGNORECASE | re.DOTALL)
 # ``METHOD target HTTP/x`` (any case), or ``METHOD target`` with an upper-case method (HTTP/0.9 style)
 _REQUEST_LINE = re.compile(r"[ \t]*(?:([A-Za-z][A-Za-z0-9_-]*)[ \t]+(\S+)[ \t]+HTTP/\S*|([A-Z][A-Z0-9_-]*)[ \t]+(\S+))"
                            r"[ \t]*", re.DOTALL)
-_HEAD_END = re.compile(rb"\r\n\r\n|\n\n|\r\r|\n\r\n|\r\n\n")
+_EOL_BYTES = re.compile(rb"\r\n|\n|\r")
 _MAX_DECODED = 8 << 20          # bytes of one decoded body that are searched (decompression bombs)
 _MAX_SEGMENTS = 64
 
@@ -211,6 +211,21 @@ def _scan_lines(text: str, where: str) -> list[tuple[str, str]]:
             t = _target_name(m.group(1) or m.group(3), m.group(2) or m.group(4))
             if t is not None:
                 out.append((f"request line {where}", t))
+    return out
+
+
+def _blank_line_ends(raw, limit: int) -> list[int]:
+    """Offsets just after each empty line (two line ends in a row; a line end is CRLF, LF or a lone CR - the
+    same reading as ``_split_head``), at most ``limit``."""
+    out, prev = [], None
+    for m in _EOL_BYTES.finditer(raw):
+        if prev is not None and m.start() == prev:
+            out.append(m.end())
+            if len(out) >= limit:
+                break
+            prev = None
+            continue
+        prev = m.end()
     return out
 
 
@@ -254,7 +269,7 @@ def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[s
     if not raw:
         return []
     out = _scan_lines(raw.decode("latin-1"), where)
-    starts = [0] + [m.end() for m in _HEAD_END.finditer(raw)][:_MAX_SEGMENTS]
+    starts = [0] + _blank_line_ends(raw, _MAX_SEGMENTS)
     seen: set[bytes] = set()
     view = memoryview(raw)
     for st in starts:
@@ -278,9 +293,9 @@ def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
     names = request_names(method, target, hosts)
     raw = wire.encode("latin-1", "replace") if isinstance(wire, str) else bytes(wire)
     raw = raw.lstrip(b"\r\n")
-    m = _HEAD_END.search(raw)
-    if m and m.end() < len(raw):
-        names += body_names(raw[m.end():])
+    end = _blank_line_ends(raw, 1)
+    if end and end[0] < len(raw):
+        names += body_names(raw[end[0]:])
     return names
 
 

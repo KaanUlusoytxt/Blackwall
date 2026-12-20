@@ -605,3 +605,11 @@ def test_foreign_key_binds_the_whole_value(hlab):
         assert db.get_flow_raw(conn, r.json()["id"])["foreign_host"] == key
     finally:
         conn.close()
+
+
+def test_wire_head_end_is_read_as_the_head_parser_reads_it():
+    # CRLF then a lone CR ends the head for _split_head; the bytes right after it are judged as a later request
+    for sep in ("\r\n\r", "\n\r", "\r\r", "\n\n", "\r\n\n"):
+        wire = f"GET / HTTP/1.1\r\nHost: a.test{sep}GET /x HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n"
+        v = hostguard.judge(hostguard.wire_names(wire), "a.test", True, GRAMMAR_DATA)
+        assert "no parameter allows it" in (v.refused or ""), repr(sep)
