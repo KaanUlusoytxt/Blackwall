@@ -3303,7 +3303,16 @@ function azCell(x) {
   return el("td", { class: "az-" + x.verdict, title: (x.reason || "") + (x.snippet ? "\n" + x.snippet : ""),
     text: x.status == null && x.verdict === "unknown"      // not sent: the original gave nothing to compare
       ? `— · ${t("az.v." + x.verdict, null, x.verdict)}`
-      : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` });
+      : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` + (x.state_changed ? " · ⚠" : "") });
+}
+// one result row; a state-changing request whose replay as another identity got a (non-refusal) 2xx is marked:
+// it may have changed the target (the engine's state_changed_as_low / state_change_note)
+function azRow(r) {
+  const url = el("td", { text: `${r.method} ${r.url}` });
+  if (r.state_changed_as_low)
+    url.appendChild(el("div", { class: "az-write", title: r.state_change_note || "", text: "⚠ " + t("az.stateChanged") }));
+  return el("tr", {}, el("td", { text: String(r.flow_id) }), url,
+    el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth), azCell(r.swap));
 }
 $("#az-start").onclick = async () => {
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
@@ -3324,12 +3333,13 @@ $("#az-start").onclick = async () => {
   tl.azJob = data.job_id;
   $("#az-start").disabled = true; $("#az-cancel").disabled = false;
   tlPollJob("az", data.job_id, (j) => {
-    $("#az-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total}` + (j.found.length ? ` · ★ ${j.found.length}` : "");
+    const writes = j.rows.filter((r) => r.state_changed_as_low).length;
+    $("#az-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total}` + (j.found.length ? ` · ★ ${j.found.length}` : "") +
+      (writes ? ` · ⚠ ${t("az.stateChangedN", { n: writes })}` : "");
     const tb = $("#az-rows");
     tb.innerHTML = "";
     for (const r of j.rows) {
-      const tr = el("tr", {}, el("td", { text: String(r.flow_id) }), el("td", { text: `${r.method} ${r.url}` }),
-        el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth), azCell(r.swap));
+      const tr = azRow(r);
       tr.onclick = () => tgOpenFlow(r.flow_id);
       tb.appendChild(tr);
     }

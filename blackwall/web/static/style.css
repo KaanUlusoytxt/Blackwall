@@ -482,6 +482,7 @@ tr.is-fp td { opacity: .45; text-decoration: line-through; }
 .az-bypassed { color: var(--signature); font-weight: 600; }
 .az-enforced { color: var(--fg); }
 .az-unknown { color: var(--red-400); }
+.az-write { color: var(--signature); font-size: 11.5px; white-space: normal; }
 #dm-events tr, #az-rows tr { cursor: pointer; }
 
 /* Project */
