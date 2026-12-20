@@ -372,6 +372,7 @@ def list_flows(
     host_filter=None,                          # callable(host) -> bool (scope)
     row_filter=None,                           # callable(row dict) -> bool (agent: host AND url host readable)
     host: Optional[str] = None,
+    port: Optional[int] = None,
     path_prefix: Optional[str] = None,
     after_id: Optional[int] = None,
     exclude: Optional[list[str]] = None,       # plain-text substrings: rows whose path contains one are dropped
@@ -431,6 +432,9 @@ def list_flows(
     if host:
         where.append("host = ?")
         args.append(host)
+    if port is not None:
+        where.append("port = ?")
+        args.append(port)
     if path_prefix:
         where.append(f"{path_col} LIKE ? ESCAPE '\\'")
         args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
