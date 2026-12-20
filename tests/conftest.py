@@ -310,3 +310,22 @@ def agent_api():
     agentpolicy._runs.clear()
     agentpolicy._approvals.clear()
     security._minted.clear()
+
+
+@pytest.fixture(autouse=True)
+def _own_endpoints_isolated():
+    """Blackwall's own listener ports (netguard.own_ports: registered endpoints + WEB_PORT / PROXY_PORT /
+    AGENT_PROXY_PORT) must not leak from one test into the next: a later test's local server can be handed the
+    same ephemeral port by the OS, and agent traffic to it is then refused as "traffic to Blackwall itself"."""
+    from blackwall import netguard
+    names = ("WEB_PORT", "PROXY_PORT", "AGENT_PROXY_PORT")
+    env = {k: os.environ.get(k) for k in names}
+    registered = set(netguard._own_registered)
+    yield
+    netguard._own_registered.clear()
+    netguard._own_registered.update(registered)
+    for k, v in env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
