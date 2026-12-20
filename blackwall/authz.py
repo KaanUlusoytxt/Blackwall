@@ -28,6 +28,11 @@ Extras:
   low-privileged replay and to an optional third replay with the privileged session
   and the swapped ids (IDOR test, ``swap``). A replaced request is judged differently:
   other data coming back with a 2xx is the finding, not "identical response".
+
+A replay of a state-changing request (not GET/HEAD/OPTIONS) is really sent: one that comes back 2xx and not as a
+refusal (:func:`write_succeeded`) is flagged on the replay (``state_changed``) and the row
+(``state_changed_as_low`` + ``state_change_note``), next to its verdict. The job option ``skip_writes`` (set by the
+MCP tool for host-wide runs) leaves such requests out altogether.
 """
 from __future__ import annotations
 
@@ -542,6 +547,28 @@ PUBLIC_WHY = ("same response without credentials, and it names neither an id fro
 # stands in for the page (a re-sent original's 304 would be compared as an empty response)
 CONDITIONAL_HEADERS = ("if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range")
 NOT_MODIFIED_WHY = "original answered 304 Not Modified: no body, nothing to compare"
+# a replay of a state-changing request (anything but GET/HEAD/OPTIONS) as another identity that came back 2xx and
+# not as a refusal (``negative_body`` / enforce_regex): the target may have done it. Extra information next to the
+# verdict, which stays as judged (an "unknown" create that really created a record is still "unknown")
+WRITE_2XX_NOTE = ("the low-privileged replay of a state-changing request succeeded (2xx): it may have changed the "
+                  "target; check and clean up")
+# host-wide runs of the MCP tool leave state-changing requests out unless asked (``skip_writes``)
+SKIP_WRITE_WHY = ("state-changing request not replayed in a host-wide run; pass flow_ids or replay_writes=True")
+
+
+def is_write(method: str) -> bool:
+    """A request that may change state: everything but GET/HEAD/OPTIONS."""
+    return (method or "").upper() not in ORIG_SAFE_METHODS
+
+
+def write_succeeded(method: str, rep: active.Resp, enforce_rx=None) -> bool:
+    """A state-changing replay that got a 2xx which is not a refusal (``negative_body``: {"success": false},
+    "error" set, ...; or the enforce_regex): it probably did what it asked for."""
+    if not is_write(method) or rep.error or rep.status is None or not 200 <= rep.status < 300:
+        return False
+    if negative_body(rep.text):
+        return False
+    return not (enforce_rx and enforce_rx.search(rep.text))
 
 
 def stale_why(status) -> str:
@@ -775,7 +802,15 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second,
                         self_scope=self_scope)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
-                   **({"replaced": changed} if swapped else {})}
+                   **({"replaced": changed} if swapped else {}), **wrote(r)}
+
+    def wrote(r) -> dict:
+        # a 2xx to a state-changing replay as another identity: it may have changed the target
+        if write_succeeded(base.method, r, enforce_rx):
+            row["state_changed_as_low"] = True
+            row["state_change_note"] = WRITE_2XX_NOTE
+            return {"state_changed": True}
+        return {}
 
     low_hit = None
     if low_headers:
@@ -788,7 +823,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
                 bv, bwhy = judged(orig, baseline, enforce_rx, url=base.url)
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
-                                       **({"csrf_body": swapped_csrf} if swapped_csrf else {})}
+                                       **({"csrf_body": swapped_csrf} if swapped_csrf else {}), **wrote(baseline)}
                 if bv == "bypassed" and not trivial:
                     report("authz-bypass", base,
                            f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B", baseline)

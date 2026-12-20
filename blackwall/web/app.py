@@ -2365,6 +2365,9 @@ class AuthzIn(BaseModel):
     swap_with_privileged: bool = False   # 3rd replay: privileged session + replaced ids (IDOR)
     resend_original: bool = False   # re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of using History's response
     baseline_unsafe_methods: bool = False   # also send the low-session baseline (original ids) for POST/PUT/PATCH/DELETE
+    # leave every state-changing request (not GET/HEAD/OPTIONS) out: no replay, a "skipped" row. The UI never sets it
+    # (its default is unchanged); the MCP tool run_authz sets it for a host-wide selection unless replay_writes=True
+    skip_writes: bool = False
     unauth: bool = True
     enforce_regex: str = ""
     delay_ms: int = 0
@@ -2477,9 +2480,19 @@ async def api_authz(body: AuthzIn):
         conn.close()
     if netguard.agent_ctx.get():   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if _agent_may_read(httpx.URL(b.url).host)]
-    bases = selected[:max(1, min(body.max_requests, 1000))]
-    if not bases:
+    cap = max(1, min(body.max_requests, 1000))
+    writes: list = []
+    if body.skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
+        writes = [(f, b) for f, b in selected if authz.is_write(b.method)]
+        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method)]
+    else:
+        selected_run = selected
+    bases = selected_run[:cap]
+    if not bases and not writes:
         raise HTTPException(400, "Taranacak istek bulunamadı")
+    skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
+                     "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skipped_write": True,
+                     "flow_id": f} for f, b in writes[:cap]]
     cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
     for _f, b in bases:
         _require_scope(httpx.URL(b.url).host)
@@ -2492,8 +2505,10 @@ async def api_authz(body: AuthzIn):
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
-                        delay_ms=max(0, body.delay_ms), total=len(bases), rows=[],
-                        selected=len(selected), not_tested=len(selected) - len(bases), **cut)
+                        delay_ms=max(0, body.delay_ms), total=len(bases) + len(skipped_rows), rows=skipped_rows,
+                        done=len(skipped_rows), selected=len(selected),
+                        not_tested=len(selected_run) - len(bases), **cut,
+                        **({"skipped_writes": len(writes)} if body.skip_writes else {}))
 
     async def run():
         async with _tool_client() as client:
@@ -2511,7 +2526,8 @@ async def api_authz(body: AuthzIn):
                 job["done"] += 1
     asyncio.create_task(_run_tool(job, run()))
     return {"job_id": job["id"], "requests": len(bases), "selected": len(selected),
-            "not_tested": len(selected) - len(bases), **cut}
+            "not_tested": len(selected_run) - len(bases), **cut,
+            **({"skipped_writes": len(writes)} if body.skip_writes else {})}
 
 
 # -- DOM monitor

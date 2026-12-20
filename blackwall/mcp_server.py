@@ -1318,7 +1318,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         return {k: x.get(k) for k in keys if x.get(k) is not None}
 
     rows, summary = [], {"requests": 0, "skipped": 0, "errors": 0}
-    stale = 0
+    stale = writes_2xx = 0
     # the tested requests come from History: password query values in their URLs are masked (the engine too)
     job_rows, row_masked = _mask_rows_url(job.get("rows", []))
     found, found_masked = _mask_rows_url(job.get("found", []))
@@ -1332,6 +1332,10 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         if r.get("skipped"):
             row["skipped"] = r["skipped"]
             summary["skipped"] += 1
+        if r.get("state_changed_as_low"):   # a state-changing replay as another identity got a (non-refusal) 2xx
+            row["state_changed_as_low"] = True
+            row["state_change_note"] = r.get("state_change_note")
+            writes_2xx += 1
         if r.get("error"):
             row["error"] = r["error"]
             summary["errors"] += 1
@@ -1352,7 +1356,15 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         rows.append(row)
     if stale:
         summary["stale_originals"] = stale
-    out = {
+    if writes_2xx:
+        summary["low_writes_2xx"] = writes_2xx
+    if "skipped_writes" in job:
+        summary["skipped_writes"] = job["skipped_writes"]
+    out = {}
+    if writes_2xx:      # first key of the reply: a replay may have changed the target, whatever the verdicts say
+        out["warning"] = (f"{writes_2xx} state-changing request(s) succeeded (2xx) when replayed as another identity: "
+                          "they may have changed the target (rows with state_changed_as_low); check and clean up")
+    out |= {
         "job_id": job.get("id"), "state": job.get("state"), "done": job.get("done"), "total": job.get("total"),
         "summary": summary,
         "issues": [{"type": f.get("type"), "name": f.get("name"), "url": f.get("url"), "evidence": f.get("evidence"),
@@ -1368,6 +1380,10 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["not_tested"] = job["not_tested"]
         out["truncated_note"] = (f"{job['not_tested']} of {job.get('selected')} selected requests were NOT tested "
                                  "(max_requests); raise max_requests or narrow path_prefix / flow_ids")
+    if job.get("skipped_writes"):
+        out["skipped_writes_note"] = (f"{job['skipped_writes']} state-changing request(s) (not GET/HEAD/OPTIONS) were "
+                                      "not replayed in this host-wide run; pass flow_ids or replay_writes=True to "
+                                      "replay them")
     if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
         out["stale_note"] = (f"{stale} original(s) answered 401/403: the privileged session they carry is stale, so "
                              "their replays are unknown. Pass priv_from_flow_id=<a fresh flow of the privileged user "
@@ -1400,6 +1416,7 @@ def run_authz(
     max_requests: int = 50,
     max_wait: float = 120.0,
     enforced_snippets: bool = False,
+    replay_writes: bool = False,
 ) -> dict:
     """Authorization / IDOR test (Blackwall Authz, like Autorize) over recorded History flows.
 
@@ -1465,6 +1482,21 @@ def run_authz(
     Password values in the query of a row's path and an issue's url are shown as "«masked»" and named
     in `masked_fields`.
 
+    STATE-CHANGING REQUESTS (anything but GET/HEAD/OPTIONS: POST/PUT/PATCH/DELETE ...): a replay as the
+    low-privileged user, without credentials or with swapped ids REALLY sends the request, so a
+    "create project" replay that is let through creates a project on the target.
+      - A host-wide run (host / path_prefix, no flow_ids) does NOT replay them by default: their rows are
+        "skipped" ("state-changing request not replayed in a host-wide run; pass flow_ids or
+        replay_writes=True"), summary.skipped_writes counts them and skipped_writes_note says so. Name the
+        requests with flow_ids, or pass replay_writes=True, to replay them. (The Authz screen of the UI is
+        not affected: it replays them as before.)
+      - When such a replay gets a 2xx whose body is not a refusal (the {"success": false} / "error" rule
+        and enforce_regex above), the replay carries state_changed=true, the row state_changed_as_low=true
+        and state_change_note ("the low-privileged replay of a state-changing request succeeded (2xx): it
+        may have changed the target; check and clean up"), summary.low_writes_2xx counts the rows and the
+        reply starts with a one-line `warning`. The verdict is judged as before (often "unknown" for a
+        create): the flag is extra information, not a verdict.
+
     SECURITY: targets must be in BLACKWALL_ALLOWED_HOSTS (and in Blackwall's scope); refused if empty.
 
     Args:
@@ -1496,6 +1528,8 @@ def run_authz(
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
         enforced_snippets: also show the body snippet of "enforced" replays (default False: status, len,
             verdict and reason only; bypassed / unknown / error replays always carry their snippet).
+        replay_writes: in a host-wide run (host, no flow_ids), also replay state-changing requests
+            (default False: they are skipped). flow_ids given explicitly are always replayed.
     """
     import time as _time
 
@@ -1521,6 +1555,8 @@ def run_authz(
             "replace": [{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (replace or [])],
             "swap_with_privileged": swap_with_privileged, "resend_original": resend_original, "enforce_regex": enforce_regex or "",
             "max_requests": max_requests,
+            # host-wide: state-changing requests are not replayed unless asked (named flow_ids always are)
+            "skip_writes": bool(host and not flow_ids and not replay_writes),
         }
         if priv_from_flow_id is not None:
             payload["priv_from_flow_id"] = priv_from_flow_id

@@ -200,7 +200,7 @@ first-class tool calls and help you work a target end to end:
 | `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
 | `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers. |
 | `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
-| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. |
+| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. A host-wide run (`host` / `path_prefix`, no `flow_ids`) does **not** replay state-changing requests (anything but GET/HEAD/OPTIONS) by default: they are listed as skipped (`summary.skipped_writes`); name them with `flow_ids` or pass `replay_writes=True`. A state-changing replay that gets a non-refusal 2xx as another identity is flagged (`state_changed_as_low`, `summary.low_writes_2xx`, a one-line `warning` on top): it may have changed the target. The UI's Authz screen replays as before. |
 | `get_authz_job` | The current result of a `run_authz` job. |
 | `crawl` | Plain HTTP crawler (no browser): breadth-first over same-host GET links, within limits the engine enforces for agents. |
 | `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
