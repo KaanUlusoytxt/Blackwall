@@ -42,3 +42,23 @@ def test_unkeyed_header_found_behind_url_cache():
     # every request carries its own cache buster and keeps the original query
     assert len(set(sent)) == len(sent)
     assert all(urlsplit(u).query.startswith("x=1&bwcb=") for u in sent)
+
+
+def test_forwarded_header_is_sent_as_rfc7239_host_parameter():
+    """Forwarded is in HOST_HEADERS, so its own value branch used to be dead code and the bare
+    "<canary>.example" was sent; an app reading Forwarded: host=... never reflected it."""
+    sent = []
+
+    async def send(url, headers, body):
+        text = "ok"
+        for k, v in headers:
+            if k.lower() == "forwarded":
+                sent.append(v)
+                if v.startswith("host="):                        # a proxy-aware app parses host=
+                    text = f'<a href="https://{v[5:]}/x">x</a>'
+        return active.Resp(status=200, text=text, headers=[], elapsed=0.01)
+
+    base = active.Base(method="GET", url="http://t.test/x", headers=[("Host", "t.test")], body=b"")
+    found = _run(base, send)
+    assert sent and all(v.startswith("host=") and v.endswith(".example") for v in sent)
+    assert ("host-header-reflect", "header:Forwarded") in found
