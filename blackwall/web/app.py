@@ -54,6 +54,12 @@ async def _invalid_url(request: Request, exc: httpx.InvalidURL):
     return JSONResponse(status_code=400, content={"detail": f"invalid URL: {exc}"})
 
 
+@app.exception_handler(OverflowError)
+async def _int_out_of_range(request: Request, exc: OverflowError):
+    # an id past SQLite's 64-bit INTEGER (/api/flows/99999999999999999999999): a bad request, not a crash
+    return JSONResponse(status_code=422, content={"detail": f"integer out of range: {exc}"})
+
+
 def _in_scope(host: str) -> bool:
     """Scope decision for an engine send. A human call follows the scope settings (scope off = everything);
     an AGENT call is strict: no defined scope means nothing is in scope (fail closed)."""
@@ -2759,11 +2765,14 @@ async def api_project_upload(request: Request, name: str):
         raise HTTPException(400, str(exc))
 
 
+_MAX_ROWID = 2 ** 63 - 1    # SQLite INTEGER: a larger id names no row
+
+
 def _export_rows(flow_ids: Optional[str], filters: dict):
     conn = db.connect()
     try:
         if flow_ids:
-            ids = [int(x) for x in flow_ids.split(",") if x.strip().isdigit()][:20000]
+            ids = [i for i in (int(x) for x in flow_ids.split(",") if x.strip().isdigit()) if i <= _MAX_ROWID][:20000]
             rows = [r for r in (db.get_flow_raw(conn, i) for i in ids) if r is not None]
         else:
             summary = db.list_flows(conn, limit=20000, **filters)
