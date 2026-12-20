@@ -279,8 +279,8 @@ class BlackwallAddon:
     def _agent_name_reason(cls, flow: http.HTTPFlow, cfg: dict) -> Optional[str]:
         """Agent listener: the names a request ADDRESSES, not only the host it is dialled to. A shared front
         (CDN, virtual hosts) picks the site by the Host header (HTTP/1), ``:authority`` (HTTP/2) and the TLS
-        SNI, so ``GET http://in-scope/`` with ``Host: other`` - or ``CONNECT in-scope:443`` then SNI / Host
-        ``other`` - reached an out-of-scope site through an in-scope address (domain fronting). Each of those
+        SNI (and an absolute-form request line inside a tunnel), so ``GET http://in-scope/`` with ``Host: other`` - or
+        ``CONNECT in-scope:443`` then SNI / Host / ``GET http://other/`` - reached an out-of-scope site through an in-scope address (domain fronting). Each of those
         names must pass the same rules as the dialled host (strict scope, exclusions, loopback / own UI,
         internal IP literals). Two different in-scope names are allowed (virtual-host testing). A missing name
         is fine (HTTP/1.0, no SNI); an empty or malformed one is refused. None = allowed."""
@@ -288,6 +288,11 @@ class BlackwallAddon:
         names = [("Host header", v) for v in req.headers.get_all("host")]
         if req.http_version.startswith("HTTP/2") or req.http_version.startswith("HTTP/3"):
             names.append((":authority", req.authority))
+        elif req.authority:
+            # HTTP/1 absolute-form target inside a CONNECT tunnel: mitmproxy dials the tunnel target and
+            # forwards the request line as it came, and a server picks the site from it (RFC 9112 3.2.2).
+            # (On a plain proxy request mitmproxy has already made it origin-form: the dialled host.)
+            names.append(("request line", req.authority))
         sni = getattr(flow.client_conn, "sni", None)
         if sni:
             names.append(("TLS SNI", sni))

@@ -133,14 +133,14 @@ async def mine(job: dict, base: active.Base, send: Callable[..., Awaitable[activ
             if low in present and low not in ("referer", "origin"):
                 continue
             c = _canary()
-            if low in HOST_HEADERS:
+            if low == "forwarded":                 # RFC 7239: the host is a host= parameter, not a bare name
+                value = f"host={c}.example"
+            elif low in HOST_HEADERS:
                 value = f"{c}.example" if low not in ("origin", "referer") else f"https://{c}.example"
             elif low in IP_HEADERS:
                 value = "127.0.0.1"
             elif low in URL_HEADERS:
                 value = "/" + c
-            elif low == "forwarded":
-                value = f"host={c}.example"
             else:
                 value = c
             headers = [(k, v) for k, v in base.headers if k.lower() != low] + [(name, value)]

@@ -3,7 +3,8 @@
 The draft fills the fields the form asks for — title, asset, weakness (CWE),
 severity — and a Markdown body: summary, steps to reproduce (with a curl
 command), the request and response as evidence, impact and remediation.
-Credentials in the evidence (Cookie, Authorization, …) are masked by default,
+Credentials (Cookie, Set-Cookie, Authorization, API key headers, JWTs, known token formats) are
+masked by default everywhere in the draft — headers, curl, bodies and the finding's evidence —
 since a report is read by people outside the engagement.
 
 It is a draft: the reporter checks the steps, writes the real-world impact for
@@ -162,6 +163,62 @@ def _headers(pairs: list, redact: bool) -> list[tuple[str, str]]:
     return [(k, _mask(k, v) if redact and k.lower() in SECRET_HEADERS else v) for k, v in pairs]
 
 
+# Header values shorter than this are not scrubbed from free text (a 2-character cookie value such
+# as "en" would otherwise blank every "en" in the report); the header lines themselves are always masked.
+_MIN_SECRET = 6
+_JWT_ANY = re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{5,})\.eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?")
+
+
+def _secret_values(flow: Optional[dict]) -> list[str]:
+    """The credential values the flow's request / response headers carry (cookie values, Set-Cookie
+    values, Authorization credentials, API key headers), longest first."""
+    vals: set[str] = set()
+    if flow:
+        for k, v in list(flow.get("req_headers") or []) + list(flow.get("resp_headers") or []):
+            n, v = k.lower(), str(v)
+            if n not in SECRET_HEADERS:
+                continue
+            if n == "cookie":
+                vals |= {p.split("=", 1)[1].strip() for p in v.split(";") if "=" in p}
+            elif n == "set-cookie":
+                first = v.split(";", 1)[0]
+                if "=" in first:
+                    vals.add(first.split("=", 1)[1].strip())
+            elif n in ("authorization", "proxy-authorization"):
+                vals.add(v.split(" ", 1)[1].strip() if " " in v.strip() else v.strip())
+            else:
+                vals.add(v.strip())
+    return sorted((x for x in vals if len(x) >= _MIN_SECRET), key=len, reverse=True)
+
+
+def _scrub(text: str, secrets: list[str], tail: bool = False) -> str:
+    """``text`` with every credential shown as <redacted>: the flow's header credential values (with
+    ``tail``, also a value cut off at the end of the text: evidence is clipped to a length), JWTs (the header segment stays: it names
+    the algorithm) and the token formats passive.SECRETS recognises (a short prefix stays: it names
+    the kind of key)."""
+    if not text:
+        return text
+    text = _JWT_ANY.sub(lambda m: m.group(1) + ".<redacted>", text)
+    text = passive.SECRETS.sub(lambda m: m.group(0) if m.group(0).startswith("-----BEGIN")
+                               else m.group(0)[:8] + "<redacted>", text)
+    for s in secrets:
+        text = text.replace(s, "<redacted>")
+        for k in range(len(s) - 1, _MIN_SECRET - 1, -1) if tail else ():
+            if text.endswith(s[:k]):
+                text = text[:-k] + "<redacted>"
+                break
+    return text
+
+
+def _evidence(issue: dict, flow: Optional[dict], redact: bool) -> str:
+    ev = issue.get("evidence") or ""
+    if not redact:
+        return ev
+    if issue.get("type", "").startswith("cookie-"):
+        ev = _mask("set-cookie", ev)       # the evidence is the Set-Cookie line: mask even a short value
+    return _scrub(ev, _secret_values(flow), tail=True)
+
+
 def curl_command(flow: dict, redact: bool = True) -> str:
     """One curl line that sends the same request (headers as sent, body verbatim)."""
     # the method is quoted too: it is stored as sent, and a page / agent can send any token as a method
@@ -259,7 +316,7 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
                "", _fence(curl_command(flow, redact), "bash"), ""]
         step += 1
     if issue.get("evidence"):
-        md += [f"{step}. {L('Yanıtta şunu görün', 'Observe in the response')}:", "", _fence(issue["evidence"]), ""]
+        md += [f"{step}. {L('Yanıtta şunu görün', 'Observe in the response')}:", "", _fence(_evidence(issue, flow, redact)), ""]
         step += 1
     md += [f"{step}. {L('_[Tarayıcıda etkiyi gösteren adımı ve ekran görüntüsünü ekleyin.]_', '_[Add the step that shows the impact in a browser, with a screenshot.]_')}", ""]
     if flow:
@@ -271,8 +328,14 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
     md += [f"## {L('Etki', 'Impact')}", "", impact, ""]
     if issue.get("remediation"):
         md += [f"## {L('Çözüm önerisi', 'Remediation')}", "", issue["remediation"], ""]
+    text = "\n".join(md).rstrip() + "\n"
     if redact:
-        md += [f"_{L('Kimlik bilgileri <redacted> olarak gizlendi.', 'Credentials are shown as <redacted>.')}_", ""]
+        # evidence, detail, URL, bodies: a credential the header masking above did not reach (a cookie value
+        # echoed in a body, a JWT in the query, a token in a finding's evidence) is masked here
+        secrets = _secret_values(flow)
+        text = _scrub(text, secrets)
+        title = _scrub(title, secrets)
+        text += f"\n_{L('Kimlik bilgileri <redacted> olarak gizlendi.', 'Credentials are shown as <redacted>.')}_\n"
     return {"issue_id": issue_id, "title": title, "asset": issue["host"], "weakness": weakness,
             "severity": H1_SEVERITY.get(issue["severity"], "none"), "impact": impact,
-            "markdown": "\n".join(md).rstrip() + "\n"}
+            "markdown": text}

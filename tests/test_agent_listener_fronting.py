@@ -330,3 +330,59 @@ def test_agent_does_not_read_a_row_whose_url_names_an_out_of_scope_host(agent_ap
         assert agent_api.human.get(f"/api/flows/{mixed}").status_code == 200
     finally:
         config.save(before)
+
+
+# -- absolute-form request line inside a CONNECT tunnel ----------------------------------------------------
+# In a tunnel mitmproxy dials the CONNECT target and forwards the request line as it came; a server picks the
+# site from an absolute-form target (RFC 9112 3.2.2), so its authority is a name the request addresses too.
+def _tunnel_abs(front, line_host: str, tls: bool) -> bytes:
+    origin = front["tls" if tls else "plain"]
+    s = socket.create_connection(("127.0.0.1", front["agent"]), timeout=5)
+    target = f"inscope.example:{origin.port}"
+    s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    head = b""
+    while b"\r\n\r\n" not in head:
+        d = s.recv(4096)
+        if not d:
+            break
+        head += d
+    assert head.startswith(b"HTTP/1.1 200"), head
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname="inscope.example")
+    scheme = "https" if tls else "http"
+    s.sendall(f"GET {scheme}://{line_host}/x HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n".encode())
+    s.settimeout(4)
+    out = _read_all(s)
+    s.close()
+    return out
+
+
+@pytest.mark.parametrize("tls", [False, True], ids=["plain-tunnel", "tls-tunnel"])
+@pytest.mark.parametrize("line_host", [
+    pytest.param("victim.example", id="foreign"),
+    pytest.param("169.254.169.254", id="metadata"),
+    pytest.param("127.0.0.1:8000", id="own-ui"),
+    pytest.param("admin.vhost.example", id="excluded"),
+    pytest.param("inscope.example@victim.example", id="userinfo"),
+])
+def test_tunnel_absolute_form_request_line_is_judged(front, line_host, tls):
+    out = _tunnel_abs(front, line_host, tls)
+    assert not out.startswith(b"HTTP/1.1 200") and b"ORIGIN" not in out, out[:200]
+    assert front["plain"].requests == [] and front["tls"].requests == []
+
+
+def test_tunnel_absolute_form_message_names_the_request_line(front):
+    out = _tunnel_abs(front, "169.254.169.254", tls=False)
+    assert out.startswith(b"HTTP/1.1 403") and b"request line" in out, out[:300]
+    rows = _rows(front)
+    assert rows and all(r["source"] == "blocked" for r in rows)
+
+
+@pytest.mark.parametrize("tls", [False, True], ids=["plain-tunnel", "tls-tunnel"])
+@pytest.mark.parametrize("line_host", ["inscope.example", "a.vhost.example"])
+def test_tunnel_absolute_form_in_scope_names_pass(front, line_host, tls):
+    out = _tunnel_abs(front, line_host, tls)
+    assert out.startswith(b"HTTP/1.1 200") and out.endswith(b"ORIGIN"), out[:200]

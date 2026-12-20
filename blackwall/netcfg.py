@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import re
 from typing import Optional
+from urllib.parse import quote
 
 _UPSTREAM = re.compile(r"^(https?)://([A-Za-z0-9.\-\[\]:]+):(\d{1,5})/?$")
 _REVERSE = re.compile(r"^(https?)://([A-Za-z0-9.\-]+(?::\d{1,5})?)@(\d{1,5})$")
@@ -145,8 +146,11 @@ def apply_env(settings: dict) -> None:
     up = settings.get("upstream") or ""
     if up:
         if settings.get("upstream_auth"):
+            # percent-encoded: a '/', '#', '@' or '%' in the password must not break the URL, and httpx
+            # decodes it back, so the tools send the same Proxy-Authorization as the engine (raw value)
             scheme, rest = up.split("://", 1)
-            up = f"{scheme}://{settings['upstream_auth']}@{rest}"
+            user, _, password = settings["upstream_auth"].partition(":")
+            up = f"{scheme}://{quote(user, safe='')}:{quote(password, safe='')}@{rest}"
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             os.environ[k] = up
         # Everything the tools send goes upstream, localhost targets included (as in Burp).

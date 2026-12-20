@@ -915,3 +915,105 @@ def test_own_record_needs_the_same_query(api):
     assert own is not None
     _stored, own = webapp._authz_history(0, active.Base("GET", f"https://{host}/me", [("Cookie", "sid=A1")], b""), low)
     assert own is not None and '"B"' in own.text
+
+
+# -- authz-1: a session carried by a configured header (low_header_names, e.g. X-Api-Key) ------------------
+class _ApiKeyApp(BaseHTTPRequestHandler):
+    """Authenticates by X-Api-Key only, with no role check: the low key also gets the admin data."""
+    protocol_version = "HTTP/1.1"
+    keys = {"ADMINKEY": "admin", "LOWKEY": "low"}
+    seen: list = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        key = self.headers.get("X-Api-Key", "")
+        type(self).seen.append((self.path, key))
+        who = self.keys.get(key)
+        b = (json.dumps({"users": [{"id": 1001, "mail": "root@corp.test", "role": "admin"}] * 5}) if who
+             else '{"err":"no key"}').encode()
+        self.send_response(200 if who else 401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+
+@pytest.fixture
+def apikey_server():
+    _ApiKeyApp.seen = []
+    s = ThreadingHTTPServer(("127.0.0.1", 0), _ApiKeyApp)
+    threading.Thread(target=s.serve_forever, daemon=True).start()
+    yield s.server_address[1]
+    s.shutdown()
+
+
+def _apikey_flow(port, key, status=200, resp_body=None):
+    conn = db.connect()
+    try:
+        return db.insert_flow(conn, source="proxy", method="GET", scheme="http", host="127.0.0.1", port=port,
+                              path="/api/admin/users", url=f"http://127.0.0.1:{port}/api/admin/users",
+                              http_version="HTTP/1.1", req_headers=[("Host", f"127.0.0.1:{port}"), ("X-Api-Key", key)],
+                              req_body=None, status_code=status, resp_body=resp_body)
+    finally:
+        conn.close()
+
+
+def test_api_key_session_is_tested_not_skipped(api, scan_scope, apikey_server):
+    """The documented low_header_names example: an API keyed by X-Api-Key only. The original is tested (not
+    'carries no Cookie/Authorization'), the low replay carries the low key, the unauthenticated one no key."""
+    admin, low = _apikey_flow(apikey_server, "ADMINKEY"), _apikey_flow(apikey_server, "LOWKEY")
+    r = api.post("/api/authz", json={"flow_ids": [admin], "low_from_flow_id": low,
+                                     "low_header_names": ["cookie", "x-api-key"]})
+    assert r.status_code == 200, r.text
+    job = _wait(api, r.json()["job_id"])
+    row = job["rows"][0]
+    assert not row.get("skipped"), row
+    assert row["low"]["verdict"] == "bypassed"
+    keys = [k for _p, k in _ApiKeyApp.seen]
+    assert keys.count("ADMINKEY") == 1 and "LOWKEY" in keys and "" in keys   # original, low, unauth
+    assert job["found"]
+
+
+def test_test_request_session_check_uses_configured_names():
+    sent = []
+
+    async def send(url, headers, body):
+        sent.append(headers)
+        return active.Resp(200, '{"secret":"admin"}', [], 0.0)
+
+    job = {"enforce_regex": None, "low_headers": [("X-Api-Key", "low")], "low_strip": ["x-api-key"],
+           "priv_strip": ["x-api-key"], "replace": [], "unauth": True}
+    import asyncio
+    base = active.Base("GET", "http://127.0.0.1:9/admin", [("X-Api-Key", "admin")], b"")
+    row = asyncio.run(authz.test_request(job, base, send, lambda *a, **k: None))
+    assert not row.get("skipped") and len(sent) == 3
+    assert all(("X-Api-Key", "admin") not in h for h in sent[1:])    # the privileged key never leaks into a replay
+    # a request with no session header at all is still skipped
+    sent.clear()
+    base = active.Base("GET", "http://127.0.0.1:9/admin", [("Accept", "*/*")], b"")
+    assert asyncio.run(authz.test_request(job, base, send, lambda *a, **k: None)).get("skipped") and not sent
+
+
+def test_same_session_with_configured_header_names():
+    ss = authz.same_session
+    low = [("X-Api-Key", "LOWKEY")]
+    assert ss(low, [("X-Api-Key", "LOWKEY")], ["x-api-key"])
+    assert not ss(low, [("X-Api-Key", "ADMINKEY")], ["x-api-key"])
+    assert not ss(low, [("X-Api-Key", "LOWKEY")])          # without the name it is no session (old behaviour)
+    # cookie session plus a configured header: both must match
+    low = [("Cookie", "a=1; b=2"), ("X-Api-Key", "K")]
+    assert ss(low, [("Cookie", "a=1; b=2"), ("X-Api-Key", "K")], ["x-api-key"])
+    assert not ss(low, [("Cookie", "a=1; b=2"), ("X-Api-Key", "Z")], ["x-api-key"])
+
+
+def test_authz_history_finds_own_record_by_api_key(api, apikey_server):
+    from blackwall.web import app as webapp
+    _apikey_flow(apikey_server, "LOWKEY", resp_body=b'{"own":"low"}')
+    admin = _apikey_flow(apikey_server, "ADMINKEY", resp_body=b'{"own":"admin"}')
+    base = active.Base("GET", f"http://127.0.0.1:{apikey_server}/api/admin/users", [("X-Api-Key", "ADMINKEY")], b"")
+    _stored, own = webapp._authz_history(admin, base, [("X-Api-Key", "LOWKEY")], ["cookie", "x-api-key"])
+    assert own is not None and '"low"' in own.text
+    _stored, own = webapp._authz_history(admin, base, [("X-Api-Key", "LOWKEY")])
+    assert own is None

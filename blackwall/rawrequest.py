@@ -91,37 +91,115 @@ def build_wire(text: str, update_content_length: bool = True) -> bytes:
     return head_b + body_b
 
 
-def _response_complete(data: bytes, head_request: bool) -> bool:
-    end = data.find(b"\r\n\r\n")
-    if end == -1:
+def _interim(status: Optional[int]) -> bool:
+    """An interim response (100 Continue, 103 Early Hints, ...): the final response follows on the same
+    connection. 101 Switching Protocols is final (the connection is no longer HTTP)."""
+    return status is not None and 100 <= status < 200 and status != 101
+
+
+class _Framing:
+    """Incremental HTTP/1.1 response framing over a growing buffer: interim 1xx responses are skipped, the final
+    one is complete by its Content-Length / chunked framing (or never: read until close). Each byte is looked at
+    a bounded number of times, so a large body is linear, not quadratic."""
+
+    def __init__(self, head_request: bool) -> None:
+        self.head_request = head_request
+        self.start = 0          # where the current (not yet framed) response begins
+        self.hscan = 0          # where to resume looking for the end of its head
+        self.mode: Optional[str] = None   # None (head not complete), "done", "length", "chunked", "close"
+        self.need = 0           # "length": the buffer size at which the body is complete
+        self.cpos = 0           # "chunked": start of the next chunk-size (or trailer) line
+        self.trailers = False
+        self.interim: list[int] = []
+
+    def complete(self, buf) -> bool:
+        while self.mode is None:
+            end = buf.find(b"\r\n\r\n", self.hscan)
+            if end == -1:
+                self.hscan = max(self.start, len(buf) - 3)
+                return False
+            head = bytes(buf[self.start:end])
+            status = raw._parse_status(head)
+            if _interim(status):
+                self.interim.append(status)
+                self.start = self.hscan = end + 4
+                continue
+            hdrs = raw._header_dict(head)
+            body_start = end + 4
+            if self.head_request or (status is not None and (100 <= status < 200 or status in (204, 304))):
+                self.mode = "done"
+            elif "chunked" in hdrs.get("transfer-encoding", "").lower():
+                self.mode, self.cpos = "chunked", body_start
+            elif "content-length" in hdrs:
+                try:
+                    self.mode, self.need = "length", body_start + int(hdrs["content-length"])
+                except ValueError:
+                    self.mode = "close"
+            else:
+                self.mode = "close"   # read until the server closes
+        if self.mode == "done":
+            return True
+        if self.mode == "length":
+            return len(buf) >= self.need
+        if self.mode == "chunked":
+            return self._chunked(buf)
         return False
-    status = raw._parse_status(data)
-    hdrs = raw._header_dict(data[:end])
-    start = end + 4
-    if head_request or (status is not None and (100 <= status < 200 or status in (204, 304))):
-        return True
-    if "chunked" in hdrs.get("transfer-encoding", "").lower():
-        return raw._chunked_end(data, start) is not None
-    if "content-length" in hdrs:
-        try:
-            return len(data) - start >= int(hdrs["content-length"])
-        except ValueError:
-            return False
-    return False   # read until the server closes
+
+    def _chunked(self, buf) -> bool:
+        n = len(buf)
+        while self.cpos < n:
+            le = buf.find(b"\r\n", self.cpos)
+            if le == -1:
+                return False
+            if self.trailers:
+                if le == self.cpos:       # blank line: end of the chunked body
+                    self.mode = "done"
+                    return True
+                self.cpos = le + 2
+                continue
+            try:
+                size = int(bytes(buf[self.cpos:le]).split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                self.mode = "close"       # not chunked framing after all: read until the server closes
+                return False
+            if size == 0:
+                self.trailers = True
+                self.cpos = le + 2
+                continue
+            nxt = le + 2 + size + 2       # chunk data + the following CRLF
+            if nxt > n:
+                return False
+            self.cpos = nxt
+        return False
 
 
-def read_response(sock: socket.socket, timeout: float, head_request: bool = False) -> bytes:
-    """Read one HTTP/1.1 response: stops as soon as it is complete by its own
-    framing (Content-Length / chunked), else when the server closes or the timeout ends."""
-    data = b""
+def _response_complete(data: bytes, head_request: bool) -> bool:
+    return _Framing(head_request).complete(data)
+
+
+def read_response(sock: socket.socket, timeout: float, head_request: bool = False,
+                  notes: Optional[list] = None) -> bytes:
+    """Read one HTTP/1.1 response: stops as soon as the final response is complete by its own framing
+    (Content-Length / chunked; interim 1xx responses before it are read past), else when the server closes or
+    the timeout ends. At most ``httpsend.MAX_WIRE_BODY`` bytes are kept (as on the httpx path); what was cut or
+    skipped is told in ``notes``."""
+    data = bytearray()
+    framing = _Framing(head_request)
+    cap = httpsend.MAX_WIRE_BODY
     deadline = time.monotonic() + timeout
-    while not _response_complete(data, head_request):
+    while not framing.complete(data):
+        if len(data) > cap:
+            del data[cap:]
+            if notes is not None:
+                notes.append(f"response truncated: more than {cap} bytes on the wire; connection dropped, "
+                             f"showing what arrived")
+            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         sock.settimeout(remaining)
         try:
-            chunk = sock.recv(65536)
+            chunk = sock.recv(262144)
         except (socket.timeout, TimeoutError):
             break
         except ssl.SSLWantReadError:
@@ -129,11 +207,14 @@ def read_response(sock: socket.socket, timeout: float, head_request: bool = Fals
         if not chunk:
             break
         data += chunk
-    return data
+    if framing.interim and notes is not None:
+        notes.append("interim response(s) before the final one: " + ", ".join(map(str, framing.interim))
+                     + " (read past; the final response is shown)")
+    return bytes(data)
 
 
 def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 30.0,
-         sni: Optional[str] = None, head_request: bool = False) -> bytes:
+         sni: Optional[str] = None, head_request: bool = False, notes: Optional[list] = None) -> bytes:
     """Open a connection, write ``wire``, return the response bytes. An agent's request must pass ``hostguard``
     (Host headers, absolute-form request line) first: refused, nothing is dialled (``HostRefused``, an OSError)."""
     from blackwall import hostguard
@@ -142,7 +223,7 @@ def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 3
     try:
         sock.settimeout(timeout)
         sock.sendall(wire)
-        return read_response(sock, timeout, head_request)
+        return read_response(sock, timeout, head_request, notes)
     finally:
         try:
             sock.close()
@@ -151,7 +232,13 @@ def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 3
 
 
 def parse_response(data: bytes) -> tuple[Optional[str], Optional[int], Optional[str], list, bytes]:
-    """(version, status, reason, [(name, value)], body) — body as received."""
+    """(version, status, reason, [(name, value)], body) of the final response — body as received; interim 1xx
+    responses before it (100 Continue, 103 Early Hints) are skipped."""
+    while True:
+        end = data.find(b"\r\n\r\n")
+        if end == -1 or end + 4 >= len(data) or not _interim(raw._parse_status(data[:end])):
+            break   # (an interim response with nothing after it - the final one never came - is shown as is)
+        data = data[end + 4:]
     end = data.find(b"\r\n\r\n")
     head, body = (data[:end], data[end + 4:]) if end != -1 else (data, b"")
     lines = head.decode("latin-1").split("\r\n")

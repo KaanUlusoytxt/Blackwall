@@ -551,6 +551,72 @@ def test_agent_sitemap_without_scope_shows_nothing(lab):
     assert lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"] == []
 
 
+def test_agent_sitemap_hides_a_flow_whose_host_header_is_out_of_scope(lab):
+    """arayuz-1: a flow sent to the in-scope address with ``Host: mail.corp`` (Repeater, vhost test) is hidden
+    from get_flow / get_history; its path, parameter names and the links in its answer are hidden from the site
+    map too. A plain in-scope flow on the same host stays. Human: unchanged."""
+    def requests() -> int:      # relative: earlier test files may leave flows to 127.0.0.1 in the shared database
+        return {h["host"]: h for h in lab.api.get("/api/sitemap").json()["hosts"]}.get("127.0.0.1", {}).get("requests", 0)
+    before = requests()
+    _flow("127.0.0.1", "/home?q=1", b'<a href="/from-in-scope">x</a>')
+    conn = db.connect()
+    fid = db.insert_flow(conn, source="repeater", method="GET", scheme="http", host="127.0.0.1", port=80,
+                         path="/owa/inbox?session_hint=1", url="http://mail.corp/owa/inbox?session_hint=1",
+                         http_version="HTTP/1.1", req_headers=[("Host", "mail.corp")], req_body=None, status_code=200,
+                         reason="OK", resp_headers=[["Content-Type", "text/html"]],
+                         resp_body=b'<a href="http://127.0.0.1/reset/SECRET-RESET-TOKEN-123">reset</a>')
+    conn.close()
+    assert lab.api.get(f"/api/flows/{fid}").status_code == 404
+    sm = lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
+    paths = {n["path"] for n in sm["nodes"]}
+    assert "/home" in paths and "/from-in-scope" in paths
+    text = json.dumps(sm)
+    assert "owa" not in text and "session_hint" not in text and "SECRET" not in text, text
+    assert requests() == before + 1
+    human = lab.human.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
+    assert {"/owa/inbox", "/reset/SECRET-RESET-TOKEN-123"} <= {n["path"] for n in human["nodes"]}
+
+
+def test_sitemap_nodes_are_per_origin():
+    """mcp-1: the same path on http:18740, https:18741 is two nodes, each with its own count / last_id; a link
+    to another port keeps that port."""
+    conn = db.connect()
+    try:
+        def add(scheme, port, path, body=None):
+            return db.insert_flow(conn, source="proxy", method="GET", scheme=scheme, host="127.0.0.9", port=port,
+                                  path=path, url=f"{scheme}://127.0.0.9:{port}{path}", http_version="HTTP/1.1",
+                                  req_headers=[], req_body=None, status_code=200, reason="OK",
+                                  resp_headers=[["Content-Type", "text/html"]], resp_body=body)
+        add("http", 18740, "/a", b'<a href="http://127.0.0.9:18742/only-on-18742">x</a><a href="https://127.0.0.9/a">y</a>')
+        second = add("http", 18740, "/a")
+        last = add("https", 18741, "/a")
+        nodes = target.sitemap(conn, "127.0.0.9")["nodes"]
+    finally:
+        conn.close()
+    by = {(n["scheme"], n["port"], n["path"]): n for n in nodes}
+    assert by[("http", 18740, "/a")]["count"] == 2 and by[("http", 18740, "/a")]["last_id"] == second
+    assert by[("https", 18741, "/a")]["count"] == 1 and by[("https", 18741, "/a")]["last_id"] == last
+    assert not by[("http", 18742, "/only-on-18742")]["requested"]
+    assert not by[("https", 443, "/a")]["requested"]          # a link to another origin of a requested path
+    assert len(nodes) == 4
+
+
+def test_mcp_sitemap_rows_carry_scheme_and_port(monkeypatch):
+    from blackwall import mcp_server as m
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"hosts": [], "host": "app.test", "nodes": [
+            {"path": "/a", "scheme": "http", "port": 8080, "requested": True, "methods": ["GET"], "statuses": [200],
+             "params": [], "count": 1, "last_id": 1},
+            {"path": "/a", "scheme": "https", "port": 443, "requested": False, "methods": [], "statuses": [],
+             "params": [], "count": 0, "last_id": None, "kind": "link"}]})
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    rows = m.get_sitemap("app.test")["nodes"]
+    assert [(r["scheme"], r["port"], r["requested"]) for r in rows] == [("http", 8080, True), ("https", 443, False)]
+
+
 # -- audit ---------------------------------------------------------------------------------------
 def test_audit_names_the_new_tools(lab):
     _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=2).json()["job_id"])

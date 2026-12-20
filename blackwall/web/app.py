@@ -54,6 +54,12 @@ async def _invalid_url(request: Request, exc: httpx.InvalidURL):
     return JSONResponse(status_code=400, content={"detail": f"invalid URL: {exc}"})
 
 
+@app.exception_handler(OverflowError)
+async def _int_out_of_range(request: Request, exc: OverflowError):
+    # an id past SQLite's 64-bit INTEGER (/api/flows/99999999999999999999999): a bad request, not a crash
+    return JSONResponse(status_code=422, content={"detail": f"integer out of range: {exc}"})
+
+
 def _in_scope(host: str) -> bool:
     """Scope decision for an engine send. A human call follows the scope settings (scope off = everything);
     an AGENT call is strict: no defined scope means nothing is in scope (fail closed)."""
@@ -583,6 +589,7 @@ def api_flows(
     params_only: bool = False,
     highlighted_only: bool = False,
     host: Optional[str] = None,
+    port: Optional[int] = Query(None, ge=1, le=65535),
     path_prefix: Optional[str] = None,
     after_id: Optional[int] = Query(None, ge=0),
     exclude: list[str] = Query(default=[]),
@@ -606,7 +613,7 @@ def api_flows(
             status=_csv(status), sources=_csv(sources), exclude_sources=_csv(exclude_sources),
             hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
-            host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
+            host=host, port=port, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
             mask_url=agentpolicy.mask_url if agent else None,
             mask_headers=agentpolicy.search_headers if agent else None,
@@ -833,7 +840,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     data = b""
     try:
         data = rawrequest.send(host, port, scheme == "https", wire, timeout=reqdata.timeout,
-                               head_request=method.upper() == "HEAD")
+                               head_request=method.upper() == "HEAD", notes=notes)
         if not data:
             error = "no response (connection closed or timed out)"
     except OSError as exc:
@@ -1457,14 +1464,19 @@ def api_sitemap(host: Optional[str] = None):
             return target.sitemap(conn, host)
         # an agent sees only hosts in its strict scope: an out-of-scope host is answered exactly like a host
         # that has no data (its name and paths appear in no field)
-        # a discovered link counts only when it was found in a response the agent may read itself
+        # a flow adds a node only when the agent may read it itself (get_flow / get_history: the host it was sent to
+        # AND the name it addressed, Host header / :authority); a discovered link counts only when it was found in
+        # such a flow's response
         readable: dict = {}
 
-        def source_ok(src: Optional[str]) -> bool:
-            if src not in readable:
-                readable[src] = bool(src) and _agent_may_read(src)
-            return readable[src]
-        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, source_ok=source_ok)
+        def flow_ok(f: Optional[dict]) -> bool:
+            # cached per sent-to host and the URL's text up to its path: the authority (where the URL's host is read)
+            # ends at the first "/", so the same text names the same host
+            key = (f["host"], "/".join(str(f.get("url") or "").split("/", 3)[:3])) if f else None
+            if key not in readable:
+                readable[key] = bool(f and f.get("host")) and _agent_may_read_flow(f)
+            return readable[key]
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, flow_ok=flow_ok)
     finally:
         conn.close()
     return _agent_sitemap(out, host)
@@ -2462,15 +2474,16 @@ def _resp_of_row(r) -> Optional[active.Resp]:
     return active.Resp(r["status_code"], (raw or b"").decode("utf-8", "replace")[:400_000], hdrs, 0.0)
 
 
-def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
+def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], names=None):
     """(stored, own) for one authz request: ``stored`` is the response History recorded for the original
     flow; ``own`` the response to the low-privileged session's own request for the same method + path + query
-    (a recorded flow whose Cookie/Authorization are the low session's), if any. The query must be equal: with an
+    (a recorded flow whose Cookie/Authorization and ``names`` session headers are the low session's), if any. The query must be equal: with an
     id in it (``/account?id=1`` against the low user's ``/account?id=2``) the two are different objects."""
     conn = db.connect()
     try:
         stored = _resp_of_row(db.get_flow_raw(conn, fid))
-        creds = {k.lower(): v for k, v in low if k.lower() in authz.AUTH_HEADERS}
+        session_names = {*authz.AUTH_HEADERS, *(n.lower() for n in names or ())}
+        creds = {k.lower(): v for k, v in low if k.lower() in session_names}
         if not creds:
             return stored, None
         sp = urlsplit(base.url)
@@ -2482,7 +2495,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]]):
             rp = urlsplit(r["url"])
             if (rp.path, rp.query) != (sp.path, sp.query):
                 continue
-            if authz.same_session(low, json.loads(r["req_headers"] or "[]")):
+            if authz.same_session(low, json.loads(r["req_headers"] or "[]"), names):
                 return stored, _resp_of_row(r)
         return stored, None
     finally:
@@ -2619,7 +2632,7 @@ async def api_authz(body: AuthzIn):
 
                 def report(itype, b, evidence, r, confidence="firm", _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
-                stored, own = _authz_history(fid, base, low)
+                stored, own = _authz_history(fid, base, low, body.low_header_names)
                 # a replay addresses a name outside the scope only when this agent sent the original with
                 # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
                 tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
@@ -2758,11 +2771,14 @@ async def api_project_upload(request: Request, name: str):
         raise HTTPException(400, str(exc))
 
 
+_MAX_ROWID = 2 ** 63 - 1    # SQLite INTEGER: a larger id names no row
+
+
 def _export_rows(flow_ids: Optional[str], filters: dict):
     conn = db.connect()
     try:
         if flow_ids:
-            ids = [int(x) for x in flow_ids.split(",") if x.strip().isdigit()][:20000]
+            ids = [i for i in (int(x) for x in flow_ids.split(",") if x.strip().isdigit()) if i <= _MAX_ROWID][:20000]
             rows = [r for r in (db.get_flow_raw(conn, i) for i in ids) if r is not None]
         else:
             summary = db.list_flows(conn, limit=20000, **filters)

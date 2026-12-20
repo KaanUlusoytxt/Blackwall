@@ -186,6 +186,9 @@ def _project_config(meta: dict, live: dict) -> dict:
 
 
 def new_project(keep_config: bool = True) -> None:
+    """Clear every project row. ``keep_config=False`` also resets the project's settings to the defaults; this
+    machine's settings (``MACHINE_KEYS``: agent policy, rate limit, network / upstream proxy, agent cage, plugins)
+    stay as they are live, as when a project is opened."""
     conn = db.connect()
     try:
         _ensure_tables(conn)
@@ -195,7 +198,8 @@ def new_project(keep_config: bool = True) -> None:
     finally:
         conn.close()
     if not keep_config:
-        config.save({})
+        live = config.load()
+        config.save({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})
 
 
 def import_file(name: str, data: bytes) -> dict:
@@ -221,15 +225,24 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts or 0, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+# HAR content field (custom, "_"-prefixed as HAR 1.2 allows) naming the Content-Encoding the text still has: a body
+# Blackwall could not decode (over MAX_DECODED_BODY decoded, an unknown or broken encoding) is exported as stored
+_STILL_ENCODED = "_blackwallEncoded"
+
+
 def _har_content(body: Optional[bytes], headers: list) -> dict:
     ctype = next((v for k, v in headers if str(k).lower() == "content-type"), "")
-    decoded, _ = db.decode_content(body, headers)
+    decoded, removed, _too_large = db.decode_body(body, headers)
     if not decoded:
         return {"size": 0, "mimeType": ctype, "text": ""}
+    enc = next((str(v).strip() for k, v in headers if str(k).lower() == "content-encoding"), "")
+    kept = {} if removed or not enc or enc.lower() == "identity" else {
+        _STILL_ENCODED: enc, "comment": f"not decoded: the text holds the {enc}-encoded bytes as received"}
     try:
-        return {"size": len(decoded), "mimeType": ctype, "text": decoded.decode("utf-8")}
+        return {"size": len(decoded), "mimeType": ctype, "text": decoded.decode("utf-8"), **kept}
     except UnicodeDecodeError:
-        return {"size": len(decoded), "mimeType": ctype, "text": base64.b64encode(decoded).decode(), "encoding": "base64"}
+        return {"size": len(decoded), "mimeType": ctype, "text": base64.b64encode(decoded).decode(), "encoding": "base64",
+                **kept}
 
 
 def to_har(rows: list) -> dict:
@@ -265,6 +278,18 @@ def _version() -> str:
     return __version__
 
 
+def _har_status(v) -> Optional[int]:
+    """A HAR response status as an int (100-999), else None: a text or out-of-range value stored as is breaks every
+    reader that takes it as a number (coverage, the History filter)."""
+    if isinstance(v, bool):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return n if 100 <= n <= 999 else None
+
+
 def import_har(conn, har: dict) -> int:
     entries = (har or {}).get("log", {}).get("entries", [])
     n = 0
@@ -282,8 +307,11 @@ def import_har(conn, har: dict) -> int:
         rbody = None
         if content.get("text"):
             rbody = base64.b64decode(content["text"]) if content.get("encoding") == "base64" else content["text"].encode("utf-8")
-        # The stored body is already decoded: drop Content-Encoding so it is not decoded twice.
-        rsh = [(h["name"], h["value"]) for h in resp.get("headers") or [] if h.get("name", "").lower() != "content-encoding"]
+        # A HAR body is decoded: drop Content-Encoding so it is not decoded twice. Not when the text says it still
+        # holds the encoded bytes (Blackwall's own export of a body it could not decode): the header then stays
+        still_encoded = bool(content.get(_STILL_ENCODED))
+        rsh = [(str(h.get("name", "")), str(h.get("value", ""))) for h in resp.get("headers") or []
+               if isinstance(h, dict) and (still_encoded or str(h.get("name", "")).lower() != "content-encoding")]
         try:
             ts = datetime.fromisoformat(str(e.get("startedDateTime", "")).replace("Z", "+00:00")).timestamp()
         except ValueError:
@@ -293,8 +321,9 @@ def import_har(conn, har: dict) -> int:
             path += "?" + sp.query
         db.insert_flow(conn, source="import", method=req.get("method") or "GET", scheme=sp.scheme or "http",
                        host=sp.hostname, port=sp.port or (443 if sp.scheme == "https" else 80), path=path, url=url,
-                       http_version=req.get("httpVersion"), req_headers=[(h["name"], h["value"]) for h in req.get("headers") or []],
-                       req_body=body, status_code=resp.get("status") or None, reason=resp.get("statusText"),
+                       http_version=req.get("httpVersion"), req_headers=[(str(h.get("name", "")), str(h.get("value", ""))) for h in req.get("headers") or []
+                                    if isinstance(h, dict)],
+                       req_body=body, status_code=_har_status(resp.get("status")), reason=resp.get("statusText"),
                        resp_headers=rsh, resp_body=rbody, duration_ms=e.get("time"), created_at=ts)
         n += 1
     return n
