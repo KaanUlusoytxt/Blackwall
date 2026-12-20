@@ -961,6 +961,7 @@ def send_request(
     session_from_flow_id: Optional[int] = None,
     response_headers: Union[str, list[str]] = "all",
     reveal_set_cookie: bool = False,
+    allow_foreign_host: bool = False,
 ) -> dict:
     """Send a single HTTP request (Blackwall Repeater) and return the response.
 
@@ -1028,6 +1029,17 @@ def send_request(
             Use it ONLY when you must test the value itself (jwt_decode a token, tamper with the
             cookie); to reuse the session, session_from_flow_id / use_jar send the real values
             without it.
+        allow_foreign_host: for a Host header injection test only. The names a request ADDRESSES (each
+            Host header, an absolute-form request line) are judged like the URL's host, because a shared
+            front end (CDN, virtual hosts) picks the site by them: a Host naming an excluded host,
+            localhost / a loopback or internal IP, or Blackwall itself is always refused (no parameter
+            opens it); another host IN scope goes (virtual-host test; the result's virtual_host names it);
+            a host OUTSIDE the scope (also a repeated, empty or malformed Host such as "a, b" or "a@b") is
+            refused unless allow_foreign_host=True. Then it is sent, written to the agent audit log and
+            named in the result's foreign_host (+ host_note). On a shared front end the request may reach
+            ANOTHER site: use it only to test the target's own handling of the Host header (reflection,
+            password-reset poisoning, routing), never to reach a site outside the scope. The human's
+            agent policy can set approval.foreign_host to "ask" or "deny".
     """
     keep_headers = _response_header_filter(response_headers)
     if body is not None and body_base64 is not None:
@@ -1076,6 +1088,8 @@ def send_request(
                 # checked against the allow-list before it is requested.
                 "follow_redirects": False,
             }
+            if allow_foreign_host:
+                payload["allow_foreign_host"] = True
             r = c.post("/api/repeater/send", json=payload)
             _raise_for(r)
             f = r.json()
@@ -1124,6 +1138,9 @@ def send_request(
         masked = sorted(set(masked) | set(names))
     if masked:
         extra["masked_fields"] = masked
+    for k in ("foreign_host", "virtual_host", "host_note"):     # the names the request addressed (engine: hostguard)
+        if f.get(k):
+            extra[k] = f[k]
     return {
         "flow_id": f.get("id"),
         "redirects": shown_redirects,
@@ -1199,6 +1216,7 @@ def run_intruder(
     verify_tls: bool = False,
     max_wait: float = 60.0,
     use_jar: bool = False,
+    allow_foreign_host: bool = False,
 ) -> dict:
     """Replay a raw request with payloads (Blackwall Intruder) and return the result table.
 
@@ -1236,6 +1254,12 @@ def run_intruder(
             (no more requests go out) and the rows received so far are returned with a note.
         use_jar: default False = requests carry only the cookies in request_text (the shared
             cookie jar adds nothing). True = Intruder's jar behaviour (missing cookies added).
+        allow_foreign_host: Host header injection test only (see send_request): each request's Host
+            header / absolute-form request line is judged on its own (a payload may sit in the Host
+            header). Excluded / loopback / internal / Blackwall's own names always fail that row; a name
+            outside the scope fails it unless allow_foreign_host=True (then the row says foreign_host and
+            the agent audit log records it; a shared front end may answer for another site); another
+            in-scope name goes (virtual_host). A fixed Host that is refused stops the call up front.
     """
     import time as _time
 
@@ -1268,6 +1292,8 @@ def run_intruder(
         "grep": grep or [],
         "use_jar": bool(use_jar),
     }
+    if allow_foreign_host:
+        payload["allow_foreign_host"] = True
     if specs is not None:
         payload["payload_specs"] = specs
     with _client() as c:
@@ -1314,6 +1340,9 @@ def run_intruder(
             item["flow_id"] = row["flow_id"]
         if row.get("regex_timeout"):               # an extract regex hit the time limit (not "no match")
             item["regex_timeout"] = True
+        for k in ("foreign_host", "virtual_host"):  # the names this request addressed (hostguard)
+            if row.get(k):
+                item[k] = row[k]
         results.append(item)
 
     note = None
@@ -1630,6 +1659,11 @@ def run_authz(
             verdict and reason only; bypassed / unknown / error replays always carry their snippet).
         replay_writes: in a host-wide run (host, no flow_ids), also replay state-changing requests
             (default False: they are skipped). flow_ids given explicitly are always replayed.
+
+    Host header: every replay's Host (the recorded one, or one you add in low_headers) is judged like
+    send_request's: excluded / localhost / internal / Blackwall's own names never go; a name outside the
+    scope goes only when the recorded flow is one you sent yourself with allow_foreign_host=True (else that
+    replay fails with the reason); another in-scope name goes.
     """
     import time as _time
 
@@ -2066,7 +2100,8 @@ def verify_finding(id: int) -> dict:
     corrected ``proof``. Every verification applies today's rules: a finding proven under older ones
     (an access-mode replay_marker without ``owner_flow_id`` or without a session, a differential whose
     values do not flip a literal comparison) becomes a candidate with the reason; record it again with
-    the proof asked for.
+    the proof asked for. A proof flow whose Host header names a host outside the scope is replayed only
+    when you sent it yourself with send_request(allow_foreign_host=True) (excluded / local names never).
     """
     _check_blackwall_running()
     with _client() as c:

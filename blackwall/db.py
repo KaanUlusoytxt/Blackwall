@@ -176,6 +176,9 @@ def init_db() -> None:
         if "owner" not in cols:
             # the agent token that sent the flow (NULL: a human, the human proxy listener, an import)
             conn.execute("ALTER TABLE flows ADD COLUMN owner TEXT")
+        if "foreign_host" not in cols:
+            # names outside the scope an agent addressed with allow_foreign_host (hostguard.flow_marker), one per line
+            conn.execute("ALTER TABLE flows ADD COLUMN foreign_host TEXT")
     finally:
         conn.close()
 
@@ -222,13 +225,14 @@ def insert_flow(
 ) -> int:
     plain = _plain(resp_body, resp_headers)
     owner = owner if owner is not None else flow_owner.get()
+    foreign = _foreign_marker(host, path, method, req_headers)
     cur = conn.execute(
         """
         INSERT INTO flows (
             created_at, source, method, scheme, host, port, path, url, http_version,
             req_headers, req_body, status_code, reason, resp_headers, resp_body,
-            duration_ms, error, resp_plain, owner
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            duration_ms, error, resp_plain, owner, foreign_host
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             created_at if created_at is not None else time.time(),
@@ -250,9 +254,16 @@ def insert_flow(
             error,
             plain,
             owner,
+            foreign,
         ),
     )
     return int(cur.lastrowid)
+
+
+def _foreign_marker(host: str, path: str, method: str, req_headers) -> Optional[str]:
+    """``flows.foreign_host`` for a flow written by an agent call that may address names outside the scope."""
+    from blackwall import hostguard           # (lazy: hostguard needs config, which needs this module)
+    return hostguard.flow_marker(host, path, method, req_headers)
 
 
 def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
@@ -270,13 +281,14 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
             _dumps(r["req_headers"]), r.get("req_body"), r.get("status_code"), r.get("reason"),
             _dumps(resp_headers) if resp_headers is not None else None, r.get("resp_body"),
             r.get("duration_ms"), r.get("error"), _plain(r.get("resp_body"), resp_headers),
-            r.get("owner") if r.get("owner") is not None else ctx_owner))
+            r.get("owner") if r.get("owner") is not None else ctx_owner,
+            _foreign_marker(r["host"], r["path"], r["method"], r["req_headers"])))
     conn.execute("BEGIN")
     try:
         conn.executemany(
             "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
             " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
-            " resp_plain, owner) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
+            " resp_plain, owner, foreign_host) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -583,6 +595,7 @@ def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes
 def _row_to_detail(row: sqlite3.Row) -> dict:
     d = dict(row)
     d.pop("resp_plain", None)            # search copy only; the UI decodes resp_body itself
+    d.pop("foreign_host", None)          # bookkeeping (hostguard.replay_allow), not part of the flow
     d.pop("owner", None)                 # bookkeeping (which agent token sent the flow), not part of the flow
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []

@@ -29,7 +29,7 @@ from blackwall import cdp
 from blackwall import (active, agentbrowser, authz, browser, collaborator, compare, config, db, httpsend, intercept, matchreplace, oast,
                        paramminer, passive, payloads, raw, security, session, target, tools)
 from csv import Error as csv_Error  # noqa: E402
-from blackwall import agentpolicy, netguard, proof
+from blackwall import agentpolicy, hostguard, netguard, proof
 from blackwall.web import agent_routes
 from blackwall import coverage
 from blackwall import dommon, domscan, recon, h1report, h1scope, jscrawl, mcpclient, netcfg, plugins, pocgen, project, rawrequest, wsclient
@@ -768,6 +768,25 @@ class RepeaterRequest(BaseModel):
     # Apply the cookie jar to this request. None: follow the global setting (Session > Cookie jar).
     use_jar: Optional[bool] = None
     timeout: float = 30.0
+    # AGENT calls only (ignored for a human): the Host header / absolute-form request line may name a host outside
+    # the scope (Host header injection test; audited). Excluded, loopback, Blackwall's own and internal names stay
+    # refused whatever this says (hostguard).
+    allow_foreign_host: bool = False
+
+
+def _agent_names_or_403(names: list, connect: str) -> Optional["hostguard.Verdict"]:
+    """An agent request's addressed names (hostguard), judged before anything is sent: HTTP 403 when refused (the
+    agent policy audits it as blocked-scope). None for a human."""
+    v = hostguard.check(names, connect, audit=False)
+    if v is not None and v.refused:
+        raise HTTPException(403, v.refused)
+    return v
+
+
+def _host_info(pre: Optional["hostguard.Verdict"]) -> dict:
+    """The result fields for the names the request (as really sent) addressed: foreign_host / virtual_host."""
+    v = hostguard.last() or pre
+    return v.info() if v is not None and not v.refused else {}
 
 
 def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, int]:
@@ -805,6 +824,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     _require_scope(host)
     text = config.inject_into_raw_text(reqdata.raw)           # global (researcher) headers
     wire = rawrequest.build_wire(text, reqdata.update_content_length)
+    pre = _agent_names_or_403(hostguard.wire_names(wire), host)
+    hostguard.clear_last()
     notes = ["sent verbatim over a socket — " + "; ".join(reasons),
              "this mode does not apply session rules, cookie jar, plugins, upstream proxy or redirects"]
     started = time.time()
@@ -839,6 +860,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     detail["session_notes"] = notes
     detail["sent_raw"] = wire.decode("latin-1")
     detail["verbatim"] = True
+    detail.update(_host_info(pre))
     return detail
 
 
@@ -913,6 +935,16 @@ def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
 
 @app.post("/api/repeater/send")
 def api_repeater_send(reqdata: RepeaterRequest):
+    # an agent's allow_foreign_host for this send; else what the caller set (a proof replay: the replayed flow's names)
+    tok = hostguard.permit(True) if reqdata.allow_foreign_host and netguard.agent_ctx.get() else None
+    try:
+        return _repeater_send(reqdata)
+    finally:
+        if tok is not None:
+            hostguard.reset(tok)
+
+
+def _repeater_send(reqdata: RepeaterRequest):
     plan = _repeater_plan(reqdata)
     if plan["verbatim"]:
         return _repeater_send_verbatim(plan["reqdata"], plan["reasons"])
@@ -923,6 +955,9 @@ def api_repeater_send(reqdata: RepeaterRequest):
     except httpx.InvalidURL as exc:
         raise HTTPException(400, f"invalid URL: {exc}")
     _require_scope(parsed.host or "")
+    pre = _agent_names_or_403(hostguard.header_names(method, httpsend.raw_target(url).decode("ascii", "replace"),
+                                                     headers), parsed.host or "")
+    hostguard.clear_last()
 
     notes: list[str] = []
     if reqdata.http2:
@@ -990,6 +1025,7 @@ def api_repeater_send(reqdata: RepeaterRequest):
         conn.close()
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
+    detail.update(_host_info(pre))
     return detail
 
 
@@ -2470,6 +2506,14 @@ def _authz_session_flow(fid: int, body: AuthzIn):
     return r, host, fh, authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
 
 
+def _replay_allow_of(fid: int) -> "hostguard.Allow":
+    conn = db.connect()
+    try:
+        return hostguard.replay_allow(db.get_flow_raw(conn, fid))
+    finally:
+        conn.close()
+
+
 def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_requests: int, agent: bool) -> dict:
     """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
     (``agentpolicy._authz_flows``), so the methods the policy judges (``unsafe_methods`` approval) are exactly the
@@ -2576,7 +2620,13 @@ async def api_authz(body: AuthzIn):
                 def report(itype, b, evidence, r, confidence="firm", _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
                 stored, own = _authz_history(fid, base, low)
-                row = await authz.test_request(job, base, send, report, stored, own, priv or None)
+                # a replay addresses a name outside the scope only when this agent sent the original with
+                # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
+                tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
+                try:
+                    row = await authz.test_request(job, base, send, report, stored, own, priv or None)
+                finally:
+                    hostguard.reset(tok)
                 row["flow_id"] = fid
                 job["rows"].append(row)
                 job["done"] += 1
@@ -3205,6 +3255,8 @@ class IntruderStart(BaseModel):
     grep: list[str] = Field(default_factory=list)   # strings to search in the response body
     use_jar: Optional[bool] = None        # cookie jar for this attack; None = global setting
     save_history: bool = True             # write every request to History (source "intruder")
+    # AGENT calls only: Host header / request line may name hosts outside the scope (hostguard; audited)
+    allow_foreign_host: bool = False
 
 
 INTRUDER_HISTORY_BATCH = 100   # flows per History write (one transaction)
@@ -3321,6 +3373,7 @@ async def _run_intruder(job_id: str) -> None:
                     return
                 started = time.perf_counter()
                 sent_raw = concrete  # if parsing fails, at least keep the raw text
+                hostguard.clear_last()
                 try:
                     # Target is resolved from the source flow (scheme+host+port), NOT the
                     # Host: line; path comes from the request line. Then the same send path as Repeater.
@@ -3373,6 +3426,9 @@ async def _run_intruder(job_id: str) -> None:
                         length=len(resp.content),
                         duration_ms=dur,
                     )
+                    hv = hostguard.last()       # this request's addressed names (a payload may sit in the Host header)
+                    if hv is not None and not hv.refused:
+                        result.update(hv.info())
                     status_line = (
                         f"{resp.http_version} {resp.status_code} {resp.reason_phrase}"
                     )
@@ -3420,6 +3476,22 @@ async def _run_intruder(job_id: str) -> None:
 
     if job["state"] != "cancelled":
         job["state"] = "done"
+
+
+def _intruder_template_names(cfg: "IntruderStart", segments, defaults) -> None:
+    """Agent: HTTP 403 before the job starts when the template's FIXED Host header / request line is refused
+    (hostguard). A part that holds a payload position is judged per request on the wire instead."""
+    head = cfg.request_text.replace("\r\n", "\n").lstrip("\n").split("\n\n", 1)[0].split("\n")
+    line_marked = "\u00a7" in head[0] if head else True
+    host_marked = any("\u00a7" in ln for ln in head[1:] if ln.partition(":")[0].strip().lower() == "host")
+    try:
+        method, path, headers, _body = tools.parse_request(tools.build_request(segments, defaults))
+        url = _intruder_url(cfg.scheme, cfg.host, cfg.port, headers, path)
+    except (ValueError, httpx.InvalidURL):
+        return            # the job reports it per request
+    names = [(k, v) for k, v in hostguard.header_names(method, path, headers)
+             if not (k == "request line" and line_marked) and not (k == "Host header" and host_marked)]
+    _agent_names_or_403(names, httpx.URL(url).host or "")
 
 
 def _intruder_url(scheme: str, host: str, port: int, headers: list, path: str) -> str:
@@ -3479,6 +3551,11 @@ async def api_intruder_start(cfg: IntruderStart):
     if cfg.host:
         _require_scope(cfg.host)
     is_agent = bool(netguard.agent_ctx.get())
+    if is_agent:
+        # the job (a task created below) inherits the permission; every request is judged on the wire (a payload
+        # may sit in the Host header); a template whose Host lines hold no payload position is judged here first
+        hostguard.permit(cfg.allow_foreign_host)
+        _intruder_template_names(cfg, segments, defaults)
     allow_unsafe = True
     if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
         try:
@@ -4244,6 +4321,8 @@ class RaceRequest(BaseModel):
     prefix_delay_ms: int = 100
     sni: Optional[str] = None
     use_jar: Optional[bool] = None      # cookie jar for the burst; None = global setting (Session)
+    # AGENT calls only: Host header / request line / :authority / SNI may name hosts outside the scope (hostguard)
+    allow_foreign_host: bool = False
 
 
 _GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
@@ -4298,6 +4377,20 @@ async def api_race_run(reqdata: RaceRequest):
         raise HTTPException(400, str(exc))
     labels = [f"{m} {p}" for m, p, _, _ in parsed]
     sni = reqdata.sni.strip() if reqdata.sni else None
+    if netguard.agent_ctx.get():
+        # judged before anything is sent (and again on the wire, after the jar and global headers): the race threads
+        # inherit the permission
+        hostguard.permit(reqdata.allow_foreign_host)
+        pre = hostguard.Verdict(connect=host)          # all requests' addressed names, for the result
+        for method, path, headers, _b in parsed:
+            names = hostguard.header_names(method, path, config.apply_to_pairs(headers))
+            if reqdata.sync_mode == "single-packet":
+                names.append((":authority", tools.host_header(headers) or host))
+            if sni:
+                names.append(("TLS SNI", sni))
+            v = _agent_names_or_403(names, host)
+            pre.foreign += [n for n in v.foreign if n not in pre.foreign]
+            pre.vhost += [n for n in v.vhost if n not in pre.vhost]
     # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).
     # Resolved once per request template, before the burst, so the jar lookup costs no wire time.
     jar_cfg = config.load()
@@ -4350,6 +4443,9 @@ async def api_race_run(reqdata: RaceRequest):
         r["label"] = labels[0] if single else labels[r["index"]]
     sep = "\r\n\r\n--- next request ---\r\n\r\n"
     result["group_size"] = len(texts)
+    if netguard.agent_ctx.get():
+        if not result.get("error"):
+            result.update(pre.info())
     result["session_notes"] = jar_notes
     result["sent_request"] = sep.join(shown)
     result["sent_request_hex"] = raw.hexdump(result["sent_request"].encode("latin-1", "replace"))

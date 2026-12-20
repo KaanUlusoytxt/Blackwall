@@ -70,6 +70,8 @@ def parse_ip(host: str) -> Optional[Any]:
     if not h:
         return None
     h = h.split("%", 1)[0]                          # scope id
+    if not h:
+        return None
     ip = None
     try:
         ip = ipaddress.ip_address(h)
@@ -399,6 +401,9 @@ def install() -> None:
 
     _anyio.AnyIOBackend.connect_tcp = connect_tcp_async
     _sync.SyncBackend.connect_tcp = connect_tcp_sync
+    # the names an agent request addresses (Host header, absolute-form request line) are judged in the pool
+    from blackwall import hostguard
+    hostguard.install()
 
 
 # -- proxy process (mitmproxy asyncio resolver) ---------------------------------------------------

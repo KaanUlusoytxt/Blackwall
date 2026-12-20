@@ -1,0 +1,346 @@
+"""The names an AGENT request addresses on the engine's send paths (``blackwall/hostguard.py``).
+
+Decision: (a) an excluded, loopback, Blackwall-own or internal-IP name in the Host header / absolute-form request
+line / :authority / SNI is always refused (nothing reaches the target, no parameter opens it); (b) a name outside
+the scope is refused unless the call passes ``allow_foreign_host=True``, which is audited and reported
+(``foreign_host``); (c) another in-scope name goes (``virtual_host``); (d) repeated / malformed values are judged
+value by value (each piece must pass (a); malformed counts as foreign). Replays of stored flows may address a foreign
+name only when the same agent sent the original with ``allow_foreign_host``. The human paths are unchanged.
+
+127.0.0.1 is the in-scope server (by IP); the names below need no DNS: the connection always goes to 127.0.0.1.
+"""
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from blackwall import agentpolicy, config, db, hostguard, netguard, proof
+from test_agent_containment import (  # noqa: F401  (fixtures re-used)
+    Srv, _allow_race, _audit, _clean_history, _intruder, _wait_job, lab)
+
+FOREIGN = "foreign.test"
+VHOST = "vhost.test"
+
+
+@pytest.fixture
+def hlab(lab, monkeypatch):
+    """Scope: the in-scope IP, an in-scope name and a domain with an excluded host; a UI name for Blackwall."""
+    config.save(dict(config.load(), scope_enabled=True,
+                     allowed_hosts=["127.0.0.1", VHOST, "*.corp.test"], excluded_hosts=["admin.corp.test"]))
+    monkeypatch.setenv("BLACKWALL_UI_HOSTS", "bw-ui.test")
+    lab.url = f"http://127.0.0.1:{lab.inn.port}/"
+    lab.hostport = f"127.0.0.1:{lab.inn.port}"
+    return lab
+
+
+def _send(api, host, **kw):
+    return api.post("/api/repeater/send", json={"url": kw.pop("url", None) or api.lab_url,
+                                                "headers": [["Host", host]], **kw})
+
+
+def _raw(api, lab, raw, **kw):
+    return api.post("/api/repeater/send", json={"raw": raw, "target": f"http://127.0.0.1:{lab.inn.port}", **kw})
+
+
+def _host_rows(api):
+    return [r for r in _audit(api) if r["tool"] == "host_header"]
+
+
+HARD = ["admin.corp.test",                 # excluded
+        "ａｄｍｉｎ.corp.test",             # the same name in full-width letters (IDNA / NFKC)
+        "ADMIN.corp.test.",                # case + trailing dot
+        "localhost", "ｌｏｃａｌｈｏｓｔ", "app.localhost",
+        "127.0.0.2", "2130706434", "0x7f.0.0.2", "[::1]",
+        "10.1.2.3", "192.168.0.1", "169.254.169.254",
+        "bw-ui.test",                      # Blackwall's own UI name
+        "127.0.0.1:8000"]                  # the engine's own port on the in-scope loopback IP
+
+
+# -- (a) ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("host", HARD)
+def test_a_hard_names_are_refused_even_with_the_parameter(hlab, host):
+    hlab.api.lab_url = hlab.url
+    for extra in ({}, {"allow_foreign_host": True}):
+        r = _send(hlab.api, host, **extra)
+        assert r.status_code == 403, (host, r.text)
+        assert "no parameter allows it" in r.json()["detail"]
+    assert hlab.inn.hits == 0 and hlab.out.hits == 0
+    rows = [r for r in _audit(hlab.api) if r["tool"] == "send_request"]
+    assert rows and all(r["decision"] == "blocked-scope" for r in rows)
+
+
+def test_a_hard_name_in_a_repeated_or_malformed_value(hlab):
+    for raw in (f"GET / HTTP/1.1\nHost: {hlab.hostport}\nHost: admin.corp.test\n\n",
+                f"GET / HTTP/1.1\nHost: {hlab.hostport}@127.0.0.2\n\n",
+                f"GET / HTTP/1.1\nHost: {FOREIGN}, localhost\n\n",
+                f"GET / HTTP/1.1\nHost: {FOREIGN}/%31%32%37.0.0.2\n\n",           # percent-encoded piece
+                f"GET http://169.254.169.254/ HTTP/1.1\nHost: {hlab.hostport}\n\n",  # absolute-form request line
+                f"CONNECT 10.0.0.1:443 HTTP/1.1\nHost: {hlab.hostport}\n\n"):       # authority-form
+        for extra in ({}, {"allow_foreign_host": True}):
+            r = _raw(hlab.api, hlab, raw, **extra)
+            assert r.status_code == 403, (raw, r.text)
+    assert hlab.inn.hits == 0
+
+
+# -- (b) ---------------------------------------------------------------------------------------------
+def test_b_foreign_name_needs_the_parameter_and_is_audited(hlab):
+    hlab.api.lab_url = hlab.url
+    r = _send(hlab.api, FOREIGN)
+    assert r.status_code == 403 and "allow_foreign_host=True" in r.json()["detail"]
+    assert hlab.inn.hits == 0
+    r = _send(hlab.api, FOREIGN, allow_foreign_host=True)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["status_code"] == 200 and d["foreign_host"] == [FOREIGN] and "audited" in d["host_note"]
+    assert hlab.inn.hits == 1 and f"Host: {FOREIGN}".encode() in hlab.inn.requests[0]
+    rows = _host_rows(hlab.api)
+    assert len(rows) == 1 and rows[0]["decision"] == "allowed"
+    assert rows[0]["summary"]["foreign_host"] == FOREIGN and rows[0]["summary"]["connect"] == "127.0.0.1"
+    call = [r for r in _audit(hlab.api) if r["tool"] == "send_request" and r["decision"] == "allowed"][0]
+    assert "foreign_host" in call["summary"]["categories"] and call["summary"]["allow_foreign_host"] is True
+    # the flow carries the marker a replay checks
+    conn = db.connect()
+    try:
+        assert db.get_flow_raw(conn, d["id"])["foreign_host"] == FOREIGN
+    finally:
+        conn.close()
+
+
+def test_b_policy_can_deny_or_ask_for_the_parameter(hlab):
+    hlab.api.lab_url = hlab.url
+    assert hlab.api.human.post("/api/agent/policy", json={"approval": {"foreign_host": "deny"}}).status_code == 200
+    r = _send(hlab.api, FOREIGN, allow_foreign_host=True)
+    assert r.status_code == 403 and "foreign_host" in r.json().get("categories", [])
+    assert hlab.api.human.post("/api/agent/policy", json={"approval": {"foreign_host": "ask"}}).status_code == 200
+    r = _send(hlab.api, FOREIGN, allow_foreign_host=True)
+    assert r.status_code == 428
+    assert hlab.inn.hits == 0
+    # an in-scope call without the parameter is not affected by the category
+    assert _send(hlab.api, hlab.hostport).status_code == 200 and hlab.inn.hits == 1
+
+
+def test_b_verbatim_absolute_form_and_repeated_host(hlab):
+    for raw in (f"GET http://{FOREIGN}/x HTTP/1.1\nHost: {hlab.hostport}\n\n",
+                f"GET / HTTP/1.1\nHost: {hlab.hostport}\nHost: {FOREIGN}\n\n",
+                f"GET / HTTP/1.1\nHost: {FOREIGN}, {hlab.hostport}\n\n",           # malformed: counts as foreign
+                "GET / HTTP/1.1\nHost: \nX: 1\n\n"):                                 # empty: malformed too
+        r = _raw(hlab.api, hlab, raw)
+        assert r.status_code == 403, (raw, r.text)
+        before = hlab.inn.hits
+        r = _raw(hlab.api, hlab, raw, allow_foreign_host=True)
+        assert r.status_code == 200 and r.json()["foreign_host"], (raw, r.text)
+        assert hlab.inn.hits == before + 1
+    assert hlab.out.hits == 0
+
+
+# -- (c) ---------------------------------------------------------------------------------------------
+def test_c_other_in_scope_name_goes_with_a_note(hlab):
+    hlab.api.lab_url = hlab.url
+    for host in (VHOST, "www.corp.test", "WWW.corp.test."):
+        r = _send(hlab.api, host)
+        assert r.status_code == 200 and r.json()["virtual_host"] == [config.bare_host(host)], r.text
+        assert "foreign_host" not in r.json()
+    r = _send(hlab.api, hlab.hostport)
+    assert r.status_code == 200 and "virtual_host" not in r.json() and "host_note" not in r.json()
+    assert hlab.inn.hits == 4 and not _host_rows(hlab.api)
+    # repeated in-scope names are judged one by one (request smuggling / host header tests stay possible)
+    r = _raw(hlab.api, hlab, f"GET / HTTP/1.1\nHost: {hlab.hostport}\nHost: {VHOST}\n\n")
+    assert r.status_code == 200 and r.json()["virtual_host"] == [VHOST]
+
+
+# -- Intruder: a payload in the Host header ----------------------------------------------------------
+def test_intruder_payload_in_host_is_judged_per_request(hlab):
+    payloads = [hlab.hostport, VHOST, FOREIGN, "127.0.0.2", "admin.corp.test"]
+    for allow in (False, True):
+        hits = hlab.inn.hits
+        r, job = _intruder(hlab.api, "GET / HTTP/1.1\nHost: §h§\n\n", payloads, host="127.0.0.1",
+                           port=hlab.inn.port, allow_foreign_host=allow)
+        assert r.status_code == 200, r.text
+        res = {x["payloads"][0]: x for x in job["results"]}
+        assert res[hlab.hostport]["status"] == 200 and res[VHOST]["virtual_host"] == [VHOST]
+        for hard in ("127.0.0.2", "admin.corp.test"):
+            assert res[hard]["status"] is None and "no parameter allows it" in res[hard]["error"]
+        if allow:
+            assert res[FOREIGN]["status"] == 200 and res[FOREIGN]["foreign_host"] == [FOREIGN]
+        else:
+            assert res[FOREIGN]["status"] is None and "allow_foreign_host" in res[FOREIGN]["error"]
+        assert hlab.inn.hits == hits + (3 if allow else 2)
+    assert hlab.out.hits == 0
+    rows = _host_rows(hlab.api)
+    assert any(r["decision"] == "allowed" and r["summary"].get("foreign_host") == FOREIGN for r in rows)
+    assert any(r["decision"] == "blocked-scope" for r in rows)
+
+
+def test_intruder_fixed_template_host_is_refused_up_front(hlab):
+    for host in (FOREIGN, "localhost"):
+        r, job = _intruder(hlab.api, f"GET /§a§ HTTP/1.1\nHost: {host}\n\n", ["1", "2"], host="127.0.0.1",
+                           port=hlab.inn.port)
+        assert r.status_code == 403 and job is None
+    r, job = _intruder(hlab.api, "GET /§a§ HTTP/1.1\nHost: localhost\n\n", ["1"], host="127.0.0.1",
+                       port=hlab.inn.port, allow_foreign_host=True)
+    assert r.status_code == 403
+    assert hlab.inn.hits == 0
+
+
+# -- Race ----------------------------------------------------------------------------------------------
+def _race(api, port, host_header, **kw):
+    return api.post("/api/race/run", json={"host": "127.0.0.1", "port": port, "count": 2, "timeout": 5,
+                                           "read_idle": 0.3, "request": f"GET / HTTP/1.1\nHost: {host_header}\n\n",
+                                           **kw})
+
+
+def test_race_host_and_sni(hlab):
+    _allow_race(hlab.api)
+    p = hlab.inn.port
+    assert _race(hlab.api, p, FOREIGN).status_code == 403
+    assert _race(hlab.api, p, "10.0.0.1", allow_foreign_host=True).status_code == 403
+    # SNI is a routing name as well (refused before any connection: no TLS server needed)
+    assert _race(hlab.api, p, hlab.hostport, tls=True, sni="localhost", allow_foreign_host=True).status_code == 403
+    assert _race(hlab.api, p, hlab.hostport, tls=True, sni=FOREIGN).status_code == 403
+    assert hlab.inn.hits == 0
+    r = _race(hlab.api, p, FOREIGN, allow_foreign_host=True)
+    assert r.status_code == 200 and r.json()["foreign_host"] == [FOREIGN], r.text
+    assert hlab.inn.hits == 2 and all(f"Host: {FOREIGN}".encode() in q for q in hlab.inn.requests)
+
+
+def test_race_wire_guard_backstop(hlab):
+    """The raw race function itself refuses for an agent (whatever built the bytes)."""
+    from blackwall import raw
+    tok = netguard.agent_ctx.set(True)
+    try:
+        out = raw.race_last_byte(host="127.0.0.1", port=hlab.inn.port, use_tls=False,
+                                 payloads=[f"GET / HTTP/1.1\r\nHost: {FOREIGN}\r\n\r\n".encode()], timeout=3)
+    finally:
+        netguard.agent_ctx.reset(tok)
+    assert "allow_foreign_host" in out["error"] and hlab.inn.hits == 0
+
+
+# -- replays: authz and evidence ---------------------------------------------------------------------
+def _human_flow(hlab, host) -> int:
+    r = hlab.api.human.post("/api/repeater/send", json={"url": hlab.url,
+                                                        "headers": [["Host", host], ["Cookie", "s=admin"]]})
+    assert r.status_code == 200
+    return r.json()["id"]
+
+
+def _agent_foreign_flow(hlab) -> int:
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "headers": [["Host", FOREIGN], ["Cookie", "s=admin"]],
+                                                  "allow_foreign_host": True})
+    assert r.status_code == 200
+    return r.json()["id"]
+
+
+def _authz(hlab, fid):
+    r = hlab.api.post("/api/authz", json={"flow_ids": [fid], "unauth": True, "low_headers": "Cookie: s=low"})
+    assert r.status_code == 200, r.text
+    return _wait_job(hlab.api, f"/api/tools/job/{r.json()['job_id']}")
+
+
+def test_authz_replays_only_the_agents_own_foreign_flow(hlab):
+    own = _agent_foreign_flow(hlab)
+    human = _human_flow(hlab, FOREIGN)
+    hits = hlab.inn.hits
+    _authz(hlab, human)
+    assert hlab.inn.hits == hits                       # a human's foreign-Host flow: every replay refused
+    _authz(hlab, own)
+    assert hlab.inn.hits > hits                        # the agent's own allow_foreign_host flow: replayed
+    assert all(f"Host: {FOREIGN}".encode() in q for q in hlab.inn.requests[hits:])
+    # a Host the agent adds itself (low session lines) is judged like any other
+    hits = hlab.inn.hits
+    r = hlab.api.post("/api/authz", json={"flow_ids": [_human_flow(hlab, hlab.hostport)], "unauth": False,
+                                          "low_headers": "Cookie: s=low\nHost: localhost"})
+    if r.status_code == 200:
+        _wait_job(hlab.api, f"/api/tools/job/{r.json()['job_id']}")
+    assert not any(b"Host: localhost" in q for q in hlab.inn.requests[hits:])
+
+
+def _replay_as_agent(hlab, fid, owner):
+    conn = db.connect()
+    try:
+        row = db.get_flow_raw(conn, fid)
+    finally:
+        conn.close()
+    toks = (netguard.agent_ctx.set(True), db.flow_owner.set(owner), agentpolicy.current.set(("k", "l")))
+    try:
+        return proof._engine_send(row, 5)
+    finally:
+        agentpolicy.current.reset(toks[2])
+        db.flow_owner.reset(toks[1])
+        netguard.agent_ctx.reset(toks[0])
+
+
+def test_evidence_replay_follows_the_same_rule(hlab):
+    own = _agent_foreign_flow(hlab)
+    conn = db.connect()
+    try:
+        owner = db.get_flow_raw(conn, own)["owner"]
+    finally:
+        conn.close()
+    assert owner
+    hits = hlab.inn.hits
+    d = _replay_as_agent(hlab, own, owner)
+    assert d["status_code"] == 200 and d["foreign_host"] == [FOREIGN] and hlab.inn.hits == hits + 1
+    with pytest.raises(proof.Stop, match="allow_foreign_host"):
+        _replay_as_agent(hlab, own, "another-agent")            # another agent's flow
+    with pytest.raises(proof.Stop, match="allow_foreign_host"):
+        _replay_as_agent(hlab, _human_flow(hlab, FOREIGN), owner)   # a human's (or a legacy) flow
+    with pytest.raises(proof.Stop, match="no parameter allows it"):
+        _replay_as_agent(hlab, _human_flow(hlab, "localhost"), owner)
+    hlab.api.human.post("/api/agent/policy", json={"approval": {"foreign_host": "deny"}})
+    with pytest.raises(proof.Stop):
+        _replay_as_agent(hlab, own, owner)                       # the policy now denies it: replays too
+    assert hlab.inn.hits == hits + 3                              # the replay + the two human sends above
+
+
+# -- the wire guard (httpx pool) catches a Host added after the endpoint's check -----------------------
+def test_pool_guard_catches_a_global_header(hlab):
+    config.save(dict(config.load(), global_headers=[{"name": "Host", "value": "localhost", "enabled": True}]))
+    hlab.api.lab_url = hlab.url
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url})
+    assert hlab.inn.hits == 0
+    assert r.status_code == 403 or "Blocked by Blackwall" in (r.json().get("error") or "")
+
+
+def test_judge_unit_rules():
+    data = {"scope_enabled": True, "allowed_hosts": ["127.0.0.1", "a.test", "*.b.test"], "excluded_hosts": ["x.b.test"]}
+    j = lambda n, allow=False: hostguard.judge([("Host header", n)], "a.test", allow, data)   # noqa: E731
+    assert j("a.test").refused is None and j("y.b.test").vhost == ["y.b.test"]
+    assert "outside the scope" in j("evil.test").refused and j("evil.test", True).foreign == ["evil.test"]
+    assert j("evil.test", frozenset({"evil.test"})).foreign == ["evil.test"]
+    assert j("other.test", frozenset({"evil.test"})).refused
+    for hard in ("x.b.test", "ｘ.b.test", "localhost", "127.0.0.2", "10.0.0.1", "[::ffff:10.0.0.1]",
+                 "a.test@10.0.0.1", "a.test,localhost", "a.test x.b.test"):
+        assert "no parameter allows it" in (j(hard, True).refused or ""), hard
+    # a missing Host is fine; a missing SNI / :authority too; an empty Host is malformed (foreign)
+    assert hostguard.judge([], "a.test", False, data).refused is None
+    assert hostguard.judge([(":authority", ""), ("TLS SNI", "")], "a.test", False, data).refused is None
+    assert j("").refused and j("", True).foreign == [""]
+    # names of a request head: Host lines, absolute-form, CONNECT authority-form; plain paths name nothing
+    assert hostguard.wire_names(b"GET http://h.test/x HTTP/1.1\r\nHost: a\r\nhost: b\r\n\r\n") == [
+        ("Host header", " a"), ("Host header", " b"), ("request line", "h.test")]
+    assert hostguard.wire_names("CONNECT h:443 HTTP/1.1\n\n") == [("request line", "h:443")]
+    assert hostguard.wire_names("GET /a?b=http://x HTTP/1.1\n\n") == []
+    folded = hostguard.wire_names("GET / HTTP/1.1\nHost: a.test\n evil.test\n\n")     # obs-fold continuation
+    assert folded == [("Host header", " a.test evil.test")]
+    assert "malformed" in hostguard.judge(folded, "a.test", False, data).refused
+
+
+# -- human paths are unchanged ------------------------------------------------------------------------
+def test_human_token_sends_as_before(hlab):
+    h = hlab.api.human
+    h.__enter__()          # keep its event loop up: the Intruder job runs there
+    for host in (FOREIGN, "localhost", "admin.corp.test", "127.0.0.2"):
+        r = h.post("/api/repeater/send", json={"url": hlab.url, "headers": [["Host", host]]})
+        assert r.status_code == 200 and r.json()["status_code"] == 200
+        assert "foreign_host" not in r.json()
+    r = h.post("/api/repeater/send", json={"raw": f"GET / HTTP/1.1\nHost: {hlab.hostport}\nHost: localhost\n\n",
+                                           "target": f"http://127.0.0.1:{hlab.inn.port}"})
+    assert r.status_code == 200 and r.json()["status_code"] == 200
+    r = h.post("/api/intruder/start", json={"request_text": "GET / HTTP/1.1\nHost: §h§\n\n", "scheme": "http",
+                                            "host": "127.0.0.1", "port": hlab.inn.port,
+                                            "payload_sets": [["localhost", FOREIGN]], "concurrency": 1, "timeout": 5})
+    job = _wait_job(h, f"/api/intruder/status/{r.json()['job_id']}")
+    assert all(x["status"] == 200 for x in job["results"])
+    assert hlab.inn.hits == 7 and not _host_rows(hlab.api)
+    h.__exit__(None, None, None)

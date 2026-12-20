@@ -99,6 +99,10 @@ def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
     """TCP + TLS (no certificate checks). If the handshake fails with SNI, it is
     retried once on a FRESH connection without SNI; if that fails too, the first
     (real) error is raised — never a confusing error from a dead socket."""
+    if sni and netguard.agent_ctx.get():
+        # an agent's SNI is a name the request addresses (a shared front picks the site by it): hostguard's rule
+        from blackwall import hostguard
+        hostguard.enforce([("TLS SNI", sni)], host)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -454,6 +458,14 @@ def race_last_byte(
     group = group[:MAX_RACE]
     if not group or any(len(p) < 1 for p in group):
         return {"error": "cannot send an empty request", "results": [], "count": 0}
+    if netguard.agent_ctx.get():
+        # every request's Host / absolute-form request line, before any connection is opened (hostguard)
+        from blackwall import hostguard
+        try:
+            for p in dict.fromkeys(group):
+                hostguard.enforce_wire(host, p)
+        except hostguard.HostRefused as exc:
+            return {"error": str(exc), "results": [], "count": 0}
     count = len(group)
     results: list[Optional[dict]] = [None] * count
     barrier = threading.Barrier(count)
@@ -578,6 +590,16 @@ def race_single_packet(
         group = [{"method": method, "path": path, "headers": headers or [], "body": body,
                   "authority": authority}] * max(1, min(count, MAX_RACE))
     count = len(group)
+    if netguard.agent_ctx.get():
+        # every stream's :authority (and Host / absolute :path), before the connection is opened (hostguard)
+        from blackwall import hostguard
+        try:
+            for r in group:
+                names = hostguard.header_names(r.get("method") or "GET", r.get("path") or "/", r.get("headers") or [])
+                names.append((":authority", r.get("authority") or host))
+                hostguard.enforce(names, host)
+        except hostguard.HostRefused as exc:
+            return _finalize_race([], error=str(exc))
 
     # Connection (ALPN h2 required)
     try:

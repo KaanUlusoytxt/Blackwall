@@ -32,7 +32,7 @@ from mitmproxy.proxy.layers.http import HTTPMode
 import json
 import re
 
-from blackwall import agentpolicy, config, db, dommon, intercept, matchreplace, netcfg, netguard, plugins, session
+from blackwall import agentpolicy, config, db, dommon, hostguard, intercept, matchreplace, netcfg, netguard, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
 
 DROPPED_REASON = "DROPPED (intercept)"
@@ -274,7 +274,7 @@ class BlackwallAddon:
             return f"agent policy {mode}: state-changing method ({ov}) refused on the agent listener{hint}"
         return None
 
-    _BAD_AUTHORITY = re.compile(r"[\s,@/\\?#\x00-\x1f\x7f]")
+    _BAD_AUTHORITY = hostguard.BAD_AUTHORITY      # the one rule for a malformed name (the engine's agent sends too)
 
     @classmethod
     def _agent_name_reason(cls, flow: http.HTTPFlow, cfg: dict) -> Optional[str]:

@@ -39,7 +39,7 @@ def _minted_client(human, label="t"):
 def test_p2_race_one_payload_with_count_is_charged_every_copy(lab):
     _allow_race(lab.api)
     _set_policy(lab.api, budget={"max_requests": 3})
-    body = {"host": "127.0.0.1", "port": lab.inn.port, "request": "GET /§a§ HTTP/1.1\nHost: H\n\n",
+    body = {"host": "127.0.0.1", "port": lab.inn.port, "request": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n",
             "payloads": ["x"], "count": 50}
     r = lab.api.post("/api/race/run", json=body)
     assert r.status_code == 429, r.text                    # was: charged 1, 50 sent
@@ -52,11 +52,11 @@ def test_p2_race_one_payload_with_count_is_charged_every_copy(lab):
 def test_p2_race_cost_matches_the_engine_for_every_shape(lab):
     from blackwall.web import app as eng
     cases = [
-        {"request": "GET / HTTP/1.1\nHost: H\n", "count": 7},
-        {"request": "GET / HTTP/1.1\nHost: H\n\n---\nGET /b HTTP/1.1\nHost: H\n", "count": 7},
-        {"request": "GET /§a§ HTTP/1.1\nHost: H\n", "payloads": ["a", "b", "c"], "count": 7},
-        {"request": "GET /§a§ HTTP/1.1\nHost: H\n", "payloads": ["a"], "count": 9},
-        {"request": "GET /§a§ HTTP/1.1\nHost: H\n", "payloads": [], "count": 4},
+        {"request": "GET / HTTP/1.1\nHost: 127.0.0.1\n", "count": 7},
+        {"request": "GET / HTTP/1.1\nHost: 127.0.0.1\n\n---\nGET /b HTTP/1.1\nHost: 127.0.0.1\n", "count": 7},
+        {"request": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n", "payloads": ["a", "b", "c"], "count": 7},
+        {"request": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n", "payloads": ["a"], "count": 9},
+        {"request": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n", "payloads": [], "count": 4},
     ]
     import json
     for c in cases:
@@ -91,7 +91,7 @@ def test_p3_non_string_charset_is_refused(lab, charset):
     with pytest.raises(ValueError):
         payloads.generate(spec, 100)
     r = lab.api.post("/api/intruder/start", json={
-        "request_text": "GET /§a§ HTTP/1.1\nHost: x\n\n", "scheme": "http", "host": "127.0.0.1",
+        "request_text": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n", "scheme": "http", "host": "127.0.0.1",
         "port": lab.inn.port, "payload_specs": [spec]})
     assert r.status_code == 400 and lab.inn.hits == 0
 
@@ -101,7 +101,7 @@ def test_p3_intruder_cost_is_the_number_of_requests_the_engine_builds(lab):
     from blackwall.web import app as eng
     for attack, sets in (("sniper", [["a", "b", "c"]]), ("cluster", [["a", "b"], ["x", "y", "z"]]),
                          ("pitchfork", [["a", "b"], ["x", "y", "z"]]), ("battering", [["a", "b", "c", "d"]])):
-        body = {"request_text": "GET /§1§/§2§ HTTP/1.1\nHost: x\n\n", "attack": attack, "payload_sets": sets,
+        body = {"request_text": "GET /§1§/§2§ HTTP/1.1\nHost: 127.0.0.1\n\n", "attack": attack, "payload_sets": sets,
                 "scheme": "http", "host": "127.0.0.1", "port": 1}
         cases = eng._intruder_cases(eng.IntruderStart.model_validate(body))[3]
         d = agentpolicy.describe("run_intruder", "POST", "/api/intruder/start", "", json.dumps(body).encode())
@@ -110,11 +110,11 @@ def test_p3_intruder_cost_is_the_number_of_requests_the_engine_builds(lab):
 
 # ===== P1: verbatim / pipelined requests are state-changing for an agent =============================
 _PIPELINED = [
-    ("te", {"raw": "GET / HTTP/1.1\nHost: H\nTransfer-Encoding: chunked\n\n0\n\nDELETE /users/7 HTTP/1.1\nHost: H\n\n"}),
-    ("cl0", {"raw": "GET / HTTP/1.1\nHost: H\nContent-Length: 0\n\nDELETE /users/8 HTTP/1.1\nHost: H\n\n",
+    ("te", {"raw": "GET / HTTP/1.1\nHost: 127.0.0.1\nTransfer-Encoding: chunked\n\n0\n\nDELETE /users/7 HTTP/1.1\nHost: 127.0.0.1\n\n"}),
+    ("cl0", {"raw": "GET / HTTP/1.1\nHost: 127.0.0.1\nContent-Length: 0\n\nDELETE /users/8 HTTP/1.1\nHost: 127.0.0.1\n\n",
              "update_content_length": False}),
     ("structured", {"method": "GET", "headers": [["Transfer-Encoding", "chunked"]],
-                    "body_text": "0\r\n\r\nDELETE /users/9 HTTP/1.1\r\nHost: H\r\n\r\n"}),
+                    "body_text": "0\r\n\r\nDELETE /users/9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"}),
 ]
 
 
@@ -129,7 +129,7 @@ def test_p1_pipelined_request_does_not_pass_unsafe_methods_deny(lab, name, extra
 
 def test_p1_approval_shows_body_size_and_framing(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
-    raw = "GET / HTTP/1.1\nHost: H\nTransfer-Encoding: chunked\n\n0\n\nDELETE /users/7 HTTP/1.1\nHost: H\n\n"
+    raw = "GET / HTTP/1.1\nHost: 127.0.0.1\nTransfer-Encoding: chunked\n\n0\n\nDELETE /users/7 HTTP/1.1\nHost: 127.0.0.1\n\n"
     r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": _url(lab)})
     assert r.status_code == 428
     what = _pending_what("send_request")
@@ -140,7 +140,7 @@ def test_p1_approval_shows_body_size_and_framing(lab):
 
 def test_p1_plain_requests_are_not_a_false_alarm(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "deny"})
-    assert lab.api.post("/api/repeater/send", json={"raw": "GET /ok HTTP/1.1\nHost: x\n\n",
+    assert lab.api.post("/api/repeater/send", json={"raw": "GET /ok HTTP/1.1\nHost: 127.0.0.1\n\n",
                                                     "target": _url(lab)}).status_code == 200
     assert lab.api.post("/api/repeater/send", json={"method": "POST", "url": _url(lab) + "/ok",
                                                     "body_text": "a=b"}).status_code == 200
@@ -165,7 +165,7 @@ def test_p4_follow_redirects_charges_and_caps_the_hops(lab, redirector):
 
 
 def test_p4_intruder_charges_every_payload_with_its_hops(lab, redirector):
-    body = {"request_text": "GET /§a§ HTTP/1.1\nHost: x\n\n", "scheme": "http", "host": "127.0.0.1",
+    body = {"request_text": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n", "scheme": "http", "host": "127.0.0.1",
             "port": redirector.port, "payload_sets": [["a", "b"]], "follow_redirects": True}
     r = lab.api.post("/api/intruder/start", json=body)
     assert r.status_code == 200, r.text
@@ -196,7 +196,7 @@ def test_p4_clients_of_an_agent_call_use_the_agent_hop_limit():
 # ===== P5: the approval text ==========================================================================
 def test_p5_a_delete_in_group_20_is_listed_first_and_whole(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask", "race": "ask"})
-    groups = [f"GET /{'long' * 60}{i} HTTP/1.1\nHost: x\n" for i in range(19)] + ["DELETE /victim/1 HTTP/1.1\nHost: x\n"]
+    groups = [f"GET /{'long' * 60}{i} HTTP/1.1\nHost: 127.0.0.1\n" for i in range(19)] + ["DELETE /victim/1 HTTP/1.1\nHost: 127.0.0.1\n"]
     r = lab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": lab.inn.port, "request": "\n---\n".join(groups)})
     assert r.status_code == 428, r.text
     what = _pending_what("race_run")
@@ -210,7 +210,7 @@ def test_p5_intruder_shows_where_an_absolute_uri_really_goes(lab):
     try:
         _set_policy(lab.api, approval={"unsafe_methods": "ask"})
         r = lab.api.post("/api/intruder/start", json={
-            "request_text": f"§DELETE§ http://127.0.0.1:{other.port}/users/7 HTTP/1.1\nHost: x\n\n",
+            "request_text": f"§DELETE§ http://127.0.0.1:{other.port}/users/7 HTTP/1.1\nHost: 127.0.0.1\n\n",
             "scheme": "http", "host": "127.0.0.1", "port": lab.inn.port, "payload_sets": [["DELETE"]]})
         assert r.status_code == 428, r.text
         what = _pending_what("run_intruder")
@@ -223,7 +223,7 @@ def test_p5_intruder_shows_where_an_absolute_uri_really_goes(lab):
 
 def test_p5_repeater_raw_shows_headers_and_body_and_strips_control_chars(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
-    raw = "DELETE /a‮gnp.txt\x1b[2J HTTP/1.1\nHost: x\nContent-Length: 11\n\nhello world"
+    raw = "DELETE /a‮gnp.txt\x1b[2J HTTP/1.1\nHost: 127.0.0.1\nContent-Length: 11\n\nhello world"
     r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": _url(lab)})
     assert r.status_code == 428, r.text
     what = _pending_what("send_request")
@@ -309,7 +309,7 @@ def slow(lab):
 
 def _start_slow_job(client, slow_, n=40):
     r = client.post("/api/intruder/start", json={
-        "request_text": "GET /§a§ HTTP/1.1\nHost: x\n\n", "scheme": "http", "host": "127.0.0.1", "port": slow_.port,
+        "request_text": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n", "scheme": "http", "host": "127.0.0.1", "port": slow_.port,
         "payload_sets": [[str(i) for i in range(n)]], "concurrency": 1})
     assert r.status_code == 200, r.text
     return r.json()["job_id"]
@@ -388,8 +388,8 @@ def test_e1_launcher_registers_the_raw_listen_host(monkeypatch):
     ("/api/repeater/send", {"url": "http://127.0.0.1:1/", "headers": 5}),
     ("/api/repeater/send", {"url": "http://127.0.0.1:1/", "body_text": 5}),
     ("/api/repeater/send", {"raw": 5}),
-    ("/api/intruder/start", {"request_text": "GET /§1§ HTTP/1.1\nHost: x\n\n", "payload_sets": 5}),
-    ("/api/intruder/start", {"request_text": "GET /§1§ HTTP/1.1\nHost: x\n\n", "payload_specs": [{"type": "list", "items": 5}]}),
+    ("/api/intruder/start", {"request_text": "GET /§1§ HTTP/1.1\nHost: 127.0.0.1\n\n", "payload_sets": 5}),
+    ("/api/intruder/start", {"request_text": "GET /§1§ HTTP/1.1\nHost: 127.0.0.1\n\n", "payload_specs": [{"type": "list", "items": 5}]}),
     ("/api/poc/exploit-server", {"server": "https://e.example", "html": 5}),
     ("/api/agent-browser/eval", {"name": "A", "expression": 5}),
     ("/api/race/run", {"host": "h", "request": 5}),

@@ -134,7 +134,10 @@ def read_response(sock: socket.socket, timeout: float, head_request: bool = Fals
 
 def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 30.0,
          sni: Optional[str] = None, head_request: bool = False) -> bytes:
-    """Open a connection, write ``wire``, return the response bytes."""
+    """Open a connection, write ``wire``, return the response bytes. An agent's request must pass ``hostguard``
+    (Host headers, absolute-form request line) first: refused, nothing is dialled (``HostRefused``, an OSError)."""
+    from blackwall import hostguard
+    hostguard.enforce_wire(host, wire)
     sock, _ = raw.open_connection(host, port, use_tls, timeout, sni)
     try:
         sock.settimeout(timeout)

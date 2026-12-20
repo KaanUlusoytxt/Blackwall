@@ -1927,9 +1927,12 @@ def _engine_send(row, timeout: float, swap: Optional[tuple[str, str]] = None) ->
     then relabelled in History (source ``proof``)."""
     from fastapi import HTTPException
     from blackwall.web import app as eng
+    from blackwall import hostguard
     req = request_of(row, timeout, swap)
     try:
-        detail = eng.api_repeater_send(req)
+        # a stored Host naming a host outside the scope is replayed only for this agent's own allow_foreign_host flow
+        with hostguard.permitted(hostguard.replay_allow(row)):
+            detail = eng.api_repeater_send(req)
     except HTTPException as exc:
         raise Stop(f"replay of flow {row['id']} refused: {exc.detail}")
     except Exception as exc:  # noqa: BLE001 — scope refusals etc. must not become a 500

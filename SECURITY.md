@@ -27,10 +27,12 @@ The known limits are documented and are not vulnerabilities by themselves: the r
 cover engine API calls only, not agent-browser or caged proxy traffic (README, "Agent policy"); TLS
 pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage is network isolation plus
 the model API, so the model API's server-side tools (a provider-run web search / fetch) are outside it and can
-reach out-of-scope addresses for a caged agent; the engine's `send_request` sends a `Host` header as written to
-the in-scope target (Host header injection is a test technique), so a shared front end (CDN, virtual hosts) that
-routes by `Host` can answer for another site (README, "Domain fronting through `send_request`"); the agent proxy
-listener does refuse a `Host` / `:authority` / SNI outside the strict scope; the cage's listed known limits
+reach out-of-scope addresses for a caged agent; an agent call that passes `allow_foreign_host=True` (send_request,
+run_intruder, race) may send a `Host` naming a host outside the scope to the in-scope target (Host header injection
+test), and a shared front end (CDN, virtual hosts) that routes by `Host` can then answer for another site: it is
+off unless asked for, audited, reported in the result and can be set to `ask` / `deny` in the agent policy
+(README, "Host header on the engine's agent send paths"); excluded, loopback, internal and Blackwall-own names are
+refused on every agent path whatever the agent asks; the cage's listed known limits
 (README, "Agent cage"). In Docker, Chromium runs without its sandbox unless you give the container a seccomp profile that
 allows user namespaces, and the container's proxy is reachable by every container on the same Docker network
 (README, "Docker": run it on a network of its own).

@@ -3953,7 +3953,7 @@ $("#h1-download").onclick = () => {
 
 // ---- Agent policy: budget, approvals, audit -------------------------------------------
 const AG_MODES = ["allow", "ask", "deny"];
-for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) {
+for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) {
   $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}">${m}</option>`).join("");
 }
 
@@ -4098,7 +4098,7 @@ async function agLoad() {
     $("#ag-max-duration").value = p.budget.max_duration_s;
     $("#ag-max-jobs").value = p.budget.max_concurrent_jobs;
     $("#ag-thr").value = p.approval.large_job_threshold;
-    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) $("#ag-" + k).value = p.approval[k];
+    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) $("#ag-" + k).value = p.approval[k];
   }
   await agLoadTables();
 }
@@ -4148,7 +4148,7 @@ $("#ag-save").onclick = async () => {
               max_concurrent_jobs: num("#ag-max-jobs") },
     approval: { large_job_threshold: Math.max(1, num("#ag-thr")) },
   };
-  for (const k of ["large_job", "unsafe_methods", "race", "exploit_write"]) body.approval[k] = $("#ag-" + k).value;
+  for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) body.approval[k] = $("#ag-" + k).value;
   const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
                                                   body: JSON.stringify(body) });
   $("#ag-state").textContent = res.ok ? t("ag.saved") : t("ag.error", { n: res.status });

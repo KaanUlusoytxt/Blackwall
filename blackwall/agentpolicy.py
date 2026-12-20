@@ -70,13 +70,15 @@ CATEGORIES = {
     "unsafe_method": ("unsafe_methods", "state-changing method (DELETE/PUT/PATCH)"),
     "race": ("race", "race / turbo attack"),
     "exploit_write": ("exploit_write", "exploit server write"),
+    "foreign_host": ("foreign_host", "Host header / request line / SNI naming a host outside the scope "
+                                     "(allow_foreign_host)"),
 }
 UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
 
 DEFAULT_POLICY: dict = {
     "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
     "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "allow",
-                 "race": "ask", "exploit_write": "allow"},
+                 "race": "ask", "exploit_write": "allow", "foreign_host": "allow"},
 }
 
 
@@ -1109,6 +1111,10 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {**summ, **counts, "request_lines": lines_[:5]}
         if counts["unsafe_requests"]:
             cats.append("unsafe_method")
+    if tool in ("send_request", "run_intruder", "race_run") and isinstance(b, dict) and b.get("allow_foreign_host"):
+        # the call asks to address names outside the scope (Host header injection test): its own category
+        cats.append("foreign_host")
+        summ = {**summ, "allow_foreign_host": True}
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
         cats.append("large_job")
@@ -1212,6 +1218,22 @@ def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) 
                    "summary": {"macro": clean_text(what, 80), "token": key},
                    "decision": "blocked-budget" if refused else "allowed", "reason": refused,
                    "requests": sent, "status": None})
+
+
+def audit_host(connect: str, foreign: Optional[str], refused: Optional[str]) -> None:
+    """One audit row for a name an agent request addressed beyond its dialled host (``hostguard``): a foreign name
+    sent under allow_foreign_host (decision ``allowed``, ``summary.foreign_host``), or a refusal at send time
+    (``blocked-scope``). Called once per (connect host, name) per agent call."""
+    cur = current.get()
+    if cur is None:
+        return
+    key, label = cur
+    summ = {"connect": clean_text(connect, 120), "token": key}
+    if foreign is not None:
+        summ["foreign_host"] = clean_text(foreign, 120)
+    _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "host_header", "method": "-", "path": "-",
+                   "summary": summ, "decision": "blocked-scope" if refused else "allowed",
+                   "reason": redact(refused, 300) if refused else None, "requests": 0, "status": None})
 
 
 def refund(key: str, n: int) -> None:
@@ -1506,6 +1528,8 @@ async def handle(request, call_next, key: str, label: str = ""):
     label = label or key
     run = get_run(key, label)
     current.set((key, label))
+    from blackwall import hostguard
+    hostguard.begin_call()
     r = route(method, path) if path.startswith("/api") else None
     if r is None:
         run.blocked += 1

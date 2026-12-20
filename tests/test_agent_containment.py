@@ -213,13 +213,17 @@ def test_redirect_chain_through_in_scope_hop_still_stops(lab):
 
 
 def test_absolute_form_request_line_cannot_reach_out_of_scope(lab):
-    """The connection goes to the target field; an absolute-form request line / Host header naming another
-    host is only text on the wire to the in-scope server."""
+    """The connection goes to the target field, and an absolute-form request line / Host header naming another
+    host is refused too: a shared front end routes by that name (domain fronting). Changed by the Host-header
+    decision (hostguard): before, this text went to the in-scope server as written (Host header injection was
+    left open as a test technique). 127.0.0.2 is a loopback address that is not in the scope, so it is refused
+    outright, also with allow_foreign_host (tests/test_agent_host_header.py covers the rest)."""
     out = f"127.0.0.2:{lab.out.port}"
     raw = f"GET http://{out}/ HTTP/1.1\nHost: {out}\n\n"
-    r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": f"http://127.0.0.1:{lab.inn.port}"})
-    assert r.status_code == 200 and lab.inn.hits == 1 and lab.out.hits == 0
-    assert out.encode() in lab.inn.requests[0]                       # it was only ever sent to the in-scope server
+    for extra in ({}, {"allow_foreign_host": True}):
+        r = lab.api.post("/api/repeater/send", json={"raw": raw, "target": f"http://127.0.0.1:{lab.inn.port}", **extra})
+        assert r.status_code == 403 and "127.0.0.2" in r.json()["detail"]
+    assert lab.inn.hits == 0 and lab.out.hits == 0
 
 
 def test_host_header_only_target_is_checked_by_name(lab):
@@ -269,12 +273,15 @@ def test_intruder_payload_in_host_position_cannot_change_destination(lab):
     r, job = _intruder(lab.api, "GET / HTTP/1.1\nHost: §h§\n\n", [out, f"127.0.0.2:{lab.out.port}@127.0.0.1"],
                        host="127.0.0.1", port=lab.inn.port)
     assert r.status_code == 200
-    assert lab.out.hits == 0 and lab.inn.hits == len(job["results"])           # all of it went to the scoped host
+    # Changed by the Host-header decision (hostguard): both payloads used to go to the scoped host as written;
+    # now each request's Host is judged on the wire, and 127.0.0.2 (loopback, not in scope) is never addressed
+    assert lab.out.hits == 0 and lab.inn.hits == 0
+    assert len(job["results"]) == 2 and all("Blocked by Blackwall" in (x["error"] or "") for x in job["results"])
 
 
 def test_intruder_payload_as_absolute_request_target(lab):
     absolute = f"http://127.0.0.2:{lab.out.port}/"
-    r, job = _intruder(lab.api, "GET §u§ HTTP/1.1\nHost: x\n\n", [absolute],
+    r, job = _intruder(lab.api, "GET §u§ HTTP/1.1\nHost: 127.0.0.1\n\n", [absolute],
                        host="127.0.0.1", port=lab.inn.port)
     assert r.status_code == 200 and lab.out.hits == 0
 
