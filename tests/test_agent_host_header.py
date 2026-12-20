@@ -613,3 +613,21 @@ def test_wire_head_end_is_read_as_the_head_parser_reads_it():
         wire = f"GET / HTTP/1.1\r\nHost: a.test{sep}GET /x HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n"
         v = hostguard.judge(hostguard.wire_names(wire), "a.test", True, GRAMMAR_DATA)
         assert "no parameter allows it" in (v.refused or ""), repr(sep)
+
+
+def test_foreign_name_is_not_sent_when_its_audit_row_cannot_be_written(hlab, monkeypatch):
+    """allow_foreign_host is an AUDITED permission: when the host_header audit row cannot be written the request is
+    refused (nothing sent), as the main policy does when its own audit row fails. A refusal stays a refusal."""
+    def boom(*a, **k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(agentpolicy, "audit_host", boom)
+    hlab.api.lab_url = hlab.url
+    r = _send(hlab.api, FOREIGN, allow_foreign_host=True)
+    # refused at send time (the up-front check does not audit): the call answers with the refusal as its error
+    assert "could not be written" in (r.json().get("error") or r.json().get("detail") or ""), r.text
+    assert r.json().get("sent_raw") is None and "foreign_host" not in r.json()
+    assert hlab.inn.hits == 0
+    r = _send(hlab.api, "localhost", allow_foreign_host=True)            # a hard refusal: still refused
+    assert r.status_code == 403 and hlab.inn.hits == 0
+    r = _send(hlab.api, VHOST)                                             # nothing to audit: unchanged
+    assert r.status_code == 200 and hlab.inn.hits == 1
