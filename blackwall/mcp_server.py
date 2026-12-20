@@ -2200,7 +2200,12 @@ def browser_click(name: str = "A", selector: Optional[str] = None, text: Optiona
                   x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
     """Click with real mouse events. Target by CSS `selector`, by visible `text`, or by viewport x,y.
 
-    The element is scrolled into view first. `selector` clicks the middle of the element. `text` takes
+    The element is scrolled into view first. `selector` clicks the middle of the first VISIBLE, ENABLED
+    match (non-zero size, not display:none / visibility:hidden, not disabled / aria-disabled="true"):
+    hidden or disabled matches before it are skipped, and the result says `matches` (how many elements
+    the selector matched) and `match_index` (0-based, document order, of the one clicked). Matches but
+    none fits = an error naming the count and why ("3 element(s) match but none is visible and enabled:
+    2 hidden, 1 disabled"); nothing is clicked. `text` takes
     the innermost visible element carrying the text (case-insensitive; the shortest such text wins), or
     its clickable ancestor (a, button, role=button/link, label, ...), and clicks the middle of the text
     itself when that point lands on the element, else the element's middle (`clicked.on` = "text" or

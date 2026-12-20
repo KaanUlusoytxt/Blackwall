@@ -85,6 +85,9 @@ class AgentBrowserError(Exception):
 # order and a wide wrapper with the same text is not what was meant), then its clickable ancestor if any.
 # The click goes to the middle of the text itself (a Range over it) when that point lands on the element,
 # else to the middle of the element's box: a link at the edge of a wide block is hit, not the block's middle.
+# By selector: the first match that is visible (non-zero box, not display:none / visibility:hidden) and not
+# disabled (:disabled, aria-disabled="true"), as browser_type picks its field; ``matches`` (how many) and
+# ``match_index`` (0-based, document order) say which one. Matches but none fits: {error} naming why.
 _FIND_JS = r"""
 (function (sel, text) {
   var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
@@ -110,8 +113,29 @@ _FIND_JS = r"""
     range.selectNodeContents(e);       // the text spans several nodes: the first line box of the element's text
     return firstRect(range);
   }
-  var el = null, hit = null, want = '';
-  if (sel) { el = document.querySelector(sel); }
+  function why(e) {               // '' = clickable, else why not (selector path)
+    var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return 'hidden';
+    if (!(r.width > 0 && r.height > 0)) return 'zero size';
+    if ((e.matches && e.matches(':disabled')) || e.getAttribute('aria-disabled') === 'true') return 'disabled';
+    return '';
+  }
+  var el = null, hit = null, want = '', matches = 0, index = -1;
+  if (sel) {
+    var found = document.querySelectorAll(sel), seen = {};
+    matches = found.length;
+    if (!matches) return null;
+    for (var j = 0; j < found.length; j++) {
+      var w = why(found[j]);
+      if (!w) { el = found[j]; index = j; break; }
+      seen[w] = (seen[w] || 0) + 1;
+    }
+    if (!el) {
+      var parts = [];
+      for (var k in seen) parts.push(seen[k] + ' ' + k);
+      return {error: matches + ' element(s) match but none is visible and enabled: ' + parts.join(', ')};
+    }
+  }
   else {
     want = text.trim().toLowerCase();
     var best = null, bestLen = 1e9;
@@ -134,7 +158,9 @@ _FIND_JS = r"""
     var tx = box.left + box.width / 2, ty = box.top + box.height / 2, at = document.elementFromPoint(tx, ty);
     if (at && (at === el || el.contains(at))) { x = tx; y = ty; on = 'text'; }
   }
-  return {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
+  var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
+  if (sel) { out.matches = matches; out.match_index = index; }
+  return out;
 })(%s, %s)
 """
 
@@ -744,11 +770,16 @@ class AgentSession:
         with self.lock, self._acting():
             sid = self._ensure_page()
             on = None
+            picked: dict = {}
             if selector or text:
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
                 if not pos:
                     raise AgentBrowserError(f"No element found for {'selector ' + repr(selector) if selector else 'text ' + repr(text)}.")
+                if pos.get("error"):
+                    raise AgentBrowserError(f"Nothing clicked: {pos['error']} for selector {selector!r}.")
                 x, y, on = pos["x"], pos["y"], pos.get("on")
+                if selector:
+                    picked = {"matches": pos.get("matches"), "match_index": pos.get("match_index")}
             elif x is None or y is None:
                 raise AgentBrowserError("Give a selector, text, or both x and y.")
             before = {t["targetId"] for t in self._pages()}
@@ -758,7 +789,8 @@ class AgentSession:
                 self.b.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **extra}, sid)
             self._follow_new_tab(before)
             time.sleep(0.15)
-            return {"clicked": {"x": round(x, 1), "y": round(y, 1), **({"on": on} if on else {})}, **self.info()}
+            return {"clicked": {"x": round(x, 1), "y": round(y, 1), **({"on": on} if on else {})}, **picked,
+                    **self.info()}
 
     def type(self, text: str, selector: Optional[str] = None, clear: bool = False,
              submit: bool = False) -> dict:
