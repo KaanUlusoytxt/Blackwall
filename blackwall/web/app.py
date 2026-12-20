@@ -833,7 +833,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     data = b""
     try:
         data = rawrequest.send(host, port, scheme == "https", wire, timeout=reqdata.timeout,
-                               head_request=method.upper() == "HEAD")
+                               head_request=method.upper() == "HEAD", notes=notes)
         if not data:
             error = "no response (connection closed or timed out)"
     except OSError as exc:
