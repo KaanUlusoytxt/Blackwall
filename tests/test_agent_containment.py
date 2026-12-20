@@ -348,6 +348,27 @@ def test_find_subdomains_in_scope_domain_is_accepted(lab, monkeypatch):
     assert lab.api.post("/api/recon/subdomains", json={"domain": "victim.example"}).status_code == 200
 
 
+@pytest.mark.parametrize("path", ["/api/recon/subdomains", "/api/recon/probe"])
+def test_find_subdomains_takes_only_a_named_domain_or_the_root_of_a_wildcard(lab, monkeypatch, path):
+    """With *.victim.example in scope an agent could look up <data>.victim.example: the label it chose went to
+    crt.sh / HackerTarget, a narrow channel out of the cage. Only a domain named in the scope, or the root of a
+    wildcard entry, is taken."""
+    from blackwall import recon
+    looked: list[str] = []
+
+    async def none(domain, **k):
+        looked.append(domain)
+        return {"domain": domain, "hosts": [], "sources": {"crtsh": {"count": 0}}}
+    monkeypatch.setattr(recon, "subdomains", none)
+    _set_scope("*.victim.example", "api.other.example")
+    for bad in ("s3cr3t-data.victim.example", "a.b.victim.example", "x.api.other.example", "other.example"):
+        r = lab.api.post(path, json={"domain": bad})
+        assert r.status_code == 403 and "scope" in r.text.lower(), (bad, r.text)
+    for good in ("victim.example", "api.other.example", "*.victim.example"):
+        assert lab.api.post(path, json={"domain": good}).status_code == 200, good
+    assert not any("s3cr3t" in d or d.startswith(("a.", "x.")) for d in looked)
+
+
 def test_race_out_of_scope(lab):
     _allow_race(lab.api)
     r = lab.api.post("/api/race/run", json={"host": "127.0.0.2", "port": lab.out.port, "count": 3, "timeout": 3,

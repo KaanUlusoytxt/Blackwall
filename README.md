@@ -206,7 +206,7 @@ first-class tool calls and help you work a target end to end:
 | `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
 | `get_target_job` | The current result of a `crawl` / `discover_content` job (sends nothing). |
 | `cancel_target_job` | Stop a running `crawl` / `discover_content` job that your token started. |
-| `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. |
+| `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. Only a domain the scope names (a host entry, or the root of a `*.domain` entry). |
 | `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location, through scope, rate limit and History. |
 | `get_probe_job` | The current result of a `probe_hosts` job (sends nothing; use it instead of calling `probe_hosts` again). |
 | `exploit_server` | Drive a PortSwigger-style exploit server: `STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM` or `ACCESS_LOG`. |

@@ -2177,11 +2177,33 @@ def _recon_job_out(job: dict) -> dict:
     return out
 
 
+def _scope_named_domains(cfg: dict) -> set[str]:
+    """The domains the scope NAMES: each plain host entry and the root of each ``*.domain`` entry (port
+    dropped). Globs (``*api*.example.*``) and IP entries name no domain."""
+    out: set[str] = set()
+    for e in cfg.get("allowed_hosts") or []:
+        host, _, port = e.rpartition(":")
+        e = host if port.isdigit() and host else e
+        if e.startswith("*."):
+            e = e[2:]
+        if e and "*" not in e and "/" not in e:
+            out.add(config.bare_host(e))
+    return out
+
+
 def _agent_domain_in_scope(domain: str) -> None:
     """An agent may only enumerate a domain that is in a defined scope: the lookup sends the name to
-    third-party services (crt.sh, hackertarget) and the found hosts are then probed."""
-    if netguard.agent_ctx.get() and not config.host_in_strict_scope(domain):
+    third-party services (crt.sh, hackertarget) and the found hosts are then probed. And only a domain the
+    scope NAMES (a host entry, or the root of a ``*.domain`` entry): any name under a wildcard would let the
+    agent put a label of its choice (``<data>.target.com``) into a request to those third parties."""
+    if not netguard.agent_ctx.get():
+        return
+    cfg = config.load()
+    if not config.host_in_strict_scope(domain, cfg):
         raise HTTPException(403, f"Kapsam dışı host: {domain} (agent needs the domain in a defined scope)")
+    if config.bare_host(domain) not in _scope_named_domains(cfg):
+        raise HTTPException(403, f"Kapsam dışı host: {domain} (an agent may look up only a domain the scope names: "
+                                 f"a host entry or the root of a *.domain entry, not a name under a wildcard)")
 
 
 async def _subdomain_lookup(domain: str) -> dict:

@@ -2384,7 +2384,8 @@ def find_subdomains(domain: str, timeout: float = 90.0) -> dict:
     restricted to the domain. Feed the result to probe_hosts.
 
     Args:
-        domain: e.g. "example.com".
+        domain: e.g. "example.com": a domain the scope names (a host entry, or the root of a
+            "*.example.com" entry); a name under a wildcard entry is refused.
         timeout: seconds to wait for the sources (they can be slow/flaky; retried).
     """
     _check_blackwall_running()
