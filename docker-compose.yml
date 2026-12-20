@@ -6,6 +6,8 @@ services:
       # Loopback only: the proxy and UI have no login beyond the local token.
       - "127.0.0.1:8000:8000"
       - "127.0.0.1:8080:8080"
+    # compose puts this project on a network of its own: containers of other projects (and on the default
+    # bridge) cannot reach the proxy (8080) or the agent listener (8081). Do not add services to this file.
     volumes:
       - blackwall-data:/data
     restart: unless-stopped

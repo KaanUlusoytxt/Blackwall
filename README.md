@@ -48,11 +48,17 @@ Options: `--proxy-port 8080`, `--agent-proxy-port` (default proxy port + 1), `--
 ```bash
 git clone https://github.com/KaanUlusoytxt/Blackwall.git && cd Blackwall
 docker build -t blackwall .
-docker run --rm -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 -v blackwall-data:/data blackwall
-# or: docker compose up --build
+docker network create blackwall-net    # once: a network of its own, see below
+docker run --rm --network blackwall-net -p 127.0.0.1:8000:8000 -p 127.0.0.1:8080:8080 -v blackwall-data:/data blackwall
+# or: docker compose up --build        (compose gives the project its own network)
 ```
 
-Open the one-time `Login  : http://127.0.0.1:8000/login?launch=...` URL that the container prints (`docker compose logs` with compose; it works once). The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
+Open the one-time `Login  : http://127.0.0.1:8000/login?launch=...` URL that the container prints (`docker compose logs` with compose; it works once). The `blackwall-data` volume keeps the database, the mitmproxy CA and your settings. Always publish the ports on `127.0.0.1` as above: the container listens on `0.0.0.0`, and exposing the proxy/UI to your network hands them to anyone on it. Two Docker-specific risks:
+
+- **Other containers.** Publishing on `127.0.0.1` keeps the ports off your network, but inside Docker the container still listens on `0.0.0.0`: on the default `bridge` network every other container reaches its proxy (`8080`, no login: an open proxy into whatever the scope allows, everything with the scope off) and the agent listener (`8081`, not published). Run it on a network of its own (`--network blackwall-net` above; compose does this by itself) so no other container shares it. The UI / API (`8000`) still needs the per-launch token.
+- **Chromium without its sandbox.** Docker's default seccomp profile does not let Chromium create the user namespaces its sandbox needs, so the image sets `BLACKWALL_CHROME_NO_SANDBOX=1`: the headless Chromium of the DOM scanner / JS crawl / CSTI checks renders target pages without the renderer sandbox, so a renderer exploit in a target page runs as the container user (non-root, uid 1000, inside the container, with `/data` readable: DB, config, token, CA key). Keep the image's Chromium updated (rebuild), or build with `--build-arg WITH_CHROMIUM=0` if you do not need those three features. To run with the sandbox, start the container with a seccomp profile that allows `unshare` / `clone` with `CLONE_NEWUSER` (e.g. Chromium's published `chrome.json`) and `-e BLACKWALL_CHROME_NO_SANDBOX=0`; this is not tested in CI. Never use `--privileged` or `--cap-add SYS_ADMIN` for it.
+
+The Chromium layer adds ~400 MB; `--build-arg WITH_CHROMIUM=0` builds a slim image without those three features. The one-click browser button is meant for a local install — in Docker, point your own browser at `127.0.0.1:8080` instead.
 
 **3. From source** — for hacking on Blackwall:
 

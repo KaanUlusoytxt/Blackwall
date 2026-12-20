@@ -31,7 +31,9 @@ reach out-of-scope addresses for a caged agent; the engine's `send_request` send
 the in-scope target (Host header injection is a test technique), so a shared front end (CDN, virtual hosts) that
 routes by `Host` can answer for another site (README, "Domain fronting through `send_request`"); the agent proxy
 listener does refuse a `Host` / `:authority` / SNI outside the strict scope; the cage's listed known limits
-(README, "Agent cage").
+(README, "Agent cage"). In Docker, Chromium runs without its sandbox unless you give the container a seccomp profile that
+allows user namespaces, and the container's proxy is reachable by every container on the same Docker network
+(README, "Docker": run it on a network of its own).
 
 ## Supported versions
 
