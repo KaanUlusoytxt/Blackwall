@@ -11,6 +11,7 @@ the program and attaches the proof (screenshots, PoC page) before sending.
 """
 from __future__ import annotations
 
+import re
 import shlex
 from typing import Optional
 
@@ -163,7 +164,8 @@ def _headers(pairs: list, redact: bool) -> list[tuple[str, str]]:
 
 def curl_command(flow: dict, redact: bool = True) -> str:
     """One curl line that sends the same request (headers as sent, body verbatim)."""
-    parts = ["curl", "-i", "-s", "-k", "-X", flow["method"], shlex.quote(flow["url"])]
+    # the method is quoted too: it is stored as sent, and a page / agent can send any token as a method
+    parts = ["curl", "-i", "-s", "-k", "-X", shlex.quote(flow["method"]), shlex.quote(flow["url"])]
     for k, v in _headers(flow["req_headers"], redact):
         if k.lower() in _SKIP_CURL or k.startswith(":"):
             continue
@@ -199,6 +201,27 @@ def _raw(flow: dict, redact: bool, limit: int) -> tuple[str, str]:
     return cut(req.rstrip()), cut(resp.rstrip())
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _visible(text: str) -> str:
+    """Control, line-break and bidi characters as ``\\n`` / ``\\u202e`` escapes: the text stays on one line."""
+    def esc(m: "re.Match[str]") -> str:
+        c = m.group(0)
+        return {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(c, f"\\u{ord(c):04x}")
+    return _CONTROL.sub(esc, text)
+
+
+def _code(text: str) -> str:
+    """Inline Markdown code span for target-controlled text (URL, parameter): one line, and a backtick run
+    longer than any inside it, so a backtick cannot close the span and the rest cannot become Markdown."""
+    text = _visible(str(text))
+    run = max((len(r) for r in re.findall(r"`+", text)), default=0)
+    tick = "`" * (run + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") or not text.strip() else ""
+    return f"{tick}{pad}{text}{pad}{tick}"
+
+
 def _fence(text: str, lang: str = "") -> str:
     tick = "```"
     while tick in text:
@@ -217,13 +240,14 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
     cwe_id, cwe_name = CWE.get(issue["type"], (None, None))
     weakness = f"CWE-{cwe_id}: {cwe_name}" if cwe_id else ""
     where = issue["url"]
-    point = f" ({issue['detail']})" if issue.get("detail") else ""
-    title = f"{issue['name']} — {issue['host']}{issue['path']}"
+    point = f" ({_code(issue['detail'])})" if issue.get("detail") else ""
+    # the title is plain text (one line): target-controlled host / path cannot add lines to it
+    title = " ".join(_visible(f"{issue['name']} — {issue['host']}{issue['path']}").split())
     impact = IMPACT.get(_IMPACT_KEY.get(issue["type"], "disclosure"), IMPACT["disclosure"])[li]
 
     md = [f"## {L('Özet', 'Summary')}", "",
           f"{issue['description']}".strip(), "",
-          f"- **{L('Adres', 'URL')}:** `{where}`" + point]
+          f"- **{L('Adres', 'URL')}:** {_code(where)}" + point]
     if weakness:
         md.append(f"- **{L('Zafiyet', 'Weakness')}:** {weakness}")
     md.append(f"- **{L('Güven', 'Confidence')}:** {issue['confidence']} ({issue['origin']})")
