@@ -319,6 +319,48 @@ def _stream_too_large(chunks: list) -> bool:
 _STREAM_TOO_LARGE = "event stream: body too large; truncated"
 
 
+class _StreamBody:
+    """An event stream's body, read from the wire: decoded as Content-Encoding says while that works; if decoding
+    fails, the wire bytes are kept and shown with a note (as ``_set_body`` does for a plain body) instead of
+    httpx's DecodingError losing the whole response."""
+
+    def __init__(self, resp: httpx.Response) -> None:
+        self.enc = resp.headers.get("content-encoding", "")
+        self.decoder = resp._get_content_decoder()   # the decoder httpx's own iter_bytes uses
+        self.raw: list[bytes] = []
+        self.decoded: list[bytes] = []
+        self.failed: Optional[str] = None
+
+    def add(self, chunk: bytes) -> None:
+        self.raw.append(chunk)
+        if self.failed is None:
+            try:
+                out = self.decoder.decode(chunk)
+            except httpx.DecodingError as exc:
+                self.failed = type(exc).__name__
+            else:
+                if out:
+                    self.decoded.append(out)
+
+    @property
+    def chunks(self) -> list[bytes]:
+        return self.raw if self.failed else self.decoded
+
+    def finish(self, resp: httpx.Response, note: Optional[str]) -> None:
+        if self.failed is None:
+            try:
+                tail = self.decoder.flush()
+            except httpx.DecodingError as exc:
+                self.failed = type(exc).__name__
+            else:
+                if tail:
+                    self.decoded.append(tail)
+        if self.failed:
+            bad = f"Content-Encoding: {self.enc} could not be decoded ({self.failed}); raw body shown"
+            note = f"{note}; {bad}" if note else bad
+        _finish(resp, self.chunks, note)
+
+
 def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
     """client.send that reads event streams up to the JSON-RPC response.
 
@@ -331,19 +373,19 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
         if not _is_stream(resp):
             _set_body(resp, *_read_raw_sync(resp))
             return resp
-        rpc_id, chunks, note = _rpc_id(req.content), [], None
+        rpc_id, body, note = _rpc_id(req.content), _StreamBody(resp), None
         try:
-            for chunk in resp.iter_bytes():
-                chunks.append(chunk)
-                if _stream_too_large(chunks):
+            for chunk in resp.iter_raw():
+                body.add(chunk)
+                if _stream_too_large(body.chunks):
                     note = _STREAM_TOO_LARGE
                     break
-                if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
+                if rpc_id is not None and sse_has_response(b"".join(body.chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break
         except httpx.TimeoutException:
             note = "event stream: still open at the timeout; showing what arrived"
-        _finish(resp, chunks, note)
+        body.finish(resp, note)
         return resp
     finally:
         resp.close()
@@ -358,19 +400,19 @@ async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redir
         if not _is_stream(resp):
             _set_body(resp, *(await _read_raw_async(resp)))
             return resp
-        rpc_id, chunks, note = _rpc_id(req.content), [], None
+        rpc_id, body, note = _rpc_id(req.content), _StreamBody(resp), None
         try:
-            async for chunk in resp.aiter_bytes():
-                chunks.append(chunk)
-                if _stream_too_large(chunks):
+            async for chunk in resp.aiter_raw():
+                body.add(chunk)
+                if _stream_too_large(body.chunks):
                     note = _STREAM_TOO_LARGE
                     break
-                if rpc_id is not None and sse_has_response(b"".join(chunks), rpc_id):
+                if rpc_id is not None and sse_has_response(b"".join(body.chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break
         except httpx.TimeoutException:
             note = "event stream: still open at the timeout; showing what arrived"
-        _finish(resp, chunks, note)
+        body.finish(resp, note)
         return resp
     finally:
         await resp.aclose()
