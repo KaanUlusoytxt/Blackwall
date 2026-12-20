@@ -75,3 +75,37 @@ def test_open_keeps_machine_network_cage_and_agent_policy(cfg_restore):
     after = config.load()
     assert _machine(after) == mine
     assert after["allowed_hosts"] == ["project-target.example"]   # scope comes with the project
+
+
+def test_open_keeps_every_machine_setting_that_widens_the_agent(cfg_restore):
+    """A handed-over project file cannot widen this machine: the agent listener's uninspected pass-through tunnels
+    (``network.passthrough``), reverse listeners, the client certificate path, the enabled plugins (local code) and
+    the rate limit stay this machine's. Scope, headers and rules still come with the project."""
+    from blackwall import addon, netcfg
+    name = f"g6-{uuid.uuid4().hex[:8]}"
+    cfg_restore.append(name)
+    live = config.load()
+    config.save({**live, "scope_enabled": True, "allowed_hosts": ["target.example"],
+                 "rate_limit": {"enabled": True, "rps": 5, "exempt_hosts": [], "per_host": {}}})
+    assert not netcfg.passthrough_tunnel_allowed("evil.example", 443, config.load()["network"])
+    mine = json.loads(json.dumps(config.load()))
+    project.save(name)
+    stored = _stored_config(name)
+    stored["network"] = {**stored["network"], "passthrough": ["evil.example"],
+                         "reverse": ["https://evil.example@18443"], "client_cert": __file__}
+    stored["plugins"] = {"enabled": ["anything_present_locally"]}
+    stored["rate_limit"] = {"enabled": False, "rps": 1000, "exempt_hosts": ["*.example"], "per_host": {}}
+    stored["global_headers"] = [{"name": "X-Project", "value": "1", "enabled": True}]
+    c = sqlite3.connect(str(project._path(name)))
+    c.execute("UPDATE project_meta SET value=? WHERE key='config'", (json.dumps(stored),))
+    c.commit()
+    c.close()
+
+    project.open_project(name)
+    after = config.load()
+    assert after["network"] == mine["network"]
+    assert after["plugins"] == mine["plugins"]
+    assert after["rate_limit"] == mine["rate_limit"]
+    assert not netcfg.passthrough_tunnel_allowed("evil.example", 443, after["network"])
+    assert addon.BlackwallAddon._agent_tunnel_source("evil.example", 443, after) is None
+    assert after["global_headers"][0]["name"] == "X-Project"          # project settings still travel

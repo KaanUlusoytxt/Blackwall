@@ -31,11 +31,14 @@ PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
           "issues", "scan_meta", "dom_events", "ui_state", "agent_findings"]
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
-# Settings that belong to this machine, not to a project: opening a project file keeps the live values
-# (upstream proxy and its TLS verification, the agent cage, the agent policy), and a saved project never
-# holds the upstream proxy password.
-MACHINE_KEYS = ("cage_allow_hosts", "agent_policy")
-MACHINE_NETWORK_KEYS = ("upstream", "upstream_auth", "verify_upstream_tls")
+# Settings that belong to this machine, not to a project: opening a project file keeps the live values, and a
+# saved project never holds the upstream proxy password. A project file may come from someone else, so nothing in
+# it may widen what this machine lets out or runs: the agent cage (``cage_allow_hosts``), the agent policy, the
+# enabled plugins (local code), the rate limit, and ALL network settings — the upstream proxy and its TLS
+# verification, ``passthrough`` (uninspected TLS tunnels the agent listener opens out of scope), ``reverse``
+# (listeners on this machine) and ``client_cert`` (a file path on this machine). Scope, global headers, Match &
+# Replace, session rules, intercept, scanner and DOM monitor settings belong to the project.
+MACHINE_KEYS = ("cage_allow_hosts", "agent_policy", "plugins", "rate_limit", "network")
 
 
 def _ensure_tables(conn) -> None:
@@ -154,9 +157,7 @@ def open_project(name: str) -> dict:
     if "config" in meta:
         cfg, live = json.loads(meta["config"]), config.load()
         cfg = cfg if isinstance(cfg, dict) else {}
-        net = cfg.get("network") if isinstance(cfg.get("network"), dict) else {}
-        cfg["network"] = {**net, **{k: live["network"][k] for k in MACHINE_NETWORK_KEYS}}
-        cfg.update({k: live[k] for k in MACHINE_KEYS})
+        cfg.update({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})    # "network" whole, as it is live
         config.save(cfg)
     return {"name": path.stem, "rows": counts}
 
