@@ -154,9 +154,10 @@ def request_names(method: str, target: str, host_values: Iterable[str],
 
 
 def _split_head(head: Union[str, bytes]) -> tuple[str, str, list[str]]:
-    """(method, target, Host values) of a request head (text or wire bytes; LF or CRLF)."""
+    """(method, target, Host values) of a request head (text or wire bytes; CRLF, LF or a lone CR ends a line:
+    some servers split header lines on a bare CR)."""
     text = head.decode("latin-1") if isinstance(head, (bytes, bytearray)) else head
-    text = text.replace("\r\n", "\n").lstrip("\n")
+    text = text.replace("\r\n", "\n").replace("\r", "\n").lstrip("\n")
     head_text = text.split("\n\n", 1)[0]
     lines = head_text.split("\n")
     parts = lines[0].split() if lines else []

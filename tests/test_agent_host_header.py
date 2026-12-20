@@ -445,3 +445,16 @@ def test_grammar_agent_listener_uses_the_same_rule(monkeypatch):
     for host in GRAMMAR_HARD + ["evil.example:1:x.corp.test", "x.corp.test:1:y.corp.test"]:
         assert reason(host), host
     assert reason("x.corp.test") is None and reason("x.corp.test:443") is None
+
+
+# -- a lone CR ends a line too (some servers split header lines on it) ----------------------------------
+def test_wire_names_bare_cr_is_a_line_end(hlab):
+    names = hostguard.wire_names(b"GET / HTTP/1.1\r\nHost: a.test\r\nX: a\rHost: admin.corp.test\r\n\r\n")
+    assert ("Host header", " admin.corp.test") in names
+    _allow_race(hlab.api)
+    req = f"GET / HTTP/1.1\r\nHost: {hlab.hostport}\r\nX: a\rHost: admin.corp.test\r\n\r\n"
+    r = hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "tls": False, "request": req,
+                                             "count": 1, "sync_mode": "last-byte", "timeout": 5})
+    body = r.json()
+    assert r.status_code == 403 or "no parameter allows it" in (body.get("error") or ""), r.text
+    assert hlab.inn.hits == 0
