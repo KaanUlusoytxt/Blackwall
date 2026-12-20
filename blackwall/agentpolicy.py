@@ -774,27 +774,21 @@ def _hops(follow: bool) -> int:
 
 
 def _authz_flows(b: dict, cap: int) -> tuple[int, set]:
-    """(how many History flows the job will test at most, their methods), selected the way the
-    engine selects them (flow ids, else host + path prefix)."""
-    ids = list(b.get("flow_ids") or [])
+    """(how many History flows the job will test at most, the methods of the requests it will REPLAY). The
+    selection is the engine's own (``web.app.authz_selection``: same source filter, row window, dedup, agent
+    scope filter, ``skip_writes`` and cap), so old requests cannot be pushed out of a shorter window here while
+    the engine still replays them."""
+    ids = [int(i) for i in list(b.get("flow_ids") or [])[:500]]
+    if not ids and not b.get("host"):
+        return cap, set()
     conn = db.connect()
     try:
-        if ids:
-            ids = [int(i) for i in ids[:500]]
-            rows = conn.execute(f"SELECT method FROM flows WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
-            return len(ids), {str(r[0]).upper() for r in rows}
-        host = b.get("host")
-        if host:
-            sql, args = "SELECT method FROM flows WHERE host = ?", [str(host)]
-            prefix = b.get("path_prefix")
-            if prefix and prefix != "/":
-                sql += " AND path LIKE ? ESCAPE '\\'"
-                args.append(str(prefix).replace("%", "\\%").replace("_", "\\_") + "%")
-            rows = conn.execute(sql + " ORDER BY id DESC LIMIT 2000", args).fetchall()
-            return cap, {str(r[0]).upper() for r in rows}
+        sel = _engine().authz_selection(conn, ids, b.get("host"), b.get("path_prefix"), bool(b.get("skip_writes")),
+                                        cap, True)
     finally:
         conn.close()
-    return cap, set()
+    methods = {str(base.method or "").upper() for _f, base in sel["bases"]}
+    return (len(ids) if ids else cap), methods
 
 
 def _plan_send_request(m) -> tuple[int, list[dict], dict]:

@@ -2426,6 +2426,29 @@ def _authz_session_flow(fid: int, body: AuthzIn):
     return r, host, fh, authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
 
 
+def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_requests: int, agent: bool) -> dict:
+    """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
+    (``agentpolicy._authz_flows``), so the methods the policy judges (``unsafe_methods`` approval) are exactly the
+    ones the engine sends. ``bases``: replayed, ``writes``: skipped (``skip_writes``), ``selected``: everything
+    matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit."""
+    # select everything first: requests cut by max_requests are counted and reported, never silently dropped
+    sb = ScanIn(flow_ids=list(flow_ids or []), host=host, path_prefix=path_prefix, max_requests=1_000_000)
+    # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
+    window: dict = {}
+    selected = _scan_bases(conn, sb, window)
+    if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
+        selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
+    cap = max(1, min(int(max_requests), 1000))
+    writes: list = []
+    if skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
+        writes = [(f, b) for f, b in selected if authz.is_write(b.method)]
+        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method)]
+    else:
+        selected_run = selected
+    return {"selected": selected, "writes": writes, "run": selected_run, "bases": selected_run[:cap], "window": window,
+            "cap": cap}
+
+
 @app.post("/api/authz")
 async def api_authz(body: AuthzIn):
     low = authz.parse_header_lines(body.low_headers)
@@ -2469,25 +2492,14 @@ async def api_authz(body: AuthzIn):
             re.compile(body.enforce_regex)
         except re.error as exc:
             raise HTTPException(400, f"Geçersiz regex: {exc}")
-    # select everything first: requests cut by max_requests are counted and reported, never silently dropped
-    sb = ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix, max_requests=1_000_000)
-    # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
-    window: dict = {}
     conn = db.connect()
     try:
-        selected = _scan_bases(conn, sb, window)
+        sel = authz_selection(conn, body.flow_ids, body.host, body.path_prefix, body.skip_writes, body.max_requests,
+                              bool(netguard.agent_ctx.get()))
     finally:
         conn.close()
-    if netguard.agent_ctx.get():   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
-        selected = [(f, b) for f, b in selected if _agent_may_read(httpx.URL(b.url).host)]
-    cap = max(1, min(body.max_requests, 1000))
-    writes: list = []
-    if body.skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
-        writes = [(f, b) for f, b in selected if authz.is_write(b.method)]
-        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method)]
-    else:
-        selected_run = selected
-    bases = selected_run[:cap]
+    selected, writes, bases, window, cap = sel["selected"], sel["writes"], sel["bases"], sel["window"], sel["cap"]
+    selected_run = sel["run"]
     if not bases and not writes:
         raise HTTPException(400, "Taranacak istek bulunamadı")
     skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
