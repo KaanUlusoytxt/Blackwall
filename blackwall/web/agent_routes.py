@@ -6,6 +6,7 @@ the policy, minting tokens and reading the audit log are therefore impossible fo
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import threading
 import time
@@ -276,7 +277,10 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
             release()
 
     try:
-        threading.Thread(target=work, name=f"verify-{fid}", daemon=True).start()
+        # The thread runs in a COPY of this call's context: the agent flag (netguard's internal-address guard and the
+        # strict scope), the flow owner and the budget key must follow the replays, as they do for to_thread.
+        threading.Thread(target=contextvars.copy_context().run, args=(work,), name=f"verify-{fid}",
+                         daemon=True).start()
     except BaseException:                                        # the thread never ran: free the slot again
         release()
         raise
