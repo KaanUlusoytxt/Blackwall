@@ -456,8 +456,10 @@ def value_key(value: str) -> str:
 
 
 def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
-          data: Optional[dict] = None) -> Verdict:
-    """The rule above for the names one request addresses; ``connect`` is the host it is dialled to."""
+          data: Optional[dict] = None, unscoped: bool = False) -> Verdict:
+    """The rule above for the names one request addresses; ``connect`` is the host it is dialled to. ``unscoped``
+    (``netguard.allow_unscoped``: a named third-party lookup such as find_subdomains' crt.sh) exempts from (b) the
+    one name that IS the dialled host (canonical spelling); (a) and every other name are judged as always."""
     data = data if data is not None else config.load()
     conn = config.bare_host(connect)
     v = Verdict(connect=conn)
@@ -478,7 +480,7 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
             out_of_scope = True
             key = value[:120]
         else:
-            out_of_scope = not config.host_in_strict_scope(h, data)
+            out_of_scope = not config.host_in_strict_scope(h, data) and not (unscoped and h == conn)
             key = h
         if out_of_scope:
             ok = (allow is True) or (isinstance(allow, frozenset) and key in allow)
@@ -527,7 +529,7 @@ def check(names: list[tuple[str, str]], connect: str, *, audit: bool = True) -> 
     """Judge (agent calls only; None for human traffic). Does not raise: ``.refused`` says why."""
     if not netguard.agent_ctx.get():
         return None
-    v = judge(names, connect, _allow.get())
+    v = judge(names, connect, _allow.get(), unscoped=netguard._unscoped.get())
     if audit and (v.refused or v.foreign):
         _audit(v, names)
     return v

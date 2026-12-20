@@ -539,3 +539,41 @@ def test_wire_h2_single_packet_body_is_judged(hlab):
         netguard.agent_ctx.reset(tok)
     assert "no parameter allows it" in (out.get("error") or ""), out
     assert hlab.inn.hits == 0
+
+
+# -- a named third-party lookup (netguard.allow_unscoped: find_subdomains' sources) ---------------------------
+def test_unscoped_lookup_may_address_the_host_it_dials(hlab, monkeypatch):
+    import asyncio
+    import socket
+
+    import httpx
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo",
+                        lambda h, *a, **kw: real("127.0.0.1" if h == "thirdparty.test" else h, *a, **kw))
+    url = f"http://thirdparty.test:{hlab.inn.port}/lookup"
+
+    async def get(headers=None, unscoped=True):
+        tok = netguard.agent_ctx.set(True)
+        hostguard.begin_call()
+        try:
+            with (netguard.allow_unscoped() if unscoped else _Null()):
+                async with httpx.AsyncClient(trust_env=False) as c:
+                    try:
+                        return (await c.get(url, headers=headers)).status_code
+                    except httpx.HTTPError as exc:
+                        return str(exc)
+        finally:
+            netguard.agent_ctx.reset(tok)
+    assert asyncio.run(get()) == 200                                       # its own name: allowed
+    assert "outside the scope" in asyncio.run(get({"Host": "other.test"}))   # another foreign name: still (b)
+    assert "no parameter allows it" in asyncio.run(get({"Host": "localhost"}))
+    assert isinstance(asyncio.run(get(unscoped=False)), str)                 # without the exemption: refused
+    assert hlab.inn.hits == 1
+
+
+class _Null:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
