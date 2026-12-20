@@ -577,3 +577,31 @@ class _Null:
 
     def __exit__(self, *exc):
         return False
+
+
+# -- a malformed foreign value is keyed by the WHOLE value (report, audit, replay permission) --------------------
+def test_foreign_key_binds_the_whole_value(hlab):
+    long = "a" * 118 + ", evil-one.example"
+    other = "a" * 118 + ", totally-other.example"
+    v = _gj(long, True)
+    assert v.refused is None and len(v.foreign) == 1
+    key = v.foreign[0]
+    assert "evil-one.example" in key or "sha256:" in key
+    assert _gj(other, frozenset(v.foreign)).refused                      # same prefix, another value: no replay
+    assert _gj(long, frozenset(v.foreign)).foreign == [key]               # the same value: replay allowed
+    huge = "x.corp.test, " + "b" * 400 + ".evil.example"
+    k2 = _gj(huge, True).foreign[0]
+    assert "sha256:" in k2 and len(k2) < 300
+    assert _gj(huge[:-1] + "f", frozenset({k2})).refused
+    # the audit row carries the key and the pieces a server could read
+    hlab.api.lab_url = hlab.url
+    r = _send(hlab.api, long, allow_foreign_host=True)
+    assert r.status_code == 200 and r.json()["foreign_host"] == [key], r.text
+    row = [x for x in _host_rows(hlab.api) if x["decision"] == "allowed"][-1]
+    assert row["summary"]["foreign_host"] == key
+    assert "evil-one.example" in row["summary"]["pieces"]
+    conn = db.connect()
+    try:
+        assert db.get_flow_raw(conn, r.json()["id"])["foreign_host"] == key
+    finally:
+        conn.close()

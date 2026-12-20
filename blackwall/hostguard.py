@@ -65,6 +65,7 @@ class Verdict:
     refused: Optional[str] = None
     foreign: list[str] = field(default_factory=list)      # names that went under (b)
     vhost: list[str] = field(default_factory=list)        # other in-scope names (c)
+    pieces: dict = field(default_factory=dict)             # foreign malformed value's key -> the names in it
     connect: str = ""
 
     def info(self) -> dict:
@@ -455,6 +456,12 @@ def value_key(value: str) -> str:
     return f"{shown}... (sha256:{digest}, {len(value)} chars)"
 
 
+def _pieces(value: str) -> list[str]:
+    """The name-like pieces of a malformed value (for the audit row): at most 20, each clipped."""
+    runs = [m.group() for b in _bases(value) for m in _NAME_RUN.finditer(b)]
+    return [r[:80] for r in dict.fromkeys(runs)][:20]
+
+
 def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
           data: Optional[dict] = None, unscoped: bool = False) -> Verdict:
     """The rule above for the names one request addresses; ``connect`` is the host it is dialled to. ``unscoped``
@@ -478,7 +485,7 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
         malformed = h is None
         if malformed:
             out_of_scope = True
-            key = value[:120]
+            key = value_key(value)
         else:
             out_of_scope = not config.host_in_strict_scope(h, data) and not (unscoped and h == conn)
             key = h
@@ -497,6 +504,8 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
                 return v
             if key not in v.foreign:
                 v.foreign.append(key)
+                if malformed:
+                    v.pieces[key] = _pieces(value)
         elif h != conn and h not in v.vhost:
             v.vhost.append(h)
     return v
@@ -520,7 +529,8 @@ def _audit(v: Verdict, names: list[tuple[str, str]]) -> None:
     for decision, what in todo:
         try:
             agentpolicy.audit_host(v.connect, what if decision == "foreign" else None,
-                                   v.refused if decision == "blocked" else None)
+                                   v.refused if decision == "blocked" else None,
+                                   pieces=v.pieces.get(what) if decision == "foreign" else None)
         except Exception:  # noqa: BLE001 - the audit log is a record; the decision stands either way
             pass
 

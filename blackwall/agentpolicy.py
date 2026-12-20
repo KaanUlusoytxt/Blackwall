@@ -1220,17 +1220,21 @@ def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) 
                    "requests": sent, "status": None})
 
 
-def audit_host(connect: str, foreign: Optional[str], refused: Optional[str]) -> None:
+def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
+               pieces: Optional[list] = None) -> None:
     """One audit row for a name an agent request addressed beyond its dialled host (``hostguard``): a foreign name
     sent under allow_foreign_host (decision ``allowed``, ``summary.foreign_host``), or a refusal at send time
-    (``blocked-scope``). Called once per (connect host, name) per agent call."""
+    (``blocked-scope``). Called once per (connect host, name) per agent call. ``pieces``: for a malformed value,
+    the name-like pieces in it."""
     cur = current.get()
     if cur is None:
         return
     key, label = cur
     summ = {"connect": clean_text(connect, 120), "token": key}
     if foreign is not None:
-        summ["foreign_host"] = clean_text(foreign, 120)
+        summ["foreign_host"] = clean_text(foreign, 300)     # hostguard.value_key: whole value or prefix + digest
+    if pieces:
+        summ["pieces"] = [clean_text(p, 80) for p in pieces[:20]]     # the names a server could read out of it
     _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "host_header", "method": "-", "path": "-",
                    "summary": summ, "decision": "blocked-scope" if refused else "allowed",
                    "reason": redact(refused, 300) if refused else None, "requests": 0, "status": None})
