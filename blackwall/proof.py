@@ -2464,8 +2464,8 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         if bad:
             return bad
         if marker in _text(d):
-            return _fail(f"the marker is still there after the second reset (check 5): it is not caused by the exploit "
-                         f"(a reset that does not undo it, or a page that follows time / request count)", rp) | extra
+            return _fail("the marker is still there after the second reset (check 5): it is not caused by the exploit "
+                         "(a reset that does not undo it, or a page that follows time / request count)", rp) | extra
         e2, bad = act(aid, "exploit (2nd round)")
         if bad:
             return bad
@@ -2800,7 +2800,6 @@ def _replay_witness(p: dict, rows: dict, rp: Replayer, seen: list, sess_row) -> 
 def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]:
     """None when a flow the fix does not touch answered as it did when it was stored (see the table in
     docs/plans/proof.md). Else why there is no witness."""
-    k = p["kind"]
     pre = "no witness that the target still answers this identity as before (a login, WAF or rate-limit page "
     pre += "looks just like a fix): "
     if needs_session_witness(p, rows):

@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}

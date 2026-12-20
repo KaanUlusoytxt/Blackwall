@@ -1,10 +1,6 @@
 """Browser-powered crawl: headless Chromium through a real Blackwall proxy (mitmdump)."""
 from __future__ import annotations
 
-import os
-import socket
-import subprocess
-import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

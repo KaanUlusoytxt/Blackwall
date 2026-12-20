@@ -194,6 +194,8 @@ def test_authz_reports_untested_requests(engine, wire, scan_scope):  # noqa: F81
             if job["state"] != "running":
                 break
             time.sleep(0.1)
+        tested = [r["flow_id"] for r in job["rows"]]
+        assert len(tested) == 2 and set(tested) <= set(ids)      # max_requests=2 of the 4 flows inserted above
         out = mcp_server._authz_compact(job)
         assert out["truncated"] is True and out["selected"] == 4 and out["not_tested"] == 2
         assert "2 of 4 selected requests were NOT tested" in out["truncated_note"]

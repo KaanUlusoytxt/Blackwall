@@ -45,7 +45,7 @@ def raw_reasons(text: str, update_content_length: bool = True) -> list[str]:
     if len(parts) >= 2 and not parts[1].startswith(("/", "*")):
         reasons.append("absolute-form or unusual request target")
     if len(parts) != 3 or parts[2].upper() not in ("HTTP/1.1", "HTTP/2", "HTTP/2.0"):
-        reasons.append(f"request line is not 'METHOD target HTTP/1.1'")
+        reasons.append("request line is not 'METHOD target HTTP/1.1'")
     names = []
     for h in headers:
         if not h.strip():

@@ -14,7 +14,7 @@ import json
 import re
 import urllib.parse
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # Decoder — each op takes text and returns text, so layers can be chained.

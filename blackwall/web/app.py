@@ -1877,7 +1877,6 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
 
 
 async def _run_scan(job: dict, bases: list) -> None:
-    import random as _random
 
     pace = {"next": 0.0}
     lock = asyncio.Lock()
@@ -3745,8 +3744,8 @@ async def _oast_loop() -> None:
     while OAST_STATE["polling"]:
         try:
             raws = await asyncio.to_thread(client.poll)
-            for raw in raws:
-                n = normalize(raw)
+            for item in raws:
+                n = normalize(item)
                 n["index"] = OAST_STATE["next_index"]
                 OAST_STATE["next_index"] += 1
                 n["received_at"] = time.time()

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from blackwall import payloads, pocgen, raw, target
+from blackwall import payloads, pocgen, target
 from blackwall.web import app as webapp
 
 LOG_HTML = ('<html><body><h1>Access log</h1><pre class=\'\'>'

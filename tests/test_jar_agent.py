@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from blackwall import addon, config, db, mcp_server, session
+from blackwall import addon, mcp_server, session
 from test_agentbrowser_containment import AGENT_PORT, agent_port_env  # noqa: F401
 from test_field_gaps import _scope, engine  # noqa: F401
 from test_tool_options import _cookie_of, _jar

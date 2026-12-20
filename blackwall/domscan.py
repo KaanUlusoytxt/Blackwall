@@ -33,7 +33,7 @@ import random
 import re
 import string
 import time
-from typing import Any, Optional
+from typing import Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from blackwall import cdp, passive

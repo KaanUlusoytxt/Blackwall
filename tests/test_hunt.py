@@ -14,7 +14,6 @@ import pytest
 
 from blackwall import agentpolicy, cage, hunt, security
 from test_agent_containment import Srv, _set_scope, lab  # noqa: F401
-from test_agent_policy_r2 import _minted_client
 from test_agent_policy_review import _send, _set_policy  # noqa: F401
 
 
@@ -595,7 +594,6 @@ def test_M4_forward_records_the_signal_and_reaches_the_inner_process(env_cage_pl
 
 
 def test_L2_revoke_runs_even_if_the_final_status_call_is_interrupted(env_cage_plan, monkeypatch, tmp_path):
-    from blackwall import security
     calls = []
 
     def fake_call(engine, method, path, token, body=None):

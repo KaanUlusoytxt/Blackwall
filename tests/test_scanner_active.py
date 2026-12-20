@@ -146,7 +146,7 @@ def test_out_of_scope_host_header_is_blocked(api, lab, scan_scope):
     before = dict(config.load())
     config.save(dict(before, scope_enabled=False))          # store the flow with scope off
     try:
-        raw = f"GET /xss/text?q=a HTTP/1.1\nHost: evil.test\n\n"
+        raw = "GET /xss/text?q=a HTTP/1.1\nHost: evil.test\n\n"
         fid = api.post("/api/repeater/send", json={"raw": raw, "target": f"http://127.0.0.1:{port}"}).json()["id"]
     finally:
         config.save(before)

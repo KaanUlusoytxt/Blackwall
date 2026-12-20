@@ -11,7 +11,6 @@ name only when the same agent sent the original with ``allow_foreign_host``. The
 """
 from __future__ import annotations
 
-import time
 
 import pytest
 

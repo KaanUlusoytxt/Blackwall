@@ -24,7 +24,7 @@ import json
 import re
 import time
 from typing import Optional
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import urldefrag, urlsplit
 
 from blackwall import cdp, config
 

@@ -103,7 +103,7 @@ async def mine(job: dict, base: active.Base, send: Callable[..., Awaitable[activ
             r = await send(url, headers, body)
             hits = [n for n, v in vals.items() if v in r.text]
             for n in hits:
-                report("hidden-param", f"{where}:{n}", f"{n}={vals[n]}", f"value reflected in the response", r)
+                report("hidden-param", f"{where}:{n}", f"{n}={vals[n]}", "value reflected in the response", r)
             rest = [n for n in group if n not in hits]
             if rest and changed(r):
                 if len(rest) == 1:
