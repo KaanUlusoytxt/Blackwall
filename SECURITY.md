@@ -32,7 +32,12 @@ run_intruder, race) may send a `Host` naming a host outside the scope to the in-
 test), and a shared front end (CDN, virtual hosts) that routes by `Host` can then answer for another site: it is
 off unless asked for, audited, reported in the result and can be set to `ask` / `deny` in the agent policy
 (README, "Host header on the engine's agent send paths"); excluded, loopback, internal and Blackwall-own names are
-refused on every agent path whatever the agent asks; the cage's listed known limits
+refused on every agent path whatever the agent asks, in any reading of a malformed value and in any Host line or
+absolute request line anywhere in the bytes sent (body included, also chunk- and gzip/deflate-decoded). Not covered:
+a name that only DNS maps to an internal address (`localtest.me`, `ip6-localhost`) is judged as a name, not
+resolved; a body compressed another way (brotli, zstd, nested encodings beyond chunked+gzip) or encoded by the
+application (base64, multipart parts transfer-encoded) is searched as sent only, and only the first 8 MiB of a
+decoded body; a streamed request body (not built in memory) is not searched; the cage's listed known limits
 (README, "Agent cage"). In Docker, Chromium runs without its sandbox unless you give the container a seccomp profile that
 allows user namespaces, and the container's proxy is reachable by every container on the same Docker network
 (README, "Docker": run it on a network of its own).
