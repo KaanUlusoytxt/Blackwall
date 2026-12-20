@@ -9,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from blackwall import active, config, db, session, target
+from blackwall import active, db, session, target
 from blackwall.web import app as webapp
-from test_scanner_active import _issues, _scan
+from test_scanner_active import _scan
 from test_scanner_nosql_sspp_csti import _req, _got, lab  # noqa: F401  (lab is a fixture)
 from test_tool_options import _intruder
 

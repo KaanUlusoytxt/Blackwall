@@ -162,22 +162,33 @@ def _plain_batch() -> int:
         conn.close()
 
 
+def _loop_error(last: dict, what: str, exc: BaseException) -> None:
+    """Log a background-loop failure once per distinct error (the loop retries every 1.5 s)."""
+    msg = f"{type(exc).__name__}: {exc}"
+    if last.get(what) != msg:
+        last[what] = msg
+        logging.getLogger("blackwall.passive").error("background %s failed (retrying): %s", what, msg)
+
+
 async def _passive_loop() -> None:
     """Passively scan new History flows in the background (off the event loop)."""
+    last: dict[str, str] = {}
     while True:
         try:
             # decoded search copies for compressed bodies stored by older versions
             if await asyncio.to_thread(_plain_batch):
                 continue
-        except Exception:  # noqa: BLE001
-            pass
+            last.pop("search-copy backfill", None)
+        except Exception as exc:  # noqa: BLE001 — keep the loop alive
+            _loop_error(last, "search-copy backfill", exc)
         try:
             if config.load()["scanner"]["passive"]:
                 n = await asyncio.to_thread(_passive_batch)
+                last.pop("passive scan", None)
                 if n:
                     continue          # more may be waiting: go again right away
-        except Exception:  # noqa: BLE001 — keep the loop alive
-            pass
+        except Exception as exc:  # noqa: BLE001 — keep the loop alive
+            _loop_error(last, "passive scan", exc)
         await asyncio.sleep(1.5)
     security.init_token()
 
@@ -1877,7 +1888,6 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
 
 
 async def _run_scan(job: dict, bases: list) -> None:
-    import random as _random
 
     pace = {"next": 0.0}
     lock = asyncio.Lock()
@@ -3745,8 +3755,8 @@ async def _oast_loop() -> None:
     while OAST_STATE["polling"]:
         try:
             raws = await asyncio.to_thread(client.poll)
-            for raw in raws:
-                n = normalize(raw)
+            for item in raws:
+                n = normalize(item)
                 n["index"] = OAST_STATE["next_index"]
                 OAST_STATE["next_index"] += 1
                 n["received_at"] = time.time()

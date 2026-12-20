@@ -1,1 +1,1 @@
--e .[desktop,dev]
+-e .[desktop,dev,hunt]

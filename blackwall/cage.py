@@ -437,6 +437,27 @@ def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
     return wd
 
 
+def _link_hops(path: str, limit: int = 40) -> list[str]:
+    """Every symlink met while resolving ``path`` (each path component, link by link), in order. A venv's
+    ``bin/python`` from uv points at ``~/.local/share/uv/python/cpython-3.13-<arch>/bin/python3.13``, where
+    ``cpython-3.13-<arch>`` is itself a link to the versioned install: binding only the resolved install leaves
+    the link chain missing in the cage (the home is hidden), so the interpreter is "not found"."""
+    hops: list[str] = []
+    cur = os.path.abspath(path)
+    for _ in range(limit):
+        parts = cur.split(os.sep)
+        for i in range(2, len(parts) + 1):
+            pre = os.sep.join(parts[:i]) or os.sep
+            if os.path.islink(pre):
+                hops.append(pre)
+                target = os.path.join(os.path.dirname(pre), os.readlink(pre))
+                cur = os.path.normpath(os.path.join(target, *parts[i:]))
+                break
+        else:
+            return hops
+    return hops
+
+
 def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
                 sensitive: list[str] | None = None) -> list[str]:
     """Read-only bind list: the Blackwall code and venv, the command's own install dir and --ro paths.
@@ -469,6 +490,14 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
                             "parent of it; binding it would expose your real home. Install Blackwall "
                             "in a subdirectory, or bind just what you need with --ro PATH.")
         add(c)
+    # The links on the way to the interpreter (a uv-managed Python), bound under their own path, but only a link
+    # that resolves inside what is already bound: nothing new becomes visible, the cage only finds its way there.
+    bound = list(out)
+    for link in _link_hops(sys.executable):
+        if any(_within(os.path.realpath(os.path.dirname(link)), b) for b in bound):
+            continue                    # the link's own directory is bound: it is there already
+        if any(_within(os.path.realpath(link), b) for b in bound):
+            add(link, keep_link=True)
     # A source checkout's MCP shim (`mcp_server.py` beside the package) is what `claude mcp add` was
     # told to run; bind the file alone (its directory may hold the DB, tokens and config).
     shim = paths.PACKAGE_DIR.parent / "mcp_server.py"

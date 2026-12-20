@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextvars
 import json
+import logging
 import threading
 import time
 from typing import Any, Literal, Optional
@@ -255,6 +256,7 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
         try:
             res = _charge_and_run(f, True, key, label, p, ids, rows, pl)
         except Exception as exc:  # noqa: BLE001 - never leave a finding stuck in "verifying"
+            logging.getLogger("blackwall.proof").exception("verification of finding #%s failed unexpectedly", fid)
             res = _candidate(f"verification failed unexpectedly ({type(exc).__name__}); nothing was concluded")
         try:
             with lock:
@@ -306,7 +308,11 @@ def _write_interrupted(fid: int, attempts: int) -> None:
         try:
             proof.update_result(fid, "candidate", res)
             return
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            if i == 2:
+                logging.getLogger("blackwall.proof").error(
+                    "finding #%s: its verification result could not be stored (%s: %s); the row may still say "
+                    "'verifying'", fid, type(exc).__name__, exc)
             time.sleep(0.2 * (i + 1))
 
 

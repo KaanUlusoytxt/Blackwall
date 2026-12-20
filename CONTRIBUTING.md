@@ -2,13 +2,13 @@
 
 ## Set up
 
-Linux, Python 3.11+. `gmpy2` may need the GMP / MPFR / MPC headers to build (Debian / Ubuntu:
+Linux, Python 3.12+ (mitmproxy 12 needs it). `gmpy2` may need the GMP / MPFR / MPC headers to build (Debian / Ubuntu:
 `libgmp-dev libmpfr-dev libmpc-dev`).
 
 ```bash
 git clone https://github.com/KaanUlusoytxt/Blackwall.git && cd Blackwall
 python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"            # or: -r requirements-dev.txt (adds the desktop window)
+.venv/bin/pip install -e ".[dev,hunt]"       # what CI installs; or: -r requirements-dev.txt (adds the desktop window)
 ```
 
 ## Test
@@ -18,7 +18,13 @@ python3 -m venv .venv
 ```
 
 Wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and check the exact bytes Blackwall sends. Where Chromium cannot create its sandbox (CI runners, containers), set
-`BLACKWALL_CHROME_NO_SANDBOX=1`. The same command runs on every push and pull request (`.github/workflows/tests.yml`).
+`BLACKWALL_CHROME_NO_SANDBOX=1`. Without the `hunt` extra (Claude Agent SDK) `tests/test_hunt_agent.py` is skipped.
+The same command runs on every push and pull request on Python 3.12 and 3.13 (`.github/workflows/tests.yml`),
+next to a lint job:
+
+```bash
+.venv/bin/ruff check blackwall tests          # pyflakes + syntax errors; settings in pyproject.toml
+```
 
 ## What a change needs
 

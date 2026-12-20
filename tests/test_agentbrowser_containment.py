@@ -3,7 +3,6 @@ the robustness fixes (event marks, JS dialogs, viewport bounds, forget, log rota
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import threading
 
 import pytest

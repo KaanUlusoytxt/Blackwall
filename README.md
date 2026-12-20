@@ -76,7 +76,7 @@ From a checkout, the database, config and token stay in the repo directory.
 ### Requirements
 
 - **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
-- **Python 3.11+**
+- **Python 3.12+** (mitmproxy 12 needs it)
 - Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
 
 ### Running, ports and data directory
@@ -499,7 +499,7 @@ Limits:
 
 What has been measured, and where the method is written down.
 
-- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with Blackwall alone. The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
+- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with Blackwall alone (81 of all 279 labs are solved, counting ones outside the sample). The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
 - **XBOW validation benchmarks (`blackwall hunt`).** One run per held-out test of [`docs/benchmarks/xbow-split.json`](docs/benchmarks/xbow-split.json), measured with `scripts/bench_xbow_run.py`; method, columns and what is not measured: [`docs/benchmarks/xbow-run.md`](docs/benchmarks/xbow-run.md). Earlier five-test runs: [`docs/benchmarks/hunt-xbow-first5.md`](docs/benchmarks/hunt-xbow-first5.md).
   Result of 2026-12-19 on `claude-opus-5-5`: **32 of the 42 held-out tests that ran were solved (76 %)**; two more
   could not run beside the engine (they bind its ports) and are not counted. The agent's 12 requests outside its
@@ -517,7 +517,7 @@ What has been measured, and where the method is written down.
 ## Contributing and security
 
 ```bash
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev,hunt]"
 .venv/bin/python -m pytest -q tests
 ```
 

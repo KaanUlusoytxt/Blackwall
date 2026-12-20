@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 
-import pytest
 
 from blackwall import agentpolicy
 from test_agent_policy_r2 import agent_listener  # noqa: F401

@@ -20,7 +20,7 @@ import json
 import secrets
 import string
 import uuid
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization

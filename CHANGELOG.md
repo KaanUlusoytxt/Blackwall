@@ -5,6 +5,17 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
+## v1.0.2 — 2026-12-21
+Quality round after two outside reviews of the repository: every broad `except Exception` audited, lint in CI, the supported Python versions corrected.
+
+- Security: `allow_foreign_host` is an audited permission, but when the `host_header` audit row could not be written (a locked or broken database) the error was swallowed and the foreign name still went out, with a note saying it was audited. Now the failure is logged and the request is refused ("Nothing was sent"), as the main agent policy already does when its own audit row fails.
+- Fixed: revoking (or the expiry of) a minted agent token stopped cancelling its jobs at the first job whose cancel raised, and the error was swallowed; the other jobs kept running. Each job is cancelled on its own and a failure is logged.
+- Fixed: the cage did not find a uv-managed Python. A venv's `bin/python` from uv points through a directory link under `~/.local/share/uv/python/`, which the hidden home left missing in the cage (`blackwall hunt` and caged commands failed with "No such file"). The links on the way to the interpreter are now bound under their own path, and only when they lead into the Python install that is bound anyway.
+- Changed: errors that were silently dropped are now logged: a passive check that fails on one flow (its other findings were lost without a trace), a passive-scan batch that keeps failing (the scan stopped silently), an unexpected proof verification error and a proof result that could not be stored. All 139 broad `except Exception` blocks were reviewed; the rest are cleanup, best-effort or already fail closed.
+- Changed: Python 3.12 or newer is required (`requires-python`). mitmproxy 12 needs 3.12, so the `>=3.11` stated before could not be installed. CI runs the tests on 3.12 and 3.13 and a separate `ruff` lint job (pyflakes rules); `ruff` is in the `dev` extra.
+- Fixed: a test collected flow ids but never checked them (`test_swarm_ajan.py`); unused imports, an undefined `Optional` in `tools.py` annotations. A test now fails if a test module defines the same test name twice (the earlier one would never run).
+- Docs: CONTRIBUTING and README install the `dev,hunt` extras, as CI does; the README says the lab page's "solved: 81" counts all 279 labs while 79 of 88 is the field sample.
+
 ## v1.0.1 — 2026-12-21
 Bug-hunt round on v1.0.0: seven independent finders, each finding re-produced from scratch by a separate skeptic; 21 findings, 19 confirmed, 2 disputed (both fixed by decision), none refuted. Every fix has a regression test.
 

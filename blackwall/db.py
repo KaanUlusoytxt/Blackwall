@@ -8,11 +8,9 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
-import os
 import sqlite3
 import time
 import zlib
-from pathlib import Path
 from typing import Any, Optional
 
 from blackwall import paths

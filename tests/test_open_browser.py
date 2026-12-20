@@ -1,7 +1,6 @@
 """'Open Browser': command line / environment construction and early-exit detection (no real browser)."""
 from __future__ import annotations
 
-import os
 import subprocess
 from pathlib import Path
 

@@ -24,6 +24,7 @@ budget: the budget key is the token's identity (``agent_identity``), never a cli
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 import hashlib
 import secrets
@@ -83,8 +84,10 @@ def _ended(ids: list[str]) -> None:
         for fn in _token_ended:
             try:
                 fn(tid)
-            except Exception:  # noqa: BLE001 — cleanup must never break a request
-                pass
+            except Exception as exc:  # noqa: BLE001 — cleanup must never break a request, but it is not silent
+                logging.getLogger("blackwall.security").error(
+                    "cleanup after agent token %s ended failed (its jobs may still run): %s: %s",
+                    tid, type(exc).__name__, exc)
 
 
 def _expired(v: dict, now: float) -> bool:

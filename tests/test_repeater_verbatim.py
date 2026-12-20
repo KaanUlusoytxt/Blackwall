@@ -78,7 +78,7 @@ def test_global_headers_in_verbatim_mode(api, wire):
     data["global_headers"] = [{"name": "X-Bug-Bounty", "value": "h1-test", "enabled": True}]
     config.save(data)
     try:
-        _, got = _send(api, wire, f"GET / HTTP/1.1\nHost: a\nHost: b\n\n")
+        _, got = _send(api, wire, "GET / HTTP/1.1\nHost: a\nHost: b\n\n")
     finally:
         data["global_headers"] = []
         config.save(data)
