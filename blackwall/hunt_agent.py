@@ -115,7 +115,9 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   answer holds the marker; marker = text of B's data that only the exploit's and the owner's response
   bodies hold (6-300 chars, in no request). The engine also sends the owner's request with A's session:
   the marker must be absent there (data A sees on its own view is A's own, not an access bug). The owner
-  flow is a plain GET; the marker must never have been sent to the host by you. Access WITHOUT a session
+  flow is a plain GET; the marker must never have been sent to the host by you, nor contain any value you
+  sent (4+ characters anywhere, e.g. the user name or id in the exploit URL; a shorter value you wrote as a
+  whole word): pick data the server made (a key, a token, a stored address). Access WITHOUT a session
   is replayed but stays a candidate (the engine cannot tell private data from a public page): a human
   confirms it. XSS: add "reflection": true, the marker is the payload in the request, the control is the
   same request with that one parameter value changed.

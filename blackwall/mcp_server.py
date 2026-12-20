@@ -1917,8 +1917,12 @@ def record_finding(
             steps are replayed and recorded, but the finding stays a CANDIDATE (the engine cannot
             tell private data from a public page); a human confirms it. The marker must be in the
             response BODY, never in any request you sent to the host (raw, URL-decoded,
-            JSON-unescaped, base64: text you wrote into an account proves nothing), and in the
-            stored answer of the owner flow. Whether the marker is private data, a human judges.
+            JSON-unescaped, base64: text you wrote into an account proves nothing), nor may it
+            CONTAIN any value you sent to the host (a parameter, cookie or body value of 4+
+            characters anywhere, e.g. the user name or id in the exploit URL; a shorter value you
+            wrote, or a word of a value, as a whole word): pick B's data that the server made (a key,
+            a token, an address it stores), and it must be in the stored answer of the owner flow.
+            Whether the marker is private data, a human judges.
             XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
