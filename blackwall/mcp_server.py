@@ -900,6 +900,7 @@ def send_request(
     body_base64: Optional[str] = None,
     use_jar: bool = False,
     session_from_flow_id: Optional[int] = None,
+    response_headers: Union[str, list[str]] = "all",
 ) -> dict:
     """Send a single HTTP request (Blackwall Repeater) and return the response.
 
@@ -952,7 +953,14 @@ def send_request(
             of the borrowed Cookie header (the same filter as browser_open's hand-over); their
             names are listed in cookies_skipped_bot_check. (run_authz's low_from_flow_id /
             priv_from_flow_id replay the recorded session whole, bot-check cookies included.)
+        response_headers: which response headers the result's `headers` carries: "all" (default),
+            "none", or a list of names (case-insensitive), e.g. ["location", "set-cookie",
+            "content-type"], to keep a series of requests short. With "none" or a list the result says
+            how many were left out (headers_omitted). Only the output changes: redirects are followed
+            and History is written as before, and the password masking above applies to the headers
+            shown exactly as with "all".
     """
+    keep_headers = _response_header_filter(response_headers)
     if body is not None and body_base64 is not None:
         raise ValueError("give body or body_base64, not both")
     as_json = isinstance(body, (dict, list))
@@ -1031,7 +1039,13 @@ def send_request(
         extra["headers_dropped_on_redirect"] = sorted(dropped_typed)
     # the response's URL-valued headers (Location, Content-Location, Refresh) and the redirect hops taken from
     # them come from the target, not from the agent: password query values in them are masked
-    resp_headers, masked = _mask_header_urls(f.get("resp_headers", []))
+    raw_headers = f.get("resp_headers", [])
+    if keep_headers is not None:     # "none" / a list of names: only those, and how many were left out
+        all_headers = raw_headers or []
+        raw_headers = [h for h in all_headers if len(h) == 2 and str(h[0]).lower() in keep_headers]
+        extra["headers_omitted"] = len(all_headers) - len(raw_headers)
+    # masked after the choice: the headers shown are masked exactly as with "all", masked_fields names only them
+    resp_headers, masked = _mask_header_urls(raw_headers)
     shown_redirects = []
     for hop in redirects:
         hop, names = _mask_url_fields(hop)
@@ -1053,6 +1067,21 @@ def send_request(
                 else (_binary_label(body_obj, "") if body_obj.get("size") else ""),
         **({"body_decoding": body_dec} if body_dec and body_text is not None else {}),
     }
+
+
+def _response_header_filter(spec) -> Optional[set[str]]:
+    """send_request's ``response_headers``: None for "all" (every header), else the lower-case names to keep
+    ("none" = an empty set)."""
+    if isinstance(spec, str):
+        v = spec.strip().lower()
+        if v == "all":
+            return None
+        if v == "none":
+            return set()
+        raise ValueError('response_headers must be "all", "none" or a list of header names')
+    if isinstance(spec, (list, tuple)) and all(isinstance(n, str) for n in spec):
+        return {n.strip().lower() for n in spec if n.strip()}
+    raise ValueError('response_headers must be "all", "none" or a list of header names')
 
 
 def _payload_sources(payload_sets: list) -> tuple[list[list[str]], Optional[list[dict]]]:
