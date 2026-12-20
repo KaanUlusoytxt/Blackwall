@@ -614,7 +614,8 @@ def get_history(
     Args:
         q: search text within url / host / method (optional).
         limit: maximum number of rows (default 50).
-        host: only this exact host (optional).
+        host: only this exact host (optional). "host:port" (as get_coverage / probe_hosts rows show a
+            non-default port; "[v6]:port" for IPv6) filters on that host AND that port.
         method: only this HTTP method (optional).
         after_id: only flows with an id greater than this (optional; poll for new traffic). The rows then
             come oldest first: the first `limit` flows after after_id, so paging never skips any. When more
@@ -639,7 +640,11 @@ def get_history(
     if q:
         params["q"] = q
     if host:
-        params["host"] = host
+        from blackwall.coverage import _split_host_arg
+        bare, port = _split_host_arg(host)          # "name:port" as coverage rows show it
+        params["host"] = bare
+        if port is not None:
+            params["port"] = port
     if method:
         params["methods"] = method
     if paging:

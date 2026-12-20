@@ -2,7 +2,7 @@
 
 When enabled for a host, the proxy injects a small script at the top of every
 HTML response. The script wraps DOM XSS sinks (innerHTML/outerHTML, document.write,
-insertAdjacentHTML, eval, setTimeout/setInterval with strings, Function, script/
+insertAdjacentHTML, setTimeout/setInterval with strings, Function, script/
 iframe/anchor src/href, setAttribute of on*/src/href, jQuery html/append/... and
 $(html)) and reports a call when the value contains the canary or a piece of a
 DOM source (location.search / hash, window.name, document.referrer). postMessage
@@ -10,10 +10,17 @@ traffic is reported too. Reports go to ``<page scheme>://blackwall.invalid/__dom
 via ``navigator.sendBeacon``; the proxy answers that host itself and stores the
 event, so nothing leaves the machine. The page's CSP is removed on injected
 responses (optional) so the inline script can run.
+
+``eval`` is deliberately not wrapped: JavaScript treats ``eval(x)`` as a direct eval
+(with the caller's local scope) only when it calls the original eval function, so a
+wrapper would make every page eval indirect and break code such as
+``function f(){ var a = 1; return eval("a"); }``. The monitor must not change what
+the page does; the DOM scanner (domscan) still covers eval sinks in its own runs.
 """
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Optional
 
@@ -119,7 +126,9 @@ try {
     return sa.apply(this, arguments);
   };
 } catch(e) {}
-try { var ev0 = window.eval; window.eval = function(x){ chk("eval", x); return ev0(x); }; } catch(e) {}
+// eval is NOT wrapped: a call is a direct eval (sees the caller's local variables) only when it
+// reaches the original eval function, so any wrapper turns the page's eval(...) into an indirect,
+// global-scope eval and breaks pages that eval local names. String timers and Function are watched.
 ["setTimeout", "setInterval"].forEach(function(n){
   try { var o = window[n]; window[n] = function(h){ if (typeof h === "string") chk(n + "(string)", h); return o.apply(this, arguments); }; } catch(e) {}
 });
@@ -161,19 +170,23 @@ def script(settings: dict) -> str:
                  .replace("%PM%", "true" if settings.get("postmessage", True) else "false")
 
 
+_HEAD_OPEN = re.compile(r"<head\b", re.I | re.A)
+_HTML_OPEN = re.compile(r"<html\b", re.I | re.A)
+
+
 def inject(html: str, settings: dict) -> str:
+    """The page with the monitor script right after its ``<head …>`` (else ``<html …>``) tag.
+    The tag is searched in the page text itself, not in a lower-cased copy: ``str.lower()`` can
+    change the length ("İ" becomes two characters), so an index from the copy would point past
+    the tag, possibly into the page's own <script>."""
     tag = "<script>" + script(settings) + "</script>"
-    low = html[:5000].lower()
-    i = low.find("<head")
-    if i != -1:
-        j = html.find(">", i)
-        if j != -1:
-            return html[: j + 1] + tag + html[j + 1:]
-    i = low.find("<html")
-    if i != -1:
-        j = html.find(">", i)
-        if j != -1:
-            return html[: j + 1] + tag + html[j + 1:]
+    head = html[:5000]
+    for pat in (_HEAD_OPEN, _HTML_OPEN):
+        m = pat.search(head)
+        if m:
+            j = html.find(">", m.end())
+            if j != -1:
+                return html[: j + 1] + tag + html[j + 1:]
     return tag + html
 
 
