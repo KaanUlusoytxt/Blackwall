@@ -56,6 +56,42 @@ _DISABLED_FEATURES = (
 )
 
 
+# Profile preferences set on every launch (merged into an existing profile's Preferences).
+_WEBRTC_POLICY = "disable_non_proxied_udp"
+
+
+def _seed_prefs(profile: str) -> None:
+    """Write the WebRTC IP-handling policy into ``<profile>/Default/Preferences`` before Chromium
+    starts (a persistent profile keeps its other settings). Same effect as the switch; the second layer."""
+    path = os.path.join(profile, "Default", "Preferences")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    prefs: dict = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            prefs = loaded
+    except (OSError, ValueError):
+        pass
+    webrtc = prefs.get("webrtc")
+    if not isinstance(webrtc, dict):
+        webrtc = prefs["webrtc"] = {}
+    webrtc.update(ip_handling_policy=_WEBRTC_POLICY, multiple_routes_enabled=False,
+                  nonproxied_udp_enabled=False)
+    tmp = path + ".bw-tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(prefs, f)
+    os.replace(tmp, path)
+
+
+def _proxy_host(proxy: str) -> str:
+    """Host part of a ``--proxy-server`` value (``[scheme://]host:port``)."""
+    hostport = proxy.split("://", 1)[-1].split("/", 1)[0]
+    if hostport.startswith("["):
+        return hostport[1:].split("]", 1)[0]
+    return hostport.rsplit(":", 1)[0] if hostport.count(":") == 1 else hostport
+
+
 class Browser:
     def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
                  extra_args: Optional[list[str]] = None, timeout: float = 20.0,
@@ -76,6 +112,7 @@ class Browser:
             self.profile = str(profile_dir)
         else:
             self.profile = tempfile.mkdtemp(prefix="blackwall-crawl-")
+        _seed_prefs(self.profile)
         args = [
             self.binary, "--headless=new", "--remote-debugging-pipe",
             f"--user-data-dir={self.profile}", "--no-first-run", "--no-default-browser-check",
@@ -88,8 +125,11 @@ class Browser:
             "--disable-default-apps", "--disable-breakpad", "--no-pings", "--no-service-autorun",
             "--password-store=basic", "--use-mock-keychain", "--disable-search-engine-choice-screen",
             "--allow-browser-signin=false",
-            # No UDP (WebRTC/STUN) to hosts outside the proxy.
+            # No UDP (WebRTC STUN/TURN, ICE host candidates) around the proxy. Chromium 159 ignores
+            # the --force- switch; the plain switch and the profile preference (_seed_prefs) both work.
+            # All three are kept: a later Chromium may drop any one of them.
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--disable-features=" + ",".join(_DISABLED_FEATURES),
             "about:blank",
         ]
@@ -101,9 +141,14 @@ class Browser:
             # leave the machine even if a flag above stops working).
             # They bypass the proxy and their names cannot be resolved, so they fail locally.
             unresolved = (_SERVICE_HOSTS if isolate_services else ()) + (f"*.{CANARY_DOMAIN}",)
+            # The proxy resolves every name the browser loads, so the browser itself resolves none:
+            # a local lookup would leave the machine (the system resolver) with a page-chosen name,
+            # outside scope and History (seen: a TURN-over-TCP server name in an ICE config is looked
+            # up locally before the proxied CONNECT). Only the proxy's own host is left resolvable.
+            rules = [f"MAP {h} ~NOTFOUND" for h in unresolved] + ["MAP * ~NOTFOUND", f"EXCLUDE {_proxy_host(proxy)}"]
             args[1:1] = [f"--proxy-server={proxy}",
                          "--proxy-bypass-list=" + ";".join(("<-loopback>",) + unresolved),
-                         "--host-resolver-rules=" + ", ".join(f"MAP {h} ~NOTFOUND" for h in unresolved)]
+                         "--host-resolver-rules=" + ", ".join(rules)]
         else:
             args[1:1] = ["--host-resolver-rules=" + ", ".join(
                 f"MAP {h} ~NOTFOUND" for h in (_SERVICE_HOSTS if isolate_services else ()) + (f"*.{CANARY_DOMAIN}",))]
