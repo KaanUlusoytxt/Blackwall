@@ -110,6 +110,12 @@ def env(tmp_path_factory):
     yield e
     launch.stop_proxy(proxy)
     web.stop()
+    # WebServer registered web_port as Blackwall's own and set WEB_PORT: once it is stopped the port is free and
+    # may go to a later test's target, which agent traffic would then refuse as "Blackwall itself"
+    from blackwall import netguard
+    netguard._own_registered.discard(("127.0.0.1", web_port))
+    if os.environ.get("WEB_PORT") == str(web_port):
+        os.environ.pop("WEB_PORT")
     config.save(saved)
     mp.undo()
 
