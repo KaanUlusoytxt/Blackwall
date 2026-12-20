@@ -940,6 +940,54 @@ def xss_context(text: str, pos: int) -> XssCtx:
     return XssCtx("html")
 
 
+def describe_xss_context(c: XssCtx) -> str:
+    if c.kind == "html":
+        return "an HTML text node"
+    if c.kind == "comment":
+        return "an HTML comment"
+    if c.kind == "rawtext":
+        return f"the raw text of a <{c.tag}> element"
+    if c.kind == "attr":
+        name = f"the {c.attr} attribute" if c.attr else "a tag"
+        return f"a {c.quote}-quoted value of {name}" if c.quote else f"an unquoted value of {name}"
+    if c.quote in ("//", "/*"):
+        return "a JS comment inside <script>"
+    return f"a {c.quote}-quoted JS string inside <script>" if c.quote else "JS code inside <script>"
+
+
+def xss_breakout_hint(c: XssCtx) -> str:
+    """An example marker suffix that leaves context ``c`` (the scanner's first probe for it)."""
+    return _xss_probes(c, "zq")[0][0]
+
+
+_BREAK_CHARS = "<>\"'"
+
+
+def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool, list[XssCtx]]:
+    """Whether a verbatim occurrence of ``marker`` in ``text`` changes how the page is parsed: the context
+    (kind, open quote, raw-text element) at some point inside the marker differs from the context where it
+    starts. A quote in a text node or in a value quoted with the other quote, a < inside <textarea>/<title>/
+    <style> or a JS string, an escaped quote in a JS string: no change, so the echo proves nothing. Moving
+    only into an HTML or JS comment does not count either. Returns (breaks, contexts the marker starts in)."""
+    seen: list[XssCtx] = []
+    n = len(marker)
+    ks = sorted({n} | {j + d for j, ch in enumerate(marker) if ch in _BREAK_CHARS for d in (1, 2) if j + d <= n})
+    for i, m in enumerate(re.finditer(re.escape(marker), text)):
+        if i >= limit:
+            break
+        c0 = xss_context(text, m.start())
+        if c0 not in seen:
+            seen.append(c0)
+        for k in ks:
+            c = xss_context(text, m.start() + k)
+            if (c.kind, c.quote, c.tag) == (c0.kind, c0.quote, c0.tag):
+                continue
+            if c.kind == "comment" or (c.kind == "script" and c.quote in ("//", "/*")):
+                continue
+            return True, seen
+    return False, seen
+
+
 def _xss_contexts(text: str, canary: str, limit: int = 3) -> list[XssCtx]:
     out: list[XssCtx] = []
     for i, m in enumerate(re.finditer(re.escape(canary), text)):

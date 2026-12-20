@@ -1993,6 +1993,20 @@ def _is_html(d: dict) -> bool:
             and not active.not_rendered(d.get("status_code"), hs))
 
 
+def _no_breakout(text: str, marker: str) -> str:
+    """Why the verbatim echo of ``marker`` proves no XSS ("" if it does): none of its occurrences changes how
+    the page is parsed where it lands (shared with the active scanner's context parser)."""
+    broke, ctxs = active.reflection_breaks_out(text, marker)
+    if broke or not ctxs:
+        return ""
+    where = "; ".join(f"{active.describe_xss_context(c)} (e.g. a marker ending in {active.xss_breakout_hint(c)!r})"
+                      for c in ctxs)
+    return (f"the marker came back verbatim, but where it lands none of its characters changes how the page is "
+            f"parsed, so the echo is not XSS: it lands in {where}. A quote only counts inside a value or a JS string "
+            f"opened with the same quote (and not escaped with \\); < only where a tag can start (not in <textarea>, "
+            f"<title>, <style>, a comment or a JS string). Use a marker that leaves the context it lands in")
+
+
 def _replay_marker(p: dict, rp: Replayer) -> dict:
     fid, cid, marker = p["flow_id"], p.get("control_flow_id"), p["marker"]
     oid = None if p["reflection"] else p.get("owner_flow_id")
@@ -2019,6 +2033,8 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                          f"attachment): a browser never renders that body, so an echo in it is not XSS", rp) | extra
         if refl and not _is_html(d):
             return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
+        if refl and (why := _no_breakout(_text(d), marker)):
+            return _fail(f"replay {n} of flow {fid}: {why}", rp) | extra
         if cid:
             c = rp.replay(cid)
             if (err := _failed(c)):
