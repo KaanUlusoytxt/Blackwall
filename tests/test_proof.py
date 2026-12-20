@@ -1856,6 +1856,18 @@ def test_h1_a_padded_echo_of_a_plain_form_edit_is_refused(agent_api, sscope):
     _refused(agent_api, sscope, [jx], _sx(jx, jk, chk, "Profile of zzqq77", rs), "contains the value of the differing")
 
 
+def test_h1_a_padded_echo_of_a_short_value_is_refused(agent_api, sscope):
+    """name=zq7 vs name=alice, marker 'Profile of zq7': a value under 4 characters is matched as a whole word (before,
+    it was skipped and the stored name shown back was proven as a consequence); a word of a longer value too."""
+    x = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=zq7")
+    k = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice")
+    chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
+    rs = _flow(agent_api, sscope, "/profile/reset", "POST", ALICE)
+    _refused(agent_api, sscope, [x], _sx(x, k, chk, "Profile of zq7", rs), "contains the value of the differing")
+    wx = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=zzqq77+x")
+    _refused(agent_api, sscope, [wx], _sx(wx, k, chk, "Profile of zzqq77", rs), "contains the value of the differing")
+
+
 def test_h1_short_values_and_unrelated_markers_are_not_affected(agent_api, sscope):
     x, k, chk, rs, p = _mass(agent_api, sscope)                 # is_admin=1 (1 character) vs absent
     assert _srec(agent_api, sscope, [x], p)["status"] == "proven"
