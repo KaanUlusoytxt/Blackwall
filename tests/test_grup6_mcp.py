@@ -62,3 +62,15 @@ def test_json_string_arguments_still_kept_and_parsed():
     meta = m.mcp._tool_manager.get_tool("run_authz").fn_metadata
     got = meta.pre_parse_json({"low_headers": '{"a": 1}', "flow_ids": "[1, 2]"})
     assert got == {"low_headers": '{"a": 1}', "flow_ids": [1, 2]}
+
+
+@pytest.mark.parametrize("bad", ["../flows/1", "abc/../../x", "a?b=1", "a#b", "%2e%2e", "", "x" * 65, "a b"])
+def test_get_authz_job_refuses_a_job_id_that_is_not_one(monkeypatch, bad):
+    """get_authz_job put job_id into the URL path unchecked (`../flows/1` reached another engine route); the
+    other job tools check it with _job_id_ok. Nothing is requested for such an id."""
+    def no_client(*a, **k):
+        raise AssertionError("no engine request for a bad job_id")
+    monkeypatch.setattr(m, "_client", no_client)
+    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    with pytest.raises(ValueError, match="job_id"):
+        m.get_authz_job(bad)
