@@ -73,7 +73,7 @@ def test_M1_cover_dirs_outside_home_and_tmp(tmp_path):
     from pathlib import Path
     home = Path("/home/u")
     got = cage._cover_dirs(["/home/u/.local/share/bw", "/tmp/x", "/srv/bw", "/srv/bw/plugins", "/opt/Blackwall",
-                            "/etc/ssl/certs", "/var/tmp/y"], home)
+                            "/etc/ssl/certs", "/var/tmp/y"], home, keep=["/etc/ssl/certs"])   # the CA cert's dir
     assert sorted(got) == ["/opt/Blackwall", "/srv/bw"]
     with pytest.raises(cage.CageError, match="system directory"):
         cage._cover_dirs(["/var"], home)

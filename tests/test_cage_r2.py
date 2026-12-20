@@ -289,3 +289,39 @@ def test_reap_stale_sockdirs(tmp_path):
         (d / "agent.sock").write_text("")
     assert cage.reap_stale_sockdirs(str(tmp_path)) == 1
     assert not stale.exists() and live.exists() and other.exists()
+
+
+# ---------------------------------------------------------------------------------------------
+# C8: the command's directory holds (or is) one of Blackwall's sensitive directories
+def test_tool_paths_binds_only_the_file_when_its_dir_touches_a_sensitive_dir(tmp_path, monkeypatch):
+    """`blackwall cage -- ~/projects/agent.sh` with the data dir at ~/projects/Blackwall bound all of
+    ~/projects read-only: project files, agent browser profiles, DB backups readable in the cage."""
+    home = tmp_path / "home"
+    projects = home / "projects"
+    data = projects / "Blackwall"
+    (data / "projects").mkdir(parents=True)
+    (data / "projects" / "x.bwproj").write_text("secret project")
+    for where in (projects, data, data / "projects"):          # contains, is, lies inside the data dir
+        exe = where / "agent.sh"
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+        monkeypatch.setattr(cage, "_sensitive_dirs", lambda ca=None: [data])
+        got = cage._tool_paths([str(exe)], [], home)
+        assert str(exe) in got and str(where) not in got, (where, got)
+        assert not any(cage._within(str(data), g) for g in got if g != str(exe))
+    other = home / "bin"
+    other.mkdir()
+    (other / "tool").write_text("#!/bin/sh\n")
+    (other / "tool").chmod(0o755)
+    assert str(other) in cage._tool_paths([str(other / "tool")], [], home)     # unrelated dirs as before
+
+
+def test_cover_dirs_hides_a_sensitive_dir_under_usr_or_etc(tmp_path):
+    """A data / config / DB dir under /etc or /usr was skipped (left visible, read-only, in the cage)."""
+    home = tmp_path / "home"
+    got = cage._cover_dirs(["/etc/blackwall", "/usr/local/share/blackwall", "/srv/bw"], home)
+    assert sorted(got) == ["/etc/blackwall", "/srv/bw", "/usr/local/share/blackwall"]
+    # the CA certificate's own directory in a system tree (a cert, no key) is still left alone
+    assert cage._cover_dirs(["/etc/ssl/certs"], home, keep=["/etc/ssl/certs"]) == []
+    with pytest.raises(cage.CageError):
+        cage._cover_dirs(["/etc"], home)

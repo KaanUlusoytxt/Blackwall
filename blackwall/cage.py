@@ -291,10 +291,10 @@ def build_plan(args: argparse.Namespace) -> dict:
         "token_path": str(token_path.resolve()) if token_path.exists() else str(token_path),
         "agent_token": str(agent_token.resolve()) if agent_token.is_file() and not args.share_token else "",
         "share_token": bool(args.share_token),
-        "hide_files": hide, "cover_dirs": _cover_dirs(sens, home),
+        "hide_files": hide, "cover_dirs": _cover_dirs(sens, home, keep=_resolved_dirs(ca.parent)),
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
-        "ro_paths": _tool_paths(args.cmd, ro_extra, home),
+        "ro_paths": _tool_paths(args.cmd, ro_extra, home, sens),
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
@@ -319,12 +319,14 @@ _SYSTEM_TREES = ("/usr", "/etc", "/lib", "/lib32", "/lib64", "/bin", "/sbin", "/
 _SCRATCH_DIRS = ("/tmp", "/var/tmp", "/dev/shm", "/run")
 
 
-def _cover_dirs(sensitive: list[str], home: Path) -> list[str]:
+def _cover_dirs(sensitive: list[str], home: Path, keep: list[str] | tuple = ()) -> list[str]:
     """Sensitive directories the cage must HIDE with a tmpfs: those outside $HOME and the scratch mounts
     (those two are already replaced by a tmpfs). Without this the rest of / is visible read-only: a data
-    dir at /srv/bw or a checkout in /opt included. What the command needs from inside them (code, venv,
-    the MCP shim) is rebound read-only from ``ro_paths``. Nested ones are covered by their ancestor.
-    Root-managed trees (/usr, /etc ...) are left alone: hiding them would break the command."""
+    dir at /srv/bw, /etc/blackwall or /usr/local/share/blackwall, or a checkout in /opt included. What the
+    command needs from inside them (code, venv, the MCP shim) is rebound read-only from ``ro_paths``.
+    Nested ones are covered by their ancestor. A root-managed tree itself (/usr, /etc ...) is refused:
+    hiding it would break the command. ``keep``: directories under such a tree left alone (the CA
+    certificate's own directory, e.g. /etc/ssl/certs: a public certificate, and the system's trust store)."""
     h = str(home)
     out: list[str] = []
     for d in sorted(sensitive, key=len):
@@ -334,7 +336,7 @@ def _cover_dirs(sensitive: list[str], home: Path) -> list[str]:
             raise CageError(f"{d} is a system directory but holds Blackwall's data, config, plugins, CA or "
                             "database. The cage cannot hide it without breaking the system; point "
                             "BLACKWALL_DB / the config at a dedicated directory.")
-        if any(_within(d, t) for t in _SYSTEM_TREES):
+        if d in keep and any(_within(d, t) for t in _SYSTEM_TREES):
             continue
         if not any(_within(d, o) for o in out):
             out.append(d)
@@ -435,13 +437,23 @@ def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
     return wd
 
 
-def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> list[str]:
+def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
+                sensitive: list[str] | None = None) -> list[str]:
     """Read-only bind list: the Blackwall code and venv, the command's own install dir and --ro paths.
     Only needed where $HOME/tmp would otherwise hide them; the rest of / is visible anyway.
     A directory that IS $HOME or an ancestor of it is never bound whole (it would bring the real home,
     ~/.ssh and all, into the cage): for the command only the executable file (and its resolved target)
-    is bound; for anything else the cage refuses and names ``--ro``."""
+    is bound; for anything else the cage refuses and names ``--ro``. The same for a command directory
+    that is, contains or lies inside one of Blackwall's ``sensitive`` directories (default: those of
+    ``_sensitive_dirs``): ``cage -- ~/projects/agent.sh`` with the data dir at ~/projects/Blackwall
+    would otherwise bring its project files, browser profiles and DB backups into the cage."""
     from blackwall import paths
+    if sensitive is None:
+        ca_dir = None
+        with contextlib.suppress(CageError):
+            ca_dir = find_ca_cert()
+        sensitive = _resolved_dirs(*_sensitive_dirs(ca_dir))
+    sens = [os.path.realpath(s) for s in sensitive]
     h = os.path.realpath(str(home)) if home and str(home) != "/nonexistent-home" else ""
     cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
     out: list[str] = []
@@ -468,8 +480,9 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None) -> l
     if exe:
         for f in (exe, os.path.realpath(exe)):
             d = os.path.dirname(f)
-            if h and _within(h, os.path.realpath(d)):
-                add(f, keep_link=True)    # the file only; its siblings (and the real home) stay hidden
+            rd = os.path.realpath(d)
+            if (h and _within(h, rd)) or any(_within(rd, s) or _within(s, rd) for s in sens):
+                add(f, keep_link=True)    # the file only; its siblings (the real home, Blackwall's data) stay hidden
             else:
                 rd = os.path.realpath(d)
                 if h and rd != h and _within(rd, h) and rd[len(h.rstrip("/")) + 1:].startswith("."):
