@@ -249,7 +249,7 @@ def test_agent_listener_connect_with_the_full_width_spelling_of_an_excluded_host
                         break
                     out += d
                 if out.startswith(b"HTTP/1.1 200"):
-                    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                    s.sendall(f"GET / HTTP/1.1\r\nHost: {t}\r\n\r\n".encode())   # the name it CONNECTed to (Host is judged too)
                     s.settimeout(2)
                     while True:
                         d = s.recv(4096)
