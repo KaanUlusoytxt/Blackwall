@@ -54,7 +54,7 @@ def _path(name: str) -> Path:
     name = name.strip()
     if name.endswith(".bwproj"):
         name = name[:-7]
-    if not NAME_RE.match(name) or name.startswith("."):
+    if not NAME_RE.fullmatch(name) or name.startswith("."):
         raise ValueError("project name may contain letters, digits, space, dot, dash and underscore")
     return PROJECT_DIR / f"{name}.bwproj"
 

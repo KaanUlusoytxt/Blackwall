@@ -433,7 +433,7 @@ def route(method: str, path: str) -> Optional[tuple[str, bool]]:
     """(tool name, quiet) for an endpoint agents may call, else None."""
     path = path.rstrip("/") or "/"
     for m, rx, tool, quiet in _ROUTES:
-        if m == method.upper() and rx.match(path):
+        if m == method.upper() and rx.fullmatch(path):     # fullmatch: "$" alone also accepts a trailing "\n"
             if tool == "browser":
                 tool = "browser_" + path.rsplit("/", 1)[-1]
             return tool, quiet
@@ -1518,7 +1518,7 @@ async def handle(request, call_next, key: str, label: str = ""):
     quiet = quiet or (tool == "get_history" and request.url.query == "limit=1")   # MCP health check
     body = await request.body() if method not in ("GET", "HEAD") else b""
     if tool.endswith("_cancel"):
-        m = _CANCEL_ID.match(path.rstrip("/"))
+        m = _CANCEL_ID.fullmatch(path.rstrip("/"))
         jid = next((g for g in (m.groups() if m else ()) if g), "")
         if jid not in run.owned:                    # an agent stops only the jobs its own token started
             run.blocked += 1
@@ -1528,7 +1528,7 @@ async def handle(request, call_next, key: str, label: str = ""):
             await asyncio.to_thread(_audit_insert, row)
             return _refuse(403, msg)
     if tool in ("target_job", "target_job_cancel"):
-        m = _TARGET_JOB_ID.match(path.rstrip("/"))
+        m = _TARGET_JOB_ID.fullmatch(path.rstrip("/"))
         if not m or run.owned.get(m.group(1)) != "target":    # someone else's job and an unknown id: same answer
             run.blocked += 1
             msg = "An agent token may read or cancel only the crawl / discovery jobs it started itself."
@@ -1537,7 +1537,7 @@ async def handle(request, call_next, key: str, label: str = ""):
             await asyncio.to_thread(_audit_insert, row)
             return _refuse(403, msg)
     if tool in _READ_JOB_TOOLS:
-        m = _READ_JOB_ID.match(path.rstrip("/"))
+        m = _READ_JOB_ID.fullmatch(path.rstrip("/"))
         jid = next((g for g in (m.groups() if m else ()) if g), "")
         if jid not in run.owned:                    # someone else's job and an unknown id: same answer
             run.blocked += 1

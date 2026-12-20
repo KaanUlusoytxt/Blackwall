@@ -234,7 +234,7 @@ def _fetched(tag: str) -> bool:
 
 
 def _is_session_cookie(name: str) -> bool:
-    if CSRF_COOKIE.match(name):
+    if CSRF_COOKIE.fullmatch(name):
         return False
     return bool(SESSION_NAMES.search(re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()))
 
@@ -374,7 +374,7 @@ def check_flow(f: dict) -> list[dict]:
                 add("reflected-input", f"{path}|{k}", body[max(0, idx - 60): idx + len(v) + 60],
                     f"parameter: {k} = {v[:80]}")
     for k, _v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
-        if SENSITIVE_PARAMS.match(k):
+        if SENSITIVE_PARAMS.fullmatch(k):
             add("sensitive-url", f"{path}|{k}", f"{k}=…", f"parameter: {k}")
     if ";jsessionid=" in url.lower():
         add("sensitive-url", f"{path}|jsessionid", "jsessionid in path", "jsessionid")

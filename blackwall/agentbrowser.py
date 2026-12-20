@@ -385,7 +385,7 @@ def blocked_hosts(events: list[dict], block_reason=None) -> tuple[list[dict], in
 
 
 def _check_name(name: str) -> str:
-    if not _NAME_RE.match(name or ""):
+    if not _NAME_RE.fullmatch(name or ""):
         raise AgentBrowserError("Session name must be 1-40 chars of letters, digits, '-' or '_'.")
     return name
 

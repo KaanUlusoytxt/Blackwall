@@ -42,22 +42,22 @@ def normalize_settings(data, strict: bool = False) -> dict:
         "verify_upstream_tls": bool(data.get("verify_upstream_tls", True)),
     }
     errors = []
-    if out["upstream"] and not _UPSTREAM.match(out["upstream"]):
+    if out["upstream"] and not _UPSTREAM.fullmatch(out["upstream"]):
         errors.append("upstream must look like http://host:port")
     if out["upstream_auth"] and ":" not in out["upstream_auth"]:
         errors.append("upstream auth must be user:password")
     if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
         errors.append(f"client certificate not found: {out['client_cert']}")
     for r in out["reverse"]:
-        m = _REVERSE.match(r)
+        m = _REVERSE.fullmatch(r)
         if not m or not (1 <= int(m.group(3)) <= 65535):
             errors.append(f"reverse listener must look like https://target.com@8081: {r}")
     if errors:
         if strict:
             raise ValueError("; ".join(errors))
-        if out["upstream"] and not _UPSTREAM.match(out["upstream"]):
+        if out["upstream"] and not _UPSTREAM.fullmatch(out["upstream"]):
             out["upstream"] = ""
-        out["reverse"] = [r for r in out["reverse"] if _REVERSE.match(r)]
+        out["reverse"] = [r for r in out["reverse"] if _REVERSE.fullmatch(r)]
         if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
             out["client_cert"] = ""
     return out
@@ -104,7 +104,7 @@ def passthrough_tunnel_allowed(host: str, port: int | str, settings: dict) -> bo
         return False
     target = f"{h}:{int(port)}"
     for entry in settings.get("passthrough") or ():
-        if not _PLAIN_ENTRY.match(entry) or netguard.parse_ip(entry) is not None or reaches_loopback(entry):
+        if not _PLAIN_ENTRY.fullmatch(entry) or netguard.parse_ip(entry) is not None or reaches_loopback(entry):
             continue
         if re.search(host_pattern(entry), target, re.IGNORECASE):
             return True
@@ -121,7 +121,7 @@ def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
         modes.append(f"upstream:{settings['upstream']}@{agent_port}" if settings["upstream"]
                      else f"regular@{agent_port}")
     for r in settings["reverse"]:
-        m = _REVERSE.match(r)
+        m = _REVERSE.fullmatch(r)
         if m:
             modes.append(f"reverse:{m.group(1)}://{m.group(2)}@{m.group(3)}")
     return {

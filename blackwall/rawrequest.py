@@ -51,7 +51,7 @@ def raw_reasons(text: str, update_content_length: bool = True) -> list[str]:
         if not h.strip():
             continue
         name, colon, _ = h.partition(":")
-        if not colon or h[:1] in (" ", "\t") or not _TOKEN.match(name):
+        if not colon or h[:1] in (" ", "\t") or not _TOKEN.fullmatch(name):
             reasons.append(f"header line kept as written: {h[:40]!r}")
             continue
         names.append(name.lower())

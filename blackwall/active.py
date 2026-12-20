@@ -209,7 +209,7 @@ def _layer_label(layer: tuple) -> str:
 
 def _b64_decode(v: str) -> Optional[tuple[str, bool, bool]]:
     """Decoded text if ``v`` looks like base64 of readable text: (text, urlsafe, padded)."""
-    if not _B64.match(v) or v.isdigit() or v.isalpha():
+    if not _B64.fullmatch(v) or v.isdigit() or v.isalpha():
         return None
     urlsafe = "-" in v or "_" in v
     try:

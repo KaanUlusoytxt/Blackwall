@@ -45,7 +45,7 @@ def clean_domain(domain: str) -> str:
     if "://" in d:
         d = urlsplit(d).hostname or ""
     d = d.strip().strip("/").lstrip("*.").rstrip(".")
-    if not DOMAIN_RE.match(d):
+    if not DOMAIN_RE.fullmatch(d):
         raise ReconError(f"not a valid domain: {domain!r}")
     try:
         ipaddress.ip_address(d)
@@ -65,7 +65,7 @@ def normalize_names(names, domain: str) -> list[str]:
             n = n.strip().lower().rstrip(".")
             while n.startswith("*."):
                 n = n[2:]
-            if not n or "@" in n or not _NAME_RE.match(n):
+            if not n or "@" in n or not _NAME_RE.fullmatch(n):
                 continue
             if n == domain or n.endswith("." + domain):
                 out.add(n)

@@ -55,7 +55,7 @@ def to_pattern(identifier: str) -> tuple[str | None, str]:
         s = "*." + s.lstrip("*").lstrip(".")
     if "*" in s[2:] or s.endswith(".*"):
         return None, "wildcard in the middle or the TLD (e.g. example.*) cannot be a host pattern; add the hosts you test"
-    if not _HOST_RE.match(s) or "." not in s.lstrip("*."):
+    if not _HOST_RE.fullmatch(s) or "." not in s.lstrip("*."):
         return None, "not a host name"
     return s, ""
 
@@ -67,7 +67,7 @@ def to_glob(identifier: str) -> str | None:
     """An exclusion pattern with ``*`` anywhere (``*test*.example.com``), or None."""
     s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", identifier.strip().lower())
     s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].rstrip(".")
-    if "*" not in s or not _GLOB_RE.match(s) or "." not in s or not s.strip("*."):
+    if "*" not in s or not _GLOB_RE.fullmatch(s) or "." not in s or not s.strip("*."):
         return None
     return s
 

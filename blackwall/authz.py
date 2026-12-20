@@ -389,7 +389,7 @@ def _id_like(value: str) -> bool:
     v = str(value)
     if ID_RX.search(v) or any(c.isdigit() for c in v):
         return True
-    return bool(_RANDOM_TOKEN.match(v)) and any(c.isupper() for c in v) and any(c.islower() for c in v)
+    return bool(_RANDOM_TOKEN.fullmatch(v)) and any(c.isupper() for c in v) and any(c.islower() for c in v)
 
 
 def _carries_id(pairs) -> bool:
@@ -431,7 +431,7 @@ def self_scoped(base: active.Base) -> bool:
     if idx is None or after > 1 or (after and segs[idx] not in SELF_PREFIX_SEGMENTS):
         return False
     for i, x in enumerate(segs):
-        if i == idx or _VERSION_SEG.match(x):
+        if i == idx or _VERSION_SEG.fullmatch(x):
             continue
         if _id_like(x):
             return False
