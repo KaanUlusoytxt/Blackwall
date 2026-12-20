@@ -804,40 +804,104 @@ _TAG_OPEN = re.compile(r"<[a-z]")
 @dataclass(frozen=True)
 class XssCtx:
     kind: str           # html | comment | rawtext | attr | script
-    quote: str = ""     # open quote (attr value / JS string), "" if none
+    quote: str = ""     # open quote (attr value / JS string), "//" or "/*" in a JS comment, "" if none
     tag: str = ""       # rawtext element
     attr: str = ""      # attribute name ("" if the reflection is not in a value)
 
 
+_JS_REGEX_BEFORE = frozenset("(,=:[!&|?{};+-*%<>~^")
+
+
 def _js_open_quote(code: str) -> str:
-    """Quote of the JS string open at the end of ``code`` ("" if none); honours escapes."""
-    q, esc = "", False
-    for ch in code:
-        if q:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == q:
-                q = ""
-        elif ch in "\"'`":
-            q = ch
-    return q
+    """State at the end of the JS ``code``: the quote of an open string (' " `), ``//`` / ``/*`` inside a
+    comment, "" in code. Honours escapes, ``//`` and ``/* */`` comments, the HTML-like ``<!--`` and line-start
+    ``-->`` comments (legacy ``<script><!-- ... //-->``) and regex literals (heuristic: a ``/`` where an
+    operand is expected), so a quote in a comment or a regex does not look like an open string."""
+    st, i, n = "", 0, len(code)
+    prev = ""                                   # last significant code character ("" at a line start / start)
+    line_start = True                           # only whitespace / comments since the last newline
+    while i < n:
+        ch = code[i]
+        if st in ("'", '"', "`"):
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == st:
+                st, prev = "", ch
+            elif ch == "\n" and st != "`":     # a string never spans a raw newline (a syntax error otherwise)
+                st, prev, line_start = "", "", True
+        elif st == "//":
+            if ch == "\n":
+                st, line_start = "", True
+        elif st == "/*":
+            if code.startswith("*/", i):
+                st = ""
+                i += 2
+                continue
+        else:
+            if ch in "\"'`":
+                st, line_start = ch, False
+            elif code.startswith("//", i) or code.startswith("/*", i):
+                st = code[i:i + 2]
+                i += 2
+                continue
+            elif code.startswith("<!--", i) or (line_start and code.startswith("-->", i)):
+                st = "//"
+                i += 3
+                continue
+            elif ch == "/" and (prev == "" or prev in _JS_REGEX_BEFORE):
+                j, cls = i + 1, False           # skip a regex literal: /.../ with \ escapes and [...] classes
+                while j < n and code[j] != "\n":
+                    c2 = code[j]
+                    if c2 == "\\":
+                        j += 2
+                        continue
+                    if c2 == "[":
+                        cls = True
+                    elif c2 == "]":
+                        cls = False
+                    elif c2 == "/" and not cls:
+                        break
+                    j += 1
+                if j >= n:                      # still open at the end: treat as code, not a string
+                    return ""
+                if code[j] == "/":
+                    i, prev, line_start = j + 1, "/", False
+                    continue
+                prev = "/"                      # a newline before the closing /: it was a division after all
+            elif ch == "\n":
+                prev, line_start = prev, True
+            elif not ch.isspace():
+                prev, line_start = ch, False
+        i += 1
+    return st
 
 
 def _in_tag(tagtext: str) -> Optional[str]:
     """For text starting at a '<name', the open attribute quote ("" if none) while still
-    inside the tag, or None if the tag was already closed by an unquoted '>'."""
-    q = ""
+    inside the tag, or None if the tag was already closed by an unquoted '>'. A quote opens a value
+    only right after ``=`` (``<a title=a"b`` is an unquoted value holding a quote, not a quoted one)."""
+    q, last = "", ""
     for ch in tagtext:
         if q:
             if ch == q:
-                q = ""
-        elif ch in "\"'":
+                q, last = "", ch
+        elif ch in "\"'" and last == "=":
             q = ch
         elif ch == ">":
             return None
+        elif not ch.isspace():
+            last = ch
     return q
+
+
+_RAW_BODY = re.compile(r"(<(script|style|textarea|title)\b[^>]*>)(.*?)(</\2)", re.I | re.S)
+
+
+def _mask_raw(w: str) -> str:
+    """``w`` with the bodies of closed script / style / textarea / title elements blanked (same length):
+    a ``<!--``, a quote or a ``<b`` inside them is text of that element, not markup."""
+    return _RAW_BODY.sub(lambda m: m.group(1) + " " * len(m.group(3)) + m.group(4), w)
 
 
 def xss_context(text: str, pos: int) -> XssCtx:
@@ -845,13 +909,18 @@ def xss_context(text: str, pos: int) -> XssCtx:
     start = max(0, pos - _XSS_WINDOW)
     w = text[start:pos]
     lw = w.lower()
-    if lw.rfind("<!--") > lw.rfind("-->"):
-        return XssCtx("comment")
     so = lw.rfind("<script")
     if so > lw.rfind("</script"):
         gt = lw.find(">", so)
-        if gt != -1:
+        before = _mask_raw(lw[:so])
+        # inside a script element a <!-- does not open a comment (only JS's own line comment); the open
+        # <script itself only counts when it is not inside an HTML comment
+        if gt != -1 and not before.rfind("<!--") > before.rfind("-->"):
             return XssCtx("script", quote=_js_open_quote(w[gt + 1:]))
+    mw = _mask_raw(w)
+    lw = mw.lower()
+    if lw.rfind("<!--") > lw.rfind("-->"):
+        return XssCtx("comment")
     for tag in _RAW_TEXT_TAGS:
         o = lw.rfind("<" + tag)
         if o > lw.rfind("</" + tag) and lw.find(">", o) != -1:
@@ -859,7 +928,7 @@ def xss_context(text: str, pos: int) -> XssCtx:
     opens = list(_TAG_OPEN.finditer(lw))
     if opens:
         lt = opens[-1].start()
-        q = _in_tag(w[lt:])
+        q = _in_tag(mw[lt:])
         if q is not None:
             tagtext = lw[lt:]
             if q:
@@ -869,6 +938,54 @@ def xss_context(text: str, pos: int) -> XssCtx:
                 m = re.search(r"([a-z_:][-a-z0-9_:.]*)\s*=\s*[^\s\"'>=]*$", tagtext)
             return XssCtx("attr", quote=q, attr=m.group(1) if m else "")
     return XssCtx("html")
+
+
+def describe_xss_context(c: XssCtx) -> str:
+    if c.kind == "html":
+        return "an HTML text node"
+    if c.kind == "comment":
+        return "an HTML comment"
+    if c.kind == "rawtext":
+        return f"the raw text of a <{c.tag}> element"
+    if c.kind == "attr":
+        name = f"the {c.attr} attribute" if c.attr else "a tag"
+        return f"a {c.quote}-quoted value of {name}" if c.quote else f"an unquoted value of {name}"
+    if c.quote in ("//", "/*"):
+        return "a JS comment inside <script>"
+    return f"a {c.quote}-quoted JS string inside <script>" if c.quote else "JS code inside <script>"
+
+
+def xss_breakout_hint(c: XssCtx) -> str:
+    """An example marker suffix that leaves context ``c`` (the scanner's first probe for it)."""
+    return _xss_probes(c, "zq")[0][0]
+
+
+_BREAK_CHARS = "<>\"'"
+
+
+def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool, list[XssCtx]]:
+    """Whether a verbatim occurrence of ``marker`` in ``text`` changes how the page is parsed: the context
+    (kind, open quote, raw-text element) at some point inside the marker differs from the context where it
+    starts. A quote in a text node or in a value quoted with the other quote, a < inside <textarea>/<title>/
+    <style> or a JS string, an escaped quote in a JS string: no change, so the echo proves nothing. Moving
+    only into an HTML or JS comment does not count either. Returns (breaks, contexts the marker starts in)."""
+    seen: list[XssCtx] = []
+    n = len(marker)
+    ks = sorted({n} | {j + d for j, ch in enumerate(marker) if ch in _BREAK_CHARS for d in (1, 2) if j + d <= n})
+    for i, m in enumerate(re.finditer(re.escape(marker), text)):
+        if i >= limit:
+            break
+        c0 = xss_context(text, m.start())
+        if c0 not in seen:
+            seen.append(c0)
+        for k in ks:
+            c = xss_context(text, m.start() + k)
+            if (c.kind, c.quote, c.tag) == (c0.kind, c0.quote, c0.tag):
+                continue
+            if c.kind == "comment" or (c.kind == "script" and c.quote in ("//", "/*")):
+                continue
+            return True, seen
+    return False, seen
 
 
 def _xss_contexts(text: str, canary: str, limit: int = 3) -> list[XssCtx]:
@@ -896,7 +1013,11 @@ def _xss_probes(c: XssCtx, mark: str) -> list[tuple[str, str, bool]]:
         return [(f" {mark}=1", f" {mark}=1", True), (f"><{mark}>", f"><{mark}>", True)]
     # script
     probes = [(f"</script><{mark}>", f"</script><{mark}>", False)]
-    if c.quote:
+    if c.quote == "/*":                   # inside a JS block comment
+        probes.insert(0, (f"*/;{mark}(1);/*", f"*/;{mark}(1);", True))
+    elif c.quote == "//":                 # inside a JS line comment: only a raw newline ends it
+        probes.insert(0, (f"\n;{mark}(1);", f"\n;{mark}(1);", True))
+    elif c.quote:
         probes.insert(0, (f"{c.quote}-{mark}-{c.quote}", f"{c.quote}-{mark}", True))
     else:
         probes.insert(0, (f";{mark}(1);", f";{mark}(1);", True))
