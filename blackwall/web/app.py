@@ -84,6 +84,26 @@ def _agent_may_read(host: Optional[str]) -> bool:
     return not netguard.agent_ctx.get() or config.host_in_strict_scope(host or "")
 
 
+def _url_host(url: Optional[str]) -> str:
+    try:
+        return (httpx.URL(url or "").host or "").lower()
+    except Exception:  # noqa: BLE001 - an unparsable stored URL names nothing readable
+        return ""
+
+
+def _agent_may_read_flow(row: Optional[dict]) -> bool:
+    """``_agent_may_read`` for a stored row: BOTH the host it was sent to (``host``) and the name it addressed
+    (the URL's host: Host header / ``:authority``) must be readable. A human (or a tool) can send ``Host: other``
+    to an in-scope address; that row says ``host=in-scope`` but carries the other site's answer."""
+    if not netguard.agent_ctx.get():
+        return True
+    if row is None:
+        return False
+    host = str(row.get("host") or "")
+    url = row.get("url")
+    return _agent_may_read(host) and (not url or _agent_may_read(_url_host(str(url))))
+
+
 def _scope_hook(request: httpx.Request) -> None:
     # httpx calls request hooks for every hop, so redirects are checked too.
     _enforce_scope(request.url.host)
@@ -455,7 +475,7 @@ def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, s
     finally:
         conn.close()
     fu = httpx.URL(r["url"]) if r is not None else None
-    if fu is None or not _agent_may_read((fu.host or "").lower()):   # out of an agent's scope: as if absent
+    if fu is None or not _agent_may_read_flow(dict(r)):   # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
     _require_scope(fu.host)
     if _origin_of(fu) != _origin_of(u):
@@ -589,7 +609,8 @@ def api_flows(
             host=host, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
             mask_url=agentpolicy.mask_url if agent else None,
-            mask_headers=agentpolicy.search_headers if agent else None)
+            mask_headers=agentpolicy.search_headers if agent else None,
+            row_filter=_agent_may_read_flow if agent else None)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
@@ -613,6 +634,7 @@ def api_coverage(host: Optional[str] = None, untested_only: bool = False,
     try:
         return coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
                               include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
+                              row_filter=_agent_may_read_flow if agent else None,
                               hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
     finally:
         conn.close()
@@ -646,7 +668,7 @@ def api_flow(flow_id: int):
         flow = db.get_flow(conn, flow_id)
     finally:
         conn.close()
-    if flow is None or not _agent_may_read(flow.get("host")):     # out of an agent's scope: as if absent
+    if flow is None or not _agent_may_read_flow(flow):     # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
     hidden = _oast_hidden_for_caller()
     if hidden and _oast_is_hidden(hidden, json.dumps(flow, default=str)):
@@ -2441,7 +2463,7 @@ def _authz_session_flow(fid: int, body: AuthzIn):
     finally:
         conn.close()
     host = (httpx.URL(r["url"]).host or "").lower() if r is not None else ""
-    if r is None or not _agent_may_read(host):   # out of an agent's scope: as if absent
+    if r is None or not _agent_may_read_flow(dict(r)):   # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
     _require_scope(host)
     fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
@@ -3807,7 +3829,7 @@ def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000
     finally:
         conn.close()
     if netguard.agent_ctx.get():       # an agent lists only connections to hosts in its strict scope
-        flows = [f for f in flows if _agent_may_read(f.get("host"))][:limit or None]
+        flows = [f for f in flows if _agent_may_read_flow(f)][:limit or None]
     hidden = _oast_hidden_for_caller()
     if hidden:
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
@@ -3822,8 +3844,8 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
     conn = db.connect()
     try:
         if netguard.agent_ctx.get():   # an agent reads only connections to hosts in its strict scope
-            row = conn.execute("SELECT host FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone()
-            if row is None or not _agent_may_read(row["host"]):
+            row = conn.execute("SELECT host, url FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone()
+            if row is None or not _agent_may_read_flow(dict(row)):
                 return {"messages": []}    # same answer as an unknown connection id
         # an agent's q matches a client message as it is shown masked (no oracle for a password)
         msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None,

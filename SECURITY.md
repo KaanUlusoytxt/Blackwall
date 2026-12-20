@@ -27,7 +27,11 @@ The known limits are documented and are not vulnerabilities by themselves: the r
 cover engine API calls only, not agent-browser or caged proxy traffic (README, "Agent policy"); TLS
 pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage is network isolation plus
 the model API, so the model API's server-side tools (a provider-run web search / fetch) are outside it and can
-reach out-of-scope addresses for a caged agent; the cage's listed known limits (README, "Agent cage").
+reach out-of-scope addresses for a caged agent; the engine's `send_request` sends a `Host` header as written to
+the in-scope target (Host header injection is a test technique), so a shared front end (CDN, virtual hosts) that
+routes by `Host` can answer for another site (README, "Domain fronting through `send_request`"); the agent proxy
+listener does refuse a `Host` / `:authority` / SNI outside the strict scope; the cage's listed known limits
+(README, "Agent cage").
 
 ## Supported versions
 

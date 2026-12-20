@@ -274,6 +274,42 @@ class BlackwallAddon:
             return f"agent policy {mode}: state-changing method ({ov}) refused on the agent listener{hint}"
         return None
 
+    _BAD_AUTHORITY = re.compile(r"[\s,@/\\?#\x00-\x1f\x7f]")
+
+    @classmethod
+    def _agent_name_reason(cls, flow: http.HTTPFlow, cfg: dict) -> Optional[str]:
+        """Agent listener: the names a request ADDRESSES, not only the host it is dialled to. A shared front
+        (CDN, virtual hosts) picks the site by the Host header (HTTP/1), ``:authority`` (HTTP/2) and the TLS
+        SNI, so ``GET http://in-scope/`` with ``Host: other`` - or ``CONNECT in-scope:443`` then SNI / Host
+        ``other`` - reached an out-of-scope site through an in-scope address (domain fronting). Each of those
+        names must pass the same rules as the dialled host (strict scope, exclusions, loopback / own UI,
+        internal IP literals). Two different in-scope names are allowed (virtual-host testing). A missing name
+        is fine (HTTP/1.0, no SNI); an empty or malformed one is refused. None = allowed."""
+        req = flow.request
+        names = [("Host header", v) for v in req.headers.get_all("host")]
+        if req.http_version.startswith("HTTP/2") or req.http_version.startswith("HTTP/3"):
+            names.append((":authority", req.authority))
+        sni = getattr(flow.client_conn, "sni", None)
+        if sni:
+            names.append(("TLS SNI", sni))
+        for label, value in names:
+            value = (value or "").strip()
+            if not value and label == ":authority":
+                continue
+            if not value or cls._BAD_AUTHORITY.search(value) or not config.bare_host(value):
+                return f"agent browser: malformed {label} {value[:80]!r}"
+            reason = config.agent_block_reason(value, cfg)
+            if reason:
+                return f"{reason} ({label} {config.bare_host(value)[:80]})"
+        return None
+
+    @staticmethod
+    def _block(flow: http.HTTPFlow, text: str) -> None:
+        """Answer 403 here (nothing goes upstream) and store the flow as BLOCKED."""
+        flow.metadata["blackwall_blocked"] = True
+        flow.response = http.Response.make(
+            403, text.encode(), {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"})
+
     @staticmethod
     def _onboarding_answered(flow: http.HTTPFlow) -> bool:
         """Did mitmproxy's onboarding app (the CA download page) already answer this flow locally?"""
@@ -332,6 +368,8 @@ class BlackwallAddon:
         cfg = config.load()
         agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
         if agent and not agent_reason:
+            agent_reason = self._agent_name_reason(flow, cfg)
+        if agent and not agent_reason:
             agent_reason = self._agent_unsafe_denied(flow.request, cfg)
         if agent_reason or not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
@@ -350,6 +388,12 @@ class BlackwallAddon:
             flow.request.headers[name] = value
         self._match_replace(flow, "req", cfg)
         self._plugins_request(flow)
+        if agent:
+            # the global headers, Match & Replace or a plugin may have set the Host header: judged again
+            late = config.agent_block_reason(flow.request.host, cfg) or self._agent_name_reason(flow, cfg)
+            if late:
+                self._block(flow, f"Blocked by Blackwall: {late}.\n")
+                return
         ic = cfg["intercept"]
         req = flow.request
         if ic["requests"] and intercept.matches(ic, req.host, req.method, req.path):

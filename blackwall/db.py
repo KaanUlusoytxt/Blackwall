@@ -358,6 +358,7 @@ def list_flows(
     params_only: bool = False,
     highlighted_only: bool = False,
     host_filter=None,                          # callable(host) -> bool (scope)
+    row_filter=None,                           # callable(row dict) -> bool (agent: host AND url host readable)
     host: Optional[str] = None,
     path_prefix: Optional[str] = None,
     after_id: Optional[int] = None,
@@ -441,6 +442,8 @@ def list_flows(
         if hide_static and _ext(r["path"]) in STATIC_EXT:
             continue
         if host_filter is not None and not host_filter(r["host"]):
+            continue
+        if row_filter is not None and not row_filter(dict(r)):
             continue
         if skipped < offset:
             skipped += 1

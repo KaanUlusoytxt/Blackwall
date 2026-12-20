@@ -473,6 +473,7 @@ def _addon_request(method: str, agent: bool, mode: str, headers=None):
     flow = tflow.tflow()
     flow.request.host = "target.test"
     flow.request.headers["Host"] = "target.test"
+    flow.client_conn.sni = "target.test"   # tflow\'s TLS client says SNI "address"
     flow.request.method = method
     for k, v in (headers or {}).items():
         flow.request.headers[k] = v

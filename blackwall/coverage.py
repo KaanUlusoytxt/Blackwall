@@ -167,6 +167,7 @@ def _empty() -> dict:
 
 def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only: bool = False,
           limit: int = DEFAULT_LIMIT, host_filter: Optional[Callable[[str], bool]] = None,
+          row_filter: Optional[Callable[[dict], bool]] = None,
           hide: Optional[Callable[[str], bool]] = None, include_options: bool = False,
           offset: int = 0) -> dict:
     """Coverage of History: ``{"summary": {...}, "endpoints": [rows]}``.
@@ -212,6 +213,8 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
         if db._ext(path) in db.STATIC_EXT:
             continue
         if hide is not None and hide(r["url"] or path):
+            continue
+        if row_filter is not None and not row_filter({"host": r["host"], "url": r["url"]}):
             continue
         scheme = (r["scheme"] or "https").lower()
         key = (str(r["method"]).upper(), scheme, r["host"], int(r["port"] or 0), normalize_path(path))

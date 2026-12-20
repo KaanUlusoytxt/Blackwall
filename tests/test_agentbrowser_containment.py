@@ -141,6 +141,7 @@ def _run_request(host: str, agent: bool, cfg: dict, *, how: str = "mode", extra_
     flow = tflow.tflow()
     flow.request.host = host
     flow.request.headers["Host"] = host
+    flow.client_conn.sni = host     # tflow's TLS client says SNI "address"; a real browser names the host it asks for
     for k, v in (extra_headers or {}).items():
         flow.request.headers[k] = v
     port = AGENT_PORT if agent else 8080
