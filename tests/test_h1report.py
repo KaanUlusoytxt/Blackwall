@@ -154,3 +154,77 @@ def test_markdown_fields_cannot_break_the_layout():
     assert "a`b``c" in url_line and "\\n" in url_line            # kept, visible, on one line
     assert "[link](http://evil.example)" in url_line and url_line.endswith("``)")   # inside a code span
     assert "\n" not in d["title"] and "\r" not in d["title"]
+
+
+# -- redact=True: no credential value anywhere in the draft, the finding's evidence included -------------
+def _scanned(resp_headers, req_headers=(), resp_body=b"", url="https://shop.test/login") -> list[dict]:
+    """Insert one flow, run the real passive checks on it, return its findings."""
+    db.init_db()
+    conn = db.connect()
+    try:
+        passive.init(conn)
+        fid = db.insert_flow(
+            conn, source="proxy", method="POST", scheme="https", host="shop.test", port=443,
+            path=url.split("shop.test", 1)[1], url=url, http_version="HTTP/1.1",
+            req_headers=[("Host", "shop.test"), *req_headers], req_body=b"user=a",
+            status_code=200, reason="OK", resp_headers=list(resp_headers), resp_body=resp_body)
+        conn.commit()
+        passive.scan_new(conn)
+        return [i for i in passive.list_issues(conn, "en", include_fp=True) if i["flow_id"] == fid]
+    finally:
+        conn.close()
+
+
+def test_cookie_findings_mask_the_set_cookie_value_in_the_evidence():
+    issues = _scanned([("Set-Cookie", "session=TOPSECRETSESSIONVALUE; Path=/"), ("Content-Type", "text/html")],
+                      [("Cookie", "session=REQSECRETVALUE")])
+    kinds = {i["type"] for i in issues}
+    assert {"cookie-httponly", "cookie-secure", "cookie-samesite"} <= kinds
+    for i in issues:
+        md = _draft(i["id"])["markdown"]
+        assert "TOPSECRETSESSIONVALUE" not in md and "REQSECRETVALUE" not in md, i["type"]
+        if i["type"].startswith("cookie-"):
+            assert "session=<redacted>; Path=/" in md          # name and attributes stay readable
+        unmasked = _draft(i["id"], redact=False)["markdown"]
+        assert "TOPSECRETSESSIONVALUE" in unmasked               # redact=False still shows the real value
+
+
+def test_short_cookie_value_is_masked_in_cookie_evidence():
+    issues = _scanned([("Set-Cookie", "sid=ab1; Path=/")])
+    i = next(i for i in issues if i["type"] == "cookie-httponly")
+    md = _draft(i["id"])["markdown"]
+    assert "sid=ab1" not in md and "sid=<redacted>; Path=/" in md
+
+
+def test_jwt_from_authorization_is_masked_in_the_evidence():
+    import base64
+    import json
+
+    def b(o):
+        return base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")
+    jwt = b({"alg": "HS256", "typ": "JWT"}) + "." + b({"sub": "victim", "x": "SIGSECRETPAYLOAD"}) + ".SIGPART123"
+    issues = _scanned([("Content-Type", "application/json")], [("Authorization", "Bearer " + jwt)],
+                      resp_body=b"{}", url="https://shop.test/me")
+    i = next(i for i in issues if i["type"] == "jwt")
+    md = _draft(i["id"])["markdown"]
+    assert jwt.split(".")[1][:10] not in md and "SIGPART123" not in md
+    assert jwt.split(".")[0] + ".<redacted>" in md                # the header segment names the algorithm
+
+
+def test_credential_echoed_in_a_body_or_evidence_is_masked():
+    """A finding whose evidence is a response snippet that echoes the session value (reflected input)."""
+    issues = _scanned([("Content-Type", "text/html")], [("Cookie", "session=ECHOEDSESSION42")],
+                      resp_body=b"<p>your token: ECHOEDSESSION42 and q=findme1</p>",
+                      url="https://shop.test/s?q=ECHOEDSESSION42")
+    assert issues
+    for i in issues:
+        d = _draft(i["id"])
+        assert "ECHOEDSESSION42" not in d["markdown"] and "ECHOEDSESSION42" not in d["title"], i["type"]
+
+
+def test_secret_in_response_keeps_only_the_key_prefix():
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"
+    issues = _scanned([("Content-Type", "text/html")], resp_body=f"<p>{key}</p>".encode())
+    i = next(i for i in issues if i["type"] == "secret-in-response")
+    md = _draft(i["id"])["markdown"]
+    assert key not in md and "AKIAABCD<redacted>" in md
