@@ -363,6 +363,91 @@ EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 ID_RX = re.compile(r"\d{3,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
+SELF_SCOPED_WHY = ("self-scoped path: each caller gets their own record; identical content proves nothing "
+                   "(no object id in the path, query or body)")
+# path segments that name the caller themself: /users/me/mfa, /account/self, /current_user, /profile
+SELF_SEGMENTS = frozenset({"me", "self", "my", "myself", "current", "current_user", "current-user", "currentuser",
+                           "profile", "whoami"})
+# ... of which these may be followed by one more segment (/users/me/mfa); "profile", "current", "whoami" only end a
+# path (/profile/alice is someone's profile, not the caller's)
+SELF_PREFIX_SEGMENTS = frozenset({"me", "self", "my", "myself", "current_user", "current-user", "currentuser"})
+_VERSION_SEG = re.compile(r"^v\d+(\.\d+)?$", re.I)
+# a query / body key that names an object (its value would be the id): id, user_id, orgId, uuid, owner, tenant...
+_ID_KEY = re.compile(r"(?i)(^|[_\-.])(id|ids|uuid|guid|key|slug|handle|username|user|owner|org|organi[sz]ation|"
+                     r"tenant|account|team|workspace|project|customer|member|group)$|[a-z0-9](Id|Ids|ID|Uuid|UUID)$")
+_RANDOM_TOKEN = re.compile(r"^[A-Za-z0-9_\-]{16,}$")
+
+
+def _id_like(value: str) -> bool:
+    """A value that may identify an object: 3+ digits / a UUID, any digit at all in a path segment
+    (``u1``, ``org-7f3a``), or a long random-looking token."""
+    v = str(value)
+    if ID_RX.search(v) or any(c.isdigit() for c in v):
+        return True
+    return bool(_RANDOM_TOKEN.match(v)) and any(c.isupper() for c in v) and any(c.islower() for c in v)
+
+
+def _carries_id(pairs) -> bool:
+    """Query / form / JSON items: a key that names an object with a non-empty value, or an id-like value."""
+    for k, v in pairs:
+        if isinstance(v, (dict, list)):
+            if _carries_id(_json_items(v)):
+                return True
+            continue
+        if v in (None, "", True, False):
+            continue
+        sv = str(v)
+        if _ID_KEY.search(str(k)) or ID_RX.search(sv) or _id_like(sv) and len(sv) >= 16:
+            return True
+    return False
+
+
+def _json_items(data) -> list[tuple[str, object]]:
+    if isinstance(data, dict):
+        return list(data.items())
+    if isinstance(data, list):
+        return [("", v) for v in data]
+    return [("", data)]
+
+
+def self_scoped(base: active.Base) -> bool:
+    """Is ``base`` a request about the caller themself, with nothing in it that names an object? A path segment
+    from SELF_SEGMENTS (``/api/v2/users/me/mfa``), at most one segment after it (only after ``me`` / ``self`` / ``my`` /
+    ``current_user``; ``profile`` / ``current`` / ``whoami`` must end the path), no segment that looks like an id
+    (digits, UUID, random token; ``v2`` is a version), and no id-like value or object-naming key in the query or
+    body. Then every caller gets their OWN record, and the low user's reply being equal to the privileged user's
+    is a coincidence of two similar accounts, not access to the privileged user's data.
+    Deliberately narrow (two segments after ``me`` such as ``/users/me/orgs/acme`` are not taken): a request it
+    does not recognise keeps the ordinary verdict."""
+    sp = urlsplit(base.url)
+    segs = [unquote_plus(x).lower() for x in sp.path.split("/") if x]
+    idx = next((i for i, x in enumerate(segs) if x in SELF_SEGMENTS), None)
+    after = len(segs) - idx - 1 if idx is not None else 0
+    if idx is None or after > 1 or (after and segs[idx] not in SELF_PREFIX_SEGMENTS):
+        return False
+    for i, x in enumerate(segs):
+        if i == idx or _VERSION_SEG.match(x):
+            continue
+        if _id_like(x):
+            return False
+    from urllib.parse import parse_qsl
+    if _carries_id(parse_qsl(sp.query, keep_blank_values=True)):
+        return False
+    body = base.body or b""
+    if body.strip():
+        text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
+        try:
+            data = json.loads(text)
+            pairs = _json_items(data)
+        except ValueError:
+            pairs = parse_qsl(text, keep_blank_values=True)
+            if not pairs:
+                return not ID_RX.search(text)
+        if _carries_id(pairs):
+            return False
+    return True
+
+
 def _cookie_pairs(headers) -> dict[str, str]:
     out = {}
     for k, v in headers:
@@ -518,7 +603,7 @@ def stable_difference(orig_text: str, orig2_text: str, rep_text: str, payloads=(
 
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
           payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None,
-          url: str = "", orig2: Optional[active.Resp] = None) -> tuple[str, str]:
+          url: str = "", orig2: Optional[active.Resp] = None, self_scope: bool = False) -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
     body is the sign of access to another object (bypassed), and an identical one only means
     the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
@@ -529,7 +614,9 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     equal to it is the low user's data, not a bypass ("unknown"). A bypass needs a confident answer: tiny, much smaller or error-shaped 2xx bodies stay
     "unknown". ``orig2``: a second copy of the original (same request, sent again): a loosely similar swapped reply
     still counts as different when it lacks a piece of the page that both copies of the original share
-    (``stable_difference``); such a bypass carries ``SMALL_DIFF_WHY``."""
+    (``stable_difference``); such a bypass carries ``SMALL_DIFF_WHY``. ``self_scope``: the request names no object
+    and its path is about the caller (``self_scoped``): the same content is "unknown" (``SELF_SCOPED_WHY``) even
+    when the low user never called it before (no ``own`` record to compare with)."""
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
@@ -539,6 +626,8 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
                 and active.similar(own, rep):
             return "unknown", OWN_RECORD_WHY
+        if v == "bypassed" and self_scope:
+            return "unknown", SELF_SCOPED_WHY
         if v == "bypassed":
             mine, theirs = set(EMAIL_RX.findall(rep.text)), set(EMAIL_RX.findall(orig.text))
             if mine - theirs and theirs - mine:
@@ -679,8 +768,12 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             row["orig_resent_twice"] = True
         return orig2
 
-    def cell(r, swapped, baseline=None, own=None, second=None):
-        v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second)
+    # about the caller, naming no object: the low replay's equal answer is the low user's own record
+    mine_only = not changed and self_scoped(base)
+
+    def cell(r, swapped, baseline=None, own=None, second=None, self_scope=False):
+        v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second,
+                        self_scope=self_scope)
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {})}
 
@@ -704,7 +797,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                                                "no baseline sent (baseline_unsafe_methods=true to allow it)")
         lbase, swapped_csrf = swap_body_csrf(rbase, csrf_body)
         r = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-        v, row["low"] = cell(r, bool(changed), baseline, own, await second_original(r))
+        v, row["low"] = cell(r, bool(changed), baseline, own, await second_original(r), self_scope=mine_only)
         if swapped_csrf:
             row["low"]["csrf_body"] = swapped_csrf
         if v == "bypassed" and not trivial:

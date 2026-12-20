@@ -1423,7 +1423,14 @@ def run_authz(
     A low replay equal to the low user's OWN earlier response for the same method + path in
     History (identity-free paths such as /me or /.../self return each caller their own record) is
     "unknown", never "bypassed" (the record is found by cookie overlap, not an identical Cookie
-    header). Also "unknown": a low reply carrying a different e-mail address than the original (the
+    header). The same holds without that earlier response for a SELF-SCOPED request: a path segment
+    me / self / my / current_user (at most one segment after it, e.g. /api/v2/users/me/mfa) or ending
+    in profile / current / whoami, and no object id anywhere in the request (no digits / UUID / random
+    token in the path, no id-like value or id-named key such as user_id / org in the query or body).
+    Two accounts that happen to have the same record there prove nothing: "unknown" ("self-scoped
+    path: ..."), no issue. Paths carrying an id (/users/123/..., /organizations/org-7/...) are judged
+    as before. The unauth replay is not softened by this (no credentials = no own record).
+    Also "unknown": a low reply carrying a different e-mail address than the original (the
     low user's own identity), and one about a different object id than the requested one (an
     upsert that created the object in the low user's own account).
     Empty responses prove nothing: when the privileged original's JSON body carries no data (every
