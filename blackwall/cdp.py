@@ -61,8 +61,9 @@ _WEBRTC_POLICY = "disable_non_proxied_udp"
 
 
 def _seed_prefs(profile: str) -> None:
-    """Write the WebRTC IP-handling policy into ``<profile>/Default/Preferences`` before Chromium
-    starts (a persistent profile keeps its other settings). Same effect as the switch; the second layer."""
+    """Write the WebRTC IP-handling policy (same effect as the switch; the second layer) and a download
+    directory inside the profile into ``<profile>/Default/Preferences`` before Chromium starts (a
+    persistent profile keeps its other settings)."""
     path = os.path.join(profile, "Default", "Preferences")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     prefs: dict = {}
@@ -78,6 +79,17 @@ def _seed_prefs(profile: str) -> None:
         webrtc = prefs["webrtc"] = {}
     webrtc.update(ip_handling_policy=_WEBRTC_POLICY, multiple_routes_enabled=False,
                   nonproxied_udp_enabled=False)
+    # Second layer behind Browser.setDownloadBehavior(deny): should a download still happen, it lands
+    # in the profile, never in the user's ~/Downloads.
+    download = prefs.get("download")
+    if not isinstance(download, dict):
+        download = prefs["download"] = {}
+    download.update(default_directory=os.path.join(profile, "downloads-refused"), prompt_for_download=False,
+                    directory_upgrade=True)
+    savefile = prefs.get("savefile")
+    if not isinstance(savefile, dict):
+        savefile = prefs["savefile"] = {}
+    savefile["default_directory"] = os.path.join(profile, "downloads-refused")
     tmp = path + ".bw-tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(prefs, f)
@@ -199,6 +211,11 @@ class Browser:
         started = time.monotonic()
         try:
             self.call("Browser.getVersion", timeout=max(COLD_START_TIMEOUT, timeout))
+            # No downloads: a page (or the agent's browser_eval) could otherwise write files into the
+            # user's ~/Downloads without asking (<a download> on a Blob / data: URL, an attachment).
+            # Browser-wide, so every tab and popup of this browser is covered. A browser that cannot
+            # deny downloads is not used.
+            self.call("Browser.setDownloadBehavior", {"behavior": "deny"})
         except CDPError as exc:
             tail = self.log_tail()
             alive = self.proc.poll() is None
