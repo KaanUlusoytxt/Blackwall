@@ -38,8 +38,12 @@ def test_downloads_are_refused(tmp_path, monkeypatch):
               "d.download='data-note.bin';document.body.appendChild(d);d.click();1")
         b.call("Runtime.evaluate", {"expression": js, "returnByValue": True, "userGesture": True}, sid)
         time.sleep(2.5)
-    written = [p for p in home.rglob("*") if p.is_file() and ".config" not in p.relative_to(home).parts]
+    # Chromium's own bookkeeping under $HOME (.config, and .cache: fontconfig writes its font cache there on a
+    # machine that has none yet, as on CI) is not a download; anything else is, and so are the two files by name
+    own = {".config", ".cache"}
+    written = [p for p in home.rglob("*") if p.is_file() and not own & set(p.relative_to(home).parts)]
     assert written == []
+    assert [p for p in home.rglob("*") if p.name in ("agent-note.txt", "data-note.bin")] == []
     in_profile = [p for p in prof.rglob("*") if p.is_file() and p.name in ("agent-note.txt", "data-note.bin")]
     assert in_profile == []
 
