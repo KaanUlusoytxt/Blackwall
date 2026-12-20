@@ -554,6 +554,85 @@ def _finalize_race(results: list[dict], error: Optional[str] = None) -> dict:
     }
 
 
+H2_SETTINGS_WAIT = 2.0  # seconds to wait for the server's first SETTINGS before sending a body
+
+
+class H2WindowError(Exception):
+    """The server did not open the HTTP/2 flow-control window in time (body not fully sent)."""
+
+
+def _h2_pump(conn, tsock, on_event, wait: float) -> bool:
+    """Flush, read once (up to ``wait`` s) and hand every event to ``on_event``. False = connection closed."""
+    out = conn.data_to_send()
+    if out:
+        tsock.sendall(out)
+    tsock.settimeout(max(0.01, wait))
+    try:
+        data = tsock.recv(65536)
+    except (socket.timeout, TimeoutError):
+        return True
+    if not data:
+        return False
+    for ev in conn.receive_data(data):
+        on_event(ev)
+    out = conn.data_to_send()
+    if out:
+        tsock.sendall(out)
+    return True
+
+
+def _h2_await_settings(conn, tsock, on_event, wait: float = H2_SETTINGS_WAIT) -> None:
+    """Read until the server's first SETTINGS arrived (its frame size and initial window then apply to what
+    is sent), at most ``wait`` seconds; a server that sends none is written to with the protocol defaults."""
+    import h2.events
+    seen: list = []
+
+    def handle(ev) -> None:
+        if isinstance(ev, h2.events.RemoteSettingsChanged):
+            seen.append(ev)
+        on_event(ev)
+
+    end = time.time() + wait
+    while not seen and time.time() < end:
+        if not _h2_pump(conn, tsock, handle, end - time.time()):
+            return
+
+
+def _h2_send_body(conn, tsock, sid: int, body: bytes, end_stream: bool, on_event, timeout: float) -> None:
+    """Send ``body`` on stream ``sid`` as DATA frames no larger than the peer's max frame size, within the
+    stream and connection flow-control windows: when the window is shut, wait for the server's WINDOW_UPDATE
+    (events read meanwhile go to ``on_event``). Raises H2WindowError if it stays shut for ``timeout`` s.
+    A stream the server reset meanwhile gets no more data (its missing response tells the rest)."""
+    import h2.exceptions
+    sent, total = 0, len(body)
+    deadline = time.time() + timeout
+    while sent < total:
+        try:
+            window = conn.local_flow_control_window(sid)
+        except h2.exceptions.StreamClosedError:
+            return
+        size = min(window, conn.max_outbound_frame_size, total - sent)
+        if size <= 0:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise H2WindowError(
+                    f"HTTP/2 flow-control window stayed shut for {timeout:g}s: the server did not send "
+                    f"WINDOW_UPDATE (stream {sid}: {sent} of {total} body bytes sent)")
+            if not _h2_pump(conn, tsock, on_event, min(0.5, remaining)):
+                raise H2WindowError(
+                    f"connection closed while waiting for the HTTP/2 flow-control window "
+                    f"(stream {sid}: {sent} of {total} body bytes sent)")
+            continue
+        last = sent + size >= total
+        conn.send_data(sid, body[sent:sent + size], end_stream=end_stream and last)
+        sent += size
+        out = conn.data_to_send()
+        if out:
+            tsock.sendall(out)
+    if not total and end_stream:
+        conn.end_stream(sid)
+
+
 def race_single_packet(
     *,
     host: str,
@@ -583,6 +662,7 @@ def race_single_packet(
     import h2.config
     import h2.connection
     import h2.events
+    import h2.exceptions
 
     if requests:
         group = [dict(r) for r in requests[:MAX_RACE]]
@@ -628,9 +708,39 @@ def race_single_packet(
             "transfer-encoding", "upgrade", "content-length",
         }
 
-        # Prime: HEADERS (NO END_STREAM) + body if any (NO END_STREAM).
-        # So even body-less requests get END_STREAM in the salvo -> single-packet.
         stream_ids: list[int] = []
+        acc: dict[int, dict] = {}
+        ended: set[int] = set()
+        clock = {"t0": None}
+
+        def on_event(ev) -> None:
+            sid_ = getattr(ev, "stream_id", None)
+            if sid_ not in acc:
+                return
+            if isinstance(ev, h2.events.ResponseReceived):
+                acc[sid_]["headers"] = ev.headers
+                for k, v in ev.headers:
+                    kk = k.decode("latin-1") if isinstance(k, bytes) else k
+                    if kk == ":status":
+                        vv = v.decode("latin-1") if isinstance(v, bytes) else v
+                        try:
+                            acc[sid_]["status"] = int(vv)
+                        except ValueError:
+                            pass
+            elif isinstance(ev, h2.events.DataReceived):
+                acc[sid_]["body"] += ev.data
+                conn.acknowledge_received_data(ev.flow_controlled_length, sid_)
+            elif isinstance(ev, h2.events.StreamEnded):
+                ended.add(sid_)
+                if clock["t0"] is not None:
+                    acc[sid_]["arrival"] = (time.perf_counter() - clock["t0"]) * 1000.0
+
+        # the server's SETTINGS first: its max frame size and initial window decide how bodies are framed
+        _h2_await_settings(conn, tsock, on_event, min(H2_SETTINGS_WAIT, timeout))
+
+        # Prime: HEADERS (NO END_STREAM) + the whole body if any (NO END_STREAM), split into frames that fit
+        # the peer's frame size and flow-control window. So every request gets its END_STREAM in the salvo
+        # (an empty DATA frame, which needs no window) -> single-packet whatever the body size.
         for r in group:
             hdrs = r.get("headers") or []
             auth = r.get("authority") or tools_host_header(hdrs) or host
@@ -642,9 +752,16 @@ def race_single_packet(
             ] + [(k.lower(), v) for k, v in hdrs if k.lower() not in forbidden]
             sid = conn.get_next_available_stream_id()
             stream_ids.append(sid)
+            acc[sid] = {"status": None, "headers": [], "body": b"", "arrival": None}
             conn.send_headers(sid, h2_headers, end_stream=False)
             if r.get("body"):
-                conn.send_data(sid, r["body"], end_stream=False)
+                try:
+                    _h2_send_body(conn, tsock, sid, r["body"], False, on_event, timeout)
+                except H2WindowError as exc:
+                    return _finalize_race([], error=(
+                        f"single-packet prime not sent: {exc}. Every request body must reach the server before "
+                        f"the final END_STREAM frames go out together; use smaller or fewer bodies, or the "
+                        f"last-byte sync mode."))
         prime = conn.data_to_send()
         if prime:
             tsock.sendall(prime)
@@ -654,20 +771,18 @@ def race_single_packet(
 
         # Salvo: every stream's END_STREAM frame in a SINGLE write().
         for sid in stream_ids:
-            conn.end_stream(sid)
+            try:
+                conn.end_stream(sid)
+            except h2.exceptions.StreamClosedError:   # the server already reset this stream (early answer)
+                pass
         salvo = conn.data_to_send()
 
-        t0 = time.perf_counter()
+        clock["t0"] = time.perf_counter()
         if salvo:
             tsock.sendall(salvo)   # SINGLE PACKET: all END_STREAM frames
 
         # Read the responses
         idx_of = {sid: i for i, sid in enumerate(stream_ids)}
-        acc: dict[int, dict] = {
-            sid: {"status": None, "headers": [], "body": b"", "arrival": None}
-            for sid in stream_ids
-        }
-        ended: set[int] = set()
         deadline = time.time() + timeout
         while len(ended) < count:
             remaining = deadline - time.time()
@@ -681,22 +796,7 @@ def race_single_packet(
             if not data:
                 break      # connection closed
             for ev in conn.receive_data(data):
-                if isinstance(ev, h2.events.ResponseReceived):
-                    acc[ev.stream_id]["headers"] = ev.headers
-                    for k, v in ev.headers:
-                        kk = k.decode("latin-1") if isinstance(k, bytes) else k
-                        if kk == ":status":
-                            vv = v.decode("latin-1") if isinstance(v, bytes) else v
-                            try:
-                                acc[ev.stream_id]["status"] = int(vv)
-                            except ValueError:
-                                pass
-                elif isinstance(ev, h2.events.DataReceived):
-                    acc[ev.stream_id]["body"] += ev.data
-                    conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-                elif isinstance(ev, h2.events.StreamEnded):
-                    ended.add(ev.stream_id)
-                    acc[ev.stream_id]["arrival"] = (time.perf_counter() - t0) * 1000.0
+                on_event(ev)
             out = conn.data_to_send()
             if out:
                 tsock.sendall(out)
@@ -886,8 +986,34 @@ def h2_send(
         conn.initiate_connection()
         tsock.sendall(conn.data_to_send())
 
+        acc: dict[int, dict] = {}
+        ended: set[int] = set()
+
+        def on_event(ev) -> None:
+            sid_ = getattr(ev, "stream_id", None)
+            if sid_ not in acc:
+                return
+            if isinstance(ev, h2.events.ResponseReceived):
+                acc[sid_]["headers"] = ev.headers
+                for k, v in ev.headers:
+                    kk = k.decode("latin-1") if isinstance(k, bytes) else k
+                    if kk == ":status":
+                        vv = v.decode("latin-1") if isinstance(v, bytes) else v
+                        try:
+                            acc[sid_]["status"] = int(vv)
+                        except ValueError:
+                            pass
+            elif isinstance(ev, h2.events.DataReceived):
+                acc[sid_]["body"] += ev.data
+                conn.acknowledge_received_data(ev.flow_controlled_length, sid_)
+            elif isinstance(ev, h2.events.StreamEnded):
+                ended.add(sid_)
+
         started = time.time()
         meta: list[dict] = []   # {sid, index, sent}
+        if any(rq["body"] for rq in requests):
+            # the server's SETTINGS first: its max frame size and initial window decide how bodies are framed
+            _h2_await_settings(conn, tsock, on_event, min(H2_SETTINGS_WAIT, timeout))
         for i, rq in enumerate(requests):
             body = rq["body"] or b""
             pseudo, reg = _h2_headers(
@@ -895,18 +1021,17 @@ def h2_send(
                 rq["headers"], malformed, rq.get("pseudo"),
             )
             sid = conn.get_next_available_stream_id()
+            acc[sid] = {"status": None, "headers": [], "body": b""}
             conn.send_headers(sid, pseudo + reg, end_stream=(not body))
             if body:
-                # Flow control is simple: typical request bodies fit the window.
-                conn.send_data(sid, body, end_stream=True)
+                # frames of the peer's max size, within its flow-control window (WINDOW_UPDATE awaited)
+                _h2_send_body(conn, tsock, sid, body, True, on_event, timeout)
             meta.append({
                 "sid": sid, "index": i,
                 "sent": _render_h2_from_parts(pseudo, reg, body),
             })
         tsock.sendall(conn.data_to_send())
 
-        acc = {m["sid"]: {"status": None, "headers": [], "body": b""} for m in meta}
-        ended: set[int] = set()
         deadline = time.time() + timeout
         while len(ended) < len(meta):
             remaining = deadline - time.time()
@@ -920,21 +1045,7 @@ def h2_send(
             if not data:
                 break
             for ev in conn.receive_data(data):
-                if isinstance(ev, h2.events.ResponseReceived):
-                    acc[ev.stream_id]["headers"] = ev.headers
-                    for k, v in ev.headers:
-                        kk = k.decode("latin-1") if isinstance(k, bytes) else k
-                        if kk == ":status":
-                            vv = v.decode("latin-1") if isinstance(v, bytes) else v
-                            try:
-                                acc[ev.stream_id]["status"] = int(vv)
-                            except ValueError:
-                                pass
-                elif isinstance(ev, h2.events.DataReceived):
-                    acc[ev.stream_id]["body"] += ev.data
-                    conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-                elif isinstance(ev, h2.events.StreamEnded):
-                    ended.add(ev.stream_id)
+                on_event(ev)
             out = conn.data_to_send()
             if out:
                 tsock.sendall(out)
@@ -1000,38 +1111,67 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
         conn.initiate_connection()
         tsock.sendall(conn.data_to_send())
 
-        # 1) Smuggle stream (malformed) — the first stream on the same connection.
+        # the follow-up stream's response is collected (the smuggle stream may RST/GOAWAY, ignore it)
+        acc = {"status": None, "headers": [], "body": b""}
+        st = {"f_sid": None, "done": False}
+
+        def on_event(ev) -> None:
+            sidv = getattr(ev, "stream_id", None)
+            if isinstance(ev, h2.events.DataReceived):
+                # every stream's data is acknowledged, so the connection window never stalls
+                conn.acknowledge_received_data(ev.flow_controlled_length, sidv)
+            if isinstance(ev, h2.events.ConnectionTerminated):
+                st["done"] = True
+            if sidv is None or sidv != st["f_sid"]:
+                return
+            if isinstance(ev, h2.events.ResponseReceived):
+                acc["headers"] = ev.headers
+                for k, v in ev.headers:
+                    kk = k.decode("latin-1") if isinstance(k, bytes) else k
+                    if kk == ":status":
+                        vv = v.decode("latin-1") if isinstance(v, bytes) else v
+                        try:
+                            acc["status"] = int(vv)
+                        except ValueError:
+                            pass
+            elif isinstance(ev, h2.events.DataReceived):
+                acc["body"] += ev.data
+            elif isinstance(ev, h2.events.StreamEnded):
+                st["done"] = True
+
         sbody = smuggle["body"] or b""
+        fbody = followup["body"] or b""
+        if sbody or fbody:
+            # the server's SETTINGS first: its max frame size and initial window decide how bodies are framed
+            _h2_await_settings(conn, tsock, on_event, min(H2_SETTINGS_WAIT, timeout))
+
+        # 1) Smuggle stream (malformed) — the first stream on the same connection.
         ps, rs = _h2_headers(smuggle["method"], smuggle["path"],
                              smuggle.get("authority") or host, smuggle["headers"], True,
                              smuggle.get("pseudo"))
         s_sid = conn.get_next_available_stream_id()
         conn.send_headers(s_sid, ps + rs, end_stream=(not sbody))
         if sbody:
-            conn.send_data(s_sid, sbody, end_stream=True)
+            _h2_send_body(conn, tsock, s_sid, sbody, True, on_event, timeout)
         tsock.sendall(conn.data_to_send())
 
         if delay:
             time.sleep(delay)
 
         # 2) Follow-up stream (valid) — right after, on the SAME connection.
-        fbody = followup["body"] or b""
         pf, rf = _h2_headers(followup["method"], followup["path"],
                              followup.get("authority") or host, followup["headers"], False,
                              followup.get("pseudo"))
-        f_sid = conn.get_next_available_stream_id()
+        f_sid = st["f_sid"] = conn.get_next_available_stream_id()
         conn.send_headers(f_sid, pf + rf, end_stream=(not fbody))
         if fbody:
-            conn.send_data(f_sid, fbody, end_stream=True)
+            _h2_send_body(conn, tsock, f_sid, fbody, True, on_event, timeout)
         tsock.sendall(conn.data_to_send())
         f_sent = _render_h2_from_parts(pf, rf, fbody)
 
-        # Read the follow-up stream's response (the smuggle stream may RST/GOAWAY, ignore it).
-        acc = {"status": None, "headers": [], "body": b""}
         started = time.time()
         deadline = started + timeout
-        done = False
-        while not done:
+        while not st["done"]:
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
@@ -1047,24 +1187,7 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
             except Exception:
                 break
             for ev in events:
-                sidv = getattr(ev, "stream_id", None)
-                if isinstance(ev, h2.events.ResponseReceived) and sidv == f_sid:
-                    acc["headers"] = ev.headers
-                    for k, v in ev.headers:
-                        kk = k.decode("latin-1") if isinstance(k, bytes) else k
-                        if kk == ":status":
-                            vv = v.decode("latin-1") if isinstance(v, bytes) else v
-                            try:
-                                acc["status"] = int(vv)
-                            except ValueError:
-                                pass
-                elif isinstance(ev, h2.events.DataReceived) and sidv == f_sid:
-                    acc["body"] += ev.data
-                    conn.acknowledge_received_data(ev.flow_controlled_length, sidv)
-                elif isinstance(ev, h2.events.StreamEnded) and sidv == f_sid:
-                    done = True
-                elif isinstance(ev, h2.events.ConnectionTerminated):
-                    done = True
+                on_event(ev)
             outb = conn.data_to_send()
             if outb:
                 tsock.sendall(outb)
