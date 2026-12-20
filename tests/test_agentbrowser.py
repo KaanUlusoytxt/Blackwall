@@ -53,6 +53,14 @@ class FakeBrowser:
             return {"targetId": "T2"}
         if method == "Page.navigate":
             return {"loaderId": "L"}
+        if method == "Runtime.evaluate" and params.get("returnByValue") is False:   # browser_type's pick
+            return {"result": {"type": "object", "subtype": "node", "objectId": "OBJ"}}
+        if method == "Runtime.callFunctionOn":
+            fn = params["functionDeclaration"]
+            if "focus()" in fn:
+                return {"result": {"value": {"focused": True, "tag": "input", "password": False, "length": 3}}}
+            typed = [p["text"] for m, p in self.calls if m == "Input.insertText"]
+            return {"result": {"value": len(typed[-1]) if typed else 0}}
         if method == "Runtime.evaluate":
             e = params["expression"]
             if e == "location.href":
@@ -199,7 +207,8 @@ def test_type_uses_insert_text_and_key_events(api, fake):
     api.post("/api/agent-browser/open", json={"name": "A"})
     fb = fake.instances[0]
     r = api.post("/api/agent-browser/type", json={"name": "A", "text": "hi there", "selector": "#q", "clear": True, "submit": True})
-    assert r.status_code == 200 and r.json()["typed"] == 8
+    assert r.status_code == 200 and r.json()["typed"] == 8 and r.json()["value_length"] == 8
+    assert "warning" not in r.json()
     assert ("Input.insertText", {"text": "hi there"}) in fb.calls
     keys = [p for n, p in fb.calls if n == "Input.dispatchKeyEvent"]
     assert [k["type"] for k in keys] == ["keyDown", "keyUp"] and keys[0]["key"] == "Enter" and keys[0]["text"] == "\r"

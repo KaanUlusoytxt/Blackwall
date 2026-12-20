@@ -2132,7 +2132,13 @@ def browser_type(text: str, name: str = "A", selector: Optional[str] = None,
                  clear: bool = False, submit: bool = False) -> dict:
     """Type text into the focused element, or into `selector` (focused first). Works with React inputs.
 
-    `clear` replaces the existing value; `submit` presses Enter afterwards.
+    When `selector` matches several elements, the first VISIBLE, EDITABLE one is used (hidden, disabled,
+    readonly, zero-size and non-text inputs are skipped, e.g. a form's hidden authenticity_token); if none
+    fits, it is an error that says why, and nothing is typed. `clear` replaces the existing value (selects
+    it, then types over it, so React keeps the new value); `submit` presses Enter in that field afterwards.
+    The field is read back: `value_length` is its length after typing (a length only, never the value,
+    passwords included) and `warning` appears when it is not what was expected (the page masked, cut or
+    reset the input): check the page before going on.
     Do NOT type the user's passwords or codes: the user does that in the window themself.
     """
     return _ab("/type", {"name": name, "text": text, "selector": selector, "clear": clear, "submit": submit})

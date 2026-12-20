@@ -222,7 +222,7 @@ first-class tool calls and help you work a target end to end:
 | `browser_nav` | Navigate the session's current tab to an in-scope URL and wait for the load. |
 | `browser_eval` | Evaluate a JavaScript expression in the page (or in one iframe) and return its JSON value. |
 | `browser_click` | Click with real mouse events, by CSS selector, visible text or viewport x,y. |
-| `browser_type` | Type text into the focused element or a selector (the user types passwords and codes, not the agent). |
+| `browser_type` | Type text into the focused element or the first visible, editable match of a selector (hidden / disabled / readonly fields skipped; none fits = error); reads back `value_length` (never the value) and warns when it is off (the user types passwords and codes, not the agent). |
 | `browser_key` | Press one key (Enter, Tab, Escape, arrows, ... or one character). |
 | `browser_screenshot` | A PNG screenshot of the page, optionally of the full page. |
 | `browser_text` | The visible text of the page, a selector or one iframe. |

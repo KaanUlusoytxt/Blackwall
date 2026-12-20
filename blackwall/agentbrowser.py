@@ -138,17 +138,73 @@ _FIND_JS = r"""
 })(%s, %s)
 """
 
-_FOCUS_JS = r"""
-(function (sel, clear) {
-  var el = document.querySelector(sel);
-  if (!el) return false;
-  el.scrollIntoView({block: 'center'});
-  el.focus();
-  if (clear && typeof el.select === 'function') el.select();
-  else if (clear && el.isContentEditable) document.execCommand('selectAll');
-  return true;
-})(%s, %s)
+# browser_type target. A selector matching several elements (``input`` on a form that starts with a Rails
+# ``authenticity_token`` hidden input) used to take the first one: focus() on a hidden input does nothing, the
+# text went nowhere and ``typed`` still said it was typed. Now the first VISIBLE, EDITABLE match is taken
+# (hidden / disabled / readonly / zero-size / non-text inputs skipped); returns that element, or a string
+# saying why none fits. Without a selector: the focused element.
+_PICK_JS = r"""
+(function (sel) {
+  var NOT_TEXT = ['hidden','button','submit','reset','image','checkbox','radio','file','range','color'];
+  function why(e) {
+    var tag = e.tagName, t = (e.getAttribute('type') || 'text').toLowerCase();
+    if (tag === 'INPUT' && NOT_TEXT.indexOf(t) >= 0) return t === 'hidden' ? 'hidden' : 'not a text field';
+    var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return 'hidden';
+    if (!(r.width > 0 && r.height > 0)) return 'zero size';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') {
+      if (e.disabled) return 'disabled';
+      if (e.readOnly) return 'readonly';
+      return '';
+    }
+    if (e.isContentEditable) return '';
+    var role = (e.getAttribute('role') || '').toLowerCase();
+    if (role === 'textbox' || role === 'searchbox' || role === 'combobox') {
+      if (e.getAttribute('aria-disabled') === 'true') return 'disabled';
+      if (e.getAttribute('aria-readonly') === 'true') return 'readonly';
+      return '';
+    }
+    return 'not editable (' + tag.toLowerCase() + ')';
+  }
+  if (!sel) {
+    var a = document.activeElement;
+    if (!a || a === document.body || a === document.documentElement) return 'no element has focus';
+    return a;
+  }
+  var all = document.querySelectorAll(sel), seen = {};
+  if (!all.length) return 'no element matches';
+  for (var i = 0; i < all.length; i++) {
+    var w = why(all[i]);
+    if (!w) return all[i];
+    seen[w] = (seen[w] || 0) + 1;
+  }
+  var parts = [];
+  for (var k in seen) parts.push(seen[k] + ' ' + k);
+  return all.length + ' element(s) match but none is a visible, editable field: ' + parts.join(', ');
+})(%s)
 """
+
+# Called on the picked element: focus it (selecting its content for ``clear``) and describe it.
+_FOCUS_FN = r"""function (clear) {
+  this.scrollIntoView({block: 'center'});
+  this.focus();
+  var focused = document.activeElement === this || this.contains(document.activeElement);
+  if (focused && clear) {
+    if (typeof this.select === 'function') this.select();
+    else if (this.isContentEditable) document.execCommand('selectAll');
+  }
+  var field = this.tagName === 'INPUT' || this.tagName === 'TEXTAREA';
+  return {focused: focused, tag: this.tagName.toLowerCase(),
+          password: this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'password',
+          length: field ? this.value.length : (this.innerText || '').length};
+}"""
+
+# Called on the element after typing: the length of its value (never the value itself).
+_LENGTH_FN = r"""function () {
+  if (!this.isConnected) return -1;
+  var field = this.tagName === 'INPUT' || this.tagName === 'TEXTAREA';
+  return field ? this.value.length : (this.innerText || '').replace(/\n$/, '').length;
+}"""
 
 
 def _listening(proxy: str) -> bool:
@@ -706,23 +762,64 @@ class AgentSession:
 
     def type(self, text: str, selector: Optional[str] = None, clear: bool = False,
              submit: bool = False) -> dict:
+        """Type ``text`` into ``selector`` (the first visible, editable match) or the focused element.
+
+        ``clear`` selects the existing content first, so the text REPLACES it through the browser's own
+        editing (Input.insertText): a React controlled input gets its normal input event and keeps the
+        new value (the value is never set from script). After typing the element's value is read back:
+        ``value_length`` (a length only, also for passwords; never the value), and a ``warning`` when it
+        is not the expected length (masking, maxlength, or the page reset the field). ``submit`` presses
+        Enter in that element afterwards."""
         with self.lock, self._acting():
             sid = self._ensure_page()
-            if selector:
-                if not self._eval(_FOCUS_JS % (json.dumps(selector), "true" if clear else "false")):
-                    raise AgentBrowserError(f"No element found for selector {selector!r}.")
-            elif clear:
-                self._eval("document.activeElement && document.activeElement.select && document.activeElement.select()")
-            if clear and text == "":
-                self.b.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Backspace", "code": "Backspace",
-                                                       "windowsVirtualKeyCode": 8}, sid)
-                self.b.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Backspace", "code": "Backspace",
-                                                       "windowsVirtualKeyCode": 8}, sid)
-            elif text:
-                self.b.call("Input.insertText", {"text": text}, sid)
+            picked = self.b.call("Runtime.evaluate", {"expression": _PICK_JS % json.dumps(selector or ""),
+                                                      "returnByValue": False, "userGesture": True}, sid)
+            if "exceptionDetails" in picked:
+                d = picked["exceptionDetails"]
+                raise AgentBrowserError(f"Bad selector {selector!r}: "
+                                        f"{(d.get('exception') or {}).get('description') or d.get('text', '')}")
+            res = picked.get("result") or {}
+            oid = res.get("objectId")
+            if res.get("type") != "object" or not oid:
+                why = res.get("value") or "no element"
+                raise AgentBrowserError(f"Nothing typed: {why}" + (f" for selector {selector!r}." if selector else
+                                        "; give a selector (or click the field first)."))
+            try:
+                def on_el(fn: str, *args) -> Any:
+                    return self._result(self.b.call("Runtime.callFunctionOn", {
+                        "objectId": oid, "functionDeclaration": fn, "returnByValue": True, "userGesture": True,
+                        "arguments": [{"value": a} for a in args]}, sid))
+                el = on_el(_FOCUS_FN, bool(clear)) or {}
+                if not el.get("focused"):
+                    raise AgentBrowserError(f"Nothing typed: the {el.get('tag', 'element')} "
+                                            + (f"for selector {selector!r} " if selector else "")
+                                            + "could not be focused.")
+                before = int(el.get("length") or 0)
+                if clear and text == "":
+                    for typ in ("keyDown", "keyUp"):
+                        self.b.call("Input.dispatchKeyEvent", {"type": typ, "key": "Backspace", "code": "Backspace",
+                                                               "windowsVirtualKeyCode": 8}, sid)
+                elif text:
+                    self.b.call("Input.insertText", {"text": text}, sid)
+                time.sleep(0.05)       # let the page's input handlers (React state) run
+                after = on_el(_LENGTH_FN)
+                expected = len(text) if clear or before == 0 else before + len(text)
+                out: dict[str, Any] = {"typed": len(text), "value_length": after}
+                if el.get("password"):
+                    out["password_field"] = True
+                if after == -1:
+                    out["value_length"] = None
+                    out["warning"] = "the field left the page while typing; check the page."
+                elif after != expected:
+                    out["warning"] = (f"the field holds {after} characters, expected {expected}"
+                                      + (" (the field was not empty and clear=False)" if not clear and before else "")
+                                      + ": the page changed or refused the input (mask, maxlength, reset); check it.")
+            finally:
+                with contextlib.suppress(cdp.CDPError):
+                    self.b.call("Runtime.releaseObject", {"objectId": oid}, sid)
             if submit:
                 self.key("Enter")
-            return {"typed": len(text), **self.info()}
+            return {**out, **self.info()}
 
     def key(self, name: str) -> dict:
         with self.lock, self._acting():
