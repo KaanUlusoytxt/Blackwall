@@ -15,6 +15,7 @@ interesting HTML comments, JWTs, missing Content-Type.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from typing import Callable, Optional
@@ -567,8 +568,10 @@ def scan_new(conn, batch: int = 300) -> int:
         try:
             for issue in check_flow(f):
                 record(conn, issue, f)
-        except Exception:  # noqa: BLE001 — a single odd response must not stop the scanner
-            pass
+        except Exception as exc:  # noqa: BLE001 — a single odd response must not stop the scanner, but its
+            # remaining checks are lost (the flow is not scanned again): say so
+            logging.getLogger("blackwall.passive").warning(
+                "passive checks of flow %s stopped early: %s: %s", r["id"], type(exc).__name__, exc)
         _plugin_checks(conn, r, f)
         upto = r["id"]
     if rows:

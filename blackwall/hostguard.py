@@ -34,6 +34,7 @@ first so a refusal is a clean 403 with nothing sent and nothing written. Human t
 from __future__ import annotations
 
 import contextvars
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Iterable, Optional, Union
@@ -544,8 +545,17 @@ def _audit(v: Verdict, names: list[tuple[str, str]]) -> None:
             agentpolicy.audit_host(v.connect, what if decision == "foreign" else None,
                                    v.refused if decision == "blocked" else None,
                                    pieces=v.pieces.get(what) if decision == "foreign" else None)
-        except Exception:  # noqa: BLE001 - the audit log is a record; the decision stands either way
-            pass
+        except Exception as exc:  # noqa: BLE001 - any failure to write the row (locked / broken database ...)
+            logging.getLogger("blackwall.hostguard").warning(
+                "host_header audit row not written (%s %s): %s: %s", decision, what[:80], type(exc).__name__, exc)
+            if decision == "foreign" and not v.refused:
+                # allow_foreign_host is an AUDITED permission: no audit row, no foreign name on the wire (the main
+                # policy likewise sends nothing when its own audit row cannot be written). A refusal stands as is.
+                v.refused = (f"Blocked by Blackwall: the audit row for the foreign name {what[:80]!r} could not be "
+                             f"written ({type(exc).__name__}); allow_foreign_host is only honoured when it is "
+                             f"audited. Nothing was sent.")
+                if seen is not None:
+                    seen.discard(("foreign", v.connect, what))
 
 
 def check(names: list[tuple[str, str]], connect: str, *, audit: bool = True) -> Optional[Verdict]:
