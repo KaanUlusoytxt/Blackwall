@@ -194,11 +194,11 @@ first-class tool calls and help you work a target end to end:
 |------|--------------|
 | `get_agent_status` | Your run's budget usage, approvals and policy, as enforced by the engine (see [Agent policy](#agent-policy)). |
 | `get_history` | Compact rows of captured HTTP traffic, newest first, filtered by text, host, method, source, `after_id` or `exclude`. |
-| `get_flow` | The full request and response of one History entry, or only the `parts` you ask for. |
+| `get_flow` | The full request and response of one History entry, or only the `parts` you ask for. Set-Cookie values are shown as `«N chars»` unless `reveal_set_cookie=True`. |
 | `get_ws_messages` | Captured WebSocket connections, or the messages of one connection (read-only, no injection). |
 | `get_coverage` | Endpoints seen in History and the kinds of test requests sent to each; it says what was *sent*, not that an endpoint is free of a bug class. |
 | `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
-| `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers; `response_headers` = `"all"` (default) / `"none"` / a list of names (case-insensitive) trims the returned headers and says how many were left out (`headers_omitted`). |
+| `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers; `response_headers` = `"all"` (default) / `"none"` / a list of names (case-insensitive) trims the returned headers and says how many were left out (`headers_omitted`); Set-Cookie values are shown as `«N chars»` unless `reveal_set_cookie=True`. |
 | `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
 | `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. A host-wide run (`host` / `path_prefix`, no `flow_ids`) does **not** replay state-changing requests (anything but GET/HEAD/OPTIONS) by default: they are listed as skipped (`summary.skipped_writes`); name them with `flow_ids` or pass `replay_writes=True`. A state-changing replay that gets a non-refusal 2xx as another identity is flagged (`state_changed_as_low`, `summary.low_writes_2xx`, a one-line `warning` on top): it may have changed the target. The UI's Authz screen replays as before. |
 | `get_authz_job` | The current result of a `run_authz` job. |
@@ -247,7 +247,14 @@ are returned as `«masked»` (body and query fields are listed in `masked_fields
 match that masked text, not the stored value. The URL rule covers every URL an agent is handed from History or from the
 target: flow URLs, the URL-valued headers `Referer`, `Location`, `Content-Location` and `Refresh`, `send_request`'s
 response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits.
-History, Repeater and the UI keep the real value, and response bodies, other headers, cookies and tokens are not masked. In HTTP/SSE mode the server refuses foreign
+The cookie VALUES a target sets (`Set-Cookie` / `Set-Cookie2` in `send_request` and `get_flow` output) are shown as
+`«N chars»` (N = the value's length; name and attributes such as `Path`, `Domain`, `Max-Age`, `Expires`, `HttpOnly`,
+`Secure`, `SameSite` kept; an empty value, a cookie being deleted, stays empty) and named `set-cookie:<name>` in
+`masked_fields`; `reveal_set_cookie=True` shows them, for when the value itself is under test (`jwt_decode`, tampering).
+This is done by the MCP server, in its output only: the engine API, the cookie jar, `session_from_flow_id` and
+`low_from_flow_id` use the real values.
+History, Repeater and the UI keep the real value, and response bodies, other headers, the request's own `Cookie` /
+`Authorization` and other tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless
 `BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
 `BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly

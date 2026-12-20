@@ -49,7 +49,7 @@ def test_default_is_all_headers_unchanged(send):
     out = send()
     assert len(out["headers"]) == len(HEADERS) and "headers_omitted" not in out
     assert out["headers"][5] == ["Location", f"/welcome?password={MASK}"]
-    assert out["masked_fields"] == ["password", "pwd"]
+    assert out["masked_fields"] == ["password", "pwd", "set-cookie:sid", "set-cookie:t"]
     assert send(response_headers="ALL") == out
 
 
@@ -62,11 +62,12 @@ def test_none_drops_every_header_and_counts_them(send):
 
 def test_list_keeps_named_headers_case_insensitively_and_masks_them(send):
     out = send(response_headers=["location", "SET-COOKIE", "Content-Type"])
-    assert out["headers"] == [["Content-Type", "text/html"], ["Set-Cookie", "sid=abc; Path=/"],
-                              ["Set-Cookie", "t=1; Path=/"], ["Location", f"/welcome?password={MASK}"]]
+    assert out["headers"] == [["Content-Type", "text/html"], ["Set-Cookie", "sid=«3 chars»; Path=/"],
+                              ["Set-Cookie", "t=«1 chars»; Path=/"], ["Location", f"/welcome?password={MASK}"]]
     assert out["headers_omitted"] == len(HEADERS) - 4
     assert SECRET not in repr(out)
-    assert out["masked_fields"] == ["password"]          # only what is shown; Content-Location was left out
+    # only what is shown; Content-Location was left out
+    assert out["masked_fields"] == ["password", "set-cookie:sid", "set-cookie:t"]
     out = send(response_headers=["content-location"])
     assert out["headers"] == [["Content-Location", f"/c?pwd={MASK}"]] and out["masked_fields"] == ["pwd"]
 
