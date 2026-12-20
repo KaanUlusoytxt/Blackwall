@@ -1,7 +1,6 @@
 """The cage finds a uv-managed interpreter: the symlinks on the way to it are bound (only those that resolve into
 what is bound anyway), so ``venv/bin/python -> ~/.local/share/uv/python/cpython-3.13-<arch>/bin/python3.13``
 (a link to a directory link) does not end in "No such file" inside the cage."""
-import os
 import sys
 
 from blackwall import cage
