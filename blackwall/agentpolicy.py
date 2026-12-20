@@ -423,6 +423,10 @@ _JOB_TOOLS = {"run_intruder": "intruder", "run_authz": "tool", "probe_hosts": "t
 _JOB_TOOLS.update({"crawl": "target", "discover_content": "target"})
 # Crawl / content discovery jobs (``/api/target/job/<id>``): an agent reads and cancels only its own.
 _TARGET_JOB_ID = re.compile(r"^/api/target/job/([\w-]+)(?:/cancel)?$")
+# The other job reads (Intruder status / results, tool jobs: authz, probe, subdomains): only its own, too.
+_READ_JOB_ID = re.compile(r"^/api/(?:intruder/(?:status|result)/([\w-]+)(?:/\d+)?|tools/job/([\w-]+)"
+                          r"|recon/(?:subdomains|probe)/([\w-]+))$")
+_READ_JOB_TOOLS = ("job_status", "intruder_status", "intruder_result")
 
 
 def route(method: str, path: str) -> Optional[tuple[str, bool]]:
@@ -1532,6 +1536,16 @@ async def handle(request, call_next, key: str, label: str = ""):
                    "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
             await asyncio.to_thread(_audit_insert, row)
             return _refuse(403, msg)
+    if tool in _READ_JOB_TOOLS:
+        m = _READ_JOB_ID.match(path.rstrip("/"))
+        jid = next((g for g in (m.groups() if m else ()) if g), "")
+        if jid not in run.owned:                    # someone else's job and an unknown id: same answer
+            run.blocked += 1
+            msg = "An agent token may read only the jobs it started itself."
+            row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
+                   "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
+            await asyncio.to_thread(_audit_insert, row)
+            return _refuse(403, msg)
     try:
         d = await asyncio.to_thread(describe, tool, method, path, request.url.query, body)
     except BadArgs as exc:
@@ -1554,7 +1568,7 @@ async def handle(request, call_next, key: str, label: str = ""):
     row_id = await asyncio.to_thread(_audit_insert, row) if not quiet else None
     try:
         resp = await call_next(request)
-        if resp.status_code >= 400 or d["job"]:
+        if resp.status_code >= 400 or d["job"] or tool == "find_subdomains":
             chunks = [c async for c in resp.body_iterator]          # small JSON; needed to read job id / reason
             data = b"".join(c if isinstance(c, bytes) else c.encode() for c in chunks)
             resp = Response(content=data, status_code=resp.status_code, headers=dict(resp.headers),
@@ -1579,6 +1593,12 @@ async def handle(request, call_next, key: str, label: str = ""):
                     run.owned[str(jid)] = _JOB_TOOLS[tool]
                     while len(run.owned) > MAX_OWNED:
                         run.owned.pop(next(iter(run.owned)))
+        elif tool == "find_subdomains" and resp.status_code < 400:   # not a target job, but only its owner reads it
+            jid = _json(data).get("job_id")
+            if jid:
+                run.owned[str(jid)] = "tool"
+                while len(run.owned) > MAX_OWNED:
+                    run.owned.pop(next(iter(run.owned)))
         if resp.status_code in (400, 403, 404, 422):       # rejected before anything was sent: refund
             run.requests -= d["cost"]
     if resp.status_code == 403:

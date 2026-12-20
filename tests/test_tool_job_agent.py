@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from blackwall import mcp_server
+from blackwall import agentpolicy, mcp_server, security
 from blackwall.web import app as appmod
 
 SECRETS = ("LOWCOOKIEVALUE", "Bearer LOWTOKENVALUE", "CSRFHEADERVALUE", "BODYCSRFVALUE")
@@ -25,8 +25,14 @@ def _authz_job() -> dict:
     return job
 
 
+def _own(job: dict) -> dict:
+    """The agent_api run started this job (an agent reads only its own jobs)."""
+    agentpolicy.get_run(security.MAIN_AGENT_KEY).owned[job["id"]] = "tool"
+    return job
+
+
 def test_agent_gets_session_header_names_not_values(agent_api):
-    job = _authz_job()
+    job = _own(_authz_job())
     try:
         r = agent_api.get(f"/api/tools/job/{job['id']}")
         assert r.status_code == 200
@@ -52,7 +58,7 @@ def test_agent_gets_session_header_names_not_values(agent_api):
 
 
 def test_agent_reads_other_job_kinds_unchanged(agent_api):
-    job = appmod._new_tool_job("subdomains", domain="a.test", hosts=["x.a.test"], sources={})
+    job = _own(appmod._new_tool_job("subdomains", domain="a.test", hosts=["x.a.test"], sources={}))
     try:
         d = agent_api.get(f"/api/tools/job/{job['id']}").json()
         assert d["hosts"] == ["x.a.test"] and "low_headers" not in d
