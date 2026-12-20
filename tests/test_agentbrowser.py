@@ -36,6 +36,11 @@ class FakeBrowser:
     def wait_event(self, *a, **k):
         return {"method": "Page.loadEventFired"}
 
+    nav_events: list = []
+
+    def events_since(self, mark, session=None):
+        return list(FakeBrowser.nav_events), mark
+
     def call(self, method, params=None, session=None, timeout=None):
         params = params or {}
         self.calls.append((method, params))
@@ -76,6 +81,7 @@ class FakeBrowser:
 def fake(monkeypatch, tmp_path):
     FakeBrowser.instances.clear()
     FakeBrowser.eval_result = None
+    FakeBrowser.nav_events = []
     monkeypatch.setattr(agentbrowser.cdp, "Browser", FakeBrowser)
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")

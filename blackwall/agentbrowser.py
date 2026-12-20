@@ -238,6 +238,70 @@ _HANDOFF_ALT = ("send_request(session_from_flow_id=...) still works: it sends th
                 "are, without a browser")
 
 
+MAX_BLOCKED_HOSTS = 10     # blocked sub-resource hosts named in a nav result
+BLOCKED_NOTE = ("The agent listener blocked requests to these hosts (outside the strict scope) while the page "
+                "loaded; the page may be incomplete (blank, unstyled, scripts missing) without them. Do not work "
+                "around the block: ask the user to add the hosts they trust to the scope, or (captcha / SSO / CDN) "
+                "to Network -> TLS pass-through.")
+# How a request the agent listener refused looks to Chromium: a refused CONNECT (403 before the tunnel)
+# fails with this error; a plain-http request gets the listener's own 403 with this header.
+_TUNNEL_REFUSED = "net::ERR_TUNNEL_CONNECTION_FAILED"
+_BLOCK_HEADER = ("x-blackwall", "blocked-out-of-scope")
+
+
+def blocked_hosts(events: list[dict], block_reason=None) -> tuple[list[dict], int]:
+    """Hosts whose sub-resources the agent listener refused, from one tab's CDP Network events.
+
+    A request counts when Chromium got the listener's blocked answer (``X-Blackwall: blocked-out-of-scope``),
+    or its tunnel was refused (``ERR_TUNNEL_CONNECTION_FAILED``) and the host is one the agent rules block
+    (``config.agent_block_reason``; so an upstream failure of an in-scope host is not reported).
+    Returns ([{"host", "requests"}] most requests first, at most MAX_BLOCKED_HOSTS; number of hosts left out).
+    Only names hosts: nothing is opened or allowed here."""
+    if block_reason is None:
+        from blackwall import config
+        block_reason = config.agent_block_reason
+    from urllib.parse import urlsplit
+    urls: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    seen: set[str] = set()
+
+    def host_of(rid: str) -> str:
+        try:
+            return (urlsplit(urls.get(rid, "")).hostname or "").lower()
+        except ValueError:
+            return ""
+
+    def hit(rid: str, host: str) -> None:
+        if host and rid not in seen:
+            seen.add(rid)
+            counts[host] = counts.get(host, 0) + 1
+
+    for ev in events:
+        m, p = ev.get("method"), ev.get("params") or {}
+        rid = p.get("requestId", "")
+        if m == "Network.requestWillBeSent":
+            urls[rid] = (p.get("request") or {}).get("url", "")
+        elif m == "Network.responseReceived":
+            resp = p.get("response") or {}
+            if not urls.get(rid):
+                urls[rid] = resp.get("url", "")
+            hdrs = {str(k).lower(): str(v).lower() for k, v in (resp.get("headers") or {}).items()}
+            if resp.get("status") == 403 and hdrs.get(_BLOCK_HEADER[0]) == _BLOCK_HEADER[1]:
+                hit(rid, host_of(rid))
+        elif m == "Network.loadingFailed":
+            if p.get("errorText") == _TUNNEL_REFUSED:
+                host = host_of(rid)
+                try:
+                    blocked = bool(host) and block_reason(host) is not None
+                except Exception:  # noqa: BLE001 - a config problem must not break the nav result
+                    blocked = False
+                if blocked:
+                    hit(rid, host)
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ([{"host": _clip(h, 120), "requests": n} for h, n in ranked[:MAX_BLOCKED_HOSTS]],
+            max(len(ranked) - MAX_BLOCKED_HOSTS, 0))
+
+
 def _check_name(name: str) -> str:
     if not _NAME_RE.match(name or ""):
         raise AgentBrowserError("Session name must be 1-40 chars of letters, digits, '-' or '_'.")
@@ -295,7 +359,8 @@ class AgentSession:
     # -- tab tracking (containment is done by the proxy listener, not here) ----------
     def _track_targets(self) -> None:
         """Auto-attach (browser level, once) to new tabs so their JS dialogs and the newest-tab
-        order are seen. No Network domain, no per-target recursion: nobody reads those events."""
+        order are seen. No Network domain here, no per-target recursion (``nav`` turns Network on for the
+        agent's own tab only while it navigates, to name blocked hosts)."""
         self.b.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
 
     def _watch(self) -> None:
@@ -570,15 +635,38 @@ class AgentSession:
                                         f"refused; none was set. {_HANDOFF_ALT}.") from None
 
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
+        """Navigate the current tab and wait for its load event. The result names the hosts whose
+        requests the agent listener refused during this navigation (``blocked_hosts`` + ``blocked_note``):
+        a page whose scripts / styles come from an out-of-scope CDN otherwise just looks blank. The
+        Network domain is on only for this navigation (requests of out-of-process iframes and those
+        made after the load event are not counted)."""
         with self.lock, self._acting():
             sid = self._ensure_page()
+            net = True
+            try:
+                self.b.call("Network.enable", {}, sid)
+            except cdp.CDPError:
+                net = False
             mark = self.b.mark()
-            res = self.b.call("Page.navigate", {"url": url}, sid)
+            try:
+                res = self.b.call("Page.navigate", {"url": url}, sid)
+                if not res.get("errorText") and not res.get("isDownload") and res.get("loaderId"):
+                    self.b.wait_event("Page.loadEventFired", sid, mark, timeout)
+                evs = self.b.events_since(mark, sid)[0] if net else []
+            finally:
+                if net:
+                    with contextlib.suppress(cdp.CDPError):
+                        self.b.call("Network.disable", {}, sid)
+            out = self.info()
             if res.get("errorText"):
-                return {**self.info(), "error": res["errorText"]}
-            if not res.get("isDownload") and res.get("loaderId"):
-                self.b.wait_event("Page.loadEventFired", sid, mark, timeout)
-            return self.info()
+                out["error"] = res["errorText"]
+            hosts, more = blocked_hosts(evs)
+            if hosts:
+                out["blocked_hosts"] = hosts
+                if more:
+                    out["blocked_hosts_more"] = more
+                out["blocked_note"] = BLOCKED_NOTE
+            return out
 
     def evaluate(self, expression: str, frame: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame.
