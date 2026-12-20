@@ -76,7 +76,7 @@ From a checkout, the database, config and token stay in the repo directory.
 ### Requirements
 
 - **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
-- **Python 3.11+**
+- **Python 3.12+** (mitmproxy 12 needs it)
 - Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
 
 ### Running, ports and data directory
@@ -517,7 +517,7 @@ What has been measured, and where the method is written down.
 ## Contributing and security
 
 ```bash
-.venv/bin/pip install -e ".[dev]"
+.venv/bin/pip install -e ".[dev,hunt]"
 .venv/bin/python -m pytest -q tests
 ```
 

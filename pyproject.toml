@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Blackwall — a mitmproxy-powered web pentesting tool (proxy, Repeater, Intruder, scanner, MCP)."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"   # mitmproxy 12 needs Python 3.12
 keywords = ["pentest", "proxy", "mitmproxy", "security", "burp"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
@@ -33,7 +33,7 @@ dependencies = [
 desktop = ["pywebview[qt]>=5,<7"]
 # `blackwall hunt`: the in-cage agent runner uses the Claude Agent SDK (bundles the Claude Code binary).
 hunt = ["claude-agent-sdk>=0.2.198,<0.3"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.6"]
 
 [project.urls]
 Homepage = "https://github.com/KaanUlusoytxt/Blackwall"
@@ -57,3 +57,15 @@ blackwall = [
     "wordlists/payloads/*.txt",
     "examples/plugins/*.py",
 ]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["F", "E9"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests import shared pytest fixtures from other test modules (`from test_cage import env`) and take them as
+# parameters, which pyflakes reads as a redefinition. Real duplicate test names are caught by
+# tests/test_no_duplicate_tests.py instead.
+"tests/*" = ["F811"]
