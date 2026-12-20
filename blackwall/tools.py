@@ -598,7 +598,9 @@ def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
 
 
 def clean_host(host: str, port: Optional[int] = None) -> tuple[str, Optional[int]]:
-    """Strip scheme/path/whitespace/embedded port from host → (host, port)."""
+    """Strip scheme/path/whitespace/embedded port from host → (host, port). A non-ASCII name comes back in its
+    canonical IDNA spelling (``config.canon_host``: what the scope checks and the resolver dials), unchanged when
+    it has none (the scope then refuses it)."""
     host = (host or "").strip()
     if "://" in host:                      # drop the scheme prefix
         host = host.split("://", 1)[1]
@@ -613,6 +615,9 @@ def clean_host(host: str, port: Optional[int] = None) -> tuple[str, Optional[int
                 port = int(p)
             except ValueError:
                 pass
+    if not host.isascii():
+        from blackwall import config
+        host = config.canon_host(host) or host
     return host, port
 
 

@@ -47,13 +47,69 @@ _lock = threading.RLock()
 _cache: dict = {"mtime": None, "data": None}
 
 
+# -- host spelling -------------------------------------------------------------
+def canon_host(host: str) -> str:
+    """The ONE spelling of a host name every scope decision uses: lower case, no trailing dot, and a non-ASCII
+    name in its IDNA (ASCII, ``xn--``) form. The resolver does the same (``socket.getaddrinfo`` encodes with the
+    IDNA codec, which NFKC-maps ``ａdmin`` / ``①②⑦`` / a soft hyphen / ``。``), so a decision taken on the raw
+    text could be fooled by a spelling the resolver turns into another, excluded or internal, name.
+
+    ``""`` (in scope of nothing) when the name cannot be converted, or when IDNA 2003 (the resolver) and
+    UTS-46 / IDNA 2008 (httpx) turn it into two DIFFERENT names (``faß.de``: ``fass.de`` vs ``xn--fa-hia.de``):
+    which one a send path dials is then unknown, so it is refused rather than guessed."""
+    h = (host or "").strip()
+    if h.isascii():
+        return h.lower().rstrip(".")
+    try:
+        a = h.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError:
+        return ""
+    try:
+        import idna
+        b = idna.encode(h.rstrip(".\u3002\uff0e\uff61"), uts46=True, transitional=False).decode("ascii").lower()
+    except Exception:  # noqa: BLE001 - idna.IDNAError and friends, or no idna module: fail closed
+        return ""
+    return a if a == b.rstrip(".") and a else ""
+
+
+def _unicode_host(host: str) -> str:
+    """The Unicode spelling of a canonical (ASCII) host, for scope entries written in Unicode globs."""
+    if "xn--" not in host:
+        return host
+    try:
+        return host.encode("ascii").decode("idna")
+    except UnicodeError:
+        return host
+
+
+def canon_entry(entry: str) -> str:
+    """A scope entry in the spelling ``canon_host`` gives hosts: ``*.münchen.de`` -> ``*.xn--mnchen-3ya.de``,
+    ``münchen.de:443`` (cage entries) -> ``xn--mnchen-3ya.de:443``. A Unicode glob (``*müller*.de``) cannot be
+    IDNA-encoded; it stays in NFKC lower case and is matched against the host's Unicode spelling."""
+    e = (entry or "").strip().lower().rstrip("/")
+    if not e or e.isascii():
+        return e
+    import unicodedata
+    port = ""
+    head, sep, tail = e.rpartition(":")
+    if sep and tail.isdigit() and ":" not in head:
+        e, port = head, sep + tail
+    if e.startswith("*.") and "*" not in e[2:]:
+        c = canon_host(e[2:])
+        return ("*." + c + port) if c else unicodedata.normalize("NFKC", e) + port
+    if "*" not in e:
+        c = canon_host(e)
+        return (c + port) if c else unicodedata.normalize("NFKC", e) + port
+    return unicodedata.normalize("NFKC", e).casefold() + port
+
+
 # -- normalization -----------------------------------------------------------
 def _norm_hosts(value) -> list[str]:
     if isinstance(value, str):
         value = value.replace(",", " ").split()
     out, seen = [], set()
     for h in value or []:
-        h = str(h).strip().lower().rstrip("/")
+        h = canon_entry(str(h))
         if h and h not in seen:
             seen.add(h)
             out.append(h)
@@ -235,13 +291,13 @@ def scope_defined(data: dict | None = None) -> bool:
 
 
 def bare_host(host: str) -> str:
-    """Host without port, brackets or trailing dot, lower-cased."""
+    """Host without port, brackets or trailing dot, in its one canonical spelling (``canon_host``)."""
     h = (host or "").strip().lower()
     if h.startswith("["):                       # [::1]:8080
         h = h[1:].split("]", 1)[0]
     elif h.count(":") == 1:                     # host:port (bare IPv6 keeps its colons)
         h = h.split(":", 1)[0]
-    return h.rstrip(".")
+    return canon_host(h)
 
 
 def host_in_strict_scope(host: str, data: dict | None = None) -> bool:
@@ -327,12 +383,18 @@ def _is_glob(entry: str) -> bool:
     return "*" in (entry[2:] if entry.startswith("*.") else entry)
 
 
-def host_matches(host: str, entry: str) -> bool:
+def host_matches(host: str, entry: str, unicode_names: bool = False) -> bool:
     """One scope entry: exact host, ``*.domain`` (subdomains + apex), an IP network, or a
     glob with ``*`` anywhere (``*test*.example.com``, ``*api-v3*.example.*``) — programs
     use those for out-of-scope host families; ``*`` there also matches dots."""
     if entry == host:
         return True
+    if not entry.isascii() and (unicode_names or _is_glob(entry)):
+        # an entry canon_entry could not encode (a Unicode glob; for an EXCLUSION also a name the two IDNA
+        # standards spell differently): match the host's Unicode spelling
+        host = _unicode_host(host)
+        if entry == host:
+            return True
     if _is_glob(entry):
         return fnmatch.fnmatchcase(host, entry)
     if entry.startswith("*."):
@@ -353,8 +415,8 @@ def excluded_by(host: str, data: dict | None = None) -> str | None:
     data = data if data is not None else load()
     if not data.get("scope_enabled") or not data.get("allowed_hosts"):
         return None
-    host = (host or "").lower()
-    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e)]
+    host = canon_host(host)
+    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e, unicode_names=True)]
     if hits and not (host in data["allowed_hosts"] and all("*" in e for e in hits)):
         return hits[0]
     return None
@@ -365,7 +427,7 @@ def host_in_scope(host: str, data: dict | None = None) -> bool:
     data = data if data is not None else load()
     if not data.get("scope_enabled") or not data.get("allowed_hosts"):
         return True
-    host = (host or "").lower()
+    host = canon_host(host)                     # "" when the spelling is ambiguous: in scope of nothing
     if not host or excluded_by(host, data) is not None:
         return False
     return any(host_matches(host, e) for e in data["allowed_hosts"])

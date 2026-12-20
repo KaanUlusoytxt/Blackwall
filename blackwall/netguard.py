@@ -300,10 +300,21 @@ def _exempt(host: str, port: int) -> bool:
     return (str(host).lower(), int(port)) in _proxy_endpoints()
 
 
+def _canon(host: str) -> str:
+    """The spelling the scope was checked in is the one that is dialled (``config.canon_host``: the resolver's
+    IDNA form); a name with no single spelling is refused."""
+    from blackwall import config
+    c = config.canon_host(str(host).strip("[]")) if not str(host).isascii() else str(host)
+    if not c:
+        raise AgentBlocked(f"{SCOPE_REASON} ({host}: a host name with no single IDNA spelling)")
+    return c
+
+
 # -- sync (raw sockets, httpcore sync backend) ---------------------------------------------------
 def resolve_sync(host: str, port: int) -> list[tuple]:
     from blackwall import config
     data = config.load()
+    host = _canon(host)
     check_scope(host, data)
     ip = parse_ip(host)
     if ip is not None:
@@ -329,6 +340,7 @@ def connect_sync(host: str, port: int, timeout: Optional[float] = None, source: 
 async def resolve_async(host: str, port: int) -> list[tuple]:
     from blackwall import config
     data = config.load()
+    host = _canon(host)
     check_scope(host, data)
     ip = parse_ip(host)
     if ip is not None:

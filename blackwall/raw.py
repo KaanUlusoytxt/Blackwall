@@ -75,8 +75,20 @@ def encode_payload(text: str, mode: str) -> bytes:
     raise ValueError(f"unknown mode: {mode}")
 
 
+def _canon_or_refuse(host: str) -> str:
+    """A non-ASCII name is dialled in the spelling the scope was checked in (``config.canon_host``)."""
+    if str(host).isascii():
+        return host
+    from blackwall import config
+    c = config.canon_host(host)
+    if not c:
+        raise OSError(f"invalid host name {host!r}: no single IDNA spelling")
+    return c
+
+
 def _dial(host: str, port: int, timeout: float) -> socket.socket:
     """TCP connect; for agent traffic only to checked, non-internal addresses (netguard)."""
+    host = _canon_or_refuse(host)
     if netguard.agent_ctx.get():
         return netguard.connect_sync(host, port, timeout)
     return socket.create_connection((host, port), timeout=timeout)

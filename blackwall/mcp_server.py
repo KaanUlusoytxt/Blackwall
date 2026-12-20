@@ -296,8 +296,9 @@ SCOPE_MODE = "@scope"
 
 
 def _allowed_hosts() -> list[str]:
+    from blackwall import config
     raw = os.environ.get("BLACKWALL_ALLOWED_HOSTS", "")
-    return [h.strip().lower() for h in raw.replace(",", " ").split() if h.strip()]
+    return [config.canon_entry(h) for h in raw.replace(",", " ").split() if h.strip()]
 
 
 def _scope_mode() -> bool:
@@ -332,7 +333,8 @@ def _scope_refusal(host: str, scope: Optional[dict]) -> Optional[str]:
 
 
 def _host_allowed(host: str, scope: Optional[dict] = None) -> bool:
-    host = (host or "").lower()
+    from blackwall import config
+    host = config.canon_host(host)          # one spelling (IDNA) for the allow-list too; "" = refused
     if not host:
         return False
     if _scope_mode():
