@@ -186,6 +186,9 @@ def _project_config(meta: dict, live: dict) -> dict:
 
 
 def new_project(keep_config: bool = True) -> None:
+    """Clear every project row. ``keep_config=False`` also resets the project's settings to the defaults; this
+    machine's settings (``MACHINE_KEYS``: agent policy, rate limit, network / upstream proxy, agent cage, plugins)
+    stay as they are live, as when a project is opened."""
     conn = db.connect()
     try:
         _ensure_tables(conn)
@@ -195,7 +198,8 @@ def new_project(keep_config: bool = True) -> None:
     finally:
         conn.close()
     if not keep_config:
-        config.save({})
+        live = config.load()
+        config.save({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})
 
 
 def import_file(name: str, data: bytes) -> dict:

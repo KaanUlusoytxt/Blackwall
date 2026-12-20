@@ -3430,8 +3430,9 @@ $("#pj-save").onclick = async () => {
   pjLoad();
 };
 $("#pj-new").onclick = async () => {
-  if (!confirm(t("pj.newConfirm"))) return;
-  await ssJson("/api/project/new", "POST", { keep_config: $("#pj-keep").checked });
+  const keep = $("#pj-keep").checked;
+  if (!confirm(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
+  await ssJson("/api/project/new", "POST", { keep_config: keep });
   $("#pj-state").textContent = t("pj.cleared");
   loadFlows(); issLoad(); loadScope(); repLoadTabs();
 };
