@@ -45,6 +45,7 @@ import asyncio
 import contextvars
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -533,9 +534,14 @@ def cancel_jobs(key: str) -> int:
         owned = dict(run.owned) if run else {}
     n = 0
     for jid, kind in owned.items():
-        if _job_state(kind, jid) == "running":
-            _job_cancel(kind, jid)
-            n += 1
+        try:        # one job that cannot be stopped must not leave the token's OTHER jobs running
+            if _job_state(kind, jid) == "running":
+                _job_cancel(kind, jid)
+                n += 1
+        except Exception as exc:  # noqa: BLE001 - logged; the remaining jobs are still cancelled
+            logging.getLogger("blackwall.agentpolicy").error(
+                "token %s ended but its %s job %s could not be cancelled: %s: %s", key, kind, jid,
+                type(exc).__name__, exc)
     return n
 
 
