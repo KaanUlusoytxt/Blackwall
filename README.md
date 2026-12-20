@@ -313,6 +313,13 @@ The model API must stay reachable: `cage_allow_hosts` (config, default `["api.an
 plain CONNECT, not intercepted, not in History, and **not** added to the scope (MCP tools,
 Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
 
+**The cage is network isolation plus the model API.** The model API's server-side tools (for example a web
+search or web fetch tool that the model provider runs on its own servers) are outside the cage: a caged agent
+(`blackwall cage -- claude`) can ask the model API to fetch an out-of-scope address, and that request leaves
+from the provider, not through Blackwall's scope, History or budget. Turn such tools off in the agent's own
+settings if this matters for your engagement. `blackwall hunt` is not affected (its agent may use only Blackwall's tools; web
+search / fetch are disallowed, see `blackwall/hunt_agent.py`).
+
 The same tunnel exists for Network → TLS pass-through hosts (captcha / SSO / CDN; named hosts only, TLS with a matching SNI): the caged agent (`blackwall cage`, `hunt`) can reach them too, uninspected and not in History, so they are a data channel out of the cage. List only hosts you consent to.
 
 A cage's MCP token is minted per cage and ends after 24 hours at the latest (`MINT_MAX_AGE`), heartbeat or not: a

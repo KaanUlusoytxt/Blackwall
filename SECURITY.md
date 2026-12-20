@@ -25,8 +25,9 @@ enforced in code. Reports that matter most:
 
 The known limits are documented and are not vulnerabilities by themselves: the request budget and approvals
 cover engine API calls only, not agent-browser or caged proxy traffic (README, "Agent policy"); TLS
-pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage's listed known limits
-(README, "Agent cage").
+pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage is network isolation plus
+the model API, so the model API's server-side tools (a provider-run web search / fetch) are outside it and can
+reach out-of-scope addresses for a caged agent; the cage's listed known limits (README, "Agent cage").
 
 ## Supported versions
 
