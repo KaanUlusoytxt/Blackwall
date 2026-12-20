@@ -1273,7 +1273,9 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
 def test_te_flows_are_unsafe_and_cost_what_the_gate_says(agent_api, scope):
     """The review's smuggling PoC: POST + Transfer-Encoding, a hidden DELETE in the body."""
     te = [["Transfer-Encoding", "chunked"]]
-    smuggle = "0\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: x\r\n\r\n"
+    # the smuggled request names the in-scope host: a foreign one would need allow_foreign_host (hostguard judges
+    # every Host line in the bytes, body included)
+    smuggle = "0\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
     fid = _flow(agent_api, scope, "/order/2", method="POST", headers=te + ALICE, body=smuggle)
     ctl = _flow(agent_api, scope, "/order/2", method="POST", headers=te + CAROL, body=smuggle)
     own = _bob_view(agent_api, scope)
