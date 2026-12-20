@@ -16,6 +16,7 @@ HTTP/2 proxy capture is out of scope.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections import OrderedDict
 import sqlite3
 import time
@@ -45,6 +46,31 @@ TOOL_SOURCES = {"crawler-js", "dom-scan"}
 # Its flows are stored with this source (never "proxy", never a tool tag a page could send), so History
 # tells them from the human's traffic. No owner is written: the listener has no agent token.
 AGENT_SOURCE = "agent-proxy"
+# Blackwall's own UI cookie (security.TOKEN_COOKIE; not imported: security writes the token file on first use).
+# A browser sends a host's cookies to EVERY port of that host, so a human who opened the UI at 127.0.0.1 and then
+# browses another 127.0.0.1 service through the proxy would carry the human API token to that service and into
+# History, where an agent with 127.0.0.1 in scope could read it. It is cut from every proxied request except one
+# to Blackwall's own UI (which needs it; that flow is not stored either).
+UI_COOKIE = "bw_token"
+
+
+def strip_cookie(headers, name: str = UI_COOKIE) -> bool:
+    """Remove every ``name=...`` piece from the Cookie header(s); the other pieces stay byte for byte. True if
+    anything was removed (a Cookie header left empty is dropped)."""
+    values = headers.get_all("cookie")
+    if not any(name in v for v in values):
+        return False
+    kept, removed = [], False
+    for v in values:
+        pieces = v.split(";")
+        rest = [p for p in pieces if p.split("=", 1)[0].strip() != name]
+        removed |= len(rest) != len(pieces)
+        joined = ";".join(rest).lstrip()
+        if joined.strip():
+            kept.append(joined)
+    if removed:
+        headers.set_all("cookie", kept)
+    return removed
 
 
 class BlackwallAddon:
@@ -257,10 +283,30 @@ class BlackwallAddon:
             return False
         return bool(on) and flow.response is not None and flow.request.pretty_host == host
 
+    @staticmethod
+    def _to_own_ui(flow: http.HTTPFlow) -> bool:
+        """Is this request addressed to Blackwall's own web UI / API (loopback or own address, the WEB_PORT)?"""
+        req = flow.request
+        try:
+            web = int(os.environ.get("WEB_PORT", "") or 8000)
+        except ValueError:
+            web = 8000
+        if int(req.port) != web:
+            return False
+        host = config.bare_host(req.host)
+        if config.is_loopback_host(host) or host in config.ui_hosts():
+            return True
+        ip = netguard.parse_ip(host)
+        return ip is not None and netguard.is_own_endpoint(ip, web)
+
     async def request(self, flow: http.HTTPFlow) -> None:
         """Enforce bug-bounty scope, add the global (researcher) headers, intercept."""
         tag = flow.request.headers.pop(SOURCE_HEADER, None)
         agent = self.is_agent_flow(flow)
+        if self._to_own_ui(flow):
+            flow.metadata["bw_nostore"] = True      # the human's own UI traffic (token cookie, API answers)
+        elif strip_cookie(flow.request.headers):
+            ctx.log.info("Blackwall: removed the UI token cookie from a proxied request")
         self.__dict__.setdefault("tunnels", {})[flow.client_conn.id] = f"{flow.request.host}:{flow.request.port}"
         if tag in TOOL_SOURCES:
             flow.metadata["bw_source"] = tag
