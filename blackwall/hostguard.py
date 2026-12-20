@@ -13,11 +13,15 @@ reaches ``other`` (domain fronting). For agent traffic (``netguard.agent_ctx``) 
     written to the agent audit log and reported in the result (``foreign_host``);
 (c) a different name that IS in the strict scope goes (virtual-host testing) and is reported (``virtual_host``).
 
-Repeated and malformed values (``a, b``, ``a@b``, ``a/b``, whitespace; the character class of the agent listener's
-rule) are not refused as such: they are request smuggling / Host header test techniques. Each host a server might
-take out of such a value (every piece between the separators, also percent-decoded) must pass (a); a malformed value
-counts as foreign for (b), since which piece the server routes by is unknown. An empty value is malformed too; a
-missing one is fine (the dialled host is used), as on the agent listener.
+A value is well-formed only when it is strictly ``host[:port]`` (``formed``): ``[IPv6]`` or a name of
+dot-separated ``[a-z0-9_-]`` labels after IDNA (none empty), then optionally ``:`` and 1-5 digits. Anything else
+(``a, b``, ``a@b``, ``a:1:b``, ``a;b``, ``%61``, whitespace ...) is malformed. Malformed and repeated values are not
+refused as such: they are request smuggling / Host header test techniques. But a front end may read a host out of
+them in many ways (up to the first or last ``:``, the first or last comma piece, percent-decoded, NFKC-mapped,
+leading dots dropped ...), so EVERY such reading (``_candidates``) must pass (a), and a malformed value counts as
+foreign for (b), since which reading the server routes by is unknown. A digit-only piece of 1-5 digits (not 0) is a
+port, not an IP literal. An empty value is malformed too; a missing one is fine (the dialled host is used). The
+agent listener (``addon``) uses the same ``formed`` / ``hard_reason`` and refuses a malformed value outright.
 
 Every name is judged in its one canonical spelling (``config.bare_host`` / ``canon_host``: IDNA, full-width forms);
 a name with two IDNA spellings is judged in both.
@@ -36,9 +40,6 @@ from urllib.parse import unquote
 
 from blackwall import config, netguard
 
-# The agent listener's rule for a malformed authority (``addon.BlackwallAddon._BAD_AUTHORITY`` uses this one).
-BAD_AUTHORITY = re.compile(r"[\s,@/\\?#\x00-\x1f\x7f]")
-_SPLIT = re.compile(r"[\s,@/\\?#\x00-\x1f\x7f]+")
 _ABSOLUTE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 
 FOREIGN_NOTE = ("Host header injection test: the request was sent to the in-scope address with a name outside the "
@@ -185,16 +186,87 @@ def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
 
 
 # -- the rule --------------------------------------------------------------------------------------
+# A well-formed value: ``[IPv6]`` or a name, then an optional ``:port`` (1-5 digits). The name part is checked by
+# ``config.bare_host`` (IDNA, then dot-separated ``[a-z0-9_-]`` labels, none empty). Anything else is malformed.
+_FORMED = re.compile(r"(?:\[[0-9A-Fa-f:.]+\]|[^\s:\[\]]+)(?::[0-9]{1,5})?")
+_NAME_RUN = re.compile(r"[A-Za-z0-9._-]+")
+_ASCII_SEP = re.compile(r"[\x00-\x2c\x2f\x3a-\x40\x5b-\x5e\x60\x7b-\x7f]+")   # every ASCII char outside [A-Za-z0-9._-]
+_BRACKETED = re.compile(r"\[([^\]]*)\]")
+_PORTISH = re.compile(r"[0-9]{1,5}")
+# characters IDNA (nameprep) maps to nothing: a front end may drop them as well
+_IGNORED = dict.fromkeys(map(ord, "\u00ad\u034f\u1806\u180b\u180c\u180d\u200b\u200c\u200d\u2060\ufeff"
+                              "\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c"
+                              "\ufe0d\ufe0e\ufe0f"))
+_MAX_CUT = 512          # a before / after-a-separator reading longer than this is not tried (runs still are)
+
+
+def formed(value: str) -> Optional[str]:
+    """The one host a well-formed ``host[:port]`` / ``[IPv6][:port]`` value names (canonical spelling), else None
+    (malformed). The engine's agent sends and the agent listener (``addon``) use this one rule."""
+    v = (value or "").strip(" \t")
+    if not v or not _FORMED.fullmatch(v):
+        return None
+    return config.bare_host(v) or None
+
+
+def _bases(value: str) -> list[str]:
+    """The value as servers may read it: as is, percent-decoded (repeatedly), NFKC-mapped with IDNA's ignored
+    characters dropped."""
+    import unicodedata
+    out = [value]
+    v = value
+    for _ in range(3):
+        u = unquote(v, errors="surrogateescape")
+        if u == v:
+            break
+        out.append(u)
+        v = u
+    for b in list(out):
+        n = unicodedata.normalize("NFKC", b).translate(_IGNORED)
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def _candidates(value: str) -> set[str]:
+    """Every string a server could take as the host out of ``value``: the whole value, everything before / after
+    each separator (first / last ``:``, ``,``, ``@``, whitespace ...), each run of name characters, bracket
+    contents, the value with the separators deleted, with leading / doubled dots removed - in each reading
+    ``_bases`` gives."""
+    cands: set[str] = set()
+    for b in _bases(value):
+        cands.add(b)
+        n = len(b)
+        for i, ch in enumerate(b):
+            if ch.isascii() and (ch.isalnum() or ch in "._-"):
+                continue
+            if i < _MAX_CUT:
+                cands.update((b[:i], b[:i + 1]))
+            if n - i <= _MAX_CUT:
+                cands.update((b[i + 1:], b[i:]))
+        cands.update(m.group() for m in _NAME_RUN.finditer(b))                 # split at every non-name char
+        cands.update(p for p in _ASCII_SEP.split(b) if p)                        # split at ASCII separators only
+        cands.update(m.group(1) for m in _BRACKETED.finditer(b))
+        cands.add(_ASCII_SEP.sub("", b))
+        cands.add("".join(m.group() for m in _NAME_RUN.finditer(b)))
+    more = set()
+    for c in cands:
+        s = c.strip(" \t")
+        more.add(s)
+        s2 = re.sub(r"\.{2,}", ".", s.strip("."))
+        more.add(s2)
+    return {c for c in cands | more if c}
+
+
 def _spellings(token: str) -> list[str]:
-    """The canonical spelling(s) of one host[:port] piece: [] when it names nothing."""
+    """The canonical spelling(s) of one candidate: [] when it names no host. A name the two IDNA standards spell
+    differently (``config.canon_host`` refuses it) is judged in both."""
     h = config.bare_host(token)
     if h:
         return [h]
     raw = (token or "").strip().lower()
-    if raw.startswith("["):
-        raw = raw[1:].split("]", 1)[0]
-    elif raw.count(":") == 1:
-        raw = raw.split(":", 1)[0]
+    if raw.isascii() or ":" in raw:
+        return []
     raw = raw.rstrip(".。．｡")
     out = []
     try:
@@ -206,13 +278,20 @@ def _spellings(token: str) -> list[str]:
         out.append(idna.encode(raw, uts46=True, transitional=False).decode("ascii").lower())
     except Exception:  # noqa: BLE001
         pass
-    return [x for x in dict.fromkeys(out) if x]
+    return [x for x in dict.fromkeys(out) if x and config.valid_host(x)]
 
 
-def _port_of(token: str) -> Optional[int]:
-    t = (token or "").strip()
-    p = t.rsplit("]:", 1)[1] if t.startswith("[") and "]:" in t else (t.split(":", 1)[1] if t.count(":") == 1 else "")
-    return int(p) if p.isdigit() and 0 < int(p) < 65536 else None
+def _is_port_piece(c: str) -> bool:
+    """1-5 decimal digits, not zero: a port, not the IP literal ``parse_ip`` would read (``1`` -> 0.0.0.1). Longer
+    digit strings (``2130706433``) and ``0`` (0.0.0.0) are still judged as IP literals."""
+    return bool(_PORTISH.fullmatch(c)) and int(c) != 0
+
+
+def _ports(value: str) -> list[Optional[int]]:
+    """Ports a server could take out of ``value`` that are Blackwall's own (for the own-listener check)."""
+    own = netguard.own_ports()
+    found = {int(m.group()) for b in _bases(value) for m in re.finditer(r"[0-9]+", b) if len(m.group()) <= 5}
+    return [None] + sorted(p for p in found if p in own)
 
 
 def _hard_reason(h: str, port: Optional[int], data: dict) -> Optional[str]:
@@ -237,6 +316,42 @@ def _hard_reason(h: str, port: Optional[int], data: dict) -> Optional[str]:
     return None
 
 
+def hard_reason(value: str, data: dict) -> Optional[tuple[str, str]]:
+    """(name, why) when ANY reading of ``value`` names a host (a) refuses, else None."""
+    ports = _ports(value)
+    seen: set[str] = set()
+    v = (value or "").strip(" \t")
+    canon = formed(v)
+    if canon is None:
+        cands = _candidates(v)
+    elif v.startswith("[") or v.isascii():
+        cands = {canon}            # an IPv6 literal / an ASCII name: the value has no other reading
+    else:
+        cands = _candidates(v.rsplit(":", 1)[0] if ":" in v else v) | {canon}    # a Unicode name: its pieces too
+    for c in sorted(cands, key=len):
+        for h in _spellings(c):
+            if h in seen or _is_port_piece(h):
+                continue
+            seen.add(h)
+            for port in ports:
+                why = _hard_reason(h, port, data)
+                if why:
+                    return h, why
+    return None
+
+
+def value_key(value: str) -> str:
+    """The key a foreign value is reported, audited and allowed for replay under: the value itself, or for a long
+    or unprintable one a readable prefix bound to a digest of the WHOLE value (a replay with another value that
+    shares the prefix does not match)."""
+    import hashlib
+    if len(value) <= 200 and value.isprintable() and "\n" not in value:
+        return value
+    digest = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+    shown = "".join(ch if ch.isprintable() else "?" for ch in value[:100])
+    return f"{shown}... (sha256:{digest}, {len(value)} chars)"
+
+
 def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
           data: Optional[dict] = None) -> Verdict:
     """The rule above for the names one request addresses; ``connect`` is the host it is dialled to."""
@@ -247,38 +362,37 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
         value = (value or "").strip(" \t")
         if not value and label in (":authority", "TLS SNI", "request line"):
             continue
-        malformed = (not value) or bool(BAD_AUTHORITY.search(value)) or not config.bare_host(value)
-        pieces = [p for p in _SPLIT.split(value) if p] if malformed else [value]
+        hit = hard_reason(value, data) if value else None
+        if hit:
+            v.refused = (f"Blocked by Blackwall: an agent request may not address {hit[0][:80]} ({label}"
+                         f"{'' if formed(value) else ' ' + repr(value[:80])}: {hit[1]}); no parameter allows it. "
+                         f"Nothing was sent.")
+            return v
+        h = formed(value)
+        malformed = h is None
         if malformed:
-            pieces += [u for u in (unquote(p) for p in pieces) if u not in pieces]
-        out_of_scope = malformed
-        shown = value[:120] if malformed else config.bare_host(value)
-        for piece in pieces:
-            for h in _spellings(piece):
-                why = _hard_reason(h, _port_of(piece), data)
-                if why:
-                    v.refused = (f"Blocked by Blackwall: an agent request may not address {h[:80]} ({label}: {why}); "
-                                 f"no parameter allows it. Nothing was sent.")
-                    return v
-                if not config.host_in_strict_scope(h, data):
-                    out_of_scope = True
+            out_of_scope = True
+            key = value[:120]
+        else:
+            out_of_scope = not config.host_in_strict_scope(h, data)
+            key = h
         if out_of_scope:
-            key = shown
             ok = (allow is True) or (isinstance(allow, frozenset) and key in allow)
             if not ok:
-                what = "a malformed value" if malformed else "a host outside the scope"
+                what = ("a malformed value (not host[:port]; which name a server reads from it is unknown)"
+                        if malformed else "a host outside the scope")
                 if isinstance(allow, frozenset):
                     hint = ("a replay may address a foreign name only when the same agent sent the original with "
                             "allow_foreign_host=True (and agent_policy.approval.foreign_host is 'allow')")
                 else:
                     hint = ("for a Host header injection test pass allow_foreign_host=True (audited; a shared front "
                             "end may then answer for another site)")
-                v.refused = (f"Blocked by Blackwall: {label} {shown[:80]!r} is {what}; {hint}. Nothing was sent.")
+                v.refused = f"Blocked by Blackwall: {label} {value[:80]!r} is {what}; {hint}. Nothing was sent."
                 return v
             if key not in v.foreign:
                 v.foreign.append(key)
-        elif shown != conn and shown not in v.vhost:
-            v.vhost.append(shown)
+        elif h != conn and h not in v.vhost:
+            v.vhost.append(h)
     return v
 
 

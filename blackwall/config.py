@@ -32,6 +32,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -56,10 +57,15 @@ def canon_host(host: str) -> str:
 
     ``""`` (in scope of nothing) when the name cannot be converted, or when IDNA 2003 (the resolver) and
     UTS-46 / IDNA 2008 (httpx) turn it into two DIFFERENT names (``faß.de``: ``fass.de`` vs ``xn--fa-hia.de``):
-    which one a send path dials is then unknown, so it is refused rather than guessed."""
+    which one a send path dials is then unknown, so it is refused rather than guessed.
+
+    ``""`` as well for anything that is not a host: the result must be a name of ``[a-z0-9_-]`` labels joined by
+    single dots, or an IPv6 literal (``valid_host``). ``evil.example:1:x.corp.test``, ``a/b.corp.test``,
+    ``%61dmin.corp.test`` name no host, so no scope entry (``*.corp.test`` matches by suffix) may take them in."""
     h = (host or "").strip()
     if h.isascii():
-        return h.lower().rstrip(".")
+        h = h.lower().rstrip(".")
+        return h if valid_host(h) else ""
     try:
         a = h.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError:
@@ -69,7 +75,25 @@ def canon_host(host: str) -> str:
         b = idna.encode(h.rstrip(".\u3002\uff0e\uff61"), uts46=True, transitional=False).decode("ascii").lower()
     except Exception:  # noqa: BLE001 - idna.IDNAError and friends, or no idna module: fail closed
         return ""
-    return a if a == b.rstrip(".") and a else ""
+    return a if a == b.rstrip(".") and valid_host(a) else ""
+
+
+_NAME = re.compile(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*")
+_PORT = re.compile(r"[0-9]*")
+
+
+def valid_host(h: str) -> bool:
+    """Is ``h`` (lower case, no trailing dot) a host: dot-separated ``[a-z0-9_-]`` labels, none empty (IPv4
+    literals in any spelling are such names too), or an IPv6 literal without brackets or zone?"""
+    if _NAME.fullmatch(h or ""):
+        return True
+    if ":" not in (h or "") or "%" in h:
+        return False
+    try:
+        ipaddress.IPv6Address(h)
+        return True
+    except ValueError:
+        return False
 
 
 def _unicode_host(host: str) -> str:
@@ -291,12 +315,19 @@ def scope_defined(data: dict | None = None) -> bool:
 
 
 def bare_host(host: str) -> str:
-    """Host without port, brackets or trailing dot, in its one canonical spelling (``canon_host``)."""
+    """Host without port, brackets or trailing dot, in its one canonical spelling (``canon_host``). ``""`` when
+    ``host`` is not ``host[:digits]``, ``[IPv6][:digits]`` or a bare IPv6 literal (``x.test:evil``,
+    ``[name]``, ``[::1]junk``, ``a:1:b.test``): it names no host."""
     h = (host or "").strip().lower()
-    if h.startswith("["):                       # [::1]:8080
-        h = h[1:].split("]", 1)[0]
-    elif h.count(":") == 1:                     # host:port (bare IPv6 keeps its colons)
-        h = h.split(":", 1)[0]
+    if h.startswith("["):                       # [::1]:8080 - only an IPv6 literal goes in brackets
+        inner, close, port = h[1:].partition("]")
+        if not close or ":" not in inner or (port and not (port[:1] == ":" and _PORT.fullmatch(port[1:]))):
+            return ""
+        h = inner
+    elif h.count(":") == 1:                     # host:port (bare IPv6 keeps its colons); the port is digits
+        h, _, port = h.partition(":")
+        if not _PORT.fullmatch(port):
+            return ""
     return canon_host(h)
 
 

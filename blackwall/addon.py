@@ -274,7 +274,6 @@ class BlackwallAddon:
             return f"agent policy {mode}: state-changing method ({ov}) refused on the agent listener{hint}"
         return None
 
-    _BAD_AUTHORITY = hostguard.BAD_AUTHORITY      # the one rule for a malformed name (the engine's agent sends too)
 
     @classmethod
     def _agent_name_reason(cls, flow: http.HTTPFlow, cfg: dict) -> Optional[str]:
@@ -296,8 +295,13 @@ class BlackwallAddon:
             value = (value or "").strip()
             if not value and label == ":authority":
                 continue
-            if not value or cls._BAD_AUTHORITY.search(value) or not config.bare_host(value):
-                return f"agent browser: malformed {label} {value[:80]!r}"
+            # the engine's rule for a name (hostguard): a value that is not strictly host[:port] is malformed -
+            # refused here (this listener has no allow_foreign_host) - and no reading of it may be a hard name
+            hard = hostguard.hard_reason(value, cfg) if value else None
+            if hard:
+                return f"agent browser may not address {hard[0][:80]} ({label}: {hard[1]})"
+            if hostguard.formed(value) is None:
+                return f"agent browser: malformed {label} {value[:80]!r} (not host[:port])"
             reason = config.agent_block_reason(value, cfg)
             if reason:
                 return f"{reason} ({label} {config.bare_host(value)[:80]})"

@@ -344,3 +344,104 @@ def test_human_token_sends_as_before(hlab):
     assert all(x["status"] == 200 for x in job["results"])
     assert hlab.inn.hits == 7 and not _host_rows(hlab.api)
     h.__exit__(None, None, None)
+
+
+# -- the strict host[:port] grammar (a value that is not one is malformed, every reading of it must pass (a)) -------
+GRAMMAR_DATA = {"scope_enabled": True, "allowed_hosts": ["a.test", "*.corp.test"], "excluded_hosts": ["admin.corp.test"]}
+
+# Each value names an in-scope host under a naive reading but an excluded / loopback / internal one under another
+# (a front end that takes everything up to the first ':' as the host, decodes %XX, or cuts at a separator).
+GRAMMAR_HARD = ["admin.corp.test:1:x.corp.test", "localhost:1:x.corp.test", "169.254.169.254:80:x.corp.test",
+                "%61dmin.corp.test", "admin.corp.test%00.x.corp.test", "admin.corp.test;x.corp.test",
+                "admin.corp.test&x.corp.test", "admin.corp.test|x.corp.test", 'admin.corp.test"x.corp.test',
+                "admin.corp.test<x.corp.test", "admin.corp.test'.x.corp.test", "admin.corp.test]x.corp.test",
+                "[admin.corp.test]", "a.x.corp.test:1:admin.corp.test", "::1:x.corp.test", ".admin.corp.test",
+                "localhost:1:x", "admin.corp.test:1:x", "169.254.169.254:1:x", "10.0.0.1:80:", "bw-ui.test:1:x",
+                "%6cocalhost", "evil.test:1:127.2", "evil.test;2130706434", "evil.test;0x7f.2", "evil.test;0",
+                "admin.corp.test：1：x.corp.test"]       # full-width colons (NFKC ':')
+
+
+def _gj(value, allow=False, label="Host header"):
+    return hostguard.judge([(label, value)], "a.test", allow, GRAMMAR_DATA)
+
+
+@pytest.mark.parametrize("value", GRAMMAR_HARD)
+def test_grammar_every_reading_of_a_malformed_value_passes_a(monkeypatch, value):
+    monkeypatch.setenv("BLACKWALL_UI_HOSTS", "bw-ui.test")
+    for label in ("Host header", "request line", ":authority", "TLS SNI"):
+        for allow in (False, True):
+            v = _gj(value, allow, label)
+            assert "no parameter allows it" in (v.refused or ""), (value, label, allow, v)
+
+
+def test_grammar_malformed_in_scope_looking_value_is_foreign():
+    # not host[:port]: which name the server routes by is unknown -> (b), never "virtual host"
+    for value in ("evil.example:1:x.corp.test", "x.corp.test:1:y.corp.test", "x.corp.test:abc",
+                  "x.corp.test;y.corp.test", "x.corp.test:99999999", "evil.example:1:x"):
+        v = _gj(value)
+        assert v.refused and "malformed" in v.refused and not v.vhost, value
+        v = _gj(value, True)
+        assert v.refused is None and v.foreign == [value] and not v.vhost, (value, v)
+    # port pieces are ports, not IP literals (parse_ip("1") would be 0.0.0.1): no false hard refusal
+    for value in ("evil.example:1:x", "x.corp.test:8080:9", "a.test:65535:1"):
+        assert _gj(value, True).refused is None, value
+    # well-formed values keep their meaning
+    assert _gj("x.corp.test:8080").vhost == ["x.corp.test"]
+    assert _gj("X.Corp.Test.").vhost == ["x.corp.test"]
+    assert _gj("a.test:443").refused is None and not _gj("a.test:443").vhost
+    assert "outside the scope" in _gj("evil.example:80").refused
+
+
+def test_grammar_policy_deny_also_stops_a_colon_value(hlab):
+    hlab.api.lab_url = hlab.url
+    assert hlab.api.human.post("/api/agent/policy", json={"approval": {"foreign_host": "deny"}}).status_code == 200
+    for value in ("evil.example:1:x.corp.test", "x.corp.test;evil.example"):
+        r = _send(hlab.api, value)
+        assert r.status_code == 403, (value, r.text)
+        r = _send(hlab.api, value, allow_foreign_host=True)
+        assert r.status_code == 403 and "foreign_host" in r.json().get("categories", []), (value, r.text)
+    for value in GRAMMAR_HARD[:6]:
+        assert _send(hlab.api, value, allow_foreign_host=True).status_code == 403, value
+    assert hlab.inn.hits == 0
+
+
+def test_grammar_scope_matching_takes_only_a_host(monkeypatch):
+    """The root cause: a string that is not host[:port] / an IP literal names no host, so no scope entry matches
+    it (``*.corp.test`` used to match ``evil.example:1:x.corp.test`` by its suffix)."""
+    from blackwall import mcp_server
+    data = config._normalize(dict(GRAMMAR_DATA, allowed_hosts=["*.corp.test", "*api*.ex.*"],
+                                  cage_allow_hosts=["*.corp.test"]))
+    for bad in ("evil.example:1:x.corp.test", "a/b.corp.test", "a b.corp.test", "a@b.corp.test", "a;b.corp.test",
+                "%61dmin.corp.test", "x.corp.test:evil", "[admin.corp.test]", "[::1]x.corp.test",
+                "evil.com:1:api.ex.com", "x..corp.test", ".x.corp.test", "x.corp.test\x00"):
+        assert config.bare_host(bad) == "", bad
+        assert not config.host_in_scope(bad, data) and not config.host_in_strict_scope(bad, data), bad
+        assert config.agent_block_reason(bad, data), bad
+        assert not config.cage_tunnel_allowed(bad, 443, data), bad
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "*.corp.test")
+    monkeypatch.delenv("BLACKWALL_SCOPE_MODE", raising=False)
+    assert not mcp_server._host_allowed("evil.example:1:x.corp.test")
+    # the good spellings are unchanged
+    for good, bare in (("x.corp.test", "x.corp.test"), ("X.corp.test.:8443", "x.corp.test"), ("[::1]:80", "::1"),
+                       ("::1", "::1"), ("ｘ.corp.test", "x.corp.test"), ("api1.ex.com", "api1.ex.com"),
+                       ("under_score.corp.test", "under_score.corp.test"), ("x.corp.test:", "x.corp.test")):
+        assert config.bare_host(good) == bare, good
+    assert config.host_in_strict_scope("x.corp.test:443", data) and config.host_in_scope("api1.ex.com", data)
+
+
+def test_grammar_agent_listener_uses_the_same_rule(monkeypatch):
+    from types import SimpleNamespace
+
+    from mitmproxy import http
+
+    from blackwall.addon import BlackwallAddon
+    monkeypatch.setenv("BLACKWALL_UI_HOSTS", "bw-ui.test")
+    cfg = config._normalize(dict(GRAMMAR_DATA))
+
+    def reason(host):
+        req = http.Request.make("GET", "http://x.corp.test/")
+        req.headers["Host"] = host
+        return BlackwallAddon._agent_name_reason(SimpleNamespace(request=req, client_conn=SimpleNamespace(sni=None)), cfg)
+    for host in GRAMMAR_HARD + ["evil.example:1:x.corp.test", "x.corp.test:1:y.corp.test"]:
+        assert reason(host), host
+    assert reason("x.corp.test") is None and reason("x.corp.test:443") is None
