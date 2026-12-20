@@ -597,6 +597,7 @@ def race_single_packet(
             for r in group:
                 names = hostguard.header_names(r.get("method") or "GET", r.get("path") or "/", r.get("headers") or [])
                 names.append((":authority", r.get("authority") or host))
+                names += hostguard.body_names(r.get("body") or b"")      # H2 downgrade: a request in the body
                 hostguard.enforce(names, host)
         except hostguard.HostRefused as exc:
             return _finalize_race([], error=str(exc))

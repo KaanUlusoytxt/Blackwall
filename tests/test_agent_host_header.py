@@ -458,3 +458,84 @@ def test_wire_names_bare_cr_is_a_line_end(hlab):
     body = r.json()
     assert r.status_code == 403 or "no parameter allows it" in (body.get("error") or ""), r.text
     assert hlab.inn.hits == 0
+
+
+# -- every Host line / absolute request line in the bytes sent, body included (pipelining, smuggling) ---------------
+PIPE_TE = ("0\r\n\r\nGET /second HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n"
+           "GET /third HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+
+def test_wire_whole_bytes_are_judged_unit():
+    import gzip
+    import zlib
+    head = "POST / HTTP/1.1\r\nHost: a.test\r\nTransfer-Encoding: chunked\r\n\r\n"
+    later = [n for n in hostguard.wire_names(head + PIPE_TE) if n[0] != "Host header"]
+    assert any("admin.corp.test" in v for _l, v in later) and any("localhost" in v for _l, v in later)
+    # Content-Length: 0 + a second request; LF and lone-CR line ends; absolute-form / CONNECT in a later line
+    for tail in ("GET /2 HTTP/1.1\nHost: admin.corp.test\n\n", "GET /2 HTTP/1.1\rhost :admin.corp.test\r\r",
+                 "GET http://admin.corp.test/ HTTP/1.1\r\n\r\n", "CONNECT admin.corp.test:443 HTTP/1.1\r\n\r\n"):
+        wire = "GET / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n" + tail
+        v = hostguard.judge(hostguard.wire_names(wire), "a.test", True, GRAMMAR_DATA)
+        assert "no parameter allows it" in (v.refused or "") and "body" in v.refused, (tail, v)
+    # a Host line cut by a chunk boundary, or in a gzip / deflate body, is found in the decoded bytes
+    smuggled = b"GET /x HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n"
+    chunked = b"".join(b"%x\r\n%s\r\n" % (len(smuggled[i:i + 7]), smuggled[i:i + 7]) for i in range(0, len(smuggled), 7))
+    for hdrs, body in (("Transfer-Encoding: chunked", chunked + b"0\r\n\r\n"),
+                       ("Content-Encoding: gzip", gzip.compress(smuggled)),
+                       ("Content-Encoding: deflate", zlib.compress(smuggled)),
+                       ("Transfer-Encoding: chunked\r\nContent-Encoding: gzip",
+                        b"%x\r\n%s\r\n0\r\n\r\n" % (len(gzip.compress(smuggled)), gzip.compress(smuggled)))):
+        wire = f"POST / HTTP/1.1\r\nHost: a.test\r\n{hdrs}\r\n\r\n".encode() + body
+        v = hostguard.judge(hostguard.wire_names(wire), "a.test", True, GRAMMAR_DATA)
+        assert "no parameter allows it" in (v.refused or ""), hdrs
+    # an in-scope Host in the body is fine; a foreign one needs the parameter (body text that looks like a header)
+    ok = "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 20\r\n\r\nHost: x.corp.test\r\n"
+    assert hostguard.judge(hostguard.wire_names(ok), "a.test", False, GRAMMAR_DATA).refused is None
+    form = "POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 20\r\n\r\nhost: evil.example\r\n"
+    v = hostguard.judge(hostguard.wire_names(form), "a.test", False, GRAMMAR_DATA)
+    assert "allow_foreign_host" in v.refused and "body" in v.refused
+    assert hostguard.judge(hostguard.wire_names(form), "a.test", True, GRAMMAR_DATA).foreign == ["evil.example"]
+
+
+def test_wire_pipelined_requests_are_judged_on_every_path(hlab):
+    # Repeater, verbatim (TE chunked + pipelined) and raw (Content-Length: 0)
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "method": "POST", "body_text": PIPE_TE,
+                                                  "headers": [["Transfer-Encoding", "chunked"]],
+                                                  "allow_foreign_host": True})
+    assert r.status_code == 403 and "no parameter allows it" in r.json()["detail"], r.text
+    raw = (f"GET / HTTP/1.1\r\nHost: {hlab.hostport}\r\nContent-Length: 0\r\n\r\n"
+           "GET /second HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n")
+    r = _raw(hlab.api, hlab, raw, update_content_length=False, allow_foreign_host=True)
+    assert r.status_code == 403 and "no parameter allows it" in r.json()["detail"], r.text
+    # Race (last-byte: the wire guard; the endpoint's own check)
+    _allow_race(hlab.api)
+    for hdr, body in (("Transfer-Encoding: chunked", PIPE_TE),
+                      ("Content-Length: 0", "GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")):
+        req = f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n{hdr}\r\n\r\n{body}"
+        r = hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "tls": False,
+                                                 "request": req, "count": 1, "sync_mode": "last-byte", "timeout": 5})
+        assert r.status_code == 403 or "no parameter allows it" in (r.json().get("error") or ""), r.text
+    # Intruder (httpx): the body goes through the pool guard
+    req = (f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\nX: §a§\r\nContent-Type: text/plain\r\n\r\n"
+           "GET /second HTTP/1.1\r\nHost: admin.corp.test\r\n\r\n")
+    r, job = _intruder(hlab.api, req, ["1"], host="127.0.0.1", port=hlab.inn.port, allow_foreign_host=True)
+    assert r.status_code == 403 or (job and job["results"][0]["status"] is None
+                                    and "no parameter allows it" in job["results"][0]["error"]), (r.text, job)
+    assert hlab.inn.hits == 0
+    # an ordinary body still goes
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "method": "POST", "body_text": "a=1&b=2"})
+    assert r.status_code == 200 and hlab.inn.hits == 1
+
+
+def test_wire_h2_single_packet_body_is_judged(hlab):
+    """H2 -> HTTP/1 downgrade: a request in an HTTP/2 body reaches the back end as a pipelined one."""
+    from blackwall import raw
+    tok = netguard.agent_ctx.set(True)
+    try:
+        out = raw.race_single_packet(host="127.0.0.1", port=hlab.inn.port, method="POST", path="/",
+                                     headers=[("content-length", "0")], authority=hlab.hostport,
+                                     body=b"GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n", timeout=3)
+    finally:
+        netguard.agent_ctx.reset(tok)
+    assert "no parameter allows it" in (out.get("error") or ""), out
+    assert hlab.inn.hits == 0

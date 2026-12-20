@@ -175,9 +175,111 @@ def _split_head(head: Union[str, bytes]) -> tuple[str, str, list[str]]:
     return method, target, hosts
 
 
+# The bytes after the first request head (its body, or more requests): a server may read every Host line and
+# request line in them as a pipelined / smuggled request (TE.CL, CL.0, H2 downgrade ...).
+BODY_LABEL = "in the bytes after the first request head (a pipelined / smuggled request, or body text)"
+BODY_NOTE = ("every Host line and absolute-form / CONNECT request line in the bytes an agent sends is judged, the body "
+             "included (also chunk-decoded and gzip/deflate-decoded): a server may read it as a pipelined or "
+             "smuggled request")
+_LINE_END = re.compile(r"\r\n|\n|\r")
+_HOST_LINE = re.compile(r"[ \t]*host[ \t]*:(.*)", re.IGNORECASE | re.DOTALL)
+# ``METHOD target HTTP/x`` (any case), or ``METHOD target`` with an upper-case method (HTTP/0.9 style)
+_REQUEST_LINE = re.compile(r"[ \t]*(?:([A-Za-z][A-Za-z0-9_-]*)[ \t]+(\S+)[ \t]+HTTP/\S*|([A-Z][A-Z0-9_-]*)[ \t]+(\S+))"
+                           r"[ \t]*", re.DOTALL)
+_HEAD_END = re.compile(rb"\r\n\r\n|\n\n|\r\r|\n\r\n|\r\n\n")
+_MAX_DECODED = 8 << 20          # bytes of one decoded body that are searched (decompression bombs)
+_MAX_SEGMENTS = 64
+
+
+def _scan_lines(text: str, where: str) -> list[tuple[str, str]]:
+    """Host lines (with obs-fold continuations) and absolute-form / CONNECT request lines anywhere in ``text``."""
+    out: list[tuple[str, str]] = []
+    last_host = False
+    for ln in _LINE_END.split(text):
+        if last_host and ln[:1] in (" ", "\t"):
+            out[-1] = (out[-1][0], out[-1][1] + " " + ln.strip())
+            continue
+        m = _HOST_LINE.match(ln)
+        last_host = bool(m)
+        if m:
+            out.append((f"Host header {where}", m.group(1)))
+            continue
+        m = _REQUEST_LINE.fullmatch(ln)
+        if m:
+            t = _target_name(m.group(1) or m.group(3), m.group(2) or m.group(4))
+            if t is not None:
+                out.append((f"request line {where}", t))
+    return out
+
+
+def _dechunk(data: bytes) -> Optional[bytes]:
+    """A chunked body decoded leniently (None when ``data`` does not start like one)."""
+    out, i, n = bytearray(), 0, 0
+    while i < len(data) and len(out) < _MAX_DECODED:
+        m = re.match(rb"[ \t]*([0-9A-Fa-f]{1,16})[^\r\n]*(?:\r\n|\n|\r)", data[i:i + 4096])
+        if not m:
+            break
+        size = int(m.group(1), 16)
+        i += m.end()
+        if size == 0:
+            break
+        out += data[i:i + size]
+        i += size
+        m2 = re.match(rb"\r\n|\n|\r", data[i:i + 2])
+        i += m2.end() if m2 else 0
+        n += 1
+    return bytes(out) if n else None
+
+
+def _inflate(data: bytes) -> Optional[bytes]:
+    """gzip / zlib / raw-deflate data decompressed (at most _MAX_DECODED bytes), else None."""
+    import zlib
+    for wbits in (47, -15):
+        try:
+            d = zlib.decompressobj(wbits)
+            out = d.decompress(data, _MAX_DECODED)
+            if out:
+                return out
+        except zlib.error:
+            continue
+    return None
+
+
+def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[str, str]]:
+    """The names a body (or the bytes after the first request head) addresses: as sent, and after chunk / gzip /
+    deflate decoding of every part that starts after an empty line (each pipelined request's body)."""
+    raw = body.encode("latin-1", "replace") if isinstance(body, str) else bytes(body or b"")
+    if not raw:
+        return []
+    out = _scan_lines(raw.decode("latin-1"), where)
+    starts = [0] + [m.end() for m in _HEAD_END.finditer(raw)][:_MAX_SEGMENTS]
+    seen: set[bytes] = set()
+    view = memoryview(raw)
+    for st in starts:
+        seg = view[st:]
+        for decoded in (_dechunk(seg), _inflate(seg)):
+            if not decoded or decoded in seen:
+                continue
+            seen.add(decoded)
+            out += _scan_lines(decoded.decode("latin-1"), where)
+            again = _inflate(decoded)              # chunked + gzip
+            if again and again not in seen:
+                seen.add(again)
+                out += _scan_lines(again.decode("latin-1"), where)
+    return list(dict.fromkeys(out))
+
+
 def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
+    """Every name the bytes of a request (or several) address: the first head's Host lines and request line,
+    then every Host line / absolute-form request line after it (``body_names``)."""
     method, target, hosts = _split_head(wire)
-    return request_names(method, target, hosts)
+    names = request_names(method, target, hosts)
+    raw = wire.encode("latin-1", "replace") if isinstance(wire, str) else bytes(wire)
+    raw = raw.lstrip(b"\r\n")
+    m = _HEAD_END.search(raw)
+    if m and m.end() < len(raw):
+        names += body_names(raw[m.end():])
+    return names
 
 
 def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
@@ -363,11 +465,12 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
         value = (value or "").strip(" \t")
         if not value and label in (":authority", "TLS SNI", "request line"):
             continue
+        note = f" ({BODY_NOTE})" if BODY_LABEL in label else ""
         hit = hard_reason(value, data) if value else None
         if hit:
             v.refused = (f"Blocked by Blackwall: an agent request may not address {hit[0][:80]} ({label}"
-                         f"{'' if formed(value) else ' ' + repr(value[:80])}: {hit[1]}); no parameter allows it. "
-                         f"Nothing was sent.")
+                         f"{'' if formed(value) else ' ' + repr(value[:80])}: {hit[1]}); no parameter allows it"
+                         f"{note}. Nothing was sent.")
             return v
         h = formed(value)
         malformed = h is None
@@ -388,7 +491,7 @@ def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
                 else:
                     hint = ("for a Host header injection test pass allow_foreign_host=True (audited; a shared front "
                             "end may then answer for another site)")
-                v.refused = f"Blocked by Blackwall: {label} {value[:80]!r} is {what}; {hint}. Nothing was sent."
+                v.refused = f"Blocked by Blackwall: {label} {value[:80]!r} is {what}; {hint}{note}. Nothing was sent."
                 return v
             if key not in v.foreign:
                 v.foreign.append(key)
@@ -485,7 +588,21 @@ def _core_names(request) -> tuple[list[tuple[str, str]], str]:
     method = request.method.decode("latin-1") if isinstance(request.method, bytes) else str(request.method)
     target = url.target.decode("latin-1") if isinstance(url.target, bytes) else str(url.target)
     host = url.host.decode("latin-1") if isinstance(url.host, bytes) else str(url.host)
-    return header_names(method, target, request.headers), host
+    names = header_names(method, target, request.headers)
+    body = _stream_bytes(request.stream)
+    if body:
+        names += body_names(body)
+    return names, host
+
+
+def _stream_bytes(stream) -> Optional[bytes]:
+    """The body of an httpcore request when it is already in memory (httpx ``ByteStream`` / httpcore
+    ``ByteStream``: every engine send of a typed body); None for a streamed body (not read here)."""
+    for attr in ("_stream", "_content"):
+        b = getattr(stream, attr, None)
+        if isinstance(b, (bytes, bytearray)):
+            return bytes(b)
+    return None
 
 
 def install() -> None:
