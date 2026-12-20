@@ -2132,7 +2132,7 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
     if not any_label and mine not in {str(u.get("label", "")).lower() for u in st["urls"]}:
         return _fail(f"oast_id {mine} is not a payload label issued by the running OAST session (take the first DNS "
                      f"label of a URL from check_oast)", rp)
-    rec = eng._oast_url_record(client, f"proof verification (flow {fid})")
+    rec = eng._oast_url_record(client, f"proof verification (flow {fid})", secret=True)
     eng._oast_add_url(rec)
     fresh = str(rec["label"]).lower()
     st.setdefault("hidden", set()).add(fresh)          # the agent cannot read the label off check_oast meanwhile

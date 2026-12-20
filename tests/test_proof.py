@@ -788,6 +788,105 @@ def test_oast_prefix_and_foreign_interactions_do_not_prove(agent_api, scope, fak
             proof.normalize({"kind": "oast", "flow_id": 1, "oast_id": bad})
 
 
+# -- oast with the Burp Collaborator backend: the proof's fresh label is not predictable --------------------------
+def _collab_decrypt(label: str) -> str:
+    """The plaintext of a Collaborator interaction id (the salts are its first two characters)."""
+    from blackwall import collaborator as co
+    a = co.ALPHABET
+    state, out = [label[0], label[1]], []
+    for i, ch in enumerate(label[3:]):
+        out.append(a[(a.index(ch) - a.index(state[i % 2])) % 36])
+        state[i % 2] = ch
+    return "".join(out)
+
+
+def _collab_candidates(key_hash: str, counter: int) -> set[str]:
+    """Every label a Collaborator client with ``key_hash`` can give its payload number ``counter`` (36 x 36 salts)."""
+    from blackwall import collaborator as co
+    out = set()
+    for s1 in co.ALPHABET:
+        for s2 in co.ALPHABET:
+            state, enc = [s1, s2], []
+            for i, ch in enumerate(f"{key_hash}1g{counter:x}yz"):
+                c = co.ALPHABET[(co.ALPHABET.index(ch) + co.ALPHABET.index(state[i % 2])) % 36]
+                enc.append(c)
+                state[i % 2] = c
+            out.add(s1 + s2 + co.ALPHABET[(ord(s1) + ord(s2)) % 36] + "".join(enc))
+    return out
+
+
+@pytest.fixture
+def fake_collab(monkeypatch):
+    from blackwall import collaborator as co
+    from blackwall.web import app as eng
+    polled: list[str] = []
+    monkeypatch.setattr(co.CollaboratorClient, "_poll_raw", lambda self, timeout: polled.append(self.biid) or [])
+    saved = dict(eng.OAST_STATE)
+    client = co.CollaboratorClient()
+    eng.OAST_STATE.update(client=client, polling=True, interactions=[], urls=[], backend="collaborator",
+                          hidden=set(), next_index=0)
+    eng.OAST_STATE["urls"].append(eng._oast_url_record(client))
+    monkeypatch.setitem(proof._RUN, "oast", functools.partial(proof._oast, wait_s=2.0, poll_s=0.1))
+    st = eng.OAST_STATE
+    st["mine"] = st["urls"][0]["label"]
+    st["polled"] = polled
+    yield st
+    eng.OAST_STATE.clear()
+    eng.OAST_STATE.update(saved)
+
+
+def test_collaborator_proof_label_cannot_be_derived_from_the_labels_an_agent_sees(agent_api, scope, fake_collab):
+    """Any Collaborator label the agent got (check_oast) decrypts to the session's key hash and payload counter, so
+    the next label of the session is one of 1296 (the salts): an agent with its own network could look them all up
+    and prove an OAST finding with no callback from the target. The proof's fresh label now comes from a client of
+    its own (a new random biid, never shown), polled with the session."""
+    client = fake_collab["client"]
+    mine = fake_collab["mine"]
+    assert _collab_decrypt(mine).startswith(client.key_hash)          # what the agent can read off its own label
+    guess = set().union(*(_collab_candidates(client.key_hash, n) for n in range(0, 8)))
+    fid = _flow(agent_api, scope, f"/o?q={mine}.oastify.com")
+    seen = {}
+
+    def callback():
+        fresh = next(iter(fake_collab["hidden"]))
+        seen["fresh"] = fresh
+        fake_collab["interactions"].append(_inter(fake_collab, fresh))
+    threading.Timer(0.6, callback).start()
+    r = _record(agent_api, scope, [fid], {"kind": "oast", "flow_id": fid, "oast_id": mine}, path="/o")
+    assert r["status"] == "proven", r
+    fresh = seen["fresh"]
+    assert fresh not in guess
+    assert not _collab_decrypt(fresh).startswith(client.key_hash)
+    assert client.correlation_id not in fresh
+    # the fresh label's own client is polled with the session (its interactions reach the OAST loop)
+    client.poll()
+    assert len(set(fake_collab["polled"])) == 2 and client.biid in fake_collab["polled"]
+
+
+def test_collaborator_secret_clients_are_polled_without_losing_interactions(monkeypatch):
+    from blackwall import collaborator as co
+    c = co.CollaboratorClient()
+    a, b = c.new_secret_url(), c.new_secret_url()
+    assert a.split(".")[0][3:] != b.split(".")[0][3:]
+    kids = {k.biid for _, k in c._children}
+    assert len(kids) == 2 and c.biid not in kids
+    fail = {"on": True}
+
+    def raw(self, timeout):
+        if self.biid in kids and fail["on"]:
+            raise co.CollaboratorError("boom")
+        return [{"interactionString": self.biid[:6]}]
+    monkeypatch.setattr(co.CollaboratorClient, "_poll_raw", raw)
+    with pytest.raises(co.CollaboratorError):
+        c.poll()                                     # a failed child poll is an error (no silent "no interaction")
+    fail["on"] = False
+    got = [x["interactionString"] for x in c.poll()]
+    assert got.count(c.biid[:6]) == 2 and len(got) == 4   # the main session's answer of the failed round is kept
+    monkeypatch.setattr(co, "SECRET_TTL_S", 0.0)
+    c.poll()
+    assert c._children == []                         # old secret clients are no longer polled
+
+
 def test_oast_needs_session_and_id_in_request(agent_api, scope, fake_oast):
     mine = fake_oast["mine"]
     fid = _flow(agent_api, scope, f"/o?q={mine}")

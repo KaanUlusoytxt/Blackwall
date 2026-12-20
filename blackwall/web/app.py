@@ -3560,9 +3560,11 @@ class OastGenerate(BaseModel):
     note: str = ""
 
 
-def _oast_url_record(client: Any, note: str = "") -> dict:
-    """Build a generated-URL record carrying the note and a hit counter."""
-    url = client.new_url()
+def _oast_url_record(client: Any, note: str = "", secret: bool = False) -> dict:
+    """Build a generated-URL record carrying the note and a hit counter. ``secret`` (a proof's fresh label): a URL
+    no one can derive from the session's other labels (Collaborator: a client of its own, ``new_secret_url``;
+    an interactsh label already ends in a random nonce)."""
+    url = client.new_secret_url() if secret and hasattr(client, "new_secret_url") else client.new_url()
     label = url.split(".", 1)[0]            # the single DNS label that identifies the payload
     if OAST_STATE["backend"] == "collaborator":
         # Collaborator: the label is the interaction id; use a short head as token.

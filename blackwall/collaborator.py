@@ -28,6 +28,8 @@ import hashlib
 import json
 import os
 import secrets
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -35,6 +37,9 @@ import httpx
 
 ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"  # base36 (letters first, then digits)
 DEFAULT_DOMAIN = "oastify.com"
+# Secret clients (``new_secret_url``) are polled with the session for this long, at most this many at a time.
+SECRET_TTL_S = 900.0
+MAX_SECRET_CLIENTS = 32
 
 
 class CollaboratorError(Exception):
@@ -169,6 +174,9 @@ class CollaboratorClient:
         self.counter = 0
         # short, display-friendly id for the UI/status line
         self.correlation_id = self.key_hash
+        self._children: list[tuple[float, "CollaboratorClient"]] = []   # (created, client) of new_secret_url
+        self._pending: list[dict[str, Any]] = []      # answers of a poll round that failed part-way (kept, not lost)
+        self._lock = threading.Lock()
 
     def _headers(self) -> dict:
         h = {"Accept": "application/json", "Connection": "close"}
@@ -207,8 +215,38 @@ class CollaboratorClient:
         self.counter += 1
         return f"{interaction_id}.{self.server}"
 
+    def new_secret_url(self) -> str:
+        """A payload URL of a client of its own: a new random biid whose key hash is never shown.
+
+        A Collaborator label is a reversible encoding of ``{key_hash}1g{counter}yz`` (only the two salts are
+        random), so every label of this client, and its ``correlation_id``, tell anyone the key hash and the
+        counter: the client's NEXT label is one of 36 x 36. A proof needs a label nobody could have looked up
+        before the target did, so each one comes from a fresh client (counter 0, its key hash known to no one
+        until the label is sent). It is polled with this client (``poll``) for ``SECRET_TTL_S``."""
+        child = CollaboratorClient(server=self.server, token=self.token, poll_host=self.poll_host)
+        with self._lock:
+            self._children.append((time.monotonic(), child))
+            del self._children[:-MAX_SECRET_CLIENTS]
+        return child.new_url()
+
     def poll(self, timeout: float = 20.0) -> list[dict[str, Any]]:
-        return self._poll_raw(timeout=timeout)
+        """This client's interactions and those of its live secret clients. A failed poll of any of them raises
+        (so no one takes "no interaction" for an answer); what was already polled in that round is kept and
+        returned by the next poll (the server hands each interaction out once)."""
+        now = time.monotonic()
+        with self._lock:
+            self._children = [(t, c) for t, c in self._children if now - t < SECRET_TTL_S]
+            kids = [c for _, c in self._children]
+            got, self._pending = self._pending, []
+        try:
+            got = got + self._poll_raw(timeout=timeout)
+            for c in kids:
+                got = got + c._poll_raw(timeout=timeout)
+        except CollaboratorError:
+            with self._lock:
+                self._pending = got + self._pending
+            raise
+        return got
 
     def deregister(self, timeout: float = 10.0) -> None:
         return  # nothing to deregister on the public server
