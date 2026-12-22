@@ -411,6 +411,7 @@ def test_dialog_of_the_user_is_left_to_the_user(api, fake, monkeypatch):   # noq
     assert not any(m == "Page.handleJavaScriptDialog" for m, _ in fb.calls)
     d = s.take_dialogs()
     assert len(d) == 1 and d[0]["type"] == "confirm" and "user" in d[0]["action"]
+    s._on_event({"method": "Page.javascriptDialogClosed", "sessionId": s.sid, "params": {"result": True}})   # answered
     # right after an action it is still treated as the agent's (the action may have caused it)
     s.evaluate("1")
     _dialog(s, "confirm", "from the click")

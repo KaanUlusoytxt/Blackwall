@@ -1566,8 +1566,8 @@ def run_authz(
     Typical uses:
       - same request, other user's session: low_from_flow_id=<a flow that user made>
         (Cookie, Authorization and CSRF/XSRF headers are lifted from it). A CSRF/XSRF field in
-        that flow's JSON or form body (e.g. {"_csrf": "..."}) replaces the same-named field in
-        the low replay's body; the row's low.csrf_body lists the fields swapped.
+        that flow's JSON (nested too, as "meta._csrf"), form or multipart body replaces the
+        same-named field in the low replay's body; the row's low.csrf_body lists the fields swapped.
       - same request, swapped ids: replace=[{"from": "149971790", "to": "149971836"}] (literal,
         applied to path, query and body; Content-Length is fixed). With low_from_flow_id the
         low-privileged replay uses them; swap_with_privileged=True adds a replay with the
@@ -2273,7 +2273,8 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
 def browser_nav(url: str, name: str = "A") -> dict:
     """Navigate the session's current tab to `url` (must be in scope) and wait for load. Returns the final url/title,
     and `blocked_hosts` / `blocked_note` when the agent listener refused sub-resources (scripts, styles, fonts...) of
-    out-of-scope hosts during this load (see browser_open): the page may be incomplete; ask the user, never work around it."""
+    out-of-scope hosts during this load (see browser_open): the page may be incomplete; ask the user, never work around it.
+    A scripted page that is still blank is given up to 3 s to draw its first text; `render_note` = it stayed blank."""
     _ab_guard()
     _require_allowed(_url_host(url))
     return _ab("/nav", {"name": name, "url": url})

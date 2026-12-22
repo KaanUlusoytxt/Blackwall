@@ -38,6 +38,7 @@ def test_backfill_for_rows_from_older_versions():
     db.init_db()
     conn = db.connect()
     try:
+        db.backfill_plain(conn)                       # creates the bookmark table (also when this test runs alone)
         old = _insert(conn, gzip.compress(b"<html>legacy-91c2 page</html>"), "gzip")
         conn.execute("UPDATE flows SET resp_plain = NULL WHERE id = ?", (old,))   # as an old DB / project had it
         conn.execute("DELETE FROM scan_meta WHERE key = 'plain_upto'")

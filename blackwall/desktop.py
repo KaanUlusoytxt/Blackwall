@@ -96,6 +96,12 @@ def run(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return cli.run_headless(args)
 
+    try:
+        launch.claim_instance(args.listen_host, args.web_port, args.proxy_port, args.agent_proxy_port)
+    except launch.AlreadyRunning as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
     _configure_qtwebengine()
     import webview
 

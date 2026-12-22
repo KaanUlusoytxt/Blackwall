@@ -45,7 +45,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 from blackwall import __version__
 
 netguard.install()
-app = FastAPI(title="Blackwall", version=__version__)
+# No /docs, /redoc, /openapi.json: they sit outside /api, so they answered without a token, and nothing uses them.
+app = FastAPI(title="Blackwall", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(agent_routes.router)
 
 

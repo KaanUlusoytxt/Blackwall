@@ -4,6 +4,13 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- Fixed: starting Blackwall a second time broke the engine that was already running. The new start wrote fresh API tokens and only then failed on the busy port, so every MCP call to the running engine answered `401 Missing or invalid Blackwall API token` until a restart (and the failed start still printed a login link). A start now takes a lock on its data folder and checks its ports before it writes anything; the second one says so and exits with status 1.
+- Security: `/docs`, `/redoc` and `/openapi.json` answered without a token. They are gone (nothing used them).
+- Fixed: `run_authz` replaced the low session's CSRF token only in top-level JSON and form fields; a token inside nested JSON (`meta._csrf`) or a multipart form stayed the privileged user's, so the low replay was refused for the wrong reason. Both are swapped now; file parts stay byte-exact.
+- Fixed: the agent browser waited 30 s for a tab whose JS dialog is left open for the user. It now says at once which dialog is open, and `browser_list` moves to a tab that answers; a script timeout names that way out too.
+- Fixed: `browser_nav` returned an empty shell for single-page apps. It waits up to 3 s for a scripted page's first text and adds `render_note` when the page is still blank.
+- Fixed: answers of browser calls that had already timed out were kept in memory for the life of the window.
+- Tests: the test files no longer depend on their order (config and minted tokens are restored after each file), so the suite can be split and run in parallel; the chunk-reader timing limit no longer depends on a fast machine.
 
 ## v1.0.2 — 2026-12-21
 Quality round after two outside reviews of the repository: every broad `except Exception` audited, lint in CI, the supported Python versions corrected.

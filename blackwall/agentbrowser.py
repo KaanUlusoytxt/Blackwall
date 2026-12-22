@@ -42,6 +42,7 @@ MAX_SIDE = 4000            # viewport / full-page screenshot width limit (px)
 MAX_FULL_HEIGHT = 12000    # full-page screenshot height limit (px)
 CLIP = 200                 # page-controlled url/title/dialog text is clipped to this
 LIST_LOCK_WAIT = 2.0       # Manager.list does not wait longer than this behind a running action
+RENDER_WAIT = 3.0          # after the load event: how long nav waits for a scripted page to show its first text
 DIALOG_GRACE = 3.0         # JS dialogs are auto-handled during an agent action and this long after it
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -390,6 +391,11 @@ def _check_name(name: str) -> str:
     return name
 
 
+# true: the page has scripts but shows no text (yet)
+_BLANK_JS = ("!!document.scripts.length && !(document.body && document.body.innerText || '').trim() "
+             "&& !document.querySelector('frameset, embed')")
+
+
 class AgentSession:
     def __init__(self, name: str, proxy: str, viewport: tuple[int, int] = DEFAULT_VIEWPORT,
                  profile: Optional[Path] = None) -> None:
@@ -410,7 +416,9 @@ class AgentSession:
         self._recent: list[str] = []          # page targets, oldest -> newest attached/created
         self._tlock = threading.Lock()        # guards _recent (watcher thread + action threads)
         self._dialogs: list[dict] = []        # JS dialogs seen since the last report
-        self._dlock = threading.Lock()        # guards _dialogs and the action window below
+        self._open_dialogs: dict[str, dict] = {}   # target -> the JS dialog left open there for the user
+        self._sid_target: dict[str, str] = {}      # CDP session -> its page target (dialog events name the session)
+        self._dlock = threading.Lock()        # guards the dialog state above and the action window below
         self._acting_n = 0                    # agent actions in progress
         self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
         self._own_frames: set[str] = set()    # iframe targets attached by _frame_eval (the watcher keeps them)
@@ -464,6 +472,9 @@ class AgentSession:
         if method == "Target.attachedToTarget":
             sid = params["sessionId"]
             info = params.get("targetInfo") or {}
+            if info.get("type") == "page" and info.get("targetId"):
+                with self._dlock:
+                    self._sid_target[sid] = info["targetId"]
             try:
                 if info.get("type") == "page":
                     self.b.call("Page.enable", {}, sid)
@@ -485,6 +496,11 @@ class AgentSession:
             if not self._agent_is_acting():
                 # The user triggered it (or it has nothing to do with the agent): theirs to answer.
                 with self._dlock:
+                    tid = self._sid_target.get(ev.get("sessionId") or "")
+                    if tid and tid in self._open_dialogs:
+                        return      # the same dialog, seen through another session of the tab (one can be open)
+                    if tid:
+                        self._open_dialogs[tid] = rec
                     self._dialogs.append({**rec, "action": "left open for the user"})
                     del self._dialogs[:-10]
                 return
@@ -498,6 +514,20 @@ class AgentSession:
             with self._dlock:
                 self._dialogs.append({**rec, "action": "accepted" if accept else "dismissed"})
                 del self._dialogs[:-10]
+
+        elif method == "Page.javascriptDialogClosed":
+            with self._dlock:
+                self._open_dialogs.pop(self._sid_target.get(ev.get("sessionId") or "", ""), None)
+        elif method == "Target.detachedFromTarget":
+            with self._dlock:
+                self._sid_target.pop(params.get("sessionId", ""), None)
+
+    def _open_dialog(self, target: Optional[str]) -> str:
+        """Description of the JS dialog left open for the user in ``target`` ("" = none). Until it is answered
+        the tab's scripts do not run: every evaluate there would wait for its whole timeout."""
+        with self._dlock:
+            d = self._open_dialogs.get(target or "")
+        return f"a JS {d['type']} dialog ({d['message']!r}) is open and waits for the user" if d else ""
 
     def take_dialogs(self) -> list[dict]:
         with self._dlock:
@@ -519,6 +549,8 @@ class AgentSession:
     def _attach(self, target: str) -> None:
         self.sid = self.b.call("Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
         self.target = target
+        with self._dlock:
+            self._sid_target[self.sid] = target
         self._note_page(target)
         for domain in ("Page", "Runtime"):
             self.b.call(f"{domain}.enable", {}, self.sid)
@@ -550,6 +582,15 @@ class AgentSession:
         assert self.sid
         return self.sid
 
+    def _answering_page(self) -> str:
+        """``_ensure_page``, but fails at once when an open dialog keeps the tab from answering."""
+        sid = self._ensure_page()
+        why = self._open_dialog(self.target)
+        if why:
+            raise AgentBrowserError(f"This tab cannot answer: {why}. Ask the user to answer it, or call browser_list: "
+                                    "it moves this session to another tab that answers, if there is one.")
+        return sid
+
     def _follow_new_tab(self, before: set[str]) -> None:
         """A click may open a tab (target=_blank / window.open): follow it."""
         deadline = time.monotonic() + 0.6
@@ -569,7 +610,7 @@ class AgentSession:
     def _eval(self, expr: str, *, await_promise: bool = True, frame: Optional[str] = None,
               timeout: Optional[float] = None) -> Any:
         """``timeout``: seconds to wait for the evaluation itself (None = the CDP default)."""
-        sid = self._ensure_page()
+        sid = self._answering_page()
         params = {"expression": expr, "returnByValue": True, "awaitPromise": await_promise, "userGesture": True}
         if frame:
             return self._frame_eval(sid, frame, params, timeout)
@@ -655,6 +696,9 @@ class AgentSession:
         order = [self.target] + [t["targetId"] for t in reversed(self._pages()) if t["targetId"] != self.target]
         urls = {t["targetId"]: t.get("url", "") for t in self._pages()}
         for tid in order:
+            if self._open_dialog(tid):       # known not to answer: do not wait for it
+                stuck.append(tid)
+                continue
             if tid != self.target:
                 try:
                     self._attach(tid)
@@ -670,17 +714,21 @@ class AgentSession:
             with contextlib.suppress(cdp.CDPError):
                 self._attach(first)
         raise AgentBrowserError(f"{exc}; unresponsive tab(s): " +
-                                ", ".join(f"{t} ({_clip(urls.get(t, ''), 80)})" for t in stuck))
+                                ", ".join(f"{t} ({_clip(urls.get(t, ''), 80)})"
+                                          + (f": {self._open_dialog(t)}" if self._open_dialog(t) else "") for t in stuck))
 
     def info(self) -> dict:
         try:
             sid = self._ensure_page()
-            try:
-                url = self._eval("location.href")
-            except cdp.CDPError as exc:
-                if "timeout" not in str(exc):
-                    raise
-                sid, url = self._leave_stuck_tab(exc)   # raises AgentBrowserError if nothing answers
+            if self._open_dialog(self.target):
+                sid, url = self._leave_stuck_tab(AgentBrowserError("the current tab does not answer"))
+            else:
+                try:
+                    url = self._eval("location.href")
+                except cdp.CDPError as exc:
+                    if "timeout" not in str(exc):
+                        raise
+                    sid, url = self._leave_stuck_tab(exc)   # raises AgentBrowserError if nothing answers
             title = self._eval("document.title")
         except (cdp.CDPError, AgentBrowserError) as exc:
             return {"name": self.name, "alive": False, "error": str(exc)}
@@ -723,8 +771,8 @@ class AgentSession:
         Network domain is on only for this navigation (requests of out-of-process iframes and those
         made after the load event are not counted)."""
         with self.lock, self._acting():
-            sid = self._ensure_page()
-            net = True
+            sid = self._answering_page()
+            net, blank = True, False
             try:
                 self.b.call("Network.enable", {}, sid)
             except cdp.CDPError:
@@ -733,7 +781,8 @@ class AgentSession:
             try:
                 res = self.b.call("Page.navigate", {"url": url}, sid)
                 if not res.get("errorText") and not res.get("isDownload") and res.get("loaderId"):
-                    self.b.wait_event("Page.loadEventFired", sid, mark, timeout)
+                    if self.b.wait_event("Page.loadEventFired", sid, mark, timeout):
+                        blank = not self._wait_first_text()
                 evs = self.b.events_since(mark, sid)[0] if net else []
             finally:
                 if net:
@@ -742,6 +791,9 @@ class AgentSession:
             out = self.info()
             if res.get("errorText"):
                 out["error"] = res["errorText"]
+            if blank:
+                out["render_note"] = (f"The page shows no text {RENDER_WAIT:g} s after loading. It may still be drawing "
+                                      "(read it again with browser_text), or a script it needs was blocked.")
             hosts, more = blocked_hosts(evs)
             if hosts:
                 out["blocked_hosts"] = hosts
@@ -749,6 +801,22 @@ class AgentSession:
                     out["blocked_hosts_more"] = more
                 out["blocked_note"] = BLOCKED_NOTE
             return out
+
+    def _wait_first_text(self) -> bool:
+        """A single-page app is an empty shell at its load event and draws its content a moment later. Wait (at
+        most RENDER_WAIT) until the page shows any text. False: a page with scripts that is still blank. A page
+        that already has text, or has no script to add any, costs one evaluate."""
+        deadline = time.monotonic() + RENDER_WAIT
+        while True:
+            try:
+                blank = self._eval(_BLANK_JS, timeout=RENDER_WAIT)
+            except (cdp.CDPError, AgentBrowserError):
+                return True       # a dialog, another navigation: info() reports the state
+            if blank is not True:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
     def evaluate(self, expression: str, frame: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame.
@@ -763,7 +831,8 @@ class AgentSession:
                     raise
                 raise AgentBrowserError(
                     f"timeout waiting for Runtime.evaluate: the expression did not finish within "
-                    f"{timeout or CDP_TIMEOUT:g} s; pass timeout_s (up to {EVAL_TIMEOUT_MAX:g} s) to wait longer.") from exc
+                    f"{timeout or CDP_TIMEOUT:g} s; pass timeout_s (up to {EVAL_TIMEOUT_MAX:g} s) to wait longer. "
+                    f"If the tab itself is frozen, browser_list moves this session to a tab that answers.") from exc
 
     def click(self, selector: Optional[str] = None, text: Optional[str] = None,
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:

@@ -250,10 +250,12 @@ def extract_session_headers(headers, names=None, csrf_patterns=None) -> list[tup
 
 
 def _body_kind(headers, body: bytes) -> str:
-    """"json" (a JSON object body), "form" (application/x-www-form-urlencoded) or ""."""
+    """"json" (a JSON object body), "form" (application/x-www-form-urlencoded), "multipart" or ""."""
     ct = next((v for k, v in headers if k.lower() == "content-type"), "").lower()
     if "x-www-form-urlencoded" in ct:
         return "form"
+    if ct.startswith("multipart/form-data"):
+        return "multipart"
     if "json" in ct or (not ct and body.lstrip()[:1] == b"{"):
         return "json"
     return ""
@@ -267,14 +269,66 @@ def _json_object(body: bytes) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
+def _json_fields(node, prefix: str = "", depth: int = 0):
+    """(container, key, dotted name) of every object member at any depth: ``{"meta": {"_csrf": ..}}`` gives
+    ``meta`` and ``meta._csrf``; list items use their index (``items.0._csrf``)."""
+    if depth > 20:
+        return
+    for k, v in (node.items() if isinstance(node, dict) else enumerate(node)):
+        name = f"{prefix}{k}"
+        if isinstance(node, dict):
+            yield node, k, name
+        if isinstance(v, (dict, list)):
+            yield from _json_fields(v, name + ".", depth + 1)
+
+
+def _multipart_text_fields(body: bytes, headers) -> list[tuple[int, int, str]]:
+    """(start, end, field name) of the value of every non-file part of a multipart/form-data body, by offset, so
+    a value can be replaced without touching any other byte (file parts are binary)."""
+    ct = next((v for k, v in headers if k.lower() == "content-type"), "")
+    m = re.search(r'boundary=(?:"([^"]+)"|([^\s;,]+))', ct, re.I)
+    if not m:
+        return []
+    delim = b"--" + (m.group(1) or m.group(2)).encode("latin-1", "replace")
+    marks = [x.start() for x in re.finditer(rb"(?:(?<=\n)|\A)" + re.escape(delim), body)]
+    out = []
+    for start, stop in zip(marks, marks[1:]):
+        part = re.compile(rb"[^\r\n]*\r?\n((?:[^\r\n]+\r?\n)*)\r?\n").match(body, start, stop)
+        if not part:
+            continue
+        disp = next((h for h in part.group(1).decode("utf-8", "replace").splitlines()
+                     if h.lower().startswith("content-disposition:")), "")
+        name = re.search(r';\s*name="([^"]*)"', disp, re.I)
+        if not name or re.search(r";\s*filename\*?=", disp, re.I):
+            continue
+        end = stop - (2 if body[stop - 2:stop] == b"\r\n" else 1)
+        if end >= part.end():
+            out.append((part.end(), end, name.group(1)))
+    return out
+
+
+def _csrf_value(name: str, value) -> bool:
+    """A field that is swapped whole: any plain value, and an object / list only at the top level
+    (``{"csrf": {"token": ..}}``); a deeper container whose name happens to match is not replaced."""
+    return "." not in name or not isinstance(value, (dict, list))
+
+
 def body_csrf_fields(body: Optional[bytes], headers, rx: re.Pattern) -> list[tuple[str, object]]:
-    """(name, value) of the request-body fields whose NAME matches ``rx`` (the CSRF patterns): top-level keys of a
-    JSON object body or parameters of a form-urlencoded body (decoded). Other bodies give nothing."""
+    """(name, value) of the request-body fields whose NAME matches ``rx`` (the CSRF patterns): keys of a JSON
+    object body at any depth (named by their dotted path, ``meta._csrf``), parameters of a
+    form-urlencoded body (decoded) or text fields of a multipart body. Other bodies give nothing."""
     body = body or b""
     kind = _body_kind(headers, body)
     if kind == "json":
         data = _json_object(body)
-        return [(k, v) for k, v in (data or {}).items() if rx.search(k)]
+        return [(name, box[k]) for box, k, name in _json_fields(data or {})
+                if rx.search(k) and _csrf_value(name, box[k])]
+    if kind == "multipart":
+        got: dict[str, object] = {}
+        for a, b, name in _multipart_text_fields(body, headers):
+            if rx.search(name):
+                got.setdefault(name, body[a:b].decode("utf-8", "replace"))
+        return list(got.items())
     if kind == "form":
         out: dict[str, object] = {}
         for part in body.decode("utf-8", "replace").split("&"):
@@ -287,8 +341,8 @@ def body_csrf_fields(body: Optional[bytes], headers, rx: re.Pattern) -> list[tup
 
 
 def swap_body_csrf(base: active.Base, fields) -> tuple[active.Base, list[str]]:
-    """``base`` with each same-named CSRF field of its JSON / form body set to the value in ``fields`` (the low
-    session's, from :func:`body_csrf_fields`). Returns (new base, names swapped). Content-Length is recomputed;
+    """``base`` with each same-named CSRF field of its JSON / form / multipart body set to the value in ``fields``
+    (the low session's, from :func:`body_csrf_fields`). Returns (new base, names swapped). Content-Length is recomputed;
     a body without such a field is returned unchanged."""
     body = base.body or b""
     want = dict(fields or ())
@@ -296,10 +350,10 @@ def swap_body_csrf(base: active.Base, fields) -> tuple[active.Base, list[str]]:
     done: list[str] = []
     if kind == "json":
         data = _json_object(body)
-        for n, v in want.items():
-            if data is not None and n in data and data[n] != v:
-                data[n] = v
-                done.append(n)
+        for box, k, name in list(_json_fields(data or {})):
+            if name in want and _csrf_value(name, box[k]) and box[k] != want[name]:
+                box[k] = want[name]
+                done.append(name)
         if done:
             seps = (", ", ": ") if b'": ' in body else (",", ":")
             body = json.dumps(data, ensure_ascii=False, separators=seps).encode()
@@ -314,6 +368,14 @@ def swap_body_csrf(base: active.Base, fields) -> tuple[active.Base, list[str]]:
                 done.append(name)
         if done:
             body = "&".join(parts).encode()
+    elif kind == "multipart":
+        for a, b, name in reversed(_multipart_text_fields(body, base.headers)):   # from the end: offsets stay valid
+            new = want.get(name)
+            if name in want and isinstance(new, (str, int, float)):
+                raw = (new if isinstance(new, str) else json.dumps(new)).encode()
+                if raw != body[a:b]:
+                    body = body[:a] + raw + body[b:]
+                    done.insert(0, name)
     if not done:
         return base, []
     headers = [(k, str(len(body)) if k.lower() == "content-length" else v) for k, v in base.headers]
