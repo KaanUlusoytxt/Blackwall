@@ -548,12 +548,16 @@ def html_type(ctype: str) -> bool:
 
 def not_rendered(status: Optional[int], headers) -> bool:
     """A browser never draws this body: a 3xx with a Location (it follows the redirect) or a
-    ``Content-Disposition: attachment`` (it downloads). A 3xx without Location (300 / 304) and ``inline`` still count
-    as rendered. ``headers`` is a list of (name, value) pairs, names case-insensitive."""
-    h = {str(k).lower(): str(v) for k, v in headers or []}
-    if status is not None and 300 <= int(status) < 400 and h.get("location", "").strip():
+    ``Content-Disposition`` that is not surely shown in the page (it downloads ``attachment`` and any type it does not
+    know: EVERY such header must be ``inline``, empty or only a parameter), or a status without a page (204, 205, 304,
+    407). A 300 without Location counts as rendered. ``headers`` is a list of (name, value) pairs, names
+    case-insensitive."""
+    pairs = [(str(k).lower(), str(v).strip()) for k, v in headers or []]
+    if status is not None and (int(status) in (204, 205, 304, 407)
+                               or 300 <= int(status) < 400 and dict(pairs).get("location")):
         return True
-    return h.get("content-disposition", "").strip().lower().startswith("attachment")
+    shown = re.compile(r"""(?:inline\s*|[\w.*-]+\s*=(?:\s*"[^"]*"\s*|[^",;]*))?(?:;|\Z)""", re.I | re.A)
+    return any(k == "content-disposition" and not shown.match(v) for k, v in pairs)
 
 
 def _not_markup(r: Resp) -> bool:
