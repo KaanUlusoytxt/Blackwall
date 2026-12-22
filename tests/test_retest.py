@@ -197,8 +197,8 @@ def test_still_vulnerable_then_fixed_and_the_proof_stays_proven(agent_api, tgt):
     assert "2 replays" in r["reason"] and "does not mean the vulnerability class is closed" in r["reason"]
     assert f"flow {fresh}" in r["reason"] and "same user" in r["reason"]
     # the exploit, seen twice without the marker, the owner's own view (still showing it: the data did not change)
-    # and the witness
-    assert len(r["replay_flow_ids"]) == 4
+    # and the witness, with its session and without
+    assert len(r["replay_flow_ids"]) == 5
     r = _retest(agent_api.human, fid, session_from_flow_id=fresh)   # a human retests too
     assert r["verdict"] == "fixed" and r["by"] == "human"
     after = proof.get(fid)
@@ -284,6 +284,8 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
         assert "alice2" not in text
     # the replays really carried the fresh session and the data owner kept its own identity
     hdrs = [json.dumps(agent_api.human.get(f"/api/flows/{i}").json()["req_headers"]) for i in r["replay_flow_ids"]]
+    # (the last one is the witness asked without any session)
+    assert "sid=" not in hdrs.pop()
     assert all(("sid=alice2" in h) != ("sid=bob" in h) for h in hdrs) and sum("sid=bob" in h for h in hdrs) == 1
 
 
@@ -364,10 +366,10 @@ def test_budget_is_charged_up_front_and_refunded(agent_api, tgt):
     fresh = _flow(agent_api, tgt, "/order/1", headers=ALICE)
     used = _used(agent_api)
     _retest(agent_api, fid, session_from_flow_id=fresh)
-    assert _used(agent_api) == used + 4          # 8 + 1 witness charged; 2 exploit replays, the owner, the witness
+    assert _used(agent_api) == used + 5     # 10 + 2 charged; 2 exploit replays, the owner, the witness with / without session
     rows = agent_api.human.get("/api/agent/audit").json()["audit"]
     rep = [a for a in rows if a["tool"] == "proof_replay" and a["path"].endswith("/retest")]
-    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 4
+    assert rep and rep[0]["summary"]["retest"] == "fixed" and rep[0]["requests"] == 5
     assert any(a["tool"] == "retest_finding" for a in rows)
 
 
