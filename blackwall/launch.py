@@ -19,18 +19,32 @@ ADDON_PATH = Path(__file__).resolve().parent / "addon.py"
 
 # Run mitmproxy through the interpreter that runs Blackwall: it works the same in a
 # pipx/pip venv, an editable checkout and a container, whatever PATH holds.
-_MITMDUMP_CODE = "import sys; from mitmproxy.tools.main import mitmdump; sys.exit(mitmdump())"
+# On Linux the proxy also dies with the process that started it, whatever ended that one (kill -9, a crash):
+# PR_SET_PDEATHSIG. An orphan would keep proxying without a UI and block the ports for the next start.
+_MITMDUMP_CODE = (
+    "import os,signal,sys\n"
+    "parent = int(sys.argv.pop(1))\n"
+    "if sys.platform == 'linux':\n"
+    "    import ctypes\n"
+    "    ctypes.CDLL(None).prctl(1, int(signal.SIGTERM), 0, 0, 0)\n"
+    "    if os.getppid() != parent: sys.exit(1)\n"
+    "from mitmproxy.tools.main import mitmdump\n"
+    "sys.exit(mitmdump())\n")
 
 
 def port_open(host: str, port: int, timeout: float = 0.25) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
-        return s.connect_ex((host, port)) == 0
+        try:
+            return s.connect_ex((host, port)) == 0
+        except OSError:                 # a host name that does not resolve
+            return False
 
 
-def wait_port(host: str, port: int, timeout: float = 20.0) -> bool:
+def wait_port(host: str, port: int, timeout: float = 20.0, stop: threading.Event | None = None) -> bool:
+    """True once something listens there; False after ``timeout``, or as soon as ``stop`` is set."""
     deadline = time.time() + timeout
-    while time.time() < deadline:
+    while time.time() < deadline and not (stop and stop.is_set()):
         if port_open(host, port):
             return True
         time.sleep(0.1)
@@ -64,7 +78,7 @@ def start_proxy(proxy_port: int, listen_host: str = "127.0.0.1",
     # The addon imports `blackwall`; make sure the child finds the same copy.
     root = str(paths.SOURCE_ROOT)
     env["PYTHONPATH"] = root + os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else root
-    cmd = [sys.executable, "-c", _MITMDUMP_CODE,
+    cmd = [sys.executable, "-c", _MITMDUMP_CODE, str(os.getpid()),
            "-s", str(ADDON_PATH),
            "--listen-host", listen_host,
            "--listen-port", str(proxy_port),
