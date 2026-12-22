@@ -248,7 +248,8 @@ ROWS = "<ul>" + "".join(f"<li>product {i} on sale</li>" for i in range(40)) + "<
 
 @pytest.mark.parametrize("check", [active.check_sqli, active.check_nosqli])
 def test_a_real_boolean_injection_on_a_changing_page_is_kept(seeded, monkeypatch, check):
-    """Every hit of the first round on a vulnerable page survives the repeats, however the page changes."""
+    """Every hit of the first round on a vulnerable page survives the repeats, however the page changes. An answer
+    with another tip is neither page of the hit, so few answers may count: the hit is then tentative."""
     first = []
     repeats = active._bool_repeats
 
@@ -268,7 +269,7 @@ def test_a_real_boolean_injection_on_a_changing_page_is_kept(seeded, monkeypatch
     for page in pages:
         first.clear()
         _hits(check, page, 60)
-        assert first and set(first) == {"firm"}, (pages.index(page), first)
+        assert first and None not in first, (pages.index(page), first)
 
 
 def test_a_boolean_hit_that_cannot_be_repeated_is_a_candidate():
@@ -276,7 +277,7 @@ def test_a_boolean_hit_that_cannot_be_repeated_is_a_candidate():
     n = iter(range(10**6))
     vuln = _sqli_page()
     h = _sqli(lambda p: vuln(p) if next(n) < 9 else (429, "text/html", "slow down"))
-    assert h and h[0][1] == "tentative" and "too few usable answers" in h[0][3]
+    assert h and h[0][1] == "tentative" and "some repeats gave an unclear or a contrary answer" in h[0][3]
 
 
 def _answers(check, at, stray, page=None):
@@ -289,7 +290,8 @@ def _answers(check, at, stray, page=None):
 
 
 @pytest.mark.parametrize("check", [active.check_sqli, active.check_nosqli])
-@pytest.mark.parametrize("stray", [(403, "text/html", "<h1>blocked</h1>"), (302, "text/html", "")])
+@pytest.mark.parametrize("stray", [(403, "text/html", "<h1>blocked</h1>"), (302, "text/html", ""),
+                                   (200, "text/html", "<h1>blocked</h1>")])
 def test_a_block_or_a_login_redirect_during_the_repeats_keeps_the_hit(check, stray):
     first = 9 if check is active.check_sqli else 12                  # requests before the first repeat
     assert _answers(check, lambda n: n > first, stray) == ["tentative"]
@@ -302,6 +304,28 @@ def test_one_stray_500_during_the_repeats_does_not_matter():
     for page in (None, text_when_false):
         for i in range(10, 26):
             assert _answers(active.check_sqli, lambda n: n == i, (500, "text/html", "oops"), page) == ["firm"], i
+
+
+@pytest.mark.parametrize("check", [active.check_sqli, active.check_nosqli])
+def test_a_stray_500_on_a_page_that_answers_500_when_false_keeps_the_hit(check):
+    """The stray answer looks exactly like a false condition: one or two of 16 do not drop the hit."""
+    first = 9 if check is active.check_sqli else 12
+    fail = (500, "text/html", "oops")
+
+    def confidences(strays):
+        n = iter(range(1, 10**6))
+        def page(p):
+            i = next(n)
+            return fail if i - first in strays or i > first - 4 and not _true(p.get("q", "")) \
+                else (200, "text/html", "<html>" + SHORT + "</html>")
+        c, ip, got = _ctx(page)
+        asyncio.run(check(c, ip))
+        return [h[1] for h in got]
+    trues = [i for i, cond in enumerate(active._REPEAT_ORDER, 1) if cond]
+    for i in range(1, 17):
+        assert confidences({i}) == (["tentative"] if i in trues else ["firm"]), i
+    assert confidences(set(trues[:2])) == ["tentative"]
+    assert confidences(set(trues[:4])) == []            # the page fails by itself
 
 
 def test_no_sqli_on_an_escaped_echo_page():

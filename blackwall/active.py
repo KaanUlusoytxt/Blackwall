@@ -64,7 +64,6 @@ import re
 import socket
 import string
 import time
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
@@ -592,35 +591,35 @@ def chunks(text: str) -> list[str]:
     return [t.strip() for t in _CHUNK.split(text) if t and t.strip()]
 
 
-async def _bool_same(c: "Ctx") -> tuple[Callable[[Resp, Resp, list], bool], Callable[[str], str]]:
-    """The "same answer" test of the boolean checks, and how it normalises a page. When the baseline is byte-stable
-    (or stable once dynamic values are masked) two answers are the same only if they are equal after removing the
-    payload echoes: a small but real difference (a "Welcome back" line on a large page) counts. Otherwise the loose
-    ``similar``. Two equal baselines do not prove a page is stable (a tip picked from 6 repeats once in 6):
-    ``_bool_repeats`` checks a hit again."""
+async def _bool_same(c: "Ctx") -> Callable[[Resp, Resp, list], bool]:
+    """The "same answer" test of the boolean checks. When the baseline is byte-stable (or stable once dynamic values
+    are masked) two answers are the same only if they are equal after removing the payload echoes: a small but real
+    difference (a "Welcome back" line on a large page) counts. Otherwise the loose ``similar``.
+    Two equal baselines do not prove a page is stable (a tip picked from 6 repeats once in 6): ``_bool_repeats``
+    checks a hit again."""
     if c.baseline2 is None:
         c.baseline2 = await c.send(c.base.url, list(c.base.headers), c.base.body)
     b1, b2 = c.baseline, c.baseline2
     if b2.error or b1.status != b2.status:
-        return similar, mask_dynamic
+        return similar
     if b1.text == b2.text:
         norm: Callable[[str], str] = lambda t: t  # noqa: E731
     elif mask_dynamic(b1.text) == mask_dynamic(b2.text):
         norm = mask_dynamic
     else:
-        return similar, mask_dynamic
+        return similar
 
     def same(a: Resp, b: Resp, payloads: list) -> bool:
         return a.status == b.status and norm(strip_reflections(a.text, payloads)) == \
             norm(strip_reflections(b.text, payloads))
-    return same, norm
+    return same
 
 
 # A boolean hit is sent again with fresh values, eight true and eight false conditions (a page that shows one of two
 # versions at random fits 1 time in 65536). The order never alternates for long, so a page that takes turns between two
 # versions does not fit either.
 _REPEAT_ORDER = tuple(c == "T" for c in "FTTFTFFTTFFTFTTF")
-_REPEAT_MIN = 4               # answers per side needed for a "firm" finding
+_REPEAT_MIN = 4               # right answers per side needed for a "firm" finding
 
 
 def _fresh_values(digits: bool) -> tuple[str, str]:
@@ -632,58 +631,38 @@ def _fresh_values(digits: bool) -> tuple[str, str]:
     return a, a[::-1]
 
 
-def _page_parts(status: Optional[int], text: str) -> Counter:
-    """What a page is made of, with counts: its status, its pieces (``chunks``) and its words."""
-    return Counter([("status", status), *(("chunk", x) for x in chunks(text)),
-                    *(("word", x) for x in re.findall(r"\w+", text))])
-
-
-def _sides_differ(a: list[Counter], b: list[Counter]) -> bool:
-    """Some part of the page occurs more often in EVERY answer of one side than in ANY answer of the other."""
-    def above(x: list[Counter], y: list[Counter]) -> bool:
-        return any(min(p[k] for p in x) > max(p[k] for p in y) for k in x[0])
-    return above(a, b) or above(b, a)
-
-
-async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bool, same, norm,
-                        seen: list[tuple[str, Resp]], other: tuple[str, Resp]) -> Optional[str]:
+async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bool, same,
+                        other: tuple[str, Resp]) -> Optional[str]:
     """Does a boolean hit hold when it is sent again? ``form`` holds ``{a}`` and ``{b}`` (true when equal);
-    ``base_side`` is the condition that answers like the baseline; ``seen`` / ``other`` are (payload, answer) of the
-    hit on the baseline's side and on the other one. The confidence, or None: the difference was the page's own noise.
+    ``base_side`` is the condition that answers like the baseline; ``other`` is (payload, answer) of the other one.
+    The confidence, or None: the difference was the page's own noise.
 
-    A page that answers the same request the same way passes every repeat, so nothing found on it is lost. When a
-    repeat does not fit, the page changes on its own: the hit then stands only if something on the page still tells
-    all true answers from all false ones, which chance does not do.
-
-    An answer with a status that neither the baseline nor the hit had (a rate limit, a WAF block, a login redirect, a
-    stray 500) says nothing about the condition: it is not counted."""
-    def parts(payload: str, r: Resp) -> Counter:
-        return _page_parts(r.status, norm(strip_reflections(r.text, [payload])))
-    like = [parts("", c.baseline)] + [parts(p, r) for p, r in seen]
-    unlike = [parts(*other)]
-    known = {c.baseline.status, other[1].status}
-    fits, n = True, {True: 0, False: 0}
+    Only an answer that is one of the two pages of the hit counts. Anything else (a block or captcha page, a login
+    redirect, a stray 500, another tip of the day) says nothing about the condition. The hit is dropped when more than
+    1 in 8 of the answers that count are the page of the opposite condition: a page that changes by chance or in turns
+    gets about half of them wrong. Fewer misfits, or too few answers that count, make it tentative."""
+    right, wrong = {True: 0, False: 0}, 0
     for cond in _REPEAT_ORDER:
         a, b = _fresh_values("'" not in form)
         payload = form.format(a=a, b=a if cond else b)
         r = await c.attack(ip, ip.value + payload)
-        if r.error or r.status not in known:
+        if r.error:
             continue
-        n[cond] += 1
-        if cond == base_side:
-            fits = fits and same(r, c.baseline, [payload])
-            like.append(parts(payload, r))
+        like_base, like_other = same(r, c.baseline, [payload]), same(r, other[1], [payload, other[0]])
+        if like_base == like_other:
+            continue
+        if like_base == (cond == base_side):
+            right[cond] += 1
         else:
-            fits = fits and same(r, other[1], [payload, other[0]]) and not same(r, c.baseline, [payload])
-            unlike.append(parts(payload, r))
-    if not fits and not _sides_differ(like, unlike):
+            wrong += 1
+    if wrong * 8 > wrong + sum(right.values()):
         return None
-    return "firm" if min(n.values()) >= _REPEAT_MIN else "tentative"
+    return "firm" if not wrong and min(right.values()) >= _REPEAT_MIN else "tentative"
 
 
 def _repeat_note(confidence: str) -> str:
     return ("; repeated with fresh values" if confidence == "firm"
-            else "; candidate, confirm manually: too few usable answers when repeated")
+            else "; candidate, confirm manually: some repeats gave an unclear or a contrary answer")
 
 
 # -- the scan context --------------------------------------------------------------------
@@ -763,7 +742,7 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             return
     # boolean-based (needs a stable page)
     if c.stable:
-        same, norm = await _bool_same(c)
+        same = await _bool_same(c)
         pairs_str = [("' AND '1'='1", "' AND '1'='2"), ("' AND 'bw'='bw", "' AND 'bw'='wb")]
         pairs_num = [(" AND 1=1", " AND 1=2"), (" AND 7>3", " AND 7<3")]
         for pairs in ([pairs_str, pairs_num] if ip.value.lstrip("-").isdigit() else [pairs_str]):
@@ -783,7 +762,7 @@ async def check_sqli(c: Ctx, ip: InsertionPoint) -> None:
             if confirmed == len(pairs):
                 t, f, rt, rf = last
                 form = "' AND '{a}'='{b}" if pairs is pairs_str else " AND {a}={b}"
-                sure = await _bool_repeats(c, ip, form, True, same, norm, [(t, rt)], (f, rf))
+                sure = await _bool_repeats(c, ip, form, True, same, (f, rf))
             if sure:
                 c.report("sqli", ip, ip.value + t,
                          f"boolean-based: '{t}' → same as baseline ({rt.status}, {len(rt.text)} B); "
@@ -1310,7 +1289,7 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
     if c.stable:
         # AND: true ≈ baseline, false differs. OR: false ≈ baseline, true differs. Two
         # independent pairs of one form must both hold; reflections are removed first.
-        same, norm = await _bool_same(c)
+        same = await _bool_same(c)
         for forms, mode in ((NOSQLI_AND, "&&"), (NOSQLI_OR, "||")):
             last = None
             pl = [x for pair in forms for x in pair]
@@ -1328,10 +1307,9 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
             sure = None
             if last:
                 t, f, rt, rf = last
-                true, false = (t, rt), (f, rf)
                 and_ = mode == "&&"
-                sure = await _bool_repeats(c, ip, "' && '{a}'=='{b}" if and_ else "'||'{a}'=='{b}", and_, same, norm,
-                                           [true if and_ else false], false if and_ else true)
+                sure = await _bool_repeats(c, ip, "' && '{a}'=='{b}" if and_ else "'||'{a}'=='{b}", and_, same,
+                                           (f, rf) if and_ else (t, rt))
             if sure:
                 c.report("nosqli", ip, ip.value + t,
                          f"boolean JS ({mode}): '{t}' → {rt.status}, {len(rt.text)} B; '{f}' → {rf.status}, "
