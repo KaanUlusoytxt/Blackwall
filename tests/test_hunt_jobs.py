@@ -343,3 +343,86 @@ def test_a_macro_of_the_old_project_writes_no_cookie_into_the_new_one(api, wire,
     with pytest.raises(httpsend.SendCancelled):
         session.run_macro(_macro(("127.0.0.1", wire.port, "GET /login HTTP/1.1\nHost: h\n\n", [])))
     assert db.jar_list(empty_project) == []
+
+
+# -- the same rules in the files between the groups ------------------------------------------------------------------
+@pytest.mark.parametrize("path,body", [("/api/intercept/settings", {"requests": True}), ("/api/scanner/settings", {"passive": False})])
+def test_every_settings_route_says_why_nothing_was_saved(api, broken, path, body):
+    before = broken.read_bytes()
+    r = api.post(path, json=body)
+    assert r.status_code == 409 and "could not be read" in r.json()["detail"], r.text
+    assert broken.read_bytes() == before
+
+
+def test_a_cancelled_tool_job_sends_nothing_that_waits_for_a_slot(api, serve, monkeypatch):  # noqa: F811
+    from blackwall.web import raw_routes, tool_routes
+    site = serve(_pages({"/": b"x"}))
+    tool, rep = tool_routes._new_tool_job("paramminer"), {"state": "running", "params": {"timeout": 5}, "check_url": site.origin + "/"}
+
+    async def slot(host, name):
+        tool["state"] = rep["state"] = "cancelled"
+        return 0.0
+    monkeypatch.setattr(ratelimit, "wait_async", slot)
+
+    async def run():
+        async with tool_routes._tool_client() as client:
+            r = await tool_routes._sender(tool, client, "paramminer", "GET")(site.origin + "/", [], None)
+        with pytest.raises(httpsend.SendCancelled):
+            await raw_routes._raw_check(rep)
+        return r
+    r = asyncio.run(run())
+    assert r.status is None and r.error == "cancelled" and tool["requests"] == 0 and site.paths == []
+
+
+def test_tool_job_findings_are_named_in_the_ui_language(api, empty_project):  # noqa: F811
+    from blackwall import passive
+    from blackwall.web import tool_routes
+    job = tool_routes._new_tool_job("authz")
+    tool_routes._record_tool_issue(job, "authz-bypass", "http://127.0.0.1/a", "p", "e", None, 1)
+    names = passive.CATALOG["authz-bypass"]["name"]
+    for cookie, name in (({}, names[0]), ({"Cookie": "lang=en"}, names[1])):
+        assert [f["name"] for f in api.get(f"/api/tools/job/{job['id']}", headers=cookie).json()["found"]] == [name]
+
+
+def test_a_header_byte_that_is_not_utf8_survives_every_tool_and_the_jar(api):
+    from blackwall import recon
+    from blackwall.web import intruder_routes
+    raw = "n=ö".encode() + b"\xe9"
+    assert [db.wire_bytes(v) for v in session.set_cookies_of(httpx.Response(200, headers=[(b"Set-Cookie", raw)]))] == [raw]
+    req = httpx.Request("GET", "http://127.0.0.1/x", headers=[(b"Cookie", raw)])
+    conn = db.connect()
+    try:
+        ids = [target._store(conn, "crawler", req, None, time.time()), recon._store(conn, req, None, time.time(), "e"),
+               db.insert_flow(conn, **intruder_routes._intruder_flow(req, httpx.Response(200, request=req), time.time(), 1.0))]
+        for fid in ids:
+            stored = dict(json.loads(db.get_flow_raw(conn, fid)["req_headers"]))
+            assert db.wire_bytes(next(v for k, v in stored.items() if k.lower() == "cookie")) == raw
+    finally:
+        conn.close()
+
+
+def test_two_processes_may_add_the_retests_column_at_once(tmp_path, monkeypatch):
+    from blackwall.proof import store
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
+    other = db.connect()
+    store.init(other)
+    other.execute("ALTER TABLE agent_findings DROP COLUMN retests")
+    other.execute("BEGIN IMMEDIATE")                 # the other process is migrating
+    failed: list = []
+
+    def start():
+        conn = db.connect()
+        try:
+            store.init(conn)
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+        finally:
+            conn.close()
+    t = threading.Thread(target=start)
+    t.start()
+    time.sleep(0.5)
+    other.execute("ALTER TABLE agent_findings ADD COLUMN retests TEXT")
+    other.execute("COMMIT")
+    t.join(20)
+    other.close()
+    assert not t.is_alive() and failed == []

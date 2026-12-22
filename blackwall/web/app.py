@@ -85,6 +85,11 @@ async def _invalid_url(request: Request, exc: httpx.InvalidURL):
     return JSONResponse(status_code=400, content={"detail": f"invalid URL: {exc}"})
 
 
+@app.exception_handler(config.NotSaved)
+async def _config_not_saved(request: Request, exc: config.NotSaved):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 @app.exception_handler(OverflowError)
 async def _int_out_of_range(request: Request, exc: OverflowError):
     # an id past SQLite's 64-bit INTEGER (/api/flows/99999999999999999999999): a bad request, not a crash

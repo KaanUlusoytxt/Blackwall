@@ -11,11 +11,11 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from blackwall import (
-    active, agentpolicy, browser, config, db, dommon, domscan, netguard, paramminer, passive, recon, session, target,
+    active, agentpolicy, browser, config, db, dommon, domscan, httpsend, netguard, paramminer, passive, recon, session, target,
 )
 from blackwall.web.common import _enforce_scope, _proxy_listening, _require_scope
 
@@ -66,7 +66,7 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
         try:
             resp, req, _raw, _n = await session.send_async(
                 client, tool=tool, method=method, url=url, headers=headers, body=body_bytes or None,
-                follow_redirects=False, verify_tls=False)
+                follow_redirects=False, verify_tls=False, should_send=lambda: job["state"] == "running")
             job["requests"] += 1
             hist_id = None
             if history:         # every request the tool really sent is visible in History (source = tool)
@@ -82,6 +82,8 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
             took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
                                took, None, req, resp, hist_id)
+        except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot: nothing was sent
+            return active.Resp(None, "", [], 0.0, "cancelled")
         except Exception as exc:  # noqa: BLE001
             job["requests"] += 1
             return active.Resp(None, "", [], time.perf_counter() - started, f"{type(exc).__name__}: {exc}")
@@ -111,7 +113,7 @@ def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidenc
                        origin="active")
     finally:
         conn.close()
-    job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0], "point": point,
+    job["found"].append({"type": itype, "point": point,
                          "evidence": evidence[:300], "url": base_url,
                          **({"confidence": confidence} if confidence != "firm" else {})})
 
@@ -133,12 +135,15 @@ _JOB_SESSION_FIELDS = ("low_headers", "low_body_csrf")
 
 
 @router.get("/api/tools/job/{job_id}")
-def api_tool_job(job_id: str):
+def api_tool_job(job_id: str, request: Request = None):
     job = TOOL_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
     out = dict(job)
     out["log"] = job["log"][-30:]
+    lang = 1 if request is not None and request.cookies.get("lang") == "en" else 0
+    out["found"] = [{"name": passive.CATALOG[f["type"]]["name"][lang], **f} if f.get("type") in passive.CATALOG else f
+                    for f in job.get("found", ())]
     if netguard.agent_ctx.get():
         for k in _JOB_SESSION_FIELDS:
             if k in out:

@@ -209,8 +209,8 @@ parameters). Exception (`_token_accepted`): a `differential` / `timing` proof wh
 same token, is answered with exactly the stored page (dynamic values masked; not empty, no redirect). Limits: a token
 under another name is not recognised; without `session_from_flow_id` a token that expired by itself is noticed only when
 the control action's answer changes.
-The finding's status, proof_result and updated_at are never written; a retest that sent requests (replay_flow_ids not
-empty) is appended to the `retests` column (JSON list, newest 50; added by an idempotent migration; non-object
+The finding's status, proof_result and updated_at are never written; a retest that sent requests (`requests_sent`, also
+one given up at the time cap before its first answer) is appended to the `retests` column (JSON list, newest 50; added by an idempotent migration; non-object
 entries are ignored when read). Agents: the checks of a verification through the same functions (ownership, strict
 scope, `charge_verification` as tool `retest_finding`, slot, `proof_replay` audit row), at most 3 retests per finding
 that sent requests (counted and stored while the slot is held); refusals record nothing (`recorded: false`).

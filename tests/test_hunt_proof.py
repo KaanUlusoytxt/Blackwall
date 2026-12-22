@@ -402,6 +402,38 @@ def test_a_dripping_target_cannot_hold_a_verification(agent_api, tgt, monkeypatc
         s.close()
 
 
+@pytest.mark.parametrize("retest", [True, False])
+def test_a_run_given_up_in_its_first_replay_counts_against_the_limit(agent_api, tgt, monkeypatch, retest):   # noqa: F811
+    marker = "<script>zq17()</script>"
+    x, b = _flow(agent_api, tgt, "/m?q=" + quote(marker)), _flow(agent_api, tgt, "/m?q=benign")
+    p = {"kind": "replay_marker", "flow_id": x, "control_flow_id": b, "marker": marker, "reflection": True}
+    fid = proof.insert("agent-token", "main:test-run", {
+        "title": "t", "vuln_class": "xss", "host": "127.0.0.1", "url": tgt.origin + "/m", "flow_ids": [x],
+        "evidence": "e", "confidence": "high", "proof": p}, "proven", {"passed": True, "reason": "ok",
+                                                                      "replay_flow_ids": [1], "attempts": 0})
+    release = threading.Event()
+    monkeypatch.setattr(proof.replay, "_engine_send", lambda row, timeout: release.wait(20) and {})
+    monkeypatch.setattr(kinds, "cap_for", lambda p: 1.2)
+    monkeypatch.setattr(proof.retesting, "cap_for", lambda p: 1.2)
+    try:
+        for n in range(1, 4):
+            if retest:
+                r = _retest(agent_api, fid)
+                assert r["verdict"] == "inconclusive" and r["recorded"] is True and r["replay_flow_ids"] == [], r
+                assert len(proof.get(fid)["retests"]) == n
+            else:
+                r = agent_api.post(f"/api/agent/findings/{fid}/verify").json()
+                assert "time cap" in r["proof_result"]["reason"] and r["proof_result"]["attempts"] == n, r
+                assert "requests_sent" not in r["proof_result"]
+        if retest:
+            _retest(agent_api, fid, expect=429)
+        else:
+            r = agent_api.post(f"/api/agent/findings/{fid}/verify").json()
+            assert "verification limit reached" in r["proof_result"]["reason"], r
+    finally:
+        release.set()
+
+
 def test_a_replay_given_up_is_counted_and_never_gone():
     release = threading.Event()
     rows = {1: _row(1, "x", cookie="sid=a"), 2: _row(2, "x", cookie="sid=c")}

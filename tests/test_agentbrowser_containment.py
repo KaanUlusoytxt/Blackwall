@@ -251,6 +251,7 @@ def test_network_modes_include_the_agent_listener():
 
 def test_start_proxy_command_has_both_listeners(monkeypatch):
     from blackwall import launch
+    monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)      # the session's proxy fixture sets it
     seen = {}
     monkeypatch.setattr(launch.subprocess, "Popen", lambda cmd, **k: seen.update(cmd=cmd, env=k["env"]))
     launch.start_proxy(9090, "127.0.0.1")

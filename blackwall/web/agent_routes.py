@@ -216,7 +216,8 @@ def _check_ids(ids: list[int], host: str, in_scope):
 def _verify_counted(f: dict, agent: bool, key: str, label: str) -> dict:
     """``_verify`` with the per-finding limit: an agent may have the engine replay a finding's proof at most
     ``proof.MAX_VERIFICATIONS`` times (the record is the first), whatever the kind: re-running a flaky proof until a
-    random page shows the marker would change the target each time. Only verifications that really replayed count
+    random page shows the marker would change the target each time. Only verifications that sent a request count, also
+    one given up at the time cap before its first answer
     (a pending approval, a refusal or a busy slot did not). The count lives in ``proof_result.attempts``."""
     prev = int((f.get("proof_result") or {}).get("attempts") or 0)
     if agent and f.get("proof") and prev >= proof.MAX_VERIFICATIONS:
@@ -225,7 +226,8 @@ def _verify_counted(f: dict, agent: bool, key: str, label: str) -> dict:
     res = _verify(f, agent, key, label)
     if not f.get("proof"):
         return res
-    return res | {"attempts": prev + (1 if res.get("replay_flow_ids") or res.get("state") == VERIFYING else 0)}
+    sent = res.pop("requests_sent", 0)
+    return res | {"attempts": prev + (1 if sent or res.get("state") == VERIFYING else 0)}
 
 
 def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
@@ -290,7 +292,7 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                     box["res"] = res
                     done.set()
                     return
-            attempts = prev + (1 if res.get("replay_flow_ids") else 0)
+            attempts = prev + (1 if res.pop("requests_sent", 0) else 0)
             res = res | {"attempts": attempts}
             res.pop("not_run", None)
             for i in range(3):                                      # before the slot frees; retried
@@ -357,7 +359,7 @@ def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: li
     sent, res = cost, None                             # a run that breaks off: how much it sent is unknown
     try:
         res = proof.run(p, rows, costs=pl["costs"])
-        sent = res.pop("requests_sent", 0)
+        sent = res.get("requests_sent", 0)             # stays in res: the callers count the attempt by it
     finally:
         if agent:                                      # pay for what was sent, give the rest back
             agentpolicy.refund(key, cost - sent, charged_at)
@@ -509,7 +511,7 @@ def _for_human(text: str) -> str:
 
 def _agent_retests(f: dict) -> int:
     """Retests an agent made of this finding that sent requests (the per-finding limit counts only these)."""
-    return sum(1 for e in f["retests"] if e.get("by") == "agent" and e.get("replay_flow_ids"))
+    return sum(1 for e in f["retests"] if e.get("by") == "agent" and (e.get("requests_sent") or e.get("replay_flow_ids")))
 
 
 def _limit_reached() -> HTTPException:
@@ -581,14 +583,13 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                 agentpolicy.refund(key, cost - sent, charged_at)
                 agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["verdict"] == "still_vulnerable"),
                                           sent, approval_id, verdict=res["verdict"] if res else "inconclusive")
-        res.pop("requests_sent", None)
         if not agent and isinstance(res.get("reason"), str):
             res["reason"] = _for_human(res["reason"])      # stored too: the Agent tab shows it
         if sess_id is not None:
             res["session_from_flow_id"], res["session_headers"] = sess_id, names
         entry = base | res
         # nothing went out (no OAST session, ...), or the project (and what this id means) changed: not stored
-        recorded = bool(res["replay_flow_ids"]) and proof.add_retest(f, entry)
+        recorded = res["requests_sent"] > 0 and proof.add_retest(f, entry)
         return entry | {"recorded": recorded}
     finally:
         release()

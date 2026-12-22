@@ -131,7 +131,7 @@ def test_a_page_the_parser_cannot_take_is_reported_and_the_crawl_goes_on(api, se
     assert [p["error"] for p in job["pages"]] == [None, "links not read: RuntimeError: boom", None]
 
 
-@pytest.mark.parametrize("charset", ["hex", "rot13", "zlib", "idna", "undefined", "utf-16"])
+@pytest.mark.parametrize("charset", ["hex", "rot13", "zlib", "idna", "undefined", "utf-16", "utf-7"])
 def test_an_odd_charset_does_not_end_the_crawl(api, serve, charset):
     odd = {"Content-Type": f"text/html; charset={charset}"}
     site = serve(_pages({"/": (200, odd, b'\xe9 <a href="/next">n</a>'), "/next": b"ok",

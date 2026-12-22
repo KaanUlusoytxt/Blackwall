@@ -100,7 +100,7 @@ async def _raw_check(job: dict) -> None:
     ) as client:
         resp, _req, _raw, _n = await session.send_async(
             client, tool="raw", method="GET", url=job["check_url"], headers=[], body=None,
-            follow_redirects=True, verify_tls=False, jar=False)
+            follow_redirects=True, verify_tls=False, jar=False, should_send=lambda: job["state"] == "running")
     text = session.response_text(resp)
     job["check_status"] = resp.status_code
     job["check_matched"] = bool(job["check_rx"].search(text))
@@ -161,6 +161,8 @@ async def _run_raw_repeat(job_id: str) -> None:
                 if job["check_url"]:
                     try:
                         await _raw_check(job)
+                    except httpsend.SendCancelled:
+                        break
                     except Exception as exc:  # noqa: BLE001 — surfaced in the job, loop decides below
                         job["check_error"] = f"{type(exc).__name__}: {exc}"
                     if job.get("check_matched"):

@@ -263,7 +263,7 @@ def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: fl
         port=u.port or (443 if u.scheme == "https" else 80),
         path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u),
         http_version=resp.http_version if resp is not None else None,
-        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=None,
         status_code=resp.status_code if resp is not None else None,
         reason=resp.reason_phrase if resp is not None else None,

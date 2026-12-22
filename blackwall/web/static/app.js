@@ -375,6 +375,12 @@ function bodyForEditor(b, headers) {
   return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)), !!type && /multipart\//i.test(type[1]));
 }
 
+// The proxy stores a chunked request body decoded: its Transfer-Encoding no longer fits (Content-Length is computed).
+// A request of the Repeater is stored as it was written, a chunked body included, and keeps the header.
+function editorHeaders(f) {
+  return f.source === "repeater" ? f.req_headers : f.req_headers.filter(([k]) => k.toLowerCase() !== "transfer-encoding");
+}
+
 // Initial fields for a new tab from a History/flow record.
 function repInitFromFlow(f) {
   let name = t("js.requestWord");
@@ -382,7 +388,7 @@ function repInitFromFlow(f) {
   return {
     name,
     target: repSplitUrl(f.url).origin,
-    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers), bodyForEditor(f.req_body, f.req_headers)),
+    raw: repRawRequest(f.method, f.url, headersToText(editorHeaders(f)), bodyForEditor(f.req_body, f.req_headers)),
     http2: /^HTTP\/2/i.test(f.http_version || ""),
   };
 }
@@ -908,7 +914,7 @@ const psetCache = [];
 
 function rawFromFlow(f) {
   const line = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
-  const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
+  const hdr = editorHeaders(f).map(([k, v]) => `${k}: ${v}`).join("\n");
   return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
 }
 
@@ -1908,8 +1914,8 @@ builtinListsFill($("#race-builtin"), (items) => {
 // Append the selected request to the group (requests are separated by "---").
 $("#race-add").onclick = () => {
   if (!current) { alert(t("js.selectFlowFirst")); return; }
-  const cur = $("#race-req").value.replace(/\s+$/, "");
-  $("#race-req").value = cur ? cur + "\n---\n" + raceRawFromFlow(current) : raceRawFromFlow(current);
+  const cur = $("#race-req").value;            // as typed: line breaks at its end belong to the body
+  $("#race-req").value = cur.trim() ? cur + "\n---\n" + raceRawFromFlow(current) : raceRawFromFlow(current);
   if (!$("#race-host").value.trim()) {
     $("#race-host").value = current.host;
     $("#race-port").value = current.port;
@@ -1981,7 +1987,7 @@ function renderRaceTable(data) {
       <td>${r.sent_offset_ms != null ? r.sent_offset_ms.toFixed(1) : "—"}</td>
       <td>${r.arrival_ms != null ? r.arrival_ms.toFixed(1) : "—"}</td>
       <td>${r.distinct ? "★ " : ""}${escapeHtml(r.signature)}</td>
-      <td title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>`;
+      <td title="${escapeHtml(r.error || r.note || "")}">${escapeHtml(r.error || r.note || "")}</td>`;
     tr.onclick = () => showRaceDetail(r.index);
     tbody.appendChild(tr);
   }

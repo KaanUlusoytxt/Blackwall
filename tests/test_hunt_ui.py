@@ -581,3 +581,32 @@ def test_discovery_hits_of_the_old_project_do_not_come_back(state, in_flight):
       if (go) go(job); await sleep(750); calls.length = 0; await $("#cr-start").onclick(); await sleep();
       done([before, right, n(), ui, calls.some((c) => c.url.endsWith("/d1")), $("#cr-state").textContent !== ""]);""" % (json.dumps(state), json.dumps(in_flight)))
     assert out == [1, 0, 0, [False, True, ""], False, True]
+
+
+@pytest.mark.parametrize("source,kept", [("proxy", False), ("agent-proxy", False), ("repeater", True)])
+def test_a_captured_chunked_request_loads_without_transfer_encoding(source, kept):
+    from blackwall import rawrequest
+    f = {"method": "POST", "source": source, "req_headers": [["Host", "a.test"], ["Transfer-Encoding", "chunked"]],
+         "req_body": {"size": 3, "text": "a=1", "base64": None}}
+    texts = _page("""current = flow(1, undefined, %s); $("#intr-load").click();
+      done([repInitFromFlow(current).raw, $("#intr-req").value]);""" % json.dumps(f))
+    for x in texts:
+        assert ("Transfer-Encoding" in x) is kept and ("Transfer-Encoding body sent as written" in rawrequest.raw_reasons(x)) is kept
+    if not kept:
+        assert b"Content-Length: 3\r\n" in rawrequest.build_wire(texts[0])
+
+
+def test_adding_to_a_race_group_keeps_the_body_in_the_box():
+    from blackwall.web import raw_routes
+    one = 'POST /a HTTP/1.1\nHost: a.test\n\n{"a":1}\n{"b":2}\n'
+    text = _page("""current = flow(2); $("#race-req").value = %s; $("#race-add").click(); $("#race-add").click();
+      const a = $("#race-req").value; $("#race-req").value = " \\n"; $("#race-add").click(); done([a, $("#race-req").value]);""" % json.dumps(one))
+    parsed = raw_routes._race_plan(raw_routes.RaceRequest(host="a.test", request=text[0]))[1]
+    assert [(p[1], p[3] or b"") for p in parsed] == [("/a", b'{"a":1}\n{"b":2}\n'), ("/p2", b""), ("/p2", b"")]
+    assert text[1].startswith("GET /p2 ")
+
+
+def test_a_reset_after_a_complete_race_answer_is_shown():
+    out = _page("""lastRaceData = { results: [{ index: 0, label: "x", status: 200, response_size: 1, signature: "s", error: null, note: "reset <later>" }] };
+      renderRaceTable(lastRaceData); done($("#race-tbody").children[0].innerHTML);""")
+    assert "reset &lt;later&gt;" in out and "ERR" not in out

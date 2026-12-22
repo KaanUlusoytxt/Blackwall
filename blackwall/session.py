@@ -105,9 +105,10 @@ MAX_COOKIE_AGE = 10 * 365 * 86400      # seconds; a longer Max-Age (a target may
 
 
 def set_cookies_of(resp: httpx.Response) -> list[str]:
-    """The Set-Cookie values of a response, one character per byte, so a value with non-ASCII bytes goes back
+    """The Set-Cookie values of a response as ``db.header_text``, so a value with non-ASCII bytes goes back
     to the server unchanged (``httpsend.header_bytes``)."""
-    return [v.decode("latin-1") for k, v in resp.headers.raw if k.lower() == b"set-cookie"]
+    from blackwall import db
+    return [db.header_text(v) for k, v in resp.headers.raw if k.lower() == b"set-cookie"]
 
 
 def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict]:
@@ -757,13 +758,13 @@ def _add_redirect_note(notes: list[str], resp: httpx.Response) -> None:
 
 def _plugin_response(tool: str, req: httpx.Request, resp: httpx.Response) -> None:
     """on_response for tools: observe-only (the tool keeps the real response)."""
-    from blackwall import plugins
+    from blackwall import db, plugins
     from blackwall.plugin_api import Request, Response
     if not plugins.has("on_response"):
         return
     plugins.run_response(
         tool,
-        Request(req.method, str(req.url), [[k.decode("latin-1"), v.decode("latin-1")] for k, v in req.headers.raw],
+        Request(req.method, str(req.url), [[db.header_text(k), db.header_text(v)] for k, v in req.headers.raw],
                 req.content or b""),
         Response(resp.status_code, resp.reason_phrase, [[k, v] for k, v in resp.headers.multi_items()], resp.content))
 

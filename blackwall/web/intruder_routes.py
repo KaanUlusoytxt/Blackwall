@@ -70,7 +70,7 @@ def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, dur
         source="intruder", method=req.method, scheme=u.scheme, host=u.host,
         port=u.port or (443 if u.scheme == "https" else 80),
         path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u), http_version=resp.http_version,
-        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
         resp_headers=list(resp.headers.multi_items()), resp_body=body, duration_ms=duration_ms,
         created_at=started)

@@ -378,9 +378,10 @@ async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
 
 def _text(resp: httpx.Response) -> str:
     """The body as text, whatever charset the target declares. ``resp.text`` raises for a Python codec that is
-    not a text encoding (``charset=hex``, ``rot13``), ``idna``, ``undefined`` or ``utf-16`` without a BOM."""
+    not a text encoding (``charset=hex``, ``rot13``), ``idna``, ``undefined`` or ``utf-16`` without a BOM; with
+    ``utf-7`` it can hold half a surrogate pair, which no encoder after it takes."""
     try:
-        return resp.text
+        return resp.text.encode("utf-8", "replace").decode("utf-8")
     except Exception:  # noqa: BLE001 — each of these codecs raises something else
         return resp.content.decode("utf-8", "replace")
 
@@ -394,7 +395,7 @@ def _store(conn, source: str, req: httpx.Request, resp: Optional[httpx.Response]
         conn, source=source, method=req.method, scheme=u.scheme, host=u.host,
         port=u.port or (443 if u.scheme == "https" else 80), path=path, url=str(u),
         http_version=resp.http_version if resp is not None else None,
-        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None,
         status_code=resp.status_code if resp is not None else None,
         reason=resp.reason_phrase if resp is not None else None,

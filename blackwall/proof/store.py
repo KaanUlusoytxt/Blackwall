@@ -49,8 +49,15 @@ def init(conn) -> None:
     """Create the table on an open connection (projects clear, save and restore it with the other tables). A table
     from before retests gets the column (idempotent; its rows have no retest history)."""
     conn.executescript(SCHEMA)
-    if "retests" not in {r[1] for r in conn.execute("PRAGMA table_info(agent_findings)")}:
-        conn.execute("ALTER TABLE agent_findings ADD COLUMN retests TEXT")
+    def missing() -> bool:
+        return "retests" not in {r[1] for r in conn.execute("PRAGMA table_info(agent_findings)")}
+    if missing():
+        conn.execute("BEGIN IMMEDIATE")          # another connection may be adding it right now: wait, then look again
+        try:
+            if missing():
+                conn.execute("ALTER TABLE agent_findings ADD COLUMN retests TEXT")
+        finally:
+            conn.execute("COMMIT")
 
 
 def _row(r: sqlite3.Row) -> dict:
