@@ -198,9 +198,15 @@ def pick_cookies(rows: list[dict], host: str, path: str) -> dict[str, dict]:
     return {n: c for n, (_, c) in picked.items()}
 
 
+def takes_secure(url: httpx.URL) -> bool:
+    """May a Secure cookie go to this URL? https, or this machine itself (loopback), as browsers do for a local lab."""
+    from blackwall import config
+    return url.scheme == "https" or config.is_loopback_host(url.host)
+
+
 def pick_for_url(rows: list[dict], url: httpx.URL) -> dict[str, dict]:
-    """``pick_cookies`` for a full URL: a Secure cookie never goes over plain http."""
-    if url.scheme != "https":
+    """``pick_cookies`` for a full URL: a Secure cookie never goes over plain http to another machine."""
+    if not takes_secure(url):
         rows = [c for c in rows if not c.get("secure")]
     return pick_cookies(rows, url.host, url.path)
 
@@ -631,6 +637,9 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
             url, headers, body = fill_request(url, headers, body, vals)
     u = httpx.URL(url)
     macro_rows = [c for res in macro_results for c in res.get("cookie_rows") or ()]
+    withheld: set[str] = set()        # Secure cookies this plain http request goes without
+    if not takes_secure(u):
+        withheld = {n for n, c in pick_cookies(macro_rows, u.host, u.path).items() if c.get("secure")}
     if jar_applies(cfg, tool, jar):
         conn = db.connect()
         try:
@@ -638,9 +647,9 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
             rows = db.jar_list(conn)
         finally:
             conn.close()
-        if u.scheme != "https":      # the jar pick does not look at Secure
-            secure = {n for n, c in pick_cookies(rows + macro_rows, u.host, u.path).items() if c.get("secure")}
-            cookies = [(n, v) for n, v in cookies if n not in secure]
+        if not takes_secure(u):      # the jar pick does not look at Secure
+            withheld = {n for n, c in pick_cookies(rows + macro_rows, u.host, u.path).items() if c.get("secure")}
+            cookies = [(n, v) for n, v in cookies if n not in withheld]
         if known is not None:
             known += rows
         if cookies:
@@ -659,6 +668,9 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
         mine = list(res["cookies"].items()) if rows is None else \
             [(n, c["value"]) for n, c in pick_for_url(rows, u).items()]
         headers = merge_cookies(headers, mine, keep_names=keep)
+    withheld -= {p.strip(HTTP_WS).partition("=")[0] for k, v in headers if k.lower() == "cookie" for p in v.split(";")}
+    if withheld:       # not a "cookie jar: " note: the MCP tools read those as the cookies that were added
+        notes.append(f"Secure cookie not sent over plain http: {', '.join(sorted(withheld))}")
     if known is not None:
         for c in macro_rows:
             _forget(known, c)
