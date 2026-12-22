@@ -1882,9 +1882,37 @@ async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> Non
 
 
 def request_key(method: str, url: str, body: bytes, ctype: str) -> str:
-    """Same endpoint + same parameter names = same scan target."""
+    """Same endpoint (scheme, host, port, path) + same parameter names = same scan target."""
     sp = urlsplit(url)
     names = sorted(k for k, _ in parse_qsl(sp.query, keep_blank_values=True))
-    if body and "x-www-form-urlencoded" in ctype:
-        names += sorted(k for k, _ in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
-    return f"{method.upper()} {sp.hostname}{sp.path}?{'&'.join(names)}"
+    fields: list[str] = []
+    if body and "json" in ctype:
+        found: set[str] = set()
+        try:
+            _json_names(json.loads(body), "", 0, found)
+        except (ValueError, RecursionError):
+            pass
+        fields = sorted(found)
+    elif body and "multipart/form-data" in ctype:
+        fields = sorted(p[0] for p in _multipart_parts(body))
+    elif body and "x-www-form-urlencoded" in ctype:
+        fields = sorted(k for k, _ in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
+    host = sp.netloc.rpartition("@")[2].lower().removesuffix({"http": ":80", "https": ":443"}.get(sp.scheme, "\0"))
+    return f"{method.upper()} {sp.scheme}://{host}{sp.path}?{'&'.join(names)} {'&'.join(fields)}"
+_KEY_MAX_NAMES = 200           # JSON key paths of one body that go into its request key
+
+
+def _json_names(node: Any, path: str, depth: int, out: set[str]) -> None:
+    """Key paths of a JSON document. List positions are left out and ids or numbers inside a key are masked, so an
+    object keyed by id is one shape, not one per id."""
+    if isinstance(node, dict):
+        items = [(f"{path}.{mask_dynamic(k)}", v) for k, v in node.items()]
+    else:
+        items = [(path + "[]", v) for v in node] if isinstance(node, list) else []
+    for name, v in items:
+        if len(out) >= _KEY_MAX_NAMES or depth > JSON_MAX_DEPTH:
+            return
+        out.add(name)
+        _json_names(v, name, depth + 1, out)
+
+
