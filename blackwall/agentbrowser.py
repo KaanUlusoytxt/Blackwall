@@ -31,6 +31,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
+
 from blackwall import browser, cdp, launch, paths
 
 DEFAULT_VIEWPORT = (1400, 900)
@@ -757,11 +759,13 @@ class AgentSession:
         return out
 
     # -- actions -------------------------------------------------------------------
-    def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> None:
+    def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> list[str]:
         """Put session cookies into this window's profile for ``origin`` (``scheme://host[:port]``) only:
         host-only (no domain), path "/", ``secure`` on https, no expiry, not httpOnly. Chrome sets the batch
         all or none, so a cookie it would refuse is named (with the reason) before anything is set. Errors
-        carry no value."""
+        carry no value. Older cookies of the same names that this host would also get (a parent domain's, another
+        path's) are deleted afterwards: the browser would send both, and the server could stay with the old
+        account. Returns the names replaced that way."""
         secure = origin.lower().startswith("https:")
         bad = [(n, why) for n, v in cookies if (why := cookie_problem(n, v, secure))]
         if bad:
@@ -779,6 +783,27 @@ class AgentSession:
                 raise AgentBrowserError(f"Could not set the handed-over cookies ({', '.join(n for n, _ in cookies)}): "
                                         f"{exc}. The browser sets them all or none and does not say which one it "
                                         f"refused; none was set. {_HANDOFF_ALT}.") from None
+            try:
+                return self._drop_shadowing_cookies(origin, {n for n, _ in cookies}, secure)
+            except cdp.CDPError as exc:
+                raise AgentBrowserError(f"The handed-over cookies were set, but older cookies of the same names could "
+                                        f"not be checked ({exc}): the window may still be in another account. "
+                                        f"{_HANDOFF_ALT}.") from None
+
+    def _drop_shadowing_cookies(self, origin: str, names: set[str], secure: bool) -> list[str]:
+        host = httpx.URL(origin).raw_host.decode("ascii").lower()      # punycode, as the browser stores it
+        dropped = set()
+        for c in self.b.call("Storage.getCookies").get("cookies", []):
+            domain = c.get("domain", "").lower()
+            sent = domain.strip("[]") == host or (domain.startswith(".") and f".{host}".endswith(domain))
+            if c.get("name") not in names or not sent or (c.get("secure") and not secure):
+                continue
+            if not domain.startswith(".") and c.get("path") == "/" and not c.get("partitionKey"):
+                continue        # the one just set
+            ident = {k: c[k] for k in ("name", "domain", "path", "partitionKey") if c.get(k)}
+            self.b.call("Network.deleteCookies", ident, self._ensure_page())
+            dropped.add(c["name"])
+        return sorted(dropped)
 
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
         """Navigate the current tab and wait for its load event. The result names the hosts whose
@@ -1005,7 +1030,8 @@ class Manager:
              viewport: Optional[tuple[int, int]] = None,
              cookies: Optional[tuple[str, list[tuple[str, str]]]] = None) -> dict:
         """``cookies``: (origin, [(name, value)]) set in the window before it navigates to ``url``
-        (the session hand-over; the caller checked the origin and dropped the bot-check cookies)."""
+        (the session hand-over; the caller checked the origin and dropped the bot-check cookies).
+        ``cookies_replaced`` in the result: names of older cookies that would have been sent next to them."""
         _check_name(name)
         if cookies and not url:
             raise AgentBrowserError("Handed-over cookies need a url to open.")
@@ -1033,10 +1059,10 @@ class Manager:
                 except cdp.CDPError as exc:
                     raise AgentBrowserError(f"Could not start the browser: {exc}")
                 self._sessions[name] = s
-        if cookies:
-            s.set_cookies(*cookies)
+        replaced = s.set_cookies(*cookies) if cookies else []
         if url:
-            return s.nav(url)
+            out = s.nav(url)
+            return {**out, "cookies_replaced": replaced} if replaced else out
         with s.lock:
             return s.info()
 

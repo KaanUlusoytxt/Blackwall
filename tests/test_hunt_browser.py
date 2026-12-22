@@ -159,6 +159,36 @@ def test_half_an_emoji_from_the_page_can_be_sent_as_json(session, monkeypatch):
     JSONResponse(out)
 
 
+# -- session hand-over ---------------------------------------------------------------------------
+def test_hand_over_replaces_old_cookies_of_the_same_name(pages, session):
+    _nav(session, "/login")
+    session.b.call("Storage.setCookies", {"cookies": [
+        {"name": "sid", "value": "OTHER", "url": "http://other.test/"},
+        {"name": "sid", "value": "SUB", "url": "http://sub.site.test/"}]})
+    assert session.set_cookies("http://site.test", [("sid", "NEW"), ("theme", "dark")]) == ["sid"]
+    _nav(session, "/app/x")
+    sent = dict(pages.cookies)["/app/x"]
+    assert sorted(sent.split("; ")) == ["keep=1", "sid=NEW", "theme=dark"]
+    left = {(c["domain"], c["value"]) for c in session.b.call("Storage.getCookies")["cookies"] if c["name"] == "sid"}
+    assert left == {("site.test", "NEW"), ("other.test", "OTHER"), ("sub.site.test", "SUB")}
+    assert session.set_cookies("http://site.test", [("sid", "NEW2")]) == []      # its own cookie is just overwritten
+
+
+def test_a_refused_hand_over_keeps_the_old_cookies(pages, session, monkeypatch):
+    _nav(session, "/login")
+    real = session.b.call
+
+    def refuse(method, *a, **k):
+        if method == "Storage.setCookies":
+            raise cdp.CDPError("Invalid cookie fields")
+        return real(method, *a, **k)
+    monkeypatch.setattr(session.b, "call", refuse)
+    with pytest.raises(agentbrowser.AgentBrowserError, match="none was set"):
+        session.set_cookies("http://site.test", [("sid", "NEW")])
+    _nav(session, "/app/y")
+    assert "sid=OLD" in dict(pages.cookies)["/app/y"]
+
+
 # -- type and key --------------------------------------------------------------------------------
 def test_type_counts_like_the_page_does(session):
     _nav(session, "/fields")
