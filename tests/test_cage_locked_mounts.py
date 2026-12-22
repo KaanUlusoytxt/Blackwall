@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import contextlib
 import os
 
 import pytest
@@ -52,7 +53,11 @@ def test_L1_signals_during_cleanup_are_held_back_even_with_a_live_thread():
     path = f"/tmp/bw-l1-{os.getpid()}.sock"
     srv.bind(path)
     srv.listen(1)
-    threading.Thread(target=lambda: srv.accept(), daemon=True).start()
+
+    def blocked():
+        with contextlib.suppress(OSError):      # the socket is closed under it at the end of the test
+            srv.accept()
+    threading.Thread(target=blocked, daemon=True).start()
     done = []
     prev = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
