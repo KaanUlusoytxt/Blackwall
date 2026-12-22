@@ -124,6 +124,8 @@ def _load_file(name: str) -> list[Plugin]:
     for _n, obj in inspect.getmembers(module, inspect.isclass):
         if issubclass(obj, Plugin) and obj is not Plugin and obj.__module__ == modname:
             inst = obj()
+            if not hasattr(inst, "_log"):          # an __init__ that does not call super().__init__()
+                inst._log = []
             inst.id = inst.id or obj.__name__.lower()
             inst.name = inst.name or obj.__name__
             inst._file = name
@@ -173,28 +175,44 @@ def _fail(p: Plugin, hook: str, exc: BaseException) -> None:
 
 
 def _flush_logs(p: Plugin) -> None:
-    if p._log:
-        for line in p._log:
+    log = getattr(p, "_log", None)
+    if log:
+        for line in log:
             _emit(getattr(p, "_file", p.id), "log", f"{p.id}: {line}")
-        p._log.clear()
+        log.clear()
 
 
 # -- hook runners -------------------------------------------------------------------
+def _snap(msg, names: tuple) -> dict:
+    """Copy of a message's fields (headers copied row by row: hooks change them in place)."""
+    return {n: [[k, v] for k, v in msg.headers] if n == "headers" else getattr(msg, n) for n in names}
+
+
+def _run_in_place(plugins: list, hook: str, msg, names: tuple, call) -> tuple[dict, dict]:
+    """Run ``call(plugin)`` for each plugin; what a plugin changed before it raised is undone, changes of the
+    others stay. Returns the message's fields (before, after)."""
+    before = good = _snap(msg, names)
+    for p in plugins:
+        try:
+            call(p)
+            good = _snap(msg, names)
+        except Exception as exc:  # noqa: BLE001
+            _fail(p, hook, exc)
+            for n in names:
+                setattr(msg, n, [list(h) for h in good[n]] if n == "headers" else good[n])
+        _flush_logs(p)
+    return before, good
+
+
 def run_request(tool: str, method: str, url: str, headers: list, body: Optional[bytes]):
     """Apply every on_request; returns (method, url, headers, body, changed)."""
     plugins = [p for p in current() if _implements(p, "on_request")]
     if not plugins:
         return method, url, headers, body, False
     req = Request(method=method, url=url, headers=[[k, v] for k, v in headers], body=body or b"")
-    before = (req.method, req.url, [list(h) for h in req.headers], req.body)
-    for p in plugins:
-        try:
-            p.on_request(req, Context(tool, p))
-        except Exception as exc:  # noqa: BLE001
-            _fail(p, "on_request", exc)
-        _flush_logs(p)
-    changed = (req.method, req.url, req.headers, req.body) != before
-    return req.method, req.url, [(k, v) for k, v in req.headers], (req.body or None), changed
+    before, after = _run_in_place(plugins, "on_request", req, ("method", "url", "headers", "body"),
+                                  lambda p: p.on_request(req, Context(tool, p)))
+    return req.method, req.url, [(k, v) for k, v in req.headers], (req.body or None), after != before
 
 
 def run_response(tool: str, req: Request, resp: Response) -> bool:
@@ -202,14 +220,9 @@ def run_response(tool: str, req: Request, resp: Response) -> bool:
     plugins = [p for p in current() if _implements(p, "on_response")]
     if not plugins:
         return False
-    before = (resp.status, resp.reason, [list(h) for h in resp.headers], resp.body)
-    for p in plugins:
-        try:
-            p.on_response(req, resp, Context(tool, p))
-        except Exception as exc:  # noqa: BLE001
-            _fail(p, "on_response", exc)
-        _flush_logs(p)
-    return (resp.status, resp.reason, resp.headers, resp.body) != before
+    before, after = _run_in_place(plugins, "on_response", resp, ("status", "reason", "headers", "body"),
+                                  lambda p: p.on_response(req, resp, Context(tool, p)))
+    return after != before
 
 
 def passive(req: Request, resp: Response) -> list[tuple[Plugin, Issue]]:
@@ -247,8 +260,8 @@ def register_issue_type(p: Plugin, issue: Issue) -> str:
     sev = issue.severity if issue.severity in ("high", "medium", "low", "info") else "info"
     name = f"{issue.name} [{p.name}]"
     _passive.CATALOG[t] = {"sev": sev, "name": (name, name),
-                           "desc": (issue.description, issue.description),
-                           "fix": (issue.remediation, issue.remediation)}
+                           "desc": (str(issue.description or ""),) * 2,
+                           "fix": (str(issue.remediation or ""),) * 2}
     return t
 
 

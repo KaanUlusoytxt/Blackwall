@@ -18,6 +18,7 @@ import codecs
 import json
 import logging
 import re
+import sqlite3
 import time
 from itertools import islice
 from typing import Callable, Optional
@@ -548,49 +549,100 @@ def flow_for_check(row) -> dict:
             "path": row["path"], "method": row["method"], "source": row["source"],
             "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
             "req_body": row["req_body"], "status_code": row["status_code"],
-            "resp_headers": resp_headers, "resp_text": text}
+            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": (body or b"")[:1_000_000]}
 
 
-def _plugin_checks(conn, row, f: dict) -> None:
+def _text(v, limit: int) -> str:
+    """A plugin's value as text SQLite can store (None -> "", a lone surrogate -> "?")."""
+    return ("" if v is None else str(v))[:limit].encode("utf-8", "replace").decode("utf-8")
+
+
+def _plugin_checks(row, f: dict) -> list[dict]:
+    """Issues of the plugins' passive_check for one flow. An issue that cannot be used goes to the plugin
+    log; it stops neither the other issues nor the scanner."""
     from blackwall import plugins
-    from blackwall.plugin_api import Request, Response
+    from blackwall.plugin_api import CONFIDENCES, Request, Response
     if f["status_code"] is None or not plugins.has("passive_check"):
-        return
+        return []
     req = Request(f["method"], f["url"], [[k, v] for k, v in f["req_headers"]], f["req_body"] or b"")
-    resp = Response(f["status_code"], row["reason"] or "", [[k, v] for k, v in f["resp_headers"]],
-                    f["resp_text"].encode("utf-8", "surrogateescape"))
+    resp = Response(f["status_code"], row["reason"] or "", [[k, v] for k, v in f["resp_headers"]], f["resp_bytes"])
+    path = (f["path"] or "/").split("?", 1)[0]
+    out = []
     for p, issue in plugins.passive(req, resp):
-        t = plugins.register_issue_type(p, issue)
-        path = (f["path"] or "/").split("?", 1)[0]
-        record(conn, {"type": t, "key": issue.key or f"{t}|{key_host(f['url'], f['host'])}|{path}",
-                      "evidence": issue.evidence[:2000], "detail": issue.detail[:1000], "path": path,
-                      "severity": issue.severity if issue.severity in SEV_ORDER else "info",
-                      "confidence": issue.confidence}, f)
+        try:
+            t = plugins.register_issue_type(p, issue)
+            out.append({"type": t, "path": path,
+                        "key": _text(issue.key, 2000) or f"{t}|{key_host(f['url'], f['host'])}|{path}",
+                        "evidence": _text(issue.evidence, 2000), "detail": _text(issue.detail, 1000),
+                        "severity": issue.severity if issue.severity in SEV_ORDER else "info",
+                        "confidence": issue.confidence if issue.confidence in CONFIDENCES else "firm"})
+        except Exception as exc:  # noqa: BLE001
+            plugins._fail(p, "passive_check", exc)
+    return out
+
+
+def _stopped_early(flow_id: int, exc: BaseException) -> None:
+    # a single odd response must not stop the scanner, but its remaining checks are lost (the flow is not
+    # scanned again): say so
+    logging.getLogger("blackwall.passive").warning(
+        "passive checks of flow %s stopped early: %s: %s", flow_id, type(exc).__name__, exc)
+
+
+def _bookmark(conn) -> Optional[str]:
+    row = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
+    return row["value"] if row else None
 
 
 def scan_new(conn, batch: int = 300) -> int:
-    """Passively scan flows not scanned yet. Returns how many flows were checked."""
+    """Passively scan flows not scanned yet. Returns how many flows were checked.
+
+    The checks run first; their issues and the bookmark are then written in one transaction, and only when
+    the same flows and bookmark are still there. New / open project (and a rescan) can replace them while
+    the checks run: the batch is then dropped (returns 0), and the next call reads what is there now."""
     init(conn)
-    row = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
-    upto = int(row["value"]) if row else 0
-    rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
+    mark = _bookmark(conn)
+    rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (int(mark or 0), batch)).fetchall()
+    if not rows:
+        return 0
+    results: list[tuple[dict, list[dict]]] = []
     for r in rows:
         if r["source"] in ("blocked", "scanner", "intruder", "authz"):   # attack traffic would only add noise
-            upto = r["id"]
             continue
-        f = flow_for_check(r)
+        issues: list[dict] = []
         try:
-            for issue in check_flow(f):
-                record(conn, issue, f)
-        except Exception as exc:  # noqa: BLE001 — a single odd response must not stop the scanner, but its
-            # remaining checks are lost (the flow is not scanned again): say so
-            logging.getLogger("blackwall.passive").warning(
-                "passive checks of flow %s stopped early: %s: %s", r["id"], type(exc).__name__, exc)
-        _plugin_checks(conn, r, f)
-        upto = r["id"]
-    if rows:
+            f = flow_for_check(r)
+        except Exception as exc:  # noqa: BLE001
+            _stopped_early(r["id"], exc)
+            continue
+        try:
+            issues += check_flow(f)
+        except Exception as exc:  # noqa: BLE001
+            _stopped_early(r["id"], exc)
+        issues += _plugin_checks(r, f)
+        results.append(({"id": f["id"], "host": f["host"], "url": f["url"]}, issues))
+    last = rows[-1]["id"]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now = conn.execute("SELECT id, created_at, url FROM flows WHERE id > ? AND id <= ? ORDER BY id",
+                           (int(mark or 0), last)).fetchall()
+        if _bookmark(conn) != mark or [tuple(r) for r in now] != [(r["id"], r["created_at"], r["url"]) for r in rows]:
+            conn.execute("ROLLBACK")
+            return 0
+        for ref, issues in results:
+            for issue in issues:
+                try:
+                    record(conn, issue, ref)
+                except sqlite3.OperationalError:        # the database itself (disk full, ...): retry the batch
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a value SQLite cannot store
+                    _stopped_early(ref["id"], exc)
         conn.execute("INSERT INTO scan_meta (key, value) VALUES ('passive_upto', ?)"
-                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(upto),))
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(last),))
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     return len(rows)
 
 
