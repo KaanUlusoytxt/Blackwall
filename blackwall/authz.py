@@ -447,6 +447,9 @@ SELF_SEGMENTS = frozenset({"me", "self", "my", "myself", "current", "current_use
 # path (/profile/alice is someone's profile, not the caller's)
 SELF_PREFIX_SEGMENTS = frozenset({"me", "self", "my", "myself", "current_user", "current-user", "currentuser"})
 _VERSION_SEG = re.compile(r"^(v\d+(\.\d+)?|oauth2)$", re.I)       # a digit that is no id
+# ... nor is a bare number or date right after one of these names with more path behind it (/rest/api/3/myself)
+_API_SEG = frozenset({"api", "rest", "version"})
+_BARE_VERSION = re.compile(r"\d{1,2}(\.\d{1,2})?|\d{4}-\d{2}(-\d{2})?", re.A)
 # a query / body key that names an object (its value would be the id): id, user_id, orgId, uuid, owner, tenant...
 _ID_KEY = re.compile(r"(?i)(^|[_\-.])(id|ids|uuid|guid|key|slug|handle|username|user|owner|org|organi[sz]ation|"
                      r"tenant|account|team|workspace|project|customer|member|group)$|[a-z0-9](Id|Ids|ID|Uuid|UUID)$")
@@ -504,13 +507,18 @@ def self_scoped(base: active.Base) -> bool:
 
 
 def names_object(base: active.Base, csrf_rx=None) -> bool:
-    """Does the request name an object: an id-like path segment (digits, UUID, random token; ``v2`` is a version), or
-    an id-like value / object-naming key in the query or body? ``csrf_rx``: top-level fields with such a name (a CSRF
-    token looks like an id) are not counted."""
+    """Does the request name an object: an id-like path segment (digits, UUID, random token; ``v2`` and the ``3`` of
+    ``/api/3/...`` are versions), or an id-like value / object-naming key in the query or body? ``csrf_rx``: top-level
+    fields with such a name (a CSRF token looks like an id) are not counted."""
     from urllib.parse import parse_qsl
     sp = urlsplit(base.url)
-    segs = [unquote_plus(x) for x in sp.path.split("/") if x]
-    if any(_id_like(x) for x in segs if not _VERSION_SEG.fullmatch(x)):
+    # lower case: a long camelCase name (notificationSettings) is no random token
+    segs = [unquote_plus(x).lower() for x in sp.path.split("/") if x]
+
+    def version(i: int) -> bool:
+        return bool(_VERSION_SEG.fullmatch(segs[i])) or (
+            0 < i < len(segs) - 1 and segs[i - 1] in _API_SEG and bool(_BARE_VERSION.fullmatch(segs[i])))
+    if any(_id_like(x) and not version(i) for i, x in enumerate(segs)):
         return True
 
     def carries(pairs) -> bool:

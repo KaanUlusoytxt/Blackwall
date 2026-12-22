@@ -307,6 +307,107 @@ def test_28_skip_writes_and_the_original_follow_the_same_rule(agent_api, lab):
     assert row["orig_source"] == "history" and len(_H.hits) == 2              # not re-sent as the privileged user
 
 
+_LOW_OVERRIDE = {"low_headers": "Cookie: sid=low\nX-HTTP-Method-Override: DELETE"}
+
+
+@pytest.mark.parametrize("mode,status", [("deny", 403), ("ask", 428)])
+@pytest.mark.parametrize("where", ["low_headers", "low_from_flow_id", "priv_from_flow_id"])
+def test_an_override_in_the_session_headers_is_state_changing(agent_api, lab, mode, status, where):
+    _policy(agent_api, approval={"unsafe_methods": mode})
+    fid = _flow(lab, "GET", "/account/7")
+    src = _flow(lab, "GET", "/x", [("X-HTTP-Method-Override", "DELETE")], cookie="sid=low")
+    extra = _LOW_OVERRIDE if where == "low_headers" else {
+        where: src, "low_header_names": ["Cookie", "Authorization", "X-HTTP-Method-Override"]}
+    r = _authz(agent_api, flow_ids=[fid], **extra)
+    assert r.status_code == status, r.text
+    time.sleep(0.2)
+    assert _H.hits == []
+    if mode == "ask":
+        [a] = _pending()
+        assert "method override header (x-http-method-override: DELETE)" in a["what"]
+        agentpolicy.decide(a["id"], True)
+        _rows(agent_api, _authz(agent_api, flow_ids=[fid], **extra))
+        assert any(h.get("X-HTTP-Method-Override") == "DELETE" for _m, _p, h in _H.hits)
+
+
+@pytest.mark.parametrize("extra", [{"skip_writes": True}, {}])
+def test_an_override_in_the_session_headers_needs_named_requests(agent_api, lab, extra):
+    """skip_writes and a host-wide approval go by the recorded requests: neither would cover these replays."""
+    fid = _flow(lab, "GET", "/account/7")
+    sel = {"flow_ids": [fid]} if extra else {"host": "127.0.0.1"}
+    r = _authz(agent_api, **sel, **extra, **_LOW_OVERRIDE)
+    assert r.status_code == 400 and "flow_ids" in r.json()["detail"]
+    time.sleep(0.2)
+    assert _H.hits == [] and _used(agent_api) == 0
+
+
+def test_a_harmless_low_session_still_needs_no_approval(agent_api, lab):
+    _policy(agent_api, approval={"unsafe_methods": "ask"})
+    _flow(lab, "GET", "/account/7")
+    src = _flow(lab, "GET", "/x", [("X-HTTP-Method-Override", "DELETE")], cookie="sid=low")
+    _rows(agent_api, _authz(agent_api, host="127.0.0.1", path_prefix="/account", low_headers="X-HTTP-Method-Override: GET",
+                            low_from_flow_id=src))
+    assert _H.hits
+
+
+def test_an_identical_request_recorded_again_keeps_the_approval(agent_api, lab):
+    _policy(agent_api, approval={"unsafe_methods": "ask"})
+    _flow(lab, "DELETE", "/drafts/1")
+    _flow(lab, "POST", "/poll", body=b"t=1")
+    assert _authz(agent_api, host="127.0.0.1").status_code == 428
+    agentpolicy.decide(_pending()[0]["id"], True)
+    _flow(lab, "POST", "/poll", body=b"t=1")
+    _rows(agent_api, _authz(agent_api, host="127.0.0.1"))
+    assert _authz(agent_api, host="127.0.0.1").status_code == 428             # one approval, one run
+    agentpolicy.decide(_pending()[0]["id"], True)
+    _flow(lab, "POST", "/poll", body=b"t=2")
+    assert _authz(agent_api, host="127.0.0.1").status_code == 428             # another body: asked again
+
+
+# -- requests hidden in a body marker, the audit row of a refused call ------------------------------
+@pytest.mark.parametrize("form", ["plain", "hex", "b64"])
+def test_pipelined_requests_in_a_byte_marker_are_charged(agent_api, lab, form):
+    more = f"DELETE /x HTTP/1.1\r\nHost: 127.0.0.1:{lab}\r\n\r\n" * 4
+    body = {"plain": more, "hex": "{{hex:%s}}" % more.encode().hex(),
+            "b64": "{{b64:%s}}" % base64.b64encode(more.encode()).decode()}[form]
+    call = {"raw": f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{lab}\r\nContent-Length: 0\r\n\r\n{body}",
+            "target": f"http://127.0.0.1:{lab}", "update_content_length": False}
+    assert agent_api.post("/api/repeater/send", json=call).status_code == 200
+    assert _used(agent_api) == 5
+    _policy(agent_api, approval={"unsafe_methods": "ask"})
+    assert agent_api.post("/api/repeater/send", json=call).status_code == 428
+    assert f"body {len(more)} B" in _pending()[0]["what"]
+
+
+def test_a_marker_in_a_structured_body_is_charged_as_it_is_sent(agent_api, lab):
+    """A structured body goes out as written: its marker is plain text there."""
+    text = "{{hex:%s}}" % b"GET /x HTTP/1.1\r\n\r\n".hex()
+    r = _send(agent_api, lab, "/", "POST", body_text=text, headers=[["Content-Length", "0"]], update_content_length=False)
+    assert r.status_code == 200, r.text
+    assert _used(agent_api) == 1
+
+
+def test_the_audit_row_of_a_refunded_call_counts_no_request(agent_api, lab):
+    assert agent_api.post("/api/repeater/send", json={"method": "GET", "url": "http://no.example/"}).status_code == 403
+    assert _authz(agent_api, flow_ids=[987654321]).status_code == 400
+    assert _send(agent_api, lab).status_code == 200
+    rows = agentpolicy.audit_rows(limit=3)
+    assert [(r["tool"], r["requests"]) for r in rows] == [("send_request", 1), ("run_authz", 0), ("send_request", 0)]
+    assert _used(agent_api) == 1
+
+
+@pytest.mark.parametrize("action", ["STORE", "VIEW_EXPLOIT", "DELIVER_TO_VICTIM"])
+@pytest.mark.parametrize("path", ["/exploit?id=5", "/e#z"])
+def test_an_exploit_path_with_a_query_is_a_form_field(agent_api, lab, action, path):
+    call = {"server": f"http://127.0.0.1:{lab}", "path": path, "action": action}
+    r = agent_api.post("/api/poc/exploit-server", json={**call, "html": "<b>x"})
+    assert r.status_code == 200, r.text
+    assert _H.hits[0][0] == "POST"
+    used = _used(agent_api)
+    assert agent_api.post("/api/poc/exploit-server", json={**call, "html": ""}).status_code == 400
+    assert _used(agent_api) == used
+
+
 # -- 29: a token that ends while its call is in progress ----------------------------------------
 def _intruder(port, n=40):
     return {"request_text": f"GET /§a§ HTTP/1.1\nHost: 127.0.0.1:{port}\n\n", "scheme": "http", "host": "127.0.0.1",
@@ -498,6 +599,10 @@ def test_34_the_low_users_answer_about_another_object_is_not_its_own_record(api,
 @pytest.mark.parametrize("path,body,low_body", [
     ("/api/session", None, None),
     ("/oauth2/userinfo", None, None),
+    ("/rest/api/3/myself", None, None),
+    ("/api/1/session", None, None),
+    ("/api/2024-01/session", None, None),
+    ("/api/notificationPreferences/mine", None, None),
     ("/settings", b"_csrf=Ab3dEf6hIj9kLmNoPqRs&lang=en", b"_csrf=Zz9yXx8wVv7uTt6sRr5q&lang=en"),
 ])
 def test_34_the_own_record_of_a_request_that_names_no_object_still_counts(api, lab, path, body, low_body):
@@ -507,6 +612,24 @@ def test_34_the_own_record_of_a_request_that_names_no_object_still_counts(api, l
     _flow(lab, "POST" if body else "GET", path, ct, low_body, resp=SECRET.encode(), cookie="sid=low")
     low = _rows(api, _authz(api, flow_ids=[fid], unauth=False))["rows"][0]["low"]
     assert (low["verdict"], low["reason"]) == ("unknown", authz.OWN_RECORD_WHY)
+
+
+@pytest.mark.parametrize("path", ["/api/users/me/notificationSettings", "/ApplicationServices/account/profile"])
+@pytest.mark.parametrize("seen", [True, False])
+def test_a_long_camel_case_segment_is_no_object_id(api, lab, path, seen):
+    _H.answer = _same_for_all
+    fid = _flow(lab, "GET", path, resp=SECRET.encode())
+    if seen:
+        _flow(lab, "GET", path, resp=SECRET.encode(), cookie="sid=low")
+    job = _rows(api, _authz(api, flow_ids=[fid], unauth=False))
+    assert job["rows"][0]["low"]["verdict"] == "unknown" and job["found"] == []
+
+
+@pytest.mark.parametrize("path,names", [
+    ("/users/7", True), ("/api/3", True), ("/api/users/7/orders", True), ("/api/123/orders", True), ("/api/2/users/7", True),
+    ("/api/org-7/x", True), ("/api/v2/items/Ab3dEf6hIj9kLmNoPq", True), ("/rest/2.0/user", False), ("/api/2024-01-15/shop", False)])
+def test_34_only_a_version_right_after_api_is_no_object(path, names):
+    assert authz.names_object(active.Base("GET", "http://a.test" + path, [], b"")) is names
 
 
 @pytest.mark.parametrize("status,location", [(500, ""), (429, ""), (400, ""), (404, ""), (302, "/users/sign_in"),

@@ -894,15 +894,44 @@ def _authz_fact(base) -> dict:
                  base.headers)
 
 
-def authz_write_key(flow_id: int, base) -> Optional[str]:
+def authz_write_key(_flow_id: int, base) -> Optional[str]:
     """Identity of a recorded request that may change state (any method but GET / HEAD / OPTIONS, or what ``_fact``
     calls unsafe); None for a harmless one. An authz approval covers exactly the requests with these keys; harmless
-    ones are left out, or every page recorded meanwhile would void it."""
+    ones are left out, or every page recorded meanwhile would void it. The flow id is not part of it: a byte-identical
+    request the open page sent again (a polling POST) is still the one that was approved."""
     from blackwall import authz
     if not (authz.is_write(base.method, base.headers) or _authz_fact(base)["unsafe"]):
         return None
     whole = repr((base.method, base.url, list(base.headers), base.body or b""))
-    return f"{flow_id}:{hashlib.sha256(whole.encode('utf-8', 'surrogatepass')).hexdigest()}"
+    return hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _authz_sessions(b: dict) -> tuple[list, list]:
+    """(low, fresh privileged) header lines the engine puts on the replays of a run_authz call, by its own rule
+    (typed lines win over those of ``low_from_flow_id``). A flow the engine will refuse gives none."""
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from blackwall import authz
+    from blackwall.web import authz_routes
+    names = SimpleNamespace(low_header_names=b["low_header_names"], csrf_patterns=b["csrf_patterns"])
+
+    def of_flow(key: str) -> list:
+        if b.get(key) is None:
+            return []
+        try:
+            return authz_routes._authz_session_flow(b[key], names)[3]
+        except (HTTPException, re.error):       # the engine answers it before anything is sent
+            return []
+    typed = authz.parse_header_lines(b.get("low_headers") or "")
+    have = {k.lower() for k, _ in typed}
+    return [h for h in of_flow("low_from_flow_id") if h[0].lower() not in have] + typed, of_flow("priv_from_flow_id")
+
+
+def _with_headers(base, headers: list):
+    """``base`` as a replay sends it: ``headers`` in place of its own of the same names."""
+    from blackwall import active
+    names = {k.lower() for k, _ in headers}
+    return active.Base(base.method, base.url, [h for h in base.headers if h[0].lower() not in names] + headers, base.body)
 
 
 def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
@@ -916,17 +945,28 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
     # worst case per flow: original re-send + low baseline + low + unauth + swapped replay, and with swapped ids the
     # original once more (is a small difference stable?)
     cost = flows * (6 if repl else 5)
-    low = b.get("low_from_flow_id") is not None or bool(authz.parse_header_lines(b.get("low_headers") or ""))
-    facts, unsafe = [], bool(b.get("resend_original"))
+    low_h, priv_h = _authz_sessions(b)
+    low = b.get("low_from_flow_id") is not None or bool(low_h)
+    # A method override (or Transfer-Encoding) among the session headers makes every replay state-changing, a recorded
+    # GET too. The approval and skip_writes go by the recorded requests, so such a call must name its requests.
+    session = _fact("", "", "", 0, low_h + priv_h)
+    if session["unsafe"] and (not b.get("flow_ids") or b.get("skip_writes")):
+        raise BadArgs(f"the session headers carry a {'; '.join(session['why'])}: every replay may change state. Name the "
+                      "requests in flow_ids, without skip_writes")
+    facts, unsafe = [], bool(b.get("resend_original")) or session["unsafe"]
     for _fid, base in bases:
         write = authz.is_write(base.method, base.headers)
         swapped, changed = authz.apply_replacements(base, repl)
-        plain, other = _authz_fact(base), _authz_fact(swapped)
+        plain = _authz_fact(base)
         unsafe = unsafe or plain["unsafe"]
-        n = int(not write or bool(b.get("resend_original"))) + int(bool(b.get("unauth")))
+        resent = not write or bool(b.get("resend_original"))
+        facts += [_authz_fact(_with_headers(base, priv_h))] * int(resent) + [plain] * int(bool(b.get("unauth")))
         if low and changed and (not write and base.method.upper() in authz.SAFE_METHODS or b.get("baseline_unsafe_methods")):
-            n += 1
-        facts += [plain] * n + [other] * (int(low) + int(bool(b.get("swap_with_privileged") and changed)))
+            facts.append(_authz_fact(_with_headers(base, low_h)))
+        if low:
+            facts.append(_authz_fact(_with_headers(swapped, low_h)))
+        if b.get("swap_with_privileged") and changed:
+            facts.append(_authz_fact(_with_headers(swapped, priv_h if resent else [])))
     facts.sort(key=lambda f: not authz.is_write(f["method"]))       # a POST is listed before the reads
     lines: list[str] = []
     if facts:
@@ -943,6 +983,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
 def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     """(cost, facts, summary) of a Repeater call, from the engine's own plan (verbatim path or httpx)."""
     from fastapi import HTTPException
+    from blackwall import rawrequest
     eng = _engine()
     try:
         plan = eng._repeater_plan(m)
@@ -953,7 +994,9 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         rq = plan["reqdata"]
         norm = rq.raw.replace("\r\n", "\n").lstrip("\n")
         line = norm.split("\n", 1)[0]
-        head, sep, body = norm.partition("\n\n")
+        head = norm.partition("\n\n")[0]
+        # the bytes that go out: {{hex:}} / {{b64:}} markers in the body are expanded there
+        wire = rawrequest.build_wire(rq.raw, rq.update_content_length, plan.get("body"))
         loose = eng._raw_loose_headers(rq.raw)
         try:
             scheme, host, port = eng._repeater_target(rq.target, loose)
@@ -964,13 +1007,13 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         if len(parts) < 2:
             raise BadArgs(f"invalid request line: {clean_text(line, 100)!r} (expected 'METHOD target [HTTP/x]')")
         why = ["sent byte for byte (verbatim path): " + "; ".join(plan["reasons"][:4])]
-        fact = _fact(parts[0] if parts else "", line, connect, len((body if sep else "").encode("utf-8")),
+        fact = _fact(parts[0] if parts else "", line, connect, len(wire.partition(b"\r\n\r\n")[2]),
                      [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why)
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
         # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
         # in the body or after a zero Content-Length): charge every request line found in it
-        cost = max(1, len(_REQUEST_LINE.findall(rq.raw.replace("\r\n", "\n"))))
+        cost = max(1, len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
     else:
         headers = plan["headers"]
         import httpx
@@ -1195,7 +1238,8 @@ def _check_exploit(b: dict, action: str) -> None:
     path = str(b.get("path") or "")
     try:
         u = httpx.URL(str(b.get("server") or "").strip())
-        u.copy_with(path=path if path.startswith("/") else "/" + path)
+        if action == "VIEW_EXPLOIT" and not str(b.get("html") or "").strip():       # else the path is only a form field
+            u.copy_with(path=path if path.startswith("/") else "/" + path)
     except (httpx.InvalidURL, ValueError, TypeError) as exc:
         raise BadArgs(f"exploit server URL / path: {exc}")
     if u.scheme not in ("http", "https") or not u.host:
@@ -1560,11 +1604,11 @@ def _insert_row(conn, row: dict) -> int:
     return cur.lastrowid
 
 
-def _audit_update(row_id: int, decision: str, reason: Optional[str], status_code: int) -> None:
+def _audit_update(row_id: int, decision: str, reason: Optional[str], status_code: int, requests: int) -> None:
     conn = db.connect()
     try:
-        conn.execute("UPDATE agent_audit SET decision=?, reason=?, status=? WHERE id=?",
-                     (decision, reason, status_code, row_id))
+        conn.execute("UPDATE agent_audit SET decision=?, reason=?, status=?, requests=? WHERE id=?",
+                     (decision, reason, status_code, requests, row_id))
     finally:
         conn.close()
 
@@ -1828,6 +1872,7 @@ async def handle(request, call_next, key: str, label: str = ""):
         why = "the agent token ended while this job was starting: the job was cancelled"
     if resp.status_code >= 400 and _nothing_sent(tool, resp.status_code, _json(data).get("detail")):
         refund(key, d["cost"], charged_at)
+        row["requests"] = 0
     if resp.status_code == 403:
         final = "blocked-scope"
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)
@@ -1836,5 +1881,5 @@ async def handle(request, call_next, key: str, label: str = ""):
     if row_id is None and final != "allowed":
         row_id = await asyncio.to_thread(_audit_insert, row)
     if row_id is not None:
-        await asyncio.to_thread(_audit_update, row_id, final, why, resp.status_code)
+        await asyncio.to_thread(_audit_update, row_id, final, why, resp.status_code, row["requests"])
     return resp

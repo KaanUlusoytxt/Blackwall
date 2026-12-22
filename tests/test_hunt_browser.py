@@ -251,6 +251,39 @@ def test_screenshot_of_a_tab_behind_another_one(pages, tmp_path, monkeypatch):
         s.close()
 
 
+def test_clicks_on_a_tab_behind_another_one_arrive(pages, tmp_path, monkeypatch):
+    monkeypatch.undo()
+    windowed = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: windowed(*a, **{
+        **k, "timeout": 6.0, "extra_args": [*(k.get("extra_args") or []), "--ozone-platform=headless"]}))
+    s = agentbrowser.AgentSession("W", pages.proxy, profile=tmp_path / "prof")
+    try:
+        _nav(s, "/dialogs")
+        s.evaluate("window.n=0;document.body.insertAdjacentHTML('afterbegin','<button id=c onclick=n++>count</button>')")
+        other = s.b.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        s.b.call("Target.activateTarget", {"targetId": other})
+        deadline = time.monotonic() + 5
+        while s.evaluate("document.visibilityState") != "hidden" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(1)
+        for i in range(1, 5):
+            assert "clicked" in s.click(selector="#c") and s.evaluate("n") == i
+        out = s.click(selector="#ac")                                    # a click that opens dialogs
+        assert [d["action"] for d in out["dialogs"]] == ["accepted", "dismissed"]
+        assert s.evaluate("document.visibilityState") == "hidden"        # the user's tab stayed in front
+        real = s.b.call
+
+        def dead(method, *a, **kw):
+            if method == "Input.dispatchMouseEvent":
+                raise cdp.CDPError("timeout waiting for Input.dispatchMouseEvent")
+            return real(method, *a, **kw)
+        monkeypatch.setattr(s.b, "call", dead)
+        with pytest.raises(agentbrowser.AgentBrowserError, match="behind another tab"):
+            s.click(selector="#c")
+    finally:
+        s.close()
+
+
 # -- closing a busy session ----------------------------------------------------------------------
 def test_close_ends_a_running_action_and_does_not_block_other_sessions(pages, tmp_path, monkeypatch):
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
