@@ -24,7 +24,7 @@ import ssl
 import time
 from typing import Optional
 
-from blackwall import httpsend, raw
+from blackwall import db, httpsend, raw
 from blackwall.tools import HTTP_WS
 
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
@@ -88,11 +88,7 @@ def build_wire(text: str, update_content_length: bool = True, body: Optional[byt
         if not found and body_b and not has_te:
             headers.append(f"Content-Length: {len(body_b)}")
     head = "\r\n".join([line] + headers) + "\r\n\r\n"
-    try:
-        head_b = head.encode("latin-1")
-    except UnicodeEncodeError:
-        head_b = head.encode("utf-8")
-    return head_b + body_b
+    return db.wire_bytes(head) + body_b
 
 
 def _interim(status: Optional[int]) -> bool:
@@ -220,6 +216,8 @@ def read_response(sock: socket.socket, timeout: float, head_request: bool = Fals
         if not chunk:
             if framing.mode in ("length", "chunked"):
                 cut = "the server closed the connection before the end of the body"
+            elif framing.mode is None and data.startswith(b"HTTP/", framing.start) and b"\n\n" not in data:
+                cut = "the server closed the connection before the end of the headers"
             break
         data += chunk
     if cut and data and notes is not None:

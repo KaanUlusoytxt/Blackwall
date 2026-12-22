@@ -301,8 +301,10 @@ def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
 
 
 def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
-    def s(x):
-        return x.decode("latin-1") if isinstance(x, (bytes, bytearray)) else str(x)
+    from blackwall import db
+
+    def s(x):       # text is judged as the bytes it is sent as (db.wire_bytes)
+        return (x if isinstance(x, (bytes, bytearray)) else db.wire_bytes(str(x))).decode("latin-1")
     return request_names(s(method), s(target), [s(v) for k, v in headers if s(k).strip().lower() == "host"])
 
 
@@ -341,13 +343,13 @@ def _bases(value: str) -> list[str]:
             out.append(value.encode("latin-1").decode("utf-8", "surrogateescape"))
         except UnicodeEncodeError:
             pass
-    v = out[-1]
-    for _ in range(3):
-        u = unquote(v, errors="surrogateescape")
-        if u == v:
-            break
-        out.append(u)
-        v = u
+    for v in list(out):
+        for _ in range(3):
+            u = unquote(v, errors="surrogateescape")
+            if u == v:
+                break
+            out.append(u)
+            v = u
     for b in list(out):
         n = unicodedata.normalize("NFKC", b).translate(_IGNORED)
         if n not in out:

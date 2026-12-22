@@ -233,7 +233,7 @@ def test_exploit_server_delivery_goes_on_after_a_location_that_cannot_be_joined(
 # -- 56 / 57: non-ASCII header values -----------------------------------------------------------------------
 def test_non_ascii_header_values_are_sent(api, wire, cfg):
     f = _send(api, wire, "/r", [("X-Name", "é")])
-    assert f["error"] is None and b"\r\nX-Name: \xe9\r\n" in wire.requests[-1]
+    assert f["error"] is None and b"\r\nX-Name: \xc3\xa9\r\n" in wire.requests[-1]
     _send(api, wire, "/r", [("Cookie", "n=Şehir")])
     sent = "n=Şehir".encode("utf-8")
     assert sent in wire.requests[-1]
@@ -248,7 +248,7 @@ def test_non_ascii_header_values_are_sent(api, wire, cfg):
     assert sent in wire.requests[-1]
     st = _attack(api, wire, "GET /i HTTP/1.1\nHost: h\nX-Name: §x§\n\n", ["ş", "ÿ"])
     assert [r["error"] for r in st["results"]] == [None, None]
-    assert b"X-Name: \xc5\x9f\r\n" in wire.requests[-2] and b"X-Name: \xff\r\n" in wire.requests[-1]
+    assert b"X-Name: \xc5\x9f\r\n" in wire.requests[-2] and b"X-Name: \xc3\xbf\r\n" in wire.requests[-1]
 
 
 def test_non_ascii_value_matches_the_verbatim_path():
@@ -258,6 +258,31 @@ def test_non_ascii_value_matches_the_verbatim_path():
             req, _ = httpsend.build_request(c, method="GET", url="http://h/", headers=[("Host", "h"), ("X", v)],
                                             body=None)
         assert httpsend.request_wire_bytes(req) == rawrequest.build_wire(f"GET / HTTP/1.1\nHost: h\nX: {v}\n\n")
+
+
+def test_a_stored_header_keeps_its_bytes_next_to_typed_text(api, wire, cfg):
+    """The untouched cookie is not encoded a second time, on the httpx and on the verbatim path."""
+    raw = "ad=Çiğdem".encode()
+    shown = db.header_text(b"n=\xe9")
+    for cookie, sent in ((raw.decode("latin-1"), raw), (raw.decode(), raw), (shown, b"n=\xe9"),
+                         (raw.decode("latin-1") + "; z=ş", raw + "; z=ş".encode())):
+        for extra in ([], [("Host", "b.test")]):                # two Host headers: verbatim
+            for typed in ("€", "İzmir", "Gürkan"):
+                f = _send(api, wire, "/r", [("Host", "a.test"), *extra, ("Cookie", cookie), ("X-T", typed)])
+                assert f["error"] is None and bool(f.get("verbatim")) == bool(extra)
+                assert b"\r\nCookie: " + sent + b"\r\n" in wire.requests[-1]
+                assert b"\r\nX-T: " + typed.encode() + b"\r\n" in wire.requests[-1]
+                assert ["X-T", typed] in f["req_headers"]           # and History shows it as typed
+
+
+def test_jar_cookie_of_a_tool_answer_next_to_typed_text(api, wire, cfg):
+    cfg["session"] = session.normalize_settings({"cookie_jar": {"enabled": True, "tools": ["repeater"]}})
+    config.save(cfg)
+    wire.responses[b"GET /set"] = (b"HTTP/1.1 200 OK\r\nSet-Cookie: n=" + "Şehir".encode()
+                                   + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    _send(api, wire, "/set", use_jar=True)
+    _send(api, wire, "/r", [("Cookie", "t=ş"), ("X-City", "İzmir")], use_jar=True)
+    assert "n=Şehir".encode() in wire.requests[-1] and "t=ş".encode() in wire.requests[-1]
 
 
 def test_agent_still_cannot_send_a_non_ascii_host():

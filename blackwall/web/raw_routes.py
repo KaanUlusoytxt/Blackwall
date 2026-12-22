@@ -219,7 +219,7 @@ def api_raw_job_cancel(job_id: str):
 
 @router.post("/api/raw/send")
 async def api_raw_send(reqdata: RawSendRequest):
-    host = reqdata.host.strip()
+    host = raw._unbracket(reqdata.host.strip())     # scope entries and sockets take an IPv6 literal without brackets
     if not host:
         raise HTTPException(400, "host gerekli")
     if not (1 <= reqdata.port <= 65535):
@@ -371,8 +371,11 @@ _GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
 
 def race_requests(text: str, payloads: list[str]) -> list[str]:
     """The concrete request texts of a race: a "---" separated group, payload
-    substitutions of one §marked§ template, or the single request as-is."""
-    parts = [p.strip("\r\n") for p in _GROUP_SPLIT.split(text or "") if p.strip()]
+    substitutions of one §marked§ template, or the single request as-is. The line break in front of a "---" line
+    belongs to that line; every other one at the end of a body is sent as typed."""
+    parts = _GROUP_SPLIT.split(text or "")
+    parts = [re.sub(r"\r?\n\Z", "", p) for p in parts[:-1]] + parts[-1:]
+    parts = [p.lstrip("\r\n") for p in parts if p.strip()]
     if not parts:
         raise ValueError("empty request")
     marked = [p for p in parts if tools.parse_positions(p)[1]]
@@ -406,6 +409,7 @@ def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
 @router.post("/api/race/run")
 async def api_race_run(reqdata: RaceRequest):
     host, port = tools.clean_host(reqdata.host, reqdata.port)
+    host = raw._unbracket(host)
     if not host:
         raise HTTPException(400, "host gerekli")
     _require_scope(host)

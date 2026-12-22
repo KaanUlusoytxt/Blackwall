@@ -62,7 +62,8 @@ def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, in
         scheme, (host, port) = "https", tools.clean_host(tools.host_header(headers))
     if not host:
         raise ValueError("no target: fill in the target or a Host header")
-    return scheme, host, port or (443 if scheme == "https" else 80)
+    # an IPv6 literal without its brackets, as scope entries and sockets take it
+    return scheme, raw._unbracket(host), port or (443 if scheme == "https" else 80)
 
 
 def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
@@ -105,8 +106,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     duration_ms = (time.time() - started) * 1000.0
     version, status, reason, resp_headers, resp_body = rawrequest.parse_response(data)
     head, _, body = wire.partition(b"\r\n\r\n")
-    sent_headers = [(k.strip(tools.HTTP_WS), v.strip(tools.HTTP_WS)) for k, c, v in
-                    (h.partition(":") for h in head.decode("latin-1").split("\r\n")[1:]) if c]
+    sent_headers = [(db.header_text(k).strip(tools.HTTP_WS), db.header_text(v).strip(tools.HTTP_WS)) for k, c, v in
+                    (h.partition(b":") for h in head.split(b"\r\n")[1:]) if c]
     default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
     origin = f"{scheme}://{raw.url_host(host)}" + ("" if default else f":{port}")
     conn = db.connect()
@@ -220,7 +221,7 @@ def _hop_flow(resp: httpx.Response) -> dict:
         source="repeater", method=req.method, scheme=u.scheme, host=u.host,
         port=u.port or (443 if u.scheme == "https" else 80), path=httpsend.raw_target(str(u)).decode("ascii"),
         url=str(u), http_version=resp.http_version,
-        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
         resp_headers=list(resp.headers.multi_items()), resp_body=resp.content,
         duration_ms=resp.elapsed.total_seconds() * 1000.0)
@@ -272,7 +273,7 @@ def _repeater_send(reqdata: RepeaterRequest):
             if resp.extensions.get("bw_stream_note"):
                 notes.append(resp.extensions["bw_stream_note"])
             # Record what was really sent (global headers, session rules, plugins).
-            headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
+            headers = [(db.header_text(k), db.header_text(v)) for k, v in sent_req.headers.raw]
             body = sent_req.content or None
             sent_url = str(sent_req.url)
             parsed = sent_req.url

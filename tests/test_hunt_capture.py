@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import zlib
+from unittest import mock
 
 import pytest
 from mitmproxy.http import Headers
@@ -127,7 +128,9 @@ def one_flow(conn, **kw):
 
 # -- 12, 48, 49, 50: bytes that are not UTF-8 ------------------------------------------------------------------
 @pytest.mark.parametrize("value", [
-    RAW, b"caf\xc3\xa9", b"\xc3\xa0", "şehir".encode(), "şé".encode() + b"\xff", b"\xff\xfe\x80", b"plain"])
+    RAW, b"caf\xc3\xa9", b"\xc3\xa0", "şehir".encode(), "şé".encode() + b"\xff", b"\xff\xfe\x80", b"plain",
+    "GÃ¼".encode(), "\uefe9".encode(), "\uefe9".encode().decode("latin-1").encode(), "Ü»".encode(), b"\xdc\xbb",
+    b"\xed\xa0\x80", bytes(range(0x80, 0x100))])
 def test_header_bytes_survive_store_and_resend(bw, conn, value):
     f = flow_with([(b"X-A", value)], [(b"X-B", value)])
     bw._store(f)
@@ -140,7 +143,6 @@ def test_header_bytes_survive_store_and_resend(bw, conn, value):
 
 @pytest.mark.parametrize("a,b", [("ş".encode(), "é".encode()), ("ş".encode(), b"\xe9"), ("é".encode(), b"\xe9")])
 def test_headers_of_one_message_survive_together(bw, conn, a, b):
-    """The senders choose one encoding for the whole head."""
     bw._store(flow_with([(b"X-A", a), (b"X-B", b)]))
     f = db.get_flow(conn, conn.execute("SELECT MAX(id) FROM flows").fetchone()[0])
     head = "".join(f"{k}: {v}\n" for k, v in f["req_headers"])
@@ -158,6 +160,20 @@ def test_readable_utf8_headers_stay_readable():
     assert db.wire_text("şehir") == "şehir" and db.wire_text("plain") == "plain"
 
 
+def test_one_character_per_byte_is_stored_readable(conn):
+    """Several tools read a sent header one character per byte."""
+    fid = one_flow(conn, req_headers=[("Cookie", "ad=Gürkan".encode().decode("latin-1"))])
+    assert db.get_flow(conn, fid)["req_headers"] == [["Cookie", "ad=Gürkan"]]
+
+
+def test_raw_path_and_utf8_cookie_are_resent_unchanged(bw, conn):
+    bw._store(flow_with([(b"Cookie", "city=Köln".encode())], path="/ğ".encode()))
+    f = db.get_flow(conn, conn.execute("SELECT MAX(id) FROM flows").fetchone()[0])
+    head = "".join(f"{k}: {v}\n" for k, v in f["req_headers"])
+    wire = rawrequest.build_wire(f"GET {f['path']} HTTP/1.1\n{head}X-New: ğ\n\n")
+    assert wire.startswith("GET /ğ ".encode()) and "\r\nCookie: city=Köln\r\n".encode() in wire
+
+
 def test_raw_bytes_in_the_path_are_stored_percent_encoded(bw, conn):
     bw._store(flow_with(path=b"/q\xe9?x=\xff"))
     r = conn.execute("SELECT path, url FROM flows").fetchone()
@@ -172,7 +188,7 @@ def test_every_writer_accepts_lone_surrogates(conn):
     fid = db.insert_flow(conn, **row)
     assert db.insert_flows(conn, [row]) == 1
     f = db.get_flow(conn, fid)
-    assert f["req_headers"] == [["X", "café"]] and f["reason"] == "café" and f["path"] == "/caf%E9"
+    assert db.wire_bytes(f["req_headers"][0][1]) == b"caf\xe9" == db.wire_bytes(f["reason"]) and f["path"] == "/caf%E9"
     assert f["resp_headers"] == [["Y", "half \ufffd"]]
     db.ws_flow_start(conn, flow_id="ws-bad", created_at=1.0, host="h.test", port=80, path="/" + bad, url="u" + bad)
     db.intercept_add(conn, phase="request", flow_key="k", method="GET", url="u" + bad, host="h", status_code=None,
@@ -189,7 +205,7 @@ def test_live_raw_header_is_stored_scanned_and_exported(proxy, api, origin, conn
     r = row_of(conn, "/lat")
     assert r is not None
     f = api.get(f"/api/flows/{r['id']}")
-    assert f.status_code == 200 and dict(f.json()["resp_headers"])["Content-Disposition"] == RAW.decode("latin-1")
+    assert f.status_code == 200 and db.wire_bytes(dict(f.json()["resp_headers"])["Content-Disposition"]) == RAW
     passive.scan_new(conn)
     assert api.get("/api/export/history?fmt=har").status_code == 200
     assert b"X-Req: \xe9\r\n" in origin.seen[-1]
@@ -248,6 +264,111 @@ def test_text_typed_into_an_ascii_head_is_sent_as_utf8(bw, conn):
     f = flow_with([(b"X-T", b"a")])
     hold_edit(bw, conn, f, lambda s: s.replace("X-T: a", "X-T: é"))
     assert dict(f.request.headers.fields)[b"X-T"] == "é".encode()
+
+
+@pytest.mark.parametrize("phase", ["request", "response"])
+@pytest.mark.parametrize("raw", ["ad=Gürkan".encode(), b"ad=G\xfcrkan"])
+@pytest.mark.parametrize("typed", ["ad=Çelik", "Zürich ş", "ü"])
+def test_text_typed_next_to_other_bytes_is_utf8(bw, conn, raw, typed, phase):
+    """What the head held before does not decide how typed text is sent; what is not typed stays."""
+    def msg(f):
+        return f.request if phase == "request" else f.response
+
+    def make():
+        h = [(b"X-A", raw), (b"X-B", raw), (b"X-T", b"a")]
+        return flow_with(h, h, path=b"/p")
+    f = make()
+    hold_edit(bw, conn, f, lambda s: s.replace("X-B: " + db.header_text(raw), "X-B: " + typed), phase)
+    got = dict(msg(f).headers.fields)
+    assert (got[b"X-A"], got[b"X-B"], got[b"X-T"]) == (raw, typed.encode(), b"a")
+    f = make()
+    hold_edit(bw, conn, f, lambda s: s.replace("\nX-T", typed + "\nX-T").replace(" /p ", f" /p{typed.split()[0]} "), phase)
+    got = dict(msg(f).headers.fields)
+    assert (got[b"X-A"], got[b"X-B"]) == (raw, raw + typed.encode())
+    if phase == "request":
+        assert f.request.data.path == b"/p" + typed.split()[0].encode()
+
+
+# -- a space typed into the request line -----------------------------------------------------------------------------
+@pytest.mark.parametrize("line,want", [
+    ("GET /item?id=1' OR 1=1--&z=9 HTTP/1.1", ("GET", "/item?id=1'%20OR%201=1--&z=9", "HTTP/1.1")),
+    ("GET  /a   HTTP/2.0 ", ("GET", "/a", "HTTP/2.0")),
+    ("GET /a b", ("GET", "/a%20b", None)),
+    ("GET /a", ("GET", "/a", None)),
+])
+def test_request_line_keeps_the_whole_target(line, want):
+    assert intercept.parse_request_line(line) == want
+
+
+def test_a_request_line_without_a_target_is_refused():
+    for line in ("GET", "GET ", ""):
+        with pytest.raises(ValueError):
+            intercept.parse_request_line(line)
+
+
+def test_space_typed_in_intercept_and_in_match_and_replace(bw, conn):
+    f = flow_with(path=b"/find?q=1&p=3")
+    hold_edit(bw, conn, f, lambda s: s.replace("q=1", "q=1 AND 2=2"))
+    assert f.request.path == "/find?q=1%20AND%202=2&p=3" and f.request.http_version == "HTTP/1.1"
+    f = flow_with(path=b"/find?q=1&p=3")
+    addon.BlackwallAddon._match_replace(f, "req", {"match_replace": [
+        {"enabled": True, "type": "req_first_line", "match": "q=1", "replace": "q=1 AND 2=2", "regex": False, "comment": ""}]})
+    assert f.request.path == "/find?q=1%20AND%202=2&p=3" and f.request.http_version == "HTTP/1.1"
+
+
+# -- an event stream across New project --------------------------------------------------------------------------------
+@pytest.mark.parametrize("switch", [True, False])
+@pytest.mark.parametrize("end", ["error", "response"])
+def test_event_stream_of_a_closed_project_is_not_stored_in_the_new_one(bw, conn, monkeypatch, switch, end):
+    monkeypatch.setattr(addon.ctx, "log", mock.MagicMock(), raising=False)
+    f = flow_with(resp_headers=[(b"Content-Type", b"text/event-stream")])
+    bw.responseheaders(f)
+    f.response.stream(b"data: secret of A\n\n")
+    if switch:
+        project.new_project(True)
+    if end == "error":
+        f.error = tflow.terr("Client disconnected")
+        bw.error(f)
+    else:
+        asyncio.run(bw.response(f))
+    rows = [bytes(r[0]) for r in conn.execute("SELECT resp_body FROM flows")]
+    assert rows == ([] if switch else [b"data: secret of A\n\n"])
+
+
+# -- database ------------------------------------------------------------------------------------------------------------
+def test_two_processes_may_migrate_an_old_database_at_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
+    db.init_db()
+    other = db.connect()
+    other.execute("ALTER TABLE cookie_jar DROP COLUMN secure")
+    other.execute("BEGIN IMMEDIATE")            # the other process is migrating
+    failed: list = []
+
+    def start():
+        try:
+            db.init_db()
+        except Exception as exc:  # noqa: BLE001
+            failed.append(exc)
+    t = threading.Thread(target=start)
+    t.start()
+    time.sleep(0.5)
+    other.execute("ALTER TABLE cookie_jar ADD COLUMN secure INTEGER NOT NULL DEFAULT 0")
+    other.execute("COMMIT")
+    t.join(20)
+    other.close()
+    assert not t.is_alive() and failed == []
+
+
+def test_body_search_looks_behind_a_nul(conn):
+    from blackwall import agentpolicy
+    project.new_project(True)
+    fid = one_flow(conn, req_body=b"alpha1\x00\x01beta2&password=hunter2", resp_body=b"gamma3\x00delta4")
+    for mask in (None, agentpolicy.search_text):
+        for word in ("alpha1", "beta2", "gamma3", "delta4"):
+            assert [r["id"] for r in db.list_flows(conn, body_q=word, mask_body=mask)] == [fid], word
+        assert db.list_flows(conn, body_q="epsilon", mask_body=mask) == []
+    assert db.list_flows(conn, body_q="hunter2") and not db.list_flows(conn, body_q="hunter2",
+                                                                       mask_body=agentpolicy.search_text)
 
 
 # -- 63: line endings in an edited Intercept message --------------------------------------------------------------

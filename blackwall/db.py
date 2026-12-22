@@ -11,6 +11,7 @@ import logging
 import re
 import sqlite3
 import time
+import uuid
 import zlib
 from itertools import islice
 from typing import Iterator, Optional
@@ -162,7 +163,9 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
-        # Additive migrations for databases created by older versions.
+        # Additive migrations for databases created by older versions. The proxy and the web app may both start on such
+        # a database: the second one waits here, and then sees the columns.
+        conn.execute("BEGIN IMMEDIATE")
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(flows)")}
         if "highlight" not in cols:
             conn.execute("ALTER TABLE flows ADD COLUMN highlight TEXT")
@@ -183,6 +186,7 @@ def init_db() -> None:
         if "foreign_host" not in cols:
             # names outside the scope an agent addressed with allow_foreign_host (hostguard.flow_marker), one per line
             conn.execute("ALTER TABLE flows ADD COLUMN foreign_host TEXT")
+        conn.execute("COMMIT")              # (an error: closing the connection rolls back)
     finally:
         conn.close()
 
@@ -202,37 +206,38 @@ flow_owner: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("blac
 
 
 # -- message bytes as text ----------------------------------------------------------------
-# mitmproxy hands header bytes over as UTF-8 text in which every byte that is not UTF-8 is a lone surrogate. SQLite
-# (and every UTF-8 encoder after it) refuses such a string, so it must be turned into plain text before it is stored.
-def wire_texts(parts: list[str]) -> list[str]:
-    """Header texts of ONE message as mitmproxy gives them -> storable texts that go out as the same bytes again.
-
-    The senders (``httpsend``, ``rawrequest.build_wire``) encode a head as latin-1, and as UTF-8 only when it has a
-    character latin-1 does not have. So a head that is UTF-8 with such a character (``ş``, an emoji) is kept
-    readable; every other one is written one character per byte (latin-1), as the tools store what they send."""
-    text = "".join(parts)
-    if text.isascii():
-        return parts
-    raw = text.encode("utf-8", "surrogateescape")
-    try:
-        raw.decode("utf-8").encode("latin-1")
-    except UnicodeDecodeError:
-        pass
-    except UnicodeEncodeError:
-        return parts
-    return [p.encode("utf-8", "surrogateescape").decode("latin-1") for p in parts]
+# One rule for header bytes, for the proxy, History, Intercept, the cookie jar and every sender:
+#   bytes -> text (``header_text``): UTF-8. A byte that is not UTF-8 is one private character, U+EF80 .. U+EFFF
+#     (0xEF00 + the byte), so it is told apart from a letter somebody typed.
+#   text -> bytes (``wire_bytes``): such a character is its byte again, everything else is UTF-8. UTF-8 bytes that
+#     were written one character per byte (``GÃ¼rkan``: how several tools read a header) are those bytes.
+# So what nobody touched goes out as it came, and typed text goes out as UTF-8 whatever stands next to it.
+_ESCAPED_TO_SHOWN = {0xDC00 + b: 0xEF00 + b for b in range(0x80, 0x100)}
+_SHOWN_TO_ESCAPED = {v: k for k, v in _ESCAPED_TO_SHOWN.items()}
+_CHAR_PER_BYTE = re.compile("[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
 
 
-def wire_text(s: str) -> str:
-    return wire_texts([s])[0]
+def header_text(raw: bytes) -> str:
+    """Header bytes as text that can be shown, edited and stored; ``wire_bytes`` gives the same bytes back."""
+    text = raw.decode("utf-8", "surrogateescape").translate(_ESCAPED_TO_SHOWN)
+    if text.isascii() or wire_bytes(text) == raw:
+        return text
+    # text that itself looks like one character per byte, or uses the private characters: every byte on its own
+    return raw.decode("ascii", "surrogateescape").translate(_ESCAPED_TO_SHOWN)
 
 
 def wire_bytes(s: str) -> bytes:
-    """A stored header text -> its bytes: latin-1, else UTF-8 (the rule of the senders)."""
-    try:
-        return s.encode("latin-1")
-    except UnicodeEncodeError:
-        return s.encode("utf-8", "surrogateescape")
+    """The bytes of a header text (the rule above). The lone surrogates of mitmproxy's texts are bytes as well."""
+    if not s.isascii():
+        s = _CHAR_PER_BYTE.sub(lambda m: m.group().encode("latin-1").decode("ascii", "surrogateescape"), s)
+        s = s.translate(_SHOWN_TO_ESCAPED)
+    return s.encode("utf-8", "surrogateescape")
+
+
+def wire_text(s: str) -> str:
+    """A header text as mitmproxy gives it (UTF-8, a byte that is not UTF-8 is a lone surrogate) as ``header_text``.
+    SQLite, and every UTF-8 encoder after it, refuses lone surrogates."""
+    return header_text(s.encode("utf-8", "surrogateescape"))
 
 
 _ESCAPED_BYTES = re.compile("[\udc80-\udcff]+")
@@ -249,6 +254,16 @@ def _storable(s):
         return _SURROGATES.sub("\ufffd", s)
 
 
+def _storable_header(s):
+    """A header name or value in its one stored form (``header_text``), whichever form the writer read it in."""
+    if not isinstance(s, str) or s.isascii():
+        return s
+    try:
+        return header_text(wire_bytes(s))
+    except UnicodeEncodeError:
+        return _SURROGATES.sub("\ufffd", s)
+
+
 def _storable_url(s):
     """The same for a path or URL: a byte that is not UTF-8 is percent-encoded, as the tools send it."""
     if not isinstance(s, str):
@@ -258,7 +273,7 @@ def _storable_url(s):
 
 
 def _dumps(headers) -> str:
-    return json.dumps([[_storable(k), _storable(v)] for k, v in headers], ensure_ascii=False)
+    return json.dumps([[_storable_header(k), _storable_header(v)] for k, v in headers], ensure_ascii=False)
 
 
 _FLOW_INSERT = (
@@ -439,7 +454,8 @@ def iter_flows(
         conn.create_function("bw_mask_headers", 1, mask_headers, deterministic=True)
         req_hdr_col, resp_hdr_col = "bw_mask_headers(req_headers)", "bw_mask_headers(resp_headers)"
     if mask_body is not None:
-        conn.create_function("bw_mask_body", 1, mask_body, deterministic=True)
+        # LIKE ends at a NUL; the stored bytes behind it are not searched directly here (they are not masked)
+        conn.create_function("bw_mask_body", 1, lambda b: (mask_body(b) or "").replace("\0", " "), deterministic=True)
         body_col = "bw_mask_body(req_body)"
     if mask_url is not None:
         conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
@@ -450,9 +466,12 @@ def iter_flows(
         args += [like, like, like, like]
     if body_q:
         like = f"%{body_q}%"
+        # LIKE ends at the first NUL of a binary body; instr looks at all of its bytes (upper / lower case as typed)
         where.append(f"({body_col} LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
-                     f" OR {req_hdr_col} LIKE ? OR {resp_hdr_col} LIKE ?)")
-        args += [like] * 4
+                     f" OR {req_hdr_col} LIKE ? OR {resp_hdr_col} LIKE ?"
+                     " OR instr(COALESCE(resp_plain, resp_body), CAST(? AS BLOB)) > 0"
+                     + (" OR instr(req_body, CAST(? AS BLOB)) > 0" if mask_body is None else "") + ")")
+        args += [like] * 4 + [body_q] * (2 if mask_body is None else 1)
     if methods:
         where.append(f"UPPER(method) IN ({','.join('?' * len(methods))})")
         args += [m.upper() for m in methods]
@@ -1035,6 +1054,14 @@ def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, 
 # ---------------------------------------------------------------------------
 # UI state (Repeater tabs, ...)
 # ---------------------------------------------------------------------------
+def project_id(conn: sqlite3.Connection) -> str:
+    """The id of the project that is open now, made on first use. It is project data: New project clears it, a saved
+    file keeps it, so it tells whether another project was opened in between."""
+    conn.execute("INSERT OR IGNORE INTO ui_state (key, value, updated_at) VALUES ('project_id', ?, ?)",
+                 (json.dumps(uuid.uuid4().hex), time.time()))
+    return get_ui_state(conn, "project_id")
+
+
 def get_ui_state(conn: sqlite3.Connection, key: str):
     row = conn.execute("SELECT value FROM ui_state WHERE key = ?", (key,)).fetchone()
     return json.loads(row[0]) if row else None
