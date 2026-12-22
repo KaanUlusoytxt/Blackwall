@@ -93,15 +93,20 @@ function clearDetail(msg) {
   renderInspector(null);
 }
 
+// An answer that arrives after another flow was selected (or History / the project changed) is dropped:
+// the screen and `current` always belong to `selectedId`.
 async function selectFlow(id) {
   selectedId = id;
   const res = await fetch("/api/flows/" + id).catch(() => null);
+  if (selectedId !== id) return;
   if (!res || !res.ok) {
     clearDetail(t("js.flowGone", { id }));
     for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
     return;
   }
-  current = await res.json();
+  const flow = await res.json();
+  if (selectedId !== id) return;
+  current = flow;
   renderDetail(current);
   for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
   // mark the selected row
@@ -150,7 +155,7 @@ function jarGlobalSet(tools) {
 fetch("/api/session").then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) jarGlobalSet(d.cookie_jar.tools); }).catch(() => {});
 
 // ---- Repeater (tabbed) -------------------------------------------------
-const rep = { tabs: [], activeId: null, seq: 0 };
+const rep = { tabs: [], activeId: null, seq: 0, switching: false };
 
 // Tabs are kept in the DB, and so in .bwproj project files (like Burp);
 // saved shortly after any change.
@@ -167,6 +172,7 @@ function repPersistCopy(tab) {
   return c;
 }
 const repPersist = debounce(async () => {
+  if (rep.switching) return;      // these tabs belong to the project being closed
   repSaveActive();
   let msg = "";
   try {
@@ -377,6 +383,7 @@ async function sendRepeater() {
   // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
   repSaveActive();
   const tabId = rep.activeId;
+  const from = repActive();
   let resp = null, sent = null;
   try {
     const payload = {
@@ -412,7 +419,7 @@ async function sendRepeater() {
     resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
   } finally {
     const tab = rep.tabs.find((x) => x.id === tabId);
-    if (tab && resp != null) {
+    if (tab && tab === from && resp != null) {
       tab.resp = resp;
       if (sent != null) tab.sent = sent;
       if (rep.activeId === tabId) {
@@ -2341,7 +2348,7 @@ async function ssJson(url, method, body) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
-  return { ok: res.ok, data };
+  return { ok: res.ok, status: res.status, data };
 }
 function ssMsg(id, ok, data, okText) {
   $(id).textContent = ok ? (okText || t("ic.rulesSaved")) : "⚠ " + (data.detail || t("js.errorWord"));
@@ -2363,10 +2370,11 @@ function mrRow(r) {
 }
 async function mrLoad() {
   const { ok, data } = await ssJson("/api/match-replace");
-  if (!ok) return;
+  if (!ok) return false;
   const box = $("#mr-rows");
   box.innerHTML = "";
   for (const r of data.rules) box.appendChild(mrRow(r));
+  return true;
 }
 $("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
 $("#mr-save").onclick = async () => {
@@ -2388,7 +2396,7 @@ let ssSettings = null;
 let ssMacros = [];
 async function ssLoadSettings() {
   const { ok, data } = await ssJson("/api/session");
-  if (!ok) return;
+  if (!ok) return false;
   ssSettings = data;
   const j = data.cookie_jar;
   $("#jar-enabled").checked = j.enabled;
@@ -2398,6 +2406,7 @@ async function ssLoadSettings() {
   $("#jar-race").checked = j.tools.includes("race");
   jarGlobalSet(j.tools);
   srRender();
+  return true;
 }
 $("#jar-save").onclick = async () => {
   const tools = [];
@@ -2510,6 +2519,7 @@ async function macroLoad(selectId) {
   sel.appendChild(el("option", { value: "", text: ssMacros.length ? t("ss.pickMacro") : t("ss.noMacros") }));
   for (const m of ssMacros) sel.appendChild(el("option", { value: String(m.id), text: `#${m.id} ${m.name}` }));
   if (selectId != null) { sel.value = String(selectId); macroShow(ssMacros.find((m) => m.id === selectId) || null); }
+  else if (macroCur && macroCur.id) sel.value = String(macroCur.id);      // still open in the editor
   srMacroOptionsUpdate();
 }
 $("#macro-select").onchange = () => {
@@ -2633,8 +2643,16 @@ $("#sr-save").onclick = async () => {
   if (ok) { ssSettings = data; srRender(); }
 };
 
-function ssLoadAll() { mrLoad(); ssLoadSettings(); jarLoad(); macroLoad(macroCur && macroCur.id); }
-document.querySelector('.tab[data-pane="session"]').addEventListener("click", ssLoadAll);
+// The editors are filled once (and again for another project): filling them on every click of the tab threw
+// away unsaved edits. Later clicks refresh only the cookie list and the macro choices.
+let ssLoaded = false;
+async function ssLoadAll() {
+  const [rules, settings] = await Promise.all([mrLoad(), ssLoadSettings(), jarLoad(), macroLoad()]);
+  ssLoaded = rules && settings;
+}
+document.querySelector('.tab[data-pane="session"]').addEventListener("click", () => {
+  if (ssLoaded) { jarLoad(); macroLoad(); } else ssLoadAll();
+});
 
 
 // ---- Comparer ----------------------------------------------------------
@@ -3133,6 +3151,7 @@ function issShow(it) {
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
+    if (selectedId !== it.flow_id) return;      // the user picked another request meanwhile
     if (!current || Number(current.id) !== Number(it.flow_id)) { alert(t("js.flowGone", { id: it.flow_id })); return; }
     repNewTab(repInitFromFlow(current));
     const tab = document.querySelector('.tab[data-pane="repeater"]');
@@ -3397,6 +3416,44 @@ document.querySelector('.tab[data-pane="tools"]').addEventListener("click", dmLo
 // ---- Project: files, export/import, report, network ----------------------
 function fmtSize(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB"; }
 
+// Another project is live: flow, issue and macro ids start again, so an id kept from the old project names
+// something else now (a scan started from the old request went to the new project's host).
+async function projectChanged() {
+  selectedId = null;
+  clearDetail("");
+  bwLastFlowId = null;
+  iss.sel = null; iss.urgent = null; h1.id = null;
+  $("#is-detail").hidden = true;
+  poc.flow = null;
+  $("#csrf-state").textContent = "";
+  $("#az-lowflow").value = "";
+  Object.assign(tg, { host: null, nodes: [], sel: null });
+  tg.collapsed.clear();
+  $("#tg-host").value = "";
+  $("#tg-node-head").textContent = t("tg.pickNode");
+  for (const id of ["#tg-nodes", "#tg-flows", "#fd-items", "#ds-hits", "#az-rows"]) $(id).innerHTML = "";
+  Object.assign(ws, { flowId: null, state: null, lastId: 0, gen: ws.gen + 1, url: null });
+  $("#ws-messages").innerHTML = "";
+  $("#ws-send").disabled = true;
+  $("#ws-msg-head").textContent = t("ws.headEmpty");
+  macroShow(null);
+  ssLoadAll();
+  icRefresh().then(icRenderRules);
+  loadFlows(); issLoad(); loadScope(); rpHosts();
+  await repLoadTabs();
+}
+
+async function projectSwitch(url, body) {
+  rep.switching = true;      // a save of the old tabs still waiting would land in the new project
+  const r = await ssJson(url, "POST", body).catch(() => ({ ok: false, data: {} }));
+  // 4xx: refused, nothing changed. After a 5xx the data may be the new project's already.
+  const changed = r.ok || r.status >= 500;
+  if (changed) await projectChanged();
+  rep.switching = false;
+  if (!changed) repPersist();
+  return r;
+}
+
 async function pjLoad() {
   const { ok, data } = await ssJson("/api/project");
   if (!ok) return;
@@ -3407,10 +3464,9 @@ async function pjLoad() {
     const actions = el("td", {},
       el("button", { class: "mini", text: t("pj.open"), onclick: async () => {
         if (!confirm(t("pj.openConfirm", { name: p.name }))) return;
-        const r = await ssJson("/api/project/open", "POST", { name: p.name });
-        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || "");
-        $("#pj-name").value = p.name;
-        loadFlows(); issLoad(); loadScope(); repLoadTabs();
+        const r = await projectSwitch("/api/project/open", { name: p.name });
+        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || t("js.errorWord"));
+        if (r.ok) $("#pj-name").value = p.name;
       } }),
       el("a", { class: "btn-link", href: `/api/project/${encodeURIComponent(p.name)}/download`, text: t("pj.download") }),
       el("button", { class: "mini danger", text: t("ss.delete"), onclick: async () => {
@@ -3432,9 +3488,8 @@ $("#pj-save").onclick = async () => {
 $("#pj-new").onclick = async () => {
   const keep = $("#pj-keep").checked;
   if (!confirm(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
-  await ssJson("/api/project/new", "POST", { keep_config: keep });
-  $("#pj-state").textContent = t("pj.cleared");
-  loadFlows(); issLoad(); loadScope(); repLoadTabs();
+  const r = await projectSwitch("/api/project/new", { keep_config: keep });
+  $("#pj-state").textContent = r.ok ? t("pj.cleared") : "⚠ " + (r.data.detail || t("js.errorWord"));
 };
 $("#pj-upload").onchange = async (e) => {
   const f = e.target.files[0];
