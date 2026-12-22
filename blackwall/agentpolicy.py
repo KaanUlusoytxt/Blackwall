@@ -42,6 +42,7 @@ a SQLite table in the current project database.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import hashlib
 import json
@@ -146,6 +147,7 @@ PASSWORD_FIELDS = frozenset({
     "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
 })
 _JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
+_JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200})"\s*:')
 _FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
 _MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
 
@@ -156,7 +158,30 @@ def is_password_field(name: str) -> bool:
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
 
 
+def _too_deep(text: str) -> tuple[str, list[str]]:
+    """JSON nested deeper than the parser goes: its password values cannot be found one by one, so a body with a
+    password key anywhere is masked whole. Without one there is nothing to mask."""
+    names = set()
+    for m in _JSON_KEY_RE.finditer(text):
+        try:
+            name = json.loads(f'"{m.group(1)}"')            # "pass\\u0077ord" is a password key too
+        except ValueError:
+            name = m.group(1)
+        if is_password_field(name):
+            names.add(name)
+    return (MASK, sorted(names)) if names else (text, [])
+
+
 def mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """Mask password field values in a request body shown to an agent (``_mask_passwords``). JSON nested too deeply
+    to parse never raises: see ``_too_deep``."""
+    try:
+        return _mask_passwords(text)
+    except RecursionError:
+        return _too_deep(text or "")
+
+
+def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
     """Mask password field values in a request body shown to an agent.
 
     Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
@@ -321,13 +346,25 @@ def search_text(value: Any) -> Optional[str]:
     return mask_passwords(str(value))[0]
 
 
+def _mask_body(body: dict) -> tuple[dict, list[str]]:
+    """A stored body (``db._decode_body`` shape) with its password values masked, and their field names. A body that
+    is not UTF-8 (a form with a file upload) is in ``base64``: masked too, its other bytes unchanged."""
+    if body.get("text") is None and body.get("base64"):
+        out, masked = mask_passwords(base64.b64decode(body["base64"]).decode("latin-1"))
+        if not masked:
+            return body, []
+        raw = (out or "").replace(MASK, MASK.encode().decode("latin-1")).encode("latin-1", "backslashreplace")
+        return {**body, "base64": base64.b64encode(raw).decode("ascii")}, masked
+    text, masked = mask_passwords(body.get("text"))
+    return ({**body, "text": text}, masked) if masked else (body, [])
+
+
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
     body, the URL query and the URL-valued headers (``URL_HEADERS``) masked, their field names in
     ``masked_fields``. The stored flow is not changed (a copy is returned)."""
     flow = mask_flow_url(flow)
-    body = flow.get("req_body") or {}
-    text, masked = mask_passwords(body.get("text"))
+    body, masked = _mask_body(flow.get("req_body") or {})
     req_headers, req_names = mask_header_urls(flow.get("req_headers"))
     resp_headers, resp_names = mask_header_urls(flow.get("resp_headers"))
     if not (masked or req_names or resp_names):
@@ -336,7 +373,7 @@ def mask_flow(flow: dict) -> dict:
             "masked_fields": sorted(set(masked) | set(req_names) | set(resp_names)
                                     | set(flow.get("masked_fields") or ()))}
     if masked:
-        flow["req_body"] = {**body, "text": text}
+        flow["req_body"] = body
     return flow
 
 
@@ -357,10 +394,8 @@ def mask_ws_message(msg: dict) -> dict:
     content = msg.get("content") or {}
     if msg.get("direction") != "c2s":
         return msg
-    text, masked = mask_passwords(content.get("text"))
-    if not masked:
-        return msg
-    return {**msg, "content": {**content, "text": text}, "masked_fields": masked}
+    content, masked = _mask_body(content)
+    return {**msg, "content": content, "masked_fields": masked} if masked else msg
 
 
 
