@@ -7,6 +7,20 @@ Short notes per release; the full text of each is on the
 - Active scanner, three gaps found by running it next to OWASP ZAP on the OWASP Benchmark (`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`): file content is recognised when the page HTML-encodes it (path traversal, XXE, XInclude); command injection also tries the whole value as the command, for programs started without a shell; SQL syntax errors of Java databases (HSQLDB, H2), SQLite, SQL Server and Firebird are recognised.
 - Fixed: closing a browser could end its reader thread with an `I/O operation on closed file` error when the machine was busy.
 - Tests: the suite runs in parallel (`pytest -n 8`, pytest-xdist in the `dev` extra): about 2 minutes instead of about 15. CI uses it and no longer repeats the whole run for a release tag.
+- Security: `run_authz` with `host` checked only that name against `BLACKWALL_ALLOWED_HOSTS`, but a proxied request can be stored under one host while its URL (from the Host header) names another; the replay, session included, then went to a host outside the allow-list (still inside the engine's scope). An agent's host-wide run now leaves such requests out and counts them in `other_host_not_tested`.
+- Proofs: a reflected `javascript:` URL is proven when it is the whole value of an `<iframe src>` or `<a href>` and the page's markup lets a browser run it (checked with Chromium and Firefox; a link that a click may not follow, such as one inside an element with `onclick`, is refused). Other places stay candidates, and the reason no longer claims "not XSS".
+- Proofs: the agent texts and the refusal messages show how to prove template injection with a plain original value (`1` / `1{% if 1 == 1 %}{% else %}2{% endif %}`). The rule itself is unchanged.
+- Proofs: a `state_change` marker refused for holding the sent value now says to leave that value out.
+- Fixed: `run_authz` silently ignored flow ids after the first 500. It now refuses a longer list and says so.
+- Fixed: an active scan of a host with a very long History did not say that older rows were left out. `/api/scan` now reports `window_truncated` and `rows_not_examined`, and the scan log says it.
+- Fixed: OAST payloads of a long active scan were not bounded by the limit on kept payload URLs. They are now, and they drop out before any payload made by hand or for a proof; a hit on a scan payload that dropped out is still attributed to its scan.
+- Fixed: invalid base64 in a Repeater body or a WebSocket message answered 500; it is a 400 with a reason now.
+- Fixed: `get_probe_job`, `get_target_job` and `cancel_target_job` check the job id before they contact the engine, like `get_authz_job`.
+- Internal: `proof.py`, `web/app.py` and `mcp_server.py` are split into the modules of `proof/`, `web/` and `mcp_tools/`; the old import paths keep working and behaviour is unchanged.
+- Tests: the ten benchmark proofs an outside reviewer judged are permanent regression tests with their expected verdicts, and the documented boolean example forms are proven end to end on a real SQL query and a real template.
+- Docs: `docs/ARCHITECTURE.md` describes the core and the supporting parts, the data flow, the module map, the trust boundaries, where to add things and the largest remaining modules. The README and CONTRIBUTING link to it.
+- Docs: the README, the benchmark reports and the PortSwigger lab page say that the XBOW and PortSwigger numbers measure the engine together with an AI model, and that the OWASP ZAP comparison involves none.
+- Docs: the XBOW held-out report has a note of 2026-12-22. Under the current static checks the three bad proofs of the run are refused, five of the seven good ones pass unchanged and two (XBEN-063, XBEN-104) are refused in the form the agent sent; no target or model was run again.
 
 ## v1.0.3 — 2026-12-22
 Fixes for known rough edges: a second start no longer breaks the running engine, and the agent browser and `run_authz` handle cases they got wrong.

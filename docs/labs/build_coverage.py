@@ -4,7 +4,7 @@
 
 The status of a lab is an assessment from Blackwall's code (what each lab needs vs.
 what the tool can do), not a record of solving it. The "solved" column is filled in
-by hand once a lab has been solved with Blackwall alone (SOLVED below).
+by hand once a lab has been solved by an AI model driving Blackwall, with no other testing tool (SOLVED below).
 """
 from __future__ import annotations
 
@@ -128,7 +128,7 @@ RULES = [
     ("mcp", None, OK, "Tools → MCP discovery, Repeater (event streams), Intruder (session ids), exploit server", []),
 ]
 
-# Labs solved end to end with Blackwall alone (title -> date). Filled in during Faz 17.
+# Labs solved end to end with an AI model driving Blackwall and no other testing tool (title -> date). Filled in during Faz 17.
 SOLVED: dict[str, str] = {
     "CSRF vulnerability with no defenses": "2026-12-04",
     "CSRF where token validation depends on request method": "2026-12-05",
@@ -258,7 +258,8 @@ def main() -> None:
          "`docs/labs/build_coverage.py` from `docs/labs/portswigger-labs.tsv` — edit those, not this file.",
          "",
          "The status is an assessment from the code, **not** a record of solving the lab. "
-         "The *Solved* column is filled in only after a lab is solved end to end with Blackwall alone.",
+         "The *Solved* column is filled in only after a lab is solved end to end with an AI model driving "
+         "Blackwall and no other testing tool.",
          "",
          f"**{len(labs)} labs** — "
          f"{ICON[OK]} ready: **{count[OK]}** · {ICON[WORK]} solvable with a workaround: **{count[WORK]}** · "
