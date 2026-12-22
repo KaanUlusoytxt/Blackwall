@@ -290,7 +290,8 @@ def test_p8_an_approval_does_not_cover_a_category_it_was_not_granted_for(lab, fl
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
     r = lab.api.post("/api/authz", json=body)
     assert r.status_code == 428 and r.json()["approval_id"] != aid
-    assert agentpolicy._approvals[aid]["status"] == "expired"
+    # the new DELETE is part of the call's identity (tests/test_hunt_policy.py, 27): the grant never matches it
+    assert agentpolicy._approvals[aid]["status"] == "approved" and lab.inn.hits == 0
 
 
 # ===== P9 ==============================================================================================
