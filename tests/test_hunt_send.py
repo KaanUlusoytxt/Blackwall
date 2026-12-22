@@ -38,6 +38,7 @@ def _attack(api, wire, text, payloads, wait=True, **kw):
 def cfg():
     """Default config and an empty jar, restored afterwards."""
     old = config.load()
+    db.init_db()            # a test without ``api`` may be the first one of its worker
     conn = db.connect()
     try:
         db.jar_delete(conn)
@@ -75,7 +76,7 @@ def test_redirect_keeps_the_cookies_on_the_same_origin(api, wire, cfg):
     f = _send(api, wire, "/a", [("Cookie", "session=S; x=1")], follow_redirects=True)
     assert f["status_code"] == 200
     assert [_cookie_of(r) for r in wire.requests] == ["session=S; x=1", "session=S; x=1; new=1",
-                                                      "x=1; new=1; session=T"]
+                                                      "x=1; new=1; session=T; s=1"]
 
 
 def test_redirect_drops_a_deleted_cookie(api, wire, cfg):
@@ -175,7 +176,8 @@ def test_async_path_keeps_cookies_and_the_redirect_limit(wire, cfg):
 
 # -- 58: a Location httpx cannot parse ------------------------------------------------------------------------
 BAD_LOCATIONS = ["javascript:alert(1)", "data:text/html,x", "mailto:x@y", "https:evil.example", "myapp:callback",
-                 "http://evil.example:80:80/", "http://xn--/", "ftp://127.0.0.1/x", "/" + "a" * 70_000]
+                 "http://evil.example:80:80/", "http://xn--/", "ftp://127.0.0.1/x", "/" + "a" * 70_000,
+                 "http://" + "a" * 70 + ".com/", "http://a..b/"]
 
 
 @pytest.mark.parametrize("follow", [False, True])
@@ -189,11 +191,43 @@ def test_unusable_location_keeps_the_response(api, wire, cfg, loc, follow):
     assert any("not a usable http(s) URL" in n for n in f["session_notes"]) is follow
 
 
+def _closed_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.mark.parametrize("why", ["OutOfScope", "ConnectError", "TooManyRedirects"])
+def test_repeater_keeps_the_3xx_when_the_next_hop_fails(api, wire, cfg, why):
+    loc = {"OutOfScope": f"http://localhost:{wire.port}/x", "ConnectError": f"http://127.0.0.1:{_closed_port()}/x",
+           "TooManyRedirects": "/go"}[why]
+    config.save(dict(cfg, scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    wire.responses[b"GET /go"] = _resp("302 Found", f"Location: {loc}", body=b"HELLO")
+    f = _send(api, wire, "/go", follow_redirects=True)
+    assert (f["status_code"], f["error"], f["resp_body"]["text"]) == (302, None, "HELLO")
+    assert any(f"redirect not completed: {why}" in n for n in f["session_notes"])
+    assert len(wire.requests) == (1 if why != "TooManyRedirects" else 1 + netguard.max_redirects())
+    assert len(f.get("redirect_flow_ids") or []) == len(wire.requests) - 1
+
+
+def test_a_macro_step_whose_redirect_fails_is_still_an_error(wire, cfg):
+    wire.responses[b"GET /go"] = _resp("302 Found", f"Location: http://127.0.0.1:{_closed_port()}/x")
+    res = session.run_macro(_macro(("127.0.0.1", wire.port, "GET /go HTTP/1.1\nHost: h\n\n", []), follow=True))
+    assert not res["ok"] and "ConnectError" in res["steps"][0]["error"]
+
+
 @pytest.mark.parametrize("follow", [False, True])
 def test_unusable_location_in_intruder(api, wire, cfg, follow):
     wire.responses[b"GET /go"] = _resp("302 Found", "Location: javascript:alert(1)", body=b"HELLO")
     st = _attack(api, wire, "GET /go?x=§x§ HTTP/1.1\nHost: h\n\n", ["1"], follow_redirects=follow)
     assert [(r["status"], r["error"], r["length"]) for r in st["results"]] == [(302, None, 5)]
+
+
+def test_exploit_server_delivery_goes_on_after_a_location_that_cannot_be_joined(api, wire, cfg):
+    wire.responses[b"POST"] = _resp("302 Found", "Location: http://127.0.0.1:x/")       # httpx.URL.join raises
+    r = api.post("/api/poc/exploit-server", json={"server": wire.origin, "html": "<p>x</p>", "action": "DELIVER_TO_VICTIM"})
+    assert r.status_code == 200 and r.json()["delivered"]
+    assert [q.split(b" ")[1] for q in wire.requests] == [b"/", b"/deliver-to-victim"]
 
 
 # -- 56 / 57: non-ASCII header values -----------------------------------------------------------------------
@@ -310,7 +344,7 @@ def test_macro_cookies_do_not_leak_to_another_host(api, wire, cfg):
     _send(api, wire, "/t")
     login, cb, again, tool = wire.requests
     assert _cookie_of(cb) == "n=1" and _cookie_of(tool) is None
-    assert _cookie_of(again) == "plain=SECRET2"             # its own host; the Secure one never over http
+    assert _cookie_of(again) == "sso=SECRET; plain=SECRET2"     # its own host; Secure is fine on this machine
 
 
 def test_macro_cookies_still_reach_the_same_host_and_domain(api, wire, cfg):
@@ -324,12 +358,27 @@ def test_macro_cookies_still_reach_the_same_host_and_domain(api, wire, cfg):
     assert h == [("Cookie", "d=1")]
 
 
-def test_secure_macro_cookie_is_not_readded_by_the_jar(api, wire, cfg):
-    """The jar has no Secure column, but the run that just stored the cookie knows."""
+@pytest.mark.parametrize("jar", [False, True])
+@pytest.mark.parametrize("host, sent", [("app.test", None), ("127.0.0.1", "s=1"), ("localhost", "s=1")])
+def test_secure_macro_cookie_over_http_only_on_this_machine(api, wire, cfg, monkeypatch, host, sent, jar):
+    real = socket.getaddrinfo
+    monkeypatch.setattr(socket, "getaddrinfo", lambda h, *a, **k: real(
+        "127.0.0.1" if h in ("app.test", b"app.test") else h, *a, **k))
     wire.responses[b"GET /login"] = _resp("200 OK", "Set-Cookie: s=1; Secure; Path=/")
-    _rule(cfg, _saved(_macro(("127.0.0.1", wire.port, "GET /login HTTP/1.1\nHost: h\n\n", []))))
-    _send(api, wire, "/t", use_jar=True)
-    assert _cookie_of(wire.requests[-1]) is None
+    _rule(cfg, _saved(_macro((host, wire.port, "GET /login HTTP/1.1\nHost: h\n\n", []),
+                             (host, wire.port, "GET /step2 HTTP/1.1\nHost: h\n\n", []))))
+    r = api.post("/api/repeater/send", json={"method": "GET", "url": f"http://{host}:{wire.port}/t", "use_jar": jar})
+    assert r.json()["error"] is None and len(wire.requests) == 3
+    assert [_cookie_of(q) for q in wire.requests[1:]] == [sent, sent]
+    assert ("Secure cookie not sent over plain http: s" in r.json()["session_notes"]) is (sent is None)
+
+
+def test_no_note_when_the_user_typed_the_secure_cookie():
+    res = [{"values": {}, "cookies": {}, "cookie_rows": [_row("s=1; Secure")]}]
+    notes: list[str] = []
+    _u, h, _b = session._prepare({"session": session.normalize_settings({})}, "repeater", "http://a.test/",
+                                 [("Cookie", "s=MINE")], None, res, notes, jar=False)
+    assert h == [("Cookie", "s=MINE")] and notes == []
 
 
 # -- 112: the retry is charged with its redirect hops -----------------------------------------------------------
@@ -417,6 +466,14 @@ def test_intruder_reaches_an_ipv6_target(api, cfg):
         assert [(x["status"], x["error"]) for x in st["results"]] == [(200, None)]
     finally:
         srv.close()
+
+
+def test_a_bare_ipv6_target_of_a_verbatim_request_gets_brackets(api, cfg, monkeypatch):
+    from blackwall.web import repeater_routes
+    config.save(dict(cfg, scope_enabled=False))
+    monkeypatch.setattr(repeater_routes.rawrequest, "send", lambda *a, **k: b"HTTP/1.1 200 OK\r\n\r\n")
+    r = api.post("/api/repeater/send", json={"raw": "GET /p HTTP/1.1\nHost: a\nHost: b\n\n", "target": "::1"})
+    assert r.json()["url"] == "https://[::1]/p"
 
 
 # -- 125: Intruder and requests Repeater sends as written -------------------------------------------------------

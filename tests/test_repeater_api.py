@@ -87,5 +87,6 @@ def test_redirect_out_of_scope_is_not_followed(api, wire, scan_scope):
                                      "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
     raw = _raw(wire.port, "GET /start HTTP/1.1")
     f = api.post("/api/repeater/send", json={"raw": raw, "target": wire.origin, "follow_redirects": True}).json()
-    assert f["error"].startswith("OutOfScope") and "localhost" in f["error"]
+    assert f["error"] is None and f["status_code"] == 302           # the answer that did arrive is shown
+    assert any("OutOfScope" in n and "localhost" in n for n in f["session_notes"])
     assert [q.split(b"\r\n", 1)[0] for q in wire.requests] == [b"GET /start HTTP/1.1"]

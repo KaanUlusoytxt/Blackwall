@@ -434,7 +434,7 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
     cookies.observe(resp)
     try:
         nxt = type(client)._build_redirect_request(client, req, resp)
-        usable = nxt.url.scheme in ("http", "https") and bool(nxt.url.host)
+        usable = nxt.url.scheme in ("http", "https") and bool(nxt.url.raw_host.decode("ascii").encode("idna"))
     except Exception:  # noqa: BLE001 - any error means httpx cannot go there
         usable = False
     if not usable:
@@ -452,6 +452,15 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
 def _too_many(client, history: list, nxt: httpx.Request) -> None:
     if len(history) > client.max_redirects:
         raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=nxt)
+
+
+def _received(req: httpx.Request, history: list[httpx.Response], exc: Exception) -> Optional[httpx.Response]:
+    """The last response of a chain whose next hop failed (refused, no connection, redirect limit), with a note.
+    Only for Repeater, which shows what arrived; for the other tools (job rows, macros) a broken chain is an error."""
+    if not history or req.extensions.get("bw_tool") != "repeater":
+        return None
+    history[-1].extensions["bw_redirect_note"] = f"redirect not completed: {type(exc).__name__}: {exc}"
+    return history[-1]
 
 
 def redirect_note(resp: httpx.Response) -> Optional[str]:
@@ -527,27 +536,32 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
 
     Redirects are followed here, one ``client.send`` per hop, so the client's request hooks (scope, budget) run for
     every hop. ``resp.history`` holds the earlier responses, each read and with its own ``request``.
-    ``req.extensions["bw_cookies"]``: cookie rows a later hop may need (``session.HopCookies``)."""
+    ``req.extensions["bw_cookies"]``: cookie rows a later hop may need (``session.HopCookies``).
+    A later hop that fails: see ``_received``."""
     from blackwall import ratelimit, session
     req.extensions["bw_rate_wait"] = ratelimit.wait_sync(req.url.host, req.extensions.get("bw_tool", "tool"))
     stateless(client)
     cookies = session.HopCookies(req) if follow_redirects else None
     history: list[httpx.Response] = []
+    first = req
     while True:
-        resp = client.send(req, follow_redirects=False, stream=True, **({"auth": _NoAuth()} if history else {}))
-        resp.history = list(history)
         try:
-            nxt = _next_hop(client, req, resp, cookies) if follow_redirects else None
-            if nxt is not None:
+            if history:
+                _too_many(client, history, req)
+            resp = client.send(req, follow_redirects=False, stream=True, **({"auth": _NoAuth()} if history else {}))
+            resp.history = list(history)
+            try:
+                nxt = _next_hop(client, req, resp, cookies) if follow_redirects else None
+                if nxt is None:
+                    return _read_sync(req, resp)
                 _set_body(resp, *_read_raw_sync(resp))
-        except BaseException:
-            resp.close()
-            raise
-        if nxt is None:
-            return _read_sync(req, resp)
-        resp.close()
+            finally:
+                resp.close()
+        except Exception as exc:
+            if (got := _received(first, history, exc)) is None:
+                raise
+            return got
         history.append(resp)
-        _too_many(client, history, nxt)
         req = nxt
 
 
