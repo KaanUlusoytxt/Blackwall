@@ -73,7 +73,7 @@ def lab():
 
 @pytest.fixture(scope="module")
 def results(proxy, lab):
-    """One scan of every lab page through the API (one browser for all of them)."""
+    """Every lab page scanned through the API: four jobs side by side (a browser each), results put together."""
     from fastapi.testclient import TestClient
     from blackwall.web.app import app
     before = dict(config.load())
@@ -81,16 +81,21 @@ def results(proxy, lab):
     try:
         with TestClient(app, base_url="http://127.0.0.1:8000") as c:
             c.headers["X-Blackwall-Token"] = "test-token"
-            r = c.post("/api/tools/domscan", json={"urls": [lab + p + (("?" + domlab.START_QUERY[p]) if p in domlab.START_QUERY else "")
-                                                       for p in domlab.PAGES], "timeout": 10})
-            assert r.status_code == 200, r.text
-            jid = r.json()["job_id"]
+            urls = [lab + p + (("?" + domlab.START_QUERY[p]) if p in domlab.START_QUERY else "") for p in domlab.PAGES]
+            jids = []
+            for i in range(4):
+                r = c.post("/api/tools/domscan", json={"urls": urls[i::4], "timeout": 10})
+                assert r.status_code == 200, r.text
+                jids.append(r.json()["job_id"])
             deadline = time.time() + 400
             while time.time() < deadline:
-                job = c.get(f"/api/tools/job/{jid}").json()
-                if job["state"] != "running":
+                jobs = [c.get(f"/api/tools/job/{j}").json() for j in jids]
+                if all(j["state"] != "running" for j in jobs):
                     break
                 time.sleep(0.5)
+            job = dict(jobs[0], state=next((j["state"] for j in jobs if j["state"] != "done"), "done"),
+                       error=[j["error"] for j in jobs if j.get("error")],
+                       **{k: [x for j in jobs for x in j[k]] for k in ("found", "log")})
             issues = c.get("/api/issues").json()["issues"]
     finally:
         config.save(before)

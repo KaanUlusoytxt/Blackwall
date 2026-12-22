@@ -2,6 +2,7 @@ name: tests
 
 on:
   push:
+    branches: ["**"]     # not tags: a release tag is put on a commit whose run on main is already green
   pull_request:
 
 jobs:
@@ -42,4 +43,5 @@ jobs:
         env:
           # The runner cannot create Chrome's sandbox (unprivileged user namespaces are restricted).
           BLACKWALL_CHROME_NO_SANDBOX: "1"
-        run: python -m pytest -q -rs tests
+        # Most of the suite is waiting (time-based proofs, slow targets), so more workers than cores pay off.
+        run: python -m pytest -q -rs -n 8 tests

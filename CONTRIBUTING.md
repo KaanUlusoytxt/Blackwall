@@ -14,7 +14,7 @@ python3 -m venv .venv
 ## Test
 
 ```bash
-.venv/bin/python -m pytest -q tests
+.venv/bin/python -m pytest -q -n 8 tests     # about 2 minutes; without -n 8 about 15
 ```
 
 Wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and check the exact bytes Blackwall sends. Where Chromium cannot create its sandbox (CI runners, containers), set

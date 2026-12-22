@@ -33,7 +33,7 @@ dependencies = [
 desktop = ["pywebview[qt]>=5,<7"]
 # `blackwall hunt`: the in-cage agent runner uses the Claude Agent SDK (bundles the Claude Code binary).
 hunt = ["claude-agent-sdk>=0.2.198,<0.3"]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.6"]
 
 [project.urls]
 Homepage = "https://github.com/KaanUlusoytxt/Blackwall"

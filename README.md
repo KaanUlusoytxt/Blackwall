@@ -518,7 +518,7 @@ What has been measured, and where the method is written down.
 
 ```bash
 .venv/bin/pip install -e ".[dev,hunt]"
-.venv/bin/python -m pytest -q tests
+.venv/bin/python -m pytest -q -n 8 tests
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how changes are accepted and [SECURITY.md](SECURITY.md) for reporting a vulnerability in Blackwall itself. Release notes are in [CHANGELOG.md](CHANGELOG.md).

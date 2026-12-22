@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- Tests: the suite runs in parallel (`pytest -n 8`, pytest-xdist in the `dev` extra): about 2 minutes instead of about 15. CI uses it and no longer repeats the whole run for a release tag.
 
 ## v1.0.3 — 2026-12-22
 Fixes for known rough edges: a second start no longer breaks the running engine, and the agent browser and `run_authz` handle cases they got wrong.

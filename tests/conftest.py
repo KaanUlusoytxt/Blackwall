@@ -203,6 +203,18 @@ def h2server(tmp_path):
     srv.close()
 
 
+# Files whose tests mostly wait (time-based proofs, slow targets) and share nothing: in a parallel run
+# (`pytest -n 8`, see pytest.ini) each of their tests may go to any worker. Every other file stays in one piece.
+_SPLIT_FILES = {"test_proof.py", "test_scanner_active.py", "test_retest.py", "test_agent_listener_fronting.py",
+                "test_proof_cookie.py", "test_agent_listener_connect.py"}
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.path.name not in _SPLIT_FILES:
+            item.add_marker(pytest.mark.xdist_group(item.path.name))
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _module_leaves_no_state():
     """A module's config changes (scope!) and minted agent tokens end with it, so any subset of the test files
