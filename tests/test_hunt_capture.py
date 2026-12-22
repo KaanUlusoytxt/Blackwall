@@ -138,6 +138,22 @@ def test_header_bytes_survive_store_and_resend(bw, conn, value):
     assert b"X-A: " + value + b"\r\n" in rawrequest.build_wire(f"GET / HTTP/1.1\nHost: h.test\nX-A: {text}\n\n")
 
 
+@pytest.mark.parametrize("a,b", [("ş".encode(), "é".encode()), ("ş".encode(), b"\xe9"), ("é".encode(), b"\xe9")])
+def test_headers_of_one_message_survive_together(bw, conn, a, b):
+    """The senders choose one encoding for the whole head."""
+    bw._store(flow_with([(b"X-A", a), (b"X-B", b)]))
+    f = db.get_flow(conn, conn.execute("SELECT MAX(id) FROM flows").fetchone()[0])
+    head = "".join(f"{k}: {v}\n" for k, v in f["req_headers"])
+    assert b"X-A: " + a + b"\r\nX-B: " + b + b"\r\n" in rawrequest.build_wire("GET / HTTP/1.1\n" + head + "\n")
+
+
+@pytest.mark.parametrize("raw", [b"\xe9", "é".encode(), "şé".encode()])
+def test_typed_text_does_not_change_another_header(bw, conn, raw):
+    f = flow_with([(b"X-Raw", raw), (b"X-T", b"a")])
+    hold_edit(bw, conn, f, lambda s: s.replace("X-T: a", "X-T: ş"))
+    assert dict(f.request.headers.fields)[b"X-Raw"] == raw and dict(f.request.headers.fields)[b"X-T"] == "ş".encode()
+
+
 def test_readable_utf8_headers_stay_readable():
     assert db.wire_text("şehir") == "şehir" and db.wire_text("plain") == "plain"
 

@@ -562,7 +562,13 @@ class BlackwallAddon:
 
     @staticmethod
     def _header_text(msg) -> list[tuple[str, str]]:
-        return [(db.wire_text(k), db.wire_text(v)) for k, v in msg.headers.items(multi=True)]
+        return BlackwallAddon._head_text(msg, "")[1]
+
+    @staticmethod
+    def _head_text(msg, path: str) -> tuple[str, list[tuple[str, str]]]:
+        """(path, headers) as storable text (db.wire_texts)."""
+        path, *flat = db.wire_texts([path, *(x for pair in msg.headers.items(multi=True) for x in pair)])
+        return path, list(zip(flat[::2], flat[1::2]))
 
     # -- WebSocket ----------------------------------------------------------
     def _ws_row(self, flow: http.HTTPFlow) -> None:
@@ -749,15 +755,15 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if msg is None:
             return
+        path, headers = self._head_text(msg, msg.path if phase == "request" else "")
         if phase == "request":
-            start = f"{msg.method} {db.wire_text(msg.path)} {msg.http_version}"
+            start = f"{msg.method} {path} {msg.http_version}"
         else:
             start = f"{msg.http_version} {msg.status_code} {msg.reason}"
         ok, body, decoded_ok = self._body_for_edit(flow, msg, f"intercept ({phase})")
         if not ok:
             return
         body = body or b""
-        headers = self._header_text(msg)
         _text, head, enc = intercept.render(start, headers, body)
         req = flow.request
         try:
@@ -836,9 +842,10 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if new_head is not None:
             start, headers = new_head
-            # The head was shown with wire_text, and wire_bytes undoes it. What is typed into a plain ASCII head is
-            # sent as UTF-8.
-            enc_text = db.wire_bytes if not head.isascii() else str.encode
+            # Undo _head_text: a head shown one character per byte goes back that way (a typed character latin-1
+            # does not have makes only its own value UTF-8); any other head, and text typed into it, is UTF-8.
+            per_byte = not head.isascii() and max(head) <= "\xff"
+            enc_text = db.wire_bytes if per_byte else str.encode
             if phase == "request":
                 method, path, version = intercept.parse_request_line(start)
                 msg.method = method

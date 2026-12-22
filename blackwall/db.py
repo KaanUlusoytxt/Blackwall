@@ -201,25 +201,31 @@ flow_owner: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("blac
 # -- message bytes as text ----------------------------------------------------------------
 # mitmproxy hands header bytes over as UTF-8 text in which every byte that is not UTF-8 is a lone surrogate. SQLite
 # (and every UTF-8 encoder after it) refuses such a string, so it must be turned into plain text before it is stored.
-def wire_text(s: str) -> str:
-    """Header text as mitmproxy gives it -> storable text that ``wire_bytes`` turns back into the same bytes.
+def wire_texts(parts: list[str]) -> list[str]:
+    """Header texts of ONE message as mitmproxy gives them -> storable texts that go out as the same bytes again.
 
-    One character per byte (latin-1), as the tools store what they send. UTF-8 text with a character latin-1 does
-    not have (``ş``, an emoji) stays readable: the sender can only encode it as UTF-8 again."""
-    if s.isascii():
-        return s
-    raw = s.encode("utf-8", "surrogateescape")
+    The senders (``httpsend``, ``rawrequest.build_wire``) encode a head as latin-1, and as UTF-8 only when it has a
+    character latin-1 does not have. So a head that is UTF-8 with such a character (``ş``, an emoji) is kept
+    readable; every other one is written one character per byte (latin-1), as the tools store what they send."""
+    text = "".join(parts)
+    if text.isascii():
+        return parts
+    raw = text.encode("utf-8", "surrogateescape")
     try:
         raw.decode("utf-8").encode("latin-1")
     except UnicodeDecodeError:
-        return raw.decode("latin-1")
+        pass
     except UnicodeEncodeError:
-        return s
-    return raw.decode("latin-1")
+        return parts
+    return [p.encode("utf-8", "surrogateescape").decode("latin-1") for p in parts]
+
+
+def wire_text(s: str) -> str:
+    return wire_texts([s])[0]
 
 
 def wire_bytes(s: str) -> bytes:
-    """Header text -> the bytes to send: latin-1, else UTF-8 (the rule of ``rawrequest.build_wire``)."""
+    """A stored header text -> its bytes: latin-1, else UTF-8 (the rule of the senders)."""
     try:
         return s.encode("latin-1")
     except UnicodeEncodeError:
