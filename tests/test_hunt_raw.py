@@ -15,7 +15,7 @@ import time
 
 import pytest
 
-from blackwall import raw, rawrequest, wsclient
+from blackwall import config, db, raw, rawrequest, wsclient
 from conftest import _self_signed
 
 GET = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -448,6 +448,75 @@ def test_build_wire_takes_exact_body_bytes():
     assert rawrequest.build_wire(text, True, body=b"\n\xff").endswith(b"Content-Length: 2\r\n\r\n\n\xff")
 
 
+def test_verbatim_cut_head_is_called_truncated(serve):
+    def answers(data):
+        return lambda c, _n: (read_head(c), c.sendall(data))
+    for data, cut in ((b"HTTP/1.1 200 OK\r\nX-Part: 1", True), (b"HTTP/1.1 200 OK\r\nX-Part: 1\r\n", True),
+                      (b"HTTP/1.1 200 OK\n\nbare line feeds", False), (b"SSH-2.0-x\r\n", False)):
+        notes: list = []
+        assert rawrequest.send("127.0.0.1", serve(answers(data)), False, GET, timeout=4, notes=notes) == data
+        assert ["truncated" in n for n in notes] == [True] * cut, (data, notes)
+
+
+def _race(port, payload, count):
+    return raw.race_last_byte(host="127.0.0.1", port=port, use_tls=False, payload=payload, count=count, timeout=4,
+                              read_idle=0.5, prefix_delay_ms=20)
+
+
+def test_race_reads_an_early_answer_when_the_prefix_cannot_be_sent(serve):
+    early = b"HTTP/1.1 413 Too Large\r\nContent-Length: 1\r\n\r\nx"
+
+    def handler(c, _n):
+        read_head(c)
+        c.sendall(early)
+        time.sleep(0.3)
+    body = b"a" * 30_000_000
+    r = _race(serve(handler), b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(body) + body, 2)
+    assert [(x["status"], resp(x)) for x in r["results"]] == [(413, early)] * 2
+    assert all(x["error"] for x in r["results"])            # the request was not sent whole
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_race_winner_is_found_when_the_connection_is_reset_after_the_answer(serve, complete):
+    def handler(c, n):
+        read_head(c)
+        body = b"winner!" if n == 2 else b"loser"
+        framing = b"Content-Length: %d\r\n" % len(body) if complete else b""
+        c.sendall(b"HTTP/1.1 200 OK\r\n" + framing + b"\r\n" + body)
+        time.sleep(0.2)
+        rst(c)
+    r = _race(serve(handler), GET, 5)
+    assert sorted(x["distinct"] for x in r["results"]) == [False] * 4 + [complete]
+    if complete:
+        assert all(x["error"] is None and "ConnectionResetError" in x["note"] for x in r["results"])
+    else:                                                    # it may have been cut: no verdict
+        assert all("ConnectionResetError" in x["error"] for x in r["results"])
+
+
+@pytest.mark.parametrize("body", ['{"a":1}\n{"b":2}\n', "x\n\n", "x"])
+def test_race_body_keeps_its_line_ends(api, wire, body):
+    text = "POST /nl HTTP/1.1\nHost: x\n\n" + body
+    for request, sent in ((text, [body]), (text + "\n---\n" + text, [body, body]), ("\n" + text + "\n---\n", [body])):
+        wire.requests.clear()
+        r = api.post("/api/race/run", json={"host": "127.0.0.1", "port": wire.port, "request": request, "count": 1,
+                                            "timeout": 4, "read_idle": 0.3})
+        assert r.status_code == 200, r.text
+        assert [q.split(b"\r\n\r\n", 1)[1].decode() for q in wire.requests] == sent
+
+
+def test_h2_header_bytes(api, h2server):
+    """HTTP/2 sends header text by the same rule."""
+    raw_b = "ad=Gürkan".encode()
+    for mode in ({"url": "race/run", "sync_mode": "single-packet", "count": 1, "key": "request"},
+                 {"url": "raw/send", "http_version": "2", "key": "request1"}):
+        text = f"GET /h HTTP/1.1\nHost: localhost\nCookie: {raw_b.decode('latin-1')}\nX-T: ş\nX-R: {db.header_text(b'a' + bytes([0xe9]))}\n\n"
+        r = api.post("/api/" + mode.pop("url"), json={"host": "localhost", "port": h2server.port, "tls": True, "timeout": 4,
+                                                      mode.pop("key"): text, **mode})
+        assert r.status_code == 200 and not r.json()["error"], r.text
+        got = dict(h2server.requests[-1])
+        assert (got[b"cookie"], got[b"x-t"], got[b"x-r"]) == (raw_b, "ş".encode(), b"a\xe9")
+
+
 # -- IPv6 (151) --------------------------------------------------------------------------------------------
 @pytest.fixture
 def v6(serve):
@@ -473,6 +542,28 @@ def test_ipv6_both_spellings(api, v6, host):
     d = api.post("/api/raw/send", json={"host": host, "port": port, "request1": "GET / HTTP/1.1\nHost: x\n\n",
                                         "timeout": 4}).json()
     assert d["error"] is None and d["requests"][0]["response_size"]
+
+
+@pytest.mark.parametrize("host", ["::1", "[::1]"])
+def test_ipv6_with_a_scope(api, v6, host):
+    port, seen = v6
+    before = config.load()
+    try:
+        for allowed, want in ((["::1"], 200), (["127.0.0.1"], 403)):
+            config.save(dict(before, scope_enabled=True, allowed_hosts=allowed))
+            seen.clear()
+            codes = [api.post("/api/race/run", json={"host": host, "port": port, "request": "GET / HTTP/1.1\nX: y\n\n",
+                                                     "count": 1, "timeout": 4}).status_code,
+                     api.post("/api/raw/send", json={"host": host, "port": port, "timeout": 4,
+                                                     "request1": "GET / HTTP/1.1\nHost: x\n\n"}).status_code]
+            r = api.post("/api/repeater/send", json={"raw": "GET / HTTP/1.1\nHost: a\nHost: b\n\n",
+                                                     "target": f"http://[::1]:{port}", "timeout": 4})
+            assert [*codes, r.status_code] == [want] * 3
+            assert len(seen) == (3 if want == 200 else 0)
+            if want == 200:
+                assert (r.json()["status_code"], r.json()["url"]) == (200, f"http://[::1]:{port}/")
+    finally:
+        config.save(before)
 
 
 def test_ipv6_h2_authority(api, serve, monkeypatch):

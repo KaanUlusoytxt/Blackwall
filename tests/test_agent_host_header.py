@@ -69,6 +69,18 @@ def test_a_hard_names_are_refused_even_with_the_parameter(hlab, host):
     assert rows and all(r["decision"] == "blocked-scope" for r in rows)
 
 
+@pytest.mark.parametrize("host", ["ªdmin%2ecorp.test", "ªdm%69n.corp.test", "lo%63alhºst", "locªlho%73t",
+                                  "\uefaadmin%2ecorp.test"])
+def test_a_every_reading_of_a_non_ascii_name_is_percent_decoded(hlab, host):
+    """NFKC maps ª / º to a / o. The bytes may be read as latin-1 or as UTF-8, then percent-decoded."""
+    r = _raw(hlab.api, hlab, f"GET / HTTP/1.1\nHost: {host}\nHost: {hlab.hostport}\n\n", allow_foreign_host=True)
+    assert r.status_code == 403 and "no parameter allows it" in r.json()["detail"], r.text
+    assert hlab.inn.hits == 0
+    if host.isprintable():                              # the name as raw latin-1 bytes on the wire
+        wire = b"GET / HTTP/1.1\r\nHost: " + host.encode("latin-1") + b"\r\n\r\n"
+        assert all(hostguard.hard_reason(v, config.load()) for _k, v in hostguard.wire_names(wire))
+
+
 def test_a_hard_name_in_a_repeated_or_malformed_value(hlab):
     for raw in (f"GET / HTTP/1.1\nHost: {hlab.hostport}\nHost: admin.corp.test\n\n",
                 f"GET / HTTP/1.1\nHost: {hlab.hostport}@127.0.0.2\n\n",

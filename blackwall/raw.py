@@ -504,6 +504,19 @@ def race_last_byte(
     barrier = threading.Barrier(count)
     t0 = time.perf_counter()
 
+    def receive(sock: socket.socket, entry: dict, idx: int) -> None:
+        from blackwall import rawrequest          # (lazy: it imports this module)
+        got = _recv_response(sock, timeout, read_idle)
+        if got.last_at is not None:          # the last byte of the response, not the end of the idle wait
+            entry["arrival_ms"] = (got.last_at - t0) * 1000.0
+        entry["response_size"] = len(got.data)
+        entry["status"] = _parse_status(got.data)
+        entry["response_base64"] = base64.b64encode(got.data[:RACE_BODY_CAP]).decode("ascii")
+        error = got.error
+        if error and rawrequest._response_complete(got.data, group[idx].startswith(b"HEAD ")):
+            entry["note"], error = f"connection failed after the complete response: {error}", None
+        entry["error"] = entry["error"] or error or (None if got.data else NO_RESPONSE)
+
     def worker(idx: int) -> None:
         entry: dict = {
             "index": idx, "status": None, "response_size": 0,
@@ -523,6 +536,8 @@ def race_last_byte(
                 barrier.abort()  # release the other waiting threads
             except Exception:
                 pass
+            if sock and isinstance(exc, ConnectionError):       # refused early: the answer may be there already
+                receive(sock, entry, idx)
             if sock:
                 try:
                     sock.close()
@@ -542,13 +557,7 @@ def race_last_byte(
                 sock.sendall(last)
             except ConnectionError as exc:       # refused early: the answer may be there already
                 entry["error"] = f"{type(exc).__name__}: {exc}"
-            got = _recv_response(sock, timeout, read_idle)
-            if got.last_at is not None:          # the last byte of the response, not the end of the idle wait
-                entry["arrival_ms"] = (got.last_at - t0) * 1000.0
-            entry["response_size"] = len(got.data)
-            entry["status"] = _parse_status(got.data)
-            entry["response_base64"] = base64.b64encode(got.data[:RACE_BODY_CAP]).decode("ascii")
-            entry["error"] = entry["error"] or got.error or (None if got.data else NO_RESPONSE)
+            receive(sock, entry, idx)
         except OSError as exc:
             entry["error"] = f"{type(exc).__name__}: {exc}"
         finally:
@@ -888,7 +897,7 @@ def race_single_packet(
                 (":path", r.get("path") or "/"),
                 (":scheme", "https"),
                 (":authority", auth),
-            ] + [(k.lower(), v) for k, v in hdrs if k.lower() not in forbidden]
+            ] + [(k.lower(), v if v.isascii() else _as_bytes(v)) for k, v in hdrs if k.lower() not in forbidden]
             sid = conn.get_next_available_stream_id()
             stream_ids.append(sid)
             got.add(sid)
@@ -976,7 +985,10 @@ _H2_FORBIDDEN = {
 
 
 def _as_bytes(x) -> bytes:
-    return x if isinstance(x, (bytes, bytearray)) else str(x).encode("latin-1", "replace")
+    if isinstance(x, (bytes, bytearray)):
+        return x
+    from blackwall import db
+    return db.wire_bytes(str(x))
 
 
 def split_pseudo(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -1029,7 +1041,7 @@ def _h2_headers(method, path, authority, headers, malformed, pseudo_override=Non
         reg = [(_decode_escapes(k), _decode_escapes(v)) for k, v in headers
                if k.lower() != "host" or split_host]
     else:
-        reg = [(k.lower(), v) for k, v in headers
+        reg = [(k.lower(), v if v.isascii() else _as_bytes(v)) for k, v in headers
                if k.lower() not in _H2_FORBIDDEN or (split_host and k.lower() == "host")]
     return pseudo, reg
 

@@ -184,11 +184,17 @@ def diff_edit(original_head: str, original_body: bytes, encoding: str,
     return new_head, new_body
 
 
+# METHOD target [HTTP/x]: the target is everything between the method and one trailing version (as tools.parse_request)
+_REQUEST_LINE = re.compile(f"([^{_WS}]+)[{_WS}]+(.+?)(?:[{_WS}]+(HTTP/[^{_WS}]*))?", re.IGNORECASE | re.DOTALL)
+
+
 def parse_request_line(line: str) -> tuple[str, str, Optional[str]]:
-    parts = [p for p in re.split(f"[{_WS}]+", line) if p]
-    if len(parts) < 2:
+    """(method, target, version or None). White space typed into the target (``' OR 1=1--``) is percent-encoded: it
+    would end the target on the wire."""
+    m = _REQUEST_LINE.fullmatch(line.strip(_WS))
+    if m is None:
         raise ValueError(f"invalid request line: expected 'METHOD /path HTTP/x', got {line!r}")
-    return parts[0], parts[1], (parts[2] if len(parts) > 2 else None)
+    return m.group(1), re.sub(f"[{_WS}]", lambda c: f"%{ord(c.group()):02X}", m.group(2)), m.group(3)
 
 
 def parse_status_line(line: str) -> tuple[Optional[str], int, str]:

@@ -186,13 +186,10 @@ def _client_redirect(client, request: httpx.Request, response: httpx.Response) -
 
 
 def header_bytes(headers: list[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
-    """Header text as the bytes to send: the rule of the verbatim path (``rawrequest.build_wire``), so ``é`` is the
-    same byte from every tool. Latin-1 when all of the head fits in it (which also gives back the exact bytes of a
-    request History recorded), else UTF-8. httpx itself refuses any non-ASCII text."""
-    try:
-        return [(k.encode("latin-1"), v.encode("latin-1")) for k, v in headers]
-    except UnicodeEncodeError:
-        return [(k.encode("utf-8", "surrogateescape"), v.encode("utf-8", "surrogateescape")) for k, v in headers]
+    """Header text as the bytes to send, by the one rule of ``db.wire_bytes`` (also the verbatim path's and
+    Intercept's): UTF-8, and the exact bytes of a header History recorded. httpx itself refuses any non-ASCII text."""
+    from blackwall import db
+    return [(db.wire_bytes(k), db.wire_bytes(v)) for k, v in headers]
 
 
 def build_request(

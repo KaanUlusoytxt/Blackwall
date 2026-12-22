@@ -86,6 +86,7 @@ class _StreamCopy:
     def __init__(self) -> None:
         self.data = bytearray()
         self.cut = False
+        self.project: Optional[str] = None  # the project open when the stream began (db.project_id)
         self.skipped: list[str] = []        # what could not act on the body because it was not held back
 
     def __call__(self, chunk: bytes) -> bytes:
@@ -453,6 +454,10 @@ class BlackwallAddon:
         if self._hold_response(flow, cfg):
             return
         copy = _StreamCopy()
+        try:
+            copy.project = db.project_id(self.conn)
+        except Exception as exc:  # noqa: BLE001 - the stream still goes to the client
+            ctx.log.warn(f"Blackwall: project of an event stream not read: {exc}")
         self._match_replace(flow, "resp", cfg)      # (no body yet: only the first line and the headers)
         if any(r.get("enabled") and r["type"] == "resp_body" for r in cfg.get("match_replace") or []):
             copy.skipped.append("match & replace")
@@ -522,6 +527,14 @@ class BlackwallAddon:
         if resp is not None and isinstance(resp.stream, _StreamCopy):
             resp.raw_content = bytes(resp.stream.data)
             note = resp.stream.note()
+            # What came before New project / Open project belongs to the project that was closed (as a held message)
+            try:
+                same = resp.stream.project == db.project_id(self.conn)
+            except Exception:  # noqa: BLE001
+                same = False
+            if not same:
+                ctx.log.warn(f"Blackwall: event stream not stored, another project was opened meanwhile: {req.pretty_url}")
+                return
         duration_ms = None
         if resp is not None and req.timestamp_start and resp.timestamp_end:
             duration_ms = (resp.timestamp_end - req.timestamp_start) * 1000.0
@@ -562,13 +575,7 @@ class BlackwallAddon:
 
     @staticmethod
     def _header_text(msg) -> list[tuple[str, str]]:
-        return BlackwallAddon._head_text(msg, "")[1]
-
-    @staticmethod
-    def _head_text(msg, path: str) -> tuple[str, list[tuple[str, str]]]:
-        """(path, headers) as storable text (db.wire_texts)."""
-        path, *flat = db.wire_texts([path, *(x for pair in msg.headers.items(multi=True) for x in pair)])
-        return path, list(zip(flat[::2], flat[1::2]))
+        return [(db.header_text(k), db.header_text(v)) for k, v in msg.headers.fields]
 
     # -- WebSocket ----------------------------------------------------------
     def _ws_row(self, flow: http.HTTPFlow) -> None:
@@ -755,9 +762,9 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if msg is None:
             return
-        path, headers = self._head_text(msg, msg.path if phase == "request" else "")
+        headers = self._header_text(msg)
         if phase == "request":
-            start = f"{msg.method} {path} {msg.http_version}"
+            start = f"{msg.method} {db.header_text(msg.data.path)} {msg.http_version}"
         else:
             start = f"{msg.http_version} {msg.status_code} {msg.reason}"
         ok, body, decoded_ok = self._body_for_edit(flow, msg, f"intercept ({phase})")
@@ -842,14 +849,10 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if new_head is not None:
             start, headers = new_head
-            # Undo _head_text: a head shown one character per byte goes back that way (a typed character latin-1
-            # does not have makes only its own value UTF-8); any other head, and text typed into it, is UTF-8.
-            per_byte = not head.isascii() and max(head) <= "\xff"
-            enc_text = db.wire_bytes if per_byte else str.encode
             if phase == "request":
                 method, path, version = intercept.parse_request_line(start)
                 msg.method = method
-                msg.data.path = enc_text(path)
+                msg.data.path = db.wire_bytes(path)
                 if version:
                     msg.http_version = version
             else:
@@ -857,7 +860,7 @@ class BlackwallAddon:
                 msg.status_code, msg.reason = code, reason
                 if version:
                     msg.http_version = version
-            msg.headers = Headers([(enc_text(k), enc_text(v)) for k, v in headers])
+            msg.headers = Headers([(db.wire_bytes(k), db.wire_bytes(v)) for k, v in headers])
         if new_body is not None:
             if decoded_ok:
                 msg.content = new_body          # re-applies Content-Encoding, fixes Content-Length
