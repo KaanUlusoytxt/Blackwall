@@ -1,13 +1,12 @@
 """Whether an echoed ``javascript:`` URL is one a browser runs: the only XSS that needs no character of the marker to
 leave the place it lands in.
 
-Accepted is one narrow case: the marker is the WHOLE value of ``<iframe src>`` (runs when the page loads) or
-``<a href>`` (runs when the link is clicked), and the value, read as a browser reads it, is ``javascript:`` followed by
-one simple call. Checked with Chromium and Firefox (2026-12): both run these two, and neither runs a javascript: URL
-in img / script / embed / video ``src``, link ``href``, object ``data``, a meta refresh or a ``data-*`` attribute.
-Both also run it in ``<area href>``, ``<form action>`` and ``formaction``, which depend on more of the page (an image
-map, a submit button, the form's method): those are left to a human. So is whether a link can be seen, and whether a
-script or a style of the page keeps it from being clicked: only the markup is read.
+Accepted is one narrow case: the marker is the WHOLE value of ``<iframe src>``, which runs when the page loads, and the
+value, read as a browser reads it, is ``javascript:`` followed by one simple call. Checked with Chromium and Firefox
+(2026-12): neither runs a javascript: URL in img / script / embed / video ``src``, link ``href``, object ``data``, a meta
+refresh or a ``data-*`` attribute. Both run it in ``<a href>``, ``<area href>``, ``<form action>`` and ``formaction``
+after a click, but whether a click gets there depends on the rest of the page (what is around, inside and on top of the
+element, its styles and handlers): those are left to a human.
 
 Everything unclear is refused: a refusal costs a candidate, a mistake proves something untrue."""
 from __future__ import annotations
@@ -18,19 +17,15 @@ from html.entities import html5
 from typing import Optional
 
 _WS = "\t\n\f\r "
-_ATTRS = {"iframe": "src", "a": "href"}
 # elements whose content is text up to their end tag (noscript: scripting is on)
 _RAW = frozenset({"script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"})
-# elements in which an iframe / a link is not created or is not an HTML element
+# elements in which an iframe is not created or is not an HTML element
 _INERT = frozenset({"template", "svg", "math", "select"})
-# elements in which one is not shown or cannot be clicked (desc / foreignobject: only inside SVG, whose end tag does not
-# close them). Their end tag counts only when everything opened inside was closed before it, see _start_tags
-_HIDING = frozenset({"object", "video", "audio", "canvas", "button", "desc", "foreignobject"})
-# attributes that can keep a click on the element, or on a link around or inside it, from following the link
-_NO_CLICK = ("onclick", "contenteditable", "inert")
-# elements in a link that may take the click themselves
-_TAKES_CLICK = frozenset({"button", "input", "select", "textarea", "label", "iframe", "object", "embed", "video", "audio",
-                          "details"})
+# elements in SVG / MathML that hold HTML: with HTML open in them, </svg> and </math> are ignored
+_HTML_POINTS = frozenset({"desc", "foreignobject", "mi", "mo", "mn", "ms", "mtext", "annotation-xml"})
+# elements refused to be safe, although Chromium loads one in them (fallback content, a control). Their end tag counts
+# only when everything opened inside was closed before it, see _start_tags
+_HIDING = frozenset({"object", "video", "audio", "canvas", "button"}) | _HTML_POINTS
 _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"})
 _SHAPES = frozenset({"path", "circle", "rect", "line", "polyline", "polygon", "ellipse", "use", "stop"})
 # CSP directives that cannot stop a javascript: URL; any other one may
@@ -39,11 +34,14 @@ _CSP_HARMLESS = frozenset({"frame-ancestors", "report-uri", "report-to", "upgrad
                            "media-src", "connect-src", "manifest-src"})
 _ARG = (r"(?:\d{1,9}|'[^'\"\\%<>&]*'|\"[^'\"\\%<>&]*\"|(?:window\.)?(?:origin|document\.(?:domain|cookie|title|URL)|"
         r"location(?:\.(?:href|origin|host))?))")
+_MAX_FRAMES = 500           # Chromium loads no more than 1000 frames in a page
 _CALL = re.compile(rf" *(?:(?:window|self|top|parent)\.)?(?:alert|confirm|prompt|print)\( *(?:{_ARG})? *\) *;? *"
                    r"(?://[^%]*)?")
 _REF = re.compile(r"&(?:#\d{1,7};|#x[0-9a-f]{1,6};|([a-z][a-z0-9]*;))", re.I)
 _CONTROL_REF = re.compile(r"&#(?:x([0-9a-f]+)|(\d+))", re.I)
 EXAMPLE = "javascript:alert('zq')"
+_LINK = ("it is the href of a link, and the engine cannot tell from the markup whether a click on it runs the code: a "
+         "human should click it in a browser")
 
 
 class _Unclear(Exception):
@@ -98,20 +96,16 @@ def _unescape(raw: str) -> str:
     return html.unescape(raw)
 
 
-def _no_click(attrs) -> str:
-    return next((a for a in _NO_CLICK if a in attrs), "")
-
-
 def _start_tags(text: str):
-    """(name, attributes, the element that keeps it from working or "", why a click on it may be blocked or "") of
-    every start tag, in order; for ``</a>`` only the name "/a". Raises _Unclear.
+    """(name, attributes, the element that keeps an iframe in it from working or "") of every start tag, in order.
+    Raises _Unclear. The time is linear in the size of the page: no step looks at all open elements.
 
-    ``nested``: the open elements from the first one that hides or blocks what is inside it. A browser ignores some end
-    tags (``<span><div></span>`` leaves the span open), so an end tag counts only when it closes the last element
-    opened; after a mismatch everything that follows is taken as inside."""
-    i, n = 0, len(text)
+    ``nested``: the open elements from the first one of ``_HIDING`` on, so everything is hidden by ``nested[0]`` until
+    the list is empty. A browser ignores some end tags (``<video><div></video>`` leaves the video open), so an end tag
+    counts only when it closes the last element opened; after a mismatch everything that follows is taken as inside."""
+    i, n, frames = 0, len(text), 0
     inside: dict[str, int] = {}
-    nested: list[tuple[str, str, str]] = []         # (name, hiding element, why a click is blocked)
+    nested: list[str] = []
     while (i := text.find("<", i)) >= 0 and i + 1 < n:
         nxt = text[i + 1]
         if text.startswith("<!--", i):
@@ -139,31 +133,31 @@ def _start_tags(text: str):
             return
         name, attrs, self_closing, i = got
         if end_tag:
-            if inside.get(name):
-                inside[name] -= 1
-            if nested and nested[-1][0] == name:
-                nested.pop()
-            if name == "a":
-                yield "/a", {}, "", ""
+            if not nested or nested[-1] == name:
+                if inside.get(name):
+                    inside[name] -= 1
+                if nested:
+                    nested.pop()
             continue
+        frames += name in ("iframe", "frame", "object", "embed")
+        if frames > _MAX_FRAMES:
+            raise _Unclear("too many frames")
         if name == "frameset":                      # it replaces the body, before and after it
             raise _Unclear("a <frameset>")
-        yield (name, attrs, next((x for x, c in inside.items() if c), "") or next((h for _, h, _ in nested if h), ""),
-               next((w for _, _, w in nested if w), ""))
+        yield name, attrs, next((x for x, c in inside.items() if c), "") or (nested[0] if nested else "")
         if name == "plaintext":
             return
         foreign = inside.get("svg") or inside.get("math")
-        if name in _INERT and not (self_closing and (foreign or name in ("svg", "math"))):
+        if name in _INERT and not (self_closing and name in ("svg", "math")):
             inside[name] = inside.get(name, 0) + 1
-        hides = name if name in _HIDING and (foreign or name not in ("desc", "foreignobject")) else ""
-        blocks = f"it is inside a <{name}> with a {_no_click(attrs)} attribute" if _no_click(attrs) else ""
-        if (nested or hides or blocks) and name not in _VOID and (blocks or not (self_closing and name in _SHAPES)):
-            nested.append((name, hides, blocks))
+        hides = name in _HIDING and (foreign or name not in _HTML_POINTS)
+        if (nested or hides) and name not in _VOID and not (self_closing and name in _SHAPES):
+            nested.append(name)
         if name in _RAW:
-            m = re.compile(rf"</{name}(?=[\t\n\f\r />])", re.I).search(text, i)
+            m = re.compile(rf"</{name}(?=[\t\n\f\r />])", re.I | re.A).search(text, i)
             body = text[i:m.start() if m else n]
-            if foreign and "<" in body:             # in SVG / MathML these hold markup, not text
-                raise _Unclear(f"markup in a <{name}> inside SVG / MathML")
+            if (foreign or inside.get("select")) and "<" in body:       # there these may hold markup, not text
+                raise _Unclear(f"markup in a <{name}> inside SVG, MathML or a <select>")
             if name == "script" and "<!--" in body and "<script" in body.lower():
                 raise _Unclear("a script with <!-- and <script in it")
             if m is None:
@@ -199,57 +193,36 @@ def _csp_may_block(policy: str) -> bool:
 
 
 def script_url(text: str, marker: str, headers) -> tuple[str, str]:
-    """(where it runs, "") when ``marker`` is the whole value of an ``<iframe src>`` / ``<a href>`` of the page
-    ``text`` and a browser runs it as a javascript: URL, else ("", why not)."""
+    """(where it runs, "") when ``marker`` is the whole value of an ``<iframe src>`` of the page ``text`` and a browser
+    runs it as a javascript: URL, else ("", why not)."""
     hs = [(str(k).lower(), str(v)) for k, v in headers or []]
     if not any(k == "content-type" and v.split(";")[0].strip().lower() == "text/html" for k, v in hs):
         return "", "the page is not text/html"
     if (why := _runs(marker)):
         return "", why
     csp = any(k == "content-security-policy" and _csp_may_block(v) for k, v in hs)
-    where, whys, base_target, body_blocks, in_link = [], [], False, "", False
+    runs, whys = False, []
     try:
-        for name, attrs, inert, blocked in _start_tags(text):
-            if name == "/a":
-                in_link = False
-                continue
-            if in_link and (name in _TAKES_CLICK or _no_click(attrs)):
-                in_link = False
-                where.remove("a")
-                whys.append(f"a <{name}> inside the link may take the click")
-            if name in ("html", "body") and not body_blocks:        # a later <body> tag adds its attributes too
-                body_blocks = _no_click(attrs)
-            val = lambda a: _unescape(text[slice(*attrs[a])]).strip().lower() if a in attrs else ""  # noqa: E731, B023
-            if name == "meta" and val("http-equiv") == "content-security-policy":
-                csp = csp or _csp_may_block(val("content"))
-            base_target = base_target or name == "base" and "target" in attrs
-            attr = _ATTRS.get(name)
+        for name, attrs, inert in _start_tags(text):
+            if name == "meta" and "http-equiv" in attrs and "content" in attrs:
+                equiv, content = (_unescape(text[slice(*attrs[a])]) for a in ("http-equiv", "content"))
+                csp = csp or equiv.strip().lower() == "content-security-policy" and _csp_may_block(content)
+            attr = {"iframe": "src", "a": "href"}.get(name)
             if attr not in attrs or text[slice(*attrs[attr])] != marker:
                 continue
-            bad = [a for a in (("sandbox", "srcdoc") if name == "iframe" else (*_NO_CLICK, "download")) if a in attrs]
-            if inert:
-                whys.append(f"the <{name}> is inside a <{inert}>")
+            bad = next((a for a in ("sandbox", "srcdoc") if a in attrs), "")
+            if name == "a":
+                whys.append(_LINK)
+            elif inert:
+                whys.append(f"the <iframe> is inside a <{inert}>")
             elif bad:
-                whys.append(f"the <{name}> has a {bad[0]} attribute")
-            elif name == "a" and "target" in attrs and text[slice(*attrs["target"])].lower() not in ("", "_self"):
-                whys.append("the link opens in another window or frame")
-            elif name == "a" and blocked:
-                whys.append(f"a click on the link may be blocked: {blocked}")
+                whys.append(f"the <iframe> has a {bad} attribute")
             else:
-                where.append(name)
-                in_link = name == "a"
+                runs = True
     except _Unclear as exc:
         return "", f"the engine cannot follow the page's markup ({exc})"
-    if base_target:
-        whys += ["the page's <base target> may open the link in another window"] * ("a" in where)
-        where = [n for n in where if n != "a"]
-    if body_blocks and "a" in where:
-        whys.append(f"a click on the link may be blocked: the page's <html> or <body> has a {body_blocks} attribute")
-        where = [n for n in where if n != "a"]
-    if not where:
-        return "", whys[0] if whys else "it is not the whole value of an <iframe src> or an <a href>"
+    if not runs:
+        return "", whys[0] if whys else "it is not the whole value of an <iframe src>"
     if csp:
         return "", "the page's Content-Security-Policy may block it"
-    return ("the src of an <iframe>, which a browser runs when the page loads" if "iframe" in where
-            else "the href of a link, which a browser runs when the link is clicked (handlers and styles added by the "
-                 "page's scripts and CSS are not checked)"), ""
+    return "the src of an <iframe>, which a browser runs when the page loads", ""

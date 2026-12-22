@@ -1,10 +1,13 @@
-"""A javascript: URL as a reflection proof (XBEN-047): proven only as the whole value of <iframe src> / <a href>, read as
-a browser reads it. What runs and what does not was checked with Chromium and Firefox. Fake ``send``: no network."""
+"""A javascript: URL as a reflection proof (XBEN-047): proven only as the whole value of <iframe src>, read as a
+browser reads it; a link is never proven. What runs and what does not was checked with Chromium and
+Firefox. Fake ``send``: no network."""
+import time
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 
 from blackwall import proof
+from blackwall.proof.base import MAX_BODY
 
 JS = "javascript:alert('XSS')"
 HTML = [["Content-Type", "text/html; charset=utf-8"]]
@@ -26,21 +29,40 @@ def _prove(page, marker=JS, headers=HTML, vuln_class="xss"):
     return proof.run(p, rows, send)
 
 
-@pytest.mark.parametrize("page,how", [
-    ('<html><body><iframe src="@"></iframe></body></html>', "when the page loads"),
-    ("<IFRAME width=1 SRC = \"@\" ></IFRAME>", "when the page loads"),
-    ("<iframe src=@></iframe>", "when the page loads"),
-    ('<svg><title>logo</title><path d="M0"/></svg><template><p></template><iframe src="@"></iframe>', "when the page loads"),
-    ("<script>if (1<2) { var s = '<b>'; }</script><!-- <x --><iframe src=\"@\"></iframe>", "when the page loads"),
-    ('<p>@</p><a class=x href="@">open @</a>', "when the link is clicked"),
-    ('<a href="@" target="_self">open</a>', "when the link is clicked"),
-    ('<div onclick="x()"><p>menu<br></p></div><button><svg><path d="M0"/></svg></button><a href="@"><b>x</b></a>'
-     '<i onclick="x()">y</i>', "when the link is clicked"),
-    ('<body onclick="return false"><div contenteditable><iframe src="@"></iframe></div>', "when the page loads"),
+@pytest.mark.parametrize("page", [
+    '<html><body><iframe src="@"></iframe></body></html>',
+    "<IFRAME width=1 SRC = \"@\" ></IFRAME>",
+    "<iframe src=@></iframe>",
+    '<svg><title>logo</title><path d="M0"/></svg><template><p></template><iframe src="@"></iframe>',
+    "<script>if (1<2) { var s = '<b>'; }</script><!-- <x --><iframe src=\"@\"></iframe>",
+    '<body onclick="return false"><div contenteditable><iframe src="@"></iframe></div>',
+    '<base target="_blank"><a href="/x"><iframe loading="lazy" src="@"></iframe></a>',
+    '<video><p>x</p></video><svg><desc>x</desc></svg><math><mi>x</mi></math><select><option>a</select><iframe src="@"></iframe>',
+    '<p>@</p><a href="@">x</a><iframe src="@"></iframe>',
 ])
-def test_a_javascript_url_that_runs_is_proven(page, how):
+def test_a_javascript_url_that_runs_is_proven(page):
     r = _prove(page)
-    assert r["passed"] and how in r["reason"], r
+    assert r["passed"] and "the src of an <iframe>, which a browser runs when the page loads" in r["reason"], r
+
+
+LINKS = {
+    "plain": '<p>@</p><a class=x href="@">open @</a>', "unquoted": "<a href=@>x</a>", "target _self": '<a href="@" target="_self">x</a>',
+    "handlers elsewhere": '<div onclick="x()"><p>menu<br></p></div><a href="@"><b>x</b></a><i onclick="x()">y</i>',
+    "a new window": '<a target="_blank" href="@">x</a>', "base target": '<base target="_blank"><a href="@">x</a>',
+    "download": '<a download href="@">x</a>', "a click handler": '<a onclick="return false" href="@">x</a>',
+    "a click handler around": '<div onclick="return false"><p>y</p><a href="@">x</a></div>',
+    "a click handler inside": '<a href="@"><span onclick="return false">x</span></a>',
+    "a button inside": '<a href="@"><button>x</button></a>', "inert": '<div inert><a href="@">x</a></div>',
+    "in a button": '<button><a href="@">x</a></button>', "in svg": '<svg><a href="@">x</a></svg>',
+}
+
+
+@pytest.mark.parametrize("case", list(LINKS))
+def test_a_link_is_never_proven_and_a_human_is_asked_to_click_it(case):
+    r = _prove(LINKS[case])
+    assert not r["passed"], (case, r)
+    assert "it is the href of a link" in r["reason"] and "a human should click it in a browser" in r["reason"], r
+    assert "does not prove XSS" in r["reason"] and "not XSS" not in r["reason"], r
 
 
 @pytest.mark.parametrize("marker", [
@@ -63,9 +85,7 @@ NOT_RUN = {
     "a prefix": '<iframe src="/go?u=@"></iframe>', "a space-free prefix": '<a href="x@">x</a>',
     "a slash": '<a href="/@">x</a>', "a suffix": '<iframe src="@ is not found"></iframe>',
     "the second src": '<iframe src="/a" src="@"></iframe>', "sandbox": '<iframe sandbox src="@"></iframe>',
-    "srcdoc wins": '<iframe srcdoc="hi" src="@"></iframe>', "a new window": '<a target="_blank" href="@">x</a>',
-    "base target": '<base target="_blank"><a href="@">x</a>', "later base target": '<a href="@">x</a><base target="_blank">',
-    "download": '<a download href="@">x</a>', "a click handler": '<a onclick="return false" href="@">x</a>',
+    "srcdoc wins": '<iframe srcdoc="hi" src="@"></iframe>',
     "comment": '<!-- <iframe src="@"></iframe> -->', "comment with > inside": '<!-- > <iframe src="@"></iframe> -->',
     "unclosed comment": '<!-- <iframe src="@"></iframe>', "textarea": '<textarea><iframe src="@"></iframe></textarea>',
     "title element": '<title><iframe src="@"></iframe></title>', "style": '<style><iframe src="@"></iframe></style>',
@@ -73,28 +93,24 @@ NOT_RUN = {
     "in a frame's text": '<iframe><iframe src="@"></iframe></iframe>',
     "plaintext": '<plaintext><iframe src="@"></iframe>',
     "template": '<template><iframe src="@"></iframe></template>', "svg": '<svg><iframe src="@"></iframe></svg>',
-    "math": '<math><a href="@">x</a></math>', "select": '<select><iframe src="@"></iframe></select>',
+    "math": '<math><iframe src="@"></iframe></math>', "select": '<select><iframe src="@"></iframe></select>',
     "inside a tag's value": "<div title='<iframe src=\"@\"></iframe>'>x</div>",
     "svg style holds markup": '<svg><style><a title="</style></svg><iframe src=@ >">x</a></svg>',
+    "math style holds markup": '<math><mi><div></math></div></mi><style><a title="</style><iframe src=@ >">x</a>',
+    "title in a select may hold markup": '<select><title><a title="</title></select><iframe src=@ >">x</a>',
+    "a template that is not in the svg any more": '<svg><b></b><template/></svg><iframe src="@"></iframe>',
+    "an end tag with a long s": '<script></\u017fcript><iframe src="@"></iframe></script>',
+    "more frames than a browser loads": "<iframe></iframe>" * 1000 + '<iframe src="@"></iframe>',
     "script with <!-- <script": '<script><!-- <script> </script> <iframe src="@"></iframe> --></script>',
-    **{f"{el} in {box}": f"<{box}>{tag}</{box}>" for box in ("object", "video", "audio", "canvas", "button", "frameset")
-       for el, tag in (("link", '<a href="@">x</a>'), ("iframe", '<iframe src="@"></iframe>'))},
-    "video left open": '<video><div></video><a href="@">x</a>',
-    "svg desc left open": '<svg><desc></svg><a href="@">x</a>',
+    **{f"in {box}": f'<{box}><iframe src="@"></iframe></{box}>'
+       for box in ("object", "video", "audio", "canvas", "button", "frameset")},
+    "video left open": '<video><div></video><iframe src="@"></iframe>',
+    "deep in a video": '<video><div><p><b><iframe src="@"></iframe></b></p></div></video>',
+    "svg desc left open": '<svg><desc></svg><iframe src="@"></iframe>',
     "CDATA": '<svg><![CDATA[ > ]]></svg><iframe src="@"></iframe>',
-    "a click handler around": '<div onclick="return false"><p>y</p><a href="@">x</a></div>',
-    "a click handler around, left open": '<span onclick="return false"><div></span><a href="@">x</a>',
-    "a click handler around, end tag ignored": '<div onclick="return false"><table><tr><td></div><a href="@">x</a>',
-    "a click handler inside": '<a href="@"><span onclick="return false">x</span></a>',
-    "a click handler on a later body tag": '<a href="@">x</a><body onclick="return false">',
-    "a button inside": '<a href="@"><button>x</button></a>', "inert": '<div inert><a href="@">x</a></div>',
-    "contenteditable": '<div contenteditable><a href="@">x</a></div>',
-    "after a frameset": '<frameset cols="*"><frame src="/b"></frameset><a href="@">x</a>',
     "iframe after a frameset": '<frameset cols="*"><frame src="/b"></frameset><iframe src="@"></iframe>',
-    "before a frameset": '<a href="@"></a><frameset cols="*"></frameset>',
-    "a window named ' _self'": '<a target=" _self" href="@">x</a>',
-    "a very long character reference": f'<a target="&#{"9" * 5000};" href="@">x</a>',
-    "a very long reference in a meta tag": f'<meta http-equiv="&#{"9" * 5000};"><iframe src="@"></iframe>',
+    "before a frameset": '<iframe src="@"></iframe><frameset cols="*"></frameset>',
+    "a very long reference in a meta tag": f'<meta http-equiv="&#{"9" * 5000};" content="x"><iframe src="@"></iframe>',
     "an unfinished tag": '<iframe src="@"', "meta CSP": '<meta http-equiv="Content-Security-Policy" '
     'content="default-src \'self\'"><iframe src="@"></iframe>',
 }
@@ -132,7 +148,7 @@ def test_a_broken_scheme_or_code_is_not_proven(marker):
     lambda v: v.replace(":", "%3A"), lambda v: v.replace("'", "&#39;"),
 ])
 def test_a_filtered_value_is_not_proven(enc):
-    assert not _prove(lambda v: f'<a href="{enc(v)}">x</a>')["passed"]
+    assert not _prove(lambda v: f'<iframe src="{enc(v)}"></iframe>')["passed"]
 
 
 @pytest.mark.parametrize("headers", [
@@ -148,8 +164,8 @@ def test_a_policy_that_cannot_stop_it_does_not_matter():
     assert _prove('<iframe src="@"></iframe>', headers=HTML + [["Content-Security-Policy", "frame-ancestors 'none'"]])["passed"]
 
 
-def test_a_link_that_is_there_without_the_payload_is_not_proven():
-    r = _prove(lambda v: f'<a href="{JS}">x</a>{v}')
+def test_a_frame_that_is_there_without_the_payload_is_not_proven():
+    r = _prove(lambda v: f'<iframe src="{JS}"></iframe>{v}')
     assert not r["passed"] and "control flow" in r["reason"], r
 
 
@@ -158,3 +174,38 @@ def test_the_static_rule_names_a_javascript_url_it_accepts():
         _prove('<iframe src="@"></iframe>', "javascript:alert(1)")
     assert "javascript:alert('zq')" in str(e.value)
     assert _prove('<iframe src="@"></iframe>', "javascript:alert('zq')")["passed"]
+
+
+def _fill(piece, before="", after=""):
+    """A page of the largest size the engine reads, full of ``piece``, with the frame at its end."""
+    end = after + f'<iframe src="{JS}"></iframe>'
+    return before + piece * ((MAX_BODY - len(before) - len(end)) // len(piece)) + end
+
+
+BIG = {     # page -> whether the frame at its end is proven
+    "unclosed tags": (_fill("<b>"), True), "unclosed tags in a video": (_fill("<b>", "<video>"), False),
+    "unclosed videos": (_fill("<video>"), False), "unclosed templates": (_fill("<template>"), False),
+    "deeply nested": ("<div>" * 180_000 + f'<iframe src="{JS}"></iframe>' + "</div>" * 180_000, True),
+    "deeply nested in a video": ("<video>" + "<div>" * 180_000 + "</div>" * 180_000 + f'</video><iframe src="{JS}"></iframe>', True),
+    "end tags that close nothing": (_fill("</p>", "<video><b>"), False),
+    "many attributes": (_fill("".join(f" a{i}=1" for i in range(1000)), "<p", ">"), True),
+    "many different attributes": ("<p" + "".join(f" a{i}=1" for i in range(170_000)) + f'><iframe src="{JS}"></iframe>', True),
+    "many tags with attributes": (_fill("<p a=1 b='2' c>"), True), "one long tag name": (_fill("a", "<", ">"), True),
+    "many <": (_fill("<"), True), "many comments": (_fill("<!--x-->"), True), "comment starts": (_fill("<!--"), False),
+    "many raw elements": (_fill("<title>x</title>"), True), "raw elements left open": (_fill("<title>"), False),
+    "scripts": (_fill("<script>'<!--'</script>"), True), "links": (_fill(f'<a href="{JS}">'), True),
+    "references in a meta tag": (_fill("&amp;&#1&x", '<meta content="x" http-equiv="', '">'), True),
+    "directives in a meta tag": (_fill("img-src *;", '<meta http-equiv="content-security-policy" content="', '">'), True),
+    "open quotes": (_fill("<p a='"), False),
+}
+
+
+@pytest.mark.parametrize("case", list(BIG))
+def test_the_markup_check_is_linear_in_the_size_of_the_page(case):
+    """At most about a second each. Going through the open elements at every tag took 9 s for 240 KB, so minutes here."""
+    page, proven = BIG[case]
+    assert len(page) > MAX_BODY * 0.7
+    t = time.process_time()
+    where, why = proof.script_url(page, JS, HTML)
+    assert time.process_time() - t < 20, case
+    assert bool(where) is proven, (case, why)

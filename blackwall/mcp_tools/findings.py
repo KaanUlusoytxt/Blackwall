@@ -92,8 +92,8 @@ def record_finding(
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
             come back verbatim, unencoded, in a text/html response and not in the control. It must leave
-            the place it lands in, or be the whole value of an ``<iframe src>`` / ``<a href>``:
-            ``javascript:alert('zq')``.
+            the place it lands in, or be the whole value of an ``<iframe src>``: ``javascript:alert('zq')``.
+            In a link (``<a href>``) it stays a candidate: a human clicks it.
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
             "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
             first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it

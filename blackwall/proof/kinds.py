@@ -52,8 +52,8 @@ def _no_breakout(text: str, marker: str, headers=()) -> tuple[str, str]:
     url = ""
     if "script:" in marker.lower() or any(c.attr in ("src", "href", "action", "formaction") for c in ctxs):
         url = (f". As a javascript: URL it is not proven either: {why_not}. The engine proves one only when the marker "
-               f"is the whole value of an <iframe src> or <a href>, e.g. {EXAMPLE}; if it runs in another way, record "
-               f"it without a proof (a candidate) and a human confirms it")
+               f"is the whole value of an <iframe src>, e.g. {EXAMPLE}. If it runs in another way (a link: when it is "
+               f"clicked), record it without a proof (a candidate) and a human confirms it in a browser")
     return (f"the marker came back verbatim, but where it lands none of its characters changes how the page is "
             f"parsed, so the echo alone does not prove XSS: it lands in {where}. A quote only counts inside a value or "
             f"a JS string opened with the same quote (and not escaped with \\); < only where a tag can start (not in "
