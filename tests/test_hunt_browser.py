@@ -25,6 +25,8 @@ _PAGES = {
         <button id=many onclick="window.res=[];for(var i=0;i<8;i++){alert(i);res.push(confirm(i))}">many</button>
         <button id=half onclick="alert('Great deal \xf0\x9f\x98\x80'.slice(0,12))">half</button>
         <button id=late onclick="setTimeout(function(){alert('late')},1500)">late</button><input id=i>""",
+    "/opener": b"<button id=b onclick=\"window.open('/popup')\">open</button>",
+    "/popup": b"<title>pop</title><script>alert(1);window.a=confirm(1);alert(2);window.b=confirm(2)</script>",
     "/half": b"<body>x<script>document.title='Great deal \xf0\x9f\x98\x80'.slice(0,12)</script>",
     "/fields": b"<input id=i value=abcdef><input id=e><textarea id=ta></textarea><input id=max maxlength=2>",
 }
@@ -109,6 +111,16 @@ def test_a_confirm_or_prompt_right_after_an_alert_is_dismissed(session):
             assert [(d["type"], d["action"]) for d in out["dialogs"]] == [("alert", "accepted"), (kind, "dismissed")]
     session.click(selector="#many")
     assert session.evaluate("window.res") == [False] * 8
+
+
+def test_a_click_that_opens_a_tab_with_dialogs_returns_and_answers_them(session):
+    _nav(session, "/opener")
+    t0 = time.monotonic()
+    out = session.click(selector="#b")
+    assert time.monotonic() - t0 < 5 and out["title"] == "pop"
+    assert session.evaluate("[window.a, window.b]") == [False, False]
+    assert [d["action"] for d in out["dialogs"]] == ["accepted", "dismissed"] * 2
+    assert session.click(x=5, y=5)["title"] == "pop"
 
 
 def test_a_dialog_left_for_the_user_is_not_answered_by_an_action_that_starts_meanwhile(session):

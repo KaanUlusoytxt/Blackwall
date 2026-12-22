@@ -427,6 +427,7 @@ class AgentSession:
         self._open_dialogs: dict[str, dict] = {}   # target -> the JS dialog left open there for the user
         self._dialog_sid: dict[str, str] = {}      # target -> the CDP session that reported its open dialog first
         self._sid_target: dict[str, str] = {}      # CDP session -> its page target (dialog events name the session)
+        self._watched: dict[str, str] = {}         # page target -> the session the watcher turned Page events on for
         self._dlock = threading.Lock()        # guards the dialog state above and the action window below
         self._acting_n = 0                    # agent actions in progress
         self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
@@ -484,9 +485,15 @@ class AgentSession:
             if info.get("type") == "page" and info.get("targetId"):
                 with self._dlock:
                     self._sid_target[sid] = info["targetId"]
+                    # A second session of a tab already followed (``_attach``): its dialogs are reported here anyway,
+                    # and Page.enable would wait for a dialog that only this thread answers.
+                    if info["targetId"] in self._watched:
+                        return
             try:
                 if info.get("type") == "page":
                     self.b.call("Page.enable", {}, sid)
+                    with self._dlock:
+                        self._watched[info.get("targetId", "")] = sid
                     # A window.open popup stays frozen (no navigation, no paint, and its opener's
                     # window.open blocks) until the debugger that auto-attached resumes it, even though
                     # the event says waitingForDebugger=false. A no-op for an ordinary tab.
@@ -539,7 +546,10 @@ class AgentSession:
                 self._dialog_sid.pop(tid, None)
         elif method == "Target.detachedFromTarget":
             with self._dlock:
-                self._sid_target.pop(params.get("sessionId", ""), None)
+                sid = params.get("sessionId", "")
+                tid = self._sid_target.pop(sid, "")
+                if self._watched.get(tid) == sid:
+                    self._watched.pop(tid)
 
     def _open_dialog(self, target: Optional[str]) -> str:
         """Description of the JS dialog left open for the user in ``target`` ("" = none). Until it is answered
