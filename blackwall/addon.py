@@ -73,6 +73,36 @@ def strip_cookie(headers, name: str = UI_COOKIE) -> bool:
     return removed
 
 
+def _raw_headers(pairs) -> Headers:
+    """Header text as mitmproxy gave it (or a rule / plugin wrote it) -> Headers; bytes that are not UTF-8 survive."""
+    return Headers([(str(k).encode("utf-8", "surrogateescape"), str(v).encode("utf-8", "surrogateescape"))
+                    for k, v in pairs])
+
+
+class _StreamCopy:
+    """``response.stream`` of an event stream: every chunk goes to the client as it arrives, a bounded copy stays
+    for History."""
+
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.cut = False
+        self.skipped: list[str] = []        # what could not act on the body because it was not held back
+
+    def __call__(self, chunk: bytes) -> bytes:
+        room = db.MAX_DECODED_BODY - len(self.data)
+        self.data += chunk[:room]
+        self.cut = self.cut or len(chunk) > room
+        return chunk
+
+    def note(self) -> Optional[str]:
+        out = []
+        if self.skipped:
+            out.append("event stream passed on as it arrived; not applied to its body: " + ", ".join(self.skipped))
+        if self.cut:
+            out.append(f"event stream: only the first {db.MAX_DECODED_BODY} bytes are kept")
+        return "; ".join(out) or None
+
+
 class BlackwallAddon:
     def __init__(self) -> None:
         db.init_db()
@@ -410,16 +440,43 @@ class BlackwallAddon:
             if flow.metadata.get("bw_dropped"):
                 self._store(flow)
 
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """A server-sent event stream may stay open for hours: pass it on as it arrives instead of holding it until
+        the server closes. Header rules act here; what needs the whole body does not act (noted on the row). A
+        response the user wants to intercept is held in full, as any other."""
+        resp = flow.response
+        if resp is None or flow.metadata.get("blackwall_blocked"):
+            return
+        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+            return
+        cfg = config.load()
+        if self._hold_response(flow, cfg):
+            return
+        copy = _StreamCopy()
+        self._match_replace(flow, "resp", cfg)      # (no body yet: only the first line and the headers)
+        if any(r.get("enabled") and r["type"] == "resp_body" for r in cfg.get("match_replace") or []):
+            copy.skipped.append("match & replace")
+        if plugins.has("on_response"):
+            copy.skipped.append("plugins (on_response)")
+        self._update_cookie_jar(flow, cfg)
+        resp.stream = copy
+
+    @staticmethod
+    def _hold_response(flow: http.HTTPFlow, cfg: dict) -> bool:
+        ic, req = cfg["intercept"], flow.request
+        return bool(flow.metadata.get("bw_intercept_response") or (
+            ic["responses"] and intercept.matches(ic, req.host, req.method, req.path)))
+
     async def response(self, flow: http.HTTPFlow) -> None:
+        if isinstance(flow.response.stream, _StreamCopy):       # already with the client
+            self._store(flow)
+            return
         if not flow.metadata.get("blackwall_blocked"):
             cfg = config.load()
             self._match_replace(flow, "resp", cfg)
             self._plugins_response(flow)
             self._update_cookie_jar(flow, cfg)
-            ic = cfg["intercept"]
-            req = flow.request
-            if flow.metadata.get("bw_intercept_response") or (
-                    ic["responses"] and intercept.matches(ic, req.host, req.method, req.path)):
+            if self._hold_response(flow, cfg):
                 await self._hold(flow, "response")
         self._store(flow)
         self._dom_inject(flow)
@@ -450,8 +507,9 @@ class BlackwallAddon:
             ctx.log.warn(f"Blackwall: DOM monitor injection failed: {exc}")
 
     def error(self, flow: http.HTTPFlow) -> None:
-        if flow.response is None and not flow.metadata.get("bw_stored"):
-            self._store(flow)
+        """The flow ended early: no answer at all, or one that broke off (target or client closed the connection)
+        after its headers. The request reached the target either way, so it is stored."""
+        self._store(flow)
 
     def _store(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("bw_stored") or flow.metadata.get("bw_nostore"):
@@ -460,6 +518,10 @@ class BlackwallAddon:
         req = flow.request
         resp = flow.response
         blocked = bool(flow.metadata.get("blackwall_blocked"))
+        note = None
+        if resp is not None and isinstance(resp.stream, _StreamCopy):
+            resp.raw_content = bytes(resp.stream.data)
+            note = resp.stream.note()
         duration_ms = None
         if resp is not None and req.timestamp_start and resp.timestamp_end:
             duration_ms = (resp.timestamp_end - req.timestamp_start) * 1000.0
@@ -469,8 +531,10 @@ class BlackwallAddon:
             error = DROPPED_REASON
         else:
             error = str(flow.error) if flow.error else None
+            if error and resp is not None:
+                error = f"response incomplete: {error}"
         try:
-            db.insert_flow(
+            flow_id = db.insert_flow(
                 self.conn,
                 source="blocked" if blocked else (AGENT_SOURCE if self.is_agent_flow(flow)
                                                   else flow.metadata.get("bw_source", "proxy")),
@@ -481,32 +545,40 @@ class BlackwallAddon:
                 path=req.path,
                 url=req.pretty_url,
                 http_version=req.http_version,
-                req_headers=list(req.headers.items(multi=True)),
+                req_headers=self._header_text(req),
                 req_body=req.raw_content,
                 status_code=resp.status_code if resp else None,
                 reason=resp.reason if resp else None,
-                resp_headers=list(resp.headers.items(multi=True)) if resp else None,
+                resp_headers=self._header_text(resp) if resp else None,
                 resp_body=resp.raw_content if resp else None,
                 duration_ms=duration_ms,
                 error=error,
                 created_at=req.timestamp_start,
             )
+            if note:
+                db.annotate_flow(self.conn, flow_id, None, note)
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store HTTP flow: {exc}")
 
+    @staticmethod
+    def _header_text(msg) -> list[tuple[str, str]]:
+        return BlackwallAddon._head_text(msg, "")[1]
+
+    @staticmethod
+    def _head_text(msg, path: str) -> tuple[str, list[tuple[str, str]]]:
+        """(path, headers) as storable text (db.wire_texts)."""
+        path, *flat = db.wire_texts([path, *(x for pair in msg.headers.items(multi=True) for x in pair)])
+        return path, list(zip(flat[::2], flat[1::2]))
+
     # -- WebSocket ----------------------------------------------------------
-    def websocket_start(self, flow: http.HTTPFlow) -> None:
+    def _ws_row(self, flow: http.HTTPFlow) -> None:
         req = flow.request
+        db.ws_flow_start(self.conn, flow_id=flow.id, created_at=time.time(), host=req.host, port=req.port,
+                         path=req.path, url=req.pretty_url)
+
+    def websocket_start(self, flow: http.HTTPFlow) -> None:
         try:
-            db.ws_flow_start(
-                self.conn,
-                flow_id=flow.id,
-                created_at=time.time(),
-                host=req.host,
-                port=req.port,
-                path=req.path,
-                url=req.pretty_url,
-            )
+            self._ws_row(flow)
             self.live_ws[flow.id] = flow
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store ws_start: {exc}")
@@ -516,6 +588,8 @@ class BlackwallAddon:
             return
         msg = flow.websocket.messages[-1]
         try:
+            if not db.ws_flow_known(self.conn, flow.id):
+                self._ws_row(flow)      # another project was opened while the connection stayed open
             db.ws_insert_message(
                 self.conn,
                 flow_id=flow.id,
@@ -603,7 +677,7 @@ class BlackwallAddon:
                 else:
                     v, code, reason = intercept.parse_status_line(new_start)
                     msg.status_code, msg.reason = code, reason
-            msg.headers = Headers([(k.encode("utf-8"), v.encode("utf-8")) for k, v in headers])
+            msg.headers = _raw_headers(headers)
             if new_body is not body:
                 if decoded_ok:
                     msg.content = new_body
@@ -630,7 +704,7 @@ class BlackwallAddon:
                 if url != r.pretty_url:
                     r.url = url
                 r.method = method
-                r.headers = Headers([(k.encode("utf-8"), str(v).encode("utf-8")) for k, v in headers])
+                r.headers = _raw_headers(headers)
                 if (body or b"") != (before or b""):
                     r.content = body or b""
         except Exception as exc:  # noqa: BLE001
@@ -653,7 +727,7 @@ class BlackwallAddon:
             before_body = resp.body
             if plugins.run_response("proxy", req, resp):
                 s.status_code, s.reason = resp.status, resp.reason
-                s.headers = Headers([(k.encode("utf-8"), str(v).encode("utf-8")) for k, v in resp.headers])
+                s.headers = _raw_headers(resp.headers)
                 if resp.body != before_body:
                     s.content = resp.body
         except Exception as exc:  # noqa: BLE001
@@ -670,7 +744,8 @@ class BlackwallAddon:
         set_cookies = flow.response.headers.get_all("set-cookie")
         if set_cookies:
             try:
-                session.jar_store(self.conn, flow.request.host, flow.request.path, set_cookies)
+                session.jar_store(self.conn, flow.request.host, flow.request.path,
+                                  [db.wire_text(c) for c in set_cookies])
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: cookie jar update failed: {exc}")
 
@@ -680,15 +755,15 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if msg is None:
             return
+        path, headers = self._head_text(msg, msg.path if phase == "request" else "")
         if phase == "request":
-            start = f"{msg.method} {msg.path} {msg.http_version}"
+            start = f"{msg.method} {path} {msg.http_version}"
         else:
             start = f"{msg.http_version} {msg.status_code} {msg.reason}"
         ok, body, decoded_ok = self._body_for_edit(flow, msg, f"intercept ({phase})")
         if not ok:
             return
         body = body or b""
-        headers = list(msg.headers.items(multi=True))
         _text, head, enc = intercept.render(start, headers, body)
         req = flow.request
         try:
@@ -741,6 +816,17 @@ class BlackwallAddon:
                 flow.metadata["bw_intercept_response"] = True
             flow.resume()
             db.intercept_finish(self.conn, row["id"], "error" if error else "done", error)
+        # New project / open project emptied the queue: nobody can decide any more. A held request is dropped, not
+        # sent: the project it belongs to is closed, and the scope may be another one now. A response goes on to
+        # the client. Neither is stored in the project that is open now.
+        for row_id in db.intercept_missing(self.conn, list(self.held)):
+            flow, phase = self.held.pop(row_id)[:2]
+            flow.metadata["bw_nostore"] = True
+            if phase == "request":
+                flow.metadata["bw_dropped"] = True
+            flow.resume()
+            if phase == "request" and flow.killable:
+                flow.kill()
         # Client or server went away while the message was held.
         for row_id, entry in list(self.held.items()):
             flow = entry[0]
@@ -756,9 +842,14 @@ class BlackwallAddon:
         msg = flow.request if phase == "request" else flow.response
         if new_head is not None:
             start, headers = new_head
+            # Undo _head_text: a head shown one character per byte goes back that way (a typed character latin-1
+            # does not have makes only its own value UTF-8); any other head, and text typed into it, is UTF-8.
+            per_byte = not head.isascii() and max(head) <= "\xff"
+            enc_text = db.wire_bytes if per_byte else str.encode
             if phase == "request":
                 method, path, version = intercept.parse_request_line(start)
-                msg.method, msg.path = method, path
+                msg.method = method
+                msg.data.path = enc_text(path)
                 if version:
                     msg.http_version = version
             else:
@@ -766,7 +857,7 @@ class BlackwallAddon:
                 msg.status_code, msg.reason = code, reason
                 if version:
                     msg.http_version = version
-            msg.headers = Headers([(k.encode("utf-8"), v.encode("utf-8")) for k, v in headers])
+            msg.headers = Headers([(enc_text(k), enc_text(v)) for k, v in headers])
         if new_body is not None:
             if decoded_ok:
                 msg.content = new_body          # re-applies Content-Encoding, fixes Content-Length
@@ -793,6 +884,7 @@ class BlackwallAddon:
     # -- Network settings (upstream proxy, client cert, listeners, pass-through) --
     async def _network_loop(self) -> None:
         applied = None
+        busy: list[str] = []
         while self._running:
             try:
                 wanted = netcfg.mitm_options(config.load()["network"], config.agent_listener_port())
@@ -800,7 +892,11 @@ class BlackwallAddon:
                     self._apply_network(wanted)
                     if applied is not None:
                         self._drop_tunnels(applied.get("ignore_hosts") or [], wanted.get("ignore_hosts") or [])
-                    applied = wanted
+                    applied, busy = wanted, []
+                failed = self._listen_errors()      # binding is asynchronous: looked at again on every pass
+                if failed != busy:
+                    busy = failed
+                    self._write_network_status("; ".join(failed) or None)
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: network settings loop: {exc}")
             await asyncio.sleep(1.0)
@@ -821,18 +917,30 @@ class BlackwallAddon:
                 except Exception as exc:  # noqa: BLE001
                     ctx.log.warn(f"Blackwall: could not close tunnel to {hostport}: {exc}")
 
+    @staticmethod
+    def _listen_errors() -> list[str]:
+        """The listeners that could not be opened (port in use, not allowed), as mitmproxy recorded them."""
+        servers = getattr(ctx.master.addons.get("proxyserver"), "servers", None) or ()
+        return [f"listener {s.mode.full_spec} is not open: {s.last_exception}"
+                for s in servers if s.last_exception and not s.is_running]
+
     def _apply_network(self, wanted: dict) -> None:
-        status = {"applied_at": time.time(), "options": wanted, "error": None,
-                  "listen": f"{ctx.options.listen_host or '127.0.0.1'}:{ctx.options.listen_port}"}
+        self._net_status = {"applied_at": time.time(), "options": wanted, "error": None,
+                            "listen": f"{ctx.options.listen_host or '127.0.0.1'}:{ctx.options.listen_port}"}
+        self._net_error = None      # of the options as a whole; a listener's own is added by _network_loop
         try:
             ctx.options.update(**wanted)
         except Exception as exc:  # noqa: BLE001 — keep the previous working options
-            status["error"] = str(exc)
+            self._net_error = str(exc)
             ctx.log.warn(f"Blackwall: network settings not applied: {exc}")
+        self._write_network_status(None)
+
+    def _write_network_status(self, listen_error: Optional[str]) -> None:
+        self._net_status["error"] = "; ".join(e for e in (self._net_error, listen_error) if e) or None
         try:
             self.conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
             self.conn.execute("INSERT OR REPLACE INTO proxy_status (key, value) VALUES ('network', ?)",
-                              (json.dumps(status),))
+                              (json.dumps(self._net_status),))
         except Exception:  # noqa: BLE001
             pass
 

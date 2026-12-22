@@ -7,12 +7,13 @@ The proxy addon renders a held message as raw HTTP text and puts it on the
 Editing contract: the UI edits text in a <textarea>, which normalises line endings
 to ``\\n``. To avoid corrupting what the user did not touch, the header block and
 the body are compared with the original separately; an unchanged part keeps its
-original bytes exactly.
+original bytes exactly. In a changed body the lines keep the line endings they had.
 
 Settings live in the shared runtime config (``config.load()["intercept"]``).
 """
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 DEFAULT_SKIP_EXT = [
@@ -94,8 +95,43 @@ def render(start_line: str, headers: list[tuple[str, str]], body: bytes) -> tupl
     return head + "\r\n\r\n" + text, head, enc
 
 
+# ASCII whitespace only: a header byte such as 0xA0 or 0x85 is shown as a character str.strip() would remove
+_WS = " \t\r\n\v\f"
+
+
 def _lf(s: str) -> str:
     return s.replace("\r\n", "\n")
+
+
+def _textarea(s: str) -> str:
+    """What a <textarea> makes of the text: every line ending is one \\n."""
+    return s.replace("\r\n", "\n").replace("\r", "\n")
+
+
+_LINE_END = re.compile("(\r\n|\r|\n)")
+
+
+def _restore_line_ends(original: str, edited: str, multipart: bool) -> str:
+    """Give the edited body the original's line endings, which the <textarea> turned into \\n. A line that can be
+    matched (the unchanged lines before and after the edit, and lines edited in place) keeps its own; a new line
+    gets CRLF in a multipart body and in a body that used nothing else, else \\n."""
+    old, new = _LINE_END.split(original), _LINE_END.split(edited)     # text, end, text, end, ..., text
+    o_text, o_end, n_text, n_end = old[::2], old[1::2], new[::2], new[1::2]
+    default = "\r\n" if multipart or (o_end and set(o_end) == {"\r\n"}) else "\n"
+    common = min(len(o_text), len(n_text))
+    head = next((i for i in range(common) if o_text[i] != n_text[i]), common)
+    tail = next((i for i in range(common - head) if o_text[-1 - i] != n_text[-1 - i]), common - head)
+    shift = len(o_text) - len(n_text)
+    for i, end in enumerate(n_end):
+        if end != "\n":
+            continue                 # not from a <textarea>: written on purpose
+        if i < head or not shift:
+            n_end[i] = o_end[i] if i < len(o_end) else default
+        elif i >= len(n_text) - tail:
+            n_end[i] = o_end[i + shift]
+        else:
+            n_end[i] = default
+    return "".join(t + e for t, e in zip(n_text, n_end + [""]))
 
 
 def split_text(text: str) -> tuple[str, str]:
@@ -107,21 +143,21 @@ def split_text(text: str) -> tuple[str, str]:
 
 def parse_head(head: str) -> tuple[str, list[tuple[str, str]]]:
     lines = [ln for ln in _lf(head).split("\n")]
-    while lines and not lines[0].strip():
+    while lines and not lines[0].strip(_WS):
         lines.pop(0)
     if not lines:
         raise ValueError("empty message: the first line must be the request/status line")
     headers: list[tuple[str, str]] = []
     for ln in lines[1:]:
-        if not ln.strip():
+        if not ln.strip(_WS):
             continue
         if ":" not in ln:
             raise ValueError(f"invalid header line (no ':'): {ln!r}")
         k, v = ln.split(":", 1)
-        if not k.strip():
+        if not k.strip(_WS):
             raise ValueError(f"invalid header line (empty name): {ln!r}")
-        headers.append((k.strip(), v.strip()))
-    return lines[0].strip(), headers
+        headers.append((k.strip(_WS), v.strip(_WS)))
+    return lines[0].strip(_WS), headers
 
 
 def diff_edit(original_head: str, original_body: bytes, encoding: str,
@@ -137,7 +173,10 @@ def diff_edit(original_head: str, original_body: bytes, encoding: str,
         new_head = parse_head(e_head)
     orig_text, _ = decode_body(original_body or b"")
     new_body = None
-    if e_body != _lf(orig_text):
+    # Compared as the <textarea> shows both, so a lone CR in a binary body is no edit.
+    if _textarea(edited).partition("\n\n")[2] != _textarea(orig_text):
+        multipart = re.search(r"(?im)^content-type:[ \t]*multipart/", _lf(e_head)) is not None
+        e_body = _restore_line_ends(orig_text, e_body, multipart)
         try:
             new_body = e_body.encode(encoding if encoding in ("utf-8", "latin-1") else "utf-8")
         except UnicodeEncodeError:  # typed a char latin-1 cannot hold
@@ -146,7 +185,7 @@ def diff_edit(original_head: str, original_body: bytes, encoding: str,
 
 
 def parse_request_line(line: str) -> tuple[str, str, Optional[str]]:
-    parts = line.split()
+    parts = [p for p in re.split(f"[{_WS}]+", line) if p]
     if len(parts) < 2:
         raise ValueError(f"invalid request line: expected 'METHOD /path HTTP/x', got {line!r}")
     return parts[0], parts[1], (parts[2] if len(parts) > 2 else None)

@@ -8,10 +8,12 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import sqlite3
 import time
 import zlib
-from typing import Any, Optional
+from itertools import islice
+from typing import Iterator, Optional
 
 from blackwall import paths
 
@@ -144,9 +146,10 @@ CREATE TABLE IF NOT EXISTS macros (
 """
 
 
-def connect() -> sqlite3.Connection:
-    """Open a connection in WAL mode. Each caller manages its own connection."""
-    conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None)
+def connect(any_thread: bool = False) -> sqlite3.Connection:
+    """Open a connection in WAL mode. Each caller manages its own connection. ``any_thread``: it may move from
+    thread to thread (a streamed answer runs each step in some worker thread), never two at a time."""
+    conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None, check_same_thread=not any_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
@@ -195,8 +198,85 @@ def jar_flag_legacy_defaults(conn: sqlite3.Connection, schema: str = "main") -> 
 flow_owner: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("blackwall_flow_owner", default=None)
 
 
-def _dumps(headers: Any) -> str:
-    return json.dumps(headers, ensure_ascii=False)
+# -- message bytes as text ----------------------------------------------------------------
+# mitmproxy hands header bytes over as UTF-8 text in which every byte that is not UTF-8 is a lone surrogate. SQLite
+# (and every UTF-8 encoder after it) refuses such a string, so it must be turned into plain text before it is stored.
+def wire_texts(parts: list[str]) -> list[str]:
+    """Header texts of ONE message as mitmproxy gives them -> storable texts that go out as the same bytes again.
+
+    The senders (``httpsend``, ``rawrequest.build_wire``) encode a head as latin-1, and as UTF-8 only when it has a
+    character latin-1 does not have. So a head that is UTF-8 with such a character (``ş``, an emoji) is kept
+    readable; every other one is written one character per byte (latin-1), as the tools store what they send."""
+    text = "".join(parts)
+    if text.isascii():
+        return parts
+    raw = text.encode("utf-8", "surrogateescape")
+    try:
+        raw.decode("utf-8").encode("latin-1")
+    except UnicodeDecodeError:
+        pass
+    except UnicodeEncodeError:
+        return parts
+    return [p.encode("utf-8", "surrogateescape").decode("latin-1") for p in parts]
+
+
+def wire_text(s: str) -> str:
+    return wire_texts([s])[0]
+
+
+def wire_bytes(s: str) -> bytes:
+    """A stored header text -> its bytes: latin-1, else UTF-8 (the rule of the senders)."""
+    try:
+        return s.encode("latin-1")
+    except UnicodeEncodeError:
+        return s.encode("utf-8", "surrogateescape")
+
+
+_ESCAPED_BYTES = re.compile("[\udc80-\udcff]+")
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def _storable(s):
+    """Last guard before SQLite: a string with lone surrogates as text that can be encoded, anything else as is."""
+    if not isinstance(s, str) or not _SURROGATES.search(s):
+        return s
+    try:
+        return wire_text(s)
+    except UnicodeEncodeError:           # not escaped bytes: half of a surrogate pair (cut JSON text)
+        return _SURROGATES.sub("\ufffd", s)
+
+
+def _storable_url(s):
+    """The same for a path or URL: a byte that is not UTF-8 is percent-encoded, as the tools send it."""
+    if not isinstance(s, str):
+        return s
+    return _storable(_ESCAPED_BYTES.sub(
+        lambda m: "".join(f"%{b:02X}" for b in m.group(0).encode("utf-8", "surrogateescape")), s))
+
+
+def _dumps(headers) -> str:
+    return json.dumps([[_storable(k), _storable(v)] for k, v in headers], ensure_ascii=False)
+
+
+_FLOW_INSERT = (
+    "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
+    " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
+    " resp_plain, owner, foreign_host) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+
+
+def _flow_values(r: dict) -> tuple:
+    """The values of ``_FLOW_INSERT`` for one flow given as insert_flow's keyword arguments."""
+    method, host = _storable(r["method"]), _storable(r["host"])
+    path, req_headers, resp_headers = _storable_url(r["path"]), r["req_headers"], r.get("resp_headers")
+    return (
+        r["created_at"] if r.get("created_at") is not None else time.time(),
+        r["source"], method, _storable(r["scheme"]), host, r["port"], path, _storable_url(r["url"]),
+        _storable(r.get("http_version")), _dumps(req_headers), r.get("req_body"), r.get("status_code"),
+        _storable(r.get("reason")), _dumps(resp_headers) if resp_headers is not None else None,
+        r.get("resp_body"), r.get("duration_ms"), _storable(r.get("error")),
+        _plain(r.get("resp_body"), resp_headers),
+        r["owner"] if r.get("owner") is not None else flow_owner.get(),
+        _foreign_marker(host, path, method, req_headers))
 
 
 def insert_flow(
@@ -221,40 +301,11 @@ def insert_flow(
     created_at: Optional[float] = None,
     owner: Optional[str] = None,
 ) -> int:
-    plain = _plain(resp_body, resp_headers)
-    owner = owner if owner is not None else flow_owner.get()
-    foreign = _foreign_marker(host, path, method, req_headers)
-    cur = conn.execute(
-        """
-        INSERT INTO flows (
-            created_at, source, method, scheme, host, port, path, url, http_version,
-            req_headers, req_body, status_code, reason, resp_headers, resp_body,
-            duration_ms, error, resp_plain, owner, foreign_host
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            created_at if created_at is not None else time.time(),
-            source,
-            method,
-            scheme,
-            host,
-            port,
-            path,
-            url,
-            http_version,
-            _dumps(req_headers),
-            req_body,
-            status_code,
-            reason,
-            _dumps(resp_headers) if resp_headers is not None else None,
-            resp_body,
-            duration_ms,
-            error,
-            plain,
-            owner,
-            foreign,
-        ),
-    )
+    cur = conn.execute(_FLOW_INSERT, _flow_values(dict(
+        source=source, method=method, scheme=scheme, host=host, port=port, path=path, url=url,
+        http_version=http_version, req_headers=req_headers, req_body=req_body, status_code=status_code,
+        reason=reason, resp_headers=resp_headers, resp_body=resp_body, duration_ms=duration_ms, error=error,
+        created_at=created_at, owner=owner)))
     return int(cur.lastrowid)
 
 
@@ -269,24 +320,10 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
     write hundreds of flows per commit instead of one fsync each."""
     if not rows:
         return 0
-    data = []
-    ctx_owner = flow_owner.get()
-    for r in rows:
-        resp_headers = r.get("resp_headers")
-        data.append((
-            r.get("created_at") if r.get("created_at") is not None else time.time(), r["source"], r["method"],
-            r["scheme"], r["host"], r["port"], r["path"], r["url"], r.get("http_version"),
-            _dumps(r["req_headers"]), r.get("req_body"), r.get("status_code"), r.get("reason"),
-            _dumps(resp_headers) if resp_headers is not None else None, r.get("resp_body"),
-            r.get("duration_ms"), r.get("error"), _plain(r.get("resp_body"), resp_headers),
-            r.get("owner") if r.get("owner") is not None else ctx_owner,
-            _foreign_marker(r["host"], r["path"], r["method"], r["req_headers"])))
+    data = [_flow_values(r) for r in rows]
     conn.execute("BEGIN")
     try:
-        conn.executemany(
-            "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
-            " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
-            " resp_plain, owner, foreign_host) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", data)
+        conn.executemany(_FLOW_INSERT, data)
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -330,7 +367,7 @@ def backfill_plain(conn: sqlite3.Connection, batch: int = 300) -> int:
     row = conn.execute("SELECT value FROM scan_meta WHERE key='plain_upto'").fetchone()
     upto = int(row["value"]) if row else 0
     rows = conn.execute(
-        "SELECT id, resp_headers, resp_body, resp_plain IS NULL AS missing FROM flows"
+        "SELECT id, created_at, resp_headers, resp_body, resp_plain IS NULL AS missing FROM flows"
         " WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
     if not rows:
         return 0
@@ -338,9 +375,15 @@ def backfill_plain(conn: sqlite3.Connection, batch: int = 300) -> int:
         if r["missing"] and r["resp_body"] and r["resp_headers"] and "content-encoding" in r["resp_headers"].lower():
             plain = _plain(r["resp_body"], json.loads(r["resp_headers"]))
             if plain is not None:
-                conn.execute("UPDATE flows SET resp_plain = ? WHERE id = ?", (plain, r["id"]))
-    conn.execute("INSERT INTO scan_meta (key, value) VALUES ('plain_upto', ?)"
-                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value", (str(rows[-1]["id"]),))
+                conn.execute("UPDATE flows SET resp_plain = ? WHERE id = ? AND created_at = ?",
+                             (plain, r["id"], r["created_at"]))
+    # Another project may have been opened meanwhile (its ids start at 1 again): created_at tells its flow from the
+    # one read above, and the bookmark is only written while the last flow read is still there.
+    last = rows[-1]
+    conn.execute("INSERT INTO scan_meta (key, value) SELECT 'plain_upto', ?"
+                 " WHERE EXISTS (SELECT 1 FROM flows WHERE id = ? AND created_at = ?)"
+                 " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 (str(last["id"]), last["id"], last["created_at"]))
     return len(rows)
 
 
@@ -353,11 +396,14 @@ def _ext(path: str) -> str:
     return last.rsplit(".", 1)[-1].lower() if "." in last else ""
 
 
-def list_flows(
+def list_flows(conn: sqlite3.Connection, *, limit: int = 200, offset: int = 0, **filters) -> list[dict]:
+    """One page of ``iter_flows`` (same filters)."""
+    return list(islice(iter_flows(conn, **filters), offset, offset + max(limit, 1)))
+
+
+def iter_flows(
     conn: sqlite3.Connection,
     *,
-    limit: int = 200,
-    offset: int = 0,
     q: Optional[str] = None,
     body_q: Optional[str] = None,
     methods: Optional[list[str]] = None,
@@ -377,7 +423,7 @@ def list_flows(
     mask_body=None,                            # callable(stored request body) -> text searched by body_q
     mask_url=None,                             # callable(url or path) -> text searched by q / path filters
     mask_headers=None,                         # callable(stored headers JSON) -> text searched by body_q
-) -> list[dict]:
+) -> Iterator[dict]:
     """Summary rows for the History table (bodies excluded), with filters.
 
     ``mask_body`` / ``mask_url`` / ``mask_headers`` (agent callers): the searches and path filters run on what the
@@ -450,8 +496,6 @@ def list_flows(
         sql += " WHERE " + " AND ".join(where)
     # after_id pages forward (oldest first, no gaps); otherwise newest first (History table)
     sql += " ORDER BY id ASC" if after_id is not None else " ORDER BY id DESC"
-    out: list[dict] = []
-    skipped = 0
     for r in conn.execute(sql, args):
         if hide_static and _ext(r["path"]) in STATIC_EXT:
             continue
@@ -459,13 +503,7 @@ def list_flows(
             continue
         if row_filter is not None and not row_filter(dict(r)):
             continue
-        if skipped < offset:
-            skipped += 1
-            continue
-        out.append(dict(r))
-        if len(out) >= limit:
-            break
-    return out
+        yield dict(r)
 
 
 def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[str],
@@ -480,13 +518,20 @@ def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[st
 # incremental and stops once the output passes MAX_DECODED_BODY.
 MAX_DECODED_BODY = 16 * 1024 * 1024
 _DECODE_STEP = 256 * 1024
+_INFLATE_STEP = 8 * 1024        # input per call: zlib copies what follows a gzip member, so keep that short
+MAX_GZIP_MEMBERS = 10_000       # more (tiny or empty members) is a decoding bomb: cut there, as over the size limit
 
 
 def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool]:
     out = bytearray()
-    d = zlib.decompressobj(wbits)
-    buf = data
+    view, pos, members = memoryview(data), 0, 1        # pos: input handed to zlib so far
+    d, buf = zlib.decompressobj(wbits), b""
     while True:
+        if not buf:
+            if pos >= len(view):     # input used up before the end of the stream: keep what decoded
+                return bytes(out), False
+            buf = view[pos:pos + _INFLATE_STEP]
+            pos += len(buf)
         try:
             out += d.decompress(buf, limit + 1 - len(out))
         except zlib.error as exc:
@@ -495,13 +540,13 @@ def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool]:
             return bytes(out[:limit]), True
         buf = d.unconsumed_tail
         if d.eof:
-            rest = d.unused_data
-            if wbits == 47 and rest[:2] == b"\x1f\x8b":   # another gzip member follows
-                d, buf = zlib.decompressobj(wbits), rest
-                continue
-            return bytes(out), False
-        if not buf:          # input used up before the end of the stream: keep what decoded
-            return bytes(out), False
+            pos -= len(d.unused_data)
+            if wbits != 47 or view[pos:pos + 2] != b"\x1f\x8b":
+                return bytes(out), False
+            members += 1             # another gzip member follows
+            if members > MAX_GZIP_MEMBERS:
+                return bytes(out), True
+            d, buf = zlib.decompressobj(wbits), b""
 
 
 def _gunzip(data: bytes, limit: int) -> tuple[bytes, bool]:
@@ -594,7 +639,7 @@ def decode_content(body: Optional[bytes], headers: list) -> tuple[Optional[bytes
     return body, removed
 
 
-def _row_to_detail(row: sqlite3.Row) -> dict:
+def flow_detail(row: sqlite3.Row) -> dict:
     d = dict(row)
     d.pop("resp_plain", None)            # search copy only; the UI decodes resp_body itself
     d.pop("foreign_host", None)          # bookkeeping (hostguard.replay_allow), not part of the flow
@@ -634,7 +679,7 @@ def get_flow(conn: sqlite3.Connection, flow_id: int) -> Optional[dict]:
     row = conn.execute("SELECT * FROM flows WHERE id = ?", (flow_id,)).fetchone()
     if row is None:
         return None
-    return _row_to_detail(row)
+    return flow_detail(row)
 
 
 def get_flow_raw(conn: sqlite3.Connection, flow_id: int) -> Optional[sqlite3.Row]:
@@ -682,8 +727,12 @@ def ws_flow_start(
         VALUES (?,?,?,?,?,?, 'open')
         ON CONFLICT(flow_id) DO UPDATE SET state='open'
         """,
-        (flow_id, created_at, host, port, path, url),
+        (flow_id, created_at, _storable(host), port, _storable_url(path), _storable_url(url)),
     )
+
+
+def ws_flow_known(conn: sqlite3.Connection, flow_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone() is not None
 
 
 def ws_flow_end(
@@ -701,7 +750,7 @@ def ws_flow_end(
         SET state=?, closed_at=?, close_code=?, close_reason=?
         WHERE flow_id=?
         """,
-        (state, closed_at, close_code, close_reason, flow_id),
+        (state, closed_at, close_code, _storable(close_reason), flow_id),
     )
 
 
@@ -834,7 +883,8 @@ def intercept_add(conn: sqlite3.Connection, *, phase: str, flow_key: str, method
     cur = conn.execute(
         "INSERT INTO intercepts (created_at, phase, flow_key, method, url, host, status_code,"
         " head, body, encoding) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (time.time(), phase, flow_key, method, url, host, status_code, head, body, encoding),
+        (time.time(), phase, flow_key, _storable(method), _storable_url(url), _storable(host), status_code,
+         _storable(head), body, encoding),
     )
     return int(cur.lastrowid)
 
@@ -858,6 +908,15 @@ def intercept_decided(conn: sqlite3.Connection, ids: list[int]) -> list[dict]:
         f"SELECT * FROM intercepts WHERE id IN ({q}) AND state IN ('forward','drop')", ids
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def intercept_missing(conn: sqlite3.Connection, ids: list[int]) -> list[int]:
+    """The ids among `ids` that have no row any more (another project was opened: the queue was cleared)."""
+    if not ids:
+        return []
+    q = ",".join("?" * len(ids))
+    known = {r[0] for r in conn.execute(f"SELECT id FROM intercepts WHERE id IN ({q})", ids)}
+    return [i for i in ids if i not in known]
 
 
 def intercept_decide(conn: sqlite3.Connection, item_id: int, state: str, *,
@@ -965,7 +1024,7 @@ def macro_delete(conn: sqlite3.Connection, macro_id: int) -> int:
 
 def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, message: str) -> None:
     conn.execute("INSERT INTO plugin_log (created_at, process, plugin, level, message) VALUES (?,?,?,?,?)",
-                 (time.time(), process, plugin, level, message))
+                 (time.time(), process, plugin, level, _storable(message)))
     conn.execute("DELETE FROM plugin_log WHERE id < (SELECT MAX(id) - 1000 FROM plugin_log)")
 
 
