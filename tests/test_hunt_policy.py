@@ -154,6 +154,24 @@ def test_25_a_websocket_message_that_is_not_utf8_is_masked_too():
     assert agentpolicy.mask_ws_message({**msg, "direction": "s2c"})["content"] == msg["content"]
 
 
+def test_25_the_part_headers_may_hold_more_lines_and_only_the_value_is_masked():
+    more = "X-A: b\r\n" * 30
+    text = (f'--b\r\nContent-Disposition: form-data; name="user"\r\n\r\nann\r\n--b\r\n{more}'
+            f'Content-Disposition: form-data; filename="x"; name="new_password"\r\n{more}\r\nhunter2\r\n--b\n'
+            'Content-Disposition: form-data; name="pwd"\n\n\n--b--')
+    assert agentpolicy.mask_passwords(text) == (text.replace("hunter2", agentpolicy.MASK), ["new_password"])
+    assert agentpolicy.mask_passwords(text.replace("hunter2", ""))[1] == []
+
+
+@pytest.mark.parametrize("unit", ['form-data; name="a"', 'form-data; name="a"\r\n', "form-data;", 'name="a"', '"a":"'])
+@pytest.mark.parametrize("tail", [b"", b"\xff"])
+def test_25_masking_takes_no_time_on_a_hostile_body(unit, tail):
+    raw = ('form-data; name="a"' + unit * (100_000 // len(unit))).encode() + tail
+    t0 = time.monotonic()
+    agentpolicy._mask_body(db._decode_body(raw))
+    assert time.monotonic() - t0 < 1.5
+
+
 # -- 26 / 27 / 28: run_authz cost and approval --------------------------------------------------
 def test_26_a_run_with_replace_costs_what_it_can_send(agent_api, lab):
     page = "<p>" + "lorem ipsum dolor " * 60 + "</p>"
@@ -173,6 +191,28 @@ def test_26_a_run_with_replace_costs_what_it_can_send(agent_api, lab):
     agentpolicy.reset_run("agent-token")
     _rows(agent_api, _authz(agent_api, flow_ids=[fid]))
     assert _used(agent_api) == 5                                              # without replace: as before
+
+
+def test_26_a_host_wide_run_is_charged_for_the_flows_it_selects(agent_api, lab, monkeypatch):
+    _flow(lab, "GET", "/doc/1001")
+    body = {"host": "127.0.0.1", "replace": [{"from": "1001", "to": "1002"}], "swap_with_privileged": True}
+    r = _authz(agent_api, **body)               # max_requests at its default of 200: no "large job"
+    assert r.status_code == 200, r.text
+    _rows(agent_api, r)
+    assert _used(agent_api) == 6
+    real = agentpolicy._decide
+
+    def decide(*a, **kw):                       # pages recorded after the policy counted are not sent for free
+        for i in range(3):
+            _flow(lab, "GET", f"/later/{i}")
+        return real(*a, **kw)
+    monkeypatch.setattr(agentpolicy, "_decide", decide)
+    r = _authz(agent_api, **body)
+    monkeypatch.setattr(agentpolicy, "_decide", real)
+    assert len(_rows(agent_api, r)["rows"]) == 1 and r.json()["not_tested"] == 3 and _used(agent_api) == 12
+    for i in range(170):
+        _flow(lab, "GET", f"/p/{i}")
+    assert _authz(agent_api, **body).status_code == 428         # 174 x 6: a large job by what it really sends
 
 
 def _pending():

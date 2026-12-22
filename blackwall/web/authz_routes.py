@@ -214,7 +214,8 @@ async def api_authz(body: AuthzIn):
     selected_run = sel["run"]
     judged = agentpolicy.authz_judged.get()
     if judged is not None:      # an agent's call: a state-changing request recorded since the policy looked is left out
-        bases = [(f, b) for f, b in bases if (k := agentpolicy.authz_write_key(f, b)) is None or k in judged]
+        judged_writes, charged = judged                 # ... and no more flows are sent than were charged
+        bases = [(f, b) for f, b in bases if (k := agentpolicy.authz_write_key(f, b)) is None or k in judged_writes][:charged]
     if not bases and not writes and sel["other_host"]:
         raise HTTPException(400, f"nothing was tested: the URL of all {sel['other_host']} matching request(s) names another "
                                  "host than the one given; name them in flow_ids to test them")

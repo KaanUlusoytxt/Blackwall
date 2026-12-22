@@ -149,13 +149,40 @@ PASSWORD_FIELDS = frozenset({
 _JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
 _JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200})"\s*:')
 _FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
-_MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
+_PART_NAME_RE = re.compile(r'\bname="([^"\r\n]{1,64})"')
 
 
 def is_password_field(name: str) -> bool:
     parts = [p for p in re.split(r"[\[\]]", str(name)) if p]      # user[password] -> password
     name = parts[-1] if parts else ""
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
+
+
+def _mask_multipart(text: str, masked: list[str]) -> str:
+    """The value line of every multipart part named like a password replaced by MASK (names added to ``masked``).
+    One pass over the lines: the text is the target's choice, and a regex over whole parts can take minutes."""
+    if "form-data;" not in text:
+        return text
+    lines = text.split("\n")
+    in_head, field = False, None        # inside the header lines of a part; the password name seen there
+    value_next = False
+    for i, line in enumerate(lines):
+        bare = line[:-1] if line.endswith("\r") else line
+        if value_next:
+            value_next = False
+            if bare:
+                masked.append(field)
+                lines[i] = MASK + line[len(bare):]
+                field = None
+                continue
+            field = None
+        _, disposition, rest = bare.partition("form-data;")
+        if disposition:
+            in_head = True
+            field = field or next((n for n in _PART_NAME_RE.findall(rest) if is_password_field(n)), None)
+        elif in_head and not bare:
+            in_head, value_next = False, field is not None
+    return "\n".join(lines)
 
 
 def _too_deep(text: str) -> tuple[str, list[str]]:
@@ -225,18 +252,12 @@ def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
             return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
         return m.group(0)
 
-    def multipart(m: re.Match) -> str:
-        if is_password_field(m.group(2)) and m.group(3):
-            masked.append(m.group(2))
-            return m.group(1) + MASK
-        return m.group(0)
-
     def form_pair(m: re.Match) -> str:
         if is_password_field(unquote_plus(m.group(1))) and m.group(2):
             masked.append(unquote_plus(m.group(1)))
             return f"{m.group(1)}={MASK}"
         return m.group(0)
-    out_text = _FORM_PAIR_RE.sub(form_pair, _MULTIPART_RE.sub(multipart, _JSON_PAIR_RE.sub(json_pair, text)))
+    out_text = _FORM_PAIR_RE.sub(form_pair, _mask_multipart(_JSON_PAIR_RE.sub(json_pair, text), masked))
     return (out_text, sorted(set(masked))) if masked else (text, [])
 
 
@@ -544,9 +565,10 @@ _runs: dict[str, Run] = {}
 # rule's login macro) is charged to the same budget (``charge_extra``).
 current: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar("blackwall_agent_budget",
                                                                                      default=None)
-# The run_authz call in progress: the state-changing History requests the policy judged (``authz_write_key``). The
-# engine selects again when the job starts and replays no other one: a DELETE recorded in between was never approved.
-authz_judged: contextvars.ContextVar[Optional[frozenset]] = contextvars.ContextVar("blackwall_authz_judged", default=None)
+# The run_authz call in progress: the state-changing History requests the policy judged (``authz_write_key``) and how
+# many flows it charged. The engine selects again when the job starts, replays no other state-changing request (a
+# DELETE recorded in between was never approved) and no more flows than were charged.
+authz_judged: contextvars.ContextVar[Optional[tuple[frozenset, int]]] = contextvars.ContextVar("blackwall_authz_judged", default=None)
 _approvals: dict[str, dict] = {}
 _ended: dict[str, None] = {}        # minted tokens that ended (revoked / expired), oldest first: a call still in
 MAX_ENDED = 4096                    # progress may start nothing more. Token ids are random and never used again.
@@ -844,20 +866,20 @@ def _hops(follow: bool) -> int:
 
 
 def _authz_flows(b: dict, cap: int) -> tuple[int, list]:
-    """(how many History flows the job will test at most, the ``(flow id, request)`` pairs it will REPLAY). The
+    """(how many History flows are charged, the ``(flow id, request)`` pairs it will REPLAY). The
     selection is the engine's own (``web.app.authz_selection``: same source filter, row window, dedup, agent
     scope filter, ``skip_writes`` and cap), so old requests cannot be pushed out of a shorter window here while
     the engine still replays them."""
     ids = [int(i) for i in list(b.get("flow_ids") or [])[:500]]
     if not ids and not b.get("host"):
-        return cap, []
+        return 0, []
     conn = db.connect()
     try:
         sel = _engine().authz_selection(conn, ids, b.get("host"), b.get("path_prefix"), bool(b.get("skip_writes")),
                                         cap, True)
     finally:
         conn.close()
-    return (len(ids) if ids else cap), sel["bases"]
+    return (len(ids) if ids else len(sel["bases"])), sel["bases"]
 
 
 def _authz_fact(base) -> dict:
@@ -1188,7 +1210,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
     detail: list[str] = []
-    writes: Optional[frozenset] = None
+    judged: Optional[tuple[frozenset, int]] = None
     if tool == "send_request":
         cost, facts, summ = _plan_send_request(m)
     elif tool == "run_intruder":
@@ -1200,6 +1222,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cost, detail, summ, unsafe, writes = _plan_authz(b)
         if unsafe:
             cats.append("unsafe_method")        # replays of state-changing flows (low / no / privileged session)
+        judged = (writes, summ["flows"])
         b = {**b, "state_changing_flows": sorted(writes)}       # part of the fingerprint: another selection asks again
     elif tool == "probe_hosts":
         from blackwall import recon
@@ -1268,7 +1291,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
     return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
-            "canon": b if m is not None else None, "authz_writes": writes}
+            "canon": b if m is not None else None, "authz_judged": judged}
 
 
 def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
@@ -1768,7 +1791,7 @@ async def handle(request, call_next, key: str, label: str = ""):
             if used and used["status"] == "used":
                 used["status"] = "approved"
         raise
-    authz_judged.set(d.get("authz_writes"))
+    authz_judged.set(d.get("authz_judged"))
     try:
         resp = await call_next(request)
         if resp.status_code >= 400 or d["job"] or tool == "find_subdomains":
