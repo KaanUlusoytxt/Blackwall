@@ -348,7 +348,8 @@ function bytesToEditorText(bytes) {
   for (const [tx, a, b] of segs) {
     if (tx) {
       if (hex) { out += "{{hex:" + hex + "}}"; hex = ""; }
-      out += String.fromCharCode(...bytes.slice(a, b));
+      // in chunks: a long run spread into one call is more arguments than the engine takes
+      for (let i = a; i < b; i += 0x8000) out += String.fromCharCode(...bytes.subarray(i, Math.min(b, i + 0x8000)));
     } else {
       for (let i = a; i < b; i++) hex += bytes[i].toString(16).padStart(2, "0");
     }
@@ -601,8 +602,10 @@ async function jwtDecode() {
   });
   const data = await res.json();
   if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
-  $("#jwt-header").value = pretty(data.header);
-  $("#jwt-payload").value = pretty(data.payload);
+  // Shown from the token's own text: a number above 2^53 changes when JavaScript parses it.
+  const [h, p] = token.split(".");
+  $("#jwt-header").value = jwtSegmentText(h) ?? pretty(data.header);
+  $("#jwt-payload").value = jwtSegmentText(p) ?? pretty(data.payload);
   $("#jwt-out").textContent = t("js.jwtOut", {
     alg: data.alg,
     parts: data.parts,
@@ -615,18 +618,48 @@ function pretty(v) {
   try { return JSON.stringify(v, null, 2); } catch { return String(v); }
 }
 
-function parseJsonField(sel, label) {
-  const txt = $(sel).value.trim();
-  try { return JSON.parse(txt); }
+// JSON text indented like JSON.stringify(v, null, 2), with every number and key order as written.
+function jsonIndent(text) {
+  JSON.parse(text);      // throws when it is not JSON
+  const toks = text.match(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s{}[\],:"]+/g);
+  let out = "", depth = 0;
+  const nl = () => "\n" + "  ".repeat(depth);
+  toks.forEach((tok, i) => {
+    if (tok === "{" || tok === "[") { depth++; out += tok + (/[}\]]/.test(toks[i + 1][0]) ? "" : nl()); }
+    else if (tok === "}" || tok === "]") { depth--; out += (/[{[]/.test(toks[i - 1][0]) ? "" : nl()) + tok; }
+    else if (tok === ",") out += tok + nl();
+    else if (tok === ":") out += ": ";
+    else out += tok[0] === '"' ? JSON.stringify(JSON.parse(tok)) : tok;
+  });
+  return out;
+}
+
+// The text of a token segment: indented when it is JSON, else null.
+function jwtSegmentText(seg) {
+  try {
+    const bin = atob(seg.replace(/-/g, "+").replace(/_/g, "/"));
+    return jsonIndent(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+  } catch { return null; }
+}
+
+// The JSON text of a box, checked but not converted (the engine parses it, large integers included).
+// `empty` is used for an empty box; without it an empty box is an error.
+function jsonField(sel, label, empty) {
+  const txt = $(sel).value.trim() || empty || "";
+  try { JSON.parse(txt); return txt; }
   catch (e) { throw new Error(t("js.invalidJson", { label, msg: e.message })); }
+}
+
+// A request body whose payload and header are the JSON texts as typed.
+function jwtBody(fields, payload, header) {
+  return JSON.stringify(fields).slice(0, -1) + `,"payload":${payload},"header":${header}}`;
 }
 
 async function jwtSign(alg, opts = {}) {
   try {
-    const payload = parseJsonField("#jwt-payload", "Payload");
-    let header = {};
-    try { header = parseJsonField("#jwt-header", "Header"); } catch { header = {}; }
-    const body = { payload, alg, secret: $("#jwt-secret").value, header };
+    const payload = jsonField("#jwt-payload", "Payload");
+    const header = jsonField("#jwt-header", "Header", "{}");
+    const body = { alg, secret: $("#jwt-secret").value };
     // RS256: send the private key already in the box so repeated signs reuse it.
     if (alg === "RS256") {
       body.private_key_pem = $("#jwt-privkey").value.trim();
@@ -638,7 +671,7 @@ async function jwtSign(alg, opts = {}) {
     }
     const res = await fetch("/api/jwt/sign", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: jwtBody(body, payload, header),
     });
     const data = await res.json();
     if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
@@ -712,15 +745,16 @@ function mrCandidateBlock(cand, index) {
 async function recoverModulus() {
   const t1 = $("#jwt-mr-1").value.trim(), t2 = $("#jwt-mr-2").value.trim();
   if (!t1 || !t2) { $("#jwt-mr-state").textContent = t("js.mrNeedTwo"); return; }
-  let payload = {}; try { payload = parseJsonField("#jwt-payload", "Payload"); } catch {}
-  let header = {}; try { header = parseJsonField("#jwt-header", "Header"); } catch {}
+  let payload, header;
+  try { payload = jsonField("#jwt-payload", "Payload", "{}"); header = jsonField("#jwt-header", "Header", "{}"); }
+  catch (e) { $("#jwt-mr-state").textContent = t("js.errPrefix") + e.message; return; }
   $("#jwt-mr-results").innerHTML = "";
   $("#jwt-mr-state").textContent = t("js.mrComputing");
   const btn = $("#jwt-mr-go"); btn.disabled = true;
   try {
     const res = await fetch("/api/jwt/recover-modulus", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token1: t1, token2: t2, payload, header }),
+      body: jwtBody({ token1: t1, token2: t2 }, payload, header),
     });
     const data = await res.json();
     if (!res.ok) { $("#jwt-mr-state").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
@@ -864,8 +898,7 @@ const psetCache = [];
 function rawFromFlow(f) {
   const line = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
-  return line + "\n" + hdr + "\n\n" + body;
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
 }
 
 // Derive the target from the flow's structural fields (same logic as Repeater:
@@ -1850,8 +1883,7 @@ const raceSel = { idx: null };
 function raceRawFromFlow(f) {
   const line = `${f.method} ${f.path} HTTP/1.1`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
-  return line + "\n" + hdr + "\n\n" + body;
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
 }
 
 builtinListsFill($("#race-builtin"), (items) => {
