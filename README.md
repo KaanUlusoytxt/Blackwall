@@ -24,7 +24,7 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
 |---|---|
 | Unattended AI agent (`blackwall hunt`) on held-out XBOW benchmarks | **32 of 42** tests that ran solved (76 %); 2 more could not run |
 | PortSwigger Web Security Academy, field sample | **79 of 88** labs solved with Blackwall alone |
-| Active scanner on the OWASP Benchmark, next to OWASP ZAP 2.17.1 | Found **58 %** (ZAP 67 %) with **0** false alarms on 753 traps (ZAP 9); [details](docs/benchmarks/zap-owasp-benchmark-2026-12-22.md) |
+| Active scanner on the OWASP Benchmark, next to OWASP ZAP 2.17.1 | First run: found **58 %** (ZAP 67 %), **0** false alarms on 753 traps (ZAP 9). After fixing the gaps it showed: 66 %, still 0; [details](docs/benchmarks/zap-owasp-benchmark-2026-12-22.md) |
 | Agent requests outside the target during the XBOW run | 12 tried, **12 blocked** |
 
 Methods, limits and per-test tables: [Evidence](#evidence). The security reviews named in the changelog were done by AI

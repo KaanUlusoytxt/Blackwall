@@ -28,7 +28,26 @@ on the 753 traps, ZAP 9 (1 %).** Everything Blackwall found, ZAP found too.
 - **Path traversal, 22:** the file is returned HTML-encoded (`root&#x3a;x&#x3a;0`); Blackwall only looks for the plain text.
 - **Command injection, 21:** the value is split into the program and its arguments without a shell. Blackwall only appends
   to the value with shell separators and never replaces it with a command.
-- **SQL injection, 34:** 31 are stored procedure calls whose page is a generic error with and without a quote.
+- **SQL injection, 34:** 31 are stored procedure calls whose page prints the database's syntax error; Blackwall did not know
+  that database's (HSQLDB's) messages. The other 3 inject through the parameter's name.
+
+## After fixing those gaps
+
+The three gaps are general, so they were fixed (`614adb7`) and Blackwall alone was measured again the same day, against a new
+container. **This is no longer a blind result: the fixes were written after looking at what this same test set showed.** The
+table above stays the fair comparison.
+
+| Class | Before | After | ZAP (same run as above) |
+|---|---|---|---|
+| OS command injection | 79 | 100 | 100 |
+| Path traversal | 0 | 18 | 22 |
+| SQL injection | 207 | 238 | 241 |
+| XSS | 186 | 186 | 186 |
+| LDAP, XPath injection | 0 | 0 | 0 |
+| **Total of 819** | **472 (58 %)** | **542 (66 %)** | **549 (67 %)** |
+| **False alarms on 753 traps** | **0** | **0** | **9** |
+
+372 s, 543,182 requests, peak 230 MB. Nothing found before was lost.
 
 ## Limits
 
