@@ -4,10 +4,17 @@ Real case (PortSwigger "Modifying serialized objects"): the session cookie was
 edited to admin=b:1 in Repeater, the jar silently put the original b:0 back and
 the request came back 401.
 """
-from blackwall import session
+import pytest
+
+from blackwall import db, session
 
 CFG = {"session": {"cookie_jar": {"enabled": True, "from_proxy": True,
                                   "tools": ["repeater", "intruder", "scanner"]}, "rules": []}}
+
+
+@pytest.fixture(autouse=True)
+def _database():
+    db.init_db()            # the jar table is read; this file may be the first one of its worker
 
 
 def _prep(monkeypatch, tool, headers, macro_results=()):
