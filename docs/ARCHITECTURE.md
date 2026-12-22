@@ -106,7 +106,6 @@ Paths are under `blackwall/`.
 | `base.py`, `spec.py` | Limits and kinds; the fields of a proof and how often each flow is replayed |
 | `flows.py`, `markers.py`, `boolean.py` | How stored requests differ; whether the tester wrote the marker; the boolean payload |
 | `checks.py` | Static rules, before anything is sent |
-| `scripturl.py` | Whether an echoed `javascript:` URL is one a browser runs on load (`<iframe src>` only) |
 | `planning.py`, `replay.py`, `slots.py` | Requests and cost; sending and comparing; concurrency |
 | `kinds.py`, `retesting.py` | One function per kind and `run`; replay after a fix |
 | `store.py` | The `agent_findings` table |

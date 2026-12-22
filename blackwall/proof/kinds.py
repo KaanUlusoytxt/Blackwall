@@ -20,7 +20,6 @@ from blackwall.proof.flows import (
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
 from blackwall.proof.planning import _owner_rows
-from blackwall.proof.scripturl import EXAMPLE, script_url
 from blackwall.proof.replay import (
     GONE, Replayer, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
 )
@@ -34,32 +33,50 @@ def _is_html(d: dict) -> bool:
     (both rules are shared with the active scanner). With several Content-Type headers each must be such a type: which
     one counts is the browser's choice."""
     hs = d.get("resp_headers") or []
-    types = [str(v) for k, v in hs if str(k).lower() == "content-type"]
+    types = _content_types(d)
     return bool(types) and all(map(active.html_type, types)) and not active.not_rendered(d.get("status_code"), hs)
 
 
-def _no_breakout(text: str, marker: str, headers=()) -> tuple[str, str]:
-    """(why the verbatim echo of ``marker`` proves no XSS, "" if it does; how it runs without leaving its place). It
-    proves one when an occurrence changes how the page is parsed where it lands (shared with the active scanner's
-    context parser), or when it is a javascript: URL a browser runs there (``scripturl``)."""
+def _content_types(d: dict) -> list[str]:
+    return [str(v) for k, v in d.get("resp_headers") or [] if str(k).lower() == "content-type"]
+
+
+# Charsets in which every ASCII byte is the character the engine reads. In another one (UTF-16, ISO-2022-JP, Shift_JIS)
+# the browser may see other markup.
+_ASCII_CHARSET = re.compile(r"utf-?8|(?:us-)?ascii|iso-?8859-(?:[1-9]|1[0134-6])|latin-?1|(?:windows-|cp)125[0-8]|"
+                            r"windows-874|tis-620|koi8-[ru]|ibm866|cp866|macintosh|x-mac-cyrillic", re.I | re.A)
+_CHARSET = re.compile(r"charset\s*=[\s\"']*([^\s\"';]*)", re.I | re.A)
+
+
+def _other_charset(d: dict) -> str:
+    """Why the browser may read other characters than the engine ("" if not): a UTF-16 byte order mark (it wins over
+    the header) or a charset in a Content-Type header that is not known to be ASCII-compatible. A charset named only
+    in the page is not looked at."""
+    if _body(d)[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return "starts with a UTF-16 byte order mark"
+    names = [n for t in _content_types(d) for n in _CHARSET.findall(t) if n]
+    bad = next((n for n in names if not _ASCII_CHARSET.fullmatch(n)), None)
+    return f"is in the charset {_scrub(bad)[:40]!r}" if bad else ""
+
+
+def _no_breakout(text: str, marker: str) -> str:
+    """Why the verbatim echo of ``marker`` proves no XSS ("" if it does): none of its occurrences changes how
+    the page is parsed where it lands (shared with the active scanner's context parser). A javascript: URL is never
+    proven: whether a browser runs it depends on the whole page, so a human opens it."""
     broke, ctxs = active.reflection_breaks_out(text, marker)
     if broke or not ctxs:
-        return "", ""
-    runs, why_not = script_url(text, marker, headers)
-    if runs:
-        return "", runs
+        return ""
     where = "; ".join(f"{active.describe_xss_context(c)} (e.g. a marker ending in {active.xss_breakout_hint(c)!r})"
                       for c in ctxs)
     url = ""
     if "script:" in marker.lower() or any(c.attr in ("src", "href", "action", "formaction") for c in ctxs):
-        url = (f". As a javascript: URL it is not proven either: {why_not}. The engine proves one only when the marker "
-               f"is the whole value of an <iframe src>, e.g. {EXAMPLE}. If it runs in another way (a link: when it is "
-               f"clicked), record it without a proof (a candidate) and a human confirms it in a browser")
+        url = (". A javascript: URL can run without leaving its place, but the engine does not judge that: record it "
+               "without a proof (a candidate) and a human should open the page in a browser (and click, if it is a link)")
     return (f"the marker came back verbatim, but where it lands none of its characters changes how the page is "
             f"parsed, so the echo alone does not prove XSS: it lands in {where}. A quote only counts inside a value or "
             f"a JS string opened with the same quote (and not escaped with \\); < only where a tag can start (not in "
             f"<textarea>, <title>, <style>, a comment or a JS string). Use a marker that leaves the context it lands "
-            f"in{url}"), ""
+            f"in{url}")
 
 
 def _replay_marker(p: dict, rp: Replayer) -> dict:
@@ -77,7 +94,6 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         extra["owner_flow_id"] = oid
     anon = not _session_identity(rp.rows[fid])
     built = _owner_rows(p, rp.rows) if oid else []
-    runs = ""                                     # reflection: how a javascript: URL runs, when that is the proof
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
@@ -85,14 +101,15 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         if marker not in _text(d):
             return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra | GONE
         if refl and active.not_rendered(d.get("status_code"), d.get("resp_headers")):
-            return _fail(f"the response of flow {fid} is a redirect (3xx with Location) or a download (Content-Disposition: "
-                         f"attachment): a browser never renders that body, so an echo in it is not XSS", rp) | extra
+            return _fail(f"the response of flow {fid} is a redirect (3xx with Location), a download (a Content-Disposition "
+                         f"that is not inline) or a status without a page (204, 205, 304, 407): a browser never renders that body, so an echo in it is not XSS", rp) | extra
         if refl and not _is_html(d):
             return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
-        if refl:
-            why, runs = _no_breakout(_text(d), marker, d.get("resp_headers"))
-            if why:
-                return _fail(f"replay {n} of flow {fid}: {why}", rp) | extra
+        if refl and (why := _other_charset(d)):
+            return _fail(f"the response of flow {fid} {why}: a browser may read other markup than the engine, so the "
+                         f"echo alone does not prove XSS; a human should open the page in a browser", rp) | extra
+        if refl and (why := _no_breakout(_text(d), marker)):
+            return _fail(f"replay {n} of flow {fid}: {why}", rp) | extra
         if cid:
             c = rp.replay(cid)
             if (err := _failed(c)):
@@ -156,7 +173,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                                  f"its access shows nothing a visitor without a session would not get", rp) | extra
     if refl:
         return _ok(f"marker came back verbatim (unencoded, text/html) in both replays of flow {fid} and is absent from "
-                   f"control flow {cid} ({diff})" + (f"; it is {runs}" if runs else ""), rp, **extra)
+                   f"control flow {cid} ({diff})", rp, **extra)
     if anon:
         # Without a session there is no "other identity" the data is kept from: a public page (a blog naming its
         # author) shows the owner's data to everyone by design. The replay is recorded, the verdict stays a candidate.

@@ -213,6 +213,26 @@ def test_idor_control_must_be_the_same_request_and_the_same_kind_of_answer(agent
     assert r.status_code == 400
 
 
+def test_a_flow_outside_the_scope_is_reported_like_one_that_does_not_exist():
+    """The agent may not read such a flow, so the refusal does not name its host either."""
+    db.init_db()
+    conn = db.connect()
+    try:
+        hidden, other = (db.insert_flow(conn, source="proxy", method="GET", scheme="https", host=h, port=443, path="/",
+                                        url=f"https://{h}/", http_version="HTTP/1.1", req_headers=[], req_body=None,
+                                        status_code=200, reason="OK", resp_headers=[], resp_body=b"x")
+                         for h in ("private.example", "b.test"))
+    finally:
+        conn.close()
+
+    def why(i):
+        with pytest.raises(proof.ProofError) as e:
+            proof.check_flows([i], "a.test", lambda h: h.endswith(".test"))
+        return str(e.value)
+    assert why(hidden) == f"flow {hidden} does not exist" and why(10 ** 9) == f"flow {10 ** 9} does not exist"
+    assert why(other) == f"flow {other} is on host b.test, the finding is on a.test"
+
+
 def test_reflected_xss_is_proven_in_reflection_mode_only_for_xss_html(agent_api, scope):
     payload = "<script>zq17()</script>"
     xss = _flow(agent_api, scope, "/m?q=" + payload)
@@ -1151,7 +1171,7 @@ def test_flows_must_be_on_the_findings_host_and_in_scope(agent_api, scope):
     conn.close()
     fid = _flow(agent_api, scope, "/m")
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [fid, other]))
-    assert r.status_code == 400 and "other.test" in r.json()["detail"]
+    assert r.status_code == 400 and r.json()["detail"] == f"flow {other} does not exist"     # not the host's name
     r = agent_api.post("/api/agent/findings", json=_finding(scope, [other], url="http://other.test/x"))
     assert r.status_code == 400 and "not in scope" in r.json()["detail"]
 

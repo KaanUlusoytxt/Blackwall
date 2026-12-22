@@ -23,7 +23,7 @@ def engine(monkeypatch):
         calls.append((req.method, req.url.path, dict(req.url.params), body))
         if req.url.path == "/api/flows":
             return httpx.Response(200, json=[])
-        if state["reply"] is not None:
+        if state["reply"] is not None and req.method == "POST":
             return state["reply"]
         if req.method == "GET":
             return httpx.Response(200, json={"findings": [
@@ -94,9 +94,23 @@ def test_list_findings_passes_status_and_slims_the_rows(engine):
 
 
 def test_verify_finding_posts_to_the_id(engine):
-    out = m.verify_finding(7)
-    assert engine.calls[-1][:2] == ("POST", "/api/agent/findings/7/verify")
+    out = m.verify_finding(1)
+    assert engine.calls[-1][:2] == ("POST", "/api/agent/findings/1/verify")
     assert out["status"] == "proven"
+
+
+@pytest.mark.parametrize("tool", ["verify_finding", "retest_finding"])
+@pytest.mark.parametrize("hosts,id,why", [("other.test", 1, "not in the allow-list"), ("", 1, "is not set"),
+                                          ("app.test", 7, "not one of your findings")])
+def test_verify_and_retest_refuse_a_host_outside_the_allow_list(engine, monkeypatch, tool, hosts, id, why):
+    """The finding was recorded while the list was another one: nothing is replayed."""
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", hosts)
+    with pytest.raises(ToolError, match=why):
+        _call(tool, {"id": id})
+    assert not [c for c in engine.calls if c[0] == "POST"]
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "app.test")
+    _call(tool, {"id": 1})
+    assert engine.calls[-1][0] == "POST"
 
 
 def test_docstrings_explain_the_proof_kinds():

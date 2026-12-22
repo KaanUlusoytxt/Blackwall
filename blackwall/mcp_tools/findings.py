@@ -92,8 +92,7 @@ def record_finding(
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
             come back verbatim, unencoded, in a text/html response and not in the control. It must leave
-            the place it lands in, or be the whole value of an ``<iframe src>``: ``javascript:alert('zq')``.
-            In a link (``<a href>``) it stays a candidate: a human clicks it.
+            the place it lands in.
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
             "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
             first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
@@ -222,6 +221,19 @@ def _finding_row(f: dict) -> dict:
     return row
 
 
+def _require_finding_allowed(c, finding_id: int) -> None:
+    """The host a stored finding is replayed to must be in the allow-list, as when it was recorded (the list may be
+    another one now). A finding that is not listed is refused: its host is not known."""
+    r = c.get("/api/agent/findings")
+    engine._raise_for(r)
+    d = r.json()
+    items = d.get("findings", []) if isinstance(d, dict) else []
+    f = next((f for f in items if isinstance(f, dict) and f.get("id") == finding_id), None)
+    if f is None:
+        raise ValueError(f"finding {finding_id} is not one of your findings (see list_findings); nothing was sent")
+    engine._require_allowed(f.get("host") or _url_host(f.get("url") or ""))
+
+
 @mcp.tool()
 def verify_finding(id: int) -> dict:
     """Re-run the proof of one of your findings (after fixing a failing proof, or after a human
@@ -237,9 +249,11 @@ def verify_finding(id: int) -> dict:
     values do not flip a literal comparison) becomes a candidate with the reason; record it again with
     the proof asked for. A proof flow whose Host header names a host outside the scope is replayed only
     when you sent it yourself with send_request(allow_foreign_host=True) (excluded / local names never).
+    The finding's host must be in ``BLACKWALL_ALLOWED_HOSTS``.
     """
     engine._check_blackwall_running()
     with engine._client() as c:
+        _require_finding_allowed(c, int(id))
         r = c.post(f"/api/agent/findings/{int(id)}/verify")
     engine._raise_for(r)
     return r.json()
@@ -300,8 +314,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     retest that sent requests is appended to the finding's retest history (``list_findings`` shows
     the newest as ``last_retest``); one that sent nothing (approval, budget, scope, busy, no OAST
     session) records nothing and does not count (``recorded: false``). Only proven findings can be retested (a candidate: prove it first with
-    ``verify_finding``). Every check of ``verify_finding`` applies: your own findings only, strict
-    scope, the replays are charged to your budget up front (the unused part is refunded), follow the
+    ``verify_finding``). Every check of ``verify_finding`` applies: your own findings only, the
+    ``BLACKWALL_ALLOWED_HOSTS`` allow-list, strict scope, the replays are charged to your budget up front (the unused part is refunded), follow the
     agent policy (state-changing replays may need approval; ``state_change`` replays change state on
     the target again), one verification or retest at a time, audited. At most 3 retests per finding
     for an agent; a human can retest any finding from Blackwall's Agent tab (there the reason names the
@@ -311,6 +325,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     engine._check_blackwall_running()
     body = {"session_from_flow_id": int(session_from_flow_id)} if session_from_flow_id is not None else {}
     with engine._client() as c:
+        _require_finding_allowed(c, int(id))
         r = c.post(f"/api/agent/findings/{int(id)}/retest", json=body)
     engine._raise_for(r)
     return r.json()

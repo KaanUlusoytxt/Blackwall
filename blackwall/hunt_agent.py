@@ -120,9 +120,7 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   whole word): pick data the server made (a key, a token, a stored address). Access WITHOUT a session
   is replayed but stays a candidate (the engine cannot tell private data from a public page): a human
   confirms it. XSS: add "reflection": true, the marker is the payload in the request, the control is the
-  same request with that one parameter value changed. The marker must leave the place it lands in, or
-  be the whole value of an <iframe src>: javascript:alert('zq'). In a link (<a href>) it stays a
-  candidate: a human clicks it.
+  same request with that one parameter value changed. The marker must leave the place it lands in.
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
 - timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
   parameter value changed: delay d (1-8 s), twice d, none. The double must be slower than the single by

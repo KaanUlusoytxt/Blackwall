@@ -37,16 +37,17 @@ def load_flows(ids: list[int]) -> dict[int, sqlite3.Row]:
 
 
 def check_flows(ids: list[int], host: str, in_scope: Callable[[str], bool]) -> dict[int, sqlite3.Row]:
-    """Every flow exists, is on the finding's host and that host is in scope. Raises ProofError."""
+    """Every flow exists, is on the finding's host and that host is in scope. Raises ProofError. A flow on a host
+    outside the scope is reported like one that does not exist: its host name is not told."""
     if not host:
         raise ProofError("url must be an absolute http(s) URL with a host")
     if not in_scope(host):
         raise ProofError(f"host {host} is not in scope")
     rows = load_flows(ids)
     for i in ids:
-        if i not in rows:
+        fh = str(rows[i]["host"]).lower() if i in rows else ""
+        if not fh or fh != host and not in_scope(fh):
             raise ProofError(f"flow {i} does not exist")
-        fh = str(rows[i]["host"]).lower()
         if fh != host:
             raise ProofError(f"flow {i} is on host {fh}, the finding is on {host}")
     return rows

@@ -48,8 +48,7 @@ def normalize(proof: Any) -> dict:
             raise ProofError("proof.reflection must be true or false")
         if refl and not any(c in marker for c in REFLECTION_CHARS):
             raise ProofError("proof.reflection needs a marker with at least one of < > \" ' "
-                             "(an echo only proves something when markup characters come back unencoded; "
-                             "a javascript: URL: javascript:alert('zq'))")
+                             "(an echo only proves something when markup characters come back unencoded)")
         if refl and out["control_flow_id"] is None:
             raise ProofError("proof.control_flow_id is required")
         if refl and owner is not None:

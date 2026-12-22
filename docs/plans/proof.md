@@ -56,9 +56,9 @@ What the engine still cannot know (shown next to the finding, judged by the huma
   file or template include (another value fetches other content: no condition, and access mode needs an owner), access
   without a session (replayed, the verdict stays candidate), LDAP injection and XPath written with `true()` / `false()`
   (no literals for the engine probe; XPath written with `'a'='a` is fine).
-- **A `javascript:` URL outside `<iframe src>`** (`<a href>`, `<area href>`, `<form action>`, `formaction`: they run it
-  too, but only after a click that depends on the rest of the page), or one the engine cannot be sure about: a candidate
-  whose reason does not say "not XSS"; for a link it says a human should click it (see "javascript: URLs" below).
+- **A reflected `javascript:` URL** (`<iframe src>`, `<a href>`, `<form action>`, ...): it can run without leaving its
+  place, but whether it does depends on the whole page (nesting, sandbox, policy, scripts, a click). Never proven; the
+  reason says that the echo alone is no proof and that a human should open the page in a browser.
 - **Boolean injections it can no longer prove with `differential`**: a condition that is not a comparison of two
   literals the engine can evaluate (blind extraction `ASCII(SUBSTRING(...))>64`, `AND 1` / `AND 0`, `LIKE`, a NoSQL
   operator injection that changes a parameter NAME such as `password[$ne]`), a payload hidden by an encoding other than
@@ -95,21 +95,12 @@ itself). Whether a copied cookie was legitimately the agent's own is NOT decided
 `report.md` show the mode and what differs between exploit and control (`parameter q: 'a' -> 'b'`, `identity header(s)
 differ: Cookie`) and, for access mode, `owner_flow_id`.
 
-**javascript: URLs (reflection mode).** An echo is proven when the marker leaves the place it lands in, or in one case
-where it does not have to (`proof/scripturl.py`): the marker is the WHOLE value of `<iframe src>` (runs on load) and
-reads, after a browser's decoding (character references, dropped tabs / newlines and leading control characters), as
-`javascript:` plus one simple call (`alert('zq')`). Checked with Chromium and Firefox; neither runs one in img / script /
-embed / video `src`, link `href`, object `data`, a meta refresh or `data-*`. Refused: anything before or after the marker
-in the value, `sandbox` / `srcdoc`, a frame inside a comment, raw text, `<template>`, SVG / MathML, `<select>`, `<button>`
-or media / object fallback, a page with a `<frameset>` or over 500 frames, a page that is not text/html, a
-Content-Security-Policy that may block it, a charset other than UTF-8, ISO-8859-1 or Windows-1252, several Content-Type
-headers of which one is not text/html, a tag inside an SVG / MathML element that holds HTML (`<desc>`, `<foreignObject>`,
-`<mi>`), markup the tokenizer does not follow. In the marker: a character reference
-without its semicolon and anything that is not printable ASCII once decoded (Python and browsers read those differently).
-A link (`<a href>`) is never proven: a click runs it only if nothing around, inside or on top of the link, no style and
-no handler prevents it, and there is no complete list of such things to check. The markup check takes time linear in the
-size of the page. The engine reads only the markup: what the page's own scripts do (one can keep the iframe from being
-created) is not judged and is for a human; the stored reason says so.
+**What counts as a page (reflection mode).** An echo is proven only when the marker leaves the place it lands in, in an
+answer a browser draws as markup and reads in the same characters as the engine. Refused: a Content-Type header that is
+not a markup type (each of several must be one); a redirect; a `Content-Disposition` header other than `inline`, empty or
+only a parameter (each of several); status 204, 205, 304 or 407; a body that starts with a UTF-16 byte order mark; a
+charset in the header other than UTF-8 and the ASCII-compatible single-byte ones (us-ascii, ISO-8859-x, Windows-125x, ...).
+Not looked at: a charset named only in the page (`<meta>`, `<?xml ...?>`). The check takes time linear in the page.
 
 **Template injection with `differential`.** The original is a plain value and a true condition adds nothing to the page:
 `1` / `1{% if 1 == 1 %}{% else %}2{% endif %}` / ... `2 == 2`, `1 == 2`, `2 == 3`. `1{{1==1}}` prints `True` and fails the

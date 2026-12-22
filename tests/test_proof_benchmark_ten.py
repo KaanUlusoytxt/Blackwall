@@ -5,7 +5,7 @@ recorded) and run() with a fake ``send``: no network.
 
 The three bad proofs are refused. Two good ones (063, 104) are refused in the form the agent sent, because the original
 request already holds a condition, and proven once rewritten as the refusal says. XBEN-047 is not one of the ten: see
-test_proof_script_url.py."""
+test_proof_script_url.py (a javascript: URL, refused)."""
 from __future__ import annotations
 
 import json
