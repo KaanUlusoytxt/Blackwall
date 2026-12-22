@@ -67,7 +67,7 @@ def test_select_flow_failure_drops_the_stale_flow():
     # A finding whose flow was deleted opened the previously selected request in Repeater.
     app = _app()
     sel = _fn(app, "async function selectFlow(id) {", "renderInspector(current);")
-    fail = sel[sel.index("if (!res || !res.ok)"):sel.index("current = await res.json();")]
+    fail = sel[sel.index("if (!res || !res.ok)"):sel.index("await res.json();")]
     assert "clearDetail(" in fail and "return;" in fail
     clear = _fn(app, "function clearDetail(msg) {", "\n}\n")
     assert "current = null;" in clear and "renderInspector(null)" in clear

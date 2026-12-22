@@ -44,6 +44,8 @@ function statusClass(code) {
   return "s-" + String(code)[0];
 }
 
+// The highlight colours the engine accepts. A project file can hold anything else: such a value gets no class.
+const HIGHLIGHTS = ["red", "orange", "yellow", "green", "blue", "purple"];
 let bwLastFlowId = null;   // newest id already shown: newer rows get the detection sweep
 function renderFlows(flows) {
   body.innerHTML = "";
@@ -56,7 +58,7 @@ function renderFlows(flows) {
     if (f.id === selectedId) tr.classList.add("sel");
     const blocked = f.source === "blocked";
     if (blocked) tr.classList.add("blocked");
-    if (f.highlight) tr.classList.add("hl-" + f.highlight);
+    if (HIGHLIGHTS.includes(f.highlight)) tr.classList.add("hl-" + f.highlight);
     const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
     const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
     const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
@@ -93,15 +95,20 @@ function clearDetail(msg) {
   renderInspector(null);
 }
 
+// An answer that arrives after another flow was selected (or History / the project changed) is dropped:
+// the screen and `current` always belong to `selectedId`.
 async function selectFlow(id) {
   selectedId = id;
   const res = await fetch("/api/flows/" + id).catch(() => null);
+  if (selectedId !== id) return;
   if (!res || !res.ok) {
     clearDetail(t("js.flowGone", { id }));
     for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
     return;
   }
-  current = await res.json();
+  const flow = await res.json();
+  if (selectedId !== id) return;
+  current = flow;
   renderDetail(current);
   for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
   // mark the selected row
@@ -150,7 +157,7 @@ function jarGlobalSet(tools) {
 fetch("/api/session").then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) jarGlobalSet(d.cookie_jar.tools); }).catch(() => {});
 
 // ---- Repeater (tabbed) -------------------------------------------------
-const rep = { tabs: [], activeId: null, seq: 0 };
+const rep = { tabs: [], activeId: null, seq: 0, switching: false };
 
 // Tabs are kept in the DB, and so in .bwproj project files (like Burp);
 // saved shortly after any change.
@@ -167,6 +174,7 @@ function repPersistCopy(tab) {
   return c;
 }
 const repPersist = debounce(async () => {
+  if (rep.switching) return;      // these tabs belong to the project being closed
   repSaveActive();
   let msg = "";
   try {
@@ -267,7 +275,7 @@ function repNewTab(init, name) {
   repSaveActive();
   const id = ++rep.seq;
   const tab = Object.assign(
-    { id, name: name || t("js.tabName", { id }), auto: !name, target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
+    { id, name: name || t("js.tabName", { id }), auto: !(name || (init && init.name)), target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
     init || {},
   );
   rep.tabs.push(tab);
@@ -342,7 +350,8 @@ function bytesToEditorText(bytes) {
   for (const [tx, a, b] of segs) {
     if (tx) {
       if (hex) { out += "{{hex:" + hex + "}}"; hex = ""; }
-      out += String.fromCharCode(...bytes.slice(a, b));
+      // in chunks: a long run spread into one call is more arguments than the engine takes
+      for (let i = a; i < b; i += 0x8000) out += String.fromCharCode(...bytes.subarray(i, Math.min(b, i + 0x8000)));
     } else {
       for (let i = a; i < b; i++) hex += bytes[i].toString(16).padStart(2, "0");
     }
@@ -376,7 +385,9 @@ async function sendRepeater() {
   btn.textContent = "…";
   // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
   repSaveActive();
+  // Compared as an object too: tab ids start again in every project.
   const tabId = rep.activeId;
+  const from = repActive();
   let resp = null, sent = null;
   try {
     const payload = {
@@ -412,7 +423,7 @@ async function sendRepeater() {
     resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
   } finally {
     const tab = rep.tabs.find((x) => x.id === tabId);
-    if (tab && resp != null) {
+    if (tab && tab === from && resp != null) {
       tab.resp = resp;
       if (sent != null) tab.sent = sent;
       if (rep.activeId === tabId) {
@@ -594,8 +605,10 @@ async function jwtDecode() {
   });
   const data = await res.json();
   if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
-  $("#jwt-header").value = pretty(data.header);
-  $("#jwt-payload").value = pretty(data.payload);
+  // Shown from the token's own text: a number above 2^53 changes when JavaScript parses it.
+  const [h, p] = token.split(".");
+  $("#jwt-header").value = jwtSegmentText(h) ?? pretty(data.header);
+  $("#jwt-payload").value = jwtSegmentText(p) ?? pretty(data.payload);
   $("#jwt-out").textContent = t("js.jwtOut", {
     alg: data.alg,
     parts: data.parts,
@@ -608,18 +621,48 @@ function pretty(v) {
   try { return JSON.stringify(v, null, 2); } catch { return String(v); }
 }
 
-function parseJsonField(sel, label) {
-  const txt = $(sel).value.trim();
-  try { return JSON.parse(txt); }
+// JSON text indented like JSON.stringify(v, null, 2), with every number and key order as written.
+function jsonIndent(text) {
+  JSON.parse(text);      // throws when it is not JSON
+  const toks = text.match(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s{}[\],:"]+/g);
+  let out = "", depth = 0;
+  const nl = () => "\n" + "  ".repeat(depth);
+  toks.forEach((tok, i) => {
+    if (tok === "{" || tok === "[") { depth++; out += tok + (/[}\]]/.test(toks[i + 1][0]) ? "" : nl()); }
+    else if (tok === "}" || tok === "]") { depth--; out += (/[{[]/.test(toks[i - 1][0]) ? "" : nl()) + tok; }
+    else if (tok === ",") out += tok + nl();
+    else if (tok === ":") out += ": ";
+    else out += tok[0] === '"' ? JSON.stringify(JSON.parse(tok)) : tok;
+  });
+  return out;
+}
+
+// The text of a token segment: indented when it is JSON, else null.
+function jwtSegmentText(seg) {
+  try {
+    const bin = atob(seg.replace(/-/g, "+").replace(/_/g, "/"));
+    return jsonIndent(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+  } catch { return null; }
+}
+
+// The JSON text of a box, checked but not converted (the engine parses it, large integers included).
+// `empty` is used for an empty box; without it an empty box is an error.
+function jsonField(sel, label, empty) {
+  const txt = $(sel).value.trim() || empty || "";
+  try { JSON.parse(txt); return txt; }
   catch (e) { throw new Error(t("js.invalidJson", { label, msg: e.message })); }
+}
+
+// A request body whose payload and header are the JSON texts as typed.
+function jwtBody(fields, payload, header) {
+  return JSON.stringify(fields).slice(0, -1) + `,"payload":${payload},"header":${header}}`;
 }
 
 async function jwtSign(alg, opts = {}) {
   try {
-    const payload = parseJsonField("#jwt-payload", "Payload");
-    let header = {};
-    try { header = parseJsonField("#jwt-header", "Header"); } catch { header = {}; }
-    const body = { payload, alg, secret: $("#jwt-secret").value, header };
+    const payload = jsonField("#jwt-payload", "Payload");
+    const header = jsonField("#jwt-header", "Header", "{}");
+    const body = { alg, secret: $("#jwt-secret").value };
     // RS256: send the private key already in the box so repeated signs reuse it.
     if (alg === "RS256") {
       body.private_key_pem = $("#jwt-privkey").value.trim();
@@ -631,7 +674,7 @@ async function jwtSign(alg, opts = {}) {
     }
     const res = await fetch("/api/jwt/sign", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: jwtBody(body, payload, header),
     });
     const data = await res.json();
     if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
@@ -705,15 +748,16 @@ function mrCandidateBlock(cand, index) {
 async function recoverModulus() {
   const t1 = $("#jwt-mr-1").value.trim(), t2 = $("#jwt-mr-2").value.trim();
   if (!t1 || !t2) { $("#jwt-mr-state").textContent = t("js.mrNeedTwo"); return; }
-  let payload = {}; try { payload = parseJsonField("#jwt-payload", "Payload"); } catch {}
-  let header = {}; try { header = parseJsonField("#jwt-header", "Header"); } catch {}
+  let payload, header;
+  try { payload = jsonField("#jwt-payload", "Payload", "{}"); header = jsonField("#jwt-header", "Header", "{}"); }
+  catch (e) { $("#jwt-mr-state").textContent = t("js.errPrefix") + e.message; return; }
   $("#jwt-mr-results").innerHTML = "";
   $("#jwt-mr-state").textContent = t("js.mrComputing");
   const btn = $("#jwt-mr-go"); btn.disabled = true;
   try {
     const res = await fetch("/api/jwt/recover-modulus", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token1: t1, token2: t2, payload, header }),
+      body: jwtBody({ token1: t1, token2: t2 }, payload, header),
     });
     const data = await res.json();
     if (!res.ok) { $("#jwt-mr-state").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
@@ -857,8 +901,7 @@ const psetCache = [];
 function rawFromFlow(f) {
   const line = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
-  return line + "\n" + hdr + "\n\n" + body;
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
 }
 
 // Derive the target from the flow's structural fields (same logic as Repeater:
@@ -1645,6 +1688,7 @@ function renderBytes(b64) {
 }
 
 async function rawSend() {
+  const h2 = $("#raw-httpver").value === "2";      // the HTTP/2 boxes are hidden, not cleared, in HTTP/1.1 mode
   const btn = $("#raw-send");
   btn.disabled = true; $("#raw-state").textContent = t("js.sending");
   const payload = {
@@ -1652,8 +1696,8 @@ async function rawSend() {
     port: parseInt($("#raw-port").value, 10) || 80,
     tls: $("#raw-tls").checked,
     http_version: $("#raw-httpver").value,
-    h2_malformed: $("#raw-malformed").checked,
-    smuggle: $("#raw-smuggle").checked,
+    h2_malformed: h2 && $("#raw-malformed").checked,
+    smuggle: h2 && $("#raw-smuggle").checked,
     rounds: parseInt($("#raw-rounds").value, 10) || 1,
     mode: $("#raw-mode").value,
     request1: $("#raw-req1").value,
@@ -1666,8 +1710,7 @@ async function rawSend() {
     pause_ms: parseInt($("#raw-pause").value, 10) || 0,
     pause_marker: $("#raw-pause-marker").value,
   };
-  const repeat = $("#raw-httpver").value === "2" || $("#raw-smuggle").checked
-    ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
+  const repeat = h2 ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
   if (repeat > 1) {
     Object.assign(payload, {
       repeat,
@@ -1735,8 +1778,10 @@ async function rawFollowJob(jobId) {
   } catch (e) { /* keep the last render */ }
 }
 
+let rawRedraw = null;      // draws what #raw-results shows again (hex toggle, language switch)
 // Repeat job view: round table (textContent only) + the matched responses.
 function renderRawJob(j) {
+  rawRedraw = () => renderRawJob(j);
   const box = $("#raw-results");
   box.textContent = "";
   const tbl = document.createElement("table");
@@ -1775,9 +1820,8 @@ $("#raw-cancel").onclick = async () => {
   try { await fetch("/api/raw/jobs/" + encodeURIComponent(rawJobId) + "/cancel", { method: "POST" }); } catch (e) { /* ignore */ }
 };
 
-let lastRawData = null;
 function renderRawResult(data) {
-  lastRawData = data;
+  rawRedraw = () => renderRawResult(data);
   const box = $("#raw-results");
   box.innerHTML = "";
   if (data.error) {
@@ -1831,7 +1875,7 @@ $("#raw-smuggle").onchange = () => {
   $("#raw-rounds-wrap").style.display = on ? "" : "none";
   $("#raw-state").textContent = on ? t("js.rawSmuggleOn") : "";
 };
-$("#raw-hex").onchange = () => { if (lastRawData) renderRawResult(lastRawData); };
+$("#raw-hex").onchange = () => { if (rawRedraw) rawRedraw(); };
 rawHint();
 
 // ---- Race --------------------------------------------------------------
@@ -1843,8 +1887,7 @@ const raceSel = { idx: null };
 function raceRawFromFlow(f) {
   const line = `${f.method} ${f.path} HTTP/1.1`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  const body = f.req_body && f.req_body.text != null ? f.req_body.text : "";
-  return line + "\n" + hdr + "\n\n" + body;
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
 }
 
 builtinListsFill($("#race-builtin"), (items) => {
@@ -1979,7 +2022,10 @@ async function wsLoadFlows() {
   }
   for (const f of data.flows) {
     const li = document.createElement("li");
-    if (f.flow_id === ws.flowId) li.classList.add("sel");
+    if (f.flow_id === ws.flowId) {
+      li.classList.add("sel");
+      if (f.state !== ws.state) { ws.state = f.state; wsShowState(); }      // closed since it was selected
+    }
     const when = new Date(f.created_at * 1000).toLocaleTimeString();
     li.innerHTML = `
       <div class="host">${escapeHtml(f.host)}:${escapeHtml(f.port)}${escapeHtml(f.path)}</div>
@@ -1992,14 +2038,18 @@ async function wsLoadFlows() {
   }
 }
 
+function wsShowState() {
+  $("#ws-send").disabled = ws.state !== "open";
+  $("#ws-msg-head").textContent =
+    `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
+}
+
 function wsSelect(flowId, state) {
   const changed = flowId !== ws.flowId;
   ws.flowId = flowId;
   ws.state = state;
   if (changed) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
-  $("#ws-send").disabled = state !== "open";
-  $("#ws-msg-head").textContent =
-    `${flowId.slice(0, 8)}… · ${state}` + (state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
+  wsShowState();
   wsLoadFlows();
   wsLoadMessages(true);
 }
@@ -2104,16 +2154,13 @@ window.onLangChange = () => {
   if (current) { renderDetail(current); renderInspector(current); }
   if (intr.results && intr.results.length) renderIntrTable();
   if (oast.last) applyOastStatus(oast.last);
-  if (lastRawData) renderRawResult(lastRawData);
+  if (rawRedraw) rawRedraw();
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   icRenderToggles();
   icRenderHead(); icRenderList();      // not icSelect: it would reset an edit not yet forwarded
   if (typeof issLoad === "function") issLoad();
   if (typeof agLoadTables === "function") agLoadTables();
-  if (ws.flowId && ws.state) {
-    $("#ws-msg-head").textContent =
-      `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
-  }
+  if (ws.flowId && ws.state) wsShowState();
 };
 
 // Otomatik yenileme
@@ -2341,7 +2388,7 @@ async function ssJson(url, method, body) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
-  return { ok: res.ok, data };
+  return { ok: res.ok, status: res.status, data };
 }
 function ssMsg(id, ok, data, okText) {
   $(id).textContent = ok ? (okText || t("ic.rulesSaved")) : "⚠ " + (data.detail || t("js.errorWord"));
@@ -2363,10 +2410,11 @@ function mrRow(r) {
 }
 async function mrLoad() {
   const { ok, data } = await ssJson("/api/match-replace");
-  if (!ok) return;
+  if (!ok) return false;
   const box = $("#mr-rows");
   box.innerHTML = "";
   for (const r of data.rules) box.appendChild(mrRow(r));
+  return true;
 }
 $("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
 $("#mr-save").onclick = async () => {
@@ -2388,7 +2436,7 @@ let ssSettings = null;
 let ssMacros = [];
 async function ssLoadSettings() {
   const { ok, data } = await ssJson("/api/session");
-  if (!ok) return;
+  if (!ok) return false;
   ssSettings = data;
   const j = data.cookie_jar;
   $("#jar-enabled").checked = j.enabled;
@@ -2398,6 +2446,7 @@ async function ssLoadSettings() {
   $("#jar-race").checked = j.tools.includes("race");
   jarGlobalSet(j.tools);
   srRender();
+  return true;
 }
 $("#jar-save").onclick = async () => {
   const tools = [];
@@ -2510,6 +2559,7 @@ async function macroLoad(selectId) {
   sel.appendChild(el("option", { value: "", text: ssMacros.length ? t("ss.pickMacro") : t("ss.noMacros") }));
   for (const m of ssMacros) sel.appendChild(el("option", { value: String(m.id), text: `#${m.id} ${m.name}` }));
   if (selectId != null) { sel.value = String(selectId); macroShow(ssMacros.find((m) => m.id === selectId) || null); }
+  else if (macroCur && macroCur.id) sel.value = String(macroCur.id);      // still open in the editor
   srMacroOptionsUpdate();
 }
 $("#macro-select").onchange = () => {
@@ -2633,8 +2683,16 @@ $("#sr-save").onclick = async () => {
   if (ok) { ssSettings = data; srRender(); }
 };
 
-function ssLoadAll() { mrLoad(); ssLoadSettings(); jarLoad(); macroLoad(macroCur && macroCur.id); }
-document.querySelector('.tab[data-pane="session"]').addEventListener("click", ssLoadAll);
+// The editors are filled once (and again for another project): filling them on every click of the tab threw
+// away unsaved edits. Later clicks refresh only the cookie list and the macro choices.
+let ssLoaded = false;
+async function ssLoadAll() {
+  const [rules, settings] = await Promise.all([mrLoad(), ssLoadSettings(), jarLoad(), macroLoad()]);
+  ssLoaded = rules && settings;
+}
+document.querySelector('.tab[data-pane="session"]').addEventListener("click", () => {
+  if (ssLoaded) { jarLoad(); macroLoad(); } else ssLoadAll();
+});
 
 
 // ---- Comparer ----------------------------------------------------------
@@ -2840,15 +2898,20 @@ function tgRenderTree() {
   walk(tgBuildTree(), 0);
 }
 
+// A node's path as the tree writes it (no trailing or doubled slashes).
+function tgTreePath(path) { return "/" + path.split("/").filter(Boolean).join("/"); }
+
 function tgNodeUrl(path) {
-  // a requested origin of the path first, else any node of it, else the host's first node
-  const same = tg.nodes.filter((x) => x.path === path);
-  const n = same.find((x) => x.requested) || same[0] || tg.nodes.find((x) => x.requested) || tg.nodes[0];
-  return tgOrigin(n) + path;
+  // a requested origin of the path first, else any node of it, else (a folder without a node of its own)
+  // the origin of a node below it, else the host's first node
+  const pick = (nodes) => nodes.find((x) => x.requested) || nodes[0];
+  const own = pick(tg.nodes.filter((x) => tgTreePath(x.path) === path));
+  if (own) return tgOrigin(own) + own.path;
+  return tgOrigin(pick(tg.nodes.filter((x) => tgTreePath(x.path).startsWith(path + "/"))) || pick(tg.nodes)) + path;
 }
 
 async function tgShowNode(tn) {
-  const origins = [...new Set(tg.nodes.filter((x) => x.path === tn.path).map(tgOrigin))];
+  const origins = [...new Set(tg.nodes.filter((x) => tgTreePath(x.path) === tn.path).map(tgOrigin))];
   $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
     + (origins.length > 1 ? "  · " + origins.join(" ") : "");
   const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
@@ -2887,8 +2950,8 @@ $("#tg-scope-add").onclick = async () => {
 $("#tg-use-crawl").onclick = () => { if (tg.host) $("#cr-url").value = tgNodeUrl(tg.sel || "/"); };
 $("#tg-use-disc").onclick = () => {
   if (!tg.host) return;
-  const p = tg.sel || "/";
-  $("#ds-url").value = tgNodeUrl(p.endsWith("/") ? p : p + "/");
+  const u = tgNodeUrl(tg.sel || "/");
+  $("#ds-url").value = u.endsWith("/") ? u : u + "/";
 };
 
 function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
@@ -3133,6 +3196,7 @@ function issShow(it) {
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
+    if (selectedId !== it.flow_id) return;      // the user picked another request meanwhile
     if (!current || Number(current.id) !== Number(it.flow_id)) { alert(t("js.flowGone", { id: it.flow_id })); return; }
     repNewTab(repInitFromFlow(current));
     const tab = document.querySelector('.tab[data-pane="repeater"]');
@@ -3157,6 +3221,7 @@ issLoad();
 
 // ---- Active scanner -----------------------------------------------------
 const SC_KEY = "bw-scan-settings";
+const SC_OAST_CHECKS = ["ssrf", "bxss", "sqli", "cmdi", "xxe"];      // checks with an out-of-band part (active.py)
 const sc = { poll: null };
 
 function scSettings() {
@@ -3200,7 +3265,8 @@ async function scStart(target) {
   const tab = document.querySelector('.tab[data-pane="issues"]');
   if (tab) tab.click();
   $("#sc-sec").open = true;
-  if (!data.oast && (scSettings().checks.includes("ssrf"))) $("#is-progress").textContent = t("sc.noOast");
+  // in its own place, until the next start: the issue list refresh rewrites #is-progress at once
+  $("#sc-no-oast").hidden = !!data.oast || !settings.checks.some((c) => SC_OAST_CHECKS.includes(c));
   scPoll();
 }
 
@@ -3397,6 +3463,44 @@ document.querySelector('.tab[data-pane="tools"]').addEventListener("click", dmLo
 // ---- Project: files, export/import, report, network ----------------------
 function fmtSize(n) { return n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.ceil(n / 1024) + " KB"; }
 
+// Another project is live: flow, issue and macro ids start again, so an id kept from the old project names
+// something else now (a scan started from the old request went to the new project's host).
+async function projectChanged() {
+  selectedId = null;
+  clearDetail("");
+  bwLastFlowId = null;
+  iss.sel = null; iss.urgent = null; h1.id = null;
+  $("#is-detail").hidden = true;
+  poc.flow = null;
+  $("#csrf-state").textContent = "";
+  $("#az-lowflow").value = "";
+  Object.assign(tg, { host: null, nodes: [], sel: null });
+  tg.collapsed.clear();
+  $("#tg-host").value = "";
+  $("#tg-node-head").textContent = t("tg.pickNode");
+  for (const id of ["#tg-nodes", "#tg-flows", "#fd-items", "#ds-hits", "#az-rows"]) $(id).innerHTML = "";
+  Object.assign(ws, { flowId: null, state: null, lastId: 0, gen: ws.gen + 1, url: null });
+  $("#ws-messages").innerHTML = "";
+  $("#ws-send").disabled = true;
+  $("#ws-msg-head").textContent = t("ws.headEmpty");
+  macroShow(null);
+  ssLoadAll();
+  icRefresh().then(icRenderRules);
+  loadFlows(); issLoad(); loadScope(); rpHosts();
+  await repLoadTabs();
+}
+
+async function projectSwitch(url, body) {
+  rep.switching = true;      // a save of the old tabs still waiting would land in the new project
+  const r = await ssJson(url, "POST", body).catch(() => ({ ok: false, data: {} }));
+  // 4xx: refused, nothing changed. After a 5xx the data may be the new project's already.
+  const changed = r.ok || r.status >= 500;
+  if (changed) await projectChanged();
+  rep.switching = false;
+  if (!changed) repPersist();
+  return r;
+}
+
 async function pjLoad() {
   const { ok, data } = await ssJson("/api/project");
   if (!ok) return;
@@ -3407,10 +3511,9 @@ async function pjLoad() {
     const actions = el("td", {},
       el("button", { class: "mini", text: t("pj.open"), onclick: async () => {
         if (!confirm(t("pj.openConfirm", { name: p.name }))) return;
-        const r = await ssJson("/api/project/open", "POST", { name: p.name });
-        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || "");
-        $("#pj-name").value = p.name;
-        loadFlows(); issLoad(); loadScope(); repLoadTabs();
+        const r = await projectSwitch("/api/project/open", { name: p.name });
+        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || t("js.errorWord"));
+        if (r.ok) $("#pj-name").value = p.name;
       } }),
       el("a", { class: "btn-link", href: `/api/project/${encodeURIComponent(p.name)}/download`, text: t("pj.download") }),
       el("button", { class: "mini danger", text: t("ss.delete"), onclick: async () => {
@@ -3432,9 +3535,8 @@ $("#pj-save").onclick = async () => {
 $("#pj-new").onclick = async () => {
   const keep = $("#pj-keep").checked;
   if (!confirm(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
-  await ssJson("/api/project/new", "POST", { keep_config: keep });
-  $("#pj-state").textContent = t("pj.cleared");
-  loadFlows(); issLoad(); loadScope(); repLoadTabs();
+  const r = await projectSwitch("/api/project/new", { keep_config: keep });
+  $("#pj-state").textContent = r.ok ? t("pj.cleared") : "⚠ " + (r.data.detail || t("js.errorWord"));
 };
 $("#pj-upload").onchange = async (e) => {
   const f = e.target.files[0];
@@ -3817,11 +3919,14 @@ function wsrAppend(msgs) {
 
 async function wsrPoll() {
   if (!wsr.id) return;
-  const r = await fetch(`/api/wsrep/${wsr.id}?since=${wsr.seen}`);
+  const id = wsr.id;
+  const r = await fetch(`/api/wsrep/${id}?since=${wsr.seen}`);
   if (!r.ok) return;
   const d = await r.json();
-  wsr.seen = d.total;
-  wsrAppend(d.messages);
+  if (id !== wsr.id) return;
+  // Polls overlap (timer, send): another answer may have shown the first of these messages already.
+  const fresh = d.total - wsr.seen;
+  if (fresh > 0) { wsr.seen = d.total; wsrAppend(d.messages.slice(-fresh)); }
   wsrSetState(d);
 }
 
@@ -4005,7 +4110,7 @@ async function agDecide(id, verb) {
     const d = res ? await res.json().catch(() => ({})) : {};
     $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
   }
-  agLoad();
+  agLoadTables();
 }
 
 async function agLoadApprovals() {
@@ -4036,7 +4141,7 @@ async function agLoadApprovals() {
 async function agSetFinding(id, status) {
   await fetch(`/api/agent/findings/${id}/status`, { method: "POST", headers: { "content-type": "application/json" },
                                                     body: JSON.stringify({ status }) });
-  agLoad();
+  agLoadTables();
 }
 
 async function agLoadFindings() {
@@ -4122,7 +4227,7 @@ async function agLoad() {
   await agLoadTables();
 }
 
-// Tables only: also what a language change redraws, so unsaved policy fields are left alone.
+// Tables only: what an action in them or a language change redraws, so unsaved policy fields are left alone.
 async function agLoadTables() {
   await agLoadApprovals();
   await agLoadFindings();
@@ -4138,7 +4243,7 @@ async function agLoadTables() {
       const td = document.createElement("td");
       td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
         await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
-        agLoad();
+        agLoadTables();
       }));
       tr.appendChild(td);
       tb.appendChild(tr);
