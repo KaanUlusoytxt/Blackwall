@@ -91,10 +91,10 @@ class AgentBrowserError(Exception):
 # By selector: the first match that is visible (non-zero box, not display:none / visibility:hidden) and not
 # disabled (:disabled, aria-disabled="true"), as browser_type picks its field; ``matches`` (how many) and
 # ``match_index`` (0-based, document order) say which one. Matches but none fits: {error} naming why.
-_FIND_JS = r"""
-(function (sel, text) {
 # The scroll is instant: a page with ``scroll-behavior: smooth`` would still be moving when the point is read.
 # A point that is outside the viewport even then can hit nothing, so it is an {error} too.
+_FIND_JS = r"""
+(function (sel, text) {
   var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
   function visible(e) {
     var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
@@ -163,11 +163,11 @@ _FIND_JS = r"""
     var tx = box.left + box.width / 2, ty = box.top + box.height / 2, at = document.elementFromPoint(tx, ty);
     if (at && (at === el || el.contains(at))) { x = tx; y = ty; on = 'text'; }
   }
-  var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
-  if (sel) { out.matches = matches; out.match_index = index; }
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
     return {error: 'the ' + el.tagName.toLowerCase() + ' found is outside the viewport and cannot be scrolled into it'};
   }
+  var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
+  if (sel) { out.matches = matches; out.match_index = index; }
   return out;
 })(%s, %s)
 """
@@ -424,9 +424,9 @@ class AgentSession:
         self._tlock = threading.Lock()        # guards _recent (watcher thread + action threads)
         self._dialogs: list[dict] = []        # JS dialogs seen since the last report
         self._open_dialogs: dict[str, dict] = {}   # target -> the JS dialog left open there for the user
+        self._dialog_sid: dict[str, str] = {}      # target -> the CDP session that reported its open dialog first
         self._sid_target: dict[str, str] = {}      # CDP session -> its page target (dialog events name the session)
         self._dlock = threading.Lock()        # guards the dialog state above and the action window below
-        self._dialog_sid: dict[str, str] = {}      # target -> the CDP session that reported its open dialog first
         self._acting_n = 0                    # agent actions in progress
         self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
         self._own_frames: set[str] = set()    # iframe targets attached by _frame_eval (the watcher keeps them)
@@ -501,8 +501,6 @@ class AgentSession:
         elif method == "Page.javascriptDialogOpening":
             kind = params.get("type", "alert")
             rec = {"type": kind, "message": _clip(params.get("message", ""))}
-            if not self._agent_is_acting():
-                # The user triggered it (or it has nothing to do with the agent): theirs to answer.
             sid = ev.get("sessionId") or ""
             with self._dlock:
                 tid = self._sid_target.get(sid)
@@ -514,6 +512,8 @@ class AgentSession:
                         return
                     self._dialog_sid[tid] = sid
                     self._open_dialogs.pop(tid, None)
+            if not self._agent_is_acting():
+                # The user triggered it (or it has nothing to do with the agent): theirs to answer.
                 with self._dlock:
                     if tid:
                         self._open_dialogs[tid] = rec
@@ -882,6 +882,7 @@ class AgentSession:
             on = None
             picked: dict = {}
             if selector or text:
+                what = f"selector {selector!r}" if selector else f"text {text!r}"
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
                 if not pos:
                     raise AgentBrowserError(f"No element found for {what}.")
@@ -918,7 +919,6 @@ class AgentSession:
                                                       "returnByValue": False, "userGesture": True}, sid)
             if "exceptionDetails" in picked:
                 d = picked["exceptionDetails"]
-                what = f"selector {selector!r}" if selector else f"text {text!r}"
                 raise AgentBrowserError(f"Bad selector {selector!r}: "
                                         f"{(d.get('exception') or {}).get('description') or d.get('text', '')}")
             res = picked.get("result") or {}
