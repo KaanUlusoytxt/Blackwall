@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, session, tools
+from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, rawrequest, session, tools
 from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
@@ -76,6 +76,28 @@ def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, dur
         created_at=started)
 
 
+def _intruder_flows(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> list[dict]:
+    """History rows of one Intruder request: one, or with followed redirects one per hop, each request with the
+    response it really got."""
+    if not resp.history:
+        return [_intruder_flow(req, resp, started, duration_ms)]
+    rows = []
+    for r in [*resp.history, resp]:
+        took = r.elapsed.total_seconds()
+        rows.append(_intruder_flow(r.request, r, started, took * 1000.0))
+        started += took
+    return rows
+
+
+def _not_as_written(concrete: str) -> list[str]:
+    """Why the headers of this HTTP/1.1 request cannot go out as written (``rawrequest.raw_reasons``: two Host
+    headers, Transfer-Encoding, a malformed header line). Repeater sends such a request byte for byte; here it would
+    be changed silently, so the row fails with the reason instead. The request line is not judged: Intruder reads
+    it more freely (a payload with spaces, no version, an absolute URL)."""
+    head = concrete.replace("\r\n", "\n").lstrip("\n").partition("\n")[2]
+    return rawrequest.raw_reasons("GET / HTTP/1.1\n" + head)
+
+
 def _intruder_flush(rows: list[dict]) -> Optional[list[int]]:
     """Write one batch; returns the new flow ids in row order, or None when they cannot be told for sure."""
     conn = db.connect()
@@ -106,6 +128,19 @@ def _prune_jobs() -> None:
 
 
 async def _run_intruder(job_id: str) -> None:
+    """Run the attack; whatever happens the job ends in a final state (a job left "running" is polled forever and
+    counts against the job limit)."""
+    job = INTRUDER_JOBS[job_id]
+    try:
+        await _attack(job_id)
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("blackwall.intruder").exception("intruder %s failed", job_id)
+        job["stopped"] = f"the attack failed: {type(exc).__name__}: {exc}"
+    if job["state"] != "cancelled":
+        job["state"] = "done"
+
+
+async def _attack(job_id: str) -> None:
     import random
 
     job = INTRUDER_JOBS[job_id]
@@ -172,6 +207,7 @@ async def _run_intruder(job_id: str) -> None:
                 started = time.perf_counter()
                 sent_raw = concrete  # if parsing fails, at least keep the raw text
                 hostguard.clear_last()
+                sent = True
                 try:
                     # Target is resolved from the source flow (scheme+host+port), NOT the
                     # Host: line; path comes from the request line. Then the same send path as Repeater.
@@ -187,9 +223,14 @@ async def _run_intruder(job_id: str) -> None:
                         if job["recursive"] and any("\r" in v or "\n" in v for v in values):
                             raise PermissionError("agent policy: a recursive grep payload contains a line break; "
                                                   "request not sent")
-                    body = httpsend.fix_multipart_crlf(headers, body)
+                    body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
                     if job["http2"]:
                         headers, _ = httpsend.strip_h2_headers(headers)
+                    else:
+                        why = _not_as_written(concrete)
+                        if why:
+                            raise ValueError("Intruder cannot send this request as written (" + "; ".join(why)
+                                             + "); request not sent. Repeater can send it byte for byte")
                     url = _intruder_url(job["scheme"], job["host"], job["port"], headers, path)
                     if job["stay_on_host"] and not _same_host(url, job["host"]):
                         raise PermissionError(OTHER_HOST_WHY)
@@ -197,6 +238,7 @@ async def _run_intruder(job_id: str) -> None:
                         client, tool="intruder", method=method, url=url, headers=headers,
                         body=body, follow_redirects=job["follow_redirects"],
                         verify_tls=job["verify_tls"], jar=job["use_jar"],
+                        should_send=lambda: job["state"] != "cancelled",
                     )
                     if notes:
                         result["session"] = notes
@@ -239,17 +281,22 @@ async def _run_intruder(job_id: str) -> None:
                     )
                     job["requests"][index] = sent_raw
                     if job["save_history"]:
-                        history.append((result, _intruder_flow(_req, resp, time.time() - dur / 1000.0, dur)))
+                        # the result row links to the request that carried the payload, not to a later hop
+                        flows = _intruder_flows(_req, resp, time.time() - dur / 1000.0, dur)
+                        history.extend(zip([result] + [{} for _ in flows[1:]], flows))
                         if len(history) >= INTRUDER_HISTORY_BATCH:
                             await flush_history()
+                except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot
+                    sent = False
                 except Exception as exc:
                     result["error"] = f"{type(exc).__name__}: {exc}"
                     result["duration_ms"] = (time.perf_counter() - started) * 1000.0
                     job["responses"][index] = f"ERROR: {result['error']}"
                     job["requests"][index] = sent_raw
                 finally:
-                    job["results"].append(result)
-                    job["done"] += 1
+                    if sent:
+                        job["results"].append(result)
+                        job["done"] += 1
 
         try:
             if job["recursive"]:
@@ -260,7 +307,13 @@ async def _run_intruder(job_id: str) -> None:
                         break
                     job["last_extract"] = None
                     job["last_extract_timeout"] = False
-                    vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
+                    try:
+                        vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
+                    except Exception as exc:  # noqa: BLE001 - e.g. hex-decode of a value that is not hex
+                        job["stopped"] = (f"payload processing failed for request {i} (value {value[:80]!r}): "
+                                          f"{type(exc).__name__}: {exc}")
+                        job["total"] = i
+                        break
                     await one(i, vals)
                     if job["last_extract"] is None:
                         job["stopped"] = (f"the recursive grep regex timed out after request {i} (not a no-match; "
@@ -273,9 +326,6 @@ async def _run_intruder(job_id: str) -> None:
                 await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
         finally:
             await flush_history()      # also on cancel: the rest of the batch is not lost
-
-    if job["state"] != "cancelled":
-        job["state"] = "done"
 
 
 def _intruder_template_names(cfg: "IntruderStart", segments, defaults) -> None:
@@ -305,8 +355,8 @@ OTHER_HOST_WHY = "the request line names another host than the target; request n
 
 def _same_host(url: str, host: str) -> bool:
     """Does ``url`` go to ``host`` (one spelling for both; a name that is none matches nothing)?"""
-    want = config.canon_host(tools.clean_host(host)[0])
-    return bool(want) and config.canon_host(httpx.URL(url).host or "") == want
+    want = config.bare_host(tools.clean_host(host)[0])
+    return bool(want) and config.bare_host(httpx.URL(url).host or "") == want
 
 
 def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optional[dict], list[list[str]]]:

@@ -129,7 +129,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
 
 def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list, Optional[bytes]]:
     """Parse a raw request + target into (method, url, headers, body)."""
-    method, path, headers, body = tools.parse_request(raw)
+    method, path, headers, body = tools.parse_request(tools.tidy_request_line(raw))
     scheme, host, port = _repeater_target(target, headers)
     url = tools.resolve_url(scheme, host, port, path)
     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
@@ -210,6 +210,20 @@ def api_repeater_send(reqdata: RepeaterRequest):
             hostguard.reset(tok)
 
 
+def _hop_flow(resp: httpx.Response) -> dict:
+    """History row (db.insert_flow kwargs) of one response of a followed redirect chain, with its own request."""
+    req = resp.request
+    u = req.url
+    return dict(
+        source="repeater", method=req.method, scheme=u.scheme, host=u.host,
+        port=u.port or (443 if u.scheme == "https" else 80), path=httpsend.raw_target(str(u)).decode("ascii"),
+        url=str(u), http_version=resp.http_version,
+        req_headers=[(k.decode("latin-1"), v.decode("latin-1")) for k, v in req.headers.raw],
+        req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
+        resp_headers=list(resp.headers.multi_items()), resp_body=resp.content,
+        duration_ms=resp.elapsed.total_seconds() * 1000.0)
+
+
 def _repeater_send(reqdata: RepeaterRequest):
     plan = _repeater_plan(reqdata)
     if plan["verbatim"]:
@@ -266,27 +280,36 @@ def _repeater_send(reqdata: RepeaterRequest):
 
     conn = db.connect()
     try:
-        flow_id = db.insert_flow(
-            conn,
-            source="repeater",
-            method=method.upper(),
-            scheme=parsed.scheme or "http",
-            host=parsed.host or "",
-            port=parsed.port or (443 if parsed.scheme == "https" else 80),
-            path=httpsend.raw_target(sent_url).decode("ascii"),
-            url=sent_url,
-            http_version=resp.http_version if resp is not None else None,
-            req_headers=headers,
-            req_body=body,
-            status_code=resp.status_code if resp is not None else None,
-            reason=resp.reason_phrase if resp is not None else None,
-            # multi_items: keep repeated headers (Set-Cookie) as separate lines.
-            resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
-            resp_body=resp.content if resp is not None else None,
-            duration_ms=duration_ms,
-            error=error,
-        )
-        detail = db.get_flow(conn, flow_id)
+        if resp is not None and resp.history:
+            # One History row per hop, each request with the response it really got. The reply is the first row (the
+            # request the user wrote, and its flow id) showing the last hop's response, as "follow redirects" asks.
+            ids = [db.insert_flow(conn, **_hop_flow(r)) for r in [*resp.history, resp]]
+            detail, final = db.get_flow(conn, ids[0]), db.get_flow(conn, ids[-1])
+            for k in ("http_version", "status_code", "reason", *(f for f in final if f.startswith("resp_"))):
+                detail[k] = final[k]
+            detail["duration_ms"] = duration_ms
+            detail["redirect_flow_ids"] = ids[1:]
+        else:
+            detail = db.get_flow(conn, db.insert_flow(
+                conn,
+                source="repeater",
+                method=method.upper(),
+                scheme=parsed.scheme or "http",
+                host=parsed.host or "",
+                port=parsed.port or (443 if parsed.scheme == "https" else 80),
+                path=httpsend.raw_target(sent_url).decode("ascii"),
+                url=sent_url,
+                http_version=resp.http_version if resp is not None else None,
+                req_headers=headers,
+                req_body=body,
+                status_code=resp.status_code if resp is not None else None,
+                reason=resp.reason_phrase if resp is not None else None,
+                # multi_items: keep repeated headers (Set-Cookie) as separate lines.
+                resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
+                resp_body=resp.content if resp is not None else None,
+                duration_ms=duration_ms,
+                error=error,
+            ))
     finally:
         conn.close()
     detail["session_notes"] = notes
