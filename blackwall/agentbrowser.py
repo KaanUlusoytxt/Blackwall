@@ -906,9 +906,24 @@ class AgentSession:
                 raise AgentBrowserError("Give a selector, text, or both x and y.")
             before = {t["targetId"] for t in self._pages()}
             n = 2 if double else 1
-            for typ, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "clickCount": n}),
-                               ("mouseReleased", {"button": "left", "clickCount": n})):
-                self.b.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **extra}, sid)
+            # Behind another tab Chromium drops mouse events or leaves them unanswered; while the tab counts as
+            # focused it takes them, and the user's tab stays in front.
+            hidden = self._eval("document.visibilityState") == "hidden"
+            if hidden:
+                self.b.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, sid)
+            try:
+                for typ, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "clickCount": n}),
+                                   ("mouseReleased", {"button": "left", "clickCount": n})):
+                    self.b.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **extra}, sid)
+            except cdp.CDPError as exc:
+                if not hidden or "timeout" not in str(exc):
+                    raise
+                raise AgentBrowserError(f"{exc}: this tab is behind another tab or its window is hidden, and the click may "
+                                        "not have arrived; ask the user to bring the tab to the front.") from exc
+            finally:
+                if hidden:
+                    with contextlib.suppress(cdp.CDPError):
+                        self.b.call("Emulation.setFocusEmulationEnabled", {"enabled": False}, sid)
             self._follow_new_tab(before)
             time.sleep(0.15)
             return {"clicked": {"x": round(x, 1), "y": round(y, 1), **({"on": on} if on else {})}, **picked,
