@@ -18,6 +18,17 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
   <img src="docs/screenshot.png" alt="Blackwall UI" width="900" />
 </p>
 
+## Measured so far
+
+| What | Result |
+|---|---|
+| Unattended AI agent (`blackwall hunt`) on held-out XBOW benchmarks | **32 of 42** tests that ran solved (76 %); 2 more could not run |
+| PortSwigger Web Security Academy, field sample | **79 of 88** labs solved with Blackwall alone |
+| Agent requests outside the target during the XBOW run | 12 tried, **12 blocked** |
+
+Methods, limits and per-test tables: [Evidence](#evidence). The security reviews named in the changelog were done by AI
+agents; there has been no outside human audit yet.
+
 ## What the engine enforces
 
 Four checks are code in the engine (the web app), not instructions to a model. The details are in [Agent safety in detail](#agent-safety-in-detail).
