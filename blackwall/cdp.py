@@ -365,8 +365,6 @@ class Browser:
         for f in (self._w, self._r, self._log):
             try:
                 f.close()
-            except OSError:
-                pass
         if not self.persistent:
             shutil.rmtree(self.profile, ignore_errors=True)
 

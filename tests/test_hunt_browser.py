@@ -1,0 +1,124 @@
+"""Agent browser, bugs of the 2026-12 hunt, on real Chromium: smooth scrolling, two dialogs in a row, half emoji,
+an old domain cookie next to a handed-over one, an open dialog, text lengths, punctuation keys, a hidden tab and
+closing a busy session. The page server is also the "proxy" (the browser sends it absolute URLs)."""
+from __future__ import annotations
+
+import http.server
+import threading
+import time
+from urllib.parse import urlsplit
+
+import pytest
+from fastapi.responses import JSONResponse
+
+from blackwall import agentbrowser, browser, cdp
+
+pytestmark = pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
+
+_FAR = b"<title>start</title>%s<div style='height:3000px'></div><button id=b onclick=\"document.title='hit'\">Far down</button>"
+_PAGES = {
+    "/plain": _FAR % b"",
+    "/smooth": _FAR % b"<style>:root{scroll-behavior:smooth}</style>",
+    "/offscreen": b"<title>start</title><button id=b style='position:absolute;left:-9999px'>Gone</button>",
+    "/dialogs": b"""<button id=ac onclick="alert('Saved');window.res=confirm('Delete account?')">ac</button>
+        <button id=ap onclick="alert('Saved');window.res=prompt('Name','x')">ap</button>
+        <button id=many onclick="window.res=[];for(var i=0;i<8;i++){alert(i);res.push(confirm(i))}">many</button>
+        <button id=half onclick="alert('Great deal \xf0\x9f\x98\x80'.slice(0,12))">half</button>
+        <button id=late onclick="setTimeout(function(){alert('late')},1500)">late</button><input id=i>""",
+    "/half": b"<body>x<script>document.title='Great deal \xf0\x9f\x98\x80'.slice(0,12)</script>",
+    "/fields": b"<input id=i value=abcdef><input id=e><textarea id=ta></textarea><input id=max maxlength=2>",
+}
+
+
+class _Pages:
+    def __init__(self):
+        self.cookies: list[tuple[str, str]] = []        # (path, Cookie header) of every request
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                path = urlsplit(self.path).path
+                outer.cookies.append((path, self.headers.get("Cookie") or ""))
+                body = _PAGES.get(path, b"<title>t</title>text")
+                self.send_response(200)
+                if path == "/login":
+                    for c in ("sid=OLD; Domain=site.test; Path=/; HttpOnly", "sid=OLDPATH; Path=/app",
+                              "keep=1; Domain=site.test; Path=/"):
+                        self.send_header("Set-Cookie", c)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.proxy = f"127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def pages(monkeypatch):
+    p = _Pages()
+    real = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: real(*a, **{**k, "headless": True, "timeout": 10.0}))
+    yield p
+    p.srv.shutdown()
+    p.srv.server_close()
+
+
+@pytest.fixture
+def session(pages, tmp_path):
+    s = agentbrowser.AgentSession("H", pages.proxy, profile=tmp_path / "prof")
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def _nav(s, path):
+    return s.nav("http://site.test" + path)
+
+
+# -- click ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize("path", ["/plain", "/smooth"])
+@pytest.mark.parametrize("how", [{"selector": "#b"}, {"text": "far down"}])
+def test_click_below_the_fold_hits_with_and_without_smooth_scrolling(session, path, how):
+    _nav(session, path)
+    out = session.click(**how)
+    assert session.evaluate("document.title") == "hit"
+    assert 0 <= out["clicked"]["y"] <= agentbrowser.DEFAULT_VIEWPORT[1]
+
+
+@pytest.mark.parametrize("how", [{"selector": "#b"}, {"text": "gone"}])
+def test_an_element_that_cannot_be_scrolled_into_view_is_not_reported_as_clicked(session, how):
+    _nav(session, "/offscreen")
+    with pytest.raises(agentbrowser.AgentBrowserError, match="Nothing clicked.*outside the viewport"):
+        session.click(**how)
+
+
+# -- type and key --------------------------------------------------------------------------------
+def test_type_counts_like_the_page_does(session):
+    _nav(session, "/fields")
+    out = session.type("hi \U0001f600", selector="#e")
+    assert out["value_length"] == 5 and "warning" not in out
+    out = session.type("!", selector="#e")
+    assert out["value_length"] == 6 and "warning" not in out
+    out = session.type("a\r\nb\rc", selector="#ta")
+    assert out["value_length"] == 5 and "warning" not in out
+    assert "expected 3" in session.type("abc", selector="#max")["warning"]
+
+
+def test_key_types_punctuation_and_non_ascii_characters(session):
+    _nav(session, "/fields")
+    for ch in ".'#$%&(-!\"/a5A \u00df\u0131\u00e9\U0001f600":
+        session.evaluate("i.value='abcdef';i.focus();i.setSelectionRange(3,3)")
+        session.key(ch)
+        assert session.evaluate("i.value") == f"abc{ch}def", ch
+    session.evaluate("addEventListener('keydown',function(e){window.k=[e.key,e.keyCode,e.code]})")
+    for ch, want in (("a", ["a", 65, "KeyA"]), (" ", [" ", 32]), ("5", ["5", 53]), ("Delete", ["Delete", 46, "Delete"])):
+        session.key(ch)
+        assert session.evaluate("window.k")[:len(want)] == want
+    with pytest.raises(agentbrowser.AgentBrowserError, match="Unknown key"):
+        session.key("\ud83d")

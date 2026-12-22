@@ -91,6 +91,8 @@ class AgentBrowserError(Exception):
 # ``match_index`` (0-based, document order) say which one. Matches but none fits: {error} naming why.
 _FIND_JS = r"""
 (function (sel, text) {
+# The scroll is instant: a page with ``scroll-behavior: smooth`` would still be moving when the point is read.
+# A point that is outside the viewport even then can hit nothing, so it is an {error} too.
   var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
   function visible(e) {
     var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
@@ -152,7 +154,7 @@ _FIND_JS = r"""
     el = best && (best.closest(CLICKABLE) || best);
   }
   if (!el) return null;
-  el.scrollIntoView({block: 'center', inline: 'center'});
+  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
   var r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, on = 'element';
   var box = hit && want ? textBox(hit, want) : null;
   if (box) {
@@ -161,6 +163,9 @@ _FIND_JS = r"""
   }
   var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
   if (sel) { out.matches = matches; out.match_index = index; }
+  if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+    return {error: 'the ' + el.tagName.toLowerCase() + ' found is outside the viewport and cannot be scrolled into it'};
+  }
   return out;
 })(%s, %s)
 """
@@ -213,7 +218,7 @@ _PICK_JS = r"""
 
 # Called on the picked element: focus it (selecting its content for ``clear``) and describe it.
 _FOCUS_FN = r"""function (clear) {
-  this.scrollIntoView({block: 'center'});
+  this.scrollIntoView({block: 'center', behavior: 'instant'});
   this.focus();
   var focused = document.activeElement === this || this.contains(document.activeElement);
   if (focused && clear) {
@@ -843,9 +848,9 @@ class AgentSession:
             if selector or text:
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
                 if not pos:
-                    raise AgentBrowserError(f"No element found for {'selector ' + repr(selector) if selector else 'text ' + repr(text)}.")
+                    raise AgentBrowserError(f"No element found for {what}.")
                 if pos.get("error"):
-                    raise AgentBrowserError(f"Nothing clicked: {pos['error']} for selector {selector!r}.")
+                    raise AgentBrowserError(f"Nothing clicked: {pos['error']} for {what}.")
                 x, y, on = pos["x"], pos["y"], pos.get("on")
                 if selector:
                     picked = {"matches": pos.get("matches"), "match_index": pos.get("match_index")}
@@ -877,6 +882,7 @@ class AgentSession:
                                                       "returnByValue": False, "userGesture": True}, sid)
             if "exceptionDetails" in picked:
                 d = picked["exceptionDetails"]
+                what = f"selector {selector!r}" if selector else f"text {text!r}"
                 raise AgentBrowserError(f"Bad selector {selector!r}: "
                                         f"{(d.get('exception') or {}).get('description') or d.get('text', '')}")
             res = picked.get("result") or {}
@@ -904,7 +910,9 @@ class AgentSession:
                     self.b.call("Input.insertText", {"text": text}, sid)
                 time.sleep(0.05)       # let the page's input handlers (React state) run
                 after = on_el(_LENGTH_FN)
-                expected = len(text) if clear or before == 0 else before + len(text)
+                # counted as the page counts: UTF-16 units (an emoji is 2), a line break is one "\n"
+                units = len(re.sub(r"\r\n?", "\n", text).encode("utf-16-le", "surrogatepass")) // 2
+                expected = units if clear or before == 0 else before + units
                 out: dict[str, Any] = {"typed": len(text), "value_length": after}
                 if el.get("password"):
                     out["password_field"] = True
@@ -927,9 +935,13 @@ class AgentSession:
             sid = self._ensure_page()
             spec = _KEYS.get(name.lower())
             if spec is None:
-                if len(name) != 1:
+                if len(name) != 1 or "\ud800" <= name <= "\udfff":
                     raise AgentBrowserError(f"Unknown key {name!r}; use one of {sorted(set(_KEYS))} or a single character.")
-                spec = (name, "Key" + name.upper() if name.isalpha() else "", ord(name.upper()), name)
+                # A character code is a key code only for ASCII letters, digits, space and controls. Elsewhere it
+                # names another key ("." is 46 = Delete, "%" is 37 = Left), so those go out as text with no code.
+                plain = name.isascii() and (name.isalnum() or name <= " ")
+                spec = (name, "Key" + name.upper() if name.isascii() and name.isalpha() else "",
+                        ord(name.upper()) if plain else 0, name)
             key, code, vk, text = spec
             base = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
             self.b.call("Input.dispatchKeyEvent", {"type": "keyDown", **base, **({"text": text} if text else {})}, sid)
