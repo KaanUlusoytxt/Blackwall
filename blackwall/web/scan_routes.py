@@ -134,7 +134,9 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
     Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
     files cannot fill the window and hide the real requests. When the row cap is hit before
     max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]. The flow_ids past
-    the first MAX_FLOW_IDS are not read: info["flow_ids_not_read"]."""
+    the first MAX_FLOW_IDS are not read: info["flow_ids_not_read"]. Named flows left out because an earlier one has the
+    same endpoint and parameter names: info["merged_duplicates"] (in-scope hosts only: an agent is not told that a
+    flow on another host exists)."""
     out, seen = [], set()
 
     def take(r) -> bool:          # False once max_requests is reached
@@ -147,12 +149,14 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
         if key not in seen:
             seen.add(key)
             out.append((r["id"], b))
+        elif body.flow_ids and info is not None and config.host_in_strict_scope(httpx.URL(b.url).host or ""):
+            info["merged_duplicates"] = info.get("merged_duplicates", 0) + 1
         return len(out) < body.max_requests
 
     if body.flow_ids:
         if len(body.flow_ids) > MAX_FLOW_IDS and info is not None:
             info["flow_ids_not_read"] = len(body.flow_ids) - MAX_FLOW_IDS
-        for fid in body.flow_ids[:MAX_FLOW_IDS]:
+        for fid in dict.fromkeys(body.flow_ids[:MAX_FLOW_IDS]):
             r = db.get_flow_raw(conn, fid)
             if r is not None and not take(r):
                 break
@@ -197,6 +201,10 @@ def selection_cut(window: dict) -> tuple[dict, list[str]]:
         cut["flow_ids_not_read"] = window["flow_ids_not_read"]
         log.append(f"{window['flow_ids_not_read']} flow_ids were not read (at most {MAX_FLOW_IDS} per call): "
                    "split them over several calls")
+    if window.get("merged_duplicates"):
+        cut["merged_duplicates"] = window["merged_duplicates"]
+        log.append(f"{window['merged_duplicates']} selected requests are not tested on their own: another selected "
+                   "request has the same endpoint and parameter names")
     return cut, log
 
 
@@ -205,14 +213,21 @@ async def _run_scan(job: dict, bases: list) -> None:
     pace = {"next": 0.0}
     lock = asyncio.Lock()
 
-    async def send(url, headers, body_bytes):
-        if job["state"] != "running":
-            return active.Resp(None, "", [], 0.0, "cancelled")
+    async def send(url, headers, body_bytes, cleanup=False):
+        # cleanup: undoes a change this scan made on the server, so a cancel does not stop it
+        def stopped() -> bool:
+            return job["state"] != "running" and not cleanup
+
+        not_sent = active.Resp(None, "", [], 0.0, active.CANCELLED)
+        if stopped():
+            return not_sent
         if job["delay_ms"]:
             async with lock:
                 wait = pace["next"] - time.monotonic()
-                if wait > 0:
+                if wait > 0 and not stopped():
                     await asyncio.sleep(wait)
+                if stopped():              # cancelled while this request waited for its turn
+                    return not_sent
                 pace["next"] = time.monotonic() + job["delay_ms"] / 1000.0
         started = time.perf_counter()
         try:
@@ -241,7 +256,8 @@ async def _run_scan(job: dict, bases: list) -> None:
                 fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
             sp = urlsplit(cur["url"])
             issue = {"type": itype, "key": f"{itype}|{passive.key_host(cur['url'])}|{sp.path}|{ip.label}",
-                     "evidence": f"payload: {payload}\n{evidence}"[:2000],
+                     # bytes of the original value that are no UTF-8 are shown as \udcXX (SQLite stores no such text)
+                     "evidence": f"payload: {payload}\n{evidence}"[:2000].encode("utf-8", "backslashreplace").decode(),
                      "detail": f"insertion point: {ip.label}", "path": sp.path or "/",
                      "confidence": confidence}
             passive.init(conn)

@@ -54,7 +54,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import difflib
 import html
 import json
 import statistics
@@ -64,9 +63,11 @@ import re
 import socket
 import string
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from html.entities import codepoint2name
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -280,7 +281,7 @@ def _wrap(outer: str, layers: tuple, payload: str) -> str:
         return payload
     step, rest = layers[0], layers[1:]
     if step[0] == "url":
-        return quote(_wrap(unquote(outer), rest, payload), safe="")
+        return _enc(_wrap(unquote(outer), rest, payload))
     if step[0] == "b64":
         _, urlsafe, padded = step
         text = _b64_decode(outer)[0]
@@ -349,7 +350,30 @@ def _replace_part(src: str, index: int, make: Callable[[str], str]) -> Optional[
 
 
 def _enc(s: str) -> str:
-    return quote(s, safe="")
+    return quote(s, safe="", errors="surrogateescape")     # a byte that is no UTF-8 goes back as it came
+
+
+def _multipart_parts(body: bytes) -> list[tuple[str, bool, int, int]]:
+    """(field name, is a file, start, end) of each named part of a multipart body; ``body[start:end]`` is its value.
+    The delimiter is the first line that starts with ``--``. Works on bytes: file parts hold any."""
+    first = re.search(rb"(?m)^--[^\r\n]*[^\r\n \t]", body)
+    if not first:
+        return []
+    marks = list(re.finditer(rb"(?:\A|\r?\n)" + re.escape(first.group(0)) + rb"(?:--)?[ \t]*(?=\r?\n|\Z)", body))
+    out = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        head = re.compile(rb"\r?\n((?:[^\r\n]+\r?\n)+)\r?\n").match(body, m.end(), end)
+        disp = re.search(rb"(?im)^content-disposition:([^\r\n]*)", head.group(1)) if head else None
+        name = re.search(rb'(?i)[;\s]name=(?:"([^"]+)"|([^\s;"]+))', disp.group(1)) if disp else None
+        if name:
+            is_file = re.search(rb"(?i)[;\s]filename\*?=", disp.group(1)) is not None
+            out.append(((name.group(1) or name.group(2)).decode("utf-8", "replace"), is_file, head.end(), end))
+    return out
+
+
+# An XML body whatever its Content-Type says; a form body never starts with a raw "<"
+_XML_BODY = re.compile(rb"(?:\xef\xbb\xbf)?\s*<[?!A-Za-z_]")
 
 
 def normalize_header_names(names: list[str]) -> list[str]:
@@ -394,13 +418,10 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             except (ValueError, RecursionError):
                 pass
         elif "multipart/form-data" in ct:
-            try:
-                text = base.body.decode("utf-8")
-                for m in re.finditer(r'name="([^"]+)"(?![^\r\n]*filename=)[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]*)', text):
-                    out.append(InsertionPoint("multipart", m.group(1), m.group(2)))
-            except UnicodeDecodeError:
-                pass
-        elif "xml" in ct or base.body.lstrip()[:5] in (b"<?xml", b"<"):
+            for i, (name, is_file, start, end) in enumerate(_multipart_parts(base.body)):
+                if not is_file:
+                    out.append(InsertionPoint("multipart", name, base.body[start:end].decode("utf-8", "surrogateescape"), i))
+        elif "xml" in ct or _XML_BODY.match(base.body):
             out.append(InsertionPoint("xml", "(body)", ""))
         else:
             try:
@@ -409,12 +430,12 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             except UnicodeDecodeError:
                 pass
     if "cookie" in kinds:
-        for k, v in base.headers:
-            if k.lower() == "cookie":
-                for i, part in enumerate(v.split(";")):
-                    n, sep, val = part.strip().partition("=")
-                    if sep and n:
-                        out.append(InsertionPoint("cookie", n, val, i))
+        # one count over every Cookie header: HTTP/2 clients may send one per cookie
+        cookies = [part for k, v in base.headers if k.lower() == "cookie" for part in v.split(";")]
+        for i, part in enumerate(cookies):
+            n, sep, val = part.strip().partition("=")
+            if sep and n:
+                out.append(InsertionPoint("cookie", n, val, i))
     if "header" in kinds:
         present = {k.lower(): v for k, v in base.headers}
         out.append(InsertionPoint("header", "Referer", present.get("referer", f"{sp.scheme}://{sp.netloc}/")))
@@ -429,7 +450,7 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
     if "path" in kinds:
         seg = sp.path.rsplit("/", 1)[-1]
         if seg:
-            out.append(InsertionPoint("path", "(last segment)", seg))
+            out.append(InsertionPoint("path", "(last segment)", unquote(seg, errors="surrogateescape")))
     if "nested" in kinds:
         out += [n for ip in list(out) if ip.kind in ("query", "body", "json", "cookie", "multipart")
                 for n in nested_points(ip)]
@@ -461,17 +482,16 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
             obj[ip.name] = value
         body = json.dumps(obj).encode("utf-8")
     elif ip.kind == "multipart":
-        text = body.decode("utf-8")
-        text = re.sub(r'(name="' + re.escape(ip.name) + r'"(?![^\r\n]*filename=)[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)[^\r\n]*',
-                      lambda m: m.group(1) + value, text, count=1)
-        body = text.encode("utf-8")
+        _name, _file, start, end = _multipart_parts(body)[ip.index]
+        body = body[:start] + value.encode("utf-8", "surrogateescape") + body[end:]
     elif ip.kind == "cookie":
-        new = []
+        new, n = [], -1
         for k, v in headers:
             if k.lower() == "cookie":
                 parts = [p.strip() for p in v.split(";")]
-                for i, p in enumerate(parts):
-                    if i == ip.index:
+                for i in range(len(parts)):
+                    n += 1
+                    if n == ip.index:
                         # Cookies are not URL-decoded by servers: send the payload as is,
                         # only ';' (cookie separator) and line breaks are neutralised.
                         safe = value.replace(";", "%3B").replace("\r", "").replace("\n", "")
@@ -493,6 +513,9 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
 
 
 # -- responses ---------------------------------------------------------------------------
+CANCELLED = "cancelled"            # Resp.error of a request that was not sent: the scan was cancelled
+
+
 @dataclass
 class Resp:
     status: Optional[int]
@@ -509,15 +532,99 @@ class Resp:
         return next((v for k, v in self.headers if k.lower() == n), "")
 
 
+def _echo_forms(c: str) -> str:
+    """Regex for one character as a page may echo it: raw, as an HTML reference (``&#39;``, ``&#039;``, ``&#x27;``,
+    ``&quot;``), URL-encoded or escaped for a JSON / JS string. Encoded forms first: ``&`` also starts ``&amp;``."""
+    if c.isascii() and c.isalnum():
+        return c
+    n = ord(c)
+    name = "apos" if c == "'" else codepoint2name.get(n)
+    forms = [rf"&#0*{n};", rf"&#[xX]0*(?i:{n:x});"] + ([f"&{name};"] if name else [])
+    forms.append("(?i:" + "".join(f"%{b:02x}" for b in c.encode("utf-8", "surrogatepass")) + ")")
+    forms.append("(?i:" + re.escape(f"\\u{n:04x}" if n < 0x10000 else json.dumps(c)[1:-1]) + ")")
+    if c in "\n\r\t":
+        forms.append(re.escape({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[c]))
+    elif c in "\"'/\\`":
+        forms.append(re.escape("\\" + c))
+    elif c == " ":
+        forms.append(r"\+")
+    return "(?:" + "|".join([*forms, re.escape(c)]) + ")"
+
+
 def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
-    """``text`` without the payloads as the page may echo them (raw, HTML- or URL-encoded)."""
+    """``text`` without the payloads as the page may echo them (raw, HTML-, URL- or JSON-encoded)."""
     for p in payloads:
-        if not p:
-            continue
-        for form in sorted({p, html.escape(p), html.escape(p, quote=False), quote(p, safe=""),
-                            quote_plus(p, safe="")}, key=len, reverse=True):
-            text = text.replace(form, "")
+        if p:
+            text = re.sub("".join(map(_echo_forms, p)), "", text)
     return text
+
+
+def _longest_common(a: str, b: str) -> tuple[int, int, int]:
+    """(start in a, start in b, length) of the longest common substring, the earliest in ``a``, then in ``b``: what
+    difflib's ``find_longest_match`` gives, in linear time on any text (a suffix automaton of ``b``)."""
+    nxt: list[dict] = [{}]
+    link, length, first = [-1], [0], [-1]      # first: where the state's strings first end in b
+    last = 0
+    for i, ch in enumerate(b):
+        cur = len(nxt)
+        nxt.append({})
+        link.append(0)
+        length.append(length[last] + 1)
+        first.append(i)
+        p = last
+        while p != -1 and ch not in nxt[p]:
+            nxt[p][ch] = cur
+            p = link[p]
+        if p != -1:
+            q = nxt[p][ch]
+            if length[q] != length[p] + 1:     # split q: only its short strings end here too
+                clone = len(nxt)
+                nxt.append(dict(nxt[q]))
+                link.append(link[q])
+                length.append(length[p] + 1)
+                first.append(first[q])
+                link[q] = clone
+                while p != -1 and nxt[p].get(ch) == q:
+                    nxt[p][ch] = clone
+                    p = link[p]
+                q = clone
+            link[cur] = q
+        last = cur
+    best = (0, 0, 0)
+    state = size = 0
+    for i, ch in enumerate(a):
+        while state and ch not in nxt[state]:
+            state = link[state]
+            size = length[state]
+        if ch in nxt[state]:
+            state = nxt[state][ch]
+            size += 1
+        if size > best[2]:
+            best = (i - size + 1, first[state] - size + 1, size)
+    return best
+
+
+def _nearly_equal(x: str, y: str) -> bool:
+    """``SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97``, the same answer. difflib needs seconds for
+    8000 characters of low variety (0/1 data, padding), and the engine serves nothing else meanwhile."""
+    total = len(x) + len(y)
+    if 2.0 * sum((Counter(x) & Counter(y)).values()) / total <= 0.97:
+        return False
+    matched = lost = 0            # characters in common blocks (per side) / surely in none (both sides)
+    todo = [(x, y)]
+    while todo:
+        a, b = todo.pop()
+        i, j, n = _longest_common(a, b) if a and b else (0, 0, 0)
+        if not n:
+            lost += len(a) + len(b)
+        else:
+            matched += n
+            todo += [(a[:i], b[:j]), (a[i + n:], b[j + n:])]
+        if 2.0 * matched / total > 0.97:
+            return True
+        if (total - lost) / total <= 0.97:
+            return False
+    return False
 
 
 def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> bool:
@@ -533,7 +640,7 @@ def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> boo
     la, lb = len(ta), len(tb)
     if max(la, lb) and abs(la - lb) / max(la, lb) > 0.05:
         return False
-    return difflib.SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97
+    return _nearly_equal(x, y)
 
 
 _HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
@@ -680,14 +787,17 @@ class Ctx:
     timing_base: float = 0.0          # median baseline latency (s), set before timing checks
     # Renders a URL in headless Chromium and returns the page text (None: no browser).
     render: Optional[Callable[[str], Awaitable[Optional[str]]]] = None
+    log: Callable[[str], None] = lambda _line: None
 
     async def attack(self, ip: InsertionPoint, value: str, raw: bool = False) -> Resp:
         url, headers, body = build(self.base, ip, value, raw)
         return await self.send(url, headers, body)
 
-    async def send_body(self, body: bytes) -> Resp:
-        """The base request with another body (everything else, scope and pacing included, as is)."""
-        return await self.send(self.base.url, list(self.base.headers), body)
+    async def send_body(self, body: bytes, cleanup: bool = False) -> Resp:
+        """The base request with another body (everything else, scope and pacing included, as is). ``cleanup``: it
+        undoes a change of the server's state, so it is sent even after the scan was cancelled."""
+        more = {"cleanup": True} if cleanup else {}
+        return await self.send(self.base.url, list(self.base.headers), body, **more)
 
 
 def _snippet(text: str, needle: str, pad: int = 80) -> str:
@@ -1356,6 +1466,7 @@ async def check_sspp(c: Ctx, ip: InsertionPoint) -> None:
     responses; ``status`` changes the status of a deliberately broken JSON body. Every
     probe is reverted. Run serially, once per request, with nothing else of the scan on
     the wire."""
+    from blackwall import config
     try:
         orig = json.loads(c.base.body)
     except ValueError:
@@ -1366,47 +1477,68 @@ async def check_sspp(c: Ctx, ip: InsertionPoint) -> None:
     def poisoned(wrap, props: dict) -> bytes:
         return json.dumps({**orig, **wrap(props)}).encode("utf-8")
 
+    async def pollute(wrap, props: dict, probe: bytes, clean) -> Optional[tuple[Optional[Resp], Resp, bool]]:
+        """Pollute, send ``probe``, reset, send ``probe`` again: (answer while polluted, answer after the reset, the
+        reset is verified). A polluting request without an answer may still have worked, so it is reset too (the first
+        answer is then None). None: the polluting request was never sent."""
+        r1 = await c.send_body(poisoned(wrap, props))
+        if r1.error in (CANCELLED, config.BLOCKED_REASON):
+            return None
+        seen = None
+        try:
+            if not r1.error:
+                seen = await c.send_body(probe)
+        finally:
+            await c.send_body(poisoned(wrap, dict.fromkeys(props, "")), cleanup=True)
+            after = await c.send_body(probe, cleanup=True)
+        return seen, after, not after.error and clean(after)
+
+    def unverified(label: str, after: Resp) -> None:
+        c.log(f"sspp: {label} of {c.base.url} was polluted and a reset was sent, but the reset could not be verified "
+              f"({after.error or f'status {after.status}'}): restart the application if it behaves oddly")
+
     # A. json spaces ------------------------------------------------------------------
     n = random.randint(5, 10)                      # JSON.stringify caps the indent at 10
     if _is_json(c.baseline.text) and not _indented(c.baseline.text, n):
         for label, wrap in _PROTO_FORMS:
-            r1 = await c.send_body(poisoned(wrap, {"json spaces": n}))
-            if r1.error:
+            got = await pollute(wrap, {"json spaces": n}, c.base.body,
+                                lambda r: _is_json(r.text) and not _indented(r.text, n))
+            if got is None:
                 return
-            hit = restored = None
-            try:
-                r2 = await c.send_body(c.base.body)
-                hit = r2 if _indented(r2.text, n) else None
-            finally:
-                await c.send_body(poisoned(wrap, {"json spaces": ""}))
-                after = await c.send_body(c.base.body)
-                restored = not _indented(after.text, n)
-            if hit is not None:
-                reset = "the indentation went back to normal" if restored else "the indentation did NOT go back to normal"
+            seen, after, restored = got
+            if seen is not None and _indented(seen.text, n):
+                reset = ("the indentation went back to normal" if restored
+                         else "the indentation did NOT go back to normal" if _indented(after.text, n)
+                         else "whether the indentation went back to normal could NOT be verified")
                 c.report("sspp", ip, poisoned(wrap, {"json spaces": n}).decode()[:300],
                          f"{label}: after the polluting request, the unmodified request returned JSON "
                          f"indented by {n} spaces (baseline: not indented).\n" + SSPP_WARNING.format(reset=reset),
-                         hit, "firm")
+                         seen, "firm")
+                return
+            if not restored:
+                unverified(label, after)
+            if seen is None:
                 return
     # B. status ----------------------------------------------------------------------------
     s0 = await c.send_body(_BROKEN_JSON)
     if s0.error or s0.status is None or s0.status == 555:
         return
     for label, wrap in _PROTO_FORMS:
-        r1 = await c.send_body(poisoned(wrap, {"status": 555, "statusCode": 555}))
-        if r1.error:
+        got = await pollute(wrap, {"status": 555, "statusCode": 555}, _BROKEN_JSON, lambda r: r.status != 555)
+        if got is None:
             return
-        try:
-            r2 = await c.send_body(_BROKEN_JSON)
-        finally:
-            await c.send_body(poisoned(wrap, {"status": "", "statusCode": ""}))
-            after = await c.send_body(_BROKEN_JSON)
-        if r2.status == 555:
-            reset = ("the error status went back to " + str(after.status)) if after.status != 555 \
-                else "the error status did NOT go back to normal"
+        seen, after, restored = got
+        if seen is not None and seen.status == 555:
+            reset = (f"the error status went back to {after.status}" if restored
+                     else "the error status did NOT go back to normal" if after.status == 555
+                     else "whether the error status went back to normal could NOT be verified")
             c.report("sspp", ip, poisoned(wrap, {"status": 555}).decode()[:300],
-                     f"{label}: a broken JSON body answered {s0.status} before and {r2.status} after the "
-                     f"polluting request.\n" + SSPP_WARNING.format(reset=reset), r2, "firm")
+                     f"{label}: a broken JSON body answered {s0.status} before and {seen.status} after the "
+                     f"polluting request.\n" + SSPP_WARNING.format(reset=reset), seen, "firm")
+            return
+        if not restored:
+            unverified(label, after)
+        if seen is None:
             return
 
 
@@ -1655,10 +1787,14 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
 
     ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
-              render=_make_renderer(job))
+              render=_make_renderer(job), log=job["log"].append)
     if not ctx.stable:
         job["log"].append(f"unstable response (boolean checks skipped): {base.url}")
     points = insertion_points(base, tuple(job["insertion_points"]), job.get("headers") or ())
+    if base.body and "body" in job["insertion_points"] and not any(
+            p.kind in ("body", "json", "multipart", "xml") for p in points):
+        job["log"].append(f"no field found in the request body ({base.ctype or 'no Content-Type'}), it is not tested: "
+                          f"{base.url}")
     if job.get("points"):
         # Burp "Scan selected insertion point": only the chosen points (by label). Probing
         # neighbouring points too can overwrite a stored value before it is rendered.
@@ -1776,10 +1912,38 @@ async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> Non
         plugins._flush_logs(p)
 
 
+_KEY_MAX_NAMES = 200           # JSON key paths of one body that go into its request key
+
+
+def _json_names(node: Any, path: str, depth: int, out: set[str]) -> None:
+    """Key paths of a JSON document. List positions are left out and ids or numbers inside a key are masked, so an
+    object keyed by id is one shape, not one per id."""
+    if isinstance(node, dict):
+        items = [(f"{path}.{mask_dynamic(k)}", v) for k, v in node.items()]
+    else:
+        items = [(path + "[]", v) for v in node] if isinstance(node, list) else []
+    for name, v in items:
+        if len(out) >= _KEY_MAX_NAMES or depth > JSON_MAX_DEPTH:
+            return
+        out.add(name)
+        _json_names(v, name, depth + 1, out)
+
+
 def request_key(method: str, url: str, body: bytes, ctype: str) -> str:
-    """Same endpoint + same parameter names = same scan target."""
+    """Same endpoint (scheme, host, port, path) + same parameter names = same scan target."""
     sp = urlsplit(url)
     names = sorted(k for k, _ in parse_qsl(sp.query, keep_blank_values=True))
-    if body and "x-www-form-urlencoded" in ctype:
-        names += sorted(k for k, _ in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
-    return f"{method.upper()} {sp.hostname}{sp.path}?{'&'.join(names)}"
+    fields: list[str] = []
+    if body and "json" in ctype:
+        found: set[str] = set()
+        try:
+            _json_names(json.loads(body), "", 0, found)
+        except (ValueError, RecursionError):
+            pass
+        fields = sorted(found)
+    elif body and "multipart/form-data" in ctype:
+        fields = sorted(p[0] for p in _multipart_parts(body))
+    elif body and "x-www-form-urlencoded" in ctype:
+        fields = sorted(k for k, _ in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
+    host = sp.netloc.rpartition("@")[2].lower().removesuffix({"http": ":80", "https": ":443"}.get(sp.scheme, "\0"))
+    return f"{method.upper()} {sp.scheme}://{host}{sp.path}?{'&'.join(names)} {'&'.join(fields)}"
