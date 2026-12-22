@@ -563,11 +563,26 @@ def host_header(headers: list[tuple[str, str]]) -> str:
     return ""
 
 
+# METHOD target [HTTP/x]: the target is everything between the method and one trailing version, spaces included.
+_REQUEST_LINE_RE = re.compile(r"(\S+)\s+(.+?)(?:[ \t]HTTP/\S*)?", re.IGNORECASE | re.DOTALL)
+
+
+def tidy_request_line(text: str) -> str:
+    """Single spaces in a plain ``METHOD target HTTP/x`` line typed with more. Not for Intruder, where a space
+    before the version may be the end of a payload."""
+    line, nl, rest = text.replace("\r\n", "\n").lstrip("\n").partition("\n")
+    parts = line.split()
+    return (" ".join(parts) if len(parts) == 3 else line) + nl + rest
+
+
 def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
     """Split a raw request into method, path (request-line target), headers, body.
 
     Does NOT resolve the URL — the connection target (scheme/host/port) is supplied
     separately, so it does not depend on the Host: line (same target logic as Repeater).
+
+    Whitespace and control characters inside the target (an Intruder payload ``' OR 1=1--``) come back
+    percent-encoded, as ``httpsend.raw_target`` sends them: every caller, HTTP/2 included, gets the whole target.
     """
     text = text.replace("\r\n", "\n")
     # Strip leading blank lines (paste artifact) — the first real line is the request line.
@@ -579,14 +594,14 @@ def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
     # The request line must contain AT LEAST method + path (METHOD /path [HTTP/x]).
     # A single-token line (e.g. a body line "search=x") is NOT a request line → do not
     # write the body into method; raise a clear error.
-    parts = lines[0].split()
-    if len(parts) < 2:
+    m = _REQUEST_LINE_RE.fullmatch(lines[0].strip())
+    if m is None:
         raise ValueError(
             f"invalid request line: expected 'METHOD /path [HTTP/x]', "
             f"got: {lines[0]!r} (the first line must be the request line)"
         )
-    method = parts[0]
-    path = parts[1]
+    method = m.group(1)
+    path = re.sub(r"[\x00-\x20\x7f]", lambda c: f"%{ord(c.group()):02X}", m.group(2))
 
     headers: list[tuple[str, str]] = []
     for ln in lines[1:]:
@@ -606,9 +621,10 @@ def clean_host(host: str, port: Optional[int] = None) -> tuple[str, Optional[int
         host = host.split("://", 1)[1]
     host = host.split("/", 1)[0].strip()   # drop path and whitespace
     host = host.split("?", 1)[0].strip()
-    # embedded port (except IPv6)
-    if not host.startswith("[") and host.count(":") == 1:
-        h, _, p = host.partition(":")
+    # embedded port ("host:port", "[IPv6]:port"; a bare IPv6 literal has none)
+    v6, bracket, tail = host.partition("]")
+    if (bracket and tail.startswith(":")) if host.startswith("[") else host.count(":") == 1:
+        h, _, p = (v6 + bracket, ":", tail[1:]) if bracket else host.partition(":")
         host = h.strip()
         if not port:
             try:
@@ -644,5 +660,7 @@ def resolve_url(scheme: str, host: str, port: Optional[int], path: str) -> str:
         path = "/" + path
 
     default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    if ":" in host and not host.startswith("["):      # IPv6 literal
+        host = f"[{host}]"
     netloc = host if default_port else f"{host}:{port}"
     return f"{scheme}://{netloc}{path}"
