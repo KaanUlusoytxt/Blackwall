@@ -58,8 +58,11 @@ class _Lab(BaseHTTPRequestHandler):
                 status = 401
             elif m and "'" in m.group(1):
                 out = SQL_ERROR
+        elif sp.path == "/latin":              # a Latin-1 site: the row is found by the byte E7 only
+            v = parse_qs(sp.query + "&" + body.decode(), encoding="latin-1").get("q", [""])[0]
+            out = PRODUCTS if v == "\xe7ay" or v.startswith("\xe7ay'") and _bool_sql("1" + v[3:]) else "none"
         elif sp.path == "/upload":
-            tags = re.findall(rb'name="tag\[\]"\r\n\r\n([^\r]*)', body)
+            tags = re.findall(rb'name="tag\[\]"\r\n\r\n(.*?)\r\n--BB', body, re.S)
             if len(tags) > 1 and b"'" in tags[1]:
                 out = SQL_ERROR
         elif sp.path == "/sspp":
@@ -145,6 +148,54 @@ def test_multipart_value_is_the_whole_value_of_the_part():
     assert active.build(base, ips[2], ips[2].value + "'")[2] == base.body.replace(b"\xe7ay", b"\xe7ay'")
 
 
+def test_multipart_part_with_a_folded_header():
+    body = (b'--BB\r\nContent-Disposition: form-data;\r\n\tname="a"\r\n\r\nx\r\n'
+            b'--BB\r\nContent-Disposition: form-data;\r\n name="f";\r\n filename="a.txt"\r\n\r\ny\r\n--BB--\r\n')
+    base = active.Base("POST", "http://x.test/u", MULTIPART, body)
+    [ip] = active.insertion_points(base, ("body",))
+    assert (ip.label, ip.value) == ("multipart:a", "x")
+    assert active.build(base, ip, "P")[2] == body.replace(b"\r\nx\r\n", b"\r\nP\r\n")
+
+
+def test_query_and_form_values_that_are_no_utf8_keep_their_bytes():
+    form = [("Content-Type", "application/x-www-form-urlencoded")]
+    base = active.Base("POST", "http://x.test/?q=%FEeker&%E7=1", form, b"a=%E7ay&b=%C3%A7")
+    ips = active.insertion_points(base, ("query", "body"))
+    got = [active.build(base, ip, ip.value + "'") for ip in ips]
+    assert [g[0] for g in got[:2]] == ["http://x.test/?q=%FEeker%27&%E7=1", "http://x.test/?q=%FEeker&%E7=1%27"]
+    assert [g[2] for g in got[2:]] == [b"a=%E7ay%27&b=%C3%A7", b"a=%E7ay&b=%C3%A7%27"]
+    for ip in ips:
+        ip.label.encode()
+
+
+@pytest.mark.parametrize("method,path,headers,body,kind", [
+    ("GET", "/latin?q=%E7ay", (), b"", "query"),
+    ("POST", "/latin", [("Content-Type", "application/x-www-form-urlencoded")], b"q=%E7ay", "body")])
+def test_boolean_sqli_behind_a_latin1_value(api, scan_scope, lab, method, path, headers, body, kind):
+    job = _scan(api, _flow(_port(lab), method, path, headers, body), ["sqli"], (kind,))
+    assert [f["point"] for f in job["found"]] == [f"{kind}:q"], job["log"]
+
+
+def test_hit_on_a_json_key_that_is_no_utf8(api, scan_scope, lab):
+    body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', b'{"na\xefve":"x"}'))
+    job = _scan(api, _flow(_port(lab), "POST", "/upload", MULTIPART, body), ["sqli"], ("body", "nested"))
+    point = "multipart:tag[] [json na\\udcefve]"
+    assert point in [f["point"] for f in job["found"]], job["log"]
+    assert any(point in i["detail"] for i in _issues(api, lab, "sqli"))
+    assert api.get("/api/scan").status_code == 200
+
+
+def test_found_names_follow_the_ui_language(api, scan_scope, lab):
+    body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', b"b"))
+    job = _scan(api, _flow(_port(lab), "POST", "/upload", MULTIPART, body), ["sqli"], ("body",))
+    names = active.passive.CATALOG["sqli"]["name"]
+    assert names[0] != names[1] and [f["name"] for f in job["found"]] == [names[0]]
+    for url in (f"/api/scan/{job['id']}", "/api/scan"):
+        got = api.get(url, headers={"Cookie": "lang=en"}).json()
+        got = got if "found" in got else next(j for j in got["jobs"] if j["id"] == job["id"])
+        assert [f["name"] for f in got["found"]] == [names[1]]
+
+
 def test_repeated_multipart_name_is_injected_at_its_own_place(api, scan_scope, lab):
     body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', b"b"), FILE)
     job = _scan(api, _flow(_port(lab), "POST", "/upload", MULTIPART, body), ["sqli"], ("body",))
@@ -158,8 +209,9 @@ def test_finding_on_a_value_that_is_no_utf8_is_stored(api, scan_scope, lab):
     assert any("\\udce7ay'" in i["evidence"] for i in _issues(api, lab, "sqli"))
 
 
-def test_a_long_value_does_not_hide_the_proof(api, scan_scope, lab):
-    body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', b"b" * 3000))
+@pytest.mark.parametrize("value", [b"b" * 3000, b"one line bbb\r\n" * 200 + b"bbb"])
+def test_a_long_value_does_not_hide_the_proof(api, scan_scope, lab, value):
+    body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', value))
     job = _scan(api, _flow(_port(lab), "POST", "/upload", MULTIPART, body), ["sqli"], ("body",))
     assert len(job["found"]) == 1, job["log"]
     [issue] = _issues(api, lab, "sqli")

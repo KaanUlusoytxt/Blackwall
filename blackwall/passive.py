@@ -15,6 +15,7 @@ interesting HTML comments, JWTs, missing Content-Type.
 from __future__ import annotations
 
 import codecs
+import hashlib
 import json
 import logging
 import re
@@ -187,7 +188,8 @@ STACK = re.compile(
     r"at [a-zA-Z0-9_$./]+\((?:[A-Za-z0-9_$]+\.java:\d+|Unknown Source|Native Method)\)|"
     r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
     # one start per run of names and a bounded length: linear on "System.System.System..."
-    r"(?<![A-Za-z.])System\.[A-Za-z.]{1,200}Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
+    # (the letter of an escaped line break in a JSON string is no part of the name)
+    r"(?:(?<![A-Za-z.])|(?<=\\[nrt]))System\.[A-Za-z.]{1,200}Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
 SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
                      r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
                      r"sk_live_[0-9a-zA-Z]{24,})")
@@ -452,13 +454,17 @@ def check_flow(f: dict) -> list[dict]:
         m = BODY_VERSION.search(sample) if any(h in low for h in BODY_VERSION_HINTS) else None
         if m:
             add("version-disclosure", f"body|{m.group(0)}", m.group(0), url, where=path)
-        secrets: dict[str, str] = {}             # key part -> value: one issue each, at most MAX_SECRETS
+        secrets: dict[str, str] = {}             # value -> key part: one issue each, at most MAX_SECRETS
         for m in SECRETS.finditer(sample):
-            secrets.setdefault(m.group(0)[:20], m.group(0))
+            value = m.group(0)
+            if value not in secrets:             # Slack tokens of one workspace start alike: a hash tells them apart
+                part = value[:20]
+                secrets[value] = part if part not in secrets.values() else \
+                    f"{part}|{hashlib.sha256(value.encode()).hexdigest()[:12]}"
             if len(secrets) >= MAX_SECRETS:
                 break
-        for prefix, value in secrets.items():
-            add("secret-in-response", f"{path}|{prefix}", value[:60] + "…")
+        for value, part in secrets.items():
+            add("secret-in-response", f"{path}|{part}", value[:60] + "…")
         ips = PRIVATE_IP.finditer(sample) if any(h in sample for h in PRIVATE_IP_HINTS) else ()
         for ip in sorted({x.group(0) for x in ips})[:5]:
             add("private-ip", ip, ip, url, where="/")
@@ -546,18 +552,20 @@ def flow_for_check(row) -> dict:
     resp_headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
     plain = row["resp_plain"] if "resp_plain" in row.keys() else None
     body = plain if plain is not None else db.decode_content(row["resp_body"], resp_headers)[0]
-    text = ""
+    text, cut = "", (body or b"")[:1_000_000]
     if body:
         try:
             # a character split by the cut is left out; it does not make the page "not UTF-8"
-            text = codecs.getincrementaldecoder("utf-8")().decode(body[:1_000_000], final=len(body) <= 1_000_000)
+            dec = codecs.getincrementaldecoder("utf-8")()
+            text = dec.decode(cut, final=len(body) <= 1_000_000)
+            cut = cut[:len(cut) - len(dec.getstate()[0])]        # nor for a plugin, which reads the bytes
         except UnicodeDecodeError:
-            text = body[:1_000_000].decode("latin-1")
+            text = cut.decode("latin-1")
     return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
             "path": row["path"], "method": row["method"], "source": row["source"],
             "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
             "req_body": row["req_body"], "status_code": row["status_code"],
-            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": (body or b"")[:1_000_000]}
+            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": cut}
 
 
 def _text(v, limit: int) -> str:

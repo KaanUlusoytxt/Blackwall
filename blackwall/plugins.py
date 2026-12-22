@@ -196,6 +196,7 @@ def _run_in_place(plugins: list, hook: str, msg, names: tuple, call) -> tuple[di
         try:
             call(p)
             good = _snap(msg, names)
+            msg.headers = [list(h) for h in good["headers"]]      # a plugin may have assigned an iterator: now used up
         except Exception as exc:  # noqa: BLE001
             _fail(p, hook, exc)
             for n in names:

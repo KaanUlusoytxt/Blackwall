@@ -200,9 +200,11 @@ class InsertionPoint:
 
     @property
     def label(self) -> str:
-        if not self.layers:
-            return f"{self.kind}:{self.name}"
-        return f"{self.kind}:{self.name} [{' → '.join(_layer_label(l) for l in self.layers)}]"
+        out = f"{self.kind}:{self.name}"
+        if self.layers:
+            out += f" [{' → '.join(_layer_label(l) for l in self.layers)}]"
+        # a byte of a name that is no UTF-8 is shown as \udcXX: neither SQLite nor a JSON answer holds it as it is
+        return out.encode("utf-8", "backslashreplace").decode()
 
 
 # -- nested data (Burp: "scan nested insertion points") ---------------------------------
@@ -364,7 +366,8 @@ def _multipart_parts(body: bytes) -> list[tuple[str, bool, int, int]]:
     for i, m in enumerate(marks):
         end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
         head = re.compile(rb"\r?\n((?:[^\r\n]+\r?\n)+)\r?\n").match(body, m.end(), end)
-        disp = re.search(rb"(?im)^content-disposition:([^\r\n]*)", head.group(1)) if head else None
+        lines = re.sub(rb"\r?\n[ \t]+", b" ", head.group(1)) if head else b""       # a folded header is one line
+        disp = re.search(rb"(?im)^content-disposition:([^\r\n]*)", lines)
         name = re.search(rb'(?i)[;\s]name=(?:"([^"]+)"|([^\s;"]+))', disp.group(1)) if disp else None
         if name:
             is_file = re.search(rb"(?i)[;\s]filename\*?=", disp.group(1)) is not None
@@ -395,7 +398,7 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
     out: list[InsertionPoint] = []
     sp = urlsplit(base.url)
     if "query" in kinds:
-        for i, (k, v) in enumerate(parse_qsl(sp.query, keep_blank_values=True)):
+        for i, (k, v) in enumerate(parse_qsl(sp.query, keep_blank_values=True, errors="surrogateescape")):
             out.append(InsertionPoint("query", k, v, i))
     if "body" in kinds and base.body:
         ct = base.ctype
@@ -425,7 +428,8 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             out.append(InsertionPoint("xml", "(body)", ""))
         else:
             try:
-                for i, (k, v) in enumerate(parse_qsl(base.body.decode("utf-8"), keep_blank_values=True)):
+                for i, (k, v) in enumerate(parse_qsl(base.body.decode("utf-8"), keep_blank_values=True,
+                                                     errors="surrogateescape")):
                     out.append(InsertionPoint("body", k, v, i))
             except UnicodeDecodeError:
                 pass
