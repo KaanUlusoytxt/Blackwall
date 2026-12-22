@@ -115,11 +115,21 @@ def _span(a: str, b: str) -> int:
     return max(len(a) - p - s, len(b) - p - s)
 
 
+# A template prints what an expression returns, so the page of 1{{1==1}} reads "1True", not like the original "1":
+# the condition has to choose between nothing (true) and some text (false). With spaces around ==, which Jinja2 and
+# Twig allow and Django needs. (original, true, true, false, false)
+SSTI_EXAMPLE = ("1", "1{% if 1 == 1 %}{% else %}2{% endif %}", "1{% if 2 == 2 %}{% else %}2{% endif %}",
+                "1{% if 1 == 2 %}{% else %}2{% endif %}", "1{% if 2 == 3 %}{% else %}2{% endif %}")
+TRUE_ADDS_NOTHING = ("The payload must add nothing to the page when its condition is true: a template prints the result of "
+                     f"{{{{1==1}}}}, so choose between nothing and some text instead, e.g. original {SSTI_EXAMPLE[0]}, "
+                     f"true {SSTI_EXAMPLE[1]}, false {SSTI_EXAMPLE[3]}")
 BOOLEAN_HOWTO = ("a differential proves a BOOLEAN injection: the four values must be ONE payload in which ONE comparison "
                  "of two literals is evidently true in both trues and evidently false in both falses, each value with "
                  "its own literals, everything else identical, e.g. a' AND 1=1-- / a' AND 2=2-- / a' AND 1=2-- / "
                  "a' AND 2=3-- (numbers, or quoted strings of letters / digits: 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50), "
-                 "and an original value without any comparison that each of the four values starts with. The engine "
+                 "and an original value without any comparison that each of the four values starts with (here a). "
+                 f"Template injection: original {SSTI_EXAMPLE[0]}, values {' / '.join(SSTI_EXAMPLE[1:])} (a true "
+                 "condition must add nothing to the page: 1{{1==1}} prints True and fails). The engine "
                  "then sends the same payload again with literals of its own (N=N and N=M; for two single numbers "
                  "also N<M and M<N). A value that only fetches other content (another file, page "
                  "or record) is no condition, and there is no proof kind for that at present (path traversal, file "
@@ -213,7 +223,9 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
         if _b_parts(ov):
             raise ProofError(f"the original value of {name} ({qo}) already holds a comparison or "
                              f"condition the engine evaluates: the original must be a plain value (the true and "
-                             f"false values add the condition to it): {BOOLEAN_HOWTO}")
+                             f"false values add the condition to it). Send the request again with a plain value such "
+                             f"as 1 as the original, and four new values that are this plain value with the condition "
+                             f"after it: {BOOLEAN_HOWTO}")
         # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
         # word a filter blocks) says nothing about how the page answers the payload
         if ov and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):

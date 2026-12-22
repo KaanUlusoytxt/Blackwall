@@ -280,4 +280,4 @@ def _check_state(proof: dict, rows: dict) -> None:
         if pv is not None:
             raise ProofError(f"proof.marker contains the value of the differing parameter {pname} ({pv[:40]!r}): "
                              f"a stored value shown back is an echo, not a consequence (pick text the change "
-                             f"causes, not text derived from the value)")
+                             f"causes, not text derived from the value: leave the value out of the marker)")

@@ -91,7 +91,9 @@ def record_finding(
             XSS: add ``"reflection": true`` (only for vuln_class containing "xss"): the marker
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
-            come back verbatim, unencoded, in a text/html response and not in the control.
+            come back verbatim, unencoded, in a text/html response and not in the control. It must leave
+            the place it lands in, or be the whole value of an ``<iframe src>`` / ``<a href>``:
+            ``javascript:alert('zq')``.
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
             "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
             first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
@@ -124,7 +126,9 @@ def record_finding(
             flipped (any other comparison unchanged), the two trues (and the two falses) use
             DIFFERENT literals (``1=1`` and ``2=2``, not ``1=1`` and ``1==1``), the original value
             holds no comparison and each of the four values STARTS with it (the payload is the original
-            with the condition added: ``1`` / ``1 AND 1=1``), and no two of the four values may differ in more than 24 characters
+            with the condition added: ``1`` / ``1 AND 1=1``; template injection: original ``1``, values
+            ``1{% if 1 == 1 %}{% else %}2{% endif %}``, then ``2 == 2``, ``1 == 2``, ``2 == 3``: a true condition
+            must add nothing to the page, so ``1{{1==1}}`` fails), and no two of the four values may differ in more than 24 characters
             (after their common start and end). Refused: two file names or pages, an existing vs a
             missing id, an empty vs a filled value, a flag (true / false), a padded payload,
             ``'a'='A'`` or ``1='1'`` (interpreter-dependent), constant conditions without literals

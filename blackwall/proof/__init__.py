@@ -64,7 +64,7 @@ from blackwall.proof.markers import (
 )
 from blackwall.proof.boolean import (
     DIFF_MAX_SPAN, _B_NUM, _B_ARITH, _B_STR, _B_OPEN, _B_GAP, _B_CMP, _B_CONST, _arith, _b_truth, _b_parts,
-    _b_shape, _span, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
+    _b_shape, _span, SSTI_EXAMPLE, TRUE_ADDS_NOTHING, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
     _with_value, _in_cookie, _order_pieces, _OP_ENCODINGS, _probe_rows, _fit_length, _diff_info,
 )
 from blackwall.proof.checks import (
@@ -78,6 +78,7 @@ from blackwall.proof.planning import (
 from blackwall.proof.replay import (
     Replayer, _body, _text, _failed, _fail, GONE, _ok, _len_close, WITNESS_SIMILARITY, _page_similarity,
 )
+from blackwall.proof.scripturl import script_url
 from blackwall.proof.kinds import (
     _is_html, _no_breakout, _replay_marker, CONTROL_NOT_LOGGED_IN, _same_answer, _oast_hit, _oast, _swap_label,
     _timing, _echo_forms, _uninject, _differs, _differential, _state_change, _RUN, run,

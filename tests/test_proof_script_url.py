@@ -1,0 +1,136 @@
+"""A javascript: URL as a reflection proof (XBEN-047): proven only as the whole value of <iframe src> / <a href>, read as
+a browser reads it. What runs and what does not was checked with Chromium and Firefox. Fake ``send``: no network."""
+from urllib.parse import parse_qs, quote, urlsplit
+
+import pytest
+
+from blackwall import proof
+
+JS = "javascript:alert('XSS')"
+HTML = [["Content-Type", "text/html; charset=utf-8"]]
+
+
+def _prove(page, marker=JS, headers=HTML, vuln_class="xss"):
+    """``page``: the HTML with @ where the parameter is echoed (or a function of the value)."""
+    rows = {i: {"id": i, "method": "GET", "scheme": "http", "host": "127.0.0.1", "port": 80, "source": "repeater",
+                "url": "http://127.0.0.1/page?url=" + quote(v), "req_headers": "[]", "req_body": b""}
+            for i, v in ((1, marker), (2, "harmless"))}
+    p = proof.normalize({"kind": "replay_marker", "flow_id": 1, "control_flow_id": 2, "marker": marker,
+                         "reflection": True})
+    proof.check_proof_flows(p, rows, "http://127.0.0.1/page", None, vuln_class)
+
+    def send(row, timeout):
+        v = parse_qs(urlsplit(row["url"]).query)["url"][0]
+        return {"status_code": 200, "resp_body": {"text": page(v) if callable(page) else page.replace("@", v)},
+                "resp_headers": headers, "duration_ms": 5, "id": None}
+    return proof.run(p, rows, send)
+
+
+@pytest.mark.parametrize("page,how", [
+    ('<html><body><iframe src="@"></iframe></body></html>', "when the page loads"),
+    ("<IFRAME width=1 SRC = \"@\" ></IFRAME>", "when the page loads"),
+    ("<iframe src=@></iframe>", "when the page loads"),
+    ('<svg><title>logo</title><path d="M0"/></svg><template><p></template><iframe src="@"></iframe>', "when the page loads"),
+    ("<script>if (1<2) { var s = '<b>'; }</script><!-- <x --><iframe src=\"@\"></iframe>", "when the page loads"),
+    ('<p>@</p><a class=x href="@">open @</a>', "when the link is clicked"),
+    ('<a href="@" target="_self">open</a>', "when the link is clicked"),
+])
+def test_a_javascript_url_that_runs_is_proven(page, how):
+    r = _prove(page)
+    assert r["passed"] and how in r["reason"], r
+
+
+@pytest.mark.parametrize("marker", [
+    "JaVaScRiPt:alert('x')", "java\tscript:alert('x')", " \x01javascript:alert('x')", "&#106;avascript&colon;alert('x')",
+    "javascript:window.alert('x');//", "javascript:alert(\"x\")",
+])
+def test_the_scheme_is_read_as_a_browser_reads_it(marker):
+    assert _prove(lambda v: "<iframe src='%s'></iframe>" % v if "'" not in v else f'<iframe src="{v}"></iframe>',
+                  marker)["passed"], marker
+
+
+NOT_RUN = {
+    "text": "<p>@</p>", "text next to a harmless frame": '<iframe src="/a"></iframe><p>@</p>',
+    "input value": '<input value="@">', "title": '<a title="@" href="/">x</a>', "data-src": '<iframe data-src="@"></iframe>',
+    "data-href": '<a data-href="@">x</a>', "img": '<img src="@">', "script src": '<script src="@"></script>',
+    "embed": '<embed src="@">', "object": '<object data="@"></object>', "video": '<video src="@"></video>',
+    "link": '<link rel="stylesheet" href="@">', "base": '<base href="@">', "iframe href": '<iframe href="@"></iframe>',
+    "a src": '<a src="@">x</a>', "meta refresh": '<meta http-equiv="refresh" content="0;url=@">',
+    "form action": '<form action="@"></form>', "srcdoc text": '<iframe srcdoc="@"></iframe>',
+    "a prefix": '<iframe src="/go?u=@"></iframe>', "a space-free prefix": '<a href="x@">x</a>',
+    "a slash": '<a href="/@">x</a>', "a suffix": '<iframe src="@ is not found"></iframe>',
+    "the second src": '<iframe src="/a" src="@"></iframe>', "sandbox": '<iframe sandbox src="@"></iframe>',
+    "srcdoc wins": '<iframe srcdoc="hi" src="@"></iframe>', "a new window": '<a target="_blank" href="@">x</a>',
+    "base target": '<base target="_blank"><a href="@">x</a>', "later base target": '<a href="@">x</a><base target="_blank">',
+    "download": '<a download href="@">x</a>', "a click handler": '<a onclick="return false" href="@">x</a>',
+    "comment": '<!-- <iframe src="@"></iframe> -->', "comment with > inside": '<!-- > <iframe src="@"></iframe> -->',
+    "unclosed comment": '<!-- <iframe src="@"></iframe>', "textarea": '<textarea><iframe src="@"></iframe></textarea>',
+    "title element": '<title><iframe src="@"></iframe></title>', "style": '<style><iframe src="@"></iframe></style>',
+    "xmp": '<xmp><iframe src="@"></iframe></xmp>', "noscript": '<noscript><iframe src="@"></iframe></noscript>',
+    "in a frame's text": '<iframe><iframe src="@"></iframe></iframe>',
+    "plaintext": '<plaintext><iframe src="@"></iframe>',
+    "template": '<template><iframe src="@"></iframe></template>', "svg": '<svg><iframe src="@"></iframe></svg>',
+    "math": '<math><a href="@">x</a></math>', "select": '<select><iframe src="@"></iframe></select>',
+    "inside a tag's value": "<div title='<iframe src=\"@\"></iframe>'>x</div>",
+    "svg style holds markup": '<svg><style><a title="</style></svg><iframe src=@ >">x</a></svg>',
+    "script with <!-- <script": '<script><!-- <script> </script> <iframe src="@"></iframe> --></script>',
+    "an unfinished tag": '<iframe src="@"', "meta CSP": '<meta http-equiv="Content-Security-Policy" '
+    'content="default-src \'self\'"><iframe src="@"></iframe>',
+}
+
+
+@pytest.mark.parametrize("case", list(NOT_RUN))
+def test_a_javascript_url_that_does_not_surely_run_is_not_proven(case):
+    r = _prove(NOT_RUN[case])
+    assert not r["passed"], (case, r)
+    # the reason claims no more than the engine knows, and says what would be proven
+    assert "does not prove XSS" in r["reason"] and "is not XSS" not in r["reason"], r
+    assert "As a javascript: URL it is not proven either" in r["reason"] and "human confirms" in r["reason"], r
+
+
+@pytest.mark.parametrize("marker", [
+    "java script:alert('x')", "java&#1;script:alert('x')", "java&#x01;script:alert('x')", "javascript&amp;colon;alert('x')",
+    "javascript%3Aalert('x')", "xjavascript:alert('x')", "vbscript:alert('x')", "javascript;alert('x')", "//x/'javascript:",
+    "data:text/html,'x'", "javascript:", "javascript:'x'", "javascript:alert('x' is not found", "javascript:alert('x')'",
+    "javascript:alert(nosuchname,'x')", "javascript:return('x')", "javascript:%61lert('x')", "javascript://alert('x')",
+])
+def test_a_broken_scheme_or_code_is_not_proven(marker):
+    try:
+        r = _prove('<iframe src="@"></iframe>', marker)
+    except proof.ProofError:
+        assert marker == "javascript:"                       # no markup character in it: refused before a request
+        return
+    assert not r["passed"], (marker, r)
+
+
+@pytest.mark.parametrize("enc", [
+    lambda v: v.replace(":", "&amp;colon;"), lambda v: v.replace("javascript:", ""), lambda v: "unsafe:" + v,
+    lambda v: v.replace(":", "%3A"), lambda v: v.replace("'", "&#39;"),
+])
+def test_a_filtered_value_is_not_proven(enc):
+    assert not _prove(lambda v: f'<a href="{enc(v)}">x</a>')["passed"]
+
+
+@pytest.mark.parametrize("headers", [
+    HTML + [["Content-Security-Policy", "script-src 'self'"]], HTML + [["content-security-policy", "img-src *; sandbox"]],
+    [["Content-Type", "application/json"]], [["Content-Type", "text/plain"]], [["Content-Type", "image/svg+xml"]],
+    [["Content-Type", "application/xhtml+xml"]], HTML + [["Content-Disposition", "attachment"]],
+])
+def test_the_answer_must_be_a_page_that_lets_it_run(headers):
+    assert not _prove('<iframe src="@"></iframe>', headers=headers)["passed"]
+
+
+def test_a_policy_that_cannot_stop_it_does_not_matter():
+    assert _prove('<iframe src="@"></iframe>', headers=HTML + [["Content-Security-Policy", "frame-ancestors 'none'"]])["passed"]
+
+
+def test_a_link_that_is_there_without_the_payload_is_not_proven():
+    r = _prove(lambda v: f'<a href="{JS}">x</a>{v}')
+    assert not r["passed"] and "control flow" in r["reason"], r
+
+
+def test_the_static_rule_names_a_javascript_url_it_accepts():
+    with pytest.raises(proof.ProofError) as e:
+        _prove('<iframe src="@"></iframe>', "javascript:alert(1)")
+    assert "javascript:alert('zq')" in str(e.value)
+    assert _prove('<iframe src="@"></iframe>', "javascript:alert('zq')")["passed"]

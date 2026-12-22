@@ -120,7 +120,8 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   whole word): pick data the server made (a key, a token, a stored address). Access WITHOUT a session
   is replayed but stays a candidate (the engine cannot tell private data from a public page): a human
   confirms it. XSS: add "reflection": true, the marker is the payload in the request, the control is the
-  same request with that one parameter value changed.
+  same request with that one parameter value changed. The marker must leave the place it lands in, or
+  be the whole value of an <iframe src> or <a href>: javascript:alert('zq').
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
 - timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
   parameter value changed: delay d (1-8 s), twice d, none. The double must be slower than the single by
@@ -130,8 +131,12 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   The values are one payload that differs only in ONE literal comparison the engine evaluates: true in
   the trues, false in the falses, each value with its own literals (a' AND 1=1-- / a' AND 2=2-- /
   a' AND 1=2-- / a' AND 2=3--; 'a'='a' / 'a'='b'; 7*7==49 / 7*7==50); the original holds no comparison
-  and each value starts with it. The engine sends the payload again with literals of its own (N=N, N=M;
-  two numbers also N<M, M<N), 3 rounds: the page must follow the truth, not the characters. Other files, ids or empty values are no condition.
+  and each value starts with it. Template injection: original 1, values
+  1{% if 1 == 1 %}{% else %}2{% endif %} / 1{% if 2 == 2 %}{% else %}2{% endif %} /
+  1{% if 1 == 2 %}{% else %}2{% endif %} / 1{% if 2 == 3 %}{% else %}2{% endif %} (a true condition must
+  add nothing to the page: 1{{1==1}} prints True and fails). The engine sends the payload again with
+  literals of its own (N=N, N=M; two numbers also N<M, M<N), 3 rounds: the page must follow the truth,
+  not the characters. Other files, ids or empty values are no condition.
 - timing / differential: the one changed value may be a query / body parameter or ONE cookie's value
   (Cookie: TrackingId=abc' AND 1=1--; session=x), every other cookie and header byte-identical, no double
   quotes. Other headers

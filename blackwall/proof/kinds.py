@@ -17,9 +17,10 @@ from blackwall.proof.flows import (
     _headers_of, _plain_value, _scrub, _session_identity, _shown, describe_diff, describe_state_diff,
     one_param_variant,
 )
-from blackwall.proof.boolean import PROBE_ROUNDS, _diff_info, _probe_rows
+from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
 from blackwall.proof.planning import _owner_rows
+from blackwall.proof.scripturl import EXAMPLE, script_url
 from blackwall.proof.replay import (
     GONE, Replayer, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
 )
@@ -36,18 +37,28 @@ def _is_html(d: dict) -> bool:
             and not active.not_rendered(d.get("status_code"), hs))
 
 
-def _no_breakout(text: str, marker: str) -> str:
-    """Why the verbatim echo of ``marker`` proves no XSS ("" if it does): none of its occurrences changes how
-    the page is parsed where it lands (shared with the active scanner's context parser)."""
+def _no_breakout(text: str, marker: str, headers=()) -> tuple[str, str]:
+    """(why the verbatim echo of ``marker`` proves no XSS, "" if it does; how it runs without leaving its place). It
+    proves one when an occurrence changes how the page is parsed where it lands (shared with the active scanner's
+    context parser), or when it is a javascript: URL a browser runs there (``scripturl``)."""
     broke, ctxs = active.reflection_breaks_out(text, marker)
     if broke or not ctxs:
-        return ""
+        return "", ""
+    runs, why_not = script_url(text, marker, headers)
+    if runs:
+        return "", runs
     where = "; ".join(f"{active.describe_xss_context(c)} (e.g. a marker ending in {active.xss_breakout_hint(c)!r})"
                       for c in ctxs)
+    url = ""
+    if "script:" in marker.lower() or any(c.attr in ("src", "href", "action", "formaction") for c in ctxs):
+        url = (f". As a javascript: URL it is not proven either: {why_not}. The engine proves one only when the marker "
+               f"is the whole value of an <iframe src> or <a href>, e.g. {EXAMPLE}; if it runs in another way, record "
+               f"it without a proof (a candidate) and a human confirms it")
     return (f"the marker came back verbatim, but where it lands none of its characters changes how the page is "
-            f"parsed, so the echo is not XSS: it lands in {where}. A quote only counts inside a value or a JS string "
-            f"opened with the same quote (and not escaped with \\); < only where a tag can start (not in <textarea>, "
-            f"<title>, <style>, a comment or a JS string). Use a marker that leaves the context it lands in")
+            f"parsed, so the echo alone does not prove XSS: it lands in {where}. A quote only counts inside a value or "
+            f"a JS string opened with the same quote (and not escaped with \\); < only where a tag can start (not in "
+            f"<textarea>, <title>, <style>, a comment or a JS string). Use a marker that leaves the context it lands "
+            f"in{url}"), ""
 
 
 def _replay_marker(p: dict, rp: Replayer) -> dict:
@@ -65,6 +76,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         extra["owner_flow_id"] = oid
     anon = not _session_identity(rp.rows[fid])
     built = _owner_rows(p, rp.rows) if oid else []
+    runs = ""                                     # reflection: how a javascript: URL runs, when that is the proof
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
@@ -76,8 +88,10 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                          f"attachment): a browser never renders that body, so an echo in it is not XSS", rp) | extra
         if refl and not _is_html(d):
             return _fail(f"the response of flow {fid} is not text/html: an echo in JSON / plain text is not XSS", rp) | extra
-        if refl and (why := _no_breakout(_text(d), marker)):
-            return _fail(f"replay {n} of flow {fid}: {why}", rp) | extra
+        if refl:
+            why, runs = _no_breakout(_text(d), marker, d.get("resp_headers"))
+            if why:
+                return _fail(f"replay {n} of flow {fid}: {why}", rp) | extra
         if cid:
             c = rp.replay(cid)
             if (err := _failed(c)):
@@ -141,7 +155,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                                  f"its access shows nothing a visitor without a session would not get", rp) | extra
     if refl:
         return _ok(f"marker came back verbatim (unencoded, text/html) in both replays of flow {fid} and is absent from "
-                   f"control flow {cid} ({diff})", rp, **extra)
+                   f"control flow {cid} ({diff})" + (f"; it is {runs}" if runs else ""), rp, **extra)
     if anon:
         # Without a session there is no "other identity" the data is kept from: a public page (a blog naming its
         # author) shows the owner's data to everyone by design. The replay is recorded, the verdict stays a candidate.
@@ -372,7 +386,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
     for i in tids:
         if not _len_close(len(sides[i][0][1]), len(o[0][1]), 0.02):
             return _fail(f"the true flow {i} does not match the original flow {oid} (length {len(sides[i][0][1])} vs "
-                         f"{len(o[0][1])}): a boolean test needs original ~ true", rp)
+                         f"{len(o[0][1])}): a boolean test needs original ~ true. " + TRUE_ADDS_NOTHING, rp)
     f1, f2 = sides[fids[0]], sides[fids[1]]
     if not _len_close(len(f1[0][1]), len(f2[0][1]), 0.02):
         return _fail(f"the two false flows {fids[0]} and {fids[1]} do not answer alike (length {len(f1[0][1])} vs "
