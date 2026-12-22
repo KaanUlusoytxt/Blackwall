@@ -400,9 +400,9 @@ def test_agent_discovery_runs_and_is_charged(lab):
     assert r.status_code == 200, r.text
     job = _wait(lab.api, r.json()["job_id"])
     assert [h["url"] for h in job["hits"]] == [lab.origin + "/admin"]
-    assert lab.inn.hits == 2 * 2 + 1                                # words x (bare + .bak) + baseline
+    assert lab.inn.hits == 2 * 2 + 2                                # words x (bare + .bak) + a baseline for each
     assert all(p.startswith("GET ") for p in _paths(lab.inn))
-    assert _used(lab.api) == 5
+    assert _used(lab.api) == 6
     assert lab.out.hits == 0
 
 
