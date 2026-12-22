@@ -79,3 +79,13 @@ def test_http2(api, h2server):
     assert hdrs[b":path"] == b"/a/../b?q=<x>"
     assert b"connection" not in hdrs
     assert any("connection-specific" in n for n in f["session_notes"])
+
+
+def test_redirect_out_of_scope_is_not_followed(api, wire, scan_scope):
+    """Every hop is checked, not only the first URL: the same server under a name outside the scope."""
+    wire.responses[b"GET /start"] = (f"HTTP/1.1 302 Found\r\nLocation: http://localhost:{wire.port}/outside\r\n"
+                                     "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+    raw = _raw(wire.port, "GET /start HTTP/1.1")
+    f = api.post("/api/repeater/send", json={"raw": raw, "target": wire.origin, "follow_redirects": True}).json()
+    assert f["error"].startswith("OutOfScope") and "localhost" in f["error"]
+    assert [q.split(b"\r\n", 1)[0] for q in wire.requests] == [b"GET /start HTTP/1.1"]

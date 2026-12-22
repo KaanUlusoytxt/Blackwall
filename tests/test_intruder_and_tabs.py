@@ -45,6 +45,20 @@ def test_intruder_payload_in_path_not_normalised(api, wire):
     assert wire.requests[-1].startswith(b"GET /static/../../../x HTTP/1.1\r\n")
 
 
+def test_intruder_redirect_out_of_scope_is_not_followed(api, wire, scan_scope):
+    wire.responses[b"GET /start"] = (f"HTTP/1.1 302 Found\r\nLocation: http://localhost:{wire.port}/outside\r\n"
+                                     "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+    r = api.post("/api/intruder/start", json={
+        "request_text": f"GET /start?q=§a§ HTTP/1.1\nHost: 127.0.0.1:{wire.port}\n\n",
+        "scheme": "http", "host": "127.0.0.1", "port": wire.port, "follow_redirects": True,
+        "attack": "sniper", "payload_sets": [["1"]], "concurrency": 1,
+    })
+    assert r.status_code == 200, r.text
+    row, = _wait(api, r.json()["job_id"])["results"]
+    assert row["error"].startswith("OutOfScope") and "localhost" in row["error"]
+    assert [q.split(b"\r\n", 1)[0] for q in wire.requests] == [b"GET /start?q=1 HTTP/1.1"]
+
+
 def test_intruder_http2(api, h2server):
     req = "GET /p?id=§1§ HTTP/1.1\nHost: localhost\nConnection: keep-alive\n\n"
     r = api.post("/api/intruder/start", json={

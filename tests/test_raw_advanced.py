@@ -270,6 +270,18 @@ def test_repeat_check_url_out_of_scope(api, scan_scope):
     assert r.status_code == 403
 
 
+def test_repeat_check_url_redirect_out_of_scope_is_not_followed(api, wire, scan_scope):
+    wire.responses[b"GET /check"] = (f"HTTP/1.1 302 Found\r\nLocation: http://localhost:{wire.port}/outside\r\n"
+                                     "Content-Length: 0\r\nConnection: close\r\n\r\n").encode()
+    srv = SeqServer(["hit"])
+    r = api.post("/api/raw/send", json=_repeat_body(srv.port, stop_regex="hit", check_url=wire.origin + "/check",
+                                                    check_regex="ok"))
+    assert r.status_code == 200, r.text
+    j = _wait_job(api, r.json()["job_id"])
+    assert not j["solved"] and not j["check_matched"]
+    assert [q.split(b"\r\n", 1)[0] for q in wire.requests] == [b"GET /check HTTP/1.1"]
+
+
 def test_repeat_validation_and_single_unchanged(api):
     srv = SeqServer(["a"])
     assert api.post("/api/raw/send", json=_repeat_body(srv.port, repeat=501)).status_code == 400
