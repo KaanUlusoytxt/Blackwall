@@ -31,7 +31,7 @@ from collections import Counter
 from typing import Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
 
-from blackwall import db
+from blackwall import config, db
 
 # -- source classes (the single place that decides what a History source means here) -----------------
 SEEN_SOURCES = ("proxy", "agent-proxy", "crawler", "crawler-js", "discovery", "probe", "import", "dom-scan")
@@ -102,6 +102,11 @@ def _split_host_arg(host: str) -> tuple[str, Optional[int]]:
         if port.isdigit():
             return name, int(port)
     return h, None
+
+
+def _same_host(a: str, b: str) -> bool:
+    """Host names compare without case (and in their IDNA form), like every scope decision."""
+    return (config.canon_host(a) or a.lower()) == (config.canon_host(b) or b.lower())
 
 
 def _names(pairs) -> list[str]:
@@ -188,13 +193,12 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
         bare, port = _split_host_arg(host)
         if host_filter is not None and not host_filter(bare):
             return _empty()
-        where.append("host = ?")
-        args.append(bare)
         if port is not None:
             where.append("port = ?")
             args.append(port)
-    elif host_filter is not None:
-        hosts = [r[0] for r in conn.execute("SELECT DISTINCT host FROM flows") if r[0] and host_filter(r[0])]
+    if host or host_filter is not None:
+        hosts = [r[0] for r in conn.execute("SELECT DISTINCT host FROM flows")
+                 if r[0] and (host_filter is None or host_filter(r[0])) and (not host or _same_host(r[0], bare))]
         if not hosts:
             return _empty()
         where.append(f"host IN ({','.join('?' * len(hosts))})")
@@ -217,7 +221,7 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
         if row_filter is not None and not row_filter({"host": r["host"], "url": r["url"]}):
             continue
         scheme = (r["scheme"] or "https").lower()
-        key = (str(r["method"]).upper(), scheme, r["host"], int(r["port"] or 0), normalize_path(path))
+        key = (str(r["method"]).upper(), scheme, r["host"].lower(), int(r["port"] or 0), normalize_path(path))
         ep = eps.get(key)
         if ep is None:
             ep = eps[key] = _Ep(*key)
