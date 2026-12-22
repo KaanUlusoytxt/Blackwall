@@ -268,6 +268,7 @@
             <span class="hint" data-i18n="sc.oastWait">OAST bekleme sn</span><input id="sc-oast" class="ss-narrow" type="text" value="20" />
           </div>
           <p class="hint" data-i18n="sc.hint">Tarama History'den (İstek sekmesi → "aktif tara") ya da Target'ta bir yoldan başlatılır. Aktif tarama yalnız Scope sekmesinde tanımlı hostlara gider; kapsam boşsa başlamaz. Kör enjeksiyon ve SSRF için önce OAST sekmesinden bir oturum açın.</p>
+          <p id="sc-no-oast" class="hint" data-i18n="sc.noOast" hidden>OAST oturumu yok: kör (bant dışı) kontroller atlanacak.</p>
           <table class="ss-table"><thead><tr><th>#</th><th data-i18n="sc.state">durum</th><th data-i18n="sc.progress">ilerleme</th><th data-i18n="sc.found">bulunan</th><th data-i18n="sc.now">şu an</th><th></th></tr></thead><tbody id="sc-jobs"></tbody></table>
           <pre id="sc-log" class="raw" hidden></pre>
         </details>

@@ -44,6 +44,8 @@ function statusClass(code) {
   return "s-" + String(code)[0];
 }
 
+// The highlight colours the engine accepts. A project file can hold anything else: such a value gets no class.
+const HIGHLIGHTS = ["red", "orange", "yellow", "green", "blue", "purple"];
 let bwLastFlowId = null;   // newest id already shown: newer rows get the detection sweep
 function renderFlows(flows) {
   body.innerHTML = "";
@@ -56,7 +58,7 @@ function renderFlows(flows) {
     if (f.id === selectedId) tr.classList.add("sel");
     const blocked = f.source === "blocked";
     if (blocked) tr.classList.add("blocked");
-    if (f.highlight) tr.classList.add("hl-" + f.highlight);
+    if (HIGHLIGHTS.includes(f.highlight)) tr.classList.add("hl-" + f.highlight);
     const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
     const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
     const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
@@ -273,7 +275,7 @@ function repNewTab(init, name) {
   repSaveActive();
   const id = ++rep.seq;
   const tab = Object.assign(
-    { id, name: name || t("js.tabName", { id }), auto: !name, target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
+    { id, name: name || t("js.tabName", { id }), auto: !(name || (init && init.name)), target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
     init || {},
   );
   rep.tabs.push(tab);
@@ -383,6 +385,7 @@ async function sendRepeater() {
   btn.textContent = "…";
   // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
   repSaveActive();
+  // Compared as an object too: tab ids start again in every project.
   const tabId = rep.activeId;
   const from = repActive();
   let resp = null, sent = null;
@@ -1685,6 +1688,7 @@ function renderBytes(b64) {
 }
 
 async function rawSend() {
+  const h2 = $("#raw-httpver").value === "2";      // the HTTP/2 boxes are hidden, not cleared, in HTTP/1.1 mode
   const btn = $("#raw-send");
   btn.disabled = true; $("#raw-state").textContent = t("js.sending");
   const payload = {
@@ -1692,8 +1696,8 @@ async function rawSend() {
     port: parseInt($("#raw-port").value, 10) || 80,
     tls: $("#raw-tls").checked,
     http_version: $("#raw-httpver").value,
-    h2_malformed: $("#raw-malformed").checked,
-    smuggle: $("#raw-smuggle").checked,
+    h2_malformed: h2 && $("#raw-malformed").checked,
+    smuggle: h2 && $("#raw-smuggle").checked,
     rounds: parseInt($("#raw-rounds").value, 10) || 1,
     mode: $("#raw-mode").value,
     request1: $("#raw-req1").value,
@@ -1706,8 +1710,7 @@ async function rawSend() {
     pause_ms: parseInt($("#raw-pause").value, 10) || 0,
     pause_marker: $("#raw-pause-marker").value,
   };
-  const repeat = $("#raw-httpver").value === "2" || $("#raw-smuggle").checked
-    ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
+  const repeat = h2 ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
   if (repeat > 1) {
     Object.assign(payload, {
       repeat,
@@ -1775,8 +1778,10 @@ async function rawFollowJob(jobId) {
   } catch (e) { /* keep the last render */ }
 }
 
+let rawRedraw = null;      // draws what #raw-results shows again (hex toggle, language switch)
 // Repeat job view: round table (textContent only) + the matched responses.
 function renderRawJob(j) {
+  rawRedraw = () => renderRawJob(j);
   const box = $("#raw-results");
   box.textContent = "";
   const tbl = document.createElement("table");
@@ -1815,9 +1820,8 @@ $("#raw-cancel").onclick = async () => {
   try { await fetch("/api/raw/jobs/" + encodeURIComponent(rawJobId) + "/cancel", { method: "POST" }); } catch (e) { /* ignore */ }
 };
 
-let lastRawData = null;
 function renderRawResult(data) {
-  lastRawData = data;
+  rawRedraw = () => renderRawResult(data);
   const box = $("#raw-results");
   box.innerHTML = "";
   if (data.error) {
@@ -1871,7 +1875,7 @@ $("#raw-smuggle").onchange = () => {
   $("#raw-rounds-wrap").style.display = on ? "" : "none";
   $("#raw-state").textContent = on ? t("js.rawSmuggleOn") : "";
 };
-$("#raw-hex").onchange = () => { if (lastRawData) renderRawResult(lastRawData); };
+$("#raw-hex").onchange = () => { if (rawRedraw) rawRedraw(); };
 rawHint();
 
 // ---- Race --------------------------------------------------------------
@@ -2018,7 +2022,10 @@ async function wsLoadFlows() {
   }
   for (const f of data.flows) {
     const li = document.createElement("li");
-    if (f.flow_id === ws.flowId) li.classList.add("sel");
+    if (f.flow_id === ws.flowId) {
+      li.classList.add("sel");
+      if (f.state !== ws.state) { ws.state = f.state; wsShowState(); }      // closed since it was selected
+    }
     const when = new Date(f.created_at * 1000).toLocaleTimeString();
     li.innerHTML = `
       <div class="host">${escapeHtml(f.host)}:${escapeHtml(f.port)}${escapeHtml(f.path)}</div>
@@ -2031,14 +2038,18 @@ async function wsLoadFlows() {
   }
 }
 
+function wsShowState() {
+  $("#ws-send").disabled = ws.state !== "open";
+  $("#ws-msg-head").textContent =
+    `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
+}
+
 function wsSelect(flowId, state) {
   const changed = flowId !== ws.flowId;
   ws.flowId = flowId;
   ws.state = state;
   if (changed) { ws.lastId = 0; ws.gen = (ws.gen || 0) + 1; $("#ws-messages").innerHTML = ""; }
-  $("#ws-send").disabled = state !== "open";
-  $("#ws-msg-head").textContent =
-    `${flowId.slice(0, 8)}… · ${state}` + (state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
+  wsShowState();
   wsLoadFlows();
   wsLoadMessages(true);
 }
@@ -2143,16 +2154,13 @@ window.onLangChange = () => {
   if (current) { renderDetail(current); renderInspector(current); }
   if (intr.results && intr.results.length) renderIntrTable();
   if (oast.last) applyOastStatus(oast.last);
-  if (lastRawData) renderRawResult(lastRawData);
+  if (rawRedraw) rawRedraw();
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   icRenderToggles();
   icRenderHead(); icRenderList();      // not icSelect: it would reset an edit not yet forwarded
   if (typeof issLoad === "function") issLoad();
   if (typeof agLoadTables === "function") agLoadTables();
-  if (ws.flowId && ws.state) {
-    $("#ws-msg-head").textContent =
-      `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
-  }
+  if (ws.flowId && ws.state) wsShowState();
 };
 
 // Otomatik yenileme
@@ -2890,15 +2898,20 @@ function tgRenderTree() {
   walk(tgBuildTree(), 0);
 }
 
+// A node's path as the tree writes it (no trailing or doubled slashes).
+function tgTreePath(path) { return "/" + path.split("/").filter(Boolean).join("/"); }
+
 function tgNodeUrl(path) {
-  // a requested origin of the path first, else any node of it, else the host's first node
-  const same = tg.nodes.filter((x) => x.path === path);
-  const n = same.find((x) => x.requested) || same[0] || tg.nodes.find((x) => x.requested) || tg.nodes[0];
-  return tgOrigin(n) + path;
+  // a requested origin of the path first, else any node of it, else (a folder without a node of its own)
+  // the origin of a node below it, else the host's first node
+  const pick = (nodes) => nodes.find((x) => x.requested) || nodes[0];
+  const own = pick(tg.nodes.filter((x) => tgTreePath(x.path) === path));
+  if (own) return tgOrigin(own) + own.path;
+  return tgOrigin(pick(tg.nodes.filter((x) => tgTreePath(x.path).startsWith(path + "/"))) || pick(tg.nodes)) + path;
 }
 
 async function tgShowNode(tn) {
-  const origins = [...new Set(tg.nodes.filter((x) => x.path === tn.path).map(tgOrigin))];
+  const origins = [...new Set(tg.nodes.filter((x) => tgTreePath(x.path) === tn.path).map(tgOrigin))];
   $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
     + (origins.length > 1 ? "  · " + origins.join(" ") : "");
   const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
@@ -2937,8 +2950,8 @@ $("#tg-scope-add").onclick = async () => {
 $("#tg-use-crawl").onclick = () => { if (tg.host) $("#cr-url").value = tgNodeUrl(tg.sel || "/"); };
 $("#tg-use-disc").onclick = () => {
   if (!tg.host) return;
-  const p = tg.sel || "/";
-  $("#ds-url").value = tgNodeUrl(p.endsWith("/") ? p : p + "/");
+  const u = tgNodeUrl(tg.sel || "/");
+  $("#ds-url").value = u.endsWith("/") ? u : u + "/";
 };
 
 function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
@@ -3208,6 +3221,7 @@ issLoad();
 
 // ---- Active scanner -----------------------------------------------------
 const SC_KEY = "bw-scan-settings";
+const SC_OAST_CHECKS = ["ssrf", "bxss", "sqli", "cmdi", "xxe"];      // checks with an out-of-band part (active.py)
 const sc = { poll: null };
 
 function scSettings() {
@@ -3251,7 +3265,8 @@ async function scStart(target) {
   const tab = document.querySelector('.tab[data-pane="issues"]');
   if (tab) tab.click();
   $("#sc-sec").open = true;
-  if (!data.oast && (scSettings().checks.includes("ssrf"))) $("#is-progress").textContent = t("sc.noOast");
+  // in its own place, until the next start: the issue list refresh rewrites #is-progress at once
+  $("#sc-no-oast").hidden = !!data.oast || !settings.checks.some((c) => SC_OAST_CHECKS.includes(c));
   scPoll();
 }
 
@@ -3904,11 +3919,14 @@ function wsrAppend(msgs) {
 
 async function wsrPoll() {
   if (!wsr.id) return;
-  const r = await fetch(`/api/wsrep/${wsr.id}?since=${wsr.seen}`);
+  const id = wsr.id;
+  const r = await fetch(`/api/wsrep/${id}?since=${wsr.seen}`);
   if (!r.ok) return;
   const d = await r.json();
-  wsr.seen = d.total;
-  wsrAppend(d.messages);
+  if (id !== wsr.id) return;
+  // Polls overlap (timer, send): another answer may have shown the first of these messages already.
+  const fresh = d.total - wsr.seen;
+  if (fresh > 0) { wsr.seen = d.total; wsrAppend(d.messages.slice(-fresh)); }
   wsrSetState(d);
 }
 
@@ -4092,7 +4110,7 @@ async function agDecide(id, verb) {
     const d = res ? await res.json().catch(() => ({})) : {};
     $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
   }
-  agLoad();
+  agLoadTables();
 }
 
 async function agLoadApprovals() {
@@ -4123,7 +4141,7 @@ async function agLoadApprovals() {
 async function agSetFinding(id, status) {
   await fetch(`/api/agent/findings/${id}/status`, { method: "POST", headers: { "content-type": "application/json" },
                                                     body: JSON.stringify({ status }) });
-  agLoad();
+  agLoadTables();
 }
 
 async function agLoadFindings() {
@@ -4209,7 +4227,7 @@ async function agLoad() {
   await agLoadTables();
 }
 
-// Tables only: also what a language change redraws, so unsaved policy fields are left alone.
+// Tables only: what an action in them or a language change redraws, so unsaved policy fields are left alone.
 async function agLoadTables() {
   await agLoadApprovals();
   await agLoadFindings();
@@ -4225,7 +4243,7 @@ async function agLoadTables() {
       const td = document.createElement("td");
       td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
         await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
-        agLoad();
+        agLoadTables();
       }));
       tr.appendChild(td);
       tb.appendChild(tr);
