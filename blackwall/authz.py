@@ -13,9 +13,10 @@ Each replay is compared with the original response:
   clearly differs;
 * ``bypassed``   — same status and (nearly) the same content as the original;
 * ``unknown``    — same status but different content, or another status that is no clear
-  denial (needs a human look).
+  denial (429, 5xx, 400 ...; needs a human look).
 
-A ``bypassed`` result on a non-trivial original response becomes an issue.
+A ``bypassed`` result becomes an issue. An original that itself failed (4xx / 5xx, a redirect to a login page, 304)
+is compared with nothing: its replays are ``unknown``.
 
 Extras:
 
@@ -41,7 +42,7 @@ import re
 from urllib.parse import quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
-from blackwall import active, passive
+from blackwall import active, agentpolicy, passive
 from blackwall.payloads import regex_search
 
 passive.CATALOG.update({
@@ -62,7 +63,8 @@ passive.CATALOG.update({
 AUTH_HEADERS = ("cookie", "authorization")
 CSRF_PATTERNS = ("csrf", "xsrf")
 SNIPPET_LEN = 200
-LOGIN_HINT = re.compile(r"(?i)/(login|signin|sign-in|auth|account/login)")
+# a Location that is a login page: /login, /log_in, /users/sign_in, /auth, /authorize ... but not /authors/5
+LOGIN_HINT = re.compile(r"(?i)/(log[-_]?in|sign[-_]?in|auth(?!ors?(?:[/?#]|$))|account/login)")
 
 
 class TimedRegex:
@@ -223,12 +225,18 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
     if 200 <= rep.status < 300 and negative_body(rep.text) and not negative_body(orig.text):
         return "enforced"       # 200 OK, but the body says it was refused
     if rep.status != orig.status:
-        return "enforced" if rep.status >= 400 else "unknown"
+        return "unknown"        # 429, 5xx, 400 ... say nothing about access control (401 / 403 / 404: above)
     if active.similar(orig, rep):
         return "bypassed"
     if len(orig.text) and abs(len(rep.text) - len(orig.text)) / max(len(orig.text), 1) > 0.3:
         return "enforced"
     return "unknown"
+
+
+def unclear_status(status: int) -> str:
+    """What an error status that is no clear denial (not 401 / 403 / 404) stands for in a reason."""
+    return ("the target's rate limit" if status == 429 else "a server error" if status >= 500
+            else "no clear denial") + ", says nothing about access control"
 
 
 def csrf_regex(patterns=None):
@@ -438,7 +446,7 @@ SELF_SEGMENTS = frozenset({"me", "self", "my", "myself", "current", "current_use
 # ... of which these may be followed by one more segment (/users/me/mfa); "profile", "current", "whoami" only end a
 # path (/profile/alice is someone's profile, not the caller's)
 SELF_PREFIX_SEGMENTS = frozenset({"me", "self", "my", "myself", "current_user", "current-user", "currentuser"})
-_VERSION_SEG = re.compile(r"^v\d+(\.\d+)?$", re.I)
+_VERSION_SEG = re.compile(r"^(v\d+(\.\d+)?|oauth2)$", re.I)       # a digit that is no id
 # a query / body key that names an object (its value would be the id): id, user_id, orgId, uuid, owner, tenant...
 _ID_KEY = re.compile(r"(?i)(^|[_\-.])(id|ids|uuid|guid|key|slug|handle|username|user|owner|org|organi[sz]ation|"
                      r"tenant|account|team|workspace|project|customer|member|group)$|[a-z0-9](Id|Ids|ID|Uuid|UUID)$")
@@ -492,14 +500,23 @@ def self_scoped(base: active.Base) -> bool:
     after = len(segs) - idx - 1 if idx is not None else 0
     if idx is None or after > 1 or (after and segs[idx] not in SELF_PREFIX_SEGMENTS):
         return False
-    for i, x in enumerate(segs):
-        if i == idx or _VERSION_SEG.fullmatch(x):
-            continue
-        if _id_like(x):
-            return False
+    return not names_object(base)
+
+
+def names_object(base: active.Base, csrf_rx=None) -> bool:
+    """Does the request name an object: an id-like path segment (digits, UUID, random token; ``v2`` is a version), or
+    an id-like value / object-naming key in the query or body? ``csrf_rx``: top-level fields with such a name (a CSRF
+    token looks like an id) are not counted."""
     from urllib.parse import parse_qsl
-    if _carries_id(parse_qsl(sp.query, keep_blank_values=True)):
-        return False
+    sp = urlsplit(base.url)
+    segs = [unquote_plus(x) for x in sp.path.split("/") if x]
+    if any(_id_like(x) for x in segs if not _VERSION_SEG.fullmatch(x)):
+        return True
+
+    def carries(pairs) -> bool:
+        return _carries_id([(k, v) for k, v in pairs if not (csrf_rx and csrf_rx.search(str(k)))])
+    if carries(parse_qsl(sp.query, keep_blank_values=True)):
+        return True
     body = base.body or b""
     if body.strip():
         text = body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else str(body)
@@ -509,10 +526,9 @@ def self_scoped(base: active.Base) -> bool:
         except ValueError:
             pairs = parse_qsl(text, keep_blank_values=True)
             if not pairs:
-                return not ID_RX.search(text)
-        if _carries_id(pairs):
-            return False
-    return True
+                return bool(ID_RX.search(text))
+        return carries(pairs)
+    return False
 
 
 def _cookie_pairs(headers) -> dict[str, str]:
@@ -624,15 +640,16 @@ WRITE_2XX_NOTE = ("the low-privileged replay of a state-changing request succeed
 SKIP_WRITE_WHY = ("state-changing request not replayed in a host-wide run; pass flow_ids or replay_writes=True")
 
 
-def is_write(method: str) -> bool:
-    """A request that may change state: everything but GET/HEAD/OPTIONS."""
-    return (method or "").upper() not in ORIG_SAFE_METHODS
+def is_write(method: str, headers=()) -> bool:
+    """A request that may change state: everything but GET/HEAD/OPTIONS, and any of those with a method-override
+    header asking for DELETE/PUT/PATCH (``agentpolicy.override_unsafe``)."""
+    return (method or "").upper() not in ORIG_SAFE_METHODS or agentpolicy.override_unsafe(headers) is not None
 
 
-def write_succeeded(method: str, rep: active.Resp, enforce_rx=None) -> bool:
+def write_succeeded(method: str, rep: active.Resp, enforce_rx=None, headers=()) -> bool:
     """A state-changing replay that got a 2xx which is not a refusal (``negative_body``: {"success": false},
     "error" set, ...; or the enforce_regex): it probably did what it asked for."""
-    if not is_write(method) or rep.error or rep.status is None or not 200 <= rep.status < 300:
+    if not is_write(method, headers) or rep.error or rep.status is None or not 200 <= rep.status < 300:
         return False
     if negative_body(rep.text):
         return False
@@ -641,6 +658,23 @@ def write_succeeded(method: str, rep: active.Resp, enforce_rx=None) -> bool:
 
 def stale_why(status) -> str:
     return f"original is not authorized ({status}): its session is stale, nothing to compare"
+
+
+def failed_original(orig: active.Resp) -> Optional[str]:
+    """Why the privileged original gives nothing to compare a replay with (it got no page of its own: 304, any 4xx /
+    5xx, a redirect to a login page), or None."""
+    if orig.status == 304:
+        return NOT_MODIFIED_WHY
+    if session_stale(orig):
+        return stale_why(orig.status)
+    if orig.status is not None and orig.status >= 400:
+        return f"original itself failed ({orig.status}): nothing to compare"
+    return None
+
+
+def session_stale(orig: active.Resp) -> bool:
+    """The privileged original was refused or sent to a login page: the session it carries is not valid (any more)."""
+    return orig.status in (401, 403) or (orig.status in REDIRECTS and bool(LOGIN_HINT.search(orig.header("location"))))
 
 
 def unconditional(base: active.Base) -> active.Base:
@@ -736,13 +770,17 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 return "unknown", "same status, nearly the same content, but part of the original is missing"
         if v == "enforced" and redirected_away(orig, rep, url):
             return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
+        if v == "unknown" and rep.status != orig.status and rep.status >= 400:
+            return v, f"status {orig.status} -> {rep.status}: {unclear_status(rep.status)}, check manually"
         if v == "unknown" and rep.status != orig.status:
             return v, f"status {orig.status} -> {rep.status}, check manually"
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
-    if rep.status >= 400 or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
+    if rep.status in (401, 403, 404) or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
         return "enforced", f"denied ({rep.status})"
+    if rep.status >= 400:
+        return "unknown", f"status {rep.status}: {unclear_status(rep.status)}, check manually"
     if 200 <= rep.status < 300:
         diff = None
         if orig2 is not None and not orig2.error and orig2.status == orig.status:
@@ -776,12 +814,13 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                        own: Optional[active.Resp] = None,
                        priv_headers: Optional[list[tuple[str, str]]] = None) -> dict:
     """``stored``: the original response as History recorded it (used instead of re-sending a
-    state-changing original). ``own``: the low session's own response to this method + path.
+    state-changing original). ``own``: the low session's own response to this very request; used only when the request
+    names no object (``names_object``): on ``/users/4711`` it is an earlier bypass, not the low user's own record.
     ``priv_headers``: a fresh privileged session (``priv_from_flow_id``): when the original is re-sent, it
     and the privileged swapped-id replay carry these instead of the flow's own session headers. Kept out of
     ``job`` on purpose: the job is served as JSON and must never carry their values.
-    An original that answers 401/403 (stale session) or 304 (no body) makes every replay of the row
-    ``unknown``; nothing else is sent for it and nothing is reported."""
+    An original that got no page (``failed_original``: a stale session, any other 4xx / 5xx, 304) makes every replay
+    of the row ``unknown``; nothing else is sent for it and nothing is reported."""
     base = unconditional(base)
     enforce_rx = TimedRegex(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
@@ -805,8 +844,11 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     if not any(k.lower() in session_names for k, _ in base.headers):
         row["skipped"] = "original request carries no session header (Cookie/Authorization/low_header_names)"
         return row
+    write = is_write(base.method, base.headers)
+    if own is not None and names_object(base, strip_rx):
+        own = None
     pbase = base        # the privileged request as re-sent: the flow's session or the fresh one
-    if base.method.upper() in ORIG_SAFE_METHODS or job.get("resend_original"):
+    if not write or job.get("resend_original"):
         if priv_headers:
             # same rule as the low session: the flow's session headers out, the fresh flow's in
             # (the configured session names and CSRF patterns; not the names only the low session sets)
@@ -827,11 +869,11 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     if orig.error:
         row["error"] = orig.error
         return row
-    if orig.status in (401, 403, 304):
-        # the privileged original itself got no page (stale session) or no body (304): a replay compared with it
-        # proves nothing either way, so none is sent and every one the job asked for is "unknown"
-        why = NOT_MODIFIED_WHY if orig.status == 304 else stale_why(orig.status)
-        if orig.status != 304:
+    why = failed_original(orig)
+    if why:
+        # a replay compared with it proves nothing either way (the same rate-limit or error page for everyone is no
+        # bypass), so none is sent and every one the job asked for is "unknown"
+        if session_stale(orig):
             row["stale_original"] = True
         modes = (["low"] if low_headers else []) + (["unauth"] if job["unauth"] else [])
         if job.get("swap"):
@@ -842,7 +884,6 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         for mode in modes:
             row[mode] = {"status": None, "len": None, "verdict": "unknown", "reason": why, "snippet": ""}
         return row
-    trivial = orig.status in (401, 403, 404) or (orig.status in (301, 302, 303) and LOGIN_HINT.search(orig.header("location")))
     rbase, changed = apply_replacements(base, repl)
 
     def judged(*args, **kw):
@@ -859,7 +900,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         # that is stable for the original? Sent once per request, only for a safe method: resend_original allows one
         # re-send of a state-changing request, not two
         nonlocal orig2
-        if orig2 is None and changed and base.method.upper() in ORIG_SAFE_METHODS and not r.error \
+        if orig2 is None and changed and not write and not r.error \
                 and r.status is not None and 200 <= r.status < 300 and active.similar(orig, r, payloads) \
                 and active.strip_reflections(orig.text, payloads) != active.strip_reflections(r.text, payloads):
             orig2 = await send(pbase.url, pbase.headers, pbase.body)
@@ -877,7 +918,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     def wrote(r) -> dict:
         # a 2xx to a state-changing replay as another identity: it may have changed the target
-        if write_succeeded(base.method, r, enforce_rx):
+        if write_succeeded(base.method, r, enforce_rx, base.headers):
             row["state_changed_as_low"] = True
             row["state_change_note"] = WRITE_2XX_NOTE
             return {"state_changed": True}
@@ -889,13 +930,13 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         csrf_body = [tuple(x) for x in job.get("low_body_csrf") or []]
         baseline = None
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
-            if base.method.upper() in SAFE_METHODS or job.get("baseline_unsafe"):
+            if (base.method.upper() in SAFE_METHODS and not write) or job.get("baseline_unsafe"):
                 lbase, swapped_csrf = swap_body_csrf(base, csrf_body)
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
                 bv, bwhy = judged(orig, baseline, enforce_rx, url=base.url)
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
                                        **({"csrf_body": swapped_csrf} if swapped_csrf else {}), **wrote(baseline)}
-                if bv == "bypassed" and not trivial:
+                if bv == "bypassed":
                     report("authz-bypass", base,
                            f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B", baseline)
             else:           # a state-changing request must not be sent unannounced with the original ids
@@ -906,13 +947,13 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         v, row["low"] = cell(r, bool(changed), baseline, own, await second_original(r), self_scope=mine_only)
         if swapped_csrf:
             row["low"]["csrf_body"] = swapped_csrf
-        if v == "bypassed" and not trivial:
+        if v == "bypassed":
             low_hit = r     # reported below, once the reply without credentials is known
     public = False
     if job["unauth"]:
         r = await send(base.url, cleaned(base.headers), base.body)
         v, row["unauth"] = cell(r, False)
-        if v == "bypassed" and not trivial:
+        if v == "bypassed":
             # same reply with no credentials at all: if it names no requested id and no user, it may be public
             public = not names_object_or_user(base.url, r.text)
             if public:
@@ -932,7 +973,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             sbase = apply_replacements(pbase, repl)[0] if pbase is not base else rbase   # the original's session
             r = await send(sbase.url, sbase.headers, sbase.body)
             v, row["swap"] = cell(r, True, second=await second_original(r))
-            if v == "bypassed" and not trivial:
+            if v == "bypassed":
                 report("authz-idor", sbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r,
                        "tentative" if row["swap"]["reason"].startswith(SMALL_DIFF_WHY) else "firm")
     _note_timeouts(job, row, base, enforce_rx, strip_rx)

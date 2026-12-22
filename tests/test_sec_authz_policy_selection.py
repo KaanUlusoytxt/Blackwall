@@ -81,13 +81,13 @@ def test_policy_and_engine_share_one_selection(agent_api, lab):
     _insert(lab, "DELETE", "/account/7")
     _insert(lab, "GET", "/f?i={i}", source="intruder", n=2001)
     _insert(lab, "GET", "/page{i}", n=3)
-    _n, methods = agentpolicy._authz_flows({"host": "127.0.0.1", "max_requests": 200}, 200)
+    _n, bases = agentpolicy._authz_flows({"host": "127.0.0.1", "max_requests": 200}, 200)
     conn = db.connect()
     try:
         sel = eng.authz_selection(conn, [], "127.0.0.1", None, False, 200, True)
     finally:
         conn.close()
-    assert methods == {b.method for _f, b in sel["bases"]} == {"DELETE", "GET"}
+    assert bases == sel["bases"] and {b.method for _f, b in bases} == {"DELETE", "GET"}
 
 
 def test_skip_writes_needs_no_approval_and_replays_no_write(agent_api, lab):

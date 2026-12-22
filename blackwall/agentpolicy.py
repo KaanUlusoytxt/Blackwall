@@ -42,6 +42,7 @@ a SQLite table in the current project database.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import hashlib
 import json
@@ -146,6 +147,7 @@ PASSWORD_FIELDS = frozenset({
     "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
 })
 _JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
+_JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200})"\s*:')
 _FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
 _MULTIPART_RE = re.compile(r'(form-data;[^\r\n]*?\bname="([^"\r\n]{1,64})"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*?\r?\n)([^\r\n]*)')
 
@@ -156,7 +158,30 @@ def is_password_field(name: str) -> bool:
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
 
 
+def _too_deep(text: str) -> tuple[str, list[str]]:
+    """JSON nested deeper than the parser goes: its password values cannot be found one by one, so a body with a
+    password key anywhere is masked whole. Without one there is nothing to mask."""
+    names = set()
+    for m in _JSON_KEY_RE.finditer(text):
+        try:
+            name = json.loads(f'"{m.group(1)}"')            # "pass\\u0077ord" is a password key too
+        except ValueError:
+            name = m.group(1)
+        if is_password_field(name):
+            names.add(name)
+    return (MASK, sorted(names)) if names else (text, [])
+
+
 def mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """Mask password field values in a request body shown to an agent (``_mask_passwords``). JSON nested too deeply
+    to parse never raises: see ``_too_deep``."""
+    try:
+        return _mask_passwords(text)
+    except RecursionError:
+        return _too_deep(text or "")
+
+
+def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
     """Mask password field values in a request body shown to an agent.
 
     Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
@@ -321,13 +346,25 @@ def search_text(value: Any) -> Optional[str]:
     return mask_passwords(str(value))[0]
 
 
+def _mask_body(body: dict) -> tuple[dict, list[str]]:
+    """A stored body (``db._decode_body`` shape) with its password values masked, and their field names. A body that
+    is not UTF-8 (a form with a file upload) is in ``base64``: masked too, its other bytes unchanged."""
+    if body.get("text") is None and body.get("base64"):
+        out, masked = mask_passwords(base64.b64decode(body["base64"]).decode("latin-1"))
+        if not masked:
+            return body, []
+        raw = (out or "").replace(MASK, MASK.encode().decode("latin-1")).encode("latin-1", "backslashreplace")
+        return {**body, "base64": base64.b64encode(raw).decode("ascii")}, masked
+    text, masked = mask_passwords(body.get("text"))
+    return ({**body, "text": text}, masked) if masked else (body, [])
+
+
 def mask_flow(flow: dict) -> dict:
     """A History flow (``db.get_flow`` shape) as an agent may read it: password values in the request
     body, the URL query and the URL-valued headers (``URL_HEADERS``) masked, their field names in
     ``masked_fields``. The stored flow is not changed (a copy is returned)."""
     flow = mask_flow_url(flow)
-    body = flow.get("req_body") or {}
-    text, masked = mask_passwords(body.get("text"))
+    body, masked = _mask_body(flow.get("req_body") or {})
     req_headers, req_names = mask_header_urls(flow.get("req_headers"))
     resp_headers, resp_names = mask_header_urls(flow.get("resp_headers"))
     if not (masked or req_names or resp_names):
@@ -336,7 +373,7 @@ def mask_flow(flow: dict) -> dict:
             "masked_fields": sorted(set(masked) | set(req_names) | set(resp_names)
                                     | set(flow.get("masked_fields") or ()))}
     if masked:
-        flow["req_body"] = {**body, "text": text}
+        flow["req_body"] = body
     return flow
 
 
@@ -357,10 +394,8 @@ def mask_ws_message(msg: dict) -> dict:
     content = msg.get("content") or {}
     if msg.get("direction") != "c2s":
         return msg
-    text, masked = mask_passwords(content.get("text"))
-    if not masked:
-        return msg
-    return {**msg, "content": {**content, "text": text}, "masked_fields": masked}
+    content, masked = _mask_body(content)
+    return {**msg, "content": content, "masked_fields": masked} if masked else msg
 
 
 
@@ -509,7 +544,12 @@ _runs: dict[str, Run] = {}
 # rule's login macro) is charged to the same budget (``charge_extra``).
 current: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.ContextVar("blackwall_agent_budget",
                                                                                      default=None)
+# The run_authz call in progress: the state-changing History requests the policy judged (``authz_write_key``). The
+# engine selects again when the job starts and replays no other one: a DELETE recorded in between was never approved.
+authz_judged: contextvars.ContextVar[Optional[frozenset]] = contextvars.ContextVar("blackwall_authz_judged", default=None)
 _approvals: dict[str, dict] = {}
+_ended: dict[str, None] = {}        # minted tokens that ended (revoked / expired), oldest first: a call still in
+MAX_ENDED = 4096                    # progress may start nothing more. Token ids are random and never used again.
 _job_state: Callable[[str, str], Optional[str]] = lambda kind, job_id: None
 _job_cancel: Callable[[str, str], None] = lambda kind, job_id: None
 MAX_OWNED = 2000
@@ -527,11 +567,26 @@ def set_job_canceller(fn: Callable[[str, str], None]) -> None:
     _job_cancel = fn
 
 
+def _mark_ended(key: str) -> None:
+    """The token ended: ``_decide`` admits nothing more for it (caller holds ``_lock``). The shared tokens never end."""
+    from blackwall import security
+    if key not in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY):
+        _ended[key] = None
+        while len(_ended) > MAX_ENDED:
+            _ended.pop(next(iter(_ended)))
+
+
 def cancel_jobs(key: str) -> int:
-    """Stop every job the token started (its token was revoked or expired). Returns how many were running."""
+    """Stop every job the token started (its token was revoked or expired). Returns how many were running. A job that
+    is just being started is not known here yet: ``handle`` cancels it as soon as it is (``_ended``)."""
     with _lock:
+        _mark_ended(key)
         run = _runs.get(key)
         owned = dict(run.owned) if run else {}
+    return _cancel(key, owned)
+
+
+def _cancel(key: str, owned: dict[str, str]) -> int:
     n = 0
     for jid, kind in owned.items():
         try:        # one job that cannot be stopped must not leave the token's OTHER jobs running
@@ -548,6 +603,8 @@ def cancel_jobs(key: str) -> int:
 def get_run(key: str, label: str = "") -> Run:
     with _lock:
         run = _runs.get(key)
+        if run is None and key in _ended:       # a call that outlived its token: it is refused, not given a new budget
+            return Run(key, label)
         if run is None:
             if len(_runs) >= MAX_RUNS:          # keep the table bounded: drop the idlest run
                 idle = min(_runs.values(), key=lambda r: (_running_jobs(r) > 0, r.requests, r.started))
@@ -571,6 +628,7 @@ def reset_run(key: str) -> bool:
 def drop_run(key: str) -> bool:
     """Forget the token's run altogether (the token ended)."""
     with _lock:
+        _mark_ended(key)
         return _runs.pop(key, None) is not None
 
 
@@ -785,22 +843,79 @@ def _hops(follow: bool) -> int:
     return 1 + (netguard.AGENT_MAX_REDIRECTS if follow else 0)
 
 
-def _authz_flows(b: dict, cap: int) -> tuple[int, set]:
-    """(how many History flows the job will test at most, the methods of the requests it will REPLAY). The
+def _authz_flows(b: dict, cap: int) -> tuple[int, list]:
+    """(how many History flows the job will test at most, the ``(flow id, request)`` pairs it will REPLAY). The
     selection is the engine's own (``web.app.authz_selection``: same source filter, row window, dedup, agent
     scope filter, ``skip_writes`` and cap), so old requests cannot be pushed out of a shorter window here while
     the engine still replays them."""
     ids = [int(i) for i in list(b.get("flow_ids") or [])[:500]]
     if not ids and not b.get("host"):
-        return cap, set()
+        return cap, []
     conn = db.connect()
     try:
         sel = _engine().authz_selection(conn, ids, b.get("host"), b.get("path_prefix"), bool(b.get("skip_writes")),
                                         cap, True)
     finally:
         conn.close()
-    methods = {str(base.method or "").upper() for _f, base in sel["bases"]}
-    return (len(ids) if ids else cap), methods
+    return (len(ids) if ids else cap), sel["bases"]
+
+
+def _authz_fact(base) -> dict:
+    """One recorded request as ``_fact``. It is the human's traffic and the agent reads the approval text too, so
+    password values in the URL are masked."""
+    try:
+        u = urlsplit(base.url)
+        target = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    except ValueError:
+        target = "?"
+    return _fact(base.method, f"{base.method} {mask_url(target)} HTTP/1.1", _url_target(base.url), len(base.body or b""),
+                 base.headers)
+
+
+def authz_write_key(flow_id: int, base) -> Optional[str]:
+    """Identity of a recorded request that may change state (any method but GET / HEAD / OPTIONS, or what ``_fact``
+    calls unsafe); None for a harmless one. An authz approval covers exactly the requests with these keys; harmless
+    ones are left out, or every page recorded meanwhile would void it."""
+    from blackwall import authz
+    if not (authz.is_write(base.method, base.headers) or _authz_fact(base)["unsafe"]):
+        return None
+    whole = repr((base.method, base.url, list(base.headers), base.body or b""))
+    return f"{flow_id}:{hashlib.sha256(whole.encode('utf-8', 'surrogatepass')).hexdigest()}"
+
+
+def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
+    """(cost, approval text lines, summary, needs the unsafe_method category, ``authz_write_key`` of every
+    state-changing request) of a run_authz call: the requests ``authz.test_request`` sends for each selected flow."""
+    from blackwall import authz
+    cap = max(1, min(int(b["max_requests"]), 1000))
+    nflows, bases = _authz_flows(b, cap)
+    flows = max(1, nflows)
+    repl = [(x["from_"], x["to"]) for x in b.get("replace") or [] if x["from_"]]
+    # worst case per flow: original re-send + low baseline + low + unauth + swapped replay, and with swapped ids the
+    # original once more (is a small difference stable?)
+    cost = flows * (6 if repl else 5)
+    low = b.get("low_from_flow_id") is not None or bool(authz.parse_header_lines(b.get("low_headers") or ""))
+    facts, unsafe = [], bool(b.get("resend_original"))
+    for _fid, base in bases:
+        write = authz.is_write(base.method, base.headers)
+        swapped, changed = authz.apply_replacements(base, repl)
+        plain, other = _authz_fact(base), _authz_fact(swapped)
+        unsafe = unsafe or plain["unsafe"]
+        n = int(not write or bool(b.get("resend_original"))) + int(bool(b.get("unauth")))
+        if low and changed and (not write and base.method.upper() in authz.SAFE_METHODS or b.get("baseline_unsafe_methods")):
+            n += 1
+        facts += [plain] * n + [other] * (int(low) + int(bool(b.get("swap_with_privileged") and changed)))
+    facts.sort(key=lambda f: not authz.is_write(f["method"]))       # a POST is listed before the reads
+    lines: list[str] = []
+    if facts:
+        who = (["the low-privileged session"] if low else []) + (["no credentials"] if b.get("unauth") else []) \
+            + (["the privileged session with swapped ids"] if b.get("swap_with_privileged") else [])
+        lines = [f"{len(bases)} recorded request(s) will be replayed with: {', '.join(who) or '-'}. A read is also sent "
+                 "again as recorded; a state-changing request only with resend_original."] + _render(facts)[0]
+    summ = {"host": b.get("host"), "flows": flows, "max_requests_est": cost,
+            "methods": sorted({clean_text(str(base.method or "").upper(), 40) for _f, base in bases})[:10],
+            "resend_original": bool(b.get("resend_original"))}
+    return cost, lines, summ, unsafe, frozenset(k for f, base in bases if (k := authz_write_key(f, base)))
 
 
 def _plan_send_request(m) -> tuple[int, list[dict], dict]:
@@ -821,9 +936,11 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         try:
             scheme, host, port = eng._repeater_target(rq.target, loose)
             connect = f"{scheme}://{host}:{port}"
-        except ValueError:
-            connect = "?"
+        except ValueError as exc:
+            raise BadArgs(str(exc))
         parts = line.split()
+        if len(parts) < 2:
+            raise BadArgs(f"invalid request line: {clean_text(line, 100)!r} (expected 'METHOD target [HTTP/x]')")
         why = ["sent byte for byte (verbatim path): " + "; ".join(plan["reasons"][:4])]
         fact = _fact(parts[0] if parts else "", line, connect, len((body if sep else "").encode("utf-8")),
                      [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why)
@@ -834,8 +951,12 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         cost = max(1, len(_REQUEST_LINE.findall(rq.raw.replace("\r\n", "\n"))))
     else:
         headers = plan["headers"]
+        import httpx
         try:
-            from urllib.parse import urlsplit
+            httpx.URL(plan["url"])
+        except (httpx.InvalidURL, TypeError):
+            cost = 0                    # the engine's own first check: it answers 400 and sends nothing
+        try:
             u = urlsplit(plan["url"])
             line = f"{plan['method']} {u.path or '/'}" + (f"?{u.query}" if u.query else "") + " HTTP/1.1"
         except ValueError:
@@ -1041,9 +1162,30 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
                   "words": len(words), "extensions": exts[:10], "max_requests_est": cost}
 
 
+def _check_exploit(b: dict, action: str) -> None:
+    """What the engine refuses about an exploit-server call before it sends anything, as BadArgs: a 400 it answers
+    after this check may come after the POST (``_nothing_sent``)."""
+    import httpx
+    from blackwall import pocgen
+    path = str(b.get("path") or "")
+    try:
+        u = httpx.URL(str(b.get("server") or "").strip())
+        u.copy_with(path=path if path.startswith("/") else "/" + path)
+    except (httpx.InvalidURL, ValueError, TypeError) as exc:
+        raise BadArgs(f"exploit server URL / path: {exc}")
+    if u.scheme not in ("http", "https") or not u.host:
+        raise BadArgs("exploit server must be an http(s) URL")
+    if action not in pocgen.ACTIONS:
+        raise BadArgs(f"unknown action: {clean_text(action, 40)}")
+    if action in ("STORE", "DELIVER_TO_VICTIM") and not str(b.get("html") or "").strip():
+        raise BadArgs(f"{action} needs a non-empty html body")
+
+
 def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
+    detail: list[str] = []
+    writes: Optional[frozenset] = None
     if tool == "send_request":
         cost, facts, summ = _plan_send_request(m)
     elif tool == "run_intruder":
@@ -1052,14 +1194,10 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cost, facts, summ = _plan_race(m)
         cats.append("race")
     elif tool == "run_authz":
-        cap = max(1, min(int(b["max_requests"]), 1000))
-        nflows, methods = _authz_flows(b, cap)
-        flows = max(1, nflows)
-        cost = flows * 5       # worst case per flow: original re-send + baseline + low + unauth + swapped replay
-        summ = {"host": b.get("host"), "flows": flows, "max_requests_est": cost,
-                "methods": sorted(methods)[:10], "resend_original": bool(b.get("resend_original"))}
-        if b.get("resend_original") or methods & UNSAFE_METHODS:
-            cats.append("unsafe_method")        # replays of DELETE/PUT/PATCH flows (low / no / privileged session)
+        cost, detail, summ, unsafe, writes = _plan_authz(b)
+        if unsafe:
+            cats.append("unsafe_method")        # replays of state-changing flows (low / no / privileged session)
+        b = {**b, "state_changing_flows": sorted(writes)}       # part of the fingerprint: another selection asks again
     elif tool == "probe_hosts":
         from blackwall import recon
         max_hosts = max(1, min(int(b["max_hosts"]), recon.MAX_HOSTS))
@@ -1075,6 +1213,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cost, summ = _plan_target(tool, m, b)
     elif tool == "exploit_server":
         action = str(b.get("action", "STORE"))
+        _check_exploit(b, action)
         # STORE / ACCESS_LOG: one request. VIEW_EXPLOIT / DELIVER_TO_VICTIM: the POST, up to 3 redirect hops
         # (pocgen.send_to_exploit_server) and the action's own GET.
         cost = 5 if action in ("DELIVER_TO_VICTIM", "VIEW_EXPLOIT") else 1
@@ -1110,7 +1249,6 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {"query": redact(query, 120)} if query else {}
     else:
         summ = {}
-    detail: list[str] = []
     if facts is not None:
         detail, counts = _render(facts)
         lines_ = list(dict.fromkeys(f"{f['line']} -> {f['connect']}" for f in sorted(facts, key=lambda f: not f["unsafe"])))
@@ -1127,7 +1265,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
     return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
-            "canon": b if m is not None else None}
+            "canon": b if m is not None else None, "authz_writes": writes}
 
 
 def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
@@ -1246,12 +1384,13 @@ def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
                    "reason": redact(refused, 300) if refused else None, "requests": 0, "status": None})
 
 
-def refund(key: str, n: int) -> None:
-    """Give back requests that were charged for replays that were never sent."""
+def refund(key: str, n: int, charged_at: Optional[float] = None) -> None:
+    """Give back requests that were charged but certainly never sent. ``charged_at``: when they were charged; if a
+    human reset the run since then, that charge is already gone and nothing is given back."""
     if n > 0:
         with _lock:
             run = _runs.get(key)
-            if run:
+            if run and (charged_at is None or run.started <= charged_at):
                 run.requests = max(0, run.requests - n)
 
 
@@ -1445,6 +1584,11 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
     pol = policy()
     bud, appr = effective_budget(run.id, pol), pol["approval"]
     with _lock:
+        # 0. the token was revoked / expired while this call was in progress
+        if run.id in _ended:
+            run.blocked += 1
+            msg = "This agent token has ended (revoked or expired). Nothing was sent."
+            return "denied", _refuse(401, msg), msg, None
         # 1. wall clock: a finished run can only look at its status
         elapsed = time.time() - run.started
         if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings") \
@@ -1529,6 +1673,16 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
         return "allowed", None, None, approval_id
 
 
+def _nothing_sent(tool: str, status_code: int, detail: Any) -> bool:
+    """Did the engine refuse the call before any request went out, so its charge is given back? Certain only: 403 /
+    404 (scope, an unknown id) and a job's 400 always come first. ``send_request`` / ``exploit_server`` had their
+    arguments checked in ``describe``, so their 400 can follow a sent request (an answer the engine could not read),
+    like the app-wide "invalid URL" 400 and "integer out of range" 422. When in doubt the charge stays."""
+    if status_code == 400:
+        return tool not in ("send_request", "exploit_server") and not str(detail or "").startswith("invalid URL")
+    return status_code in (403, 404)
+
+
 async def handle(request, call_next, key: str, label: str = ""):
     """Policy gate for one agent call; the app's middleware calls this instead of ``call_next``.
     ``key`` is the token's budget key; ``label`` (the run header) only names the call in the audit log."""
@@ -1590,6 +1744,7 @@ async def handle(request, call_next, key: str, label: str = ""):
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(400, msg)
     fp = fingerprint(method, path, body, d.get("canon"))
+    charged_at = time.time()
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
            "summary": {**d["summary"], "token": key, **({"categories": d["categories"]} if d["categories"] else {})},
@@ -1599,7 +1754,18 @@ async def handle(request, call_next, key: str, label: str = ""):
         row["status"] = refusal.status_code
         await asyncio.to_thread(_audit_insert, row)
         return refusal
-    row_id = await asyncio.to_thread(_audit_insert, row) if not quiet else None
+    try:
+        row_id = await asyncio.to_thread(_audit_insert, row) if not quiet else None
+    except BaseException:           # no audit row: nothing is sent, so the charge, the job slot and the approval go back
+        refund(key, d["cost"], charged_at)
+        with _lock:
+            if d["job"]:
+                run.starting -= 1
+            used = _approvals.get(approval_id or "")
+            if used and used["status"] == "used":
+                used["status"] = "approved"
+        raise
+    authz_judged.set(d.get("authz_writes"))
     try:
         resp = await call_next(request)
         if resp.status_code >= 400 or d["job"] or tool == "find_subdomains":
@@ -1610,31 +1776,32 @@ async def handle(request, call_next, key: str, label: str = ""):
             resp.headers["content-length"] = str(len(data))
         else:
             data = b""
-    except BaseException:
+    except BaseException:           # requests may have gone out: the charge stays
         with _lock:
-            run.requests -= d["cost"]
             if d["job"]:
                 run.starting -= 1
         raise
     final, why = "allowed", None
+    late: dict[str, str] = {}       # a job that started although its token ended meanwhile
     with _lock:
         if d["job"]:
             run.starting -= 1
-            if resp.status_code < 400:
-                jid = _json(data).get("job_id")
-                if jid:
-                    run.jobs.append((_JOB_TOOLS[tool], str(jid)))
-                    run.owned[str(jid)] = _JOB_TOOLS[tool]
-                    while len(run.owned) > MAX_OWNED:
-                        run.owned.pop(next(iter(run.owned)))
-        elif tool == "find_subdomains" and resp.status_code < 400:   # not a target job, but only its owner reads it
-            jid = _json(data).get("job_id")
-            if jid:
-                run.owned[str(jid)] = "tool"
-                while len(run.owned) > MAX_OWNED:
-                    run.owned.pop(next(iter(run.owned)))
-        if resp.status_code in (400, 403, 404, 422):       # rejected before anything was sent: refund
-            run.requests -= d["cost"]
+        # find_subdomains is not a target job, but only its owner reads it
+        kind = _JOB_TOOLS[tool] if d["job"] else "tool" if tool == "find_subdomains" else None
+        jid = str(_json(data).get("job_id") or "") if kind and resp.status_code < 400 else ""
+        if jid and run.id in _ended:
+            late[jid] = kind
+        elif jid:
+            if d["job"]:
+                run.jobs.append((kind, jid))
+            run.owned[jid] = kind
+            while len(run.owned) > MAX_OWNED:
+                run.owned.pop(next(iter(run.owned)))
+    if late:
+        _cancel(key, late)
+        why = "the agent token ended while this job was starting: the job was cancelled"
+    if resp.status_code >= 400 and _nothing_sent(tool, resp.status_code, _json(data).get("detail")):
+        refund(key, d["cost"], charged_at)
     if resp.status_code == 403:
         final = "blocked-scope"
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)

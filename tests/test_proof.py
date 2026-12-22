@@ -1285,7 +1285,7 @@ def test_unsafe_method_follows_the_policy(agent_api, scope):
     # deny
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
     d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert d["status"] == "candidate" and "Denied by agent policy" in d["proof_result"]["reason"]
+    assert d["status"] == "proven" and "Denied by agent policy" in d["proof_result"]["reason"]   # nothing ran: kept
     # allow
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "allow"}})
     assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "proven"
@@ -1821,7 +1821,7 @@ def test_state_change_follows_unsafe_methods_ask_then_approve_or_deny(agent_api,
     assert ok["status"] == "proven" and _used(agent_api) == before + 11
     agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "deny"}})
     d = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert d["status"] == "candidate" and "Denied by agent policy" in d["proof_result"]["reason"]
+    assert d["status"] == "proven" and "Denied by agent policy" in d["proof_result"]["reason"]   # nothing ran: kept
     assert _used(agent_api) == before + 11
 
 

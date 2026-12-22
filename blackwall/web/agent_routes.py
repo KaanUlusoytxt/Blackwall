@@ -181,6 +181,26 @@ def _result(finding_id: int, status: str, res: dict) -> dict:
     return {"id": finding_id, "status": status, "proof_result": res}
 
 
+# marks a proof_result of a verification the engine did not start for a reason that says nothing about the proof
+# (approval, budget, policy, another run's flows, scope): never stored over a proven finding's evidence
+NOT_RUN = {"not_run": True}
+
+
+def _store_result(f: dict, status: str, res: dict) -> None:
+    """``proof.update_result``, unless the row with this id is no longer finding ``f``: opening or creating a project
+    during a verification restarts the ids, and the verdict would land on an unrelated finding."""
+    if _same_finding(f):
+        proof.update_result(f["id"], status, res)
+    else:
+        logging.getLogger("blackwall.proof").warning(
+            "finding #%s: the project changed while it was verified; the result was dropped", f["id"])
+
+
+def _same_finding(f: dict) -> bool:
+    now = proof.get(f["id"])
+    return now is not None and all(now[k] == f[k] for k in ("created_at", "token_id", "run_label", "url"))
+
+
 def _candidate(reason: str, ids: Optional[list[int]] = None) -> dict:
     return {"passed": False, "reason": reason, "replay_flow_ids": ids or []}
 
@@ -228,6 +248,7 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         owner = agentpolicy.owner_key(key, label)
     else:
         owner = agentpolicy.owner_key(f["token_id"], f["run_label"]) if f["token_id"] != "human" else None
+    rows: dict = {}
     try:
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
@@ -236,7 +257,9 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
-        return _candidate(str(exc))
+        # the caller may not replay these flows (another run's, or the scope changed): nothing is said about the proof
+        not_mine = owner is not None and any(r["owner"] != owner for r in rows.values())
+        return _candidate(str(exc)) | (NOT_RUN if not_mine or not in_scope(f["host"]) else {})
     slot_key = agentpolicy.owner_key(key, label) if agent else key
     what = f"finding #{f['id']} ({p['kind']} proof)"
     try:
@@ -278,13 +301,14 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                     return
             attempts = prev + (1 if res.get("replay_flow_ids") else 0)
             res = res | {"attempts": attempts}
+            res.pop("not_run", None)
             for i in range(3):                                      # before the slot frees; retried
                 try:
-                    proof.update_result(fid, "proven" if res["passed"] else "candidate", res)
+                    _store_result(f, "proven" if res["passed"] else "candidate", res)
                     break
                 except Exception:  # noqa: BLE001 - e.g. a locked database
                     if i == 2:
-                        _write_interrupted(fid, attempts)
+                        _write_interrupted(f, attempts)
                     else:
                         time.sleep(0.2 * (i + 1))
         finally:
@@ -308,17 +332,18 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                           "the background. Its result (proven, or candidate with the reason) will appear in "
                           "list_findings. Keep testing meanwhile; do not call verify_finding or record_finding for "
                           "it again until then.")}
-        proof.update_result(fid, "candidate", res | {"attempts": prev + 1})
+        _store_result(f, "candidate", res | {"attempts": prev + 1})
         return res
 
 
-def _write_interrupted(fid: int, attempts: int) -> None:
+def _write_interrupted(f: dict, attempts: int) -> None:
     """Last resort when the final result cannot be stored: never leave the row "verifying"."""
+    fid = f["id"]
     res = _candidate("verification interrupted: the result could not be stored; call verify_finding again") | {
         "attempts": attempts}
     for i in range(3):
         try:
-            proof.update_result(fid, "candidate", res)
+            _store_result(f, "candidate", res)
             return
         except Exception as exc:  # noqa: BLE001
             if i == 2:
@@ -330,20 +355,21 @@ def _write_interrupted(fid: int, attempts: int) -> None:
 
 def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: list[int], rows: dict, pl: dict) -> dict:
     cost, approval_id = pl["cost"], None
+    charged_at = time.time()
     if agent:
         decision, reason, approval_id = agentpolicy.charge_verification(key, label, f["id"], p, ids, cost, pl["facts"],
                                                                         proof.approval_notes(p, rows))
         if decision == "pending":
-            return _candidate(f"verification needs approval {approval_id}")
+            return _candidate(f"verification needs approval {approval_id}") | NOT_RUN
         if decision != "allowed":
-            return _candidate(reason or f"verification refused ({decision})")
-    sent, res = 0, None
+            return _candidate(reason or f"verification refused ({decision})") | NOT_RUN
+    sent, res = cost, None                             # a run that breaks off: how much it sent is unknown
     try:
         res = proof.run(p, rows, costs=pl["costs"])
         sent = res.pop("requests_sent", 0)
     finally:
-        if agent:                                      # whatever happened: pay for what was sent, give the rest back
-            agentpolicy.refund(key, cost - sent)
+        if agent:                                      # pay for what was sent, give the rest back
+            agentpolicy.refund(key, cost - sent, charged_at)
             agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["passed"]), sent, approval_id)
     return res
 
@@ -382,13 +408,15 @@ def api_finding_record(body: dict, request: Request):
             raise HTTPException(400, str(exc))
     f = {**m.model_dump(), "host": host, "proof": p}
     fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"))
-    res = _verify_counted(proof.get(fid), agent, key, label)
+    stored = proof.get(fid)
+    res = _verify_counted(stored, agent, key, label)
+    res.pop("not_run", None)
     if res.get("state") == VERIFYING:                  # the background thread owns the stored result now
         return _result(fid, VERIFYING, res)
     if res.get("busy"):                                 # nothing ran: leave the freshly inserted row as is
         return _result(fid, "candidate", res)
     status = "proven" if res["passed"] else "candidate"
-    proof.update_result(fid, status, res)
+    _store_result(stored, status, res)
     return _result(fid, status, res)
 
 
@@ -419,7 +447,8 @@ def _own(finding_id: int, agent: bool, key: str) -> dict:
 
 @router.post("/api/agent/findings/{finding_id}/verify")
 def api_finding_verify(finding_id: int, request: Request):
-    """Re-run the proof (e.g. after an approval, or after the agent fixed the flows). Agents: own findings only."""
+    """Re-run the proof (e.g. after an approval, or after the agent fixed the flows). Agents: own findings only. A
+    proven finding whose verification could not start (``NOT_RUN``) keeps its status and stored evidence."""
     agent, key, label = _caller(request)
     f = _own(finding_id, agent, key)
     if f["status"] == "false_positive":
@@ -429,8 +458,11 @@ def api_finding_verify(finding_id: int, request: Request):
         return _result(finding_id, VERIFYING, res)
     if res.get("busy"):                                 # nothing ran: do not overwrite the finding's real state
         return _result(finding_id, "candidate", res)
+    if res.pop("not_run", False) and f["status"] == "proven":
+        res["reason"] += " (nothing was replayed: the finding stays proven by its stored proof)"
+        return _result(finding_id, "proven", res)
     status = "proven" if res["passed"] else "candidate"
-    proof.update_result(finding_id, status, res)
+    _store_result(f, status, res)
     return _result(finding_id, status, res)
 
 
@@ -533,7 +565,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         release = proof.acquire(agentpolicy.owner_key(key, label) if agent else key, f"finding #{f['id']} (retest)")
     except proof.Busy as exc:
         return base | _inconclusive(str(exc).replace("verify_finding", "retest_finding")) | {"recorded": False}
-    approval_id = None
+    approval_id, charged_at = None, time.time()
     try:
         if agent and _agent_retests(proof.get(f["id"]) or f) >= proof.MAX_RETESTS:
             raise _limit_reached()
@@ -555,7 +587,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         finally:
             if agent:
                 sent = res["requests_sent"] if res else cost
-                agentpolicy.refund(key, cost - sent)
+                agentpolicy.refund(key, cost - sent, charged_at)
                 agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["verdict"] == "still_vulnerable"),
                                           sent, approval_id, verdict=res["verdict"] if res else "inconclusive")
         res.pop("requests_sent", None)
@@ -564,7 +596,8 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         if sess_id is not None:
             res["session_from_flow_id"], res["session_headers"] = sess_id, names
         entry = base | res
-        recorded = bool(res["replay_flow_ids"])          # nothing went out (no OAST session, ...): not stored
+        # nothing went out (no OAST session, ...), or the project (and what this id means) changed: not stored
+        recorded = bool(res["replay_flow_ids"]) and _same_finding(f)
         if recorded:
             proof.add_retest(f["id"], entry)
         return entry | {"recorded": recorded}

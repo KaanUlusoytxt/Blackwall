@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import active, authz, config, db, hostguard, netguard
+from blackwall import active, agentpolicy, authz, config, db, hostguard, netguard
 from blackwall.web.common import _agent_may_read_flow, _require_scope
 from blackwall.web.scan_routes import ScanIn, _scan_bases, selection_cut
 from blackwall.web.tool_routes import _new_tool_job, _record_tool_issue, _run_tool, _sender, _tool_client
@@ -48,17 +48,36 @@ class AuthzIn(BaseModel):
     max_requests: int = 200
 
 
+def _stored_text(raw: bytes, headers: list) -> str:
+    """A stored body decoded as httpx decodes the replay it is compared with: the declared charset, else UTF-8. With
+    another rule an identical answer on an iso-8859-9 page would look different."""
+    try:
+        return httpx.Response(200, headers=[(k, v) for k, v in headers if k.lower() == "content-type"], content=raw).text
+    except Exception:  # noqa: BLE001 - the target chose the charset name ("hex", ...)
+        return raw.decode("utf-8", "replace")
+
+
 def _resp_of_row(r) -> Optional[active.Resp]:
     if r is None or r["status_code"] is None or r["resp_body"] is None:
         return None
     raw = r["resp_plain"] if "resp_plain" in r.keys() and r["resp_plain"] is not None else r["resp_body"]
     hdrs = [(k, v) for k, v in json.loads(r["resp_headers"] or "[]")]
-    return active.Resp(r["status_code"], (raw or b"").decode("utf-8", "replace")[:400_000], hdrs, 0.0)
+    return active.Resp(r["status_code"], _stored_text(raw or b"", hdrs)[:400_000], hdrs, 0.0)
 
 
-def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], names=None):
+def _same_body(base: active.Base, r, csrf_rx) -> bool:
+    """Record ``r`` sent the same body as ``base``, apart from its own CSRF token: on one RPC / GraphQL URL the body
+    says which object is asked for."""
+    theirs = r["req_body"] or b""
+    if (base.body or b"") == theirs:
+        return True
+    fields = authz.body_csrf_fields(theirs, json.loads(r["req_headers"] or "[]"), csrf_rx)
+    return bool(fields) and authz.swap_body_csrf(base, fields)[0].body == theirs
+
+
+def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], names=None, csrf_rx=None):
     """(stored, own) for one authz request: ``stored`` is the response History recorded for the original
-    flow; ``own`` the response to the low-privileged session's own request for the same method + path + query
+    flow; ``own`` the response to the low-privileged session's own request for the same method + path + query + body
     (a recorded flow whose Cookie/Authorization and ``names`` session headers are the low session's), if any. The query must be equal: with an
     id in it (``/account?id=1`` against the low user's ``/account?id=2``) the two are different objects."""
     conn = db.connect()
@@ -77,7 +96,8 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
             rp = urlsplit(r["url"])
             if (rp.path, rp.query) != (sp.path, sp.query):
                 continue
-            if authz.same_session(low, json.loads(r["req_headers"] or "[]"), names):
+            if authz.same_session(low, json.loads(r["req_headers"] or "[]"), names) \
+                    and _same_body(base, r, csrf_rx or authz.csrf_regex()):
                 return stored, _resp_of_row(r)
         return stored, None
     finally:
@@ -111,7 +131,7 @@ def _replay_allow_of(fid: int) -> "hostguard.Allow":
 
 def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_requests: int, agent: bool) -> dict:
     """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
-    (``agentpolicy._authz_flows``), so the methods the policy judges (``unsafe_methods`` approval) are exactly the
+    (``agentpolicy._authz_flows``), so the requests the policy judges (``unsafe_methods`` approval) are exactly the
     ones the engine sends. ``bases``: replayed, ``writes``: skipped (``skip_writes``), ``selected``: everything
     matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit and
     ``flow_ids_not_read`` when more ids were named than are read, ``other_host``: how
@@ -133,8 +153,8 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     cap = max(1, min(int(max_requests), 1000))
     writes: list = []
     if skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
-        writes = [(f, b) for f, b in selected if authz.is_write(b.method)]
-        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method)]
+        writes = [(f, b) for f, b in selected if authz.is_write(b.method, b.headers)]
+        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method, b.headers)]
     else:
         selected_run = selected
     return {"selected": selected, "writes": writes, "run": selected_run, "bases": selected_run[:cap], "window": window,
@@ -192,6 +212,9 @@ async def api_authz(body: AuthzIn):
         conn.close()
     selected, writes, bases, window, cap = sel["selected"], sel["writes"], sel["bases"], sel["window"], sel["cap"]
     selected_run = sel["run"]
+    judged = agentpolicy.authz_judged.get()
+    if judged is not None:      # an agent's call: a state-changing request recorded since the policy looked is left out
+        bases = [(f, b) for f, b in bases if (k := agentpolicy.authz_write_key(f, b)) is None or k in judged]
     if not bases and not writes and sel["other_host"]:
         raise HTTPException(400, f"nothing was tested: the URL of all {sel['other_host']} matching request(s) names another "
                                  "host than the one given; name them in flow_ids to test them")
@@ -229,7 +252,7 @@ async def api_authz(body: AuthzIn):
 
                 def report(itype, b, evidence, r, confidence="firm", _fid=fid):
                     _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
-                stored, own = _authz_history(fid, base, low, body.low_header_names)
+                stored, own = _authz_history(fid, base, low, body.low_header_names, csrf_rx)
                 # a replay addresses a name outside the scope only when this agent sent the original with
                 # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
                 tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
