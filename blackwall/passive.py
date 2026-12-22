@@ -146,8 +146,16 @@ def _h1(headers: list, name: str) -> str:
     return v[0] if v else ""
 
 
+def _split(url: str):
+    """``urlsplit`` that keeps at least the query of a URL it cannot parse (``http://[::1/?a=1``, stored as sent)."""
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return urlsplit("?" + url.partition("?")[2])
+
+
 def _params(url: str, req_headers: list, req_body: Optional[bytes]) -> list[tuple[str, str]]:
-    out = [(k, v) for k, v in parse_qsl(urlsplit(url).query, keep_blank_values=True)]
+    out = [(k, v) for k, v in parse_qsl(_split(url).query, keep_blank_values=True)]
     ctype = _h1(req_headers, "content-type").lower()
     if req_body and ("x-www-form-urlencoded" in ctype or (not ctype and b"=" in req_body[:200])):
         try:
@@ -255,7 +263,7 @@ def key_host(url: str, host: Optional[str] = None) -> str:
     """Host part of an issue key: ``host`` (default: the URL's hostname), plus ``:port`` only when
     the port is not the scheme's default, so another app on e.g. :8443 gets its own issues while
     keys of default-port targets stay what they were (no duplicates in existing databases)."""
-    sp = urlsplit(url)
+    sp = _split(url)
     host = host if host is not None else sp.hostname
     try:
         port = sp.port
@@ -381,7 +389,7 @@ def check_flow(f: dict) -> list[dict]:
                 idx = body.find(v)
                 add("reflected-input", f"{path}|{k}", body[max(0, idx - 60): idx + len(v) + 60],
                     f"parameter: {k} = {v[:80]}")
-    for k, _v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+    for k, _v in parse_qsl(_split(url).query, keep_blank_values=True):
         if SENSITIVE_PARAMS.fullmatch(k):
             add("sensitive-url", f"{path}|{k}", f"{k}=…", f"parameter: {k}")
     if ";jsessionid=" in url.lower():
@@ -418,7 +426,7 @@ def check_flow(f: dict) -> list[dict]:
             add("cors-null", f"{path}|credentials" if acac else path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
                 "" if acac else "no Access-Control-Allow-Credentials: true, so no session data is exposed",
                 severity=None if acac else "info")
-        elif origin and acao == origin and acac and urlsplit(origin).hostname != host:
+        elif origin and acao == origin and acac and _split(origin).hostname != host:
             # one Origin seen: a static allow-list echoes its members the same way
             add("cors-reflect", path, f"Origin: {origin} → ACAO: {acao}, ACAC: true",
                 "Only one Origin value was seen; this may be an allow-list. Re-send with a forged Origin "

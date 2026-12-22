@@ -556,6 +556,11 @@ def build_cases(
     raise ValueError(f"unknown attack type: {attack}")
 
 
+# Whitespace around a header name or value: ASCII only. str.strip() without arguments also removes the characters that
+# stand for the bytes 0x85 and 0xA0, so a value ending in a UTF-8 "à" (C3 A0) would lose its last byte.
+HTTP_WS = " \t\r\n\v\f"
+
+
 def host_header(headers: list[tuple[str, str]]) -> str:
     for k, v in headers:
         if k.lower() == "host":
@@ -608,7 +613,7 @@ def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
         if not ln.strip() or ":" not in ln:
             continue
         k, v = ln.split(":", 1)
-        headers.append((k.strip(), v.strip()))
+        headers.append((k.strip(HTTP_WS), v.strip(HTTP_WS)))
     return method, path, headers, body.encode("utf-8")
 
 

@@ -59,7 +59,7 @@ def _finding(host, port, fid, p):
 def _stored(host, port, fid, p, status):
     f = _finding(host, port, fid, p) | {"host": host, "proof": proof.normalize(p), "impact": None, "reproduction": None}
     n = proof.insert(security.MAIN_AGENT_KEY, "main:test-run", f, "candidate", {"passed": False})
-    proof.update_result(n, status, {"passed": status == "proven", "reason": "", "replay_flow_ids": []})
+    proof.update_result(proof.get(n), status, {"passed": status == "proven", "reason": "", "replay_flow_ids": []})
     return n
 
 

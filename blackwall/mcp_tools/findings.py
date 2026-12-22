@@ -247,7 +247,8 @@ def verify_finding(id: int) -> dict:
     corrected ``proof``. Every verification applies today's rules: a finding proven under older ones
     (an access-mode replay_marker without ``owner_flow_id`` or without a session, a differential whose
     values do not flip a literal comparison) becomes a candidate with the reason; record it again with
-    the proof asked for. A proof flow whose Host header names a host outside the scope is replayed only
+    the proof asked for. A proven finding whose verification could not start (approval, budget, policy, another
+    run's flows, scope) stays proven: ``proof_result.passed`` is false there and ``reason`` says why. A proof flow whose Host header names a host outside the scope is replayed only
     when you sent it yourself with send_request(allow_foreign_host=True) (excluded / local names never).
     The finding's host must be in ``BLACKWALL_ALLOWED_HOSTS``.
     """
@@ -280,11 +281,12 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the
-        baseline (timing), the original (differential), the first read or the control action
+        baseline (timing), the original (differential), the first read and the control action
         (state_change), the control (reflection XSS; an access proof whose exploit carries no
         session; without a control: the owner flow), the request itself (oast without a session). An access-mode replay_marker or an
         oast whose request carries a session has no such request: there ``fixed`` needs
-        ``session_from_flow_id`` (a GET without a body, replayed once as the witness, +1 request).
+        ``session_from_flow_id`` (a GET without a body of a page only a logged-in user sees: replayed
+        with and without its session, +2 requests, and the two answers must differ).
         ``fixed`` means only that THIS proof no longer passes. It does NOT mean the vulnerability
         class is closed: another parameter, path, payload or identity may still work, so do not
         report "the bug is gone" beyond what the proof covered.
@@ -294,7 +296,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         witness or it answered differently (a 200 login / WAF page after a session expired lands
         here), the OAST poll failed, the host is no longer in scope, the retest needs a human's
         approval or was refused (budget, policy, busy, no OAST session), the evidence was only
-        partly gone (unstable), or a ``state_change`` finding without a reset flow still shows its
+        partly gone (unstable), the request still carries a CSRF / session token of the old session,
+        or a ``state_change`` finding without a reset flow still shows its
         old change ("state already changed"). The reason says which and what to do. A real fix
         can also land here (an access fix that answers 403/404, an input fix that answers 400, a
         page whose witness changed size): check the replays by hand.

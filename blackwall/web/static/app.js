@@ -1857,7 +1857,6 @@ $("#raw-httpver").onchange = () => {
   const h2 = $("#raw-httpver").value === "2";
   if (h2) $("#raw-tls").checked = true;      // h2 ALPN → TLS zorunlu
   $("#raw-tls").disabled = h2;
-  $("#raw-mode").disabled = h2;              // in h2 the request is parsed; line-ending mode is unused
   $("#raw-malformed-wrap").style.display = h2 ? "" : "none";
   $("#raw-smuggle-wrap").style.display = h2 ? "" : "none";
   $("#raw-rounds-wrap").style.display = (h2 && $("#raw-smuggle").checked) ? "" : "none";
@@ -3558,7 +3557,10 @@ $("#ex-har-in").onchange = async (e) => {
   if (!f) return;
   const res = await fetch("/api/import/har", { method: "POST", body: await f.text() });
   const data = await res.json().catch(() => ({}));
-  $("#ex-state").textContent = res.ok ? t("pj.imported", { n: data.imported }) : "⚠ " + (data.detail || "");
+  $("#ex-state").textContent = res.ok
+    ? t("pj.imported", { n: data.imported }) + (data.skipped ? " · ⚠ " + t("pj.importSkipped", {
+      n: data.skipped, why: (data.skipped_entries || []).slice(0, 3).map((s) => `#${s.entry}: ${s.reason}`).join("; ") }) : "")
+    : "⚠ " + (data.detail || "");
   e.target.value = "";
   loadFlows();
 };

@@ -25,6 +25,7 @@ import time
 from typing import Optional
 
 from blackwall import httpsend, raw
+from blackwall.tools import HTTP_WS
 
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -272,15 +273,13 @@ def parse_response(data: bytes) -> tuple[Optional[str], Optional[int], Optional[
     lines = head.decode("latin-1").split("\r\n")
     parts = lines[0].split(" ", 2) if lines and lines[0] else []
     version = parts[0] if parts else None
-    try:
-        status = int(parts[1]) if len(parts) > 1 else None
-    except ValueError:
-        status = None
+    # three digits, as RFC 9112 says: a longer number is no status (and SQLite could not store it)
+    status = int(parts[1]) if len(parts) > 1 and re.fullmatch(r"[0-9]{3}", parts[1]) else None
     reason = parts[2] if len(parts) > 2 else None
     headers = []
     for ln in lines[1:]:
         k, colon, v = ln.partition(":")
         if colon:
-            headers.append((k.strip(), v.strip()))
+            headers.append((k.strip(HTTP_WS), v.strip(HTTP_WS)))
     return version, status, reason, headers, body
 

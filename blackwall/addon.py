@@ -894,11 +894,12 @@ class BlackwallAddon:
                         self._drop_tunnels(applied.get("ignore_hosts") or [], wanted.get("ignore_hosts") or [])
                     applied, busy = wanted, []
                 failed = self._listen_errors()      # binding is asynchronous: looked at again on every pass
-                if failed != busy:
-                    busy = failed
+                if failed != busy or self._loop_error:
+                    busy, self._loop_error = failed, None
                     self._write_network_status("; ".join(failed) or None)
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: network settings loop: {exc}")
+                self._loop_failed(exc, busy)
             await asyncio.sleep(1.0)
 
     def _drop_tunnels(self, old: list, new: list) -> None:
@@ -935,8 +936,21 @@ class BlackwallAddon:
             ctx.log.warn(f"Blackwall: network settings not applied: {exc}")
         self._write_network_status(None)
 
+    _net_error: Optional[str] = None        # why the options as a whole were not applied
+    _loop_error: Optional[str] = None       # why the last pass of _network_loop failed (cleared by one that works)
+
+    def _loop_failed(self, exc: Exception, busy: list[str]) -> None:
+        """The settings could not even be turned into options: say so where the UI looks."""
+        why = f"network settings not applied: {type(exc).__name__}: {exc}"
+        if self._loop_error != why:         # told once; the loop comes by every second
+            self._loop_error = why
+            if "_net_status" not in self.__dict__:
+                self._net_status = {"applied_at": time.time(), "options": None,
+                                    "listen": f"{ctx.options.listen_host or '127.0.0.1'}:{ctx.options.listen_port}"}
+            self._write_network_status("; ".join(busy) or None)
+
     def _write_network_status(self, listen_error: Optional[str]) -> None:
-        self._net_status["error"] = "; ".join(e for e in (self._net_error, listen_error) if e) or None
+        self._net_status["error"] = "; ".join(e for e in (self._net_error, self._loop_error, listen_error) if e) or None
         try:
             self.conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
             self.conn.execute("INSERT OR REPLACE INTO proxy_status (key, value) VALUES ('network', ?)",

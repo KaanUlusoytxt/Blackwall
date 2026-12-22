@@ -30,6 +30,8 @@ from urllib.parse import parse_qsl, quote, unquote_plus
 
 import httpx
 
+from blackwall.tools import HTTP_WS
+
 TOOLS = ("repeater", "intruder", "race", "crawler", "discovery", "scanner")
 WHEN = ("always", "invalid")
 INVALID_WHERE = ("any", "body", "status", "location")
@@ -110,19 +112,19 @@ def set_cookies_of(resp: httpx.Response) -> list[str]:
 
 def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict]:
     """One Set-Cookie header -> cookie dict (``delete`` True when it expires it)."""
-    parts = [p.strip() for p in header.split(";")]
+    parts = [p.strip(HTTP_WS) for p in header.split(";")]
     if not parts or "=" not in parts[0]:
         return None
     name, _, value = parts[0].partition("=")
-    name = name.strip()
+    name = name.strip(HTTP_WS)
     if not name:
         return None
     host = (req_host or "").lower()
-    cookie = {"name": name, "value": value.strip(), "domain": host, "host_only": True,
+    cookie = {"name": name, "value": value.strip(HTTP_WS), "domain": host, "host_only": True,
               "path": None, "path_default": False, "expires": None, "delete": False, "secure": False}
     for attr in parts[1:]:
         k, _, v = attr.partition("=")
-        k, v = k.strip().lower(), v.strip()
+        k, v = k.strip(HTTP_WS).lower(), v.strip(HTTP_WS)
         if k == "domain" and v:
             d = v.lstrip(".").lower()
             # A server may only set cookies for its own domain or a parent of it.
@@ -315,7 +317,7 @@ def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]]
     for k, v in headers:
         if k.lower() == "cookie":
             for part in v.split(";"):
-                n, sep, val = part.strip().partition("=")
+                n, sep, val = part.strip(HTTP_WS).partition("=")
                 if sep and n:
                     existing.append((n, val))
     new = {n: v for n, v in cookies}
@@ -644,7 +646,7 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
         if cookies:
             mine = tool in USER_AUTHORED_TOOLS
             typed = {n for k, v in headers if k.lower() == "cookie"
-                     for n, sep, _ in (p.strip().partition("=") for p in v.split(";")) if sep}
+                     for n, sep, _ in (p.strip(HTTP_WS).partition("=") for p in v.split(";")) if sep}
             headers = merge_cookies(headers, cookies, keep_existing=mine, keep_names=keep)
             used = [n for n, _ in cookies if not ((mine or n in keep) and n in typed)]
             kept = [n for n, _ in cookies if (mine or n in keep) and n in typed]

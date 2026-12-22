@@ -578,14 +578,15 @@ def inject_into_raw_text(text: str, data: dict | None = None, mode: str = "crlf"
         return text
     if mode == "escape":
         return _inject_escaped(text, active)
-    eol = "\r\n" if "\r\n" in text else "\n"
+    # The line ending of the head: a body may have another one (CRLF in a body under an LF head).
+    eol = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
     lines = text.split(eol)
     if len(lines) < 1 or not lines[0].strip():
         return text
     # Header block ends at the first empty line.
     try:
-        blank = lines.index("")
-    except ValueError:
+        blank = next(i for i, ln in enumerate(lines) if ln in ("", "\r"))
+    except StopIteration:
         blank = len(lines)
     drop = {name.lower() for name, _ in active}
     kept = [ln for ln in lines[1:blank]

@@ -979,6 +979,9 @@ AGENT_MAX_RANGE = 2000        # most values one numeric payload spec may produce
 def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     from blackwall import payloads, tools
     eng = _engine()
+    for name, ms in (("delay_ms", m.delay_ms), ("jitter_ms", m.jitter_ms)):
+        if ms > AGENT_MAX_DELAY_MS:
+            raise BadArgs(f"{name}={ms}: an agent attack may wait at most {AGENT_MAX_DELAY_MS} ms between requests")
     for spec in (m.payload_specs or []):          # before anything is generated or multiplied
         try:
             if isinstance(spec, dict) and spec.get("type") == "numbers" and payloads.count(spec) > AGENT_MAX_RANGE:
@@ -1052,7 +1055,7 @@ AGENT_MAX_DISCOVERY = 2000        # most tries (words x extensions) one agent co
 AGENT_MAX_EXTRA_WORDS = 200       # most words an agent may add to a built-in wordlist
 AGENT_MAX_WORD_LEN = 100          # longest extra word / extension an agent may give
 AGENT_MAX_EXCLUDE_TERMS = 20
-AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery may ask between requests (more is refused)
+AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery / intruder may ask between requests (more is refused)
 _EXCLUDE_TERM = re.compile(r"[A-Za-z0-9_\-./%=~]{1,64}")
 
 
@@ -1157,7 +1160,7 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
     why = discover_refusal(b, words, exts)
     if why:
         raise BadArgs(why)
-    cost = len(words) * len(exts) + 1               # + the "not found" baseline request
+    cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
     return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
                   "words": len(words), "extensions": exts[:10], "max_requests_est": cost}
 

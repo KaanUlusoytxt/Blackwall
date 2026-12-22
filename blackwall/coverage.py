@@ -79,7 +79,10 @@ def normalize_path(path: str) -> str:
     p = path or "/"
     if not p.startswith("/"):
         if "://" in p:                       # absolute-form target
-            p = urlsplit(p).path or "/"
+            try:
+                p = urlsplit(p).path or "/"
+            except ValueError:               # "http://[::1/": sent on purpose, kept as it is
+                pass
         else:
             p = "/" + p
     p = p.split("?", 1)[0].split("#", 1)[0]

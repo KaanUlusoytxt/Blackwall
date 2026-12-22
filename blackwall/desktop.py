@@ -107,10 +107,7 @@ def run(args: argparse.Namespace) -> int:
 
     web_host = launch.connect_host(args.listen_host)
     os.environ["WEB_PORT"] = str(args.web_port)   # the proxy child tells Blackwall's own UI apart by this port
-    proxy = launch.start_proxy(args.proxy_port, args.listen_host, args.agent_proxy_port)
-    web = launch.WebServer(args.listen_host, args.web_port)
-    web.start()
-
+    proxy = web = None
     cleaned = threading.Event()
 
     def cleanup() -> None:
@@ -118,12 +115,37 @@ def run(args: argparse.Namespace) -> int:
             return
         cleaned.set()
         launch.close_browsers()
-        launch.stop_proxy(proxy)
-        web.stop()
+        if proxy is not None:
+            launch.stop_proxy(proxy)
+        if web is not None:
+            web.stop()
 
+    # Ctrl-C, SIGTERM or a closed terminal must not orphan the proxy, during start-up neither: installed before it runs.
+    def _on_signal(signum, frame) -> None:  # noqa: ANN001
+        cleanup()
+        os._exit(0)
+
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)               # no SIGHUP on Windows
+        try:
+            if sig is not None and not (name == "SIGHUP" and signal.getsignal(sig) == signal.SIG_IGN):   # nohup
+                signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            pass
+
+    try:
+        proxy = launch.start_proxy(args.proxy_port, args.listen_host, args.agent_proxy_port)
+        web = launch.WebServer(args.listen_host, args.web_port)
+        web.start()
+        return _show_window(args, webview, web_host, cleanup)
+    finally:
+        cleanup()
+
+
+def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> int:
+    """Wait for the engine, then run the window until it is closed. Returns the exit status."""
     if not launch.wait_port(web_host, args.web_port):
         print("Failed to start the web server.", file=sys.stderr)
-        proxy.terminate()
         return 1
 
     if not launch.wait_port(web_host, args.proxy_port, timeout=10.0):
@@ -146,22 +168,8 @@ def run(args: argparse.Namespace) -> int:
 
     window.events.closed += cleanup
 
-    # If Ctrl-C or SIGTERM arrives from the terminal, close the proxy without orphaning it.
-    def _on_signal(signum, frame) -> None:  # noqa: ANN001
-        cleanup()
-        os._exit(0)
-
-    for _sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(_sig, _on_signal)
-        except (ValueError, OSError):
-            pass
-
-    try:
-        # Pin the Qt backend (avoid a noisy traceback when the GTK 'gi' module is missing).
-        webview.start(gui="qt", icon=str(paths.PACKAGE_DIR / "web" / "static" / "blackwall.png"))
-    finally:
-        cleanup()
+    # Pin the Qt backend (avoid a noisy traceback when the GTK 'gi' module is missing).
+    webview.start(gui="qt", icon=str(paths.PACKAGE_DIR / "web" / "static" / "blackwall.png"))
     return 0
 
 

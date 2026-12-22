@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, rawrequest, session, tools, wsclient
+from blackwall import config, db, hostguard, httpsend, netguard, raw, rawrequest, session, tools, wsclient
 from blackwall.web.common import _agent_names_or_403, _require_scope, _scope_hook
 
 router = APIRouter()
@@ -72,8 +72,9 @@ def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
             if c]
 
 
-def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> dict:
-    """Send the editor text byte for byte (rawrequest) and record it in History."""
+def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exact_body: Optional[bytes] = None) -> dict:
+    """Send the editor text byte for byte (rawrequest) and record it in History. ``exact_body``: the body of a
+    structured call, sent as it is (its line endings are data, not an editor's)."""
     line = reqdata.raw.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
     parts = line.split()
     if len(parts) < 2:
@@ -86,7 +87,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
         raise HTTPException(400, str(exc))
     _require_scope(host)
     text = config.inject_into_raw_text(reqdata.raw)           # global (researcher) headers
-    wire = rawrequest.build_wire(text, reqdata.update_content_length)
+    wire = rawrequest.build_wire(text, reqdata.update_content_length, body=exact_body)
     pre = _agent_names_or_403(hostguard.wire_names(wire), host)
     hostguard.clear_last()
     notes = ["sent verbatim over a socket — " + "; ".join(reasons),
@@ -104,10 +105,10 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> d
     duration_ms = (time.time() - started) * 1000.0
     version, status, reason, resp_headers, resp_body = rawrequest.parse_response(data)
     head, _, body = wire.partition(b"\r\n\r\n")
-    sent_headers = [(k.strip(), v.strip()) for k, c, v in
+    sent_headers = [(k.strip(tools.HTTP_WS), v.strip(tools.HTTP_WS)) for k, c, v in
                     (h.partition(":") for h in head.decode("latin-1").split("\r\n")[1:]) if c]
     default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
-    origin = f"{scheme}://{host}" + ("" if default else f":{port}")
+    origin = f"{scheme}://{raw.url_host(host)}" + ("" if default else f":{port}")
     conn = db.connect()
     try:
         flow_id = db.insert_flow(
@@ -156,7 +157,8 @@ def _structured_as_raw(method: str, url: str, headers: list, body: Optional[byte
 
 def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
     """How ``api_repeater_send`` will send this call (one decision, shared with the agent policy):
-    ``{"verbatim": True, "reasons": [...], "reqdata": <effective request>}`` for the byte-for-byte path, else
+    ``{"verbatim": True, "reasons": [...], "reqdata": <effective request>}`` for the byte-for-byte path (plus
+    ``"body"``: the exact body bytes of a structured call), else
     ``{"verbatim": False, "method", "url", "headers", "body"}``. Raises HTTPException(400) like the endpoint."""
     if reqdata.raw is not None:
         reasons = rawrequest.raw_reasons(reqdata.raw, reqdata.update_content_length)
@@ -194,7 +196,7 @@ def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
             if reasons:
                 pu = httpx.URL(url)
                 origin = f"{pu.scheme}://{pu.netloc.decode('ascii')}"
-                return {"verbatim": True, "reasons": reasons,
+                return {"verbatim": True, "reasons": reasons, "body": body or b"",
                         "reqdata": reqdata.model_copy(update={"raw": raw_text, "target": origin})}
     return {"verbatim": False, "method": method, "url": url, "headers": headers, "body": body}
 
@@ -227,7 +229,7 @@ def _hop_flow(resp: httpx.Response) -> dict:
 def _repeater_send(reqdata: RepeaterRequest):
     plan = _repeater_plan(reqdata)
     if plan["verbatim"]:
-        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"])
+        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"], plan.get("body"))
     method, url, headers, body = plan["method"], plan["url"], plan["headers"], plan["body"]
 
     try:
@@ -363,8 +365,9 @@ def api_wsrep_open(body: WsRepOpen):
     try:
         db.insert_flow(
             conn, source="ws-repeater", method="GET", scheme="https" if tls else "http", host=host, port=port,
-            path=target_, url=("https" if tls else "http") + f"://{host}:{port}{target_}", http_version="HTTP/1.1",
-            req_headers=[(k.strip(), v.strip()) for k, c, v in (h.partition(":") for h in head[1:]) if c],
+            path=target_, url=("https" if tls else "http") + f"://{raw.url_host(host)}:{port}{target_}", http_version="HTTP/1.1",
+            req_headers=[(k.strip(tools.HTTP_WS), v.strip(tools.HTTP_WS))
+                         for k, c, v in (h.partition(":") for h in head[1:]) if c],
             req_body=None, status_code=sess.status, reason=None,
             resp_headers=sess.response_headers or None, resp_body=None,
             duration_ms=(time.time() - started) * 1000.0, error=sess.error)

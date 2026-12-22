@@ -223,20 +223,20 @@ control: write down which harmless page would pass before writing the check, and
 
 ## Large modules and functions
 
-Counted at commit `8e36bd0` (2026-12-22). Splitting `proof.py`, `web/app.py` and `mcp_server.py` moved code; it did not shorten
+Counted after the bug hunt of 2026-12-22. Splitting `proof.py`, `web/app.py` and `mcp_server.py` moved code; it did not shorten
 functions, and it left these as they were:
 
 | Module | Lines | | Function | Lines |
 |---|---|---|---|---|
-| `web/static/app.js` | 4177 | | `mcp_tools/send.py` `send_request` | 207 |
-| `active.py` | 1686 | | `raw.py` `race_single_packet` | 190 |
-| `agentpolicy.py` | 1647 | | `domscan.py` `scan` | 188 |
-| `raw.py` | 1275 | | `mcp_tools/authz.py` `run_authz` | 186 |
-| `cage.py` | 1176 | | `web/intruder_routes.py` `_run_intruder` | 169 |
-| `agentbrowser.py` | 1079 | | `mcp_tools/findings.py` `record_finding` | 167 |
-| `db.py` | 985 | | `authz.py` `test_request` | 166 |
-| `authz.py` | 951 | | `passive.py` `check_flow` | 161 |
-| `addon.py` | 884 | | `mcp_tools/intruder.py` `run_intruder` | 160 |
+| `web/static/app.js` | 4284 | | `mcp_tools/send.py` `send_request` | 224 |
+| `active.py` | 1949 | | `mcp_tools/authz.py` `run_authz` | 195 |
+| `agentpolicy.py` | 1817 | | `domscan.py` `scan` | 188 |
+| `raw.py` | 1327 | | `web/intruder_routes.py` `_attack` | 186 |
+| `cage.py` | 1281 | | `mcp_tools/findings.py` `record_finding` | 170 |
+| `agentbrowser.py` | 1149 | | `authz.py` `test_request` | 169 |
+| `db.py` | 1048 | | `passive.py` `check_flow` | 167 |
+| `addon.py` | 1006 | | `mcp_tools/intruder.py` `run_intruder` | 163 |
+| `authz.py` | 992 | | `raw.py` `race_single_packet` | 151 |
 
 The lengths include docstrings; in `mcp_tools/` much of a function is the tool description the model reads. `agentpolicy.py` is the
 one that matters most: it holds masking, cost planning, approvals and audit together, and every agent call passes through it.

@@ -178,6 +178,8 @@ def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, s
         raise HTTPException(400, f"session_from_flow_id={flow_id}: the flow has no Cookie header (only cookies can be "
                                  "put into a browser); if its session is in a header (Authorization / CSRF), use "
                                  "send_request(session_from_flow_id=...) instead")
+    # History keeps a head that fits latin-1 as one character per byte; the browser takes text and sends it as UTF-8
+    values = [db.wire_bytes(v).decode("utf-8", "replace") for v in values]
     cookies, skipped = agentbrowser.handoff_cookies(values)
     if not cookies:
         raise HTTPException(400, f"session_from_flow_id={flow_id}: the flow carries only bot-check cookies "

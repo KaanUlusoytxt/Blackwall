@@ -124,6 +124,9 @@ def _text(detail: dict) -> str:
 def _failed(detail: dict) -> Optional[str]:
     if detail.get("status_code") is None:
         return detail.get("error") or "no response"
+    # Part of an answer (cut off by a reset, a timeout or a size limit) is no answer to compare with another one.
+    if any(isinstance(n, str) and "truncated" in n for n in detail.get("session_notes") or []):
+        return "the answer was cut short (truncated)"
     return None
 
 

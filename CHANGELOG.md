@@ -4,6 +4,54 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+
+Bug hunt on the whole code base: AI agents searched for bugs group by group, others fixed them with a regression test each (`tests/test_hunt_*.py`).
+
+Security
+- A settings file that is damaged or cannot be read no longer turns the scope off: the last good settings stay, or nothing is in scope and the reason is told. It is replaced in one step, two settings saved at the same time are both kept, and relative `BLACKWALL_*` paths name the same file in the engine and the proxy.
+- `blackwall cage` with a command directly in `/tmp` (or `--ro /tmp`) gave it the host's real `/tmp`, writable. Only the command's file is visible now, and `/tmp`, `/var/tmp`, `/dev/shm` and `/run` are refused as `--ro` and work dir.
+- The MCP server, `cage` and `hunt` sent their calls to the local engine, token included, through a proxy set in the environment. They ignore it now.
+- A saved project file held this machine's agent audit log, plugin log and proxy status (with the upstream password). It holds only project data now; save older files again before you share them.
+- Cookies follow their domain, path and `Secure` in login macros, on redirects and from the cookie jar. Before, a macro's cookies went to every later host and the jar sent a `Secure` cookie over plain http.
+- `run_authz`: the approval lists the exact requests and covers only those state-changing ones; a method-override header counts as state-changing.
+- Agent limits: revoking a token while it starts a job stops that job, and the jobs of an expired token end; requests that were sent are no longer refunded; `run_authz` with `replace` costs 6 per flow and content discovery one baseline per extension; `run_intruder` may wait at most 5 s between requests; the UTF-8 reading of a `Host` header is judged too.
+- Passwords in bodies that are not UTF-8 and in deeply nested JSON are masked for agents.
+- The agent browser accepted a page's `confirm()` or `prompt()` right after an `alert()`. Both are always dismissed now.
+
+Proofs and findings
+- Retest no longer says `fixed` when the request still carries a CSRF / session token of the old session, or when the session witness is a page a visitor gets too (that flow is sent once more, without its session: +1 request). `state_change` needs the first read and the control action to answer as stored.
+- An answer that was cut off (reset, timeout, size limit) is no answer for a proof, and a target that drips its answer cannot hold a verification past the time cap.
+- A result can no longer land on another project's finding, and a project saved during a verification does not stay `verifying`. A proven finding stays proven when a new verification could not start. A result that arrives behind `false_positive` is kept.
+- An empty list or object counts as a parameter, `WAITFOR DELAY '00:00:05'` as a delay of 5, and a boolean injection in any one of several same-named values can be proven.
+
+Scanners
+- The active scanner silently skipped or misplaced inputs: text fields of a multipart form with a binary file, the second of two same-named fields, encoded path segments, cookies in several `Cookie` headers, XML under another Content-Type. Boolean injection was missed when the page echoes the value as Jinja, PHP, Handlebars or JSON write it.
+- Requests to one path that differ in port, scheme, JSON keys or multipart fields are separate targets for the scanner and the authorization tester; named flows that are still merged are counted in `merged_duplicates`.
+- Nothing queued goes out after a cancel, except the reset of the prototype pollution check.
+- Authorization tester: 429, 5xx and other unclear errors are `unknown`, and an original that failed or was sent to a login page reports nothing.
+- Passive scanner: every secret and an `alg:none` JWT behind a signed one are reported, and a credentialed null-origin CORS answer after an uncredentialed one; no false clickjacking or reflected-XSS issue for a second CSP header or a double-encoded value. A project change no longer mixes the issues of two projects, and a faulty plugin cannot stop the scan.
+- A hostile page can no longer end a DOM scan, a crawl or a hunt, or hold the engine for seconds. Content discovery takes a "not found" baseline per extension and drops words of the soft-404 page.
+- The host probe reaches IPv6 hosts and reports an invalid port on its own row; OAST pause and resume keep one poll loop.
+
+Proxy, History and projects
+- A message with a header byte that is not UTF-8, a response that breaks off and an event stream were missing from History (the first also skipped Intercept and Match & Replace). They are stored now; such a header may be shown one character per byte. Body rules and `on_response` plugins cannot act on event streams.
+- Intercept keeps binary bodies and line endings, and a held message no longer hangs on New / Open project.
+- The History export is complete (it stopped at 20,000 flows), and a HAR import skips and reports bad entries. A URL that cannot be parsed no longer breaks the site map, coverage or the export; host filters ignore case.
+- A busy reverse listener and network settings that cannot be applied show in the network status; an invalid pass-through pattern is refused.
+
+Repeater, Intruder, Raw and Race
+- Followed redirects keep their cookies, each hop has its own History row, and a `Location` that is no usable URL no longer loses the response.
+- Intruder sends the whole payload (it cut the target at the first space) and byte markers as bytes, and fails a request it cannot send as written. Race expands byte markers too, and a structured verbatim call keeps its body bytes.
+- `{{name}}` values are URL-encoded in queries and forms; header values may hold non-ASCII characters; IPv6 targets work in every tool.
+- What arrived before a reset, GOAWAY or protocol error is shown; a bad chunk size no longer hangs the engine; read-idle counts only after the first byte. Raw HTTP/2 follows the line-ending mode, so H2.TE / H2.CL payloads arrive intact.
+- WebSocket Repeater: subprotocols, late rejection bodies, big messages and more than 2000 messages work.
+
+Agent browser, UI and start-up
+- `browser_click` works on pages with smooth scrolling, `browser_key` with punctuation, `browser_screenshot` with another tab in front, and half an emoji breaks nothing. `browser_close` ends a running action. A session hand-over removes older cookies of the same name (`cookies_replaced`).
+- UI: opening a project clears what was selected in the old one, late answers no longer replace the current selection, unsaved Session and Agent edits survive a tab change, JWTs keep integers above 2^53, and binary bodies load into Intruder and Race.
+- Closing the terminal or Ctrl-C during start-up no longer leaves the proxy running, in the window as in headless mode. In the cage, answers slower than 10 s are no longer cut off. `ALL_PROXY` is ignored like `HTTP_PROXY`, and two instances can be open in one browser.
+
+Earlier changes
 - Active scanner, three gaps found by running it next to OWASP ZAP on the OWASP Benchmark (`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`): file content is recognised when the page HTML-encodes it (path traversal, XXE, XInclude); command injection also tries the whole value as the command, for programs started without a shell; SQL syntax errors of Java databases (HSQLDB, H2), SQLite, SQL Server and Firebird are recognised.
 - Fixed: closing a browser could end its reader thread with an `I/O operation on closed file` error when the machine was busy.
 - Tests: the suite runs in parallel (`pytest -n 8`, pytest-xdist in the `dev` extra): about 2 minutes instead of about 15. CI uses it and no longer repeats the whole run for a release tag.

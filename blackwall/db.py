@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS cookie_jar (
     expires    REAL,
     updated_at REAL NOT NULL,
     path_default INTEGER NOT NULL DEFAULT 0,   -- Set-Cookie had no Path (stored at "/")
+    secure     INTEGER NOT NULL DEFAULT 0,     -- never sent over plain http
     UNIQUE (domain, path, name)
 );
 
@@ -171,6 +172,8 @@ def init_db() -> None:
         if jcols and "path_default" not in jcols:
             conn.execute("ALTER TABLE cookie_jar ADD COLUMN path_default INTEGER NOT NULL DEFAULT 0")
             jar_flag_legacy_defaults(conn)
+        if jcols and "secure" not in jcols:
+            conn.execute("ALTER TABLE cookie_jar ADD COLUMN secure INTEGER NOT NULL DEFAULT 0")
         if "resp_plain" not in cols:
             # decoded copy of a compressed response body, for History body search
             conn.execute("ALTER TABLE flows ADD COLUMN resp_plain BLOB")
@@ -474,7 +477,8 @@ def iter_flows(
     if highlighted_only:
         where.append("(highlight IS NOT NULL AND highlight != '' OR note IS NOT NULL AND note != '')")
     if host:
-        where.append("host = ?")
+        # names compare without case; the rows keep the spelling they came with (and the index on it stays usable)
+        where.append("host IN (SELECT DISTINCT host FROM flows WHERE host = ? COLLATE NOCASE)")
         args.append(host)
     if port is not None:
         where.append("port = ?")
@@ -795,7 +799,7 @@ def ws_list_flows(conn: sqlite3.Connection, host: Optional[str] = None,
                (SELECT COUNT(*) FROM ws_messages m WHERE m.flow_id=f.flow_id) AS msg_count,
                (SELECT MAX(created_at) FROM ws_messages m WHERE m.flow_id=f.flow_id) AS last_msg_at
         FROM ws_flows f
-        WHERE (? IS NULL OR f.host = ?)
+        WHERE (? IS NULL OR f.host = ? COLLATE NOCASE)
         ORDER BY f.created_at DESC
         LIMIT ?
         """,
@@ -962,12 +966,12 @@ def jar_upsert(conn: sqlite3.Connection, c: dict) -> None:
         conn.execute("DELETE FROM cookie_jar WHERE domain=? AND name=? AND path_default=1 AND path<>'/'",
                      (c["domain"], c["name"]))
     conn.execute(
-        "INSERT INTO cookie_jar (domain, host_only, path, name, value, expires, updated_at, path_default)"
-        " VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(domain, path, name) DO UPDATE SET"
+        "INSERT INTO cookie_jar (domain, host_only, path, name, value, expires, updated_at, path_default,"
+        " secure) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(domain, path, name) DO UPDATE SET"
         " value=excluded.value, host_only=excluded.host_only, expires=excluded.expires,"
-        " updated_at=excluded.updated_at, path_default=excluded.path_default",
+        " updated_at=excluded.updated_at, path_default=excluded.path_default, secure=excluded.secure",
         (c["domain"], 1 if c.get("host_only", True) else 0, c.get("path") or "/", c["name"],
-         c["value"], c.get("expires"), time.time(), default),
+         c["value"], c.get("expires"), time.time(), default, 1 if c.get("secure") else 0),
     )
 
 

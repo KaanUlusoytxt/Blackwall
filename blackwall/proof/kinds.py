@@ -97,7 +97,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
     for n in (1, 2):
         d = rp.replay(fid)
         if (err := _failed(d)):
-            return _fail(f"replay {n} of flow {fid} got no response: {err}", rp) | extra
+            return _fail(f"replay {n} of flow {fid} got no complete response: {err}", rp) | extra
         if marker not in _text(d):
             return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra | GONE
         if refl and active.not_rendered(d.get("status_code"), d.get("resp_headers")):
@@ -113,7 +113,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         if cid:
             c = rp.replay(cid)
             if (err := _failed(c)):
-                return _fail(f"control replay {n} of flow {cid} got no response: {err}", rp) | extra
+                return _fail(f"control replay {n} of flow {cid} got no complete response: {err}", rp) | extra
             if marker in _text(c):
                 if refl:
                     return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
@@ -131,13 +131,13 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             # identity's own data: the same view, asked with the exploit identity's session, does not show it
             o = rp.replay(oid)
             if (err := _failed(o)):
-                return _fail(f"owner replay {n} of flow {oid} got no response: {err}", rp) | extra
+                return _fail(f"owner replay {n} of flow {oid} got no complete response: {err}", rp) | extra
             if marker not in _text(o):
                 return _fail(f"marker not found in replay {n} of the owner flow {oid}: the owner's own view must show "
                              f"the data the exploit reveals. " + OWNER_HOWTO, rp) | extra
             oa = rp.replay(oid, row=built[1])
             if (err := _failed(oa)):
-                return _fail(f"the owner flow {oid} sent with the exploit identity (round {n}) got no response: "
+                return _fail(f"the owner flow {oid} sent with the exploit identity (round {n}) got no complete response: "
                              f"{err}", rp) | extra
             if marker in _text(oa):
                 return _fail(f"the owner flow {oid} sent with the exploit identity's session (round {n}) shows the "
@@ -156,7 +156,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                 on = rp.replay(oid, row=built[3])
                 for what, x in (("the control identity", oc), ("no session", on)):
                     if (err := _failed(x)):
-                        return _fail(f"the owner flow {oid} sent with {what} got no response: {err}", rp) | extra
+                        return _fail(f"the owner flow {oid} sent with {what} got no complete response: {err}", rp) | extra
                 if oc["status_code"] // 100 != 2:
                     return _fail(f"the owner flow {oid} sent with the control identity's session answered "
                                  f"{oc['status_code']}: " + CONTROL_NOT_LOGGED_IN, rp) | extra
@@ -236,7 +236,7 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
             return _fail(f"oast_id {mine} does not appear in the request of flow {fid}", rp)
         since = time.time()
         d = rp.replay(fid, row=row)
-        note = f" (replay got no response: {_failed(d)})" if _failed(d) else ""
+        note = f" (replay got no complete response: {_failed(d)})" if _failed(d) else ""
         end = min(time.monotonic() + wait_s, rp.deadline)
         while True:
             hit = _oast_hit(fresh, since)
@@ -287,7 +287,7 @@ def _timing(p: dict, rp: Replayer) -> dict:
         for name, flow, acc in (("baseline", bid, base), ("payload", fid, pay), ("double-delay payload", did, dbl)):
             d = rp.replay(flow, tmo)
             if (err := _failed(d)):
-                return _fail(f"{name} replay {n} of flow {flow} got no response ({err}): a timeout or an error is "
+                return _fail(f"{name} replay {n} of flow {flow} got no complete response ({err}): a timeout or an error is "
                              f"never counted as a delay", rp)
             acc.append((d.get("duration_ms") or 0.0) / 1000.0)
             codes[flow].add(d.get("status_code"))
@@ -379,7 +379,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
         for side, flow in names:
             d = rp.replay(flow)
             if (err := _failed(d)):
-                return _fail(f"{side} replay {n} of flow {flow} got no response: {err}", rp)
+                return _fail(f"{side} replay {n} of flow {flow} got no complete response: {err}", rp)
             body = _body(d).decode("utf-8", "replace")
             if flow == oid:
                 orig_body = body
@@ -431,7 +431,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
         d = rp.replay(tids[0], row=row)
         what = "true" if want else "false"
         if (err := _failed(d)):
-            return _fail(f"the engine's own {what} probe (flow {tids[0]} with fresh literals) got no response: {err}", rp)
+            return _fail(f"the engine's own {what} probe (flow {tids[0]} with fresh literals) got no complete response: {err}", rp)
         body = _body(d).decode("utf-8", "replace")
         ch, _ = one_param_variant(rp.rows[oid], row, cookies=True)
         if ch:
@@ -462,13 +462,13 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     def act(flow: int, what: str):
         d = rp.replay(flow)                              # never retried: an action is sent once
         if (err := _failed(d)):
-            return None, _fail(f"the {what} action (flow {flow}) got no response: {err}", rp) | extra
+            return None, _fail(f"the {what} action (flow {flow}) got no complete response: {err}", rp) | extra
         return d, None
 
     def read(n: int):
         d = rp.replay(kid)
         if (err := _failed(d)):
-            return None, _fail(f"check {n} (flow {kid}) got no response: {err}", rp) | extra
+            return None, _fail(f"check {n} (flow {kid}) got no complete response: {err}", rp) | extra
         extra["check_statuses"].append(d["status_code"])
         if d["status_code"] // 100 != 2:
             return None, _fail(f"check {n} answered {d['status_code']}: the consequence must be shown by a successful "

@@ -598,5 +598,7 @@ def test_121_a_background_result_and_a_retest_are_dropped_too(agent_api, lab, mo
     old["id"] = fid
     agent_routes._write_interrupted(old, 1)
     agent_routes._store_result(old, "proven", {"passed": True, "reason": "x", "replay_flow_ids": [1]})
-    assert not agent_routes._same_finding(old)
+    assert not proof.update_result(old, "proven", {"passed": True})
+    assert not proof.add_retest(old, {"at": 1.0, "verdict": "fixed", "reason": "", "by": "human"})
+    assert proof.get(fid)["retests"] == []
     assert proof.get(fid)["status"] == "candidate" and proof.get(fid)["proof_result"]["reason"] == "no proof given"

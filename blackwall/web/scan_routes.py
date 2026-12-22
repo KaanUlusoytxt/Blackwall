@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response as _RawResponse
 from pydantic import BaseModel, Field
 
-from blackwall import active, config, db, h1report, passive, session, target
+from blackwall import active, config, db, h1report, httpsend, passive, session, target
 from blackwall.web.oast_routes import OAST_STATE, SCAN_PAYLOADS, _oast_add_url, _oast_scan_evidence, _oast_url_record
 
 router = APIRouter()
@@ -93,9 +93,7 @@ class ScannerSettings(BaseModel):
 
 @router.post("/api/scanner/settings")
 def api_scanner_settings(body: ScannerSettings):
-    data = dict(config.load())
-    data["scanner"] = {**data["scanner"], "passive": body.passive}
-    return config.save(data)["scanner"]
+    return config.update(lambda d: dict(d, scanner={**d["scanner"], "passive": body.passive}))["scanner"]
 
 
 # ---------------------------------------------------------------------------
@@ -233,12 +231,15 @@ async def _run_scan(job: dict, bases: list) -> None:
         try:
             resp, req, _raw, _n = await session.send_async(
                 client, tool="scanner", method=cur["method"], url=url, headers=headers,
-                body=body_bytes or None, follow_redirects=False, verify_tls=job["verify_tls"])
+                body=body_bytes or None, follow_redirects=False, verify_tls=job["verify_tls"],
+                should_send=lambda: not stopped())
             job["requests"] += 1
             # leave the rate-limit wait out: time-based checks compare response times
             took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
                                took, None, req, resp)
+        except httpsend.SendCancelled:     # cancelled while it waited for its rate-limit slot
+            return not_sent
         except config.OutOfScope as exc:
             job["blocked"] += 1
             if job["blocked"] <= 20:

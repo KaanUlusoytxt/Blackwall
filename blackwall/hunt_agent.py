@@ -335,7 +335,7 @@ def fetch_engine_findings(env: dict | None = None) -> list[dict]:
     token = _read_secret_file(env.get("BLACKWALL_TOKEN_FILE"))
     run = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
     try:
-        with httpx.Client(base_url=base, timeout=ENGINE_TIMEOUT, cookies={"lang": "en"},
+        with httpx.Client(base_url=base, timeout=ENGINE_TIMEOUT, trust_env=False, cookies={"lang": "en"},
                           headers={"X-Blackwall-Token": token}) as c:
             r = c.get("/api/agent/findings", params={"run": run} if run else None)
     except httpx.HTTPError as exc:

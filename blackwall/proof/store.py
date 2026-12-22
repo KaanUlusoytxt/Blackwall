@@ -125,22 +125,35 @@ def list_findings(token_id: Optional[str] = None, status: Optional[str] = None, 
         conn.close()
 
 
-def update_result(finding_id: int, status: str, proof_result: dict) -> None:
+# After a project switch the ids start again: a result is only written while the row is still the finding it is for.
+_SAME = "id=? AND created_at=? AND token_id=?"
+
+
+def _identity(f: dict) -> tuple:
+    return f["id"], f["created_at"], f["token_id"]
+
+
+def update_result(f: dict, status: str, proof_result: dict) -> bool:
+    """Store the result for finding ``f`` (as ``get`` gave it). False when it is no longer in the database."""
     conn = _connect()
     try:
         # a human's false_positive is never overwritten (a background verification may finish after it); the result is
         # stored all the same: reopening the finding restores its status from it
-        conn.execute("UPDATE agent_findings SET status=CASE WHEN status='false_positive' THEN status ELSE ? END, "
-                     "proof_result=?, updated_at=? WHERE id=?",
-                     (status, json.dumps(proof_result), time.time(), finding_id))
+        cur = conn.execute("UPDATE agent_findings SET status=CASE WHEN status='false_positive' THEN status ELSE ? END, "
+                           f"proof_result=?, updated_at=? WHERE {_SAME}",
+                           (status, json.dumps(proof_result), time.time(), *_identity(f)))
+        return cur.rowcount == 1
     finally:
         conn.close()
 
 
-def fail_stale_verifying() -> int:
-    """Engine startup: a ``verifying`` row whose thread died with the previous process gets the reason
-    "interrupted" (its status stays: candidate, or a human's false_positive). Returns how many rows changed."""
-    conn = _connect()
+def fail_stale_verifying(conn: Optional[sqlite3.Connection] = None) -> int:
+    """Engine startup, or a project that is being opened (``conn``: its open transaction): a ``verifying`` row whose
+    thread died with the process that saved it gets the reason "interrupted" (its status stays: candidate, or a
+    human's false_positive). Returns how many rows changed."""
+    own = conn is None
+    if own:
+        conn = _connect()
     try:
         n = 0
         for r in conn.execute("SELECT id, proof_result FROM agent_findings "
@@ -158,28 +171,31 @@ def fail_stale_verifying() -> int:
             n += 1
         return n
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
 
-def add_retest(finding_id: int, entry: dict) -> None:
-    """Append one retest to the finding's history (the newest ``MAX_RETEST_HISTORY`` are kept). Touches nothing
-    else: the status, the proof result and ``updated_at`` stay those of the proof."""
+def add_retest(f: dict, entry: dict) -> bool:
+    """Append one retest to the history of finding ``f`` (as ``get`` gave it; the newest ``MAX_RETEST_HISTORY`` are
+    kept). Touches nothing else: the status, the proof result and ``updated_at`` stay those of the proof. False when
+    the finding is no longer in the database."""
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            r = conn.execute("SELECT retests FROM agent_findings WHERE id=?", (finding_id,)).fetchone()
+            r = conn.execute(f"SELECT retests FROM agent_findings WHERE {_SAME}", _identity(f)).fetchone()
             if r is None:
                 conn.execute("ROLLBACK")
-                return
+                return False
             try:
                 hist = json.loads(r["retests"]) if r["retests"] else []
             except ValueError:
                 hist = []
             hist = (hist if isinstance(hist, list) else []) + [entry]
             conn.execute("UPDATE agent_findings SET retests=? WHERE id=?",
-                         (json.dumps(hist[-MAX_RETEST_HISTORY:]), finding_id))
+                         (json.dumps(hist[-MAX_RETEST_HISTORY:]), f["id"]))
             conn.execute("COMMIT")
+            return True
         except BaseException:
             conn.execute("ROLLBACK")
             raise

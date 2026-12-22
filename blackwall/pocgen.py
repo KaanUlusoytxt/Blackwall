@@ -304,7 +304,10 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                 hit = False
                 hops = 0
                 while action != "STORE" and resp.is_redirect and resp.headers.get("location") and hops < 3:
-                    nxt = httpx.URL(base).join(resp.headers["location"])
+                    try:
+                        nxt = httpx.URL(base).join(resp.headers["location"])
+                    except (httpx.InvalidURL, ValueError):      # nothing to follow; the action's own GET is below
+                        break
                     if nxt.host != u.host:
                         break
                     nxt = httpx.URL(base).copy_with(path=nxt.path, query=nxt.query or None)

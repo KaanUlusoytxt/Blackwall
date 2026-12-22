@@ -179,7 +179,7 @@ def test_csti_skips_render_when_delay_set(api, lab, scan_scope, monkeypatch):
     monkeypatch.setattr(active, "_make_renderer", spy)
     fid = _req(api, lab, "GET", "/csti/vuln?q=a")
     _scan(api, fid, ["csti"], delay_ms=1)
-    got = _got(api, "csti", "/csti/vuln")
+    got = [i for i in _got(api, "csti", "/csti/vuln") if f":{lab.server_address[1]}/" in i["url"]]       # not another file's lab
     assert got and got[0]["confidence"] == "tentative" and "delay" in got[0]["evidence"] and called
 
 

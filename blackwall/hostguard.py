@@ -332,11 +332,16 @@ def formed(value: str) -> Optional[str]:
 
 
 def _bases(value: str) -> list[str]:
-    """The value as servers may read it: as is, percent-decoded (repeatedly), NFKC-mapped with IDNA's ignored
+    """The value as servers may read it: as is, its bytes as UTF-8, percent-decoded (repeatedly), NFKC-mapped with IDNA's ignored
     characters dropped."""
     import unicodedata
     out = [value]
-    v = value
+    if not value.isascii():
+        try:            # wire bytes come one character per byte; a server may read them as UTF-8
+            out.append(value.encode("latin-1").decode("utf-8", "surrogateescape"))
+        except UnicodeEncodeError:
+            pass
+    v = out[-1]
     for _ in range(3):
         u = unquote(v, errors="surrogateescape")
         if u == v:

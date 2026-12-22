@@ -395,7 +395,9 @@ def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
     one-payload list) is sent ``count`` times; a group once each. The agent policy charges exactly
     ``len(texts) * copies``. Raises ValueError."""
     texts = race_requests(reqdata.request, reqdata.payloads)
-    parsed = [tools.parse_request(t) for t in texts]
+    # {{hex:..}} / {{b64:..}} become their bytes in both modes, as in Repeater
+    parsed = [(m, p, h, httpsend.expand_bytes(httpsend.fix_multipart_crlf(h, b)))
+              for m, p, h, b in map(tools.parse_request, texts)]
     single = len(parsed) == 1
     copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
     return texts, parsed, single, copies
@@ -451,7 +453,6 @@ async def api_race_run(reqdata: RaceRequest):
         group, shown = [], []
         for method, path, headers, body in parsed:
             headers = config.apply_to_pairs(headers)      # global (researcher) headers
-            body = httpsend.fix_multipart_crlf(headers, body)      # as in last-byte mode
             authority = tools.host_header(headers) or _authority(host, port)
             group.append({"method": method, "path": path, "headers": headers,
                           "body": body, "authority": authority})
@@ -471,7 +472,7 @@ async def api_race_run(reqdata: RaceRequest):
                 url = tools.resolve_url(scheme, raw.url_host(host), port, path)
                 req, _ = httpsend.build_request(
                     client, method=method, url=url, headers=headers,
-                    body=httpsend.fix_multipart_crlf(headers, body), tool="race")
+                    body=body, tool="race")
                 wires.append(httpsend.request_wire_bytes(req))
         result = await asyncio.to_thread(
             raw.race_last_byte,

@@ -126,6 +126,7 @@ def clear_all(conn) -> None:
 
 def open_project(name: str) -> dict:
     """Replace the live data with the project's rows and restore its config (except ``MACHINE_KEYS``)."""
+    from blackwall import proof
     path = _path(name)
     if not path.exists():
         raise FileNotFoundError(name)
@@ -154,6 +155,7 @@ def open_project(name: str) -> dict:
                 if t == "cookie_jar" and "path_default" not in src_cols:
                     db.jar_flag_legacy_defaults(conn, "main")   # project saved before path_default existed
                 counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
+            proof.fail_stale_verifying(conn)    # saved during a verification: nothing runs for these rows
             old_cfg = config.load()
             if new_cfg is not None:
                 config.save(new_cfg)        # before COMMIT: a failed write rolls the tables back too

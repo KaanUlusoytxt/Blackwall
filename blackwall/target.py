@@ -297,11 +297,11 @@ def sitemap(conn, host: Optional[str] = None,
                 n["params"].append(name)
     for r in _discovered(conn, flow_ok, host):
         p = (r["path"] or "/").split("?", 1)[0]
-        sp = urlsplit(r["url"])
-        scheme = (sp.scheme or "").lower()
         try:
+            sp = urlsplit(r["url"])
+            scheme = (sp.scheme or "").lower()
             port = sp.port or _default_port(scheme)
-        except ValueError:          # a port outside 0-65535 in a page's link
+        except ValueError:          # a port outside 0-65535 in a page's link, "http://[::1/"
             continue
         if (scheme, port, p) not in nodes:
             nodes[(scheme, port, p)] = {"path": p, "requested": False, "methods": [], "statuses": [], "params": [],

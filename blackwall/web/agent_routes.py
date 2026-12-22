@@ -101,12 +101,10 @@ def api_agent_policy_set(body: dict):
     for k in ("budget", "approval"):
         if body.get(k) is not None and not isinstance(body[k], dict):
             raise HTTPException(400, f"{k} must be an object")
-    data = dict(config.load())
-    cur = agentpolicy.policy()
-    merged = {"budget": dict(cur["budget"], **(body.get("budget") or {})),
-              "approval": dict(cur["approval"], **(body.get("approval") or {}))}
-    data["agent_policy"] = merged
-    return config.save(data)["agent_policy"]
+    def change(d: dict) -> dict:
+        cur = agentpolicy.policy()
+        return dict(d, agent_policy={k: dict(cur[k], **(body.get(k) or {})) for k in ("budget", "approval")})
+    return config.update(change)["agent_policy"]
 
 
 @router.get("/api/agent/approvals")
@@ -189,16 +187,9 @@ NOT_RUN = {"not_run": True}
 def _store_result(f: dict, status: str, res: dict) -> None:
     """``proof.update_result``, unless the row with this id is no longer finding ``f``: opening or creating a project
     during a verification restarts the ids, and the verdict would land on an unrelated finding."""
-    if _same_finding(f):
-        proof.update_result(f["id"], status, res)
-    else:
+    if not proof.update_result(f, status, res):
         logging.getLogger("blackwall.proof").warning(
             "finding #%s: the project changed while it was verified; the result was dropped", f["id"])
-
-
-def _same_finding(f: dict) -> bool:
-    now = proof.get(f["id"])
-    return now is not None and all(now[k] == f[k] for k in ("created_at", "token_id", "run_label", "url"))
 
 
 def _candidate(reason: str, ids: Optional[list[int]] = None) -> dict:
@@ -597,9 +588,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
             res["session_from_flow_id"], res["session_headers"] = sess_id, names
         entry = base | res
         # nothing went out (no OAST session, ...), or the project (and what this id means) changed: not stored
-        recorded = bool(res["replay_flow_ids"]) and _same_finding(f)
-        if recorded:
-            proof.add_retest(f["id"], entry)
+        recorded = bool(res["replay_flow_ids"]) and proof.add_retest(f, entry)
         return entry | {"recorded": recorded}
     finally:
         release()

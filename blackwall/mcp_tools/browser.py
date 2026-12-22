@@ -71,6 +71,8 @@ def browser_open(name: str = "A", url: Optional[str] = None, width: Optional[int
     port), but the cookies are set as host-only browser cookies: like any cookie they are bound to the
     host, not the port, so the window also sends them to other ports of that host (and, for an http
     `url`, over https too; an https `url` sets them Secure); the result lists `cookies_set` and `cookies_skipped_bot_check` (names only, never values).
+    Older cookies of the same name in this window (a parent domain's, another path's) are removed first, so the
+    page gets one session: `cookies_replaced` names them.
     A browser takes __Secure- / __Host- cookies only as Secure: an http `url` leaves them out and lists
     them in `cookies_skipped_secure_prefix` (the rest is set); only an https `url` with a flow of that
     https origin carries them.

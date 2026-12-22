@@ -226,7 +226,7 @@ async def api_discover(d: DiscoverIn):
 
 def _discover_words(d: "DiscoverIn") -> tuple[list[str], list[str]]:
     """(words, extensions) a content discovery tries: the wordlist plus the extra words, deduplicated, and ""
-    (no extension) first. The agent policy charges ``len(words) * len(exts)`` (+1 baseline) from this."""
+    (no extension) first. The agent policy charges ``len(words) * len(exts)`` (+1 baseline per extension) from this."""
     words: list[str] = []
     if d.wordlist:
         words += target.load_wordlist(d.wordlist)

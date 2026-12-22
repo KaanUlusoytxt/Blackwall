@@ -37,18 +37,9 @@ def api_scope_get():
 
 @router.post("/api/scope")
 def api_scope_set(cfg: ScopeConfig):
-    data = dict(config.load())
-    if cfg.scope_enabled is not None:
-        data["scope_enabled"] = cfg.scope_enabled
-    if cfg.allowed_hosts is not None:
-        data["allowed_hosts"] = cfg.allowed_hosts
-    if cfg.excluded_hosts is not None:
-        data["excluded_hosts"] = cfg.excluded_hosts
-    if cfg.rate_limit is not None:
-        data["rate_limit"] = dict(data["rate_limit"], **cfg.rate_limit)
-    if cfg.global_headers is not None:
-        data["global_headers"] = cfg.global_headers
-    return config.save(data)
+    new = {k: v for k in ("scope_enabled", "allowed_hosts", "excluded_hosts", "global_headers")
+           if (v := getattr(cfg, k)) is not None}
+    return config.update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
 
 
 class ScopeImport(BaseModel):
@@ -68,7 +59,7 @@ def api_scope_import(body: ScopeImport):
     if body.apply:
         if not parsed["allowed"] and not parsed["excluded"]:
             raise HTTPException(400, "İçe alınacak web varlığı yok")
-        parsed["config"] = config.save(h1scope.merge(config.load(), parsed, body.replace))
+        parsed["config"] = config.update(lambda d: h1scope.merge(d, parsed, body.replace))
     return parsed
 
 
@@ -90,9 +81,7 @@ def api_mr_set(body: RuleList):
         rules = matchreplace.normalize_rules(body.rules, strict=True)
     except ValueError as exc:
         raise HTTPException(400, f"Geçersiz kural: {exc}")
-    data = dict(config.load())
-    data["match_replace"] = rules
-    return {"rules": config.save(data)["match_replace"]}
+    return {"rules": config.update(lambda d: dict(d, match_replace=rules))["match_replace"]}
 
 
 class SessionSettings(BaseModel):
@@ -107,18 +96,12 @@ def api_session_get():
 
 @router.post("/api/session")
 def api_session_set(body: SessionSettings):
-    cur = dict(config.load()["session"])
-    if body.cookie_jar is not None:
-        cur["cookie_jar"] = body.cookie_jar
-    if body.rules is not None:
-        cur["rules"] = body.rules
+    new = {k: v for k in ("cookie_jar", "rules") if (v := getattr(body, k)) is not None}
     try:
-        cur = session.normalize_settings(cur, strict=True)
+        return config.update(lambda d: dict(d, session=session.normalize_settings({**d["session"], **new},
+                                                                                  strict=True)))["session"]
     except ValueError as exc:
         raise HTTPException(400, f"Geçersiz kural: {exc}")
-    data = dict(config.load())
-    data["session"] = cur
-    return config.save(data)["session"]
 
 
 @router.get("/api/cookies")
@@ -269,9 +252,7 @@ def api_network_set(body: dict):
         clean = netcfg.normalize_settings(body, strict=True)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    data = dict(config.load())
-    data["network"] = clean
-    saved = config.save(data)["network"]
+    saved = config.update(lambda d: dict(d, network=clean))["network"]
     netcfg.apply_env(saved)
     return saved
 
@@ -303,14 +284,13 @@ class PluginToggle(BaseModel):
 def api_plugins_enable(body: PluginToggle):
     if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", body.file) or not (plugins.PLUGIN_DIR / f"{body.file}.py").exists():
         raise HTTPException(404, "Eklenti bulunamadı")
-    data = dict(config.load())
-    en = set(data["plugins"]["enabled"])
-    (en.add if body.enabled else en.discard)(body.file)
-    data["plugins"] = {"enabled": sorted(en)}
-    config.save(data)
+    def toggle(d: dict) -> dict:
+        others = set(d["plugins"]["enabled"]) - {body.file}
+        return dict(d, plugins={"enabled": sorted(others | {body.file} if body.enabled else others)})
+    enabled = config.update(toggle)["plugins"]["enabled"]
     plugins._state["checked"] = 0.0     # reload now
     plugins.current()
-    return {"enabled": sorted(en), "error": plugins._state["errors"].get(body.file)}
+    return {"enabled": enabled, "error": plugins._state["errors"].get(body.file)}
 
 
 @router.post("/api/plugins/install-examples")

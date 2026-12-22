@@ -393,14 +393,9 @@ def api_dom_settings_get():
 
 @router.post("/api/dom/settings")
 def api_dom_settings(body: DomSettings):
-    data = dict(config.load())
-    cur = dict(data["dom_monitor"])
-    for k in ("enabled", "hosts", "canary", "strip_csp", "postmessage"):
-        v = getattr(body, k)
-        if v is not None:
-            cur[k] = v
-    data["dom_monitor"] = cur
-    return config.save(data)["dom_monitor"]
+    new = {k: v for k in ("enabled", "hosts", "canary", "strip_csp", "postmessage")
+           if (v := getattr(body, k)) is not None}
+    return config.update(lambda d: dict(d, dom_monitor={**d["dom_monitor"], **new}))["dom_monitor"]
 
 
 @router.get("/api/dom/events")

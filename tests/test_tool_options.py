@@ -204,6 +204,7 @@ def test_legacy_default_path_pileup_is_collapsed_by_migration():
         expires REAL, updated_at REAL NOT NULL, UNIQUE (domain, path, name));
         INSERT INTO cookie_jar (domain,path,name,value,updated_at) VALUES ('h','/a','t','old1',1),('h','/b','t','old2',1),('h','/','s','keep',1);""")
     conn.execute("ALTER TABLE cookie_jar ADD COLUMN path_default INTEGER NOT NULL DEFAULT 0")
+    conn.execute("ALTER TABLE cookie_jar ADD COLUMN secure INTEGER NOT NULL DEFAULT 0")      # init_db adds this one too
     from blackwall import db as _db
     # same statement init_db runs when it adds the column
     import inspect

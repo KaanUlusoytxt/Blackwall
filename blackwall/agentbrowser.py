@@ -34,6 +34,7 @@ from typing import Any, Optional
 import httpx
 
 from blackwall import browser, cdp, launch, paths
+from blackwall.tools import HTTP_WS
 
 DEFAULT_VIEWPORT = (1400, 900)
 NAV_TIMEOUT = 30.0
@@ -280,15 +281,15 @@ def handoff_cookies(cookie_headers: list[str]) -> tuple[list[tuple[str, str]], l
     seen: set[str] = set()
     for header in cookie_headers:
         for part in header.split(";"):
-            name, eq, value = part.strip().partition("=")
-            name = name.strip()
+            name, eq, value = part.strip(HTTP_WS).partition("=")
+            name = name.strip(HTTP_WS)
             if not eq or not name or name in seen:
                 continue
             seen.add(name)
             if is_bot_check_cookie(name):
                 skipped.append(name)
             else:
-                keep.append((name, value.strip()))
+                keep.append((name, value.strip(HTTP_WS)))
     return keep, sorted(skipped)
 
 

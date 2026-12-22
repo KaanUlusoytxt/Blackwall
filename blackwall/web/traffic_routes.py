@@ -178,14 +178,9 @@ def api_intercept_state():
 
 @router.post("/api/intercept/settings")
 def api_intercept_settings(body: InterceptSettings):
-    data = dict(config.load())
-    cur = dict(data["intercept"])
-    for key in ("requests", "responses", "hosts", "methods", "skip_ext"):
-        val = getattr(body, key)
-        if val is not None:
-            cur[key] = val
-    data["intercept"] = cur
-    saved = config.save(data)["intercept"]
+    new = {k: v for k in ("requests", "responses", "hosts", "methods", "skip_ext")
+           if (v := getattr(body, k)) is not None}
+    saved = config.update(lambda d: dict(d, intercept={**d["intercept"], **new}))["intercept"]
     # Turning a phase off releases what is held in it (Burp behaviour).
     conn = db.connect()
     try:

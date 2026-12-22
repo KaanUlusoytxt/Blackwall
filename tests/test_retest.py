@@ -651,7 +651,7 @@ def test_project_save_and_open_carry_the_retest_history(api):
     name = f"rt-{uuid.uuid4().hex[:8]}"
     assert api.post("/api/project/new", json={"keep_config": True}).status_code == 200
     fid = proof.insert("tok", "run", FINDING, "proven", {"passed": True, "reason": "ok", "replay_flow_ids": [9]})
-    proof.add_retest(fid, {"at": 5.0, "verdict": "fixed", "reason": "gone", "by": "human"})
+    proof.add_retest(proof.get(fid), {"at": 5.0, "verdict": "fixed", "reason": "gone", "by": "human"})
     try:
         assert api.post("/api/project/save", json={"name": name}).status_code == 200
         assert api.post("/api/project/new", json={"keep_config": True}).status_code == 200
@@ -677,7 +677,7 @@ def test_a_project_saved_before_retests_opens_with_an_empty_history(api):
         assert api.post("/api/project/open", json={"name": name}).status_code == 200
         got = proof.get(fid)
         assert got["status"] == "proven" and got["retests"] == []
-        proof.add_retest(fid, {"at": 1.0, "verdict": "inconclusive", "reason": "x", "by": "human"})
+        proof.add_retest(proof.get(fid), {"at": 1.0, "verdict": "inconclusive", "reason": "x", "by": "human"})
         assert len(proof.get(fid)["retests"]) == 1
     finally:
         api.delete(f"/api/project/{name}")
@@ -687,7 +687,7 @@ def test_a_project_saved_before_retests_opens_with_an_empty_history(api):
 def test_history_keeps_the_newest_entries():
     fid = proof.insert("tok", "run", FINDING, "proven", {"passed": True, "reason": "ok", "replay_flow_ids": []})
     for i in range(proof.MAX_RETEST_HISTORY + 5):
-        proof.add_retest(fid, {"at": float(i), "verdict": "fixed", "reason": "", "by": "human"})
+        proof.add_retest(proof.get(fid), {"at": float(i), "verdict": "fixed", "reason": "", "by": "human"})
     hist = proof.get(fid)["retests"]
     assert len(hist) == proof.MAX_RETEST_HISTORY and hist[-1]["at"] == proof.MAX_RETEST_HISTORY + 4
 

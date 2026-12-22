@@ -570,7 +570,7 @@
             </select>
           </label>
           <label class="inline"><span data-i18n="raw.timeout">timeout(s)</span> <input id="raw-timeout" type="number" value="10" min="1" step="0.5" /></label>
-          <label class="inline"><span data-i18n="raw.idle">read-idle(s)</span> <input id="raw-idle" type="number" value="1" min="0.1" step="0.1" /></label>
+          <label class="inline" data-i18n-title="raw.idleTip" title="Yalnız ilk byte geldikten sonra sayılır; hiç yanıt gelmezse timeout süresince beklenir"><span data-i18n="raw.idle">read-idle(s)</span> <input id="raw-idle" type="number" value="1" min="0.1" step="0.1" /></label>
           <label class="inline"><span data-i18n="raw.delay">2. istekten önce gecikme(ms)</span> <input id="raw-delay" type="number" value="0" min="0" /></label>
         </div>
         <div class="rep-row" id="raw-h1-opts">
@@ -639,7 +639,7 @@
           <label class="inline"><span data-i18n="race.count">N (bağlantı)</span> <input id="race-count" type="number" value="20" min="1" max="255" /></label>
           <label class="inline"><span data-i18n="race.prefix">prefix gecikme(ms)</span> <input id="race-prefix" type="number" value="100" min="0" /></label>
           <label class="inline"><span data-i18n="race.timeout">timeout(s)</span> <input id="race-timeout" type="number" value="10" min="1" step="0.5" /></label>
-          <label class="inline"><span data-i18n="race.idle">read-idle(s)</span> <input id="race-idle" type="number" value="1" min="0.1" step="0.1" /></label>
+          <label class="inline" data-i18n-title="race.idleTip" title="Yalnız ilk byte geldikten sonra sayılır; hiç yanıt gelmezse timeout süresince beklenir"><span data-i18n="race.idle">read-idle(s)</span> <input id="race-idle" type="number" value="1" min="0.1" step="0.1" /></label>
         </div>
         <span class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek canonical HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; header/body birebir korunur.</span>
         <label class="lbl" data-i18n="race.rawReq">Ham istek</label>
@@ -1210,7 +1210,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 
         <details class="ss-sec" open>
           <summary data-i18n="ss.macros">Makrolar</summary>
-          <p class="hint" data-i18n-html="ss.macroHint">Sıralı istekler (örn. giriş). Her adım yanıtından regex ile değer çıkarır (grup 1); sonraki adımlarda <code>{{ad}}</code> olarak kullanılır. Cookie'ler adımlar arasında taşınır.</p>
+          <p class="hint" data-i18n-html="ss.macroHint">Sıralı istekler (örn. giriş). Her adım yanıtından regex ile değer çıkarır (grup 1); sonraki adımlarda <code>{{ad}}</code> olarak kullanılır. Cookie'ler domain, path ve Secure izin verdiği yerde sonraki adımlara taşınır.</p>
           <div class="rep-row">
             <select id="macro-select"></select>
             <button id="macro-new" class="mini" data-i18n="ss.newMacro">+ yeni makro</button>

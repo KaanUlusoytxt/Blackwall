@@ -88,6 +88,11 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["not_tested"] = job["not_tested"]
         out["truncated_note"] = (f"{job['not_tested']} of {job.get('selected')} selected requests were NOT tested "
                                  "(max_requests); raise max_requests or narrow path_prefix / flow_ids")
+    if job.get("merged_duplicates"):
+        out["merged_duplicates"] = job["merged_duplicates"]
+        out["merged_duplicates_note"] = (f"{job['merged_duplicates']} named flow(s) were NOT tested on their own: another "
+                                         "named flow has the same endpoint and parameter names. Test one alone to "
+                                         "compare its values")
     if job.get("other_host_not_tested"):    # a count only: the other host's name is not told
         out["other_host_not_tested"] = job["other_host_not_tested"]
         out["other_host_note"] = (f"{job['other_host_not_tested']} request(s) stored under this host were NOT tested: "
@@ -98,7 +103,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
                                       "not replayed in this host-wide run; pass flow_ids or replay_writes=True to "
                                       "replay them")
     if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
-        out["stale_note"] = (f"{stale} original(s) answered 401/403: the privileged session they carry is stale, so "
+        out["stale_note"] = (f"{stale} original(s) answered 401/403 or a redirect to a login page: the privileged session they carry is stale, so "
                              "their replays are unknown. Pass priv_from_flow_id=<a fresh flow of the privileged user "
                              "on the same host> to re-send GET/HEAD/OPTIONS originals with that session (originals "
                              "taken from History need a fresh capture)")
@@ -179,8 +184,12 @@ def run_authz(
     state and skew the comparison); without a recorded response the flow is "skipped". Row
     orig.source says "resent" or "history". Every request the tool sends is written to History
     with source "authz".
+    An original that failed (any 4xx / 5xx) is not compared, and a replay answered 400, 429 or 5xx is
+    "unknown": neither says anything about access. A method-override header (X-HTTP-Method-Override:
+    DELETE) makes a request state-changing. The own-record rule needs the same body and a request
+    without an object id.
     A stale original proves nothing: when the privileged original (re-sent or from History)
-    answers 401/403, no replay is sent for it and every replay of the row is "unknown" ("original
+    answers 401/403 or redirects to a login page, no replay is sent for it and every replay of the row is "unknown" ("original
     is not authorized (401): its session is stale, nothing to compare"), with no issue; the row's
     orig.stale is true, summary.stale_originals counts them and stale_note says what to do.
     priv_from_flow_id=<a fresh flow of the privileged user> fixes it: the re-sent original (and the
@@ -239,7 +248,8 @@ def run_authz(
             says so: truncated=true, selected, not_tested and truncated_note. With host, a very long History
             (over 20000 rows of that host) is not read to its end: truncated=true and rows_not_examined.
             Requests stored under host whose URL names another host are left out and counted in
-            other_host_not_tested; name them in flow_ids to test them.
+            other_host_not_tested; name them in flow_ids to test them. Named flows with the same endpoint
+            and parameter names are tested once: merged_duplicates counts the others.
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
         enforced_snippets: also show the body snippet of "enforced" replays (default False: status, len,
             verdict and reason only; bypassed / unknown / error replays always carry their snippet).
