@@ -10,6 +10,8 @@ import re
 import string
 from urllib.parse import parse_qs, quote, urlsplit
 
+import pytest
+
 from blackwall import active, authz, proof
 
 
@@ -186,6 +188,95 @@ def test_no_sqli_on_a_page_with_random_unmasked_noise():
     page = lambda p: (200, "text/html", "<html><p>tip: " + random.choice(words) + "</p>" + LOREM + "</html>")  # noqa: E731
     for _ in range(5):
         assert _sqli(page) == []
+
+
+TIPS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+
+
+@pytest.fixture
+def seeded():
+    state = random.getstate()
+    random.seed(20261222)
+    yield
+    random.setstate(state)
+
+
+def _hits(check, page, n, url="http://t.example/p?q=x"):
+    """How many of ``n`` scans of ``page(value) -> html`` report something."""
+    hits = 0
+    for _ in range(n):
+        c, ip, got = _ctx(lambda p: (200, "text/html", page(p.get("q", ""))), url)
+        asyncio.run(check(c, ip))
+        hits += bool(got)
+    return hits
+
+
+SHORT = "<div>" + "lorem ipsum dolor sit amet " * 12 + "</div>"
+
+
+@pytest.mark.parametrize("words", [2, 6])
+@pytest.mark.parametrize("value", ["x", "7"])
+def test_a_page_that_changes_by_chance_is_no_boolean_injection(seeded, words, value):
+    """Two equal baselines made such a page look stable: with one of k words picked at random, all the answers of a
+    boolean check then fell into place in (k - 1) / k**5 of the scans (1 in 32 for two words, 1 in 1555 for six)."""
+    page = lambda q: "<html><p>tip: " + random.choice(TIPS[:words]) + "</p>" + SHORT + "</html>"  # noqa: E731
+    n = 300 if words == 2 else 3000
+    assert _hits(active.check_sqli, page, n, f"http://t.example/p?q={value}") == 0
+
+
+def test_a_page_that_changes_by_chance_is_no_boolean_nosqli(seeded):
+    page = lambda q: "<html><p>tip: " + random.choice(TIPS[:2]) + "</p>" + SHORT + "</html>"  # noqa: E731
+    assert _hits(active.check_nosqli, page, 300) == 0
+
+
+def test_a_page_that_takes_turns_is_no_boolean_injection():
+    """Two servers behind a balancer: true and false conditions were sent in turns too."""
+    turn = iter(range(10**6))
+    def page(q):
+        n = next(turn)
+        return f"<html><p>{'alpha' if n < 2 or n % 2 else 'bravo'}</p>" + SHORT + "</html>"
+    assert _hits(active.check_sqli, page, 1) == 0
+
+
+def _true(q):
+    m = re.fullmatch(r"x(?:' (?:AND|&&) '(\w+)'==?'(\w+))?", q)
+    return bool(m) and m.group(1) == m.group(2)
+
+
+ROWS = "<ul>" + "".join(f"<li>product {i} on sale</li>" for i in range(40)) + "</ul>"
+
+
+@pytest.mark.parametrize("check", [active.check_sqli, active.check_nosqli])
+def test_a_real_boolean_injection_on_a_changing_page_is_kept(seeded, monkeypatch, check):
+    """Every hit of the first round on a vulnerable page survives the repeats, however the page changes."""
+    first = []
+    repeats = active._bool_repeats
+
+    async def spy(*a):
+        got = await repeats(*a)
+        first.append(got)
+        return got
+    monkeypatch.setattr(active, "_bool_repeats", spy)
+    tip = lambda k: random.choice(TIPS[:k])  # noqa: E731
+    pages = [
+        lambda q: f"<html><p>tip: {tip(2)}</p>" + (ROWS if _true(q) else "") + SHORT + "</html>",
+        lambda q: f"<html><p>tip: {tip(6)}</p>" + (ROWS if _true(q) else "") + SHORT + "</html>",
+        lambda q: f"<html><p>tip: {tip(2)}</p>" + ("<b>Welcome back</b>" if _true(q) else "") + SHORT + "</html>",
+        lambda q: f"<html><p>{'Welcome' if _true(q) else 'Denied'} {tip(2)}</p>" + SHORT + "</html>",
+        lambda q: f"<html><p>tip: {tip(2)}</p>" + "<i>row</i>" * (3 if _true(q) else 2) + SHORT + "</html>",
+    ]
+    for page in pages:
+        first.clear()
+        _hits(check, page, 60)
+        assert first and set(first) == {"firm"}, (pages.index(page), first)
+
+
+def test_a_boolean_hit_that_cannot_be_repeated_is_a_candidate():
+    """The rate limit starts right after the first round: the hit is kept, but says it was not repeated."""
+    n = iter(range(10**6))
+    vuln = _sqli_page()
+    h = _sqli(lambda p: vuln(p) if next(n) < 9 else (429, "text/html", "slow down"))
+    assert h and h[0][1] == "tentative" and "too few answers" in h[0][3]
 
 
 def test_no_sqli_on_an_escaped_echo_page():
