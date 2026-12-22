@@ -1001,7 +1001,20 @@ class AgentSession:
                 params.update(captureBeyondViewport=True, clip={
                     "x": 0, "y": 0, "width": min(cs.get("width", self.viewport[0]), MAX_SIDE),
                     "height": min(cs.get("height", self.viewport[1]), MAX_FULL_HEIGHT), "scale": 1})
-            data = self.b.call("Page.captureScreenshot", params, sid)["data"]
+            state = self.b.call("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, sid)
+            hidden = self._result(state) == "hidden"
+            if hidden:
+                # The user has another tab in front (it stays there). Chromium then does not answer every second
+                # capture; setting the viewport anew makes it draw the tab.
+                self.b.call("Emulation.clearDeviceMetricsOverride", {}, sid)
+                self._apply_viewport()
+            try:
+                data = self.b.call("Page.captureScreenshot", params, sid)["data"]
+            except cdp.CDPError as exc:
+                if not hidden or "timeout" not in str(exc):
+                    raise
+                raise AgentBrowserError(f"{exc}: this tab is behind another tab or its window is hidden; ask the user "
+                                        "to bring it to the front, or read it with browser_text.") from exc
             return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data))}
 
     def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT, frame: Optional[str] = None) -> dict:

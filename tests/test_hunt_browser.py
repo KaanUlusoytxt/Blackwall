@@ -213,3 +213,27 @@ def test_key_types_punctuation_and_non_ascii_characters(session):
         assert session.evaluate("window.k")[:len(want)] == want
     with pytest.raises(agentbrowser.AgentBrowserError, match="Unknown key"):
         session.key("\ud83d")
+
+
+# -- another tab in front ------------------------------------------------------------------------
+def test_screenshot_of_a_tab_behind_another_one(pages, tmp_path, monkeypatch):
+    monkeypatch.undo()        # the fixture's headless wrapper: only a windowed browser hides a background tab
+    windowed = cdp.Browser
+    monkeypatch.setattr(agentbrowser.cdp, "Browser", lambda *a, **k: windowed(*a, **{
+        **k, "timeout": 6.0, "extra_args": [*(k.get("extra_args") or []), "--ozone-platform=headless"]}))
+    s = agentbrowser.AgentSession("W", pages.proxy, profile=tmp_path / "prof")
+    try:
+        _nav(s, "/plain")
+        other = s.b.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        s.b.call("Target.activateTarget", {"targetId": other})
+        deadline = time.monotonic() + 5
+        while s.evaluate("document.visibilityState") != "hidden" and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(1)                   # Chromium drops the tab's surface a moment after it is hidden
+        for i in range(4):
+            s.evaluate(f"document.body.style.background='rgb({i * 40},0,0)'")
+            assert s.screenshot()["bytes"] > 1000
+        assert s.screenshot(full_page=True)["bytes"] > 1000
+        assert s.evaluate("document.visibilityState") == "hidden"        # the user's tab stayed in front
+    finally:
+        s.close()
