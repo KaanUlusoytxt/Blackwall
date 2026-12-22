@@ -267,8 +267,7 @@ async def _run_scan(job: dict, bases: list) -> None:
             passive.record(conn, issue, {"host": sp.hostname, "url": cur["url"], "id": fid}, origin="active")
         finally:
             conn.close()
-        job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0],
-                             "url": cur["url"], "point": ip.label})
+        job["found"].append({"type": itype, "url": cur["url"], "point": ip.label})
 
     def oast_new(note: str) -> Optional[str]:
         client_ = OAST_STATE["client"]
@@ -321,8 +320,7 @@ async def _run_scan(job: dict, bases: list) -> None:
                         origin="active")
                 finally:
                     conn.close()
-                job["found"].append({"type": itype, "name": passive.CATALOG[itype]["name"][0],
-                                     "url": o["url"], "point": point})
+                job["found"].append({"type": itype, "url": o["url"], "point": point})
     except Exception as exc:  # noqa: BLE001
         job["state"] = "error"
         job["log"].append(f"{type(exc).__name__}: {exc}")
@@ -390,22 +388,24 @@ async def api_scan_start(body: ScanIn):
             "oast": OAST_STATE["client"] is not None and OAST_STATE["polling"]}
 
 
-def _scan_summary(job: dict) -> dict:
-    return {k: v for k, v in job.items() if k != "oast"} | {"oast_payloads": len(job["oast"]),
-                                                          "log": job["log"][-30:]}
+def _scan_summary(job: dict, request: Request) -> dict:
+    lang = 1 if request.cookies.get("lang") == "en" else 0
+    return {k: v for k, v in job.items() if k != "oast"} | {
+        "oast_payloads": len(job["oast"]), "log": job["log"][-30:],
+        "found": [{"type": f["type"], "name": passive.CATALOG[f["type"]]["name"][lang], **f} for f in job["found"]]}
 
 
 @router.get("/api/scan")
-def api_scan_list():
-    return {"jobs": [_scan_summary(j) for j in sorted(SCAN_JOBS.values(), key=lambda j: -j["created"])]}
+def api_scan_list(request: Request):
+    return {"jobs": [_scan_summary(j, request) for j in sorted(SCAN_JOBS.values(), key=lambda j: -j["created"])]}
 
 
 @router.get("/api/scan/{job_id}")
-def api_scan_get(job_id: str):
+def api_scan_get(job_id: str, request: Request):
     job = SCAN_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
-    return _scan_summary(job)
+    return _scan_summary(job, request)
 
 
 @router.post("/api/scan/{job_id}/cancel")

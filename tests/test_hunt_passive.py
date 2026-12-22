@@ -31,9 +31,15 @@ def test_stack_trace_pattern_is_linear():
     t = time.perf_counter()
     assert not passive.STACK.search("System." * 71_000)
     assert not passive.STACK.search("System.A " * 55_000)
+    assert not passive.STACK.search("\\nSystem." * 55_000)
+    assert not passive.STACK.search("\\tSystem.a" * 55_000)
     assert time.perf_counter() - t < 1.0
     for text in ("System.NullReferenceException: x", "[System.Data.SqlClient.SqlException]", "x: System.IO.IOException"):
         assert passive.STACK.search(text), text
+    for br in ("\n", "\r\n", "\t"):                   # an escaped line break of a JSON string
+        body = json.dumps({"error": f"An error occurred.{br}System.InvalidOperationException: Sequence"})
+        assert _found(_flow(body), "stack-trace"), body
+    assert not passive.STACK.search("MySystem.FooException")
 
 
 def test_frame_ancestors_in_a_second_csp_header():
@@ -61,6 +67,14 @@ def test_every_secret_of_a_response_is_reported():
     assert keys == {f"secret-in-response|t.test|/p|{google[:20]}", f"secret-in-response|t.test|/p|{stripe[:20]}"}
     many = " ".join("AIza" + f"{n:035d}"[::-1] for n in range(50))
     assert len(_found(_flow(many), "secret-in-response")) == passive.MAX_SECRETS
+
+
+def test_two_slack_tokens_of_one_workspace_are_two_secrets():
+    one, two = ("xoxb-" + f"700011112222-71{n * 11}-" + c * 24 for n, c in (("0", "a"), ("5", "b")))
+    assert one[:20] == two[:20]
+    a, b = _found(_flow(f"{one} {two} {one} {two}"), "secret-in-response")
+    assert a["key"] == f"secret-in-response|t.test|/p|{one[:20]}" and one[:40] in a["evidence"]
+    assert b["key"].startswith(a["key"] + "|") and two not in b["key"] and two[:40] in b["evidence"]
 
 
 def test_an_unsigned_jwt_after_a_signed_one_is_seen():
@@ -116,6 +130,15 @@ def test_cut_inside_a_character_keeps_utf8(conn, pad):
     row = conn.execute("SELECT * FROM flows WHERE id=?", (_add(conn, body=body),)).fetchone()
     text = passive.flow_for_check(row)["resp_text"]
     assert text[pad:].startswith("ısıtma ığ") and set(text[pad + 7:]) == {"ı", "ğ"}
+    # a plugin reads the bytes itself
+    raw = passive.flow_for_check(row)["resp_bytes"]
+    assert plugins.Response(200, "", [], raw).text == text and len(raw) >= 999_997
+
+
+def test_cut_of_a_body_that_is_no_utf8_keeps_every_byte(conn):
+    body = b"\xe9" + b"a" * 999_998 + b"\xc4" * 5
+    row = conn.execute("SELECT * FROM flows WHERE id=?", (_add(conn, body=body),)).fetchone()
+    assert passive.flow_for_check(row)["resp_bytes"] == body[:1_000_000]
 
 
 def test_short_or_broken_utf8_still_falls_back_to_latin1(conn):
@@ -270,6 +293,18 @@ def test_changes_of_a_plugin_that_raises_are_undone(plugin):
     assert plugins.run_response("proxy", plugins.Request("GET", "https://t.test/"), resp) is True
     assert (resp.status, resp.headers, resp.body) == (200, [["Server", "s"], ["X-A", "1"]], b"orig")
     assert sum("boom" in m for _, m in log) == 2
+
+
+def test_a_plugin_may_assign_an_iterator_to_headers(plugin):
+    plugin(a_it="class A(Plugin):\n"
+                " def on_request(self, req, ctx): req.headers = filter(lambda h: h[0] != 'X-Debug', req.headers)\n"
+                " def on_response(self, req, resp, ctx): resp.headers = (h for h in resp.headers if h[0] != 'Server')\n",
+           b_next="class B(Plugin):\n def on_request(self, req, ctx): req.headers[0][1] += ':1'\n")
+    out = plugins.run_request("repeater", "GET", "https://t.test/", [("Host", "t.test"), ("X-Debug", "1"), ("Cookie", "k")], None)
+    assert out[2] == [("Host", "t.test:1"), ("Cookie", "k")] and out[4] is True
+    resp = plugins.Response(200, "OK", [["Server", "s"], ["Set-Cookie", "a=b"]], b"")
+    assert plugins.run_response("proxy", plugins.Request("GET", "https://t.test/"), resp) is True
+    assert resp.headers == [["Set-Cookie", "a=b"]]
 
 
 def test_only_a_raising_plugin_means_unchanged(plugin):
