@@ -395,6 +395,12 @@ def with_params(url: str, pairs: list[tuple[str, str]], keep: bool = True) -> st
     return urlunsplit((sp.scheme, sp.netloc, sp.path, q, ""))
 
 
+def _text(v, limit: int) -> str:
+    """A field of a page's report as text. The page can call the binding itself with any JSON: other types, any
+    length, and lone surrogates, which neither SQLite nor a JSON answer can hold."""
+    return ("" if v is None else str(v))[:limit].encode("utf-8", "replace").decode("utf-8")
+
+
 # -- one observation ---------------------------------------------------------------------
 class Obs:
     def __init__(self) -> None:
@@ -428,14 +434,19 @@ class DomScanner:
             if m == "Runtime.bindingCalled" and p.get("name") == BINDING:
                 try:
                     d = json.loads(p.get("payload") or "{}")
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
-                if d.get("t") == "sink" and str(d.get("url", "")).startswith(("http:", "https:")):
-                    obs.sinks.append(d)          # (not the browser's own error page)
+                if not isinstance(d, dict):
+                    continue
+                if d.get("t") == "sink" and _text(d.get("url"), 10).startswith(("http:", "https:")):
+                    obs.sinks.append({"sink": _text(d.get("sink"), 100), "value": _text(d.get("value"), 800),
+                                      "stack": _text(d.get("stack"), 2000)})   # (not the browser's own error page)
                 elif d.get("t") == "fire":
-                    obs.fires.add(d.get("id", ""))
-                elif d.get("t") == "listener" and d.get("src") and d["src"] not in obs.listeners:
-                    obs.listeners.append(d["src"])
+                    obs.fires.add(_text(d.get("id"), 100))
+                elif d.get("t") == "listener":
+                    src = _text(d.get("src"), 8000)
+                    if src and src not in obs.listeners:
+                        obs.listeners.append(src)
             elif m == "Network.responseReceived":
                 if p.get("type") == "Document" and obs.status is None:
                     obs.status = (p.get("response") or {}).get("status")
@@ -545,7 +556,7 @@ class DomScanner:
                     if len(query) >= 3 and tok == query[0]:
                         info["source"] = "location (whole URL)"
                     flows.append({**info, "sink": s["sink"], "value": s["value"],
-                                  "stack": s.get("stack", ""), "kind": "sink", "click": click})
+                                  "stack": s["stack"], "kind": "sink", "click": click})
             for n in obs.navs:
                 for tok in {canary_host(n)}:
                     if tok in tokens:
@@ -756,9 +767,24 @@ class DomScanner:
             self.report("dom-flow", url, source, sink, trace, "tentative")
 
 
+def _store(found: list[dict]) -> None:
+    from blackwall import db
+    conn = db.connect()
+    try:
+        passive.init(conn)
+        for f in found:
+            sp = urlsplit(f["url"])
+            passive.record(conn, {"type": f["type"], "key": f["key"], "path": sp.path or "/",
+                                  "confidence": f["confidence"],
+                                  "evidence": (f"payload: {f['payload']}\n" if f["payload"] else "") + f["evidence"],
+                                  "detail": f"source: {f['source']}; sink: {f['sink']}"},
+                           {"host": sp.hostname, "url": f["url"], "id": None}, origin="dom")
+    finally:
+        conn.close()
+
+
 def run(job: dict, proxy: Optional[str]) -> None:
     """Scan ``job["urls"]`` (blocking; run it in a worker thread)."""
-    from blackwall import db
     timeout = float(job.get("timeout") or 15)
     try:
         with cdp.Browser(proxy, timeout=timeout + 10) as b:
@@ -768,26 +794,19 @@ def run(job: dict, proxy: Optional[str]) -> None:
                 b.call("Network.setExtraHTTPHeaders", {"headers": {"X-Blackwall-Source": "dom-scan"}}, s)
             b.call("Page.addScriptToEvaluateOnNewDocument", {"source": HOOK_JS}, s)
             sc = DomScanner(b, s, job, timeout)
-            for url in job["urls"]:
-                if job["state"] != "running":
-                    break
-                try:
-                    sc.scan(url)
-                except cdp.CDPError as exc:
-                    job["log"].append(f"{url}: {exc}")
-                job["done"] += 1
-            conn = db.connect()
             try:
-                passive.init(conn)
-                for f in sc.found:
-                    sp = urlsplit(f["url"])
-                    passive.record(conn, {"type": f["type"], "key": f["key"], "path": sp.path or "/",
-                                          "confidence": f["confidence"],
-                                          "evidence": (f"payload: {f['payload']}\n" if f["payload"] else "") + f["evidence"],
-                                          "detail": f"source: {f['source']}; sink: {f['sink']}"},
-                                   {"host": sp.hostname, "url": f["url"], "id": None}, origin="dom")
+                for url in job["urls"]:
+                    if job["state"] != "running":
+                        break
+                    try:
+                        sc.scan(url)
+                    except cdp.CDPError as exc:
+                        job["log"].append(f"{url}: {exc}")
+                    except Exception as exc:  # noqa: BLE001 - one odd (or hostile) page must not end the scan
+                        job["log"].append(f"{url}: scan of this page stopped early: {type(exc).__name__}: {exc}")
+                    job["done"] += 1
             finally:
-                conn.close()
+                _store(sc.found)
     except cdp.CDPError as exc:
         job["state"], job["error"] = "error", str(exc)
     finally:
