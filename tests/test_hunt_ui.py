@@ -438,3 +438,146 @@ def test_agent_actions_leave_unsaved_policy_fields_alone():
         f.value = 777; calls.length = 0; await act(); await sleep(); res.push([f.value, calls.some((c) => c.url === "/api/agent/runs")]); }
       done(res);""")
     assert out == [[777, True]] * 3
+
+
+# -- last round: late answers in the other panes, byte-exact bodies, Session rows, jobs of the old project
+
+@pytest.mark.parametrize("body,ctype", [
+    (b"\x01\x02\xffheader: one\r\nheader: two\r\n\x00\xfe", "application/octet-stream"),
+    (b"%PDF-1.4\r\n%\xe2\xe3\r\n1 0 obj\r\n\r\nendobj\r\n", "application/pdf"),
+    (b"\xffline one of it\nline two of it\r\nline three\n", None),
+    (b"\xff" + b"a readable run\r\n\n", "text/plain"),
+    (b'--b\r\nContent-Disposition: form-data; name="f"\r\n\r\n\xff\x00\r\n--b--', "multipart/form-data; boundary=b"),
+])
+def test_a_binary_body_with_line_breaks_is_sent_byte_for_byte(body, ctype):
+    from blackwall import httpsend, tools
+    from blackwall.web import raw_routes, repeater_routes
+    headers = [["Host", "a.test"]] + ([["Content-Type", ctype]] if ctype else [])
+    f = {"method": "POST", "req_headers": headers, "req_body": {"size": len(body), "text": None, "base64": base64.b64encode(body).decode()}}
+    out = _page("""current = flow(1, undefined, %s); $("#intr-load").click(); $("#race-load").click();
+      done([repInitFromFlow(current).raw, $("#intr-req").value, $("#race-req").value]);""" % json.dumps(f))
+    rep, intr, race = (x.replace("\r\n", "\n") for x in out)      # what a textarea does to its text
+    assert repeater_routes._repeater_from_raw(rep, "http://a.test")[3] == body
+    _, _, h, b = tools.parse_request(intr)
+    assert httpsend.expand_bytes(httpsend.fix_multipart_crlf(h, b)) == body
+    assert raw_routes._race_plan(raw_routes.RaceRequest(host="a.test", request=race))[1][0][3] == body
+
+
+def test_a_binary_body_with_crlf_is_exact_in_a_verbatim_send_too():
+    from blackwall import rawrequest
+    body = b"\xffheader: one\r\nheader: two\r\n"
+    f = {"method": "POST", "req_body": {"size": len(body), "text": None, "base64": base64.b64encode(body).decode()}}
+    text = _page("done(repInitFromFlow(flow(1, undefined, %s)).raw);" % json.dumps(f)).replace("\r\n", "\n")
+    assert rawrequest.build_wire(text).partition(b"\r\n\r\n")[2] == body
+
+
+def test_jwt_tools_show_the_reason_of_a_validation_error(api):
+    out = _page("""engine = () => [422, { detail: [{ loc: ["body", "header"], msg: "Input should be a valid dictionary" }] }];
+      $("#jwt-payload").value = '{"a":1}'; $("#jwt-header").value = "[1]"; await jwtSign("HS256"); const res = [$("#jwt-out").textContent];
+      $("#jwt-token").value = "x"; await jwtDecode(); res.push($("#jwt-out").textContent);
+      $("#jwt-jwk-in").value = "x"; await jwkToPem(); res.push($("#jwt-pem").value);
+      $("#jwt-mr-1").value = $("#jwt-mr-2").value = "x"; await recoverModulus(); res.push($("#jwt-mr-state").textContent);
+      engine = () => [400, { detail: "plain" }]; await jwtSign("HS256"); done([...res, $("#jwt-out").textContent]);""")
+    assert all(x.endswith("Input should be a valid dictionary") for x in out[:4]) and out[4].endswith("plain")
+    r = api.post("/api/jwt/sign", json={"payload": {"a": 1}, "header": [1]})      # what the engine really answers
+    assert r.status_code == 422 and "valid dictionary" in r.json()["detail"][0]["msg"]
+
+
+def test_a_late_intruder_result_does_not_replace_the_selected_one():
+    out = _page("""const [slow, go] = later(), [slow2, go2] = later(); intr.jobId = "j"; intr.results = [{ index: 1 }, { index: 2 }];
+      engine = (m, u) => u.endsWith("/1") ? slow : u.endsWith("j/2") ? { request: "REQ2", response: "" } : slow2;
+      const a = showIntrDetail(1); await showIntrDetail(2); go({ request: "REQ1", response: "" }); await a;
+      const first = [$("#intr-detail-idx").textContent, intr.detail.request, $("#intr-detail").textContent.includes("REQ2")];
+      intr.jobId = "k"; const b = showIntrDetail(2); intr.jobId = "l"; go2({ request: "OLD", response: "" }); await b;
+      done([first, intr.detail.request]);""")
+    assert out == [["#2", "REQ2", True], "REQ2"]
+
+
+def test_a_late_target_answer_does_not_fill_the_list_of_another_node():
+    out = _page("""const [slow, go] = later(), [tree, grow] = later(); const n = (path) => ({ scheme: "http", port: 80, path, requested: true, methods: [], statuses: [], params: [] });
+      tg.host = "h.test"; tg.nodes = [n("/a"), n("/b")]; const rows = () => $("#tg-flows").children.map((r) => r.children[0].textContent);
+      engine = (m, u) => u.includes("path_prefix=%2Fa") ? slow : u.includes("path_prefix=%2Fb") ? { flows: [flow(2)] } : u.endsWith("host=x.test") ? tree : { nodes: [n("/y")] };
+      tg.sel = "/a"; const a = tgShowNode({ path: "/a" }); tg.sel = "/b"; await tgShowNode({ path: "/b" }); go({ flows: [flow(1)] }); await a;
+      const first = rows(); const h = tgLoadHost("x.test"); await tgLoadHost("y.test"); grow({ nodes: [n("/x")] }); await h;
+      done([first, tg.nodes.map((x) => x.path)]);""")
+    assert out == [["2"], ["/y"]]
+
+
+def test_a_late_report_does_not_open_under_another_issue():
+    out = _page("""const [slow, go] = later(), [tr, goTr] = later(); const it = (id) => ({ id, name: "I" + id, severity: "low", status: "open", count: 1 });
+      engine = (m, u) => u.includes("/issues/1/") ? slow : u.includes("lang=tr") ? tr : u.includes("/issues/2/") ? { markdown: "MD2-en" } : undefined;
+      issShow(it(1)); const a = $("#is-h1").onclick(); issShow(it(2)); go({ markdown: "MD1" }); await a;
+      const first = [$("#h1-box").hidden, $("#h1-md").value, h1.id];
+      $("#h1-lang").value = "tr"; const b = $("#is-h1").onclick(); $("#h1-lang").value = "en"; await $("#h1-lang").onchange(); goTr({ markdown: "MD2-tr" }); await b;
+      done([first, $("#h1-box").hidden, $("#h1-md").value, h1.id]);""")
+    assert out == [[True, "", None], False, "MD2-en", 2]
+
+
+_STORED = _SESSION + """
+  let mr = [{ enabled: true, type: "req_body", match: "one", replace: "", regex: false, comment: "" }];
+  const rule = (name, macro_id = null) => ({ enabled: true, name, tools: ["repeater"], hosts: ["a.test", "b.test"], macro_id, when: "invalid",
+    invalid_where: "body", invalid_regex: "x", update_params: true });
+  let sess = { cookie_jar: { enabled: false, from_proxy: false, tools: [] }, rules: [rule("r1", 1)] };
+  engine = (m, u, b) => {
+    if (u === "/api/match-replace") { if (m === "POST") mr = b.rules; return { rules: mr }; }
+    if (u === "/api/session") { if (m === "POST") sess = { ...sess, ...b, rules: (b.rules || sess.rules).map((r) => ({ ...r, hosts: [].concat(r.hosts) })) }; return sess; }
+    return ssEngine(m, u); };
+  const again = async () => { tab("req"); tab("session"); await sleep(); };
+  const vals = (s) => $(s[0] === "m" ? "#mr-rows" : "#sr-rows").querySelectorAll("." + s).map((x) => x.value);
+"""
+
+
+def test_session_tab_shows_what_another_window_saved():
+    """Only the editors with unsaved edits stay as they are: an old list saved again deleted the other window's rules."""
+    out = _page(_STORED + """await again(); const res = [];
+      mr = [...mr, { ...mr[0], match: "two" }]; sess = { cookie_jar: { enabled: true, from_proxy: true, tools: ["race"] }, rules: [rule("r1", 1), rule("r2")] };
+      await again(); await $("#mr-save").onclick(); await $("#sr-save").onclick(); await $("#jar-save").onclick();
+      res.push(mr.map((r) => r.match), sess.rules.map((r) => [r.name, r.macro_id]), sess.cookie_jar);
+      $("#mr-rows").querySelector(".mr-match").value = "EDIT"; $("#jar-race").checked = false;      // unsaved: kept; the rules have none
+      mr = []; sess = { cookie_jar: { enabled: false, from_proxy: false, tools: ["race"] }, rules: [rule("r3")] };
+      await again(); res.push([vals("mr-match"), vals("sr-name"), $("#jar-enabled").checked, $("#jar-race").checked]);
+      await $("#mr-save").onclick(); await sleep(); mr = [{ ...mr[0], match: "later" }]; await again(); res.push(vals("mr-match"));
+      done(res);""")
+    assert out[0] == ["one", "two"] and out[1] == [["r1", "1"], ["r2", None]]
+    assert out[2] == {"enabled": True, "from_proxy": True, "tools": ["race"]}
+    assert out[3] == [["EDIT", "two"], ["r3"], True, False]
+    assert out[4] == ["later"]          # saved: follows the engine again
+
+
+def test_an_edit_made_while_the_session_tab_loads_is_kept():
+    out = _page(_STORED + """await again(); const [slow, go] = later(), usual = engine;
+      engine = (m, u, b) => u === "/api/match-replace" ? slow : usual(m, u, b);
+      tab("session"); await sleep(); $("#mr-add").click(); go({ rules: mr }); await sleep(); done($("#mr-rows").children.length);""")
+    assert out == 2
+
+
+def test_language_switch_translates_the_session_rows_and_keeps_edits():
+    out = _page(_STORED + """await again(); $("#macro-select").value = "1"; $("#macro-select").onchange();
+      const step = $("#macro-steps").children[0]; step.querySelector(".st-req").value = "EDITED\\nx";
+      step.querySelectorAll("button").at(-1).click(); step.querySelector(".ex-name").value = "half";
+      $("#mr-rows").querySelector(".mr-match").value = "EDIT"; $("#mr-add").click();
+      const texts = () => ["#mr-rows", "#sr-rows", "#macro-steps"].map((s) => $(s).textContent);
+      const held = () => JSON.stringify([mrRules(), srRules(), macroFromDom(true), macroCur.id]);
+      const en = texts(), before = held(); setLang("tr"); await sleep(); const tr = texts(), after = held();
+      setLang("en"); await sleep(); await again();
+      done([before === after, held() === before, en, tr, texts()]);""")
+    same, still, en, tr, back = out
+    assert same and still and back == en
+    assert "request header" in en[0] and "istek header" in tr[0] and "request header" not in tr[0]
+    assert "always" in en[1] and "her zaman" in tr[1]
+    assert "Step 1" in en[2] and "Adım 1" in tr[2]
+
+
+@pytest.mark.parametrize("state,in_flight", [("done", False), ("running", False), ("running", True)])
+def test_discovery_hits_of_the_old_project_do_not_come_back(state, in_flight):
+    out = _page(_PROJECT + """const job = { state: %s, done: 1, total: 1, queued: 0, max_pages: 1, hits: [{ url: "http://OLD.test/x", status: 200, length: 1, flow_id: 2 }] };
+      let wait = null;
+      engine = (m, u) => u === "/api/target/discover" ? { job_id: "d1" } : u === "/api/target/crawl" ? { job_id: "c2" } : u === "/api/target/job/d1" ? (wait || job)
+        : u === "/api/target/job/c2" ? { ...job, state: "done", hits: undefined } : base(m, u);
+      $("#ds-hits").innerHTML = ""; await $("#ds-start").onclick(); await sleep();
+      const n = () => $("#ds-hits").children.length, before = n(); let go = null;
+      if (%s) { [wait, go] = later(); await sleep(750); }
+      await press.new(); const right = n(), ui = [$("#ds-start").disabled, $("#ds-cancel").disabled, $("#ds-state").textContent];
+      if (go) go(job); await sleep(750); calls.length = 0; await $("#cr-start").onclick(); await sleep();
+      done([before, right, n(), ui, calls.some((c) => c.url.endsWith("/d1")), $("#cr-state").textContent !== ""]);""" % (json.dumps(state), json.dumps(in_flight)))
+    assert out == [1, 0, 0, [False, True, ""], False, True]

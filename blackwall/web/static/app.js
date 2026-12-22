@@ -334,11 +334,18 @@ function renderRepTabs() {
 
 // Binary request bodies in the text editor: readable runs stay text, binary runs
 // become {{hex:...}} markers that the server turns back into bytes when sending.
-function bytesToEditorText(bytes) {
-  const printable = (b, next) => (b >= 0x20 && b < 0x7f) || b === 0x0a || b === 0x09 || (b === 0x0d && next === 0x0a);
+// A textarea turns CRLF into LF. The server repairs that in a multipart body only, so in any other body a CRLF
+// is a marker, and so is a line break at the very end.
+function bytesToEditorText(bytes, multipart) {
+  const printable = (i) => {
+    const b = bytes[i];
+    if (b === 0x0d) return multipart && bytes[i + 1] === 0x0a;
+    if (b === 0x0a) return multipart || (bytes[i - 1] !== 0x0d && i < bytes.length - 1);
+    return (b >= 0x20 && b < 0x7f) || b === 0x09;
+  };
   const segs = [];               // [isText, start, end]
   for (let i = 0; i < bytes.length; i++) {
-    const tx = printable(bytes[i], bytes[i + 1]);
+    const tx = printable(i);
     const last = segs[segs.length - 1];
     if (last && last[0] === tx) last[2] = i + 1; else segs.push([tx, i, i + 1]);
   }
@@ -360,11 +367,12 @@ function bytesToEditorText(bytes) {
   return out;
 }
 
-function bodyForEditor(b) {
+function bodyForEditor(b, headers) {
   if (!b || b.size === 0) return "";
   if (b.text != null) return b.text;
   if (!b.base64) return "";
-  return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)));
+  const type = (headers || []).find(([k]) => k.toLowerCase() === "content-type");
+  return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)), !!type && /multipart\//i.test(type[1]));
 }
 
 // Initial fields for a new tab from a History/flow record.
@@ -374,7 +382,7 @@ function repInitFromFlow(f) {
   return {
     name,
     target: repSplitUrl(f.url).origin,
-    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers), bodyForEditor(f.req_body)),
+    raw: repRawRequest(f.method, f.url, headersToText(f.req_headers), bodyForEditor(f.req_body, f.req_headers)),
     http2: /^HTTP\/2/i.test(f.http_version || ""),
   };
 }
@@ -604,7 +612,7 @@ async function jwtDecode() {
     body: JSON.stringify({ token }),
   });
   const data = await res.json();
-  if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
+  if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
   // Shown from the token's own text: a number above 2^53 changes when JavaScript parses it.
   const [h, p] = token.split(".");
   $("#jwt-header").value = jwtSegmentText(h) ?? pretty(data.header);
@@ -677,7 +685,7 @@ async function jwtSign(alg, opts = {}) {
       body: jwtBody(body, payload, header),
     });
     const data = await res.json();
-    if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
+    if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
     $("#jwt-out").textContent = data.token;
     $("#jwt-token").value = data.token;
     if (data.private_key) $("#jwt-privkey").value = data.private_key;
@@ -698,7 +706,7 @@ async function jwkToPem() {
       body: JSON.stringify({ jwk: txt }),
     });
     const data = await res.json();
-    if (!res.ok) { $("#jwt-pem").value = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
+    if (!res.ok) { $("#jwt-pem").value = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
     $("#jwt-pem").value = data.pem;
   } catch (e) {
     $("#jwt-pem").value = t("js.errPrefix") + e.message;
@@ -760,7 +768,7 @@ async function recoverModulus() {
       body: jwtBody({ token1: t1, token2: t2 }, payload, header),
     });
     const data = await res.json();
-    if (!res.ok) { $("#jwt-mr-state").textContent = t("js.errPrefix") + (data.detail || JSON.stringify(data)); return; }
+    if (!res.ok) { $("#jwt-mr-state").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
     if (!data.candidates || !data.candidates.length) { $("#jwt-mr-state").textContent = t("js.mrNone"); return; }
     $("#jwt-mr-state").textContent = t("js.mrFound", { count: data.candidates.length, e: data.e });
     data.candidates.forEach((c, i) => $("#jwt-mr-results").appendChild(mrCandidateBlock(c, i)));
@@ -901,7 +909,7 @@ const psetCache = [];
 function rawFromFlow(f) {
   const line = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
 }
 
 // Derive the target from the flow's structural fields (same logic as Repeater:
@@ -1463,9 +1471,11 @@ function renderIntrTable() {
 async function showIntrDetail(index) {
   intr.selIdx = index;
   renderIntrTable();
-  const res = await fetch(`/api/intruder/result/${intr.jobId}/${index}`);
+  const job = intr.jobId;
+  const res = await fetch(`/api/intruder/result/${job}/${index}`);
   if (!res.ok) return;
   const data = await res.json();
+  if (intr.selIdx !== index || intr.jobId !== job) return;      // another row or attack was chosen meanwhile
   $("#intr-detail-idx").textContent = `#${index}`;
   const row = (intr.results || []).find((r) => r.index === index);
   const notes = row && row.session ? row.session.map((n) => "# session: " + n).join("\n") + "\n\n" : "";
@@ -1886,7 +1896,7 @@ const raceSel = { idx: null };
 function raceRawFromFlow(f) {
   const line = `${f.method} ${f.path} HTTP/1.1`;
   const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
-  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body);      // binary parts as {{hex:...}}
+  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
 }
 
 builtinListsFill($("#race-builtin"), (items) => {
@@ -2160,6 +2170,7 @@ window.onLangChange = () => {
   if (typeof issLoad === "function") issLoad();
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) wsShowState();
+  ssRedraw();
 };
 
 // Otomatik yenileme
@@ -2407,17 +2418,8 @@ function mrRow(r) {
     el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
   return row;
 }
-async function mrLoad() {
-  const { ok, data } = await ssJson("/api/match-replace");
-  if (!ok) return false;
-  const box = $("#mr-rows");
-  box.innerHTML = "";
-  for (const r of data.rules) box.appendChild(mrRow(r));
-  return true;
-}
-$("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
-$("#mr-save").onclick = async () => {
-  const rules = [...document.querySelectorAll("#mr-rows .ss-row")].map((row) => ({
+function mrRules() {
+  return [...document.querySelectorAll("#mr-rows .ss-row")].map((row) => ({
     enabled: row.querySelector(".mr-en").checked,
     type: row.querySelector(".mr-type").value,
     match: row.querySelector(".mr-match").value,
@@ -2425,38 +2427,54 @@ $("#mr-save").onclick = async () => {
     regex: row.querySelector(".mr-regex").checked,
     comment: row.querySelector(".mr-comment").value,
   }));
+}
+// What each Session editor held when it was last loaded or saved (JSON; null: not loaded yet). An editor that
+// still holds it is loaded again on every click of the tab, so rules saved in another window are not overwritten
+// by an old list; one with unsaved edits is left alone.
+const ssSaved = { mr: null, jar: null, sr: null };
+function ssDirty(key, now) { return ssSaved[key] != null && ssSaved[key] !== JSON.stringify(now); }
+
+async function mrLoad() {
+  const { ok, data } = await ssJson("/api/match-replace");
+  if (!ok || ssDirty("mr", mrRules())) return;
+  const box = $("#mr-rows");
+  box.innerHTML = "";
+  for (const r of data.rules) box.appendChild(mrRow(r));
+  ssSaved.mr = JSON.stringify(mrRules());
+}
+$("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
+$("#mr-save").onclick = async () => {
+  const rules = mrRules();
   const { ok, data } = await ssJson("/api/match-replace", "POST", { rules });
   ssMsg("#mr-state", ok, data);
-  if (ok) mrLoad();
+  if (ok) { ssSaved.mr = JSON.stringify(rules); mrLoad(); }
 };
 
 // -- Session settings (cookie jar flags + rules)
 let ssSettings = null;
 let ssMacros = [];
+function jarForm() {
+  return { enabled: $("#jar-enabled").checked, from_proxy: $("#jar-proxy").checked,
+    tools: ["repeater", "intruder", "race"].filter((x) => $("#jar-" + x).checked) };
+}
 async function ssLoadSettings() {
   const { ok, data } = await ssJson("/api/session");
-  if (!ok) return false;
-  ssSettings = data;
+  if (!ok) return;
   const j = data.cookie_jar;
-  $("#jar-enabled").checked = j.enabled;
-  $("#jar-proxy").checked = j.from_proxy;
-  $("#jar-repeater").checked = j.tools.includes("repeater");
-  $("#jar-intruder").checked = j.tools.includes("intruder");
-  $("#jar-race").checked = j.tools.includes("race");
   jarGlobalSet(j.tools);
-  srRender();
-  return true;
+  if (!ssDirty("jar", jarForm())) {
+    $("#jar-enabled").checked = !!j.enabled;
+    $("#jar-proxy").checked = !!j.from_proxy;
+    for (const x of ["repeater", "intruder", "race"]) $("#jar-" + x).checked = j.tools.includes(x);
+    ssSaved.jar = JSON.stringify(jarForm());
+  }
+  if (!ssDirty("sr", srRules())) { ssSettings = data; srRender(); }
 }
 $("#jar-save").onclick = async () => {
-  const tools = [];
-  if ($("#jar-repeater").checked) tools.push("repeater");
-  if ($("#jar-intruder").checked) tools.push("intruder");
-  if ($("#jar-race").checked) tools.push("race");
-  const { ok, data } = await ssJson("/api/session", "POST", {
-    cookie_jar: { enabled: $("#jar-enabled").checked, from_proxy: $("#jar-proxy").checked, tools },
-  });
+  const jar = jarForm();
+  const { ok, data } = await ssJson("/api/session", "POST", { cookie_jar: jar });
   ssMsg("#jar-state", ok, data);
-  if (ok) jarGlobalSet(tools);
+  if (ok) { ssSaved.jar = JSON.stringify(jar); jarGlobalSet(jar.tools); }
 };
 async function jarLoad() {
   const { ok, data } = await ssJson("/api/cookies");
@@ -2533,7 +2551,7 @@ function macroShow(m) {
   box.innerHTML = "";
   m.steps.forEach((s, i) => box.appendChild(macroStepBox(s, i)));
 }
-function macroFromDom() {
+function macroFromDom(incomplete) {      // incomplete: keep half-filled extract rows (a redraw, not a save)
   return {
     name: $("#macro-name").value,
     steps: [...document.querySelectorAll("#macro-steps .ss-step")].map((s) => ({
@@ -2545,7 +2563,7 @@ function macroFromDom() {
       json_fallback: s.querySelector(".st-jsonfb").checked,
       extracts: [...s.querySelectorAll(".ss-rows .ss-row")].map((r) => ({
         name: r.querySelector(".ex-name").value.trim(), regex: r.querySelector(".ex-regex").value,
-      })).filter((e) => e.name && e.regex),
+      })).filter((e) => incomplete || (e.name && e.regex)),
     })),
   };
 }
@@ -2658,10 +2676,11 @@ function srRender() {
   const box = $("#sr-rows");
   box.innerHTML = "";
   for (const r of ssSettings.rules) box.appendChild(srRow(r));
+  ssSaved.sr = JSON.stringify(srRules());
 }
 $("#sr-add").onclick = () => $("#sr-rows").appendChild(srRow());
-$("#sr-save").onclick = async () => {
-  const rules = [...document.querySelectorAll("#sr-rows .ss-row")].map((row) => {
+function srRules() {
+  return [...document.querySelectorAll("#sr-rows .ss-row")].map((row) => {
     const tools = [];
     if (row.querySelector(".sr-rep").checked) tools.push("repeater");
     if (row.querySelector(".sr-intr").checked) tools.push("intruder");
@@ -2670,28 +2689,34 @@ $("#sr-save").onclick = async () => {
       name: row.querySelector(".sr-name").value,
       tools,
       hosts: row.querySelector(".sr-hosts").value,
-      macro_id: row.querySelector(".sr-macro").value || null,
+      macro_id: row.querySelector(".sr-macro").dataset.macro || null,      // set before its option exists
       when: row.querySelector(".sr-when").value,
       invalid_where: row.querySelector(".sr-where").value,
       invalid_regex: row.querySelector(".sr-regex").value,
       update_params: row.querySelector(".sr-upd").checked,
     };
   });
+}
+$("#sr-save").onclick = async () => {
+  const rules = srRules();
   const { ok, data } = await ssJson("/api/session", "POST", { rules });
   ssMsg("#sr-state", ok, data);
-  if (ok) { ssSettings = data; srRender(); }
+  if (!ok) return;
+  ssSaved.sr = JSON.stringify(rules);
+  if (!ssDirty("sr", srRules())) { ssSettings = data; srRender(); }      // not over an edit made meanwhile
 };
 
-// The editors are filled once (and again for another project): filling them on every click of the tab threw
-// away unsaved edits. Later clicks refresh only the cookie list and the macro choices.
-let ssLoaded = false;
-async function ssLoadAll() {
-  const [rules, settings] = await Promise.all([mrLoad(), ssLoadSettings(), jarLoad(), macroLoad()]);
-  ssLoaded = rules && settings;
+function ssLoadAll() { mrLoad(); ssLoadSettings(); jarLoad(); macroLoad(); }
+document.querySelector('.tab[data-pane="session"]').addEventListener("click", ssLoadAll);
+
+// Language switch: the rows are drawn again from what they hold, unsaved edits included.
+function ssRedraw() {
+  const redraw = (sel, rows) => { const box = $(sel); box.innerHTML = ""; for (const r of rows) box.appendChild(r); };
+  redraw("#mr-rows", mrRules().map(mrRow));
+  redraw("#sr-rows", srRules().map((r) => srRow({ ...r, hosts: [r.hosts] })));
+  if (macroCur) redraw("#macro-steps", macroFromDom(true).steps.map(macroStepBox));
+  if (ssSaved.mr != null) macroLoad();      // the "pick a macro" choices
 }
-document.querySelector('.tab[data-pane="session"]').addEventListener("click", () => {
-  if (ssLoaded) { jarLoad(); macroLoad(); } else ssLoadAll();
-});
 
 
 // ---- Comparer ----------------------------------------------------------
@@ -2823,7 +2848,7 @@ async function tgLoadHost(host) {
   tg.host = host || null;
   if (!host) { $("#tg-nodes").innerHTML = ""; return; }
   const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host));
-  if (!ok) return;
+  if (!ok || tg.host !== host) return;      // another host was chosen meanwhile
   tg.nodes = data.nodes || [];
   tgRenderTree();
 }
@@ -2914,8 +2939,11 @@ async function tgShowNode(tn) {
   $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
     + (origins.length > 1 ? "  · " + origins.join(" ") : "");
   const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
-  const { ok, data } = await ssJson(q);
   const tb = $("#tg-flows");
+  tb.innerHTML = "";
+  const { host, sel } = tg;
+  const { ok, data } = await ssJson(q);
+  if (tg.host !== host || tg.sel !== sel) return;      // another node or host was chosen meanwhile
   tb.innerHTML = "";
   if (!ok) return;
   for (const f of data.flows) {
@@ -2958,8 +2986,11 @@ function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isN
 async function tgPoll() {
   clearTimeout(tg.poll);
   let running = false;
-  if (tg.crawlJob) {
-    const { ok, data } = await ssJson("/api/target/job/" + tg.crawlJob);
+  const { crawlJob, discJob } = tg;
+  const stale = () => tg.crawlJob !== crawlJob || tg.discJob !== discJob;      // a new job polls by itself
+  if (crawlJob) {
+    const { ok, data } = await ssJson("/api/target/job/" + crawlJob);
+    if (stale()) return;
     if (ok) {
       $("#cr-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.max_pages} · ${t("tg.queued")}: ${data.queued}` +
         (data.skipped ? ` · ${t("tg.skipped")}: ${data.skipped}` : "") + (data.error ? " · ⚠ " + data.error : "") +
@@ -2969,8 +3000,9 @@ async function tgPoll() {
       $("#cr-cancel").disabled = data.state !== "running";
     }
   }
-  if (tg.discJob) {
-    const { ok, data } = await ssJson("/api/target/job/" + tg.discJob);
+  if (discJob) {
+    const { ok, data } = await ssJson("/api/target/job/" + discJob);
+    if (stale()) return;
     if (ok) {
       $("#ds-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
         (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : "");
@@ -3191,6 +3223,7 @@ function issShow(it) {
   };
   $("#is-open").onclick = () => { if (it.flow_id) tgOpenFlow(it.flow_id); };
   $("#h1-box").hidden = true;
+  h1.id = null;
   $("#is-h1").onclick = () => h1Load(it.id);
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
@@ -3479,7 +3512,13 @@ async function projectChanged() {
   clearTimeout(tl.poll.az);
   tl.azJob = null;
   $("#az-start").disabled = false; $("#az-cancel").disabled = true; $("#az-state").textContent = "";
-  Object.assign(tg, { host: null, nodes: [], sel: null });
+  // crawl and content discovery: the same
+  for (const [id, p] of [[tg.crawlJob, "#cr"], [tg.discJob, "#ds"]]) {
+    if (id) ssJson(`/api/target/job/${id}/cancel`, "POST", {}).catch(() => {});
+    $(p + "-start").disabled = false; $(p + "-cancel").disabled = true; $(p + "-state").textContent = "";
+  }
+  clearTimeout(tg.poll);
+  Object.assign(tg, { host: null, nodes: [], sel: null, crawlJob: null, discJob: null });
   tg.collapsed.clear();
   $("#tg-host").value = "";
   $("#tg-node-head").textContent = t("tg.pickNode");
@@ -3489,6 +3528,7 @@ async function projectChanged() {
   $("#ws-send").disabled = true;
   $("#ws-msg-head").textContent = t("ws.headEmpty");
   macroShow(null);
+  Object.assign(ssSaved, { mr: null, jar: null, sr: null });      // edits of the old project go too
   ssLoadAll();
   icRefresh().then(icRenderRules);
   loadFlows(); issLoad(); loadScope(); rpHosts();
@@ -4053,11 +4093,13 @@ $("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
 $("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#exs-state").textContent = t("ex.copied"); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------
-const h1 = { id: null };
+const h1 = { id: null, url: "" };
 async function h1Load(id) {
   h1.id = id;
   const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked });
-  const { ok, data } = await ssJson(`/api/issues/${id}/h1-report?${q}`);
+  const url = h1.url = `/api/issues/${id}/h1-report?${q}`;
+  const { ok, data } = await ssJson(url);
+  if (h1.id !== id || h1.url !== url) return;      // another issue, language or redaction was chosen meanwhile
   $("#h1-box").hidden = false;
   if (!ok) { $("#h1-state").textContent = "⚠ " + (data.detail || ""); return; }
   $("#h1-state").textContent = "";
