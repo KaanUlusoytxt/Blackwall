@@ -241,7 +241,8 @@ async def _run_scan(job: dict, bases: list) -> None:
                 fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
             sp = urlsplit(cur["url"])
             issue = {"type": itype, "key": f"{itype}|{passive.key_host(cur['url'])}|{sp.path}|{ip.label}",
-                     "evidence": f"payload: {payload}\n{evidence}"[:2000],
+                     # bytes of the original value that are no UTF-8 are shown as \udcXX (SQLite stores no such text)
+                     "evidence": f"payload: {payload}\n{evidence}"[:2000].encode("utf-8", "backslashreplace").decode(),
                      "detail": f"insertion point: {ip.label}", "path": sp.path or "/",
                      "confidence": confidence}
             passive.init(conn)

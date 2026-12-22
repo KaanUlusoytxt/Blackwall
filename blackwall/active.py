@@ -281,7 +281,7 @@ def _wrap(outer: str, layers: tuple, payload: str) -> str:
         return payload
     step, rest = layers[0], layers[1:]
     if step[0] == "url":
-        return quote(_wrap(unquote(outer), rest, payload), safe="")
+        return _enc(_wrap(unquote(outer), rest, payload))
     if step[0] == "b64":
         _, urlsafe, padded = step
         text = _b64_decode(outer)[0]
@@ -350,7 +350,30 @@ def _replace_part(src: str, index: int, make: Callable[[str], str]) -> Optional[
 
 
 def _enc(s: str) -> str:
-    return quote(s, safe="")
+    return quote(s, safe="", errors="surrogateescape")     # a byte that is no UTF-8 goes back as it came
+
+
+def _multipart_parts(body: bytes) -> list[tuple[str, bool, int, int]]:
+    """(field name, is a file, start, end) of each named part of a multipart body; ``body[start:end]`` is its value.
+    The delimiter is the first line that starts with ``--``. Works on bytes: file parts hold any."""
+    first = re.search(rb"(?m)^--[^\r\n]*[^\r\n \t]", body)
+    if not first:
+        return []
+    marks = list(re.finditer(rb"(?:\A|\r?\n)" + re.escape(first.group(0)) + rb"(?:--)?[ \t]*(?=\r?\n|\Z)", body))
+    out = []
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(body)
+        head = re.compile(rb"\r?\n((?:[^\r\n]+\r?\n)+)\r?\n").match(body, m.end(), end)
+        disp = re.search(rb"(?im)^content-disposition:([^\r\n]*)", head.group(1)) if head else None
+        name = re.search(rb'(?i)[;\s]name=(?:"([^"]+)"|([^\s;"]+))', disp.group(1)) if disp else None
+        if name:
+            is_file = re.search(rb"(?i)[;\s]filename\*?=", disp.group(1)) is not None
+            out.append(((name.group(1) or name.group(2)).decode("utf-8", "replace"), is_file, head.end(), end))
+    return out
+
+
+# An XML body whatever its Content-Type says; a form body never starts with a raw "<"
+_XML_BODY = re.compile(rb"(?:\xef\xbb\xbf)?\s*<[?!A-Za-z_]")
 
 
 def normalize_header_names(names: list[str]) -> list[str]:
@@ -395,13 +418,10 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             except (ValueError, RecursionError):
                 pass
         elif "multipart/form-data" in ct:
-            try:
-                text = base.body.decode("utf-8")
-                for m in re.finditer(r'name="([^"]+)"(?![^\r\n]*filename=)[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]*)', text):
-                    out.append(InsertionPoint("multipart", m.group(1), m.group(2)))
-            except UnicodeDecodeError:
-                pass
-        elif "xml" in ct or base.body.lstrip()[:5] in (b"<?xml", b"<"):
+            for i, (name, is_file, start, end) in enumerate(_multipart_parts(base.body)):
+                if not is_file:
+                    out.append(InsertionPoint("multipart", name, base.body[start:end].decode("utf-8", "surrogateescape"), i))
+        elif "xml" in ct or _XML_BODY.match(base.body):
             out.append(InsertionPoint("xml", "(body)", ""))
         else:
             try:
@@ -410,12 +430,12 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             except UnicodeDecodeError:
                 pass
     if "cookie" in kinds:
-        for k, v in base.headers:
-            if k.lower() == "cookie":
-                for i, part in enumerate(v.split(";")):
-                    n, sep, val = part.strip().partition("=")
-                    if sep and n:
-                        out.append(InsertionPoint("cookie", n, val, i))
+        # one count over every Cookie header: HTTP/2 clients may send one per cookie
+        cookies = [part for k, v in base.headers if k.lower() == "cookie" for part in v.split(";")]
+        for i, part in enumerate(cookies):
+            n, sep, val = part.strip().partition("=")
+            if sep and n:
+                out.append(InsertionPoint("cookie", n, val, i))
     if "header" in kinds:
         present = {k.lower(): v for k, v in base.headers}
         out.append(InsertionPoint("header", "Referer", present.get("referer", f"{sp.scheme}://{sp.netloc}/")))
@@ -430,7 +450,7 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
     if "path" in kinds:
         seg = sp.path.rsplit("/", 1)[-1]
         if seg:
-            out.append(InsertionPoint("path", "(last segment)", seg))
+            out.append(InsertionPoint("path", "(last segment)", unquote(seg, errors="surrogateescape")))
     if "nested" in kinds:
         out += [n for ip in list(out) if ip.kind in ("query", "body", "json", "cookie", "multipart")
                 for n in nested_points(ip)]
@@ -462,17 +482,16 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
             obj[ip.name] = value
         body = json.dumps(obj).encode("utf-8")
     elif ip.kind == "multipart":
-        text = body.decode("utf-8")
-        text = re.sub(r'(name="' + re.escape(ip.name) + r'"(?![^\r\n]*filename=)[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)[^\r\n]*',
-                      lambda m: m.group(1) + value, text, count=1)
-        body = text.encode("utf-8")
+        _name, _file, start, end = _multipart_parts(body)[ip.index]
+        body = body[:start] + value.encode("utf-8", "surrogateescape") + body[end:]
     elif ip.kind == "cookie":
-        new = []
+        new, n = [], -1
         for k, v in headers:
             if k.lower() == "cookie":
                 parts = [p.strip() for p in v.split(";")]
-                for i, p in enumerate(parts):
-                    if i == ip.index:
+                for i in range(len(parts)):
+                    n += 1
+                    if n == ip.index:
                         # Cookies are not URL-decoded by servers: send the payload as is,
                         # only ';' (cookie separator) and line breaks are neutralised.
                         safe = value.replace(";", "%3B").replace("\r", "").replace("\n", "")
@@ -556,9 +575,6 @@ def _echo_forms(c: str) -> str:
 _HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
 
 
-def html_type(ctype: str) -> bool:
-    """A Content-Type a browser renders as markup that runs scripts (HTML, XHTML, SVG). An echo in JSON or plain
-    text is not XSS."""
 def _longest_common(a: str, b: str) -> tuple[int, int, int]:
     """(start in a, start in b, length) of the longest common substring, the earliest in ``a``, then in ``b``: what
     difflib's ``find_longest_match`` gives, in linear time on any text (a suffix automaton of ``b``)."""
@@ -1775,6 +1791,10 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
                             continue
                         await CHECK_FUNCS[name](ctx, ip)
                 await _run_plugins(job, ctx, ip, report_hit)
+    if base.body and "body" in job["insertion_points"] and not any(
+            p.kind in ("body", "json", "multipart", "xml") for p in points):
+        job["log"].append(f"no field found in the request body ({base.ctype or 'no Content-Type'}), it is not tested: "
+                          f"{base.url}")
             except Exception as exc:  # noqa: BLE001 — one point failing must not stop the scan
                 job["log"].append(f"{ip.label}: {type(exc).__name__}: {exc}")
             finally:
