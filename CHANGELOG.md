@@ -4,6 +4,10 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+
+## v1.0.3 — 2026-12-22
+Fixes for known rough edges: a second start no longer breaks the running engine, and the agent browser and `run_authz` handle cases they got wrong.
+
 - Fixed: starting Blackwall a second time broke the engine that was already running. The new start wrote fresh API tokens and only then failed on the busy port, so every MCP call to the running engine answered `401 Missing or invalid Blackwall API token` until a restart (and the failed start still printed a login link). A start now takes a lock on its data folder and checks its ports before it writes anything; the second one says so and exits with status 1.
 - Security: `/docs`, `/redoc` and `/openapi.json` answered without a token. They are gone (nothing used them).
 - Fixed: `run_authz` replaced the low session's CSRF token only in top-level JSON and form fields; a token inside nested JSON (`meta._csrf`) or a multipart form stayed the privileged user's, so the low replay was refused for the wrong reason. Both are swapped now; file parts stay byte-exact.
