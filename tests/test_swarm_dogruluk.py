@@ -276,7 +276,32 @@ def test_a_boolean_hit_that_cannot_be_repeated_is_a_candidate():
     n = iter(range(10**6))
     vuln = _sqli_page()
     h = _sqli(lambda p: vuln(p) if next(n) < 9 else (429, "text/html", "slow down"))
-    assert h and h[0][1] == "tentative" and "too few answers" in h[0][3]
+    assert h and h[0][1] == "tentative" and "too few usable answers" in h[0][3]
+
+
+def _answers(check, at, stray, page=None):
+    """The confidences ``check`` reports on a stable vulnerable page whose request ``n`` gets ``stray`` when ``at(n)``."""
+    n = iter(range(1, 10**6))
+    page = page or (lambda q: "<html>" + ("<b>Welcome back</b>" if _true(q) else "") + SHORT + "</html>")
+    c, ip, got = _ctx(lambda p: stray if at(next(n)) else (200, "text/html", page(p.get("q", ""))))
+    asyncio.run(check(c, ip))
+    return [h[1] for h in got]
+
+
+@pytest.mark.parametrize("check", [active.check_sqli, active.check_nosqli])
+@pytest.mark.parametrize("stray", [(403, "text/html", "<h1>blocked</h1>"), (302, "text/html", "")])
+def test_a_block_or_a_login_redirect_during_the_repeats_keeps_the_hit(check, stray):
+    first = 9 if check is active.check_sqli else 12                  # requests before the first repeat
+    assert _answers(check, lambda n: n > first, stray) == ["tentative"]
+    assert _answers(check, lambda n: n > first + 5, stray) == ["tentative"]
+    assert _answers(check, lambda n: n > first + 12, stray) == ["firm"]
+
+
+def test_one_stray_500_during_the_repeats_does_not_matter():
+    text_when_false = lambda q: "<html>" + ("" if _true(q) else "<b>No results</b>") + SHORT + "</html>"  # noqa: E731
+    for page in (None, text_when_false):
+        for i in range(10, 26):
+            assert _answers(active.check_sqli, lambda n: n == i, (500, "text/html", "oops"), page) == ["firm"], i
 
 
 def test_no_sqli_on_an_escaped_echo_page():

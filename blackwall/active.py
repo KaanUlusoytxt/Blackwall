@@ -589,10 +589,11 @@ def chunks(text: str) -> list[str]:
 
 
 async def _bool_same(c: "Ctx") -> tuple[Callable[[Resp, Resp, list], bool], Callable[[str], str]]:
-    """The "same answer" test of the boolean checks, and how it normalises a page. When the baseline is byte-stable (or stable once dynamic values
-    are masked) two answers are the same only if they are equal after removing the payload echoes: a small but real
-    difference (a "Welcome back" line on a large page) counts. Otherwise the loose ``similar``. Two equal baselines
-    do not prove a page is stable (a tip picked from 6 repeats once in 6): ``_bool_repeats`` checks a hit again."""
+    """The "same answer" test of the boolean checks, and how it normalises a page. When the baseline is byte-stable
+    (or stable once dynamic values are masked) two answers are the same only if they are equal after removing the
+    payload echoes: a small but real difference (a "Welcome back" line on a large page) counts. Otherwise the loose
+    ``similar``. Two equal baselines do not prove a page is stable (a tip picked from 6 repeats once in 6):
+    ``_bool_repeats`` checks a hit again."""
     if c.baseline2 is None:
         c.baseline2 = await c.send(c.base.url, list(c.base.headers), c.base.body)
     b1, b2 = c.baseline, c.baseline2
@@ -616,7 +617,6 @@ async def _bool_same(c: "Ctx") -> tuple[Callable[[Resp, Resp, list], bool], Call
 # versions does not fit either.
 _REPEAT_ORDER = tuple(c == "T" for c in "FTTFTFFTTFFTFTTF")
 _REPEAT_MIN = 4               # answers per side needed for a "firm" finding
-_BUSY = (429, 502, 503, 504)  # rate limit / overload: says nothing about the condition
 
 
 def _fresh_values(digits: bool) -> tuple[str, str]:
@@ -649,17 +649,21 @@ async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bo
 
     A page that answers the same request the same way passes every repeat, so nothing found on it is lost. When a
     repeat does not fit, the page changes on its own: the hit then stands only if something on the page still tells
-    all true answers from all false ones, which chance does not do."""
+    all true answers from all false ones, which chance does not do.
+
+    An answer with a status that neither the baseline nor the hit had (a rate limit, a WAF block, a login redirect, a
+    stray 500) says nothing about the condition: it is not counted."""
     def parts(payload: str, r: Resp) -> Counter:
         return _page_parts(r.status, norm(strip_reflections(r.text, [payload])))
     like = [parts("", c.baseline)] + [parts(p, r) for p, r in seen]
     unlike = [parts(*other)]
+    known = {c.baseline.status, other[1].status}
     fits, n = True, {True: 0, False: 0}
     for cond in _REPEAT_ORDER:
         a, b = _fresh_values("'" not in form)
         payload = form.format(a=a, b=a if cond else b)
         r = await c.attack(ip, ip.value + payload)
-        if r.error or (r.status in _BUSY and r.status not in (c.baseline.status, other[1].status)):
+        if r.error or r.status not in known:
             continue
         n[cond] += 1
         if cond == base_side:
@@ -675,7 +679,7 @@ async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bo
 
 def _repeat_note(confidence: str) -> str:
     return ("; repeated with fresh values" if confidence == "firm"
-            else "; candidate, confirm manually: too few answers when repeated")
+            else "; candidate, confirm manually: too few usable answers when repeated")
 
 
 # -- the scan context --------------------------------------------------------------------
@@ -895,7 +899,14 @@ class XssCtx:
     attr: str = ""      # attribute name ("" if the reflection is not in a value)
 
 
+_ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
 _JS_REGEX_BEFORE = frozenset("(,=:[!&|?{};+-*%<>~^")
+
+
+def ascii_lower(s: str) -> str:
+    """Lower case as HTML has it: only A-Z. ``str.lower`` also turns the Kelvin sign into k and changes the length of
+    some text."""
+    return s.translate(_ASCII_LOWER)
 
 
 def _js_open_quote(code: str) -> str:
@@ -906,6 +917,7 @@ def _js_open_quote(code: str) -> str:
     st, i, n = "", 0, len(code)
     prev = ""                                   # last significant code character ("" at a line start / start)
     line_start = True                           # only whitespace / comments since the last newline
+    no_regex = 0                                # no regex literal starts before this position
     while i < n:
         ch = code[i]
         if st in ("'", '"', "`"):
@@ -935,7 +947,7 @@ def _js_open_quote(code: str) -> str:
                 st = "//"
                 i += 3
                 continue
-            elif ch == "/" and (prev == "" or prev in _JS_REGEX_BEFORE):
+            elif ch == "/" and i >= no_regex and (prev == "" or prev in _JS_REGEX_BEFORE):
                 j, cls = i + 1, False           # skip a regex literal: /.../ with \ escapes and [...] classes
                 while j < n and code[j] != "\n":
                     c2 = code[j]
@@ -954,7 +966,8 @@ def _js_open_quote(code: str) -> str:
                 if code[j] == "/":
                     i, prev, line_start = j + 1, "/", False
                     continue
-                prev = "/"                      # a newline before the closing /: it was a division after all
+                prev = "/"                      # a newline before the closing /: it was a division after all, and
+                no_regex = j                    # the line is not read again for its other slashes
             elif ch == "\n":
                 prev, line_start = prev, True
             elif not ch.isspace():
@@ -981,20 +994,39 @@ def _in_tag(tagtext: str) -> Optional[str]:
     return q
 
 
-_RAW_BODY = re.compile(r"(<(script|style|textarea|title)\b[^>]*>)(.*?)(</\2)", re.I | re.S)
+_RAW_OPEN = re.compile(r"<(script|style|textarea|title)\b")
+# the attribute whose value is open at the end of a tag's text; each run of name characters is tried only once
+_ATTR_NAME = r"(?<![-a-z0-9_:.])[-0-9.]*([a-z_:][-a-z0-9_:.]*)\s*=\s*"
+_ATTR_QUOTED = re.compile(_ATTR_NAME + "$")
+_ATTR_UNQUOTED = re.compile(_ATTR_NAME + r"[^\s\"'>=]*$")
 
 
-def _mask_raw(w: str) -> str:
-    """``w`` with the bodies of closed script / style / textarea / title elements blanked (same length):
-    a ``<!--``, a quote or a ``<b`` inside them is text of that element, not markup."""
-    return _RAW_BODY.sub(lambda m: m.group(1) + " " * len(m.group(3)) + m.group(4), w)
+def _mask_raw(lw: str) -> str:
+    """``lw`` (lower case) with the bodies of closed script / style / textarea / title elements blanked (same length):
+    a ``<!--``, a quote or a ``<b`` inside them is text of that element, not markup. Linear: an end tag that is not
+    there is looked for once."""
+    out, done, pos, unclosed = [], 0, 0, set()
+    while m := _RAW_OPEN.search(lw, pos):
+        pos = m.end()
+        if m[1] in unclosed:
+            continue
+        gt = lw.find(">", pos)
+        if gt < 0:
+            break
+        end = lw.find("</" + m[1], gt)
+        if end < 0:
+            unclosed.add(m[1])
+            continue
+        out += [lw[done:gt + 1], " " * (end - gt - 1)]
+        done = pos = end
+    return "".join(out) + lw[done:]
 
 
 def xss_context(text: str, pos: int) -> XssCtx:
     """Parsing context of ``text`` at ``pos`` (a light HTML tokenizer, enough for scanning)."""
     start = max(0, pos - _XSS_WINDOW)
     w = text[start:pos]
-    lw = w.lower()
+    lw = ascii_lower(w)
     so = lw.rfind("<script")
     if so > lw.rfind("</script"):
         gt = lw.find(">", so)
@@ -1003,8 +1035,7 @@ def xss_context(text: str, pos: int) -> XssCtx:
         # <script itself only counts when it is not inside an HTML comment
         if gt != -1 and not before.rfind("<!--") > before.rfind("-->"):
             return XssCtx("script", quote=_js_open_quote(w[gt + 1:]))
-    mw = _mask_raw(w)
-    lw = mw.lower()
+    lw = _mask_raw(lw)
     if lw.rfind("<!--") > lw.rfind("-->"):
         return XssCtx("comment")
     for tag in _RAW_TEXT_TAGS:
@@ -1014,14 +1045,10 @@ def xss_context(text: str, pos: int) -> XssCtx:
     opens = list(_TAG_OPEN.finditer(lw))
     if opens:
         lt = opens[-1].start()
-        q = _in_tag(mw[lt:])
+        tagtext = lw[lt:]
+        q = _in_tag(tagtext)
         if q is not None:
-            tagtext = lw[lt:]
-            if q:
-                vstart = tagtext.rfind(q)
-                m = re.search(r"([a-z_:][-a-z0-9_:.]*)\s*=\s*$", tagtext[:vstart])
-            else:
-                m = re.search(r"([a-z_:][-a-z0-9_:.]*)\s*=\s*[^\s\"'>=]*$", tagtext)
+            m = _ATTR_QUOTED.search(tagtext[:tagtext.rfind(q)]) if q else _ATTR_UNQUOTED.search(tagtext)
             return XssCtx("attr", quote=q, attr=m.group(1) if m else "")
     return XssCtx("html")
 
