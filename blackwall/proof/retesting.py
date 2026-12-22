@@ -13,7 +13,6 @@ from blackwall.proof.flows import (
     _body_params, _col, _cookies_of, _headers_of, _params_of, _scrub, _session_identity, _set_cookie,
     one_param_variant, plain_read,
 )
-from blackwall.proof.checks import _TOKEN_PARAM
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import replay
 from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
@@ -39,10 +38,37 @@ _NOTE_SESSION = ("the stored requests carry the session of the day the finding w
 _AUTH = ("cookie", "authorization")
 
 
-# A request parameter that is likely bound to a session (an anti-CSRF token, ViewState), by its name
-_SESSION_PARAM = re.compile(_TOKEN_PARAM + r"|sess(?:ion)?_?key|form_?key|crumb", re.I)
+# Names that are always a token bound to a session (an anti-CSRF token, ViewState), matched against the words of the
+# name (``_words``) joined with "_": state=open or max_tokens=5 must not keep a real fix from ever being "fixed"
+_TOKEN_NAME = re.compile(r"csrf|xsrf|authenticity|nonce(?:_|$)|viewstate|view_state(?:_|$)|"
+                         r"(?:^|_)(?:sess(?:ion)?_?key|form_?key|crumb)(?:_|$)")
 # Session headers that session_from_flow_id does not replace
 _KEPT_TOKENS = frozenset({"x-api-key", "x-auth-token", "x-access-token", "x-session-id", "x-session"})
+
+
+def _words(name: str) -> list[str]:
+    """The words of a parameter / header name, lower case: "RequestVerificationToken", "us_state", "meta.maxTokens"."""
+    return [w.lower() for w in re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", name)]
+
+
+def _random_looking(value: str) -> bool:
+    """No word(s), number, date or other short value: 8 or more characters with letters and digits, or 16 or more
+    letters in a row."""
+    return bool(re.search(r"[A-Za-z]{16}", value)) or (
+        len(value) >= 8 and bool(re.search(r"[A-Za-z]", value)) and bool(re.search(r"[0-9]", value)))
+
+
+def _is_token(name: str, values, header: bool = False) -> bool:
+    """A parameter (``header``: a header) that is likely bound to a session, by whole words of its name; where the
+    name is an ordinary word too (state=open, token_count=5) also by its value. No known value: by the name alone."""
+    words = _words(name)
+    if _TOKEN_NAME.search("_".join(words)):
+        return True
+    if words and words[-1].endswith("token"):            # token=, access_token=, formtoken=; not token=BTC, token=500
+        return not values or any(len(v) > 4 and v.lower() != "false" for v in values)
+    if any("token" in w for w in words) or "state" in words or (header and "session" in words):
+        return not values or any(_random_looking(v) for v in values)
+    return False
 
 
 def retest_schedule(proof: dict) -> list[int]:
@@ -164,14 +190,26 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
             d["req_headers"] = json.dumps(hs + new)
             fresh_vals = {k.lower(): v for k, v in _headers_of(sess_row)}
             d["_stale"] = sorted({k for k, _ in own if k.lower() not in names} | {
-                k for k, v in _headers_of(r) if k.lower() in _KEPT_TOKENS and fresh_vals.get(k.lower()) != v})
+                k for k, v in _headers_of(r) if k.lower() not in drop and fresh_vals.get(k.lower()) != v and (
+                    k.lower() in _KEPT_TOKENS or _is_token(k, (v,), header=True))
+                and not (proof["kind"] == "oast" and proof["oast_id"] in v.lower())})
         out[i] = d
     if (why := _still_one_param(proof, out)):
         raise ProofError(f"with the session of session_from_flow_id={sid} the proof would not test the same "
                          f"payload any more ({why}): retest without session_from_flow_id")
     if needs_session_witness(proof, out) and plain_read(sess_row):
-        out[-int(sid)] = _as_identity(sess_row, None, _WITNESS_AS_GUEST)
+        out[-int(sid)] = _as_guest(sess_row)
     return out, sorted(names)
+
+
+def _as_guest(sess_row) -> dict:
+    """The session flow without its session. An X-Api-Key next to a Cookie / Authorization stays: it is often the
+    application's own key, the same for every visitor, and without it even a dead session is answered differently."""
+    d = _as_identity(sess_row, None, _WITNESS_AS_GUEST)
+    hs = _headers_of(sess_row)
+    if any(k.lower() in _AUTH for k, _ in hs):
+        d["req_headers"] = json.dumps(json.loads(d["req_headers"]) + [[k, v] for k, v in hs if k.lower() == "x-api-key"])
+    return d
 
 
 def _cls(code) -> Optional[int]:
@@ -270,12 +308,33 @@ def _stale_token(p: dict, rows: dict) -> Optional[str]:
         payload = _changed_param(p, rows)
     params = _params_of(row)
     ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
-    kind, fields = _body_params(ctype, row["req_body"] or b"")
+    body = row["req_body"] or b""
+    kind, _names = _body_params(ctype, body)
     if kind == "multipart":
-        params |= {"body:" + f: () for f in fields}
-    names += [k for k, vs in params.items() if k != payload and _SESSION_PARAM.search(k.partition(":")[2])
+        for part in re.split(r"(?:^|\r?\n)--", body.decode("utf-8", "replace")):
+            head, _, value = part.replace("\r\n", "\n").partition("\n\n")
+            if (m := re.search(r'[;\s]name="?([^";\n]+)', head)):
+                params["body:" + m.group(1)] = (*params.get("body:" + m.group(1), ()), value)
+    elif kind == "json":
+        params = {k: tuple(v.strip('"') if k.startswith("body:") else v for v in vs) for k, vs in params.items()}
+    names += [k for k, vs in params.items() if k != payload and _is_token(k.partition(":")[2], vs)
               and not (p["kind"] == "oast" and any(p["oast_id"] in v.lower() for v in vs))]
     return ", ".join(_scrub(n) for n in names) or None
+
+
+def _token_accepted(p: dict, rows: dict, seen: list) -> bool:
+    """A differential / timing proof: its original / baseline carries the same old token, and every replay of it is a
+    page (no redirect, not empty) with exactly the stored pieces once dynamic values are masked. A refusal would show
+    there, so the token does not matter. Exactly: "the form has expired" can be one line of a large page."""
+    if p["kind"] not in ("differential", "timing"):
+        return False
+    fid = _witness_flows(p, rows)[0][0]
+    stored = _col(rows[fid], "resp_plain")
+    if stored is None:
+        stored = _col(rows[fid], "resp_body")
+    ds = [d for i, d in seen if i == fid]
+    return bool(ds and stored) and all(_cls(d.get("status_code")) == 2 and _like_stored(d, rows[fid]) is None
+                                       and _page_similarity(_body(d), stored) == 1.0 for d in ds)
 
 
 def _shows_marker(p: dict, row) -> bool:
@@ -313,7 +372,7 @@ def _replay_witness(p: dict, rows: dict, rp: Replayer, seen: list, sess_row) -> 
         if sess_row is not None and plain_read(sess_row):
             sid = int(sess_row["id"])
             rp.replay(sid, row=sess_row)
-            rp.replay(sid, row=rows.get(-sid) or _as_identity(sess_row, None, _WITNESS_AS_GUEST))
+            rp.replay(sid, row=rows.get(-sid) or _as_guest(sess_row))
         return
     done = {i for i, _d in seen}
     for fid, _first in _witness_flows(p, rows):
@@ -485,7 +544,8 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
             verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
         else:
             verdict, reason = _confirm(proof, rp, seen, res)
-            if verdict == "fixed" and fresh_session and (tok := _stale_token(proof, rows)):
+            if verdict == "fixed" and fresh_session and (tok := _stale_token(proof, rows)) \
+                    and not _token_accepted(proof, rows, seen):
                 verdict, reason = "inconclusive", (
                     f"the evidence is gone, but the finding's own request (flow {primary_flow(proof)}) still carries a "
                     f"token of the old session ({tok}), which session_from_flow_id does not replace: the target may have "

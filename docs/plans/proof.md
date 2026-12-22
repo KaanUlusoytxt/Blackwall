@@ -188,7 +188,7 @@ proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `
 Retest of a differential / timing proof whose value is a cookie: `session_from_flow_id` refreshes every session header and cookie EXCEPT that cookie, whose value each flow keeps (it is the parameter under test; the session identities are compared without it). A session flow carrying nothing besides that cookie, or whose Cookie header is not plain `name=value` pairs (a quoted value, a name twice, a piece without a name), is refused. Before any replay a retest checks that the flows are still the base request with one value changed (`_still_one_param`); if not (the payload would be gone, every variant the same request, the evidence "gone"), `inconclusive` with no request sent: never a false `fixed`.
 | `state_change` | the control action and the first read (the read is left out when the stored check flow already showed the marker: it was read after the exploit) |
 | `replay_marker` reflection | the control replays |
-| `replay_marker` access, `oast` | primary without a session: the control (access; without a control the owner flow, the owner's own view) / the request itself (oast); with a session: the `session_from_flow_id` flow (GET / HEAD, no body), replayed once with its session and once without any (both planned and charged up front, for `oast` the second one twice, the unused one refunded); the two answers must differ (`_same_answer`), else that session is not logged in or the page is public: `inconclusive`; without a session flow no `fixed`. The owner-as-A request has no stored answer: the retest's answer checks skip it (the proof judges it) |
+| `replay_marker` access, `oast` | primary without a session: the control (access; without a control the owner flow, the owner's own view) / the request itself (oast); with a session: the `session_from_flow_id` flow (GET / HEAD, no body), replayed once with its session and once without any (an `X-Api-Key` next to a Cookie / Authorization stays: it may be the application's own key; both planned and charged up front, for `oast` the second one twice, the unused one refunded); the two answers must differ (`_same_answer`), else that session is not logged in or the page is public: `inconclusive`; without a session flow no `fixed`. The owner-as-A request has no stored answer: the retest's answer checks skip it (the proof judges it) |
 
 `session_from_flow_id`: a History flow on the primary flow's origin (in scope; else 404) whose
 `authz.extract_session_headers` replace ALL session headers of every proof flow with the primary flow's session
@@ -198,12 +198,17 @@ the proof), or the
 proof flows carry a Cookie / Authorization the flow lacks (no old / new mix). Names only in the answer; a `fixed`
 with it notes that it rests on the flow being the same user.
 **No `fixed` with a token of the old session** (`_stale_token`): with `session_from_flow_id` only headers are replaced.
-When the finding's own request still carries a CSRF-like parameter (by name: csrf, xsrf, token, nonce, authenticity,
-state, session key, form key, crumb; in the query or a form / JSON / multipart body, not the parameter with the payload),
-a CSRF header the session flow has no value for, or an `X-Api-Key` / `X-Auth-Token` / `X-Access-Token` / `X-Session(-Id)`
-of another value, gone evidence is `inconclusive`: a target refuses such a request with a 200 page or a redirect back,
-which looks like a fix. Limits: a token under another name is not recognised; without `session_from_flow_id` a token
-that expired by itself is noticed only when the control action's answer changes.
+When the finding's own request still carries a CSRF-like parameter (in the query or a form / JSON / multipart body, not
+the parameter with the payload), a CSRF header the session flow has no value for, or a token header (`X-Api-Key`,
+`X-Session(-Id)`, or named like a token: `RequestVerificationToken`, `X-WP-Nonce`) of another value, gone evidence is
+`inconclusive`: a target refuses such a request with a 200 page or a redirect back, which looks like a fix. Names are
+compared by whole words (`_is_token`): csrf, xsrf, authenticity, nonce, view state, session key, form key, crumb always
+count; a name ending in "token" counts with a value of 5 or more characters; "state", "token" elsewhere in the name and,
+for headers, "session" only with a random-looking value (`state=open`, `max_tokens=5`, `estate_id=7` are ordinary
+parameters). Exception (`_token_accepted`): a `differential` / `timing` proof whose original / baseline, which carries the
+same token, is answered with exactly the stored page (dynamic values masked; not empty, no redirect). Limits: a token
+under another name is not recognised; without `session_from_flow_id` a token that expired by itself is noticed only when
+the control action's answer changes.
 The finding's status, proof_result and updated_at are never written; a retest that sent requests (replay_flow_ids not
 empty) is appended to the `retests` column (JSON list, newest 50; added by an idempotent migration; non-object
 entries are ignored when read). Agents: the checks of a verification through the same functions (ownership, strict
