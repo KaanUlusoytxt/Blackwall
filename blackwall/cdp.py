@@ -97,6 +97,18 @@ def _seed_prefs(profile: str) -> None:
 
 
 def _proxy_host(proxy: str) -> str:
+def _whole_text(value: Any) -> Any:
+    """``value`` with every lone surrogate replaced by U+FFFD. A page can cut an emoji in half
+    (``title.slice(0, 12)``); such a string cannot be encoded, so no JSON answer could carry it."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [_whole_text(v) for v in value]
+    if isinstance(value, dict):
+        return {_whole_text(k): _whole_text(v) for k, v in value.items()}
+    return value
+
+
     """Host part of a ``--proxy-server`` value (``[scheme://]host:port``)."""
     hostport = proxy.split("://", 1)[-1].split("/", 1)[0]
     if hostport.startswith("["):
@@ -247,6 +259,8 @@ class Browser:
                 except ValueError:
                     continue
                 self._push(msg)
+                if b"\\ud" in raw.lower():       # an escaped surrogate: a half emoji, or a whole one
+                    msg = _whole_text(msg)
 
     def _push(self, msg: dict) -> None:
         with self._cond:

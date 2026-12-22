@@ -141,6 +141,24 @@ def test_type_and_screenshot_name_an_open_dialog_at_once(session, monkeypatch):
         assert time.monotonic() - t0 < 3
 
 
+# -- half an emoji (a lone surrogate) from the page ----------------------------------------------
+def test_half_an_emoji_from_the_page_can_be_sent_as_json(session, monkeypatch):
+    out = _nav(session, "/half")
+    assert ascii(out["title"]) == ascii("Great deal \ufffd")      # ascii(): a surrogate in a failure report breaks xdist
+    JSONResponse(out)
+    monkeypatch.setattr(agentbrowser.manager, "_sessions", {"H": session})
+    JSONResponse(agentbrowser.manager.list())
+    JSONResponse(session.evaluate("({['k\\ud83d']: ['\\ud83d', '\\ud83d\\ude00']})"))
+    assert session.evaluate("'\\ud83d\\ude00'") == "\U0001f600"        # a whole one stays
+    with pytest.raises(agentbrowser.AgentBrowserError) as e:
+        session.evaluate("throw new Error('\\ud83d')")
+    JSONResponse(str(e.value))
+    _nav(session, "/dialogs")
+    out = session.click(selector="#half")
+    assert ascii(out["dialogs"][0]["message"]) == ascii("Great deal \ufffd")
+    JSONResponse(out)
+
+
 # -- type and key --------------------------------------------------------------------------------
 def test_type_counts_like_the_page_does(session):
     _nav(session, "/fields")
