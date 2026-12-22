@@ -7,6 +7,8 @@ import html
 import json
 import random
 import re
+import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -156,6 +158,14 @@ def test_finding_on_a_value_that_is_no_utf8_is_stored(api, scan_scope, lab):
     assert any("\\udce7ay'" in i["evidence"] for i in _issues(api, lab, "sqli"))
 
 
+def test_a_long_value_does_not_hide_the_proof(api, scan_scope, lab):
+    body = _parts((b'name="tag[]"', b"a"), (b'name="tag[]"', b"b" * 3000))
+    job = _scan(api, _flow(_port(lab), "POST", "/upload", MULTIPART, body), ["sqli"], ("body",))
+    assert len(job["found"]) == 1, job["log"]
+    [issue] = _issues(api, lab, "sqli")
+    assert "bbb'" in issue["evidence"] and "error-based" in issue["evidence"]
+
+
 def test_a_body_without_any_field_is_logged(api, scan_scope, lab):
     job = _scan(api, _flow(_port(lab), "POST", "/x", MULTIPART, b"\xff\xfe"), ["sqli"], ("body",))
     assert any("no field found in the request body" in line for line in job["log"])
@@ -207,8 +217,22 @@ def test_strip_reflections_forms():
     for echo in (p, html.escape(p), php, quote(p, safe=""), quote(p, safe="").lower(), quote(p, safe="!'()*~"),
                  json.dumps(p)[1:-1], json.dumps(p, ensure_ascii=False)[1:-1].replace("/", "\\/")):
         assert active.strip_reflections(f"x{echo}y", [p]) == "xy", echo
+    # a payload that itself holds encoded text, and pages that encode only some of the characters
+    for p in ("a&amp;b", "%2527 %27", "\\\\&'", "\\u005c\\", "&amp;\\\\%25\"", "\\\"\\\""):
+        for echo in (p, html.escape(p), quote(p, safe=""), json.dumps(p)[1:-1],
+                     p.replace('"', '\\"')):
+            assert active.strip_reflections(f"x{echo}y", [p]) == "xy", (p, echo)
     assert active.strip_reflections("x&y", ["&"]) == active.strip_reflections("x&amp;y", ["&"]) == "xy"
     assert active.strip_reflections("11 A a", ["1", "a"]) == " A "        # letters and digits: as they are
+
+
+@pytest.mark.parametrize("payload,page", [
+    ("\\" * 40 + "x", "\\" * 2000), ('\\"' * 40 + "x", '\\\\"' * 2000), ('\\"' * 40 + "x", '\\\\\\"' * 2000),
+    ("&amp;" * 40 + "x", "&amp;amp;" * 1000), ("%25" * 40 + "x", "%2525" * 1000)])
+def test_strip_reflections_does_not_backtrack(payload, page):
+    # in a process of its own: the exponential match would hold the GIL for hours
+    code = "import sys; from blackwall import active; assert active.strip_reflections(sys.argv[2], [sys.argv[1]]) == sys.argv[2]"
+    subprocess.run([sys.executable, "-c", code, payload, page], check=True, timeout=20)
 
 
 def test_similar_gives_difflibs_answer():

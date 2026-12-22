@@ -532,9 +532,10 @@ class Resp:
         return next((v for k, v in self.headers if k.lower() == n), "")
 
 
-def _echo_forms(c: str) -> str:
+def _echo_forms(c: str, raw_first: str = "") -> str:
     """Regex for one character as a page may echo it: raw, as an HTML reference (``&#39;``, ``&#039;``, ``&#x27;``,
-    ``&quot;``), URL-encoded or escaped for a JSON / JS string. Encoded forms first: ``&`` also starts ``&amp;``."""
+    ``&quot;``), URL-encoded or escaped for a JSON / JS string. Encoded forms first (``&`` also starts ``&amp;``),
+    except for the characters in ``raw_first``. Atomic: the first form that fits is final, so a match never backtracks."""
     if c.isascii() and c.isalnum():
         return c
     n = ord(c)
@@ -548,14 +549,26 @@ def _echo_forms(c: str) -> str:
         forms.append(re.escape("\\" + c))
     elif c == " ":
         forms.append(r"\+")
-    return "(?:" + "|".join([*forms, re.escape(c)]) + ")"
+    forms.insert(0 if c in raw_first else len(forms), re.escape(c))
+    return "(?>" + "|".join(forms) + ")"
+
+
+def _echo_regex(payload: str) -> str:
+    """Regex for ``payload`` as a page may echo it. ``&``, ``%`` and a backslash also start their own encoded form, so
+    which one the page wrote is not known from the character alone: each way is tried for the whole payload (at most
+    8 patterns). A choice per character would take exponential time on a run of backslashes."""
+    ways = [""]
+    for c in "&%\\":
+        if c in payload:
+            ways += [w + c for w in ways]
+    return "|".join("".join(_echo_forms(c, w) for c in payload) for w in ways)
 
 
 def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
     """``text`` without the payloads as the page may echo them (raw, HTML-, URL- or JSON-encoded)."""
     for p in payloads:
         if p:
-            text = re.sub("".join(map(_echo_forms, p)), "", text)
+            text = re.sub(_echo_regex(p), "", text)
     return text
 
 

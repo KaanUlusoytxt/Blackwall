@@ -256,6 +256,8 @@ async def _run_scan(job: dict, bases: list) -> None:
             if r is not None and r.req is not None and r.raw is not None:
                 fid = target._store(conn, "scanner", r.req, r.raw, time.time() - r.elapsed)
             sp = urlsplit(cur["url"])
+            if len(payload) > 510:         # a long original value must not push the injected end and the proof out
+                payload = f"{payload[:200]} ... {payload[-300:]}"
             issue = {"type": itype, "key": f"{itype}|{passive.key_host(cur['url'])}|{sp.path}|{ip.label}",
                      # bytes of the original value that are no UTF-8 are shown as \udcXX (SQLite stores no such text)
                      "evidence": f"payload: {payload}\n{evidence}"[:2000].encode("utf-8", "backslashreplace").decode(),
