@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from types import SimpleNamespace
 
@@ -36,7 +37,7 @@ def _site(out_port: int):
                     f'<form method="post" action="/post-form"><input name="q"></form>'
                     f'<form method="get" action="/search"><input name="q"></form>').encode()
         elif path in ("/a", "/b?x=1", "/logout", "/account/delete", "/skipme", "/admin", "/secret.bak") \
-                or path.startswith(("/search", "/p")):
+                or path.startswith("/search") or re.fullmatch(r"/p\d+", path):   # not every /p...: a random name may start with p
             body = f'<a href="/p{len(path)}">more</a> page {path}'.encode()
         else:
             return Srv.reply(b"nope", "404 Not Found", "Content-Type: text/plain\r\n")
