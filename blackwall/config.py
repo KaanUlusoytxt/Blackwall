@@ -3,7 +3,9 @@
 The web process and the mitmproxy addon run as separate processes, so settings
 that both must see live in a small JSON file (``blackwall_config.json`` next to
 the DB, overridable via ``BLACKWALL_CONFIG``). The web UI writes it; the proxy
-addon re-reads it per request (cached by mtime).
+addon re-reads it per request (cached by the file's identity, time and size). A save
+replaces the file in one step. A file that is there but cannot be read never means
+"no scope": the last good config stays, and with none nothing is in scope.
 
 Config shape::
 
@@ -28,11 +30,14 @@ Repeater, Intruder, Raw), overwriting any existing header with the same name.
 from __future__ import annotations
 
 import fnmatch
+import errno
 import ipaddress
 import json
 import logging
 import os
 import re
+import secrets
+import stat
 import threading
 from pathlib import Path
 
@@ -42,10 +47,10 @@ from blackwall import paths
 BLOCKED_REASON = "BLOCKED (out of scope)"
 
 _DB_PATH = paths.default_db()
-CONFIG_PATH = Path(os.environ.get("BLACKWALL_CONFIG", _DB_PATH.parent / "blackwall_config.json"))
+CONFIG_PATH = Path(os.environ.get("BLACKWALL_CONFIG") or _DB_PATH.parent / "blackwall_config.json")
 
 _lock = threading.RLock()
-_cache: dict = {"mtime": None, "data": None}
+_cache: dict = {"mtime": None, "data": None}      # "mtime": the file's _stamp
 
 
 # -- host spelling -------------------------------------------------------------
@@ -206,6 +211,16 @@ def _seed() -> dict:
     })
 
 
+# The one allowed host of a config that could not be read: scope on, and no real name matches (".invalid" never
+# resolves), so every check that takes the scope from the config refuses. The UI shows it in the scope list.
+UNREADABLE_HOST = "blackwall-config-unreadable.invalid"
+
+
+def _closed() -> dict:
+    """What applies when the config file exists but cannot be read and no good one was ever loaded."""
+    return _normalize({"scope_enabled": True, "allowed_hosts": [UNREADABLE_HOST], "cage_allow_hosts": []})
+
+
 # -- directory identity pin ----------------------------------------------------
 # The engine and the proxy read the config (and plugins) BY PATH. A confined process that can rename a
 # parent of that directory and create a new one at the same path could otherwise feed them its own
@@ -250,33 +265,90 @@ def load() -> dict:
     """Return the current config, re-reading the file when it has changed."""
     if not dir_pin_ok(CONFIG_PATH.parent):
         with _lock:
-            return _cache["data"] if _cache["data"] is not None else _seed()
+            return _cache["data"] if _cache["data"] is not None else _closed()
     try:
-        mtime = CONFIG_PATH.stat().st_mtime
-    except OSError:
-        mtime = None
-
-    with _lock:
-        if mtime is not None and _cache["mtime"] == mtime and _cache["data"] is not None:
-            return _cache["data"]
-
-    if mtime is None:
+        stamp = _stamp(CONFIG_PATH.stat())
+    except FileNotFoundError:
         data = _seed()
         try:
             save(data)
         except OSError:
             pass
         return data
-
-    try:
-        data = _normalize(json.loads(CONFIG_PATH.read_text("utf-8")))
-    except Exception:
-        data = _seed()
+    except OSError as exc:
+        return _unreadable(exc)
 
     with _lock:
-        _cache["mtime"] = mtime
+        if _cache["mtime"] == stamp and _cache["data"] is not None:
+            return _cache["data"]
+
+    try:
+        raw = json.loads(CONFIG_PATH.read_text("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("not a JSON object")
+        data = _normalize(raw)
+    except Exception as exc:  # noqa: BLE001 - whatever is wrong with it, it must not open the scope
+        return _unreadable(exc)
+
+    with _lock:
+        _cache["mtime"] = stamp
         _cache["data"] = data
+        _unreadable_seen.clear()
     return data
+
+
+def _stamp(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+_unreadable_seen: set[str] = set()
+
+
+def _unreadable(exc: Exception) -> dict:
+    """The config to use while the file cannot be read: the last good one, else a closed one. Not cached, so the
+    file counts again as soon as it can be read. Logged once per reason."""
+    msg = f"{type(exc).__name__}: {exc}"
+    with _lock:
+        last, new = _cache["data"], msg not in _unreadable_seen
+        _unreadable_seen.add(msg)
+    if new:
+        _log.error("the config file %s could not be read (%s); %s", CONFIG_PATH, msg,
+                   "the last good settings stay in use" if last is not None else
+                   "nothing is in scope until it is repaired or the settings are saved again")
+    return last if last is not None else _closed()
+
+
+def update(change) -> dict:
+    """``change(config) -> new config``, saved. Nothing else in this process saves in between, so two settings
+    changed at the same time are both kept (``load`` + ``save`` by hand loses one of them)."""
+    with _lock:
+        return save(change(dict(load())))
+
+
+def _write(text: str) -> tuple:
+    """Replace the config file in one step (a reader, or a crash, sees the old file or the new one, never a part)
+    and return its stamp. A symlink stays one: the file it leads to is replaced. Caller holds ``_lock``."""
+    path = Path(os.path.realpath(CONFIG_PATH))
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        try:
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w", encoding="utf-8") as f:
+                if path.exists():
+                    os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+                stamp = _stamp(os.fstat(f.fileno()))
+            os.replace(tmp, path)
+            return stamp
+        finally:
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        # a file that can be written but not replaced: mounted on its own into a container, or in a read-only directory
+        if exc.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+    path.write_text(text, "utf-8")
+    return _stamp(path.stat())
 
 
 def save(data: dict) -> dict:
@@ -286,14 +358,11 @@ def save(data: dict) -> dict:
         raise OSError(f"config directory {CONFIG_PATH.parent} changed identity since startup; not writing")
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     dir_pin_ok(CONFIG_PATH.parent)                    # first sight of a directory we just created
-    CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
-    try:
-        mtime = CONFIG_PATH.stat().st_mtime
-    except OSError:
-        mtime = None
+    text = json.dumps(data, indent=2, ensure_ascii=False)
     with _lock:
-        _cache["mtime"] = mtime
+        _cache["mtime"] = _write(text)
         _cache["data"] = data
+        _unreadable_seen.clear()
     return data
 
 
@@ -465,7 +534,10 @@ def host_in_scope(host: str, data: dict | None = None) -> bool:
 
 
 def out_of_scope_note(host: str, data: dict | None = None) -> str:
-    """`` (excluded by 'entry')`` when an exclusion is why the host is out of scope, else ''."""
+    """`` (excluded by 'entry')`` when an exclusion is why the host is out of scope, else ''. Also says so when
+    everything is out of scope because the config file could not be read."""
+    if UNREADABLE_HOST in ((data if data is not None else load()).get("allowed_hosts") or ()):
+        return " (Blackwall's config file could not be read; see its log and save the scope again)"
     e = excluded_by(host, data)
     return f" (excluded by '{e}')" if e else ""
 
