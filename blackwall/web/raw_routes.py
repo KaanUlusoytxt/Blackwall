@@ -29,7 +29,7 @@ class RawSendRequest(BaseModel):
     h2_malformed: bool = False       # h2: outbound validation/normalization off (smuggling)
     smuggle: bool = False            # h2 smuggle + follow-up request mode
     rounds: int = 1                  # smuggle modunda otomatik tekrar
-    mode: str = "crlf"               # crlf | lf | escape (1.1 only)
+    mode: str = "crlf"               # crlf | lf | escape (HTTP/2: the body only)
     request1: str = ""
     request2: Optional[str] = None   # second request on the same socket/connection
     timeout: float = 10.0
@@ -139,10 +139,10 @@ async def _run_raw_repeat(job_id: str) -> None:
                     pool = resps
                 else:
                     pool = resps[-1:]
+                # no response to test (timeout, reset, no second answer): a negated pattern must not "match" on nothing
+                pool = [r for r in pool if r]
                 found = [bool(rx.search(r.decode("latin-1"))) for r in pool]
-                hit = (not any(found)) if job["stop_negate"] else any(found)
-                # no response to test (error round): a negated pattern must not "match" on nothing
-                trigger = hit and bool(pool)
+                trigger = bool(pool) and ((not any(found)) if job["stop_negate"] else any(found))
             row["matched"] = trigger
             job["rows"].append(row)
             job["last_responses"] = info
@@ -226,21 +226,24 @@ async def api_raw_send(reqdata: RawSendRequest):
         raise HTTPException(400, "port 1-65535 arası olmalı")
     _require_scope(host)
     sni = reqdata.sni.strip() if reqdata.sni else None
-    # Add the configured global (researcher) headers to the raw request text too.
-    reqdata.request1 = config.inject_into_raw_text(reqdata.request1, mode=reqdata.mode)
+    # Add the configured global (researcher) headers to the raw request text too. (An HTTP/2 request's head is
+    # always read line by line; its mode concerns the body.)
+    head_mode = "crlf" if reqdata.smuggle or reqdata.http_version == "2" else reqdata.mode
+    reqdata.request1 = config.inject_into_raw_text(reqdata.request1, mode=head_mode)
     if reqdata.request2:
-        reqdata.request2 = config.inject_into_raw_text(reqdata.request2, mode=reqdata.mode)
+        reqdata.request2 = config.inject_into_raw_text(reqdata.request2, mode=head_mode)
 
     def _h2_req(text: str) -> dict:
         # Pseudo-header lines (":path: ...") override the request line (HTTP/2 only).
         text, pseudo = raw.split_pseudo(text)
+        head, _, body_text = text.partition("\n\n")
         try:
-            method, path, headers, body = tools.parse_request(text)
+            method, path, headers, _none = tools.parse_request(head)
+            # the body bytes as on HTTP/1.1: a CR in it is what an H2.TE / H2.CL payload is made of
+            body = raw.encode_payload(body_text, reqdata.mode)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
-        authority = tools.host_header(headers) or (
-            host if reqdata.port == 443 else f"{host}:{reqdata.port}"
-        )
+        authority = tools.host_header(headers) or _authority(host, reqdata.port)
         return {"method": method, "path": path, "headers": headers,
                 "body": body, "authority": authority, "pseudo": pseudo}
 
@@ -359,6 +362,10 @@ class RaceRequest(BaseModel):
     allow_foreign_host: bool = False
 
 
+def _authority(host: str, port: int) -> str:
+    return raw.url_host(host) if port == 443 else f"{raw.url_host(host)}:{port}"
+
+
 _GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
 
 
@@ -419,7 +426,7 @@ async def api_race_run(reqdata: RaceRequest):
         for method, path, headers, _b in parsed:
             names = hostguard.header_names(method, path, config.apply_to_pairs(headers))
             if reqdata.sync_mode == "single-packet":
-                names.append((":authority", tools.host_header(headers) or host))
+                names.append((":authority", tools.host_header(headers) or raw.url_host(host)))
             if sni:
                 names.append(("TLS SNI", sni))
             v = _agent_names_or_403(names, host)
@@ -434,7 +441,7 @@ async def api_race_run(reqdata: RaceRequest):
         applied = []
         for method, path, headers, body in parsed:
             h, n = await asyncio.to_thread(
-                session.apply_jar, jar_cfg, "race", tools.resolve_url(jar_scheme, host, port, path), headers, True)
+                session.apply_jar, jar_cfg, "race", tools.resolve_url(jar_scheme, raw.url_host(host), port, path), headers, True)
             applied.append((method, path, h, body))
             jar_notes += n
         parsed = applied
@@ -444,7 +451,8 @@ async def api_race_run(reqdata: RaceRequest):
         group, shown = [], []
         for method, path, headers, body in parsed:
             headers = config.apply_to_pairs(headers)      # global (researcher) headers
-            authority = tools.host_header(headers) or (host if port == 443 else f"{host}:{port}")
+            body = httpsend.fix_multipart_crlf(headers, body)      # as in last-byte mode
+            authority = tools.host_header(headers) or _authority(host, port)
             group.append({"method": method, "path": path, "headers": headers,
                           "body": body, "authority": authority})
             shown.append(_render_h2_request(method, path, authority, headers, body))
@@ -460,7 +468,7 @@ async def api_race_run(reqdata: RaceRequest):
         wires = []
         with httpx.Client() as client:
             for method, path, headers, body in parsed:
-                url = tools.resolve_url(scheme, host, port, path)
+                url = tools.resolve_url(scheme, raw.url_host(host), port, path)
                 req, _ = httpsend.build_request(
                     client, method=method, url=url, headers=headers,
                     body=httpsend.fix_multipart_crlf(headers, body), tool="race")
@@ -478,7 +486,7 @@ async def api_race_run(reqdata: RaceRequest):
     sep = "\r\n\r\n--- next request ---\r\n\r\n"
     result["group_size"] = len(texts)
     if netguard.agent_ctx.get():
-        if not result.get("error"):
+        if result.get("results"):
             result.update(pre.info())
     result["session_notes"] = jar_notes
     result["sent_request"] = sep.join(shown)
