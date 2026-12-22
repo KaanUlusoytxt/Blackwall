@@ -105,6 +105,26 @@ def test_breakout_rule_is_shared_with_the_scanner():
     assert broke
 
 
+@pytest.mark.parametrize("before,marker,after", [
+    ("<title>'</title<iframe src=\"</title>", '" onx=zq x="', ""),        # the title ends at the second </title
+    ("<title></titles><input value=\"", '" onx=zq x="', "\"></title>"),   # ... and the marker is text of the title
+    ("<style></style-x><input value=\"", '" onx=zq x="', "\"></style>"),
+    ("<textarea>", "zq</textarea<b>7x", "</textarea>"),
+    ("<title>", "zq</title", "s</title>"),
+    ("<script>var a=1;</scripts>/*", "zq<b>7x", "*/</script>"),
+    ("<title-x>", "zq</title>7x", "</title-x>"),                          # another element: the end tag closes nothing
+    ("<scripts>", "zq'7x", "</scripts>"),
+])
+def test_a_tag_name_must_be_complete(before, marker, after):
+    assert active.reflection_breaks_out(before + marker + after, marker)[0] is False
+
+
+@pytest.mark.parametrize("end", ["</title>", "</title >", "</title\n>", "</TITLE/>"])
+def test_a_complete_end_tag_still_breaks_out(end):
+    assert active.reflection_breaks_out(f"<title>zq{end}<b>7x</title>", f"zq{end}<b>7x")[0]
+    assert active.xss_context(f"<title>a{end}C", 8 + len(end)).kind == "html"
+
+
 # -- the answer must be a page the browser draws, in characters the engine reads as the browser does -------------------
 SCRIPT = "<script>zq17()</script>"
 HTML = [["Content-Type", "text/html"]]

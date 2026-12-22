@@ -977,11 +977,21 @@ def _in_tag(tagtext: str) -> Optional[str]:
     return q
 
 
-_RAW_OPEN = re.compile(r"<(script|style|textarea|title)\b")
+_NAME_END = " \t\n\f\r/>"                    # one of these ends a tag name: </title<b> and <title-x> are other tags
+_RAW_OPEN = re.compile(rf"<(script|style|textarea|title)(?=[{_NAME_END}])")
+_RAW_CLOSE = {t: re.compile(rf"</{t}(?=[{_NAME_END}])") for t in ("script", *_RAW_TEXT_TAGS)}
 # the attribute whose value is open at the end of a tag's text; each run of name characters is tried only once
 _ATTR_NAME = r"(?<![-a-z0-9_:.])[-0-9.]*([a-z_:][-a-z0-9_:.]*)\s*=\s*"
 _ATTR_QUOTED = re.compile(_ATTR_NAME + "$")
 _ATTR_UNQUOTED = re.compile(_ATTR_NAME + r"[^\s\"'>=]*$")
+
+
+def _rfind_tag(lw: str, tag: str) -> int:
+    """Where the last ``tag`` (``<name`` or ``</name``) with a complete name starts, or -1."""
+    at = lw.rfind(tag)
+    while at >= 0 and lw[at + len(tag):at + len(tag) + 1] not in tuple(_NAME_END):
+        at = lw.rfind(tag, 0, at)
+    return at
 
 
 def _mask_raw(lw: str) -> str:
@@ -996,12 +1006,12 @@ def _mask_raw(lw: str) -> str:
         gt = lw.find(">", pos)
         if gt < 0:
             break
-        end = lw.find("</" + m[1], gt)
-        if end < 0:
+        end = _RAW_CLOSE[m[1]].search(lw, gt)
+        if not end:
             unclosed.add(m[1])
             continue
-        out += [lw[done:gt + 1], " " * (end - gt - 1)]
-        done = pos = end
+        out += [lw[done:gt + 1], " " * (end.start() - gt - 1)]
+        done = pos = end.start()
     return "".join(out) + lw[done:]
 
 
@@ -1010,8 +1020,8 @@ def xss_context(text: str, pos: int) -> XssCtx:
     start = max(0, pos - _XSS_WINDOW)
     w = text[start:pos]
     lw = ascii_lower(w)
-    so = lw.rfind("<script")
-    if so > lw.rfind("</script"):
+    so = _rfind_tag(lw, "<script")
+    if so > _rfind_tag(lw, "</script"):
         gt = lw.find(">", so)
         before = _mask_raw(lw[:so])
         # inside a script element a <!-- does not open a comment (only JS's own line comment); the open
@@ -1022,8 +1032,8 @@ def xss_context(text: str, pos: int) -> XssCtx:
     if lw.rfind("<!--") > lw.rfind("-->"):
         return XssCtx("comment")
     for tag in _RAW_TEXT_TAGS:
-        o = lw.rfind("<" + tag)
-        if o > lw.rfind("</" + tag) and lw.find(">", o) != -1:
+        o = _rfind_tag(lw, "<" + tag)
+        if o > _rfind_tag(lw, "</" + tag) and lw.find(">", o) != -1:
             return XssCtx("rawtext", tag=tag)
     opens = list(_TAG_OPEN.finditer(lw))
     if opens:
