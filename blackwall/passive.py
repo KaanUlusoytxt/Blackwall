@@ -14,12 +14,15 @@ interesting HTML comments, JWTs, missing Content-Type.
 """
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import re
+import sqlite3
 import time
+from itertools import islice
 from typing import Callable, Optional
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -175,10 +178,12 @@ STACK = re.compile(
     # frames without line numbers: "(Unknown Source)", "(Native Method)"
     r"at [a-zA-Z0-9_$./]+\((?:[A-Za-z0-9_$]+\.java:\d+|Unknown Source|Native Method)\)|"
     r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
-    r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
+    # one start per run of names and a bounded length: linear on "System.System.System..."
+    r"(?<![A-Za-z.])System\.[A-Za-z.]{1,200}Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
 SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
                      r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
                      r"sk_live_[0-9a-zA-Z]{24,})")
+MAX_SECRETS = 10          # different secrets reported per response
 PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
                         r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 # The body patterns below must stay linear on hostile bodies: ``re`` holds the GIL, so a
@@ -339,7 +344,7 @@ def check_flow(f: dict) -> list[dict]:
 
     # security headers (once per host, on HTML 2xx pages)
     if html and 200 <= status < 300:
-        csp = _h1(rh, "content-security-policy")
+        csp = ", ".join(_h(rh, "content-security-policy")).lower()     # the browser enforces every policy sent
         if not csp:
             add("csp-missing", "", "", url, where="/")
         if not _h1(rh, "x-frame-options") and "frame-ancestors" not in csp:
@@ -364,10 +369,9 @@ def check_flow(f: dict) -> list[dict]:
             add("cookie-samesite", name, sc[:200], f"cookie: {name}", where="/")
 
     # parameters: reflection, open redirect, sensitive data in URL
-    params = _params(url, qh, f.get("req_body"))
+    params = _params(url, qh, f.get("req_body"))      # decoded once, as the server does: never decode again
     location = _h1(rh, "location")
     for k, v in params:
-        v = unquote_plus(v) if "%" in v or "+" in v else v
         if location and re.match(r"(?i)^(https?:)?//", v) and location.startswith(v[:60]):
             add("open-redirect", f"{path}|{k}", f"{k}={v} → Location: {location}", f"parameter: {k}")
         if len(v) >= 4 and body and v in body and not v.isdigit() and v.lower() not in ("true", "false", "null"):
@@ -390,16 +394,18 @@ def check_flow(f: dict) -> list[dict]:
             reqtext += "\n" + f["req_body"][:20000].decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-    m = JWT.search(reqtext)
-    if m:
+    jwts = list(dict.fromkeys(m.group(0) for m in islice(JWT.finditer(reqtext), 20)))
+    for token in jwts:
         import base64
         try:
-            head = json.loads(base64.urlsafe_b64decode(m.group(0).split(".")[0] + "=="))
+            head = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
             if str(head.get("alg", "")).lower() == "none":
-                add("jwt-none", "", m.group(0)[:80], "alg: none", where="/")
+                add("jwt-none", "", token[:80], "alg: none", where="/")
+                break
         except Exception:  # noqa: BLE001
             pass
-        add("jwt", "", m.group(0)[:80], url, where="/")
+    if jwts:
+        add("jwt", "", jwts[0][:80], url, where="/")
 
     # CORS
     acao = _h1(rh, "access-control-allow-origin")
@@ -407,8 +413,9 @@ def check_flow(f: dict) -> list[dict]:
     origin = _h1(qh, "origin")
     if acao:
         if acao == "null":
-            # without credentials a null-origin page can only read what any page could
-            add("cors-null", path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
+            # without credentials a null-origin page can only read what any page could. The two cases have
+            # their own key: record() keeps the first severity of a key, so one would hide the other
+            add("cors-null", f"{path}|credentials" if acac else path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
                 "" if acac else "no Access-Control-Allow-Credentials: true, so no session data is exposed",
                 severity=None if acac else "info")
         elif origin and acao == origin and acac and urlsplit(origin).hostname != host:
@@ -437,15 +444,19 @@ def check_flow(f: dict) -> list[dict]:
         m = BODY_VERSION.search(sample) if any(h in low for h in BODY_VERSION_HINTS) else None
         if m:
             add("version-disclosure", f"body|{m.group(0)}", m.group(0), url, where=path)
-        m = SECRETS.search(sample)
-        if m:
-            add("secret-in-response", f"{path}|{m.group(0)[:20]}", m.group(0)[:60] + "…")
+        secrets: dict[str, str] = {}             # key part -> value: one issue each, at most MAX_SECRETS
+        for m in SECRETS.finditer(sample):
+            secrets.setdefault(m.group(0)[:20], m.group(0))
+            if len(secrets) >= MAX_SECRETS:
+                break
+        for prefix, value in secrets.items():
+            add("secret-in-response", f"{path}|{prefix}", value[:60] + "…")
         ips = PRIVATE_IP.finditer(sample) if any(h in sample for h in PRIVATE_IP_HINTS) else ()
         for ip in sorted({x.group(0) for x in ips})[:5]:
             add("private-ip", ip, ip, url, where="/")
         emails = sorted({x.group("addr") for x in EMAIL.finditer(sample)})[:10] if "@" in sample else []
-        if emails:
-            add("email-disclosure", ",".join(emails), ", ".join(emails), url)
+        for email in emails:
+            add("email-disclosure", email, email, url)
         if any(h in low for h in DIR_HINTS) and \
                 re.search(r"(?i)<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", sample):
             add("directory-listing", path, "Index of …")
@@ -530,56 +541,108 @@ def flow_for_check(row) -> dict:
     text = ""
     if body:
         try:
-            text = body[:1_000_000].decode("utf-8")
+            # a character split by the cut is left out; it does not make the page "not UTF-8"
+            text = codecs.getincrementaldecoder("utf-8")().decode(body[:1_000_000], final=len(body) <= 1_000_000)
         except UnicodeDecodeError:
             text = body[:1_000_000].decode("latin-1")
     return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
             "path": row["path"], "method": row["method"], "source": row["source"],
             "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
             "req_body": row["req_body"], "status_code": row["status_code"],
-            "resp_headers": resp_headers, "resp_text": text}
+            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": (body or b"")[:1_000_000]}
 
 
-def _plugin_checks(conn, row, f: dict) -> None:
+def _text(v, limit: int) -> str:
+    """A plugin's value as text SQLite can store (None -> "", a lone surrogate -> "?")."""
+    return ("" if v is None else str(v))[:limit].encode("utf-8", "replace").decode("utf-8")
+
+
+def _plugin_checks(row, f: dict) -> list[dict]:
+    """Issues of the plugins' passive_check for one flow. An issue that cannot be used goes to the plugin
+    log; it stops neither the other issues nor the scanner."""
     from blackwall import plugins
-    from blackwall.plugin_api import Request, Response
+    from blackwall.plugin_api import CONFIDENCES, Request, Response
     if f["status_code"] is None or not plugins.has("passive_check"):
-        return
+        return []
     req = Request(f["method"], f["url"], [[k, v] for k, v in f["req_headers"]], f["req_body"] or b"")
-    resp = Response(f["status_code"], row["reason"] or "", [[k, v] for k, v in f["resp_headers"]],
-                    f["resp_text"].encode("utf-8", "surrogateescape"))
+    resp = Response(f["status_code"], row["reason"] or "", [[k, v] for k, v in f["resp_headers"]], f["resp_bytes"])
+    path = (f["path"] or "/").split("?", 1)[0]
+    out = []
     for p, issue in plugins.passive(req, resp):
-        t = plugins.register_issue_type(p, issue)
-        path = (f["path"] or "/").split("?", 1)[0]
-        record(conn, {"type": t, "key": issue.key or f"{t}|{key_host(f['url'], f['host'])}|{path}",
-                      "evidence": issue.evidence[:2000], "detail": issue.detail[:1000], "path": path,
-                      "severity": issue.severity if issue.severity in SEV_ORDER else "info",
-                      "confidence": issue.confidence}, f)
+        try:
+            t = plugins.register_issue_type(p, issue)
+            out.append({"type": t, "path": path,
+                        "key": _text(issue.key, 2000) or f"{t}|{key_host(f['url'], f['host'])}|{path}",
+                        "evidence": _text(issue.evidence, 2000), "detail": _text(issue.detail, 1000),
+                        "severity": issue.severity if issue.severity in SEV_ORDER else "info",
+                        "confidence": issue.confidence if issue.confidence in CONFIDENCES else "firm"})
+        except Exception as exc:  # noqa: BLE001
+            plugins._fail(p, "passive_check", exc)
+    return out
+
+
+def _stopped_early(flow_id: int, exc: BaseException) -> None:
+    # a single odd response must not stop the scanner, but its remaining checks are lost (the flow is not
+    # scanned again): say so
+    logging.getLogger("blackwall.passive").warning(
+        "passive checks of flow %s stopped early: %s: %s", flow_id, type(exc).__name__, exc)
+
+
+def _bookmark(conn) -> Optional[str]:
+    row = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
+    return row["value"] if row else None
 
 
 def scan_new(conn, batch: int = 300) -> int:
-    """Passively scan flows not scanned yet. Returns how many flows were checked."""
+    """Passively scan flows not scanned yet. Returns how many flows were checked.
+
+    The checks run first; their issues and the bookmark are then written in one transaction, and only when
+    the same flows and bookmark are still there. New / open project (and a rescan) can replace them while
+    the checks run: the batch is then dropped (returns 0), and the next call reads what is there now."""
     init(conn)
-    row = conn.execute("SELECT value FROM scan_meta WHERE key='passive_upto'").fetchone()
-    upto = int(row["value"]) if row else 0
-    rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (upto, batch)).fetchall()
+    mark = _bookmark(conn)
+    rows = conn.execute("SELECT * FROM flows WHERE id > ? ORDER BY id LIMIT ?", (int(mark or 0), batch)).fetchall()
+    if not rows:
+        return 0
+    results: list[tuple[dict, list[dict]]] = []
     for r in rows:
         if r["source"] in ("blocked", "scanner", "intruder", "authz"):   # attack traffic would only add noise
-            upto = r["id"]
             continue
-        f = flow_for_check(r)
+        issues: list[dict] = []
         try:
-            for issue in check_flow(f):
-                record(conn, issue, f)
-        except Exception as exc:  # noqa: BLE001 — a single odd response must not stop the scanner, but its
-            # remaining checks are lost (the flow is not scanned again): say so
-            logging.getLogger("blackwall.passive").warning(
-                "passive checks of flow %s stopped early: %s: %s", r["id"], type(exc).__name__, exc)
-        _plugin_checks(conn, r, f)
-        upto = r["id"]
-    if rows:
+            f = flow_for_check(r)
+        except Exception as exc:  # noqa: BLE001
+            _stopped_early(r["id"], exc)
+            continue
+        try:
+            issues += check_flow(f)
+        except Exception as exc:  # noqa: BLE001
+            _stopped_early(r["id"], exc)
+        issues += _plugin_checks(r, f)
+        results.append(({"id": f["id"], "host": f["host"], "url": f["url"]}, issues))
+    last = rows[-1]["id"]
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now = conn.execute("SELECT id, created_at, url FROM flows WHERE id > ? AND id <= ? ORDER BY id",
+                           (int(mark or 0), last)).fetchall()
+        if _bookmark(conn) != mark or [tuple(r) for r in now] != [(r["id"], r["created_at"], r["url"]) for r in rows]:
+            conn.execute("ROLLBACK")
+            return 0
+        for ref, issues in results:
+            for issue in issues:
+                try:
+                    record(conn, issue, ref)
+                except sqlite3.OperationalError:        # the database itself (disk full, ...): retry the batch
+                    raise
+                except Exception as exc:  # noqa: BLE001 - a value SQLite cannot store
+                    _stopped_early(ref["id"], exc)
         conn.execute("INSERT INTO scan_meta (key, value) VALUES ('passive_upto', ?)"
-                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(upto),))
+                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(last),))
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     return len(rows)
 
 

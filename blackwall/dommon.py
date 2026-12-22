@@ -172,10 +172,13 @@ def script(settings: dict) -> str:
 
 _HEAD_OPEN = re.compile(r"<head\b", re.I | re.A)
 _HTML_OPEN = re.compile(r"<html\b", re.I | re.A)
+# a doctype at the start (after a BOM, white space and comments); every step has one way to match, so it is linear
+_DOCTYPE = re.compile(r"\ufeff?(?:\s|<!--(?:(?!-->).)*-->)*<!doctype\b[^>]*>", re.I | re.S)
 
 
 def inject(html: str, settings: dict) -> str:
-    """The page with the monitor script right after its ``<head …>`` (else ``<html …>``) tag.
+    """The page with the monitor script right after its ``<head …>`` (else ``<html …>``) tag;
+    without either (both tags are optional) after the doctype, which only counts when nothing comes before it.
     The tag is searched in the page text itself, not in a lower-cased copy: ``str.lower()`` can
     change the length ("İ" becomes two characters), so an index from the copy would point past
     the tag, possibly into the page's own <script>."""
@@ -187,7 +190,9 @@ def inject(html: str, settings: dict) -> str:
             j = html.find(">", m.end())
             if j != -1:
                 return html[: j + 1] + tag + html[j + 1:]
-    return tag + html
+    m = _DOCTYPE.match(head)
+    at = m.end() if m else 0
+    return html[:at] + tag + html[at:]
 
 
 def init(conn) -> None:

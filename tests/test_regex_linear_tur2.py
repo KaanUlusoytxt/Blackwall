@@ -129,8 +129,8 @@ def test_check_flow_still_finds_real_issues():
     t = _types(issues)
     assert {"interesting-comment", "email-disclosure", "cleartext-password", "password-autocomplete",
             "stack-trace"} <= t
-    email = next(i for i in issues if i["type"] == "email-disclosure")
-    assert email["evidence"] == "admin@example.com, sales@shop.co.uk"
+    emails = [i["evidence"] for i in issues if i["type"] == "email-disclosure"]      # one issue per address
+    assert emails == ["admin@example.com", "sales@shop.co.uk"]
     pw = next(i for i in issues if i["type"] == "password-autocomplete")
     assert pw["evidence"] == '<input type="password" name=p>'
     off = page.replace('type="password"', 'type="password" autocomplete="off"')
