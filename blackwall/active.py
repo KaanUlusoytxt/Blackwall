@@ -54,7 +54,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import difflib
 import html
 import json
 import statistics
@@ -64,9 +63,11 @@ import re
 import socket
 import string
 import time
+from collections import Counter
 from dataclasses import dataclass, field
+from html.entities import codepoint2name
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -512,11 +513,8 @@ class Resp:
 def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
     """``text`` without the payloads as the page may echo them (raw, HTML- or URL-encoded)."""
     for p in payloads:
-        if not p:
-            continue
-        for form in sorted({p, html.escape(p), html.escape(p, quote=False), quote(p, safe=""),
-                            quote_plus(p, safe="")}, key=len, reverse=True):
-            text = text.replace(form, "")
+        if p:
+            text = re.sub("".join(map(_echo_forms, p)), "", text)
     return text
 
 
@@ -531,9 +529,28 @@ def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> boo
     if ta == tb:
         return True
     la, lb = len(ta), len(tb)
+def _echo_forms(c: str) -> str:
+    """Regex for one character as a page may echo it: raw, as an HTML reference (``&#39;``, ``&#039;``, ``&#x27;``,
+    ``&quot;``), URL-encoded or escaped for a JSON / JS string. Encoded forms first: ``&`` also starts ``&amp;``."""
+    if c.isascii() and c.isalnum():
+        return c
+    n = ord(c)
+    name = "apos" if c == "'" else codepoint2name.get(n)
+    forms = [rf"&#0*{n};", rf"&#[xX]0*(?i:{n:x});"] + ([f"&{name};"] if name else [])
+    forms.append("(?i:" + "".join(f"%{b:02x}" for b in c.encode("utf-8", "surrogatepass")) + ")")
+    forms.append("(?i:" + re.escape(f"\\u{n:04x}" if n < 0x10000 else json.dumps(c)[1:-1]) + ")")
+    if c in "\n\r\t":
+        forms.append(re.escape({"\n": "\\n", "\r": "\\r", "\t": "\\t"}[c]))
+    elif c in "\"'/\\`":
+        forms.append(re.escape("\\" + c))
+    elif c == " ":
+        forms.append(r"\+")
+    return "(?:" + "|".join([*forms, re.escape(c)]) + ")"
+
+
     if max(la, lb) and abs(la - lb) / max(la, lb) > 0.05:
         return False
-    return difflib.SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97
+    return _nearly_equal(x, y)
 
 
 _HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
@@ -542,6 +559,74 @@ _HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
 def html_type(ctype: str) -> bool:
     """A Content-Type a browser renders as markup that runs scripts (HTML, XHTML, SVG). An echo in JSON or plain
     text is not XSS."""
+def _longest_common(a: str, b: str) -> tuple[int, int, int]:
+    """(start in a, start in b, length) of the longest common substring, the earliest in ``a``, then in ``b``: what
+    difflib's ``find_longest_match`` gives, in linear time on any text (a suffix automaton of ``b``)."""
+    nxt: list[dict] = [{}]
+    link, length, first = [-1], [0], [-1]      # first: where the state's strings first end in b
+    last = 0
+    for i, ch in enumerate(b):
+        cur = len(nxt)
+        nxt.append({})
+        link.append(0)
+        length.append(length[last] + 1)
+        first.append(i)
+        p = last
+        while p != -1 and ch not in nxt[p]:
+            nxt[p][ch] = cur
+            p = link[p]
+        if p != -1:
+            q = nxt[p][ch]
+            if length[q] != length[p] + 1:     # split q: only its short strings end here too
+                clone = len(nxt)
+                nxt.append(dict(nxt[q]))
+                link.append(link[q])
+                length.append(length[p] + 1)
+                first.append(first[q])
+                link[q] = clone
+                while p != -1 and nxt[p].get(ch) == q:
+                    nxt[p][ch] = clone
+                    p = link[p]
+                q = clone
+            link[cur] = q
+        last = cur
+    best = (0, 0, 0)
+    state = size = 0
+    for i, ch in enumerate(a):
+        while state and ch not in nxt[state]:
+            state = link[state]
+            size = length[state]
+        if ch in nxt[state]:
+            state = nxt[state][ch]
+            size += 1
+        if size > best[2]:
+            best = (i - size + 1, first[state] - size + 1, size)
+    return best
+
+
+def _nearly_equal(x: str, y: str) -> bool:
+    """``SequenceMatcher(None, x, y, autojunk=False).ratio() > 0.97``, the same answer. difflib needs seconds for
+    8000 characters of low variety (0/1 data, padding), and the engine serves nothing else meanwhile."""
+    total = len(x) + len(y)
+    if 2.0 * sum((Counter(x) & Counter(y)).values()) / total <= 0.97:
+        return False
+    matched = lost = 0            # characters in common blocks (per side) / surely in none (both sides)
+    todo = [(x, y)]
+    while todo:
+        a, b = todo.pop()
+        i, j, n = _longest_common(a, b) if a and b else (0, 0, 0)
+        if not n:
+            lost += len(a) + len(b)
+        else:
+            matched += n
+            todo += [(a[:i], b[:j]), (a[i + n:], b[j + n:])]
+        if 2.0 * matched / total > 0.97:
+            return True
+        if (total - lost) / total <= 0.97:
+            return False
+    return False
+
+
     return ctype.split(";", 1)[0].strip().lower() in _HTML_TYPES
 
 
