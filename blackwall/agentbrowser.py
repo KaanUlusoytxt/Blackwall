@@ -1030,14 +1030,20 @@ class AgentSession:
             return {"text": value, "chars": total, "truncated": max_chars > 0 and total > max_chars, **self.info()}
 
     def close(self) -> None:
-        with self.lock:
-            self.b.close()
+        """Does not wait for the session lock: a running action ends with "browser exited"."""
+        self.b.close()
 
 
 class Manager:
     def __init__(self) -> None:
         self._sessions: dict[str, AgentSession] = {}
-        self._lock = threading.Lock()
+        self._name_locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()         # guards _name_locks
+
+    def _name_lock(self, name: str) -> threading.Lock:
+        """Held while a session of this name is opened, closed or forgotten; other names are not held up."""
+        with self._lock:
+            return self._name_locks.setdefault(name, threading.Lock())
 
     def open(self, name: str, url: Optional[str], proxy: str,
              viewport: Optional[tuple[int, int]] = None,
@@ -1055,7 +1061,7 @@ class Manager:
                 "(AGENT_PROXY_PORT, default proxy port + 1).")
         if not browser.find_browser():
             raise browser.BrowserNotFound("No Chromium/Chrome found on the system (install chromium or google-chrome).")
-        with self._lock:
+        with self._name_lock(name):
             s = self._sessions.get(name)
             if s is not None and not s.b.alive():
                 self._sessions.pop(name, None)
@@ -1120,10 +1126,10 @@ class Manager:
 
     def forget(self, name: str) -> dict:
         """Close the session and delete its persistent profile (logins, cookies, history).
-        Under the manager lock, so a concurrent ``open`` cannot start a browser on the profile
+        Under the lock of this name, so a concurrent ``open`` cannot start a browser on the profile
         while it is being removed."""
         _check_name(name)
-        with self._lock:
+        with self._name_lock(name):
             closed = self._close_locked(name)["closed"]
             prof = sessions_root() / name
             existed = prof.exists()

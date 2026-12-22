@@ -11,6 +11,7 @@ writes fd 4.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -376,8 +377,11 @@ class Browser:
             self.proc.kill()
         # The browser is gone, so the reader sees the end of the pipe: let it finish before its file is closed.
         self._reader_thread.join(timeout=2)
-        for f in (self._w, self._r, self._log):
-            try:
+        with self._lock:      # not under a call() of another thread that is writing right now
+            with contextlib.suppress(OSError):
+                self._w.close()
+        for f in (self._r, self._log):
+            with contextlib.suppress(OSError):
                 f.close()
         if not self.persistent:
             shutil.rmtree(self.profile, ignore_errors=True)

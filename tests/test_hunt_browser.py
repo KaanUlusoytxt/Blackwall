@@ -237,3 +237,65 @@ def test_screenshot_of_a_tab_behind_another_one(pages, tmp_path, monkeypatch):
         assert s.evaluate("document.visibilityState") == "hidden"        # the user's tab stayed in front
     finally:
         s.close()
+
+
+# -- closing a busy session ----------------------------------------------------------------------
+def test_close_ends_a_running_action_and_does_not_block_other_sessions(pages, tmp_path, monkeypatch):
+    monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
+    m = agentbrowser.Manager()
+    errors: list[Exception] = []
+    try:
+        m.open("X", "http://site.test/plain", pages.proxy)
+        s = m.get("X")
+
+        def busy():
+            try:
+                s.evaluate("new Promise(function(){})", timeout=20)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        t = threading.Thread(target=busy)
+        t.start()
+        while not s._acting_n:
+            time.sleep(0.01)
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        assert m.close("X") == {"closed": True}
+        t.join(10)
+        assert time.monotonic() - t0 < 10 and not t.is_alive()
+        assert len(errors) == 1 and isinstance(errors[0], (cdp.CDPError, agentbrowser.AgentBrowserError))
+        assert m.close("X") == {"closed": False, "reason": "not open"}
+    finally:
+        m.close_all()
+
+
+def test_a_slow_close_holds_up_only_its_own_name(pages, tmp_path, monkeypatch):
+    monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
+    m = agentbrowser.Manager()
+    order: list[str] = []
+    try:
+        m.open("X", None, pages.proxy)
+        s, started, release = m.get("X"), threading.Event(), threading.Event()
+        real = s.close
+
+        def slow():
+            started.set()
+            release.wait(20)
+            real()
+            order.append("X closed")
+        monkeypatch.setattr(s, "close", slow)
+        a = threading.Thread(target=m.close, args=("X",))
+        a.start()
+        started.wait(5)
+        again = threading.Thread(target=lambda: (m.open("X", None, pages.proxy), order.append("X open")))
+        again.start()
+        other = threading.Thread(target=lambda: (m.open("Y", None, pages.proxy), order.append("Y open")))
+        other.start()
+        other.join(15)
+        assert order == ["Y open"]
+        release.set()
+        a.join(15)
+        again.join(15)
+        assert order == ["Y open", "X closed", "X open"]
+    finally:
+        release.set()
+        m.close_all()
