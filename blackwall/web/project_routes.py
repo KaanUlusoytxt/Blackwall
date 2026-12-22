@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import FileResponse, Response as _RawResponse
+from fastapi.responses import FileResponse, Response as _RawResponse, StreamingResponse
 from pydantic import BaseModel
 
 from blackwall import config, db, netcfg, passive, project
@@ -92,18 +92,11 @@ async def api_project_upload(request: Request, name: str):
 _MAX_ROWID = 2 ** 63 - 1    # SQLite INTEGER: a larger id names no row
 
 
-def _export_rows(flow_ids: Optional[str], filters: dict):
-    conn = db.connect()
-    try:
-        if flow_ids:
-            ids = [i for i in (int(x) for x in flow_ids.split(",") if x.strip().isdigit()) if i <= _MAX_ROWID][:20000]
-            rows = [r for r in (db.get_flow_raw(conn, i) for i in ids) if r is not None]
-        else:
-            summary = db.list_flows(conn, limit=20000, **filters)
-            rows = [db.get_flow_raw(conn, f["id"]) for f in summary]
-        return [r for r in rows if r is not None]
-    finally:
-        conn.close()
+def _export_history(fmt: str, flow_ids: Optional[str] = None, **filters) -> Iterator[bytes]:
+    ids = None
+    if flow_ids:
+        ids = [i for i in (int(x) for x in flow_ids.split(",") if x.strip().isdigit()) if i <= _MAX_ROWID]
+    return project.export_history(fmt, ids, filters)
 
 
 @router.get("/api/export/history")
@@ -111,22 +104,11 @@ def api_export_history(fmt: str = "har", flow_ids: Optional[str] = None, q: Opti
                        methods: Optional[str] = None, status: Optional[str] = None,
                        sources: Optional[str] = None, host: Optional[str] = None,
                        hide_static: bool = False):
-    rows = _export_rows(flow_ids, dict(q=q, methods=_csv(methods), status=_csv(status), sources=_csv(sources),
-                                       host=host, hide_static=hide_static))
-    stamp = time.strftime("%Y%m%d-%H%M")
-    if fmt == "json":
-        conn = db.connect()
-        try:
-            data = [db.get_flow(conn, r["id"]) for r in rows]
-        finally:
-            conn.close()
-        body = json.dumps({"blackwall": project._version(), "flows": data}, ensure_ascii=False, indent=1)
-        name = f"blackwall-history-{stamp}.json"
-    else:
-        body = json.dumps(project.to_har(rows), ensure_ascii=False)
-        name = f"blackwall-history-{stamp}.har"
-    return _RawResponse(body, media_type="application/json",
-                        headers={"content-disposition": f'attachment; filename="{name}"'})
+    name = f"blackwall-history-{time.strftime('%Y%m%d-%H%M')}.{'json' if fmt == 'json' else 'har'}"
+    return StreamingResponse(
+        _export_history(fmt, flow_ids, q=q, methods=_csv(methods), status=_csv(status), sources=_csv(sources),
+                        host=host, hide_static=hide_static),
+        media_type="application/json", headers={"content-disposition": f'attachment; filename="{name}"'})
 
 
 @router.post("/api/import/har")
@@ -135,12 +117,15 @@ async def api_import_har(request: Request):
         har = json.loads(await request.body())
     except ValueError:
         raise HTTPException(400, "Geçersiz HAR (JSON değil)")
+    skipped: list = []
     conn = db.connect()
     try:
-        n = project.import_har(conn, har)
+        n = project.import_har(conn, har, skipped)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     finally:
         conn.close()
-    return {"imported": n}
+    return {"imported": n, "skipped": len(skipped), "skipped_entries": skipped[:20]}
 
 
 @router.get("/api/export/issues")
@@ -192,8 +177,15 @@ def api_export_save(request: Request, body: ExportSave):
         resp = api_report(request, body.min_sev, body.host, body.title, body.requests)
         path = out_dir / f"blackwall-report-{stamp}.html"
     elif body.kind in ("har", "json"):
-        resp = api_export_history(fmt=body.kind, host=body.host)
         path = out_dir / f"blackwall-history-{stamp}.{body.kind}"
+        part = path.with_suffix(".part")        # a failed export leaves no file that looks complete
+        try:
+            with open(part, "wb") as f:
+                f.writelines(_export_history(body.kind, host=body.host))
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
+        return {"path": str(path), "size": path.stat().st_size}
     elif body.kind == "issues":
         resp = api_export_issues(request, body.host)
         path = out_dir / f"blackwall-issues-{stamp}.json"

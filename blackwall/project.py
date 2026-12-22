@@ -21,7 +21,7 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 from blackwall import config, db, passive
@@ -82,9 +82,12 @@ def save(name: str) -> dict:
         conn.close()
     out = sqlite3.connect(str(tmp))
     try:
-        # Drop transient tables; store the runtime config.
-        for t in ("ws_inject", "intercepts"):
-            out.execute(f"DROP TABLE IF EXISTS {t}")
+        # Only project data goes into the file: not the queues, and not what this machine keeps across projects
+        # (agent audit log, plugin log, the proxy status with its upstream password). Then store the runtime config.
+        for (t,) in out.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite~_%'"
+                                " ESCAPE '~'").fetchall():
+            if t not in TABLES:
+                out.execute('DROP TABLE "{}"'.format(t.replace('"', '""')))
         out.execute("CREATE TABLE IF NOT EXISTS project_meta (key TEXT PRIMARY KEY, value TEXT)")
         cfg = json.loads(json.dumps(config.load()))    # a copy: the cached config is not touched
         cfg["network"]["upstream_auth"] = ""
@@ -117,7 +120,8 @@ def clear_all(conn) -> None:
     executescript() (used to create tables) commits an open transaction."""
     for t in TABLES + ["ws_inject", "intercepts"]:
         conn.execute(f"DELETE FROM {t}")
-    conn.execute("DELETE FROM sqlite_sequence")
+    # Ids start at 1 again, except in the intercept queue: the proxy may still hold a message under an old id.
+    conn.execute("DELETE FROM sqlite_sequence WHERE name <> 'intercepts'")
 
 
 def open_project(name: str) -> dict:
@@ -245,32 +249,73 @@ def _har_content(body: Optional[bytes], headers: list) -> dict:
                 **kept}
 
 
+def _query(url: str) -> str:
+    try:
+        return urlsplit(url).query
+    except ValueError:      # e.g. "http://[::1/": sent on purpose, and one such row must not stop the export
+        return url.partition("#")[0].partition("?")[2]
+
+
+def har_entry(r) -> dict:
+    rqh = json.loads(r["req_headers"]) if r["req_headers"] else []
+    rsh = json.loads(r["resp_headers"]) if r["resp_headers"] else []
+    req_body = r["req_body"] or b""
+    ctype = next((v for k, v in rqh if str(k).lower() == "content-type"), "")
+    req = {"method": r["method"], "url": r["url"], "httpVersion": r["http_version"] or "HTTP/1.1",
+           "headers": [{"name": k, "value": v} for k, v in rqh],
+           "queryString": [{"name": k, "value": v} for k, v in parse_qsl(_query(r["url"]), keep_blank_values=True)],
+           "cookies": [], "headersSize": -1, "bodySize": len(req_body)}
+    if req_body:
+        try:
+            req["postData"] = {"mimeType": ctype, "text": req_body.decode("utf-8")}
+        except UnicodeDecodeError:
+            req["postData"] = {"mimeType": ctype, "text": base64.b64encode(req_body).decode(), "encoding": "base64"}
+    resp = {"status": r["status_code"] or 0, "statusText": r["reason"] or "", "httpVersion": r["http_version"] or "HTTP/1.1",
+            "headers": [{"name": k, "value": v} for k, v in rsh], "cookies": [],
+            "content": _har_content(r["resp_body"], rsh),
+            "redirectURL": next((v for k, v in rsh if str(k).lower() == "location"), ""),
+            "headersSize": -1, "bodySize": len(r["resp_body"] or b"")}
+    return {"startedDateTime": _iso(r["created_at"]), "time": r["duration_ms"] or 0,
+            "request": req, "response": resp, "cache": {},
+            "timings": {"send": 0, "wait": r["duration_ms"] or 0, "receive": 0},
+            "comment": " ".join(x for x in (r["source"], r["note"] or "", r["error"] or "") if x)}
+
+
 def to_har(rows: list) -> dict:
-    entries = []
-    for r in rows:
-        rqh = json.loads(r["req_headers"]) if r["req_headers"] else []
-        rsh = json.loads(r["resp_headers"]) if r["resp_headers"] else []
-        req_body = r["req_body"] or b""
-        ctype = next((v for k, v in rqh if str(k).lower() == "content-type"), "")
-        req = {"method": r["method"], "url": r["url"], "httpVersion": r["http_version"] or "HTTP/1.1",
-               "headers": [{"name": k, "value": v} for k, v in rqh],
-               "queryString": [{"name": k, "value": v} for k, v in parse_qsl(urlsplit(r["url"]).query, keep_blank_values=True)],
-               "cookies": [], "headersSize": -1, "bodySize": len(req_body)}
-        if req_body:
-            try:
-                req["postData"] = {"mimeType": ctype, "text": req_body.decode("utf-8")}
-            except UnicodeDecodeError:
-                req["postData"] = {"mimeType": ctype, "text": base64.b64encode(req_body).decode(), "encoding": "base64"}
-        resp = {"status": r["status_code"] or 0, "statusText": r["reason"] or "", "httpVersion": r["http_version"] or "HTTP/1.1",
-                "headers": [{"name": k, "value": v} for k, v in rsh], "cookies": [],
-                "content": _har_content(r["resp_body"], rsh),
-                "redirectURL": next((v for k, v in rsh if str(k).lower() == "location"), ""),
-                "headersSize": -1, "bodySize": len(r["resp_body"] or b"")}
-        entries.append({"startedDateTime": _iso(r["created_at"]), "time": r["duration_ms"] or 0,
-                        "request": req, "response": resp, "cache": {},
-                        "timings": {"send": 0, "wait": r["duration_ms"] or 0, "receive": 0},
-                        "comment": " ".join(x for x in (r["source"], r["note"] or "", r["error"] or "") if x)})
-    return {"log": {"version": "1.2", "creator": {"name": "Blackwall", "version": _version()}, "entries": entries}}
+    return {"log": {"version": "1.2", "creator": {"name": "Blackwall", "version": _version()},
+                    "entries": [har_entry(r) for r in rows]}}
+
+
+EXPORT_CHUNK = 256 * 1024
+
+
+def export_history(fmt: str, flow_ids: Optional[list[int]], filters: dict) -> Iterator[bytes]:
+    """The History export ("har" | "json") piece by piece, every matching flow, one flow in memory at a time. It
+    reads one snapshot of the database, so opening another project meanwhile cannot mix two of them."""
+    if fmt == "json":
+        doc = json.dumps({"blackwall": _version(), "flows": []}, ensure_ascii=False)
+    else:
+        doc = json.dumps(to_har([]), ensure_ascii=False)
+    head, _, tail = doc.rpartition("[]")
+    conn = db.connect(any_thread=True)
+    try:
+        conn.execute("BEGIN")
+        ids = flow_ids if flow_ids is not None else [f["id"] for f in db.iter_flows(conn, **filters)]
+        buf, sep = bytearray((head + "[").encode()), "\n"
+        for i in ids:
+            row = db.get_flow_raw(conn, i)
+            if row is None:
+                continue
+            item = db.flow_detail(row) if fmt == "json" else har_entry(row)
+            buf += (sep + json.dumps(item, ensure_ascii=False, indent=1 if fmt == "json" else None)).encode(
+                "utf-8", "replace")
+            sep = ",\n"
+            if len(buf) >= EXPORT_CHUNK:
+                yield bytes(buf)
+                buf.clear()
+        yield bytes(buf) + ("]" + tail).encode()
+    finally:
+        conn.close()
 
 
 def _version() -> str:
@@ -290,43 +335,70 @@ def _har_status(v) -> Optional[int]:
     return n if 100 <= n <= 999 else None
 
 
-def import_har(conn, har: dict) -> int:
-    entries = (har or {}).get("log", {}).get("entries", [])
-    n = 0
-    for e in entries:
-        req, resp = e.get("request") or {}, e.get("response") or {}
-        url = req.get("url") or ""
-        sp = urlsplit(url)
-        if not sp.hostname:
-            continue
-        pd = req.get("postData") or {}
-        body = None
-        if pd.get("text"):
-            body = base64.b64decode(pd["text"]) if pd.get("encoding") == "base64" else pd["text"].encode("utf-8")
-        content = resp.get("content") or {}
-        rbody = None
-        if content.get("text"):
-            rbody = base64.b64decode(content["text"]) if content.get("encoding") == "base64" else content["text"].encode("utf-8")
-        # A HAR body is decoded: drop Content-Encoding so it is not decoded twice. Not when the text says it still
-        # holds the encoded bytes (Blackwall's own export of a body it could not decode): the header then stays
-        still_encoded = bool(content.get(_STILL_ENCODED))
-        rsh = [(str(h.get("name", "")), str(h.get("value", ""))) for h in resp.get("headers") or []
-               if isinstance(h, dict) and (still_encoded or str(h.get("name", "")).lower() != "content-encoding")]
+def _har_body(part: dict) -> Optional[bytes]:
+    text = part.get("text")
+    if not text:
+        return None
+    if part.get("encoding") == "base64":
+        return base64.b64decode(text)
+    # Half of a surrogate pair (text cut inside an emoji) has no UTF-8 form: a browser sends U+FFFD for it
+    return re.sub("[\ud800-\udfff]", "\ufffd", text).encode("utf-8")
+
+
+def _har_headers(part: dict) -> list[tuple[str, str]]:
+    return [(str(h.get("name", "")), str(h.get("value", ""))) for h in part.get("headers") or []
+            if isinstance(h, dict)]
+
+
+def _har_text(v) -> Optional[str]:
+    return None if v is None else str(v)
+
+
+def _har_row(e: dict) -> dict:
+    """insert_flow's arguments for one HAR entry. Any exception: the entry cannot be imported."""
+    req, resp = e.get("request") or {}, e.get("response") or {}
+    url = str(req.get("url") or "")
+    sp = urlsplit(url)
+    if not sp.hostname:
+        raise ValueError("no host in the URL")
+    content = resp.get("content") or {}
+    # A HAR body is decoded: drop Content-Encoding so it is not decoded twice. Not when the text says it still
+    # holds the encoded bytes (Blackwall's own export of a body it could not decode): the header then stays
+    still_encoded = bool(content.get(_STILL_ENCODED))
+    try:
+        ts = datetime.fromisoformat(str(e.get("startedDateTime", "")).replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError):
+        ts = time.time()
+    took = e.get("time")
+    path = sp.path or "/"
+    if sp.query:
+        path += "?" + sp.query
+    return dict(
+        source="import", method=str(req.get("method") or "GET"), scheme=sp.scheme or "http", host=sp.hostname,
+        port=sp.port or (443 if sp.scheme == "https" else 80), path=path, url=url,
+        http_version=_har_text(req.get("httpVersion")), req_headers=_har_headers(req),
+        req_body=_har_body(req.get("postData") or {}), status_code=_har_status(resp.get("status")),
+        reason=_har_text(resp.get("statusText")),
+        resp_headers=[h for h in _har_headers(resp) if still_encoded or h[0].lower() != "content-encoding"],
+        resp_body=_har_body(content), duration_ms=float(took) if isinstance(took, (int, float)) else None,
+        created_at=ts)
+
+
+def import_har(conn, har: dict, skipped: Optional[list] = None) -> int:
+    """Add the entries of a HAR to History, all in one transaction. Returns how many were added; an entry that
+    cannot be read is left out and described in ``skipped`` ({"entry": position from 1, "reason"})."""
+    log = har.get("log", {}) if isinstance(har, dict) else None
+    entries = log.get("entries", []) if isinstance(log, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("not a HAR file: log.entries is not a list")
+    rows = []
+    for n, e in enumerate(entries, 1):
         try:
-            ts = datetime.fromisoformat(str(e.get("startedDateTime", "")).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            ts = time.time()
-        path = sp.path or "/"
-        if sp.query:
-            path += "?" + sp.query
-        db.insert_flow(conn, source="import", method=req.get("method") or "GET", scheme=sp.scheme or "http",
-                       host=sp.hostname, port=sp.port or (443 if sp.scheme == "https" else 80), path=path, url=url,
-                       http_version=req.get("httpVersion"), req_headers=[(str(h.get("name", "")), str(h.get("value", ""))) for h in req.get("headers") or []
-                                    if isinstance(h, dict)],
-                       req_body=body, status_code=_har_status(resp.get("status")), reason=resp.get("statusText"),
-                       resp_headers=rsh, resp_body=rbody, duration_ms=e.get("time"), created_at=ts)
-        n += 1
-    return n
+            rows.append(_har_row(e))
+        except Exception as exc:  # noqa: BLE001 - any malformed entry: the others are still imported
+            if skipped is not None:
+                skipped.append({"entry": n, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
+    return db.insert_flows(conn, rows)
 
 
 # -- HTML report -------------------------------------------------------------------
