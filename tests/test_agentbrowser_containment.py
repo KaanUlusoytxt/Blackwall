@@ -290,7 +290,7 @@ def test_agent_browser_refuses_without_the_agent_listener(api, fake, monkeypatch
     with pytest.raises(agentbrowser.AgentBrowserError, match="agent proxy listener"):
         agentbrowser.manager.open("A", None, "127.0.0.1:8081")
     assert fake.instances == []
-    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: False)
+    monkeypatch.setattr("blackwall.web.browser_routes._proxy_listening", lambda port: False)
     r = api.post("/api/agent-browser/open", json={"name": "A"})
     assert r.status_code == 409 and "agent proxy listener" in r.json()["detail"]
     with pytest.raises(agentbrowser.AgentBrowserError):

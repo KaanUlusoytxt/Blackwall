@@ -1,0 +1,502 @@
+"""Raw TCP/TLS sender and the race-condition attack."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import re
+import time
+import uuid
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from blackwall import config, hostguard, httpsend, netguard, raw, session, tools
+from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Raw — raw TCP/TLS request sender (smuggling)
+# ---------------------------------------------------------------------------
+class RawSendRequest(BaseModel):
+    host: str
+    port: int = 80
+    tls: bool = False
+    http_version: str = "1.1"        # 1.1 (raw socket) | 2 (h2)
+    h2_malformed: bool = False       # h2: outbound validation/normalization off (smuggling)
+    smuggle: bool = False            # h2 smuggle + follow-up request mode
+    rounds: int = 1                  # smuggle modunda otomatik tekrar
+    mode: str = "crlf"               # crlf | lf | escape (1.1 only)
+    request1: str = ""
+    request2: Optional[str] = None   # second request on the same socket/connection
+    timeout: float = 10.0
+    read_idle: float = 1.0
+    delay_ms: int = 0
+    sni: Optional[str] = None
+    # HTTP/1.1: pause request 1 for pause_ms after pause_marker (escape syntax,
+    # e.g. "\\r\\n\\r\\n"; empty = end of the header block) — pause-based desync.
+    pause_ms: int = 0
+    pause_marker: str = ""
+    # HTTP/1.1: send request 2 only after reading response 1 (same connection).
+    sequential: bool = False
+    # HTTP/1.1 repeat (repeat > 1 starts a background job; see /api/raw/jobs/{id}).
+    repeat: int = 1                  # 1..RAW_MAX_REPEAT; every round opens a new connection
+    repeat_delay_ms: int = 0         # pause between rounds
+    stop_regex: str = ""             # searched in the raw response (headers + body, latin-1)
+    stop_on: str = "last"            # response1 | response2 | any | last (default: last response)
+    stop_ignore_case: bool = False
+    stop_negate: bool = False        # stop when the regex does NOT match
+    after_match_wait_ms: int = 0     # send nothing for this long after a match
+    continue_after_match: bool = False
+    max_seconds: float = 0           # total time limit (0 = none)
+    check_url: str = ""              # GET this after a match (+ wait); check_regex decides "solved"
+    check_regex: str = ""
+
+
+RAW_MAX_REPEAT = 500
+RAW_MAX_MATCHES = 20                 # matched rounds whose full responses are kept
+RAW_JOBS: dict[str, dict] = {}
+
+
+def _raw_prune_jobs() -> None:
+    if len(RAW_JOBS) <= MAX_JOBS:
+        return
+    oldest = sorted(((k, v) for k, v in RAW_JOBS.items() if v["state"] != "running"),
+                    key=lambda kv: kv[1]["created"])
+    for jid, _ in oldest[: len(RAW_JOBS) - MAX_JOBS]:
+        RAW_JOBS.pop(jid, None)
+
+
+def _raw_response_info(resp: bytes) -> dict:
+    head = resp.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+    lines = head.split("\r\n")
+    ctype = ""
+    for ln in lines[1:]:
+        k, _, v = ln.partition(":")
+        if k.strip().lower() == "content-type":
+            ctype = v.strip()
+            break
+    return {"status_line": lines[0][:200], "size": len(resp), "content_type": ctype[:200]}
+
+
+async def _raw_sleep(job: dict, seconds: float) -> None:
+    """Cancel-aware sleep."""
+    end = time.monotonic() + seconds
+    while job["state"] == "running":
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        await asyncio.sleep(min(left, 0.2))
+
+
+async def _raw_check(job: dict) -> None:
+    """GET check_url through the shared send path (scope hook, rate limit, plugins)."""
+    async with httpx.AsyncClient(
+        verify=bool(config.load().get("verify_tls", False)), follow_redirects=True,
+        timeout=job["params"]["timeout"], event_hooks={"request": [_ascope_hook]},
+    ) as client:
+        resp, _req, _raw, _n = await session.send_async(
+            client, tool="raw", method="GET", url=job["check_url"], headers=[], body=None,
+            follow_redirects=True, verify_tls=False, jar=False)
+    text = session.response_text(resp)
+    job["check_status"] = resp.status_code
+    job["check_matched"] = bool(job["check_rx"].search(text))
+
+
+async def _run_raw_repeat(job_id: str) -> None:
+    job = RAW_JOBS[job_id]
+    prm = job["params"]
+    started = time.monotonic()
+    rx = job["stop_rx"]
+    try:
+        for rnd in range(1, job["repeat"] + 1):
+            if job["state"] != "running":
+                break
+            if job["max_seconds"] and time.monotonic() - started >= job["max_seconds"]:
+                job["stopped"] = "max_seconds"
+                break
+            job["round"] = rnd
+            result = await asyncio.to_thread(raw.send_raw, **prm)
+            entries = result.get("requests", [])
+            resps = [base64.b64decode(e.get("response_base64") or "") for e in entries]
+            info = [_raw_response_info(r) | {"index": i + 1, "duration_ms": round(e.get("duration_ms", 0))}
+                    for i, (r, e) in enumerate(zip(resps, entries))]
+            row = {"round": rnd, "error": result.get("error"), "responses": info, "matched": False}
+            for e in entries:
+                if e.get("send_error") or e.get("recv_error"):
+                    row["error"] = row["error"] or e.get("send_error") or e.get("recv_error")
+            trigger = False
+            if rx is not None:
+                on = job["stop_on"]
+                if on == "response1":
+                    pool = resps[:1]
+                elif on == "response2":
+                    pool = resps[1:2]
+                elif on == "any":
+                    pool = resps
+                else:
+                    pool = resps[-1:]
+                found = [bool(rx.search(r.decode("latin-1"))) for r in pool]
+                hit = (not any(found)) if job["stop_negate"] else any(found)
+                # no response to test (error round): a negated pattern must not "match" on nothing
+                trigger = hit and bool(pool)
+            row["matched"] = trigger
+            job["rows"].append(row)
+            job["last_responses"] = info
+            if trigger:
+                job["matches"] += 1
+                if len(job["match_results"]) < RAW_MAX_MATCHES:
+                    job["match_results"].append({
+                        "round": rnd, "responses": info,
+                        "responses_base64": [base64.b64encode(r[:raw.RACE_BODY_CAP]).decode("ascii") for r in resps]})
+                if job["after_match_wait_ms"]:
+                    job["waiting"] = True
+                    await _raw_sleep(job, job["after_match_wait_ms"] / 1000.0)
+                    job["waiting"] = False
+                    if job["state"] != "running":
+                        break
+                if job["check_url"]:
+                    try:
+                        await _raw_check(job)
+                    except Exception as exc:  # noqa: BLE001 — surfaced in the job, loop decides below
+                        job["check_error"] = f"{type(exc).__name__}: {exc}"
+                    if job.get("check_matched"):
+                        job["solved"] = True
+                        job["stopped"] = "solved"
+                        break
+                if not job["continue_after_match"]:
+                    job["stopped"] = "matched"
+                    break
+            if rnd < job["repeat"] and job["repeat_delay_ms"]:
+                await _raw_sleep(job, job["repeat_delay_ms"] / 1000.0)
+        else:
+            job["stopped"] = job["stopped"] or "repeat_exhausted"
+        if job["stopped"] is None and job["state"] == "running":
+            job["stopped"] = "repeat_exhausted"
+    except Exception as exc:  # noqa: BLE001
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["stopped"] = "error"
+    finally:
+        job["elapsed"] = time.monotonic() - started
+        if job["state"] == "running":
+            job["state"] = "error" if job["error"] else "done"
+        elif job["state"] == "cancelled":
+            job["stopped"] = "cancelled"
+
+
+def _raw_job_view(job: dict, full: bool = False) -> dict:
+    out = {k: job[k] for k in (
+        "job_id", "state", "stopped", "repeat", "round", "matches", "solved", "error", "waiting",
+        "check_url", "check_matched", "check_status", "check_error")}
+    out["elapsed"] = job["elapsed"] if job["elapsed"] is not None else time.monotonic() - job["t0"]
+    out["last_responses"] = job["last_responses"]
+    out["rows"] = job["rows"] if full else job["rows"][-10:]
+    out["match_results"] = job["match_results"]
+    return out
+
+
+@router.get("/api/raw/jobs/{job_id}")
+def api_raw_job(job_id: str, full: bool = False):
+    job = RAW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    return _raw_job_view(job, full=full)
+
+
+@router.post("/api/raw/jobs/{job_id}/cancel")
+def api_raw_job_cancel(job_id: str):
+    job = RAW_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "İş bulunamadı")
+    if job["state"] == "running":
+        job["stopped"] = "cancelled"
+        job["state"] = "cancelled"
+    return {"ok": True, "state": job["state"]}
+
+
+@router.post("/api/raw/send")
+async def api_raw_send(reqdata: RawSendRequest):
+    host = reqdata.host.strip()
+    if not host:
+        raise HTTPException(400, "host gerekli")
+    if not (1 <= reqdata.port <= 65535):
+        raise HTTPException(400, "port 1-65535 arası olmalı")
+    _require_scope(host)
+    sni = reqdata.sni.strip() if reqdata.sni else None
+    # Add the configured global (researcher) headers to the raw request text too.
+    reqdata.request1 = config.inject_into_raw_text(reqdata.request1, mode=reqdata.mode)
+    if reqdata.request2:
+        reqdata.request2 = config.inject_into_raw_text(reqdata.request2, mode=reqdata.mode)
+
+    def _h2_req(text: str) -> dict:
+        # Pseudo-header lines (":path: ...") override the request line (HTTP/2 only).
+        text, pseudo = raw.split_pseudo(text)
+        try:
+            method, path, headers, body = tools.parse_request(text)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        authority = tools.host_header(headers) or (
+            host if reqdata.port == 443 else f"{host}:{reqdata.port}"
+        )
+        return {"method": method, "path": path, "headers": headers,
+                "body": body, "authority": authority, "pseudo": pseudo}
+
+    if reqdata.smuggle:
+        # h2 smuggle (Request 1, malformed) + follow-up (Request 2, normal).
+        if not (reqdata.request2 and reqdata.request2.strip()):
+            raise HTTPException(400, "smuggle modu için İstek 2 (takip) gerekli")
+        result = await asyncio.to_thread(
+            raw.h2_smuggle_followup,
+            host=host, port=reqdata.port,
+            smuggle=_h2_req(reqdata.request1),
+            followup=_h2_req(reqdata.request2),
+            rounds=reqdata.rounds, delay_ms=reqdata.delay_ms,
+            timeout=reqdata.timeout, read_idle=reqdata.read_idle, sni=sni,
+        )
+        return result
+
+    if reqdata.http_version == "2":
+        # HTTP/2: the raw request text is parsed and turned into a valid h2 request.
+        req_texts = [reqdata.request1]
+        if reqdata.request2 and reqdata.request2.strip():
+            req_texts.append(reqdata.request2)
+        requests = [_h2_req(text) for text in req_texts]
+        result = await asyncio.to_thread(
+            raw.h2_send, host=host, port=reqdata.port, requests=requests,
+            timeout=reqdata.timeout, read_idle=reqdata.read_idle, sni=sni,
+            malformed=reqdata.h2_malformed,
+        )
+        return result
+
+    # HTTP/1.1 raw socket (existing behavior + two-request pipeline).
+    if reqdata.mode not in ("crlf", "lf", "escape"):
+        raise HTTPException(400, "mode crlf | lf | escape olmalı")
+    try:
+        payloads = [raw.encode_payload(reqdata.request1, reqdata.mode)]
+        if reqdata.request2 and reqdata.request2.strip():
+            payloads.append(raw.encode_payload(reqdata.request2, reqdata.mode))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    send_args = dict(
+        host=host,
+        port=reqdata.port,
+        use_tls=reqdata.tls,
+        payloads=payloads,
+        timeout=reqdata.timeout,
+        read_idle=reqdata.read_idle,
+        delay_ms=reqdata.delay_ms,
+        sni=sni,
+        pause_after=raw._decode_escapes(reqdata.pause_marker) if reqdata.pause_marker else None,
+        pause_ms=max(0, min(reqdata.pause_ms, 600_000)),
+        sequential=reqdata.sequential,
+    )
+    if reqdata.repeat <= 1:
+        return await asyncio.to_thread(raw.send_raw, **send_args)
+
+    # repeat > 1: background job (raw bytes are encoded once, so injected headers stay the same).
+    if reqdata.repeat > RAW_MAX_REPEAT:
+        raise HTTPException(400, f"repeat en çok {RAW_MAX_REPEAT} olabilir")
+    if reqdata.stop_on not in ("response1", "response2", "any", "last"):
+        raise HTTPException(400, "stop_on response1 | response2 | any | last olmalı")
+    flags = re.IGNORECASE if reqdata.stop_ignore_case else 0
+    try:
+        stop_rx = re.compile(reqdata.stop_regex, flags) if reqdata.stop_regex else None
+        check_rx = re.compile(reqdata.check_regex, re.IGNORECASE) if reqdata.check_regex else None
+    except re.error as exc:
+        raise HTTPException(400, f"geçersiz regex: {exc}")
+    check_url = reqdata.check_url.strip()
+    if check_url:
+        cu = httpx.URL(check_url) if check_url.startswith(("http://", "https://")) else None
+        if cu is None or not cu.host:
+            raise HTTPException(400, "check_url http(s) olmalı")
+        _require_scope(cu.host)
+        if check_rx is None:
+            raise HTTPException(400, "check_url için check_regex gerekli")
+    job_id = uuid.uuid4().hex[:12]
+    RAW_JOBS[job_id] = {
+        "job_id": job_id, "created": time.time(), "t0": time.monotonic(), "elapsed": None,
+        "state": "running", "stopped": None, "error": None, "waiting": False,
+        "repeat": reqdata.repeat, "round": 0, "matches": 0, "solved": False,
+        "repeat_delay_ms": max(0, min(reqdata.repeat_delay_ms, 600_000)),
+        "stop_rx": stop_rx, "stop_on": reqdata.stop_on, "stop_negate": reqdata.stop_negate,
+        "after_match_wait_ms": max(0, min(reqdata.after_match_wait_ms, 600_000)),
+        "continue_after_match": reqdata.continue_after_match,
+        "max_seconds": max(0.0, reqdata.max_seconds),
+        "check_url": check_url, "check_rx": check_rx,
+        "check_matched": None, "check_status": None, "check_error": None,
+        "params": send_args, "rows": [], "last_responses": [], "match_results": [],
+    }
+    _raw_prune_jobs()
+    asyncio.create_task(_run_raw_repeat(job_id))
+    return {"job_id": job_id, "state": "running", "repeat": reqdata.repeat}
+
+
+# ---------------------------------------------------------------------------
+# Race — race-condition attack via last-byte synchronization
+# ---------------------------------------------------------------------------
+class RaceRequest(BaseModel):
+    host: str
+    port: int = 80
+    tls: bool = False
+    sync_mode: str = "last-byte"     # last-byte (HTTP/1.1) | single-packet (HTTP/2)
+    # One request sent `count` times; or several requests separated by a line that
+    # is exactly "---" (a group: each sent once, all in the same burst).
+    request: str = ""
+    count: int = 20
+    # With §markers§ in a single request: one request per payload (Turbo Intruder
+    # style; every marker gets the same payload). `count` is then ignored.
+    payloads: list[str] = Field(default_factory=list)
+    timeout: float = 10.0
+    read_idle: float = 1.0
+    prefix_delay_ms: int = 100
+    sni: Optional[str] = None
+    use_jar: Optional[bool] = None      # cookie jar for the burst; None = global setting (Session)
+    # AGENT calls only: Host header / request line / :authority / SNI may name hosts outside the scope (hostguard)
+    allow_foreign_host: bool = False
+
+
+_GROUP_SPLIT = re.compile(r"(?m)^---[ \t]*\r?$\n?")
+
+
+def race_requests(text: str, payloads: list[str]) -> list[str]:
+    """The concrete request texts of a race: a "---" separated group, payload
+    substitutions of one §marked§ template, or the single request as-is."""
+    parts = [p.strip("\r\n") for p in _GROUP_SPLIT.split(text or "") if p.strip()]
+    if not parts:
+        raise ValueError("empty request")
+    marked = [p for p in parts if tools.parse_positions(p)[1]]
+    values = [v for v in payloads if v != ""]
+    if values:
+        if len(parts) != 1 or not marked:
+            raise ValueError("a payload list needs exactly one request with §markers§")
+        segments, defaults = tools.parse_positions(parts[0])
+        parts = [tools.build_request(segments, [v] * len(defaults)) for v in values]
+    elif marked:
+        # Markers without payloads: send the default values.
+        parts = [tools.build_request(*tools.parse_positions(p)) for p in parts]
+    if len(parts) > raw.MAX_RACE:
+        raise ValueError(f"{len(parts)} requests; the limit is {raw.MAX_RACE}")
+    return parts
+
+
+def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
+    """(request texts, parsed requests, single, copies): what a race sends. One request alone (also a
+    one-payload list) is sent ``count`` times; a group once each. The agent policy charges exactly
+    ``len(texts) * copies``. Raises ValueError."""
+    texts = race_requests(reqdata.request, reqdata.payloads)
+    parsed = [tools.parse_request(t) for t in texts]
+    single = len(parsed) == 1
+    copies = max(1, min(reqdata.count, raw.MAX_RACE)) if single else 1   # one request N times
+    return texts, parsed, single, copies
+
+
+@router.post("/api/race/run")
+async def api_race_run(reqdata: RaceRequest):
+    host, port = tools.clean_host(reqdata.host, reqdata.port)
+    if not host:
+        raise HTTPException(400, "host gerekli")
+    _require_scope(host)
+    if not port:
+        port = 443 if reqdata.tls else 80
+    if not (1 <= port <= 65535):
+        raise HTTPException(400, "port 1-65535 arası olmalı")
+
+    try:
+        texts, parsed, single, copies = _race_plan(reqdata)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    labels = [f"{m} {p}" for m, p, _, _ in parsed]
+    sni = reqdata.sni.strip() if reqdata.sni else None
+    if netguard.agent_ctx.get():
+        # judged before anything is sent (and again on the wire, after the jar and global headers): the race threads
+        # inherit the permission
+        hostguard.permit(reqdata.allow_foreign_host)
+        pre = hostguard.Verdict(connect=host)          # all requests' addressed names, for the result
+        for method, path, headers, _b in parsed:
+            names = hostguard.header_names(method, path, config.apply_to_pairs(headers))
+            if reqdata.sync_mode == "single-packet":
+                names.append((":authority", tools.host_header(headers) or host))
+            if sni:
+                names.append(("TLS SNI", sni))
+            v = _agent_names_or_403(names, host)
+            pre.foreign += [n for n in v.foreign if n not in pre.foreign]
+            pre.vhost += [n for n in v.vhost if n not in pre.vhost]
+    # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).
+    # Resolved once per request template, before the burst, so the jar lookup costs no wire time.
+    jar_cfg = config.load()
+    jar_scheme = "https" if (reqdata.tls or reqdata.sync_mode == "single-packet") else "http"
+    jar_notes: list[str] = []
+    if session.jar_applies(jar_cfg, "race", reqdata.use_jar):
+        applied = []
+        for method, path, headers, body in parsed:
+            h, n = await asyncio.to_thread(
+                session.apply_jar, jar_cfg, "race", tools.resolve_url(jar_scheme, host, port, path), headers, True)
+            applied.append((method, path, h, body))
+            jar_notes += n
+        parsed = applied
+
+    if reqdata.sync_mode == "single-packet":
+        # HTTP/2 single-packet attack (ALPN h2 → TLS zorunlu).
+        group, shown = [], []
+        for method, path, headers, body in parsed:
+            headers = config.apply_to_pairs(headers)      # global (researcher) headers
+            authority = tools.host_header(headers) or (host if port == 443 else f"{host}:{port}")
+            group.append({"method": method, "path": path, "headers": headers,
+                          "body": body, "authority": authority})
+            shown.append(_render_h2_request(method, path, authority, headers, body))
+        result = await asyncio.to_thread(
+            raw.race_single_packet,
+            host=host, port=port, requests=group * copies,
+            timeout=reqdata.timeout, read_idle=reqdata.read_idle,
+            prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
+        )
+    else:
+        # last-byte (HTTP/1.1): the exact same wire bytes as Repeater.
+        scheme = "https" if reqdata.tls else "http"
+        wires = []
+        with httpx.Client() as client:
+            for method, path, headers, body in parsed:
+                url = tools.resolve_url(scheme, host, port, path)
+                req, _ = httpsend.build_request(
+                    client, method=method, url=url, headers=headers,
+                    body=httpsend.fix_multipart_crlf(headers, body), tool="race")
+                wires.append(httpsend.request_wire_bytes(req))
+        result = await asyncio.to_thread(
+            raw.race_last_byte,
+            host=host, port=port, use_tls=reqdata.tls, payloads=wires * copies,
+            timeout=reqdata.timeout, read_idle=reqdata.read_idle,
+            prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
+        )
+        shown = [w.decode("latin-1") for w in wires]
+
+    for r in result.get("results", []):
+        r["label"] = labels[0] if single else labels[r["index"]]
+    sep = "\r\n\r\n--- next request ---\r\n\r\n"
+    result["group_size"] = len(texts)
+    if netguard.agent_ctx.get():
+        if not result.get("error"):
+            result.update(pre.info())
+    result["session_notes"] = jar_notes
+    result["sent_request"] = sep.join(shown)
+    result["sent_request_hex"] = raw.hexdump(result["sent_request"].encode("latin-1", "replace"))
+    return result
+
+
+def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) -> str:
+    """Render an HTTP/2 request as readable text for display (including pseudo-headers)."""
+    forbidden = {"host", "connection", "keep-alive", "proxy-connection",
+                 "transfer-encoding", "upgrade", "content-length"}
+    lines = [f":method: {method}", f":path: {path}", ":scheme: https",
+             f":authority: {authority}"]
+    lines += [f"{k.lower()}: {v}" for k, v in headers if k.lower() not in forbidden]
+    text = "\r\n".join(lines) + "\r\n\r\n"
+    if body:
+        try:
+            text += body.decode("utf-8")
+        except UnicodeDecodeError:
+            text += body.decode("latin-1")
+    return text

@@ -7,7 +7,7 @@ import uuid
 import pytest
 
 from blackwall import db
-from blackwall.web import app as webapp
+from blackwall.web import app as webapp, scan_routes
 
 
 @pytest.fixture(autouse=True)
@@ -64,8 +64,8 @@ def test_intruder_rows_do_not_hide_proxy_requests():
 
 
 def test_row_cap_reports_unexamined_rows(monkeypatch):
-    monkeypatch.setattr(webapp, "_SCAN_CHUNK_ROWS", 40)
-    monkeypatch.setattr(webapp, "_SCAN_MAX_ROWS", 120)
+    monkeypatch.setattr(scan_routes, "_SCAN_CHUNK_ROWS", 40)
+    monkeypatch.setattr(scan_routes, "_SCAN_MAX_ROWS", 120)
     host = f"win-{uuid.uuid4().hex[:8]}.test"
     conn = db.connect()
     try:
@@ -85,8 +85,8 @@ def test_row_cap_reports_unexamined_rows(monkeypatch):
 
 
 def test_max_requests_reached_is_not_a_window_cut(monkeypatch):
-    monkeypatch.setattr(webapp, "_SCAN_CHUNK_ROWS", 10)
-    monkeypatch.setattr(webapp, "_SCAN_MAX_ROWS", 20)
+    monkeypatch.setattr(scan_routes, "_SCAN_CHUNK_ROWS", 10)
+    monkeypatch.setattr(scan_routes, "_SCAN_MAX_ROWS", 20)
     host = f"win-{uuid.uuid4().hex[:8]}.test"
     conn = db.connect()
     try:
@@ -105,8 +105,8 @@ def test_max_requests_reached_is_not_a_window_cut(monkeypatch):
 
 
 def test_api_authz_flags_window_truncation(api, scan_scope, wire, monkeypatch):
-    monkeypatch.setattr(webapp, "_SCAN_CHUNK_ROWS", 10)
-    monkeypatch.setattr(webapp, "_SCAN_MAX_ROWS", 20)
+    monkeypatch.setattr(scan_routes, "_SCAN_CHUNK_ROWS", 10)
+    monkeypatch.setattr(scan_routes, "_SCAN_MAX_ROWS", 20)
     prefix = f"/w{uuid.uuid4().hex[:8]}/"
     conn = db.connect()
     try:

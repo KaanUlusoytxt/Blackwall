@@ -1,0 +1,404 @@
+"""Repeater (also the send path of agents and proofs), WebSocket Repeater, stored tabs."""
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import time
+from typing import Optional
+
+import httpx
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+
+from blackwall import config, db, hostguard, httpsend, netguard, rawrequest, session, tools, wsclient
+from blackwall.web.common import _agent_names_or_403, _require_scope, _scope_hook
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Repeater
+# ---------------------------------------------------------------------------
+class RepeaterRequest(BaseModel):
+    # Either a raw request (Burp-style editor: request line + headers + body) with a
+    # connection target, or the structured method/url/headers form (MCP, old clients).
+    raw: Optional[str] = None
+    target: Optional[str] = None          # "https://host[:port]"; Host header if empty
+    method: str = "GET"
+    url: Optional[str] = None
+    # Headers as [[name, value], ...]; the same header may appear multiple times.
+    headers: list[tuple[str, str]] = Field(default_factory=list)
+    body_text: Optional[str] = None
+    body_base64: Optional[str] = None
+    # Server certificate verification (usually disabled for pentest targets).
+    verify_tls: bool = False
+    follow_redirects: bool = False
+    http2: bool = False                   # negotiate HTTP/2 (ALPN h2) on https targets
+    # Burp's "Update Content-Length". Off: the Content-Length header is sent as written.
+    update_content_length: bool = True
+    # Apply the cookie jar to this request. None: follow the global setting (Session > Cookie jar).
+    use_jar: Optional[bool] = None
+    timeout: float = 30.0
+    # AGENT calls only (ignored for a human): the Host header / absolute-form request line may name a host outside
+    # the scope (Host header injection test; audited). Excluded, loopback, Blackwall's own and internal names stay
+    # refused whatever this says (hostguard).
+    allow_foreign_host: bool = False
+
+
+def _host_info(pre: Optional["hostguard.Verdict"]) -> dict:
+    """The result fields for the names the request (as really sent) addressed: foreign_host / virtual_host."""
+    v = hostguard.last() or pre
+    return v.info() if v is not None and not v.refused else {}
+
+
+def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, int]:
+    """(scheme, host, port) to connect to: the target field, else the Host header (https)."""
+    tgt = (target or "").strip()
+    if tgt:
+        scheme = "http" if tgt.lower().startswith("http://") else "https"
+        host, port = tools.clean_host(tgt)
+    else:
+        scheme, (host, port) = "https", tools.clean_host(tools.host_header(headers))
+    if not host:
+        raise ValueError("no target: fill in the target or a Host header")
+    return scheme, host, port or (443 if scheme == "https" else 80)
+
+
+def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
+    """The header lines of an editor text, parsed loosely (name: value), for the connect-target rule."""
+    return [(k.strip(), v.strip()) for k, c, v in
+            (h.partition(":") for h in raw_text.replace("\r\n", "\n").split("\n\n", 1)[0].split("\n")[1:])
+            if c]
+
+
+def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str]) -> dict:
+    """Send the editor text byte for byte (rawrequest) and record it in History."""
+    line = reqdata.raw.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
+    parts = line.split()
+    if len(parts) < 2:
+        raise HTTPException(400, f"invalid request line: {line!r} (expected 'METHOD target [HTTP/x]')")
+    method, target = parts[0], parts[1]
+    loose = _raw_loose_headers(reqdata.raw)
+    try:
+        scheme, host, port = _repeater_target(reqdata.target, loose)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _require_scope(host)
+    text = config.inject_into_raw_text(reqdata.raw)           # global (researcher) headers
+    wire = rawrequest.build_wire(text, reqdata.update_content_length)
+    pre = _agent_names_or_403(hostguard.wire_names(wire), host)
+    hostguard.clear_last()
+    notes = ["sent verbatim over a socket — " + "; ".join(reasons),
+             "this mode does not apply session rules, cookie jar, plugins, upstream proxy or redirects"]
+    started = time.time()
+    error: Optional[str] = None
+    data = b""
+    try:
+        data = rawrequest.send(host, port, scheme == "https", wire, timeout=reqdata.timeout,
+                               head_request=method.upper() == "HEAD", notes=notes)
+        if not data:
+            error = "no response (connection closed or timed out)"
+    except OSError as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    duration_ms = (time.time() - started) * 1000.0
+    version, status, reason, resp_headers, resp_body = rawrequest.parse_response(data)
+    head, _, body = wire.partition(b"\r\n\r\n")
+    sent_headers = [(k.strip(), v.strip()) for k, c, v in
+                    (h.partition(":") for h in head.decode("latin-1").split("\r\n")[1:]) if c]
+    default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    origin = f"{scheme}://{host}" + ("" if default else f":{port}")
+    conn = db.connect()
+    try:
+        flow_id = db.insert_flow(
+            conn, source="repeater", method=method.upper(), scheme=scheme, host=host, port=port,
+            path=target, url=(origin + target) if target.startswith("/") else target,
+            http_version=version, req_headers=sent_headers, req_body=body or None,
+            status_code=status, reason=reason, resp_headers=resp_headers if data else None,
+            resp_body=resp_body if data else None, duration_ms=duration_ms, error=error,
+        )
+        detail = db.get_flow(conn, flow_id)
+    finally:
+        conn.close()
+    detail["session_notes"] = notes
+    detail["sent_raw"] = wire.decode("latin-1")
+    detail["verbatim"] = True
+    detail.update(_host_info(pre))
+    return detail
+
+
+def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list, Optional[bytes]]:
+    """Parse a raw request + target into (method, url, headers, body)."""
+    method, path, headers, body = tools.parse_request(raw)
+    scheme, host, port = _repeater_target(target, headers)
+    url = tools.resolve_url(scheme, host, port, path)
+    body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
+    return method, url, headers, (body or None)
+
+
+def _structured_as_raw(method: str, url: str, headers: list, body: Optional[bytes]) -> Optional[str]:
+    """Editor text for a structured Repeater call (None: not representable, e.g. binary body
+    or an unusable URL), so rawrequest.raw_reasons can judge it like a hand-typed request."""
+    try:
+        u = httpx.URL(url)
+        text = (body or b"").decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return None
+    if u.scheme not in ("http", "https") or not u.host:
+        return None
+    target = u.raw_path.decode("ascii") or "/"
+    lines = [f"{method.upper()} {target} HTTP/1.1"]
+    if not any(k.lower() == "host" for k, _ in headers):
+        lines.append(f"Host: {u.netloc.decode('ascii')}")
+    lines += [f"{k}: {v}" for k, v in headers]
+    return "\n".join(lines) + "\n\n" + text
+
+
+def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
+    """How ``api_repeater_send`` will send this call (one decision, shared with the agent policy):
+    ``{"verbatim": True, "reasons": [...], "reqdata": <effective request>}`` for the byte-for-byte path, else
+    ``{"verbatim": False, "method", "url", "headers", "body"}``. Raises HTTPException(400) like the endpoint."""
+    if reqdata.raw is not None:
+        reasons = rawrequest.raw_reasons(reqdata.raw, reqdata.update_content_length)
+        if reasons and reqdata.http2:
+            raise HTTPException(400, "HTTP/2 cannot carry this request as written ("
+                                + "; ".join(reasons) + "). Use the Raw tab (HTTP/2, malformed) instead.")
+        if reasons:
+            return {"verbatim": True, "reasons": reasons, "reqdata": reqdata}
+        try:
+            method, url, headers, body = _repeater_from_raw(reqdata.raw, reqdata.target)
+        except (ValueError, httpx.InvalidURL) as exc:
+            raise HTTPException(400, str(exc))
+    else:
+        if not reqdata.url:
+            raise HTTPException(400, "url or raw is required")
+        method, url = reqdata.method, reqdata.url
+        if reqdata.body_base64 is not None:
+            body = base64.b64decode(reqdata.body_base64)
+        elif reqdata.body_text is not None:
+            body = reqdata.body_text.encode("utf-8")
+        else:
+            body = None
+        headers = list(reqdata.headers)
+        # Same decision as the raw editor: whatever h11 would refuse or rewrite (double Host,
+        # absolute-form target, Transfer-Encoding, ...) goes down the byte-for-byte path.
+        raw_text = _structured_as_raw(method, url, headers, body)
+        if raw_text is not None:
+            reasons = rawrequest.raw_reasons(raw_text, reqdata.update_content_length)
+            if reasons and reqdata.http2:
+                raise HTTPException(400, "HTTP/2 cannot carry this request as written ("
+                                    + "; ".join(reasons) + "). Use the Raw tab (HTTP/2, malformed) instead.")
+            if reasons:
+                pu = httpx.URL(url)
+                origin = f"{pu.scheme}://{pu.netloc.decode('ascii')}"
+                return {"verbatim": True, "reasons": reasons,
+                        "reqdata": reqdata.model_copy(update={"raw": raw_text, "target": origin})}
+    return {"verbatim": False, "method": method, "url": url, "headers": headers, "body": body}
+
+
+@router.post("/api/repeater/send")
+def api_repeater_send(reqdata: RepeaterRequest):
+    # an agent's allow_foreign_host for this send; else what the caller set (a proof replay: the replayed flow's names)
+    tok = hostguard.permit(True) if reqdata.allow_foreign_host and netguard.agent_ctx.get() else None
+    try:
+        return _repeater_send(reqdata)
+    finally:
+        if tok is not None:
+            hostguard.reset(tok)
+
+
+def _repeater_send(reqdata: RepeaterRequest):
+    plan = _repeater_plan(reqdata)
+    if plan["verbatim"]:
+        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"])
+    method, url, headers, body = plan["method"], plan["url"], plan["headers"], plan["body"]
+
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise HTTPException(400, f"invalid URL: {exc}")
+    _require_scope(parsed.host or "")
+    pre = _agent_names_or_403(hostguard.header_names(method, httpsend.raw_target(url).decode("ascii", "replace"),
+                                                     headers), parsed.host or "")
+    hostguard.clear_last()
+
+    notes: list[str] = []
+    if reqdata.http2:
+        headers, dropped = httpsend.strip_h2_headers(headers)
+        if dropped:
+            notes.append("HTTP/2: dropped connection-specific headers: " + ", ".join(dropped))
+
+    started = time.time()
+    error: Optional[str] = None
+    resp: Optional[httpx.Response] = None
+    sent_raw: Optional[str] = None
+    sent_url = url
+    try:
+        with httpx.Client(
+            verify=reqdata.verify_tls,
+            follow_redirects=reqdata.follow_redirects,
+            max_redirects=netguard.max_redirects(),
+            timeout=reqdata.timeout,
+            http2=reqdata.http2,
+            event_hooks={"request": [_scope_hook]},
+        ) as client:
+            # Same send path as Intruder (CL recomputed), plus session rules
+            # (cookie jar / macros) when configured for Repeater.
+            resp, sent_req, sent_raw, send_notes = session.send_sync(
+                client, tool="repeater", method=method, url=url,
+                headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
+                verify_tls=reqdata.verify_tls, jar=reqdata.use_jar,
+            )
+            notes += send_notes
+            if resp.extensions.get("bw_stream_note"):
+                notes.append(resp.extensions["bw_stream_note"])
+            # Record what was really sent (global headers, session rules, plugins).
+            headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in sent_req.headers.raw]
+            body = sent_req.content or None
+            sent_url = str(sent_req.url)
+            parsed = sent_req.url
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    duration_ms = (time.time() - started) * 1000.0
+
+    conn = db.connect()
+    try:
+        flow_id = db.insert_flow(
+            conn,
+            source="repeater",
+            method=method.upper(),
+            scheme=parsed.scheme or "http",
+            host=parsed.host or "",
+            port=parsed.port or (443 if parsed.scheme == "https" else 80),
+            path=httpsend.raw_target(sent_url).decode("ascii"),
+            url=sent_url,
+            http_version=resp.http_version if resp is not None else None,
+            req_headers=headers,
+            req_body=body,
+            status_code=resp.status_code if resp is not None else None,
+            reason=resp.reason_phrase if resp is not None else None,
+            # multi_items: keep repeated headers (Set-Cookie) as separate lines.
+            resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
+            resp_body=resp.content if resp is not None else None,
+            duration_ms=duration_ms,
+            error=error,
+        )
+        detail = db.get_flow(conn, flow_id)
+    finally:
+        conn.close()
+    detail["session_notes"] = notes
+    detail["sent_raw"] = sent_raw
+    detail.update(_host_info(pre))
+    return detail
+
+
+# ---------------------------------------------------------------------------
+# WebSocket Repeater — new connections with an edited handshake
+# ---------------------------------------------------------------------------
+WS_REPEATER: dict[str, "wsclient.WsSession"] = {}
+
+
+class WsRepOpen(BaseModel):
+    url: str                                      # ws(s):// or http(s)://
+    headers: list[tuple[str, str]] = Field(default_factory=list)
+    timeout: float = 15.0
+
+
+class WsRepSend(BaseModel):
+    text: Optional[str] = None
+    base64: Optional[str] = None
+
+
+def _wsrep(sid: str) -> "wsclient.WsSession":
+    s = WS_REPEATER.get(sid)
+    if s is None:
+        raise HTTPException(404, "WebSocket session not found")
+    return s
+
+
+@router.post("/api/wsrep/open")
+def api_wsrep_open(body: WsRepOpen):
+    try:
+        host, port, tls, target_ = wsclient.parse_url(body.url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _require_scope(host)
+    headers = config.apply_to_pairs([(k, v) for k, v in body.headers if k.strip()])
+    sess = wsclient.WsSession(body.url, headers, timeout=max(1.0, min(body.timeout, 60.0)))
+    started = time.time()
+    sess.connect()
+    # Keep the most recent sessions only.
+    for old in sorted(WS_REPEATER.values(), key=lambda x: x.created)[:-19]:
+        old.close()
+        WS_REPEATER.pop(old.id, None)
+    WS_REPEATER[sess.id] = sess
+    head = sess.handshake_raw.decode("latin-1").split("\r\n")
+    conn = db.connect()
+    try:
+        db.insert_flow(
+            conn, source="ws-repeater", method="GET", scheme="https" if tls else "http", host=host, port=port,
+            path=target_, url=("https" if tls else "http") + f"://{host}:{port}{target_}", http_version="HTTP/1.1",
+            req_headers=[(k.strip(), v.strip()) for k, c, v in (h.partition(":") for h in head[1:]) if c],
+            req_body=None, status_code=sess.status, reason=None,
+            resp_headers=sess.response_headers or None, resp_body=None,
+            duration_ms=(time.time() - started) * 1000.0, error=sess.error)
+    finally:
+        conn.close()
+    return sess.summary()
+
+
+@router.post("/api/wsrep/{sid}/send")
+def api_wsrep_send(sid: str, body: WsRepSend):
+    sess = _wsrep(sid)
+    try:
+        if body.base64 is not None:
+            sess.send(base64.b64decode(body.base64), binary=True)
+        else:
+            sess.send(body.text or "")
+    except (ConnectionError, OSError, binascii.Error, ValueError) as exc:
+        raise HTTPException(409, f"{type(exc).__name__}: {exc}")
+    return {"ok": True}
+
+
+@router.get("/api/wsrep/{sid}")
+def api_wsrep_get(sid: str, since: int = 0):
+    return _wsrep(sid).summary(max(0, since))
+
+
+@router.post("/api/wsrep/{sid}/close")
+def api_wsrep_close(sid: str):
+    sess = _wsrep(sid)
+    sess.close()
+    return sess.summary()
+
+
+# Repeater tabs are kept in the DB (and so in .bwproj project files), like Burp.
+REPEATER_TABS_MAX = 16 * 1024 * 1024     # bytes of JSON
+
+
+class RepeaterTabs(BaseModel):
+    tabs: list[dict] = Field(default_factory=list)
+    active_id: Optional[int] = None
+    seq: int = 0
+
+
+@router.get("/api/repeater/tabs")
+def api_repeater_tabs_get():
+    conn = db.connect()
+    try:
+        return db.get_ui_state(conn, "repeater") or {"tabs": [], "active_id": None, "seq": 0}
+    finally:
+        conn.close()
+
+
+@router.put("/api/repeater/tabs")
+def api_repeater_tabs_put(state: RepeaterTabs):
+    data = state.model_dump()
+    if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > REPEATER_TABS_MAX:
+        raise HTTPException(413, "Repeater tabs are too large to store")
+    conn = db.connect()
+    try:
+        db.set_ui_state(conn, "repeater", data)
+    finally:
+        conn.close()
+    return {"ok": True}

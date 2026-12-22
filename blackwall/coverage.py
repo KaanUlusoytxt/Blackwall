@@ -47,7 +47,7 @@ TEST_KINDS = {
 KINDS = ("scan", "authz", "intruder", "manual", "proof")
 IGNORED_SOURCES = ("blocked", "exploit")   # refused by scope / exploit-server traffic: neither seen nor tested
 
-WINDOW = 20000            # newest flows read per call (same cap as the scanner's host mode, app._SCAN_MAX_ROWS)
+WINDOW = 20000            # newest flows read per call (same cap as the scanner's host mode, scan_routes._SCAN_MAX_ROWS)
 MAX_BODY = 64 * 1024      # request bodies larger than this are not parsed for parameter names
 BODY_SAMPLES = 20         # bodies parsed per endpoint (newest first)
 MAX_PARAMS = 30

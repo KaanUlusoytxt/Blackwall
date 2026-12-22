@@ -48,7 +48,7 @@ def fake_chromium(tmp_path, monkeypatch):
     monkeypatch.setattr(browser, "find_browser", lambda: str(exe))
     monkeypatch.setattr(browser, "_mitm_ca", lambda: None)
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
-    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    monkeypatch.setattr("blackwall.web.browser_routes._proxy_listening", lambda port: True)
     monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: True)
     monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
     monkeypatch.setenv("PROXY_PORT", "8080")

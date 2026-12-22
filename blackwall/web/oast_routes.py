@@ -1,0 +1,271 @@
+"""The OAST session (interactsh): its state, polling, attribution of hits, and the endpoints."""
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from blackwall import collaborator, netguard, oast
+
+router = APIRouter()
+
+
+def _oast_scan_evidence(rec: dict) -> "tuple[str, str]":
+    """(evidence, confidence) of a scan payload's OAST hits. Any non-DNS hit (HTTP, SMTP, ...) shows
+    the target made the request: certain. DNS-only hits may come from a resolver or WAF looking the
+    name up: tentative. Hits without protocol information (older records) keep the old certain."""
+    protos = [p for p in rec.get("protocols") or [] if p]
+    known = [p for p in protos if p != "?"]
+    evidence = f"{rec['hits']} interaction(s) with {rec['url']}"
+    if protos:
+        evidence += f" (protocols: {', '.join(protos)})"
+    if known and all(p == "dns" for p in known):
+        return (evidence + "\nDNS only: a resolver or WAF may have looked the name up without the target "
+                "fetching it; the target making the request is not proven."), "tentative"
+    return evidence, "certain"
+
+
+# ---------------------------------------------------------------------------
+# OAST (interactsh)
+# ---------------------------------------------------------------------------
+# Tek, aktif OAST oturumu bellekte tutulur.
+OAST_STATE: dict[str, Any] = {
+    "client": None,
+    "task": None,
+    "polling": False,
+    "server": None,
+    "backend": "interactsh",   # "interactsh" | "collaborator"
+    "normalize": None,         # the active backend's normalize_interaction fn
+    "interval": 6.0,
+    "interactions": [],
+    "urls": [],
+    "error": None,
+    "started_at": None,
+    "next_index": 0,           # interaction numbering survives trimming the list
+    "hidden": set(),          # labels of proof payloads under verification: not shown to an agent until it is done
+}
+MAX_OAST_INTERACTIONS = 2000
+MAX_OAST_URLS = 200            # payload URLs kept (the last ones); status shows at most this many
+MAX_OAST_STATUS_INTERACTIONS = 500
+
+
+class OastStart(BaseModel):
+    backend: str = "interactsh"   # "interactsh" (oast.pro …) or "collaborator" (oastify.com)
+    server: str = "oast.pro"
+    token: str = ""
+    interval: float = 6.0
+
+
+class OastGenerate(BaseModel):
+    # Optional note describing the request this payload is injected into, so an
+    # incoming interaction can be attributed back to it (token -> request).
+    note: str = ""
+
+
+def _oast_url_record(client: Any, note: str = "", secret: bool = False) -> dict:
+    """Build a generated-URL record carrying the note and a hit counter. ``secret`` (a proof's fresh label): a URL
+    no one can derive from the session's other labels (Collaborator: a client of its own, ``new_secret_url``;
+    an interactsh label already ends in a random nonce)."""
+    url = client.new_secret_url() if secret and hasattr(client, "new_secret_url") else client.new_url()
+    label = url.split(".", 1)[0]            # the single DNS label that identifies the payload
+    if OAST_STATE["backend"] == "collaborator":
+        # Collaborator: the label is the interaction id; use a short head as token.
+        nonce = label[:13]
+    else:
+        # interactsh: label = correlation_id + nonce; the nonce is the per-URL part.
+        nonce = label[len(client.correlation_id):]
+    return {
+        "url": url,
+        "label": label,
+        "nonce": nonce,
+        "note": (note or "").strip(),
+        "created_at": time.time(),
+        "hits": 0,
+    }
+
+
+def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "tuple[str, str, bool]":
+    """Match an interaction's full-id to a generated URL -> (token, note, matched).
+
+    interactsh's full-id is everything left of the server domain, so it may carry a
+    sub-domain prefix (``abc.<label>``, or glued ``abc<label>``); DNS is case-insensitive and
+    resolvers may randomise case (0x20), so both sides are lower-cased. Labels are 26-33
+    random characters, hence a containment test cannot collide in practice. The hit's protocol
+    is kept per URL (``protocols``): a DNS-only hit does not prove the target fetched it."""
+    hay = [x.lower() for x in (full_id, unique_id) if x]
+    for u in OAST_STATE["urls"]:
+        label = u["label"].lower()
+        if label and any(label in h for h in hay):
+            u["hits"] += 1
+            proto = str(protocol or "").lower()
+            if proto and proto not in u.setdefault("protocols", []):
+                u["protocols"].append(proto)
+            return u["nonce"], u["note"], True
+    return "", "", False
+
+
+async def _oast_loop() -> None:
+    client = OAST_STATE["client"]
+    normalize = OAST_STATE["normalize"] or oast.normalize_interaction
+    while OAST_STATE["polling"]:
+        try:
+            raws = await asyncio.to_thread(client.poll)
+            for item in raws:
+                n = normalize(item)
+                n["index"] = OAST_STATE["next_index"]
+                OAST_STATE["next_index"] += 1
+                n["received_at"] = time.time()
+                token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""), n.get("protocol", ""))
+                n["token"] = token
+                n["note"] = note
+                n["matched"] = matched
+                OAST_STATE["interactions"].append(n)
+            if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
+                del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
+            OAST_STATE["error"] = None
+            OAST_STATE["last_ok"] = time.time()          # a retest needs a successful poll after its replay
+        except (oast.InteractshError, collaborator.CollaboratorError) as exc:
+            OAST_STATE["error"] = str(exc)
+        except Exception as exc:  # keep the loop alive
+            OAST_STATE["error"] = f"{type(exc).__name__}: {exc}"
+        await asyncio.sleep(OAST_STATE["interval"])
+
+
+async def _oast_stop_current() -> None:
+    OAST_STATE["polling"] = False
+    task = OAST_STATE["task"]
+    if task:
+        task.cancel()
+    client = OAST_STATE["client"]
+    if client:
+        await asyncio.to_thread(client.deregister)
+    OAST_STATE["task"] = None
+
+
+def _oast_add_url(rec: dict) -> None:
+    OAST_STATE["urls"].append(rec)
+    del OAST_STATE["urls"][:-MAX_OAST_URLS]
+
+
+def _oast_hidden_for_caller() -> set:
+    """Labels an agent must not see yet (the fresh payload label of a proof being verified)."""
+    return set(OAST_STATE.get("hidden") or ()) if netguard.agent_ctx.get() else set()
+
+
+def _oast_is_hidden(hidden: set, *texts: str) -> bool:
+    return bool(hidden) and any(h in str(t or "").lower() for h in hidden for t in texts)
+
+
+def _oast_status() -> dict:
+    client = OAST_STATE["client"]
+    hidden = _oast_hidden_for_caller()
+    summary = [
+        {
+            "index": i["index"],
+            "protocol": i["protocol"],
+            "q_type": i["q_type"],
+            "remote_address": i["remote_address"],
+            "timestamp": i["timestamp"],
+            "full_id": i["full_id"],
+            "token": i.get("token", ""),
+            "note": i.get("note", ""),
+            "matched": i.get("matched", False),
+            "received_at": i["received_at"],
+        }
+        for i in OAST_STATE["interactions"][-MAX_OAST_STATUS_INTERACTIONS:]
+        if not _oast_is_hidden(hidden, i.get("full_id"), i.get("unique_id"))
+    ]
+    urls = [
+        {"url": u["url"], "note": u["note"], "hits": u["hits"]}
+        for u in OAST_STATE["urls"]
+        if not _oast_is_hidden(hidden, u["label"])
+    ]
+    return {
+        "active": client is not None,
+        "polling": OAST_STATE["polling"],
+        "server": OAST_STATE["server"],
+        "backend": OAST_STATE["backend"],
+        "correlation_id": client.correlation_id if client else None,
+        "urls": urls,
+        "interactions": summary,
+        "count": len(summary),
+        "error": OAST_STATE["error"],
+    }
+
+
+@router.post("/api/oast/start")
+async def api_oast_start(cfg: OastStart):
+    await _oast_stop_current()
+    backend = cfg.backend if cfg.backend in ("interactsh", "collaborator") else "interactsh"
+    OAST_STATE.update(
+        client=None, interactions=[], urls=[], error=None, next_index=0,
+        server=cfg.server, backend=backend, interval=max(2.0, cfg.interval),
+    )
+    if backend == "collaborator":
+        client = collaborator.CollaboratorClient(server=cfg.server, token=cfg.token)
+        OAST_STATE["normalize"] = collaborator.normalize_interaction
+    else:
+        client = oast.InteractshClient(server=cfg.server, token=cfg.token)
+        OAST_STATE["normalize"] = oast.normalize_interaction
+    try:
+        await asyncio.to_thread(client.register)
+    except (oast.InteractshError, collaborator.CollaboratorError) as exc:
+        raise HTTPException(400, str(exc))
+    OAST_STATE["client"] = client
+    OAST_STATE["started_at"] = time.time()
+    _oast_add_url(_oast_url_record(client))
+    OAST_STATE["polling"] = True
+    OAST_STATE["task"] = asyncio.create_task(_oast_loop())
+    return _oast_status()
+
+
+@router.post("/api/oast/generate")
+def api_oast_generate(cfg: OastGenerate = OastGenerate()):
+    client = OAST_STATE["client"]
+    if client is None:
+        raise HTTPException(400, "Aktif OAST oturumu yok")
+    rec = _oast_url_record(client, cfg.note)
+    _oast_add_url(rec)
+    return {"url": rec["url"], "note": rec["note"]}
+
+
+@router.post("/api/oast/pause")
+def api_oast_pause():
+    if OAST_STATE["client"] is None:
+        raise HTTPException(400, "Aktif OAST oturumu yok")
+    OAST_STATE["polling"] = False
+    return _oast_status()
+
+
+@router.post("/api/oast/resume")
+async def api_oast_resume():
+    if OAST_STATE["client"] is None:
+        raise HTTPException(400, "Aktif OAST oturumu yok")
+    if not OAST_STATE["polling"]:
+        OAST_STATE["polling"] = True
+        OAST_STATE["task"] = asyncio.create_task(_oast_loop())
+    return _oast_status()
+
+
+@router.post("/api/oast/stop")
+async def api_oast_stop():
+    await _oast_stop_current()
+    OAST_STATE.update(client=None, server=None, started_at=None)
+    return {"ok": True}
+
+
+@router.get("/api/oast/status")
+def api_oast_status():
+    return _oast_status()
+
+
+@router.get("/api/oast/interaction/{index}")
+def api_oast_interaction(index: int):
+    hidden = _oast_hidden_for_caller()
+    for it in OAST_STATE["interactions"]:
+        if it.get("index") == index and not _oast_is_hidden(hidden, it.get("full_id"), it.get("unique_id")):
+            return it
+    raise HTTPException(404, "Etkileşim bulunamadı")

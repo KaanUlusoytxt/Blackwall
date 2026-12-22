@@ -93,7 +93,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(agentbrowser.cdp, "Browser", FakeBrowser)
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
-    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    monkeypatch.setattr("blackwall.web.browser_routes._proxy_listening", lambda port: True)
     monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: True)
     monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
     monkeypatch.setenv("PROXY_PORT", "8080")
@@ -298,7 +298,7 @@ def test_info_leaves_an_unresponsive_tab_or_names_it(fake, tmp_path):
                     reason="opens a visible window: set BLACKWALL_REAL_BROWSER=1 (needs Chromium + a display)")
 def test_real_browser_roundtrip(api, tmp_path, monkeypatch, wire):
     monkeypatch.setattr(agentbrowser, "sessions_root", lambda: tmp_path / "ab")
-    monkeypatch.setattr("blackwall.web.app._proxy_listening", lambda port: True)
+    monkeypatch.setattr("blackwall.web.browser_routes._proxy_listening", lambda port: True)
     monkeypatch.setattr(agentbrowser, "_listening", lambda proxy: True)
     monkeypatch.delenv("AGENT_PROXY_PORT", raising=False)
     monkeypatch.setenv("PROXY_PORT", "8080")

@@ -8,7 +8,7 @@ import json
 import pytest
 
 from blackwall import db, mcp_server, payloads
-from blackwall.web import app as webapp
+from blackwall.web import intruder_routes
 from test_field_gaps import _ClientOf
 from test_tool_options import _intruder, _wait
 
@@ -79,7 +79,7 @@ def test_no_flow_id_without_history(api, wire):
 def test_no_flow_id_when_history_write_fails(api, wire, monkeypatch):
     def boom(rows):
         raise RuntimeError("disk full")
-    monkeypatch.setattr(webapp, "_intruder_flush", boom)
+    monkeypatch.setattr(intruder_routes, "_intruder_flush", boom)
     st = _intruder(api, wire, ["a", "b"])
     assert st["state"] == "done" and not any("flow_id" in r for r in st["results"])
 

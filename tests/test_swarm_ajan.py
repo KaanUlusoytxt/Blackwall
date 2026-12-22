@@ -235,16 +235,16 @@ def test_authz_errors_are_translated(engine, wire, scan_scope):  # noqa: F811
 
 # -- 5) pruning never drops a running Intruder job -----------------------------------------------------
 def test_prune_jobs_keeps_running_jobs(monkeypatch):
-    from blackwall.web import app as webapp
+    from blackwall.web import app as webapp, intruder_routes
     jobs = {f"done{i}": {"created": 100 + i, "state": "done"} for i in range(webapp.MAX_JOBS + 3)}
     jobs["run-old"] = {"created": 1, "state": "running"}
     jobs["cancelled-old"] = {"created": 2, "state": "cancelled"}
-    monkeypatch.setattr(webapp, "INTRUDER_JOBS", jobs)
+    monkeypatch.setattr(intruder_routes, "INTRUDER_JOBS", jobs)
     webapp._prune_jobs()
     assert "run-old" in jobs and "cancelled-old" not in jobs
     assert len(jobs) == webapp.MAX_JOBS
     allrun = {f"r{i}": {"created": i, "state": "running"} for i in range(webapp.MAX_JOBS + 5)}
-    monkeypatch.setattr(webapp, "INTRUDER_JOBS", allrun)
+    monkeypatch.setattr(intruder_routes, "INTRUDER_JOBS", allrun)
     webapp._prune_jobs()
     assert len(allrun) == webapp.MAX_JOBS + 5                     # nothing running is ever dropped
 

@@ -92,6 +92,34 @@ def test_every_policy_route_is_a_real_route():
     assert not missing, "agents may call these, but the app has no such endpoint:\n" + "\n".join(missing)
 
 
+# -- the web app's route modules ---------------------------------------------------------
+WEB = Path(webapp.__file__).parent
+ROUTE_MODULES = sorted(p.stem for p in WEB.glob("*_routes.py"))
+
+
+@pytest.mark.parametrize("name", ROUTE_MODULES)
+def test_every_router_is_part_of_the_app(name):
+    router = importlib.import_module(f"blackwall.web.{name}").router
+    served = {route.endpoint for _, _, route in _app_routes()}
+    assert router.routes and {r.endpoint for r in router.routes} <= served, f"{name}.router is not included in the app"
+
+
+@pytest.mark.parametrize("name", ["common", *ROUTE_MODULES])
+def test_no_route_module_imports_the_app_at_import_time(name):
+    tree = ast.parse((WEB / f"{name}.py").read_text(encoding="utf-8"))
+    top = [f"{n.module}.{a.name}" if isinstance(n, ast.ImportFrom) else a.name
+           for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names]
+    assert not [t for t in top if f"{t}.".startswith("blackwall.web.app.")], "the app imports this module: a cycle"
+
+
+@pytest.mark.parametrize("name, home", [("INTRUDER_JOBS", "intruder_routes"), ("TARGET_JOBS", "target_routes"),
+                                        ("TOOL_JOBS", "tool_routes"), ("OAST_STATE", "oast_routes")])
+def test_the_app_shares_the_state_of_its_route_modules(name, home):
+    """The job hooks of the agent policy and the proofs read these through ``web.app``: a copy would hide jobs from
+    the budget and from the cancel of a revoked token."""
+    assert getattr(webapp, name) is getattr(importlib.import_module(f"blackwall.web.{home}"), name)
+
+
 # -- MCP tools -------------------------------------------------------------------------
 MCP_TOOLS = [
     "get_agent_status", "get_history", "get_flow", "get_ws_messages", "get_coverage",
@@ -115,8 +143,8 @@ class Rule(NamedTuple):
     """What tests may do to a facade.
 
     ``split``: the module has been split, so the rule is enforced. Set it in the commit that splits the module.
-    ``rebind``: names that may be replaced on the facade: it defines them itself, or their only readers go through
-    it. ``mutate``: containers that may be changed in place (the facade exports the very object the parts use).
+    ``rebind``: names that may be replaced on the facade: it defines and uses them itself.
+    ``mutate``: containers that may be changed in place (the facade exports the very object the parts use).
     ``gone``: names the facade must not export, so that an old patch or read fails with AttributeError."""
     split: bool
     rebind: frozenset[str] = frozenset()
@@ -130,7 +158,7 @@ FACADES = {
         mutate=frozenset({"_RUN"}),
         gone=frozenset({"_rng", "_engine_send", "_engine_slots"})),
     "blackwall.web.app": Rule(
-        split=False,
+        split=True,
         rebind=frozenset({"_plain_batch", "_passive_batch"}),                       # the passive loop stays in app.py
         mutate=frozenset({"INTRUDER_JOBS", "TARGET_JOBS", "TOOL_JOBS", "OAST_STATE"}),
         gone=frozenset({"_proxy_listening", "_SCAN_CHUNK_ROWS", "_SCAN_MAX_ROWS", "_intruder_flush",
@@ -435,6 +463,7 @@ def test_facade_rules_are_consistent():
         module = importlib.import_module(facade)
         assert not (rule.rebind | rule.mutate) & rule.gone, facade
         assert [n for n in sorted(rule.rebind | rule.mutate) if not hasattr(module, n)] == [], facade
+        assert [n for n in sorted(rule.rebind) if getattr(module, n).__module__ != facade] == [], "moved to another module"
 
 
 # Each sample patches a facade; the expected value is "facade's last part.name", with "[]" for a change in place.

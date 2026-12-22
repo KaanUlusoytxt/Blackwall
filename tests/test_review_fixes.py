@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from blackwall import active, db, session, target
-from blackwall.web import app as webapp
+from blackwall.web import app as webapp, intruder_routes
 from test_scanner_active import _scan
 from test_scanner_nosql_sspp_csti import _req, _got, lab  # noqa: F401  (lab is a fixture)
 from test_tool_options import _intruder
@@ -197,7 +197,7 @@ def test_csti_login_page_evidence(api, lab, scan_scope, monkeypatch):
 def test_intruder_history_flush_error_keeps_results_ok(api, wire, monkeypatch):
     def boom(rows):
         raise RuntimeError("disk full")
-    monkeypatch.setattr(webapp, "_intruder_flush", boom)
+    monkeypatch.setattr(intruder_routes, "_intruder_flush", boom)
     st = _intruder(api, wire, [f"p{i}" for i in range(230)])
     assert st["state"] == "done" and len(st["results"]) == 230
     assert not [r for r in st["results"] if r["error"]]

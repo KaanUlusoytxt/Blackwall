@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from blackwall import agentpolicy, security
-from blackwall.web import app as appmod
+from blackwall.web import app as appmod, tool_routes
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def test_an_agent_reads_its_own_jobs(agent_api, other_agent, jobs):
 def test_find_subdomains_job_is_owned_by_the_token_that_started_it(agent_api, other_agent, monkeypatch):
     async def nothing(job):
         job["state"] = "done"
-    monkeypatch.setattr(appmod, "_run_subdomains", nothing)           # no third-party lookups in a test
+    monkeypatch.setattr(tool_routes, "_run_subdomains", nothing)      # no third-party lookups in a test
     from blackwall import config
     before = dict(config.load())
     config.save(dict(before, scope_enabled=True, allowed_hosts=["*.example.com"]))

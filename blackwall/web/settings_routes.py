@@ -1,0 +1,361 @@
+"""Stored engine settings: scope, match and replace, session handling, macros, network, plugins."""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from csv import Error as csv_Error
+from typing import Optional
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from blackwall import config, db, h1scope, matchreplace, netcfg, netguard, plugins, session
+from blackwall.web.common import _require_scope
+
+router = APIRouter()
+
+
+# ---------------------------------------------------------------------------
+# Scope (bug-bounty allow-list) + global (researcher) headers
+# ---------------------------------------------------------------------------
+class ScopeConfig(BaseModel):
+    scope_enabled: Optional[bool] = None
+    allowed_hosts: object = None       # list[str] or a comma/space-separated string
+    excluded_hosts: object = None      # same; wins over allowed_hosts
+    global_headers: Optional[list] = None
+    rate_limit: Optional[dict] = None   # {enabled, rps, exempt_hosts, per_host}
+
+
+@router.get("/api/scope")
+def api_scope_get():
+    cfg = config.load()
+    if netguard.agent_ctx.get():     # an agent reads scope, not the upstream proxy's credentials
+        cfg = dict(cfg, network=dict(cfg.get("network") or {}, upstream_auth="[hidden]"))
+    return cfg
+
+
+@router.post("/api/scope")
+def api_scope_set(cfg: ScopeConfig):
+    data = dict(config.load())
+    if cfg.scope_enabled is not None:
+        data["scope_enabled"] = cfg.scope_enabled
+    if cfg.allowed_hosts is not None:
+        data["allowed_hosts"] = cfg.allowed_hosts
+    if cfg.excluded_hosts is not None:
+        data["excluded_hosts"] = cfg.excluded_hosts
+    if cfg.rate_limit is not None:
+        data["rate_limit"] = dict(data["rate_limit"], **cfg.rate_limit)
+    if cfg.global_headers is not None:
+        data["global_headers"] = cfg.global_headers
+    return config.save(data)
+
+
+class ScopeImport(BaseModel):
+    text: str
+    apply: bool = False          # False: preview only
+    replace: bool = False        # True: replace the lists instead of adding to them
+
+
+@router.post("/api/scope/import")
+def api_scope_import(body: ScopeImport):
+    if not body.text.strip():
+        raise HTTPException(400, "Scope metni boş")
+    try:
+        parsed = h1scope.parse(body.text)
+    except (ValueError, csv_Error) as exc:
+        raise HTTPException(400, f"Scope okunamadı: {exc}")
+    if body.apply:
+        if not parsed["allowed"] and not parsed["excluded"]:
+            raise HTTPException(400, "İçe alınacak web varlığı yok")
+        parsed["config"] = config.save(h1scope.merge(config.load(), parsed, body.replace))
+    return parsed
+
+
+# ---------------------------------------------------------------------------
+# Match & Replace + session handling (cookie jar, macros, session rules)
+# ---------------------------------------------------------------------------
+class RuleList(BaseModel):
+    rules: list = Field(default_factory=list)
+
+
+@router.get("/api/match-replace")
+def api_mr_get():
+    return {"rules": config.load()["match_replace"]}
+
+
+@router.post("/api/match-replace")
+def api_mr_set(body: RuleList):
+    try:
+        rules = matchreplace.normalize_rules(body.rules, strict=True)
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz kural: {exc}")
+    data = dict(config.load())
+    data["match_replace"] = rules
+    return {"rules": config.save(data)["match_replace"]}
+
+
+class SessionSettings(BaseModel):
+    cookie_jar: Optional[dict] = None
+    rules: Optional[list] = None
+
+
+@router.get("/api/session")
+def api_session_get():
+    return config.load()["session"]
+
+
+@router.post("/api/session")
+def api_session_set(body: SessionSettings):
+    cur = dict(config.load()["session"])
+    if body.cookie_jar is not None:
+        cur["cookie_jar"] = body.cookie_jar
+    if body.rules is not None:
+        cur["rules"] = body.rules
+    try:
+        cur = session.normalize_settings(cur, strict=True)
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz kural: {exc}")
+    data = dict(config.load())
+    data["session"] = cur
+    return config.save(data)["session"]
+
+
+@router.get("/api/cookies")
+def api_cookies():
+    conn = db.connect()
+    try:
+        return {"cookies": db.jar_list(conn)}
+    finally:
+        conn.close()
+
+
+class CookieIn(BaseModel):
+    domain: str
+    name: str
+    value: str = ""
+    path: str = "/"
+    host_only: bool = True
+
+
+@router.post("/api/cookies")
+def api_cookie_set(c: CookieIn):
+    if not c.domain.strip() or not c.name.strip():
+        raise HTTPException(400, "domain ve name gerekli")
+    conn = db.connect()
+    try:
+        db.jar_upsert(conn, {"domain": c.domain.strip().lower().lstrip("."), "name": c.name.strip(),
+                             "value": c.value, "path": c.path or "/", "host_only": c.host_only,
+                             "expires": None})
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@router.delete("/api/cookies")
+def api_cookies_clear(cookie_id: Optional[int] = None):
+    conn = db.connect()
+    try:
+        return {"deleted": db.jar_delete(conn, cookie_id)}
+    finally:
+        conn.close()
+
+
+class MacroIn(BaseModel):
+    name: str = "macro"
+    steps: list = Field(default_factory=list)
+
+
+def _macro_clean(m: MacroIn) -> dict:
+    try:
+        macro = session.normalize_macro(m.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz makro: {exc}")
+    if not macro["steps"]:
+        raise HTTPException(400, "Makroda en az bir adım olmalı")
+    return macro
+
+
+@router.get("/api/macros")
+def api_macros():
+    conn = db.connect()
+    try:
+        return {"macros": db.macro_list(conn)}
+    finally:
+        conn.close()
+
+
+@router.post("/api/macros")
+def api_macro_create(m: MacroIn):
+    macro = _macro_clean(m)
+    conn = db.connect()
+    try:
+        return db.macro_get(conn, db.macro_save(conn, macro))
+    finally:
+        conn.close()
+
+
+@router.put("/api/macros/{macro_id}")
+def api_macro_update(macro_id: int, m: MacroIn):
+    macro = _macro_clean(m)
+    conn = db.connect()
+    try:
+        if db.macro_get(conn, macro_id) is None:
+            raise HTTPException(404, "Makro bulunamadı")
+        db.macro_save(conn, macro, macro_id)
+        return db.macro_get(conn, macro_id)
+    finally:
+        conn.close()
+
+
+@router.delete("/api/macros/{macro_id}")
+def api_macro_delete(macro_id: int):
+    conn = db.connect()
+    try:
+        if not db.macro_delete(conn, macro_id):
+            raise HTTPException(404, "Makro bulunamadı")
+    finally:
+        conn.close()
+    return {"ok": True}
+
+
+@router.post("/api/macros/{macro_id}/run")
+async def api_macro_run(macro_id: int, target: Optional[str] = None):
+    """Test a macro; ``target`` (host[:port]) stands in for {{host}}."""
+    conn = db.connect()
+    try:
+        macro = db.macro_get(conn, macro_id)
+    finally:
+        conn.close()
+    if macro is None:
+        raise HTTPException(404, "Makro bulunamadı")
+    target = (target or "").strip() or None
+    if target:
+        _require_scope(config.bare_host(target))
+    return await asyncio.to_thread(session.run_macro, macro, target=target)
+
+
+@router.get("/api/flows/{flow_id}/as-step")
+def api_flow_as_step(flow_id: int):
+    """A History flow as a macro step (raw request text + connection target)."""
+    conn = db.connect()
+    try:
+        f = db.get_flow(conn, flow_id)
+    finally:
+        conn.close()
+    if f is None:
+        raise HTTPException(404, "Akış bulunamadı")
+    lines = [f"{f['method']} {f['path']} HTTP/1.1"] + [f"{k}: {v}" for k, v in f["req_headers"]]
+    body = (f.get("req_body") or {}).get("text") or ""
+    return {"scheme": f["scheme"], "host": f["host"], "port": f["port"],
+            "request_text": "\r\n".join(lines) + "\r\n\r\n" + body,
+            "follow_redirects": False, "extracts": []}
+
+
+@router.get("/api/network")
+def api_network_get():
+    conn = db.connect()
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
+        r = conn.execute("SELECT value FROM proxy_status WHERE key='network'").fetchone()
+    finally:
+        conn.close()
+    return {"settings": config.load()["network"], "status": json.loads(r["value"]) if r else None}
+
+
+@router.post("/api/network")
+def api_network_set(body: dict):
+    try:
+        clean = netcfg.normalize_settings(body, strict=True)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    data = dict(config.load())
+    data["network"] = clean
+    saved = config.save(data)["network"]
+    netcfg.apply_env(saved)
+    return saved
+
+
+# ---------------------------------------------------------------------------
+# Plugins
+# ---------------------------------------------------------------------------
+@router.get("/api/plugins")
+def api_plugins():
+    files = plugins.discover()
+    loaded = []
+    for p in plugins.current():
+        loaded.append({"id": p.id, "name": p.name, "file": getattr(p, "_file", ""),
+                       "fields": [{"name": f.name, "label": f.label or f.name, "type": f.type, "default": f.default}
+                                  for f in (p.fields or [])],
+                       "hooks": [h for h in plugins.HOOKS if plugins._implements(p, h)]})
+    for f in files:
+        f["load_error"] = plugins._state["errors"].get(f["file"])
+    return {"dir": str(plugins.PLUGIN_DIR), "files": files, "loaded": loaded,
+            "examples": sorted(x.stem for x in plugins.EXAMPLES_DIR.glob("*.py"))}
+
+
+class PluginToggle(BaseModel):
+    file: str
+    enabled: bool
+
+
+@router.post("/api/plugins/enable")
+def api_plugins_enable(body: PluginToggle):
+    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", body.file) or not (plugins.PLUGIN_DIR / f"{body.file}.py").exists():
+        raise HTTPException(404, "Eklenti bulunamadı")
+    data = dict(config.load())
+    en = set(data["plugins"]["enabled"])
+    (en.add if body.enabled else en.discard)(body.file)
+    data["plugins"] = {"enabled": sorted(en)}
+    config.save(data)
+    plugins._state["checked"] = 0.0     # reload now
+    plugins.current()
+    return {"enabled": sorted(en), "error": plugins._state["errors"].get(body.file)}
+
+
+@router.post("/api/plugins/install-examples")
+def api_plugins_examples():
+    return {"copied": plugins.install_examples()}
+
+
+class PluginRun(BaseModel):
+    params: dict = Field(default_factory=dict)
+
+
+@router.post("/api/plugins/{plugin_id}/run")
+async def api_plugin_run(plugin_id: str, body: PluginRun):
+    p = plugins.find(plugin_id)
+    if p is None:
+        raise HTTPException(404, "Eklenti bulunamadı")
+    try:
+        out = await asyncio.to_thread(p.run, body.params)
+    except Exception as exc:  # noqa: BLE001
+        plugins._fail(p, "run", exc)
+        raise HTTPException(400, f"Eklenti hatası: {type(exc).__name__}: {exc}")
+    finally:
+        plugins._flush_logs(p)
+    try:
+        json.dumps(out)
+    except (TypeError, ValueError):
+        out = str(out)
+    return {"result": out}
+
+
+@router.get("/api/plugins/log")
+def api_plugins_log(limit: int = Query(200, ge=1, le=1000)):
+    conn = db.connect()
+    try:
+        rows = conn.execute("SELECT * FROM plugin_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        conn.close()
+    return {"log": [dict(r) for r in rows]}
+
+
+@router.delete("/api/plugins/log")
+def api_plugins_log_clear():
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM plugin_log")
+    finally:
+        conn.close()
+    return {"ok": True}
