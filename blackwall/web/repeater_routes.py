@@ -174,7 +174,10 @@ def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
             raise HTTPException(400, "url or raw is required")
         method, url = reqdata.method, reqdata.url
         if reqdata.body_base64 is not None:
-            body = base64.b64decode(reqdata.body_base64)
+            try:
+                body = base64.b64decode(reqdata.body_base64)
+            except ValueError as exc:       # binascii.Error, or non-ASCII text
+                raise HTTPException(400, f"body_base64 is not valid base64: {exc}")
         elif reqdata.body_text is not None:
             body = reqdata.body_text.encode("utf-8")
         else:

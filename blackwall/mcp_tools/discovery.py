@@ -167,8 +167,8 @@ def get_probe_job(job_id: str, live_only: bool = False) -> dict:
         job_id: the job_id probe_hosts returned.
         live_only: return only hosts that answered.
     """
-    engine._check_blackwall_running()
     _job_id_ok(job_id, "probe_hosts")
+    engine._check_blackwall_running()
     with engine._client() as c:
         r = c.get(f"/api/recon/probe/{job_id}")
     engine._raise_for(r)
@@ -365,8 +365,8 @@ def get_target_job(job_id: str, max_items: int = MAX_TARGET_ROWS) -> dict:
         job_id: the job_id crawl / discover_content returned.
         max_items: most pages / hits returned.
     """
-    engine._check_blackwall_running()
     _job_id_ok(job_id, "crawl / discover_content")
+    engine._check_blackwall_running()
     with engine._client() as c:
         r = c.get(f"/api/target/job/{job_id}")
     engine._raise_for(r)
@@ -384,8 +384,8 @@ def cancel_target_job(job_id: str) -> dict:
     Args:
         job_id: the job_id crawl / discover_content returned.
     """
-    engine._check_blackwall_running()
     _job_id_ok(job_id, "crawl / discover_content")
+    engine._check_blackwall_running()
     with engine._client() as c:
         r = c.post(f"/api/target/job/{job_id}/cancel")
     engine._raise_for(r)

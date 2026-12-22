@@ -1,13 +1,17 @@
-"""Old bugs noticed while web/app.py and mcp_server.py were split into modules: run_authz and the MCP allow-list."""
+"""Old bugs noticed while web/app.py and mcp_server.py were split into modules: run_authz and the MCP allow-list,
+the scanner's row window and OAST payloads, invalid base64, the job tools with a bad id."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 
+import httpx
 import pytest
 
-from blackwall import config, db, mcp_server
+from blackwall import active, config, db, mcp_server
 from blackwall.mcp_tools import engine as mcp_engine
+from blackwall.web import oast_routes, scan_routes
 
 
 def _add(host, path, *, url_host=None, port=80):
@@ -70,3 +74,92 @@ def test_run_authz_refuses_more_flow_ids_than_the_engine_tests(mcp, monkeypatch)
     monkeypatch.setattr(mcp_engine, "_client", no_client)
     with pytest.raises(ValueError, match="at most 500 flow_ids per call, got 501"):
         mcp.run_authz(flow_ids=list(range(1, 502)))
+
+
+# -- active scanner -------------------------------------------------------------------------------------
+def test_scan_reports_history_rows_it_did_not_examine(api, scan_scope, monkeypatch):
+    monkeypatch.setattr(scan_routes, "_SCAN_CHUNK_ROWS", 10)
+    monkeypatch.setattr(scan_routes, "_SCAN_MAX_ROWS", 20)
+
+    async def no_run(job, bases):
+        job["state"] = "done"
+    monkeypatch.setattr(scan_routes, "_run_scan", no_run)
+    prefix = f"/w{uuid.uuid4().hex[:8]}/"
+    for i in range(27):
+        _add("127.0.0.1", prefix + f"n{i}", port=9)
+    d = api.post("/api/scan", json={"host": "127.0.0.1", "path_prefix": prefix}).json()
+    assert d["requests"] == 20 and d["window_truncated"] is True and d["rows_not_examined"] == 7
+    job = api.get(f"/api/scan/{d['job_id']}").json()
+    assert job["window_truncated"] is True and job["rows_not_examined"] == 7
+    assert any("7 older History rows" in line for line in job["log"])       # what the UI's log button shows
+    d = api.post("/api/scan", json={"host": "127.0.0.1", "path_prefix": prefix + "n1"}).json()
+    assert "window_truncated" not in d and "rows_not_examined" not in d
+
+
+class _Oast:
+    correlation_id = "c" * 20
+
+    def __init__(self):
+        self.n = 0
+
+    def new_url(self):
+        self.n += 1
+        return f"{self.correlation_id}{self.n:013d}.oast.test"
+
+
+def test_scan_payloads_respect_the_url_cap_and_early_ones_still_count(monkeypatch):
+    """A long scan makes more payloads than MAX_OAST_URLS: the list stays bounded, and a hit on a payload that
+    dropped out of it is still attributed to the scan."""
+    monkeypatch.setitem(oast_routes.OAST_STATE, "client", _Oast())
+    monkeypatch.setitem(oast_routes.OAST_STATE, "polling", True)
+    monkeypatch.setitem(oast_routes.OAST_STATE, "backend", "interactsh")
+    monkeypatch.setitem(oast_routes.OAST_STATE, "urls", [])
+    monkeypatch.setitem(oast_routes.SCAN_PAYLOADS, "scan-cap", [])      # removed again after the test
+    seen = {}
+
+    async def scan_request(job, base, send, report, oast_new):
+        names = [oast_new(f"ssrf p{i}") for i in range(oast_routes.MAX_OAST_URLS + 50)]
+        seen["kept"] = len(oast_routes.OAST_STATE["urls"])
+        seen["first"] = oast_routes._oast_attribute(names[0].split(".")[0], protocol="http")
+    monkeypatch.setattr(active, "scan_request", scan_request)
+    db.init_db()
+    job = {"id": "scan-cap", "state": "running", "verify_tls": False, "sleep_s": 2, "requests_done": 0, "oast": [],
+           "oast_wait": 0, "current": "", "found": [], "log": [], "delay_ms": 0, "requests": 0, "blocked": 0,
+           "scope": {"scope_enabled": True, "allowed_hosts": ["127.0.0.1"], "excluded_hosts": []}}
+    fid = _add("127.0.0.1", "/cap", port=9)
+    asyncio.run(scan_routes._run_scan(job, [(fid, active.Base("GET", "http://127.0.0.1:9/cap", [], b""))]))
+    assert job["state"] == "done", job["log"]
+    assert seen["kept"] == oast_routes.MAX_OAST_URLS
+    assert seen["first"][2] is True
+    assert [f["point"] for f in job["found"]] == ["p0"]
+
+
+# -- invalid base64 is a 400 ---------------------------------------------------------------------------
+@pytest.mark.parametrize("bad", ["abc", "é"])
+def test_repeater_refuses_invalid_base64(api, agent_api, bad):
+    body = {"method": "POST", "url": "http://127.0.0.1:9/", "body_base64": bad}
+    for client in (api, agent_api):
+        r = client.post("/api/repeater/send", json=body)
+        assert r.status_code == 400 and "body_base64 is not valid base64" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("bad", ["abc", "é"])
+def test_ws_inject_refuses_invalid_base64_in_both_languages(api, bad):
+    body = {"flow_id": "nope", "type": "binary", "content_base64": bad}
+    r = api.post("/api/ws/inject", json=body)
+    assert r.status_code == 400 and r.json()["detail"].startswith("Geçersiz base64: ")
+    r = api.post("/api/ws/inject", json=body, headers={"Cookie": "lang=en"})
+    assert r.status_code == 400 and r.json()["detail"].startswith("Invalid base64: ")
+    # line breaks in pasted base64 stay fine: the next check answers
+    assert api.post("/api/ws/inject", json={**body, "content_base64": "YWJj\nZGVm"}).status_code == 404
+
+
+# -- job tools -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("tool", ["get_authz_job", "get_probe_job", "get_target_job", "cancel_target_job"])
+def test_job_tools_judge_the_id_before_the_engine(monkeypatch, tool):
+    """A bad id gets the same answer whether the engine runs or not."""
+    def down():
+        raise httpx.ConnectError("engine is down")
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", down)
+    with pytest.raises(ValueError, match="job_id must be"):
+        getattr(mcp_server, tool)("../flows/1")

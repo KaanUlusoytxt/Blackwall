@@ -162,7 +162,6 @@ async def _passive_loop() -> None:
         except Exception as exc:  # noqa: BLE001 — keep the loop alive
             _loop_error(last, "passive scan", exc)
         await asyncio.sleep(1.5)
-    security.init_token()
 
 
 @app.middleware("http")
@@ -268,6 +267,7 @@ _ERR_EN_PREFIX = {
     "Geçersiz kural: ": "Invalid rule: ",
     "Geçersiz makro: ": "Invalid macro: ",
     "Geçersiz regex: ": "Invalid regex: ",
+    "Geçersiz base64: ": "Invalid base64: ",
     "Eklenti hatası: ": "Plugin error: ",
     "Bilinmeyen seçenek: ": "Unknown option: ",
     "JWT çözülemedi: ": "JWT decode failed: ",

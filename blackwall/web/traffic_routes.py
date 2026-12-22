@@ -305,7 +305,10 @@ def api_ws_inject(reqdata: WsInjectRequest):
     if reqdata.direction not in ("c2s", "s2c"):
         raise HTTPException(400, "direction c2s veya s2c olmalı")
     if reqdata.content_base64 is not None:
-        content = base64.b64decode(reqdata.content_base64)
+        try:
+            content = base64.b64decode(reqdata.content_base64)
+        except ValueError as exc:           # binascii.Error, or non-ASCII text
+            raise HTTPException(400, f"Geçersiz base64: {exc}")
     elif reqdata.content_text is not None:
         content = reqdata.content_text.encode("utf-8")
     else:

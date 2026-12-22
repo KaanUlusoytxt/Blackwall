@@ -14,7 +14,7 @@ from fastapi.responses import Response as _RawResponse
 from pydantic import BaseModel, Field
 
 from blackwall import active, config, db, h1report, passive, session, target
-from blackwall.web.oast_routes import OAST_STATE, _oast_scan_evidence, _oast_url_record
+from blackwall.web.oast_routes import OAST_STATE, SCAN_PAYLOADS, _oast_add_url, _oast_scan_evidence, _oast_url_record
 
 router = APIRouter()
 
@@ -182,7 +182,7 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
 
 
 async def _run_scan(job: dict, bases: list) -> None:
-
+    SCAN_PAYLOADS[job["id"]] = job["oast"]
     pace = {"next": 0.0}
     lock = asyncio.Lock()
 
@@ -237,7 +237,7 @@ async def _run_scan(job: dict, bases: list) -> None:
         if client_ is None or not OAST_STATE["polling"]:
             return None
         rec = _oast_url_record(client_, f"scan {job['id']}: {note} @ {cur['url']}")
-        OAST_STATE["urls"].append(rec)
+        _oast_add_url(rec)
         job["oast"].append({"rec": rec, "note": note, "url": cur["url"], "flow_id": cur["flow_id"]})
         return rec["url"].split("://", 1)[-1].strip("/")
 
@@ -312,9 +312,10 @@ async def api_scan_start(body: ScanIn):
         raise HTTPException(400, "Aktif tarama kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.")
     scope = {"scope_enabled": True, "allowed_hosts": list(cfg["allowed_hosts"]),
              "excluded_hosts": list(cfg["excluded_hosts"])}   # snapshot for the run
+    window: dict = {}
     conn = db.connect()
     try:
-        bases = _scan_bases(conn, body)
+        bases = _scan_bases(conn, body, window)
     finally:
         conn.close()
     if not bases:
@@ -323,11 +324,13 @@ async def api_scan_start(body: ScanIn):
         host = httpx.URL(b.url).host
         if not config.host_in_strict_scope(host, scope):
             raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
+    cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
     job_id = uuid.uuid4().hex[:10]
     if len(SCAN_JOBS) > 20:
         for jid, _ in sorted(SCAN_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
             if SCAN_JOBS[jid]["state"] != "running":
                 SCAN_JOBS.pop(jid, None)
+                SCAN_PAYLOADS.pop(jid, None)
     job = {"id": job_id, "created": time.time(), "finished": None, "state": "running",
            "checks": body.checks, "insertion_points": body.insertion_points, "points": body.points,
            "headers": header_names, "scope": scope, "blocked": 0, "timing_skipped": 0,
@@ -335,11 +338,13 @@ async def api_scan_start(body: ScanIn):
            "time_checks": body.time_checks, "sleep_s": max(2, min(body.sleep_s, 20)),
            "oast_wait": max(0, min(body.oast_wait, 120)), "verify_tls": body.verify_tls,
            "requests_total": len(bases), "requests_done": 0, "points_total": 0, "points_done": 0,
-           "requests": 0, "current": "", "found": [], "log": [], "oast": [],
+           "requests": 0, "current": "", "found": [], "oast": [], **cut,
+           "log": [f"{cut['rows_not_examined']} older History rows of this host were not examined (row window): "
+                   "narrow the path prefix"] if cut else [],
            "targets": [b.method + " " + b.url for _f, b in bases]}
     SCAN_JOBS[job_id] = job
     asyncio.create_task(_run_scan(job, bases))
-    return {"job_id": job_id, "requests": len(bases),
+    return {"job_id": job_id, "requests": len(bases), **cut,
             "oast": OAST_STATE["client"] is not None and OAST_STATE["polling"]}
 
 

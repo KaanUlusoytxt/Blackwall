@@ -47,6 +47,9 @@ OAST_STATE: dict[str, Any] = {
     "next_index": 0,           # interaction numbering survives trimming the list
     "hidden": set(),          # labels of proof payloads under verification: not shown to an agent until it is done
 }
+# Scan job id -> that job's payloads (its ``oast`` list), as long as the job is kept: a scan makes more payloads than
+# MAX_OAST_URLS, and a hit on an early one must still be attributed.
+SCAN_PAYLOADS: dict[str, list[dict]] = {}
 MAX_OAST_INTERACTIONS = 2000
 MAX_OAST_URLS = 200            # payload URLs kept (the last ones); status shows at most this many
 MAX_OAST_STATUS_INTERACTIONS = 500
@@ -96,7 +99,7 @@ def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "t
     random characters, hence a containment test cannot collide in practice. The hit's protocol
     is kept per URL (``protocols``): a DNS-only hit does not prove the target fetched it."""
     hay = [x.lower() for x in (full_id, unique_id) if x]
-    for u in OAST_STATE["urls"]:
+    for u in [*OAST_STATE["urls"], *(o["rec"] for payloads in list(SCAN_PAYLOADS.values()) for o in payloads)]:
         label = u["label"].lower()
         if label and any(label in h for h in hay):
             u["hits"] += 1
