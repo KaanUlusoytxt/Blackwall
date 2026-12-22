@@ -459,7 +459,7 @@ def test_recent_and_forget_are_thread_safe(api, fake, tmp_path):   # noqa: F811
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert errs == []
-    # forget holds the manager lock: a concurrent open() waits for it instead of racing the rmtree
+    # forget holds the lock of its name: a concurrent open() of it waits instead of racing the rmtree
     prof = tmp_path / "ab" / "A"
     prof.mkdir(parents=True, exist_ok=True)
     order = []
@@ -477,7 +477,7 @@ def test_recent_and_forget_are_thread_safe(api, fake, tmp_path):   # noqa: F811
         t.start()
         import time as _t
         _t.sleep(0.1)
-        agentbrowser.manager.open("B", None, "127.0.0.1:8081")
+        agentbrowser.manager.open("A", None, "127.0.0.1:8081")
         order.append("open-done")
         t.join()
     finally:

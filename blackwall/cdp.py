@@ -11,6 +11,7 @@ writes fd 4.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -94,6 +95,18 @@ def _seed_prefs(profile: str) -> None:
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(prefs, f)
     os.replace(tmp, path)
+
+
+def _whole_text(value: Any) -> Any:
+    """``value`` with every lone surrogate replaced by U+FFFD. A page can cut an emoji in half
+    (``title.slice(0, 12)``); such a string cannot be encoded, so no JSON answer could carry it."""
+    if isinstance(value, str):
+        return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(value, list):
+        return [_whole_text(v) for v in value]
+    if isinstance(value, dict):
+        return {_whole_text(k): _whole_text(v) for k, v in value.items()}
+    return value
 
 
 def _proxy_host(proxy: str) -> str:
@@ -246,6 +259,8 @@ class Browser:
                     msg = json.loads(raw)
                 except ValueError:
                     continue
+                if b"\\ud" in raw.lower():       # an escaped surrogate: a half emoji, or a whole one
+                    msg = _whole_text(msg)
                 self._push(msg)
 
     def _push(self, msg: dict) -> None:
@@ -362,11 +377,12 @@ class Browser:
             self.proc.kill()
         # The browser is gone, so the reader sees the end of the pipe: let it finish before its file is closed.
         self._reader_thread.join(timeout=2)
-        for f in (self._w, self._r, self._log):
-            try:
+        with self._lock:      # not under a call() of another thread that is writing right now
+            with contextlib.suppress(OSError):
+                self._w.close()
+        for f in (self._r, self._log):
+            with contextlib.suppress(OSError):
                 f.close()
-            except OSError:
-                pass
         if not self.persistent:
             shutil.rmtree(self.profile, ignore_errors=True)
 

@@ -31,6 +31,8 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
+
 from blackwall import browser, cdp, launch, paths
 
 DEFAULT_VIEWPORT = (1400, 900)
@@ -89,6 +91,8 @@ class AgentBrowserError(Exception):
 # By selector: the first match that is visible (non-zero box, not display:none / visibility:hidden) and not
 # disabled (:disabled, aria-disabled="true"), as browser_type picks its field; ``matches`` (how many) and
 # ``match_index`` (0-based, document order) say which one. Matches but none fits: {error} naming why.
+# The scroll is instant: a page with ``scroll-behavior: smooth`` would still be moving when the point is read.
+# A point that is outside the viewport even then can hit nothing, so it is an {error} too.
 _FIND_JS = r"""
 (function (sel, text) {
   var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
@@ -152,12 +156,15 @@ _FIND_JS = r"""
     el = best && (best.closest(CLICKABLE) || best);
   }
   if (!el) return null;
-  el.scrollIntoView({block: 'center', inline: 'center'});
+  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
   var r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2, on = 'element';
   var box = hit && want ? textBox(hit, want) : null;
   if (box) {
     var tx = box.left + box.width / 2, ty = box.top + box.height / 2, at = document.elementFromPoint(tx, ty);
     if (at && (at === el || el.contains(at))) { x = tx; y = ty; on = 'text'; }
+  }
+  if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+    return {error: 'the ' + el.tagName.toLowerCase() + ' found is outside the viewport and cannot be scrolled into it'};
   }
   var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
   if (sel) { out.matches = matches; out.match_index = index; }
@@ -213,7 +220,7 @@ _PICK_JS = r"""
 
 # Called on the picked element: focus it (selecting its content for ``clear``) and describe it.
 _FOCUS_FN = r"""function (clear) {
-  this.scrollIntoView({block: 'center'});
+  this.scrollIntoView({block: 'center', behavior: 'instant'});
   this.focus();
   var focused = document.activeElement === this || this.contains(document.activeElement);
   if (focused && clear) {
@@ -417,6 +424,7 @@ class AgentSession:
         self._tlock = threading.Lock()        # guards _recent (watcher thread + action threads)
         self._dialogs: list[dict] = []        # JS dialogs seen since the last report
         self._open_dialogs: dict[str, dict] = {}   # target -> the JS dialog left open there for the user
+        self._dialog_sid: dict[str, str] = {}      # target -> the CDP session that reported its open dialog first
         self._sid_target: dict[str, str] = {}      # CDP session -> its page target (dialog events name the session)
         self._dlock = threading.Lock()        # guards the dialog state above and the action window below
         self._acting_n = 0                    # agent actions in progress
@@ -493,12 +501,20 @@ class AgentSession:
         elif method == "Page.javascriptDialogOpening":
             kind = params.get("type", "alert")
             rec = {"type": kind, "message": _clip(params.get("message", ""))}
+            sid = ev.get("sessionId") or ""
+            with self._dlock:
+                tid = self._sid_target.get(sid)
+                if tid:
+                    # Every session of the tab reports the same dialog, and a tab has one open at a time. Act on
+                    # the first report only: by the time the second one is read, the page may already show its
+                    # next dialog, and accepting "the alert" again would accept that confirm.
+                    if self._dialog_sid.get(tid, sid) != sid:
+                        return
+                    self._dialog_sid[tid] = sid
+                    self._open_dialogs.pop(tid, None)
             if not self._agent_is_acting():
                 # The user triggered it (or it has nothing to do with the agent): theirs to answer.
                 with self._dlock:
-                    tid = self._sid_target.get(ev.get("sessionId") or "")
-                    if tid and tid in self._open_dialogs:
-                        return      # the same dialog, seen through another session of the tab (one can be open)
                     if tid:
                         self._open_dialogs[tid] = rec
                     self._dialogs.append({**rec, "action": "left open for the user"})
@@ -510,14 +526,16 @@ class AgentSession:
             try:
                 self.b.call("Page.handleJavaScriptDialog", {"accept": accept}, ev.get("sessionId"))
             except cdp.CDPError:
-                return    # already handled through another session of the same tab
+                return    # already gone (the user answered it, the tab closed)
             with self._dlock:
                 self._dialogs.append({**rec, "action": "accepted" if accept else "dismissed"})
                 del self._dialogs[:-10]
 
         elif method == "Page.javascriptDialogClosed":
             with self._dlock:
-                self._open_dialogs.pop(self._sid_target.get(ev.get("sessionId") or "", ""), None)
+                tid = self._sid_target.get(ev.get("sessionId") or "", "")
+                self._open_dialogs.pop(tid, None)
+                self._dialog_sid.pop(tid, None)
         elif method == "Target.detachedFromTarget":
             with self._dlock:
                 self._sid_target.pop(params.get("sessionId", ""), None)
@@ -741,11 +759,13 @@ class AgentSession:
         return out
 
     # -- actions -------------------------------------------------------------------
-    def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> None:
+    def set_cookies(self, origin: str, cookies: list[tuple[str, str]]) -> list[str]:
         """Put session cookies into this window's profile for ``origin`` (``scheme://host[:port]``) only:
         host-only (no domain), path "/", ``secure`` on https, no expiry, not httpOnly. Chrome sets the batch
         all or none, so a cookie it would refuse is named (with the reason) before anything is set. Errors
-        carry no value."""
+        carry no value. Older cookies of the same names that this host would also get (a parent domain's, another
+        path's) are deleted afterwards: the browser would send both, and the server could stay with the old
+        account. Returns the names replaced that way."""
         secure = origin.lower().startswith("https:")
         bad = [(n, why) for n, v in cookies if (why := cookie_problem(n, v, secure))]
         if bad:
@@ -763,6 +783,27 @@ class AgentSession:
                 raise AgentBrowserError(f"Could not set the handed-over cookies ({', '.join(n for n, _ in cookies)}): "
                                         f"{exc}. The browser sets them all or none and does not say which one it "
                                         f"refused; none was set. {_HANDOFF_ALT}.") from None
+            try:
+                return self._drop_shadowing_cookies(origin, {n for n, _ in cookies}, secure)
+            except cdp.CDPError as exc:
+                raise AgentBrowserError(f"The handed-over cookies were set, but older cookies of the same names could "
+                                        f"not be checked ({exc}): the window may still be in another account. "
+                                        f"{_HANDOFF_ALT}.") from None
+
+    def _drop_shadowing_cookies(self, origin: str, names: set[str], secure: bool) -> list[str]:
+        host = httpx.URL(origin).raw_host.decode("ascii").lower()      # punycode, as the browser stores it
+        dropped = set()
+        for c in self.b.call("Storage.getCookies").get("cookies", []):
+            domain = c.get("domain", "").lower()
+            sent = domain.strip("[]") == host or (domain.startswith(".") and f".{host}".endswith(domain))
+            if c.get("name") not in names or not sent or (c.get("secure") and not secure):
+                continue
+            if not domain.startswith(".") and c.get("path") == "/" and not c.get("partitionKey"):
+                continue        # the one just set
+            ident = {k: c[k] for k in ("name", "domain", "path", "partitionKey") if c.get(k)}
+            self.b.call("Network.deleteCookies", ident, self._ensure_page())
+            dropped.add(c["name"])
+        return sorted(dropped)
 
     def nav(self, url: str, timeout: float = NAV_TIMEOUT) -> dict:
         """Navigate the current tab and wait for its load event. The result names the hosts whose
@@ -841,11 +882,12 @@ class AgentSession:
             on = None
             picked: dict = {}
             if selector or text:
+                what = f"selector {selector!r}" if selector else f"text {text!r}"
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
                 if not pos:
-                    raise AgentBrowserError(f"No element found for {'selector ' + repr(selector) if selector else 'text ' + repr(text)}.")
+                    raise AgentBrowserError(f"No element found for {what}.")
                 if pos.get("error"):
-                    raise AgentBrowserError(f"Nothing clicked: {pos['error']} for selector {selector!r}.")
+                    raise AgentBrowserError(f"Nothing clicked: {pos['error']} for {what}.")
                 x, y, on = pos["x"], pos["y"], pos.get("on")
                 if selector:
                     picked = {"matches": pos.get("matches"), "match_index": pos.get("match_index")}
@@ -872,7 +914,7 @@ class AgentSession:
         is not the expected length (masking, maxlength, or the page reset the field). ``submit`` presses
         Enter in that element afterwards."""
         with self.lock, self._acting():
-            sid = self._ensure_page()
+            sid = self._answering_page()
             picked = self.b.call("Runtime.evaluate", {"expression": _PICK_JS % json.dumps(selector or ""),
                                                       "returnByValue": False, "userGesture": True}, sid)
             if "exceptionDetails" in picked:
@@ -904,7 +946,9 @@ class AgentSession:
                     self.b.call("Input.insertText", {"text": text}, sid)
                 time.sleep(0.05)       # let the page's input handlers (React state) run
                 after = on_el(_LENGTH_FN)
-                expected = len(text) if clear or before == 0 else before + len(text)
+                # counted as the page counts: UTF-16 units (an emoji is 2), a line break is one "\n"
+                units = len(re.sub(r"\r\n?", "\n", text).encode("utf-16-le", "surrogatepass")) // 2
+                expected = units if clear or before == 0 else before + units
                 out: dict[str, Any] = {"typed": len(text), "value_length": after}
                 if el.get("password"):
                     out["password_field"] = True
@@ -927,9 +971,13 @@ class AgentSession:
             sid = self._ensure_page()
             spec = _KEYS.get(name.lower())
             if spec is None:
-                if len(name) != 1:
+                if len(name) != 1 or "\ud800" <= name <= "\udfff":
                     raise AgentBrowserError(f"Unknown key {name!r}; use one of {sorted(set(_KEYS))} or a single character.")
-                spec = (name, "Key" + name.upper() if name.isalpha() else "", ord(name.upper()), name)
+                # A character code is a key code only for ASCII letters, digits, space and controls. Elsewhere it
+                # names another key ("." is 46 = Delete, "%" is 37 = Left), so those go out as text with no code.
+                plain = name.isascii() and (name.isalnum() or name <= " ")
+                spec = (name, "Key" + name.upper() if name.isascii() and name.isalpha() else "",
+                        ord(name.upper()) if plain else 0, name)
             key, code, vk, text = spec
             base = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
             self.b.call("Input.dispatchKeyEvent", {"type": "keyDown", **base, **({"text": text} if text else {})}, sid)
@@ -940,7 +988,7 @@ class AgentSession:
     def screenshot(self, width: Optional[int] = None, height: Optional[int] = None,
                    full_page: bool = False) -> dict:
         with self.lock, self._acting():
-            sid = self._ensure_page()
+            sid = self._answering_page()
             if width or height:
                 w = int(width or self.viewport[0])
                 h = int(height or self.viewport[1])
@@ -953,7 +1001,20 @@ class AgentSession:
                 params.update(captureBeyondViewport=True, clip={
                     "x": 0, "y": 0, "width": min(cs.get("width", self.viewport[0]), MAX_SIDE),
                     "height": min(cs.get("height", self.viewport[1]), MAX_FULL_HEIGHT), "scale": 1})
-            data = self.b.call("Page.captureScreenshot", params, sid)["data"]
+            state = self.b.call("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, sid)
+            hidden = self._result(state) == "hidden"
+            if hidden:
+                # The user has another tab in front (it stays there). Chromium then does not answer every second
+                # capture; setting the viewport anew makes it draw the tab.
+                self.b.call("Emulation.clearDeviceMetricsOverride", {}, sid)
+                self._apply_viewport()
+            try:
+                data = self.b.call("Page.captureScreenshot", params, sid)["data"]
+            except cdp.CDPError as exc:
+                if not hidden or "timeout" not in str(exc):
+                    raise
+                raise AgentBrowserError(f"{exc}: this tab is behind another tab or its window is hidden; ask the user "
+                                        "to bring it to the front, or read it with browser_text.") from exc
             return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data))}
 
     def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT, frame: Optional[str] = None) -> dict:
@@ -969,20 +1030,27 @@ class AgentSession:
             return {"text": value, "chars": total, "truncated": max_chars > 0 and total > max_chars, **self.info()}
 
     def close(self) -> None:
-        with self.lock:
-            self.b.close()
+        """Does not wait for the session lock: a running action ends with "browser exited"."""
+        self.b.close()
 
 
 class Manager:
     def __init__(self) -> None:
         self._sessions: dict[str, AgentSession] = {}
-        self._lock = threading.Lock()
+        self._name_locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()         # guards _name_locks
+
+    def _name_lock(self, name: str) -> threading.Lock:
+        """Held while a session of this name is opened, closed or forgotten; other names are not held up."""
+        with self._lock:
+            return self._name_locks.setdefault(name, threading.Lock())
 
     def open(self, name: str, url: Optional[str], proxy: str,
              viewport: Optional[tuple[int, int]] = None,
              cookies: Optional[tuple[str, list[tuple[str, str]]]] = None) -> dict:
         """``cookies``: (origin, [(name, value)]) set in the window before it navigates to ``url``
-        (the session hand-over; the caller checked the origin and dropped the bot-check cookies)."""
+        (the session hand-over; the caller checked the origin and dropped the bot-check cookies).
+        ``cookies_replaced`` in the result: names of older cookies that would have been sent next to them."""
         _check_name(name)
         if cookies and not url:
             raise AgentBrowserError("Handed-over cookies need a url to open.")
@@ -993,7 +1061,7 @@ class Manager:
                 "(AGENT_PROXY_PORT, default proxy port + 1).")
         if not browser.find_browser():
             raise browser.BrowserNotFound("No Chromium/Chrome found on the system (install chromium or google-chrome).")
-        with self._lock:
+        with self._name_lock(name):
             s = self._sessions.get(name)
             if s is not None and not s.b.alive():
                 self._sessions.pop(name, None)
@@ -1010,10 +1078,10 @@ class Manager:
                 except cdp.CDPError as exc:
                     raise AgentBrowserError(f"Could not start the browser: {exc}")
                 self._sessions[name] = s
-        if cookies:
-            s.set_cookies(*cookies)
+        replaced = s.set_cookies(*cookies) if cookies else []
         if url:
-            return s.nav(url)
+            out = s.nav(url)
+            return {**out, "cookies_replaced": replaced} if replaced else out
         with s.lock:
             return s.info()
 
@@ -1041,8 +1109,9 @@ class Manager:
     def close(self, name: str) -> dict:
         """Close a session's window; idempotent. ``{"closed": True}`` when a live window was
         closed, else ``{"closed": False, "reason": ...}`` (never open, or its window / browser
-        process was already gone, e.g. closed by the user). Either way the name is free again."""
-        with self._lock:
+        process was already gone, e.g. closed by the user). Either way the name is free again.
+        An action still running in the session is ended, not waited for."""
+        with self._name_lock(name):
             return self._close_locked(name)
 
     def _close_locked(self, name: str) -> dict:
@@ -1057,10 +1126,10 @@ class Manager:
 
     def forget(self, name: str) -> dict:
         """Close the session and delete its persistent profile (logins, cookies, history).
-        Under the manager lock, so a concurrent ``open`` cannot start a browser on the profile
+        Under the lock of this name, so a concurrent ``open`` cannot start a browser on the profile
         while it is being removed."""
         _check_name(name)
-        with self._lock:
+        with self._name_lock(name):
             closed = self._close_locked(name)["closed"]
             prof = sessions_root() / name
             existed = prof.exists()
