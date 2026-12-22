@@ -115,7 +115,7 @@ def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "t
 async def _oast_loop() -> None:
     client = OAST_STATE["client"]
     normalize = OAST_STATE["normalize"] or oast.normalize_interaction
-    while OAST_STATE["polling"]:
+    while OAST_STATE["polling"] and OAST_STATE["client"] is client:      # never past its own session
         try:
             raws = await asyncio.to_thread(client.poll)
             for item in raws:
@@ -256,8 +256,11 @@ def api_oast_pause():
 async def api_oast_resume():
     if OAST_STATE["client"] is None:
         raise HTTPException(400, "Aktif OAST oturumu yok")
-    if not OAST_STATE["polling"]:
-        OAST_STATE["polling"] = True
+    OAST_STATE["polling"] = True
+    # Pause only clears the flag: the loop may still be asleep or in a poll. It then simply goes on; a second
+    # one next to it would poll the server twice as often, and Stop knows only the newest.
+    task = OAST_STATE["task"]
+    if task is None or task.done():
         OAST_STATE["task"] = asyncio.create_task(_oast_loop())
     return _oast_status()
 
