@@ -408,11 +408,13 @@ def _session_identity(row, without: Optional[str] = None) -> dict[str, Any]:
     return out
 
 
-def _filled(name: str, mine: dict, other: dict) -> bool:
-    """Parameter ``name`` is an empty object / list in one request that has members in the other: the members are
-    the difference ({"roles": []} vs {"roles": ["admin"]} is ONE parameter added), not the emptiness as well."""
+def _filled(name: str, mine: dict, other: dict, whole: bool) -> bool:
+    """JSON parameter ``name`` is an empty object / list in one request that has members in the other: the members are
+    the difference ({"roles": []} vs {"roles": ["admin"]} is ONE parameter added), not the emptiness as well.
+    ``whole``: the request's body has no member at all, so 'body:' is the body itself ({} vs {"role": "admin"})."""
+    prefix = name if whole and name == "body:" else name + "."
     return name in mine and name not in other and set(mine[name]) <= {"{}", "[]"} and any(
-        k.startswith(name + ".") for k in other) and not any(k.startswith(name + ".") for k in mine)
+        k.startswith(prefix) for k in other) and not any(k.startswith(prefix) and k != name for k in mine)
 
 
 def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[str]]], str]:
@@ -428,8 +430,10 @@ def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[
     if _all_headers(a) != _all_headers(b):
         return None, "headers differ (this proof needs identical headers, identity headers included)"
     pa, pb = _params_of(a), _params_of(b)
+    js = sa["body_kind"] == sb["body_kind"] == "json"      # in a query or a form, a={} and a.b=1 are two parameters
     diff = sorted({k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)
-                   and not _filled(k, pa, pb) and not _filled(k, pb, pa)})
+                   and not (js and k.startswith("body:") and (
+                       _filled(k, pa, pb, not sa["body_names"]) or _filled(k, pb, pa, not sb["body_names"])))})
     if len(diff) != 1:
         return None, (f"{len(diff)} parameters differ ({', '.join(diff) or 'none'}): exactly ONE parameter may change "
                       f"(a value, or the one parameter that is added / removed)")

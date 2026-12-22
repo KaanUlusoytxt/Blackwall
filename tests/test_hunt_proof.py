@@ -375,13 +375,37 @@ def test_state_change_names_an_empty_list_as_the_difference(agent_api, app):
     ('{"roles":["admin"]}', '{"roles":[]}', "body:roles.[]"),
     ('{"meta":{"admin":true}}', '{"meta":{}}', "body:meta.admin"),
     ('{"a":[{"x":1}]}', '{"a":[]}', "body:a.[].x"),
+    ('{"role":"admin"}', "{}", "body:role"),
+    ('{"locks":[]}', "{}", "body:locks"),
+    ('[{"a":1}]', "[]", "body:[].a"),
 ])
 def test_filling_an_empty_container_is_one_parameter(full, empty, name):
     a, b = (_req(i, v.encode()) for i, v in ((1, full), (2, empty)))
     assert proof.state_param_diff(a, b)[0][0] == name and proof.state_param_diff(b, a)[0][0] == name
     # ... but not when something else differs too
-    c = _req(3, empty[:-1].encode() + b',"z":{}}')
-    assert proof.state_param_diff(a, c)[0] is None
+    if len(empty) > 2:
+        c = _req(3, empty[:-1].encode() + b',"z":{}}')
+        assert proof.state_param_diff(a, c)[0] is None
+
+
+def test_only_the_filled_container_itself_is_left_out_of_the_difference():
+    def diff(a, b, headers=JS):
+        return proof.state_param_diff(_req(1, a, headers), _req(2, b, headers))[0]
+    form = [("Content-Type", "application/x-www-form-urlencoded")]
+    assert diff(b'{"role":"admin","x":1}', b"{}") is None
+    assert diff(b'{"role":"admin"}', b'{"":{}}') is None             # a member with an empty name was removed as well
+    assert diff(b"a.b=1", b"a={}", form) is None                      # a form: two parameters, no container
+    assert diff(b"role=admin", b"={}", form) is None
+
+
+def test_an_empty_json_body_as_the_control_of_a_state_change_is_proven(agent_api, app):
+    agent_api.human.post("/api/agent/policy", json={"approval": {"unsafe_methods": "allow"}})
+    k, x = (_flow(agent_api, app, "/acct", "POST", _sid("a") + JS, v) for v in ("{}", '{"roles":"admin"}'))
+    chk, rs = _flow(agent_api, app, "/acct", headers=_sid("a")), _flow(agent_api, app, "/relock", "POST", _sid("a"))
+    r = _post(agent_api, app, "/acct", {
+        "kind": "state_change", "action_flow_id": x, "control_action_flow_id": k, "check_flow_id": chk,
+        "reset_flow_id": rs, "marker": "all restrictions lifted"}, "mass-assignment").json()
+    assert r["status"] == "proven" and "body:roles" in r["proof_result"]["diff"], r
 
 
 # -- 91: a port that is none -------------------------------------------------------------------------------------------
