@@ -143,9 +143,14 @@ def _loop_error(last: dict, what: str, exc: BaseException) -> None:
 
 
 async def _passive_loop() -> None:
-    """Passively scan new History flows in the background (off the event loop)."""
+    """The background work: end expired agent tokens, passively scan new History flows (off the event loop)."""
     last: dict[str, str] = {}
     while True:
+        try:
+            await asyncio.to_thread(security.purge_expired)     # an expired agent token's jobs stop, also when nobody calls
+            last.pop("agent token expiry", None)
+        except Exception as exc:  # noqa: BLE001 — keep the loop alive
+            _loop_error(last, "agent token expiry", exc)
         try:
             # decoded search copies for compressed bodies stored by older versions
             if await asyncio.to_thread(_plain_batch):
@@ -354,7 +359,7 @@ def _is_human_browser(request: Request) -> bool:
 def index(request: Request):
     """The UI. The human token is NEVER set here: the cookie is only handed out by ``/login`` against the
     one-time launch secret (a browser that already has the cookie gets the page; anyone else a hint)."""
-    if not _is_human_browser(request) or not security.token_ok(request.cookies.get(security.TOKEN_COOKIE, "")):
+    if not _is_human_browser(request) or not security.cookie_token_ok(request.cookies.get(security.TOKEN_COOKIE, "")):
         return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
     resp = FileResponse(STATIC_DIR / "index.html")
     resp.headers["cache-control"] = "no-store"
@@ -368,7 +373,7 @@ def login(request: Request, launch: str = ""):
         return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
     resp = RedirectResponse("/", status_code=303)
     resp.headers["cache-control"] = "no-store"
-    resp.set_cookie(security.TOKEN_COOKIE, security.token(), httponly=True, samesite="strict", path="/")
+    resp.set_cookie(security.TOKEN_COOKIE, security.login_cookie(request.cookies.get(security.TOKEN_COOKIE, "")), httponly=True, samesite="strict", path="/")
     return resp
 
 

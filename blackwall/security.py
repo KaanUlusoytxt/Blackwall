@@ -5,8 +5,8 @@ can still reach it (DNS rebinding, cross-site form posts). Three layers stop tha
 
 * Host allow-list — a rebinding page sends its own name in ``Host`` and is refused.
 * Origin / Sec-Fetch-Site check on state-changing requests (CSRF).
-* Per-launch API token — required on every ``/api`` call, sent either as the
-  ``bw_token`` cookie (HttpOnly, SameSite=Strict; set only by ``GET /login?launch=<one-time
+* Per-launch API token — required on every ``/api`` call, sent either in the
+  ``bw_token`` cookie (``login_cookie``; HttpOnly, SameSite=Strict; set only by ``GET /login?launch=<one-time
   secret>``, never by a plain ``GET /``) or the ``X-Blackwall-Token`` header (MCP and other
   local clients).
 
@@ -27,6 +27,7 @@ import hmac
 import logging
 import os
 import hashlib
+import re
 import secrets
 import threading
 import time
@@ -99,6 +100,14 @@ def _purge_expired() -> list[str]:
     now = time.time()
     gone = [h for h, v in _minted.items() if _expired(v, now)]
     return [_minted.pop(h)["id"] for h in gone]
+
+
+def purge_expired() -> None:
+    """End the minted tokens whose lifetime is over (their running jobs stop). The app calls it regularly: nobody
+    may ever use, mint or list a token again."""
+    with _minted_lock:
+        gone = _purge_expired()
+    _ended(gone)
 
 
 def init_token() -> str:
@@ -250,6 +259,26 @@ def token_ok(supplied: str) -> bool:
     return bool(supplied) and hmac.compare_digest(supplied.encode(), token().encode())
 
 
+# Cookies do not know ports, so two Blackwall instances on 127.0.0.1 share the one ``bw_token`` cookie of a browser.
+# It holds the tokens of the last few instances the browser logged in to (each accepts only its own); under a
+# single name the proxy strips it whole.
+_COOKIE_SEP = "|"
+MAX_COOKIE_TOKENS = 8
+
+
+def cookie_token_ok(cookie: str) -> bool:
+    return token_ok(cookie) or any(token_ok(t) for t in cookie.split(_COOKIE_SEP))
+
+
+def login_cookie(current: str) -> str:
+    """The cookie value after a login: this instance's token added to what the browser already holds."""
+    plain = re.compile(r"[A-Za-z0-9_-]{1,128}")
+    if not plain.fullmatch(token()):            # a BLACKWALL_API_TOKEN with other characters: alone, as it is
+        return token()
+    others = [t for t in current.split(_COOKIE_SEP) if plain.fullmatch(t) and t != token()]
+    return _COOKIE_SEP.join([*others[-(MAX_COOKIE_TOKENS - 1):], token()])
+
+
 def _digest(supplied: str) -> str:
     return hashlib.sha256(supplied.encode()).hexdigest()
 
@@ -359,7 +388,7 @@ def principal(headers: dict, cookies: dict) -> str:
         if token_ok(supplied):
             return "agent" if headers.get("x-blackwall-agent-run") else "human"
         return ""
-    return "human" if token_ok(cookies.get(TOKEN_COOKIE, "")) else ""
+    return "human" if cookie_token_ok(cookies.get(TOKEN_COOKIE, "")) else ""
 
 
 def check_request(method: str, path: str, headers: dict, cookies: dict,
