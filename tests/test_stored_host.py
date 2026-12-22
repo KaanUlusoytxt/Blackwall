@@ -121,8 +121,9 @@ def test_a_flow_that_is_only_evidence_may_name_another_host(mcp, wire, agent_api
     assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
 
 
-def test_a_retest_never_borrows_the_session_of_another_name(mcp, wire):
+def test_a_retest_never_borrows_the_session_of_another_name(mcp, wire, monkeypatch):
     """The session flow was sent to the finding's address but its cookies belong to the name in its URL."""
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
     fid, p = _xss_flows("127.0.0.1", "127.0.0.1", wire.port)
     n = _stored("127.0.0.1", wire.port, fid, p, "proven")
     other = _add("127.0.0.1", NAME, wire.port, "/me", cookie="s=of-the-other-name")

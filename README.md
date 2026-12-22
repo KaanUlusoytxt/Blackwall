@@ -258,7 +258,7 @@ The MCP server is a thin client over the running Blackwall HTTP API; it runs ove
 
 **Security:** the tools that send to a target check its host against the `BLACKWALL_ALLOWED_HOSTS`
 allow-list: `send_request`, `run_intruder`, `run_authz`, `exploit_server`, `probe_hosts`, `crawl`,
-`discover_content`, `record_finding` (its URL), `browser_open` and `browser_nav`; the other browser tools
+`discover_content`, `record_finding` (its URL), `verify_finding` and `retest_finding` (the finding's host), `browser_open` and `browser_nav`; the other browser tools
 that act on a page refuse while the list is empty. If it is unset or empty, every target is refused — this
 prevents accidentally attacking the wrong host. Read-only and offline tools, and `browser_list` /
 `browser_close` / `browser_forget`, are not gated; the engine's strict scope still applies to everything an

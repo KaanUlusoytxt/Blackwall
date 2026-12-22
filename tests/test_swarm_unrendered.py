@@ -15,7 +15,8 @@ def test_not_rendered_rule():
     assert nr(302, [("Location", "/home")]) and nr(301, [("location", "https://x/")]) and nr(307, [("LOCATION", "/")])
     assert nr(200, [("Content-Disposition", "attachment; filename=r.html")])
     assert nr(200, [("content-disposition", "Attachment")])
-    assert not nr(300, []) and not nr(304, [("Content-Type", "text/html")])         # 3xx without Location
+    assert not nr(300, [])                                                           # 3xx without Location
+    assert all(nr(s, [("Content-Type", "text/html")]) for s in (204, 205, 304, 407))
     assert not nr(302, [("Location", "")])
     assert not nr(200, [("Content-Disposition", "inline; filename=r.html")])
     assert not nr(200, [("Location", "/x")])                                         # Location without 3xx
@@ -50,7 +51,7 @@ def test_xss_in_a_redirect_or_download_body_is_no_finding():
 
 
 def test_xss_in_a_drawn_page_is_still_found():
-    for status, extra in ((200, []), (200, [("Content-Disposition", "inline")]), (300, []), (304, [])):
+    for status, extra in ((200, []), (200, [("Content-Disposition", "inline")]), (300, [])):
         h = _xss_hits(status, extra)
         assert h and h[0][1] == "firm", (status, extra)
 
@@ -80,6 +81,6 @@ def test_reflection_proof_fails_for_a_redirect_or_download():
 
 
 def test_reflection_proof_still_passes_for_a_drawn_page():
-    for status, extra in ((200, []), (200, [("Content-Disposition", "inline")]), (304, [])):
+    for status, extra in ((200, []), (200, [("Content-Disposition", "inline")]), (300, [])):
         r = _reflect(status, extra)
         assert r["passed"] and r["mode"] == "reflection", (status, extra, r)

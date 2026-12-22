@@ -712,10 +712,11 @@ def test_mcp_retest_finding_and_last_retest_in_list_findings(monkeypatch):
     transport = httpx.MockTransport(handler)
     monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
     monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "app.test")
     out = m.retest_finding(1, session_from_flow_id=12)
     assert out["verdict"] == "fixed" and calls[-1] == ("POST", "/api/agent/findings/1/retest", {"session_from_flow_id": 12})
-    m.retest_finding(3)
-    assert calls[-1] == ("POST", "/api/agent/findings/3/retest", {})
+    m.retest_finding(2)
+    assert calls[-1] == ("POST", "/api/agent/findings/2/retest", {})
     rows = m.list_findings()["findings"]
     assert rows[0]["last_retest"] == {"at": 2.0, "verdict": "fixed", "reason": "b", "by": "human"}
     assert rows[0]["retests"] == 2 and "last_retest" not in rows[1] and "retests" not in rows[1]
