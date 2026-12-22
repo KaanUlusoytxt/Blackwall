@@ -1143,7 +1143,7 @@ def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict
         raise BadArgs(f"the arguments could not be read ({type(exc).__name__}: {clean_text(exc, 120)})")
 
 
-# -- proof verification (blackwall/proof.py) -------------------------------------------
+# -- proof verification (blackwall/proof/) -------------------------------------------
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
                         facts: list[dict], notes: Optional[list[str]] = None, tool: str = "verify_finding",
                         extra: Optional[dict] = None) -> tuple[str, Optional[str], Optional[str]]:

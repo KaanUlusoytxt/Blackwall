@@ -72,7 +72,7 @@ def _clean(monkeypatch):
     conn.execute("DELETE FROM agent_findings")
     conn.close()
     proof._busy_tokens.clear()
-    monkeypatch.setattr(proof, "_rng", random.Random(7), raising=False)   # the engine's literals, fixed for the test
+    monkeypatch.setattr(proof.kinds, "_rng", random.Random(7))   # the engine's literals, fixed for the test
 
 
 @pytest.fixture

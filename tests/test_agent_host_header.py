@@ -262,7 +262,7 @@ def _replay_as_agent(hlab, fid, owner):
         conn.close()
     toks = (netguard.agent_ctx.set(True), db.flow_owner.set(owner), agentpolicy.current.set(("k", "l")))
     try:
-        return proof._engine_send(row, 5)
+        return proof.replay._engine_send(row, 5)
     finally:
         agentpolicy.current.reset(toks[2])
         db.flow_owner.reset(toks[1])

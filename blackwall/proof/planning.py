@@ -1,0 +1,143 @@
+"""What a verification will send: the requests built from the stored flows, their cost and the approval text."""
+from __future__ import annotations
+
+import base64
+import json
+import re
+import sqlite3
+from typing import Optional
+
+from blackwall import agentpolicy
+from blackwall.proof.base import ProofError, REQUEST_TIMEOUT_S
+from blackwall.proof.spec import schedule
+from blackwall.proof.flows import IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _shown, describe_state_diff
+from blackwall.proof.boolean import PROBE_ROUNDS, _diff_info, _probe_rows
+
+
+def _as_identity(row, ident_row, label: str = "") -> dict:
+    """A copy of ``row`` sent as the identity of ``ident_row``: its Cookie / Authorization / identity headers replaced
+    by those of ``ident_row`` (none when it has none, or when ``ident_row`` is None). Its id is the negative of the
+    row's (a derived request with no stored answer of its own)."""
+    d = dict(row)
+    hs = [[k, v] for k, v in _headers_of(row) if k.lower() not in IDENTITY_HEADERS]
+    if ident_row is not None:
+        hs += [[k, v] for k, v in _headers_of(ident_row) if k.lower() in IDENTITY_HEADERS]
+    d["req_headers"] = json.dumps(hs)
+    d["id"] = -abs(int(row["id"]))
+    d["_label"] = label or _OWNER_AS_EXPLOIT
+    return d
+
+
+def _owner_rows(proof: dict, rows: dict) -> list:
+    """The owner-flow requests of one access verification, in the order of ``schedule``: None for the stored owner
+    request itself, else the request the engine builds from it (as the exploit identity; in round 1 with a control
+    also as the control identity and without any session)."""
+    own, fid, cid = proof["owner_flow_id"], proof["flow_id"], proof.get("control_flow_id")
+    oa = _as_identity(rows[own], rows[fid], _OWNER_AS_EXPLOIT)
+    first = [None, oa]
+    if cid:
+        first += [_as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL), _as_identity(rows[own], None, _OWNER_AS_GUEST)]
+    return first + [None, oa]
+
+
+# -- cost / approval text: the SAME plan the send_request gate makes ------------------------------------------
+def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str, str]] = None):
+    """The RepeaterRequest that re-sends a stored flow (never the global cookie jar). ``swap`` (old, new) replaces a
+    token in URL, header values and body (case-insensitive)."""
+    from blackwall.web import app as eng
+    headers = _headers_of(row)
+    url, body = str(row["url"]), row["req_body"]
+    if swap:
+        rx = re.compile(re.escape(swap[0]), re.I)
+        url = rx.sub(swap[1], url)
+        headers = [(rx.sub(swap[1], k), rx.sub(swap[1], v)) for k, v in headers]
+        if body:
+            body = re.sub(re.escape(swap[0].encode()), swap[1].encode(), body, flags=re.I)
+    return eng.RepeaterRequest(
+        method=row["method"], url=url, headers=headers,
+        body_base64=base64.b64encode(body).decode("ascii") if body else None,
+        verify_tls=False, follow_redirects=False, timeout=timeout, use_jar=False)
+
+
+_OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
+_OWNER_AS_CONTROL = "the owner's view sent with the control identity's session (built by the engine)"
+_OWNER_AS_GUEST = "the owner's view sent without any session (built by the engine)"
+
+
+def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
+    """``{cost, facts, unsafe_ids, costs}`` of one verification, from ``agentpolicy._plan_send_request`` (the function
+    the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says. The
+    requests the engine builds itself (the owner's view as the exploit identity, a differential's own probe) are
+    planned from the request they send and get a line of their own in the approval text."""
+    per: dict[int, tuple[int, dict]] = {}
+    for fid in dict.fromkeys(schedule(proof)):
+        try:
+            c, facts, _summ = agentpolicy._plan_send_request(request_of(rows[fid]))
+        except agentpolicy.BadArgs as exc:
+            raise ProofError(f"flow {fid} cannot be replayed: {exc}")
+        per[fid] = (c, facts[0])
+    if proof["kind"] == "state_change":
+        # Replays that change state are unsafe whatever their HTTP method: they follow unsafe_methods (allow / ask /
+        # deny) through the same decision as DELETE / PUT / PATCH. The read must really be a read.
+        chk = proof["check_flow_id"]
+        if per[chk][1]["unsafe"]:
+            raise ProofError(f"the check flow {chk} is not a plain read ({'; '.join(per[chk][1]['why']) or 'unsafe method'})")
+        for fid in (proof["action_flow_id"], proof["control_action_flow_id"], proof.get("reset_flow_id")):
+            if fid:
+                c, f = per[fid]
+                per[fid] = (c, dict(f, unsafe=True, why=tuple(dict.fromkeys(
+                    (*f["why"], "state_change proof: this replay changes state on the target")))))
+    own = proof.get("owner_flow_id") if proof["kind"] == "replay_marker" and not proof.get("reflection") else None
+    if own and per[own][1]["unsafe"]:
+        # the owner's view is replayed with the exploit identity's session too: it must be a read
+        raise ProofError(f"the owner flow {own} is not a plain read ({'; '.join(per[own][1]['why']) or 'unsafe method'})")
+
+    def derived(row, label: str, key: int) -> tuple[int, dict]:
+        try:
+            c, facts, _summ = agentpolicy._plan_send_request(request_of(row))
+        except agentpolicy.BadArgs as exc:
+            raise ProofError(f"the request the engine builds from flow {key} cannot be sent: {exc}")
+        return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400))
+    sched = schedule(proof)
+    out = [per[f] for f in sched]
+    if own:                     # the owner requests the engine builds itself (see _owner_rows)
+        built = iter(_owner_rows(proof, rows))
+        for n, f in enumerate(sched):
+            if f == own and (r := next(built)) is not None:
+                out[n] = derived(r, r["_label"], own)
+    if proof["kind"] == "differential":
+        t = proof["true_flow_ids"][0]
+        info = _diff_info(proof, rows)
+        ov = _plain_value(rows[proof["original_flow_id"]], info["pname"])
+        shown = ""
+        if info["pname"].startswith("cookie:"):          # the request line does not show the cookie the probe writes
+            shown = "; " + info["pname"] + " = "
+        probe = []
+        for r in _probe_rows(rows, info, None):
+            what = shown + _scrub(_shown(info["pname"], _plain_value(r, info["pname"]), ov))[:80] if shown else ""
+            probe.append(derived(r, r["_label"] + what + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: "
+                                 "picked at random when sent)", t))
+        out += probe * PROBE_ROUNDS
+    return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
+            "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
+
+
+def approval_notes(proof: dict, rows: dict) -> list[str]:
+    """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
+    value) and what the reset does. Scrubbed single lines."""
+    if proof["kind"] == "differential":
+        return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
+                f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
+                f"(true: N=N, false: N=M; for two single numbers also N<M and M<N), {PROBE_ROUNDS} rounds, each with "
+                f"literals of its own; the page must follow the truth of the condition every time"]
+    if proof["kind"] != "state_change":
+        return []
+    a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]
+    out = [f"state change under test: {describe_state_diff(a, c)}"]
+    rid = proof.get("reset_flow_id")
+    if rid:
+        r = rows[rid]
+        out.append(_scrub(f"reset: {str(r['method']).upper()} {r['url']}"))
+    else:
+        out.append("reset: none (the proof runs once, on fresh state only)")
+    return out

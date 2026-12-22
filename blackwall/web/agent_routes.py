@@ -146,7 +146,7 @@ def api_agent_audit(limit: int = 200, run: Optional[str] = None, decision: Optio
 
 
 # ---------------------------------------------------------------------------
-# Proven findings (blackwall/proof.py, docs/plans/proof.md). An agent reports a finding; the ENGINE re-runs
+# Proven findings (blackwall/proof/, docs/plans/proof.md). An agent reports a finding; the ENGINE re-runs
 # its proof. Agents see and verify only the findings of their own token; the status override is human-only.
 # ---------------------------------------------------------------------------
 class FindingIn(BaseModel):
@@ -450,7 +450,7 @@ def _session_row(fid: int, f: dict, prim, in_scope):
     return r
 
 
-# A human retests from the Agent tab, not with the agent's tools: the reasons proof.py writes for an agent
+# A human retests from the Agent tab, not with the agent's tools: the reasons the proof package writes for an agent
 # ("pass session_from_flow_id", "made with send_request") are told the UI way instead. Text only.
 _HUMAN_FLOW = ("enter in this finding's retest 'flow #' box (Agent tab) the number of a fresh History flow on the "
                "finding's origin")

@@ -1,4 +1,4 @@
-"""Proven findings: the engine re-runs the proof an agent claims (blackwall/proof.py, /api/agent/findings).
+"""Proven findings: the engine re-runs the proof an agent claims (blackwall/proof/, /api/agent/findings).
 
 Two halves: a real bug of every kind still proves against a local target (IDOR with two identities, reflected XSS, a
 time-based and a boolean parameter, OAST with a faked session), and every way of gaming a proof without a bug is
@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from conftest import patch_agent_routes_proof
 from fastapi.testclient import TestClient
 
 from blackwall import agentpolicy, config, db, proof
@@ -467,7 +468,7 @@ def test_a_failing_final_write_is_retried_then_falls_back_to_an_interrupted_cand
             if calls["final"] <= 3:
                 raise sqlite3.OperationalError("database is locked")
         return real(fid, status, res)
-    monkeypatch.setattr(proof, "update_result", flaky)
+    patch_agent_routes_proof(monkeypatch, update_result=flaky)
     one, p = _timing_flows(agent_api, scope)
     r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
     assert r["status"] == "verifying"
@@ -488,7 +489,7 @@ def test_a_final_write_that_works_on_the_second_try_is_kept(agent_api, scope, mo
             if calls["final"] == 1:
                 raise sqlite3.OperationalError("database is locked")
         return real(fid, status, res)
-    monkeypatch.setattr(proof, "update_result", flaky)
+    patch_agent_routes_proof(monkeypatch, update_result=flaky)
     one, p = _timing_flows(agent_api, scope)
     r = _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
     _wait_slot_free()
@@ -529,7 +530,7 @@ def test_a_thread_that_cannot_start_frees_the_slot(agent_api, scope, monkeypatch
     monkeypatch.setattr(agent_routes, "threading", SimpleNamespace(Thread=Boom, Lock=threading.Lock, Event=threading.Event))
     with pytest.raises(RuntimeError):
         _record(agent_api, scope, [one], p, path="/t", vuln_class="sqli")
-    assert not proof._busy_tokens and proof._engine_slots == 0
+    assert not proof._busy_tokens and proof.slots._engine_slots == 0
 
 
 def test_a_slow_endpoint_is_not_a_time_based_bug(agent_api, scope):
@@ -678,7 +679,7 @@ def test_differential_no_difference_and_unstable_side(agent_api, scope):
 
     def send(row, timeout):
         seen[row["id"]] = seen.get(row["id"], 0) + 1
-        d = proof._engine_send(row, timeout)
+        d = proof.replay._engine_send(row, timeout)
         if row["id"] == fs2[0] and seen[row["id"]] == 2:
             d["resp_body"] = {"text": "y" * 500, "base64": None, "size": 500}
         return d
@@ -1025,7 +1026,7 @@ def test_two_runs_of_the_shared_token_do_not_borrow_flows_share_the_cap_or_block
         r = agent_api.post("/api/agent/findings", json=_finding(scope, [v], p, path="/order/2"))
         assert r.status_code == 400 and "not sent by this agent token / run" in r.json()["detail"]
         # the cap counts per (token, run): run-b is not locked by run test-run's findings
-        monkeypatch.setattr(proof, "MAX_FINDINGS_PER_TOKEN", 2)
+        patch_agent_routes_proof(monkeypatch, MAX_FINDINGS_PER_TOKEN=2)
         agent_api.headers["X-Blackwall-Agent-Run"] = "test-run"
         fid = _flow(agent_api, scope, "/m")
         _record(agent_api, scope, [fid])
@@ -1162,7 +1163,7 @@ def test_no_proof_is_a_candidate(agent_api, scope):
 
 
 def test_findings_per_token_are_limited(agent_api, scope, monkeypatch):
-    monkeypatch.setattr(proof, "MAX_FINDINGS_PER_TOKEN", 2)
+    patch_agent_routes_proof(monkeypatch, MAX_FINDINGS_PER_TOKEN=2)
     fid = _flow(agent_api, scope, "/m")
     _record(agent_api, scope, [fid])
     _record(agent_api, scope, [fid])
@@ -1330,14 +1331,14 @@ def test_time_cap_stops_the_proof(agent_api, scope):
 def test_an_unexpected_error_is_refunded_and_audited(agent_api, scope, monkeypatch):
     v, p = _idor(agent_api, scope)
     base = _used(agent_api)
-    real, calls = proof._engine_send, {"n": 0}
+    real, calls = proof.replay._engine_send, {"n": 0}
 
     def flaky(row, timeout, swap=None):
         calls["n"] += 1
         if calls["n"] == 2:
             raise sqlite3.OperationalError("database is locked")       # e.g. the UPDATE flows SET source='proof'
         return real(row, timeout, swap)
-    monkeypatch.setattr(proof, "_engine_send", flaky)
+    monkeypatch.setattr(proof.replay, "_engine_send", flaky)
     r = _record(agent_api, scope, [v], p, path="/order/2")
     assert r["status"] == "candidate" and "failed unexpectedly (OperationalError)" in r["proof_result"]["reason"]
     assert _used(agent_api) == base + 2                       # two requests may have gone out, two are given back
@@ -1370,7 +1371,7 @@ def test_a_second_verification_of_a_token_is_busy_not_blocked(agent_api, scope, 
         started.set()
         gate.wait(10)
         return real(*a, **kw)
-    monkeypatch.setattr(proof, "run", slow_run)
+    patch_agent_routes_proof(monkeypatch, run=slow_run)
     out = {}
     t = threading.Thread(target=lambda: out.update(agent_api.post("/api/agent/findings", json=_finding(
         scope, [v], p, path="/order/2")).json()))
@@ -1810,14 +1811,14 @@ def test_cost_is_charged_and_unsent_requests_are_refunded_on_an_exception(agent_
     base = _used(agent_api)
     assert _srec(agent_api, sscope, [x], p)["status"] == "proven" and _used(agent_api) == base + 6   # no reset: 6
     sscope.reset()
-    real, calls = proof._engine_send, {"n": 0}
+    real, calls = proof.replay._engine_send, {"n": 0}
 
     def flaky(row, timeout, swap=None):
         calls["n"] += 1
         if calls["n"] == 4:
             raise sqlite3.OperationalError("database is locked")
         return real(row, timeout, swap)
-    monkeypatch.setattr(proof, "_engine_send", flaky)
+    monkeypatch.setattr(proof.replay, "_engine_send", flaky)
     mid = _used(agent_api)
     r = _srec(agent_api, sscope, [x], p)
     assert r["status"] == "candidate" and "failed unexpectedly (OperationalError)" in r["proof_result"]["reason"]
@@ -1827,7 +1828,7 @@ def test_cost_is_charged_and_unsent_requests_are_refunded_on_an_exception(agent_
 
 def test_a_failed_action_is_not_retried(agent_api, sscope, monkeypatch):
     x, k, chk, rs, p = _mass(agent_api, sscope)
-    real, seen = proof._engine_send, []
+    real, seen = proof.replay._engine_send, []
 
     def count(row, timeout, swap=None):
         seen.append(row["id"])
@@ -1835,7 +1836,7 @@ def test_a_failed_action_is_not_retried(agent_api, sscope, monkeypatch):
         if row["id"] == x:
             d = dict(d, status_code=None, error="boom")
         return d
-    monkeypatch.setattr(proof, "_engine_send", count)
+    monkeypatch.setattr(proof.replay, "_engine_send", count)
     r = _srec(agent_api, sscope, [x], p)
     assert r["status"] == "candidate" and "exploit action" in r["proof_result"]["reason"]
     assert seen.count(x) == 1

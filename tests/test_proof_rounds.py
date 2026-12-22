@@ -102,12 +102,12 @@ def test_an_ab_bucket_by_a_hash_of_the_value_is_not_proven():
                          "false_flow_ids": [4, 5]})
     proof._check_one_param(p, rows)
     page = lambda r: (200, A if _bucket(_value(r, "visitor")) == ob else B, 10)     # noqa: E731
-    saved = proof._rng
+    saved = proof.kinds._rng
     try:
         proven = 0
         for seed in range(200):
-            proof._rng = random.Random(seed)
+            proof.kinds._rng = random.Random(seed)
             proven += bool(proof.run(p, rows, send=_send(page))["passed"])
     finally:
-        proof._rng = saved
+        proof.kinds._rng = saved
     assert proven == 0, proven

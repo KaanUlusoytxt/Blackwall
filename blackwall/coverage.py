@@ -42,7 +42,7 @@ TEST_KINDS = {
     "repeater": "manual",       # Repeater, and the agent's send_request (it goes through /api/repeater/send)
     "mcp": "manual",            # MCP client calls (mcpclient.py)
     "ws-repeater": "manual",
-    "proof": "proof",           # replays of a finding's proof (proof.py)
+    "proof": "proof",           # replays of a finding's proof (proof/)
 }
 KINDS = ("scan", "authz", "intruder", "manual", "proof")
 IGNORED_SOURCES = ("blocked", "exploit")   # refused by scope / exploit-server traffic: neither seen nor tested

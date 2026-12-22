@@ -126,8 +126,7 @@ class Rule(NamedTuple):
 
 FACADES = {
     "blackwall.proof": Rule(
-        split=False,
-        rebind=frozenset({"run", "update_result", "MAX_FINDINGS_PER_TOKEN"}),       # read by agent_routes as proof.<name>
+        split=True,                                                                 # it defines nothing itself: no rebind
         mutate=frozenset({"_RUN"}),
         gone=frozenset({"_rng", "_engine_send", "_engine_slots"})),
     "blackwall.web.app": Rule(
@@ -492,11 +491,13 @@ BAD = {
                    "app.AGENT_MODELS[]"),
     "item assignment": ("from blackwall.web import app as w\nw.AGENT_MODELS['a']['b'] = 1", "app.AGENT_MODELS[]"),
     "imported container": ("from blackwall.web.app import AGENT_MODELS\ndel AGENT_MODELS['x']", "app.AGENT_MODELS[]"),
-    "allowed name, raising=False": ("from blackwall import proof\nmp.setattr(proof, 'run', 1, raising=False)",
-                                    "proof.run"),
+    "allowed name, raising=False": ("from blackwall.web import app\nmp.setattr(app, '_plain_batch', 1, raising=False)",
+                                    "app._plain_batch"),
+    "re-exported name": ("from blackwall import proof\nmp.setattr(proof, 'run', 1)", "proof.run"),
 }
 GOOD = {
-    "allowed name": "from blackwall import proof\nmp.setattr(proof, 'run', 1)\nmp.setitem(proof._RUN, 'oast', 1)",
+    "allowed name": "from blackwall.web import app\nmp.setattr(app, '_plain_batch', 1)",
+    "allowed container": "from blackwall import proof\nmp.setitem(proof._RUN, 'oast', 1)",
     "containers of the app": "from blackwall.web import app as w\nw.OAST_STATE['urls'] = []\ndel w.TOOL_JOBS['x']",
     "reads": "from blackwall import proof\nx = proof._rng\ngetattr(proof, '_rng')\nproof._busy_tokens.clear()",
     "another module": "from blackwall import db\nmp.setattr(db, 'connect', 1)\ndb.DB_PATH = 'x'",

@@ -1,0 +1,443 @@
+"""Replaying a proven finding's proof after a fix: the session, the witness, the confirmation and the verdict."""
+from __future__ import annotations
+
+import json
+import time
+from typing import Callable, Optional
+from urllib.parse import urlsplit
+
+from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, Stop
+from blackwall.proof.spec import cap_for, primary_flow, schedule
+from blackwall.proof.flows import (
+    _col, _cookies_of, _headers_of, _scrub, _session_identity, _set_cookie, one_param_variant, plain_read,
+)
+from blackwall.proof import replay
+from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
+from blackwall.proof.kinds import _RUN
+
+# -- retest: replay a PROVEN finding's proof after a fix ------------------------------------------------------------
+# Three verdicts. ``still_vulnerable``: the proof passes again. ``fixed`` needs all three of: (1) every replay answered
+# with the status class its stored flow got (no error, no 5xx, no new 401 / 403, no redirect where there was a page, a
+# redirect to the same place where there was one, no truncated answer); (2) the evidence the proof stands on cleanly
+# gone, confirmed by a second observation (``_confirm``); (3) a WITNESS: a replay of a flow the fix does not touch that
+# answers as it did when it was stored (same status, body length within 5 %, same Location, and the same page: at least
+# ``WITNESS_SIMILARITY`` of its pieces once dynamic values are masked), so the session is alive and no login / WAF /
+# rate-limit page stands in for the target (``_witness_problem``). No witness, no "fixed".
+# ``inconclusive``: anything else. "fixed" means only that THIS proof no longer passes, not that the vulnerability
+# class is closed on the target.
+VERDICTS = ("still_vulnerable", "fixed", "inconclusive")
+WITNESS_TOL = 0.05          # a witness's body length may differ this much from its stored answer (tokens, dates)
+
+
+_NOTE_SESSION = ("the stored requests carry the session of the day the finding was proven; pass session_from_flow_id "
+                 "(a fresh flow of the same origin whose Cookie / Authorization / CSRF headers replace the finding's "
+                 "own session) and retest again")
+_AUTH = ("cookie", "authorization")
+
+
+def retest_schedule(proof: dict) -> list[int]:
+    """The most replays one retest sends: the proof's schedule, twice for ``oast`` (two fresh-label rounds). The
+    confirmations of the other kinds fit inside their schedule (the proof stops early when the evidence is gone);
+    a session witness (``needs_session_witness``) is planned by the caller on top."""
+    return schedule(proof) * (2 if proof["kind"] == "oast" else 1)
+
+
+def needs_session_witness(proof: dict, rows: dict) -> bool:
+    """The proof has no flow of the finding's own identity that a fix leaves alone (an access-mode replay_marker, an
+    oast) and that identity carries a session: the session flow of ``session_from_flow_id`` is the only witness."""
+    k = proof["kind"]
+    return (k == "oast" or (k == "replay_marker" and not proof.get("reflection"))) and bool(
+        _session_identity(rows[primary_flow(proof)]))
+
+
+def _changed_param(proof: dict, rows: dict) -> Optional[str]:
+    """The one parameter a differential / timing proof changes (``query:id``, ``cookie:TrackingId``, ...), None for
+    other kinds or when its flows no longer differ in exactly one value."""
+    k = proof["kind"]
+    if k == "differential":
+        a, b = proof["original_flow_id"], proof["true_flow_ids"][0]
+    elif k == "timing":
+        a, b = proof["baseline_flow_id"], proof["flow_id"]
+    else:
+        return None
+    ch, _ = one_param_variant(rows[a], rows[b], cookies=True)
+    return ch[0] if ch else None
+
+
+def _still_one_param(proof: dict, rows: dict) -> Optional[str]:
+    """Why the flows of a differential / timing proof are no longer the base request with ONE value changed (a
+    session replaced in a way that dropped the payload would make every variant the same request: the evidence
+    would look gone, a false "fixed"). None when they are, or for other kinds."""
+    k = proof["kind"]
+    if k == "differential":
+        base, others = proof["original_flow_id"], [*proof["true_flow_ids"], *proof["false_flow_ids"]]
+    elif k == "timing":
+        base, others = proof["baseline_flow_id"], [proof["flow_id"], proof["double_flow_id"]]
+    else:
+        return None
+    names = set()
+    for i in others:
+        ch, why = one_param_variant(rows[base], rows[i], cookies=True)
+        if not ch:
+            return f"flow {i} is no longer flow {base} with one value changed ({why})"
+        names.add(ch[0])
+    return None if len(names) == 1 else "the variants no longer change the same parameter"
+
+
+def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
+    """``rows`` (copies) with a fresh session: every proof flow whose session identity is the primary flow's (the
+    identity that showed the bug) gets the session headers of ``sess_row`` (Cookie, Authorization, CSRF/XSRF: the
+    rule of send_request's / run_authz's session_from_flow_id) in place of ALL its own session headers. A flow of
+    another identity (the control of an access proof) keeps its own. -> (rows, header names; never values).
+    ``sess_row`` must be on the primary flow's origin (checked by the caller). Raises ProofError when it carries no
+    Cookie / Authorization, when the finding's own request has no session to refresh, when it is the session of
+    another identity of this proof (a control), or when it lacks a Cookie / Authorization the finding's requests
+    carry (an old and a new session would be mixed)."""
+    from blackwall import authz
+    sid = _col(sess_row, "id")
+    got = authz.extract_session_headers(_headers_of(sess_row))
+    names = {k.lower() for k, _ in got}
+    if not names & set(_AUTH):
+        raise ProofError(f"session_from_flow_id={sid}: the flow carries no Cookie/Authorization header")
+    # a differential / timing proof whose value is a COOKIE: that cookie is the parameter under test, not part of
+    # the session. Every flow keeps its own value of it (else the payload is gone, all variants are the same request
+    # and the evidence looks gone: a false "fixed"); only the other session headers / cookies are refreshed
+    pc = _changed_param(proof, rows)
+    inj = pc.split(":", 1)[1] if pc and pc.startswith("cookie:") else None
+    ident = _session_identity(rows[primary_flow(proof)], inj)
+    if not ident:
+        raise ProofError("the finding's own request carries no session (no Cookie / Authorization / identity header"
+                         + (f" besides the cookie {inj} the payload is in" if inj else "") +
+                         "): there is no session to refresh, retest without session_from_flow_id")
+    mine = _session_identity(sess_row, inj)
+    if inj and _cookies_of(sess_row) is None:
+        raise ProofError(f"session_from_flow_id={sid}: its Cookie header cannot be split into plain name=value pairs "
+                         f"(several Cookie headers, a cookie named twice, a piece without a name or a quoted value): "
+                         f"the engine would have to rewrite it to keep the injected cookie {inj} in it. Give a flow "
+                         f"with a plain Cookie header")
+    if inj and not mine:
+        raise ProofError(f"session_from_flow_id={sid} carries no session besides the cookie {inj}, which is the "
+                         f"parameter this proof injects into (each flow keeps its own value of it): there is nothing "
+                         f"to refresh, retest without session_from_flow_id")
+    for i, r in rows.items():
+        other = _session_identity(r, inj)
+        if other != ident and other and other == mine:
+            raise ProofError(f"session_from_flow_id={sid} carries the session of flow {i}, another identity of this "
+                             f"proof (the control or the data owner): a retest as that identity would always look "
+                             f"fixed. Give a flow of the identity that showed the bug")
+    out = {}
+    for i, r in rows.items():
+        d = dict(r)
+        if _session_identity(r, inj) == ident:
+            own = authz.extract_session_headers(_headers_of(r))
+            lack = sorted({k for k, _ in own if k.lower() in _AUTH and k.lower() not in names}, key=str.lower)
+            if lack:
+                raise ProofError(f"the finding's requests carry {', '.join(lack)} but session_from_flow_id={sid} does "
+                                 f"not: an old and a new session would be mixed. Give a flow with the same session "
+                                 f"headers")
+            drop = {k.lower() for k, _ in own}
+            hs = [[k, v] for k, v in _headers_of(r) if k.lower() not in drop and k.lower() not in names]
+            new = [[k, v] for k, v in got]
+            if inj:
+                mine_val = next((v for k, v in (_cookies_of(r) or []) if k == inj), None)
+                ck = [n for n, (k, _v) in enumerate(new) if k.lower() == "cookie"]
+                if mine_val is None or len(ck) != 1:
+                    raise ProofError(f"flow {i} or session_from_flow_id={sid} has no single Cookie header to keep "
+                                     f"the injected cookie {inj} in")
+                fresh = _set_cookie({"req_headers": json.dumps(new)}, inj, mine_val)
+                new = json.loads(fresh["req_headers"]) if fresh else \
+                    [[k, (v + "; " if v.strip() else "") + f"{inj}={mine_val}" if n == ck[0] else v]
+                     for n, (k, v) in enumerate(new)]
+            d["req_headers"] = json.dumps(hs + new)
+        out[i] = d
+    if (why := _still_one_param(proof, out)):
+        raise ProofError(f"with the session of session_from_flow_id={sid} the proof would not test the same "
+                         f"payload any more ({why}): retest without session_from_flow_id")
+    return out, sorted(names)
+
+
+def _cls(code) -> Optional[int]:
+    return None if code is None else int(code) // 100
+
+
+def _location(headers) -> Optional[str]:
+    if isinstance(headers, str):
+        try:
+            headers = json.loads(headers)
+        except ValueError:
+            headers = []
+    for kv in headers or []:
+        if len(kv) == 2 and str(kv[0]).lower() == "location":
+            return urlsplit(str(kv[1])).path or "/"
+    return None
+
+
+def _answer_problem(seen: list[tuple[int, dict]], rows: dict, fresh_session: bool) -> Optional[str]:
+    """Why the replays do not show a target that answered as it did when the finding was proven (None: they do).
+    Compared per flow with the status its stored request got."""
+    for fid, d in seen:
+        code = d.get("status_code")
+        if code is None:
+            return (f"the replay of flow {fid} got no response ({_scrub(str(d.get('error') or 'no response'))}): the "
+                    f"target was not reached, so nothing can be said about a fix")
+        notes = [n for n in (d.get("session_notes") or []) if isinstance(n, str)]
+        if any("truncated" in n or "still open" in n for n in notes):
+            return f"the answer to the replay of flow {fid} was cut short (truncated): a partial body says nothing about a fix"
+        if fid < 0:
+            continue        # a request the proof builds itself (the owner's view as the exploit identity): no stored
+                            # answer; the proof judges it (no response or another kind of answer is a failure there)
+        before = _col(rows[fid], "status_code")
+        if before is None:
+            return (f"the stored request of flow {fid} has no answer to compare with: the engine cannot tell whether the "
+                    f"target answers as it did")
+        if code >= 500:
+            return f"the replay of flow {fid} answered {code} (server error): an error page is not a fix"
+        if code in (401, 403) and before not in (401, 403):
+            if fresh_session:
+                return (f"the replay of flow {fid} answered {code} even with the session of session_from_flow_id (the "
+                        f"proven request got {before}): either access is now refused (a possible fix) or that session "
+                        f"/ its CSRF token is not valid either; the engine does not tell these apart, check the replay "
+                        f"by hand")
+            return f"the replay of flow {fid} answered {code} (the proven request got {before}): " + _NOTE_SESSION
+        if _cls(code) != _cls(before):
+            what = "a redirect (often to a login page)" if _cls(code) == 3 else "another kind of answer"
+            return (f"the replay of flow {fid} answered {code} where the proven request got {before}: {what} cannot be "
+                    f"told apart from a fix (a changed or expired session, a WAF, another page); check the replay by "
+                    f"hand" + ("" if fresh_session else ", or pass session_from_flow_id when the session may be stale"))
+        if _cls(code) == 3:
+            now, then = _location(d.get("resp_headers")), _location(_col(rows[fid], "resp_headers"))
+            if now != then:
+                return (f"the replay of flow {fid} redirects to {_scrub(str(now))} where the proven request redirected "
+                        f"to {_scrub(str(then))}: another redirect (often a login page) cannot be told apart from a fix")
+    return None
+
+
+def _like_stored(d: dict, row) -> Optional[str]:
+    """None when the replay answers as the stored flow did: same status, same Location for a redirect, body length
+    within ``WITNESS_TOL``. Else what differs."""
+    before = _col(row, "status_code")
+    if before is None:
+        return "has no stored answer"
+    if d.get("status_code") != before:
+        return f"answered {d.get('status_code')}, stored {before}"
+    if _cls(before) == 3 and _location(d.get("resp_headers")) != _location(_col(row, "resp_headers")):
+        return "redirects elsewhere than stored"
+    stored = _col(row, "resp_plain")
+    if stored is None:
+        stored = _col(row, "resp_body")
+    if stored is None:
+        return "has no stored body to compare with"
+    body = _body(d)
+    a, b = len(body), len(stored)
+    if not _len_close(a, b, WITNESS_TOL):
+        return f"answered {a} bytes where it stored {b} (more than {WITNESS_TOL:.0%} apart)"
+    sim = _page_similarity(body, stored)
+    if sim < WITNESS_SIMILARITY:
+        return (f"answered a body of about the stored size but another page: {sim:.0%} of its pieces match the stored "
+                f"answer (at least {WITNESS_SIMILARITY:.0%} needed; a login / WAF page can have the same size)")
+    return None
+
+
+def _witness_flows(p: dict) -> tuple[list[tuple[int, bool]], bool]:
+    """([(flow, first replay only)], any one suffices) of the proof flows a fix does not touch (when the finding's
+    identity needs no session witness, see ``needs_session_witness``)."""
+    k = p["kind"]
+    if k == "timing":
+        return [(p["baseline_flow_id"], False)], False
+    if k == "differential":
+        return [(p["original_flow_id"], False)], False
+    if k == "state_change":                     # the first read (before any action) or the control action
+        return [(p["check_flow_id"], True), (p["control_action_flow_id"], False)], True
+    if k == "replay_marker":                     # reflection: the benign control; access without a session: the
+        if p.get("control_flow_id"):             # control, or (no control given) the owner's own view
+            return [(p["control_flow_id"], False)], False
+        return [(p["owner_flow_id"], False)], False
+    return [(p["flow_id"], False)], False        # oast without a session: its own request answers as before
+
+
+def _replay_witness(p: dict, rows: dict, rp: Replayer, seen: list, sess_row) -> None:
+    """Replay the witness once when the proof stopped before it (inside the planned cost: the proof's schedule has
+    it, the session flow is planned by the caller)."""
+    if needs_session_witness(p, rows):
+        if sess_row is not None and plain_read(sess_row):
+            rp.replay(int(sess_row["id"]), row=sess_row)
+        return
+    done = {i for i, _d in seen}
+    for fid, _first in _witness_flows(p)[0]:
+        if fid not in done:
+            rp.replay(fid)
+
+
+def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]:
+    """None when a flow the fix does not touch answered as it did when it was stored (see the table in
+    docs/plans/proof.md). Else why there is no witness."""
+    pre = "no witness that the target still answers this identity as before (a login, WAF or rate-limit page "
+    pre += "looks just like a fix): "
+    if needs_session_witness(p, rows):
+        if sess_row is None:
+            return pre + ("this proof has no request of the finding's identity that a fix leaves alone; pass "
+                          "session_from_flow_id (a fresh GET of the same user made with send_request) so the engine "
+                          "can replay it as the witness")
+        sid = int(sess_row["id"])
+        ds = [d for i, d in seen if i == sid]
+        if not ds:
+            return pre + f"session_from_flow_id={sid} is not a GET without a body, so it is not replayed as a witness"
+        why = _like_stored(ds[0], sess_row)
+        return pre + f"the session flow {sid} {why}" if why else None
+    flows, any_of = _witness_flows(p)
+    whys = []
+    for fid, first in flows:
+        ds = [d for i, d in seen if i == fid][:1 if first else None]
+        if not ds:
+            whys.append(f"flow {fid} was not replayed")
+            continue
+        why = next((w for d in ds if (w := _like_stored(d, rows[fid]))), None)
+        whys.append(f"flow {fid} {why}" if why else None)
+    ok = any(w is None for w in whys) if any_of else all(w is None for w in whys)
+    return None if ok else pre + "; ".join(w for w in whys if w)
+
+
+def _oast_unpolled(since: float) -> Optional[str]:
+    """Why no interaction could have been seen after ``since`` (the poll failed or did not run), else None."""
+    from blackwall.web import app as eng
+    st = eng.OAST_STATE
+    if st.get("error"):
+        return (f"the OAST session's poll reports an error ({_scrub(str(st['error']))}): an interaction could not have "
+                f"been seen, so no interaction proves nothing")
+    if (st.get("last_ok") or 0.0) < since:
+        return "the OAST session has not polled successfully since the replay: no interaction proves nothing"
+    return None
+
+
+def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
+    """The evidence was gone in the proof run: confirm it with a second observation of the same kind.
+    -> (verdict, reason)."""
+    kind = p["kind"]
+    if kind == "replay_marker":
+        fid, marker = p["flow_id"], p["marker"]
+        if sum(1 for i, _d in seen if i == fid) < 2:
+            rp.replay(fid)                                     # the proof stopped at the first miss: look once more
+        mine = [d for i, d in seen if i == fid]
+        if any(d.get("status_code") is not None and marker in _text(d) for d in mine):
+            return "inconclusive", (f"the marker was in {sum(marker in _text(d) for d in mine)} of {len(mine)} replays "
+                                    f"of flow {fid}: unstable, neither proven nor gone")
+        what = "verbatim (unencoded) " if p["reflection"] else ""
+        oid = None if p["reflection"] else p.get("owner_flow_id")
+        if oid:
+            # the marker is the owner's data: it may simply have changed (a new secret, a renamed order). Only when
+            # the owner still sees it can its absence for the exploit identity mean a fix
+            own = [d for i, d in seen if i == oid] or [rp.replay(oid)]
+            o = own[-1]
+            if o.get("status_code") is None or marker not in _text(o):
+                return "inconclusive", (f"the marker is no longer in the replays of flow {fid}, but the owner's own view "
+                                        f"(flow {oid}) does not show it either: the owner's data changed (or the target "
+                                        f"no longer answers the owner as before), the marker is no longer valid, so its "
+                                        f"absence says nothing about a fix (record a new proof with the owner's current "
+                                        f"data)")
+        return "fixed", f"the marker is no longer {what}in the response body of {len(mine)} replays of flow {fid}"
+    if kind == "oast":
+        if (why := _oast_unpolled(seen[-1][1].get("_sent_at", 0.0))):
+            return "inconclusive", why
+        again = _RUN["oast"](p, rp, any_label=True)            # a second round with its own fresh label
+        if again.get("passed"):
+            return "still_vulnerable", ("an OAST interaction came for the second round's fresh label (none in the "
+                                        f"first): {again['reason']}")
+        if not again.get("gone"):
+            return "inconclusive", f"second OAST round: {again['reason']}"
+        if (why := _oast_unpolled(seen[-1][1].get("_sent_at", 0.0))):
+            return "inconclusive", why
+        return "fixed", (f"no OAST interaction in two rounds, each with its own fresh label, after re-sending flow "
+                         f"{p['flow_id']} (it answered both times)")
+    if kind == "timing":
+        dur = lambda fid: [(d.get("duration_ms") or 0.0) / 1000.0 for i, d in seen if i == fid]   # noqa: E731
+        base, pay = dur(p["baseline_flow_id"]), dur(p["flow_id"]) + dur(p["double_flow_id"])
+        d = p["min_delay_s"]
+        if len(base) < 3 or len(pay) < 6:
+            return "inconclusive", res["reason"]
+        gap = max(pay) - max(base)
+        if gap >= 0.5 * d:
+            return "inconclusive", (f"the slowest payload replay was {gap:.2f} s over the slowest baseline (proven needs "
+                                    f">= {0.8 * d:.2f} s on every one, gone needs < {0.5 * d:.2f} s on every one): "
+                                    f"unstable, neither proven nor gone")
+        return "fixed", (f"none of the 6 payload / double-delay replays (3 rounds) was delayed: the slowest was "
+                         f"{gap:+.2f} s against the slowest baseline ({max(base):.2f} s), under {0.5 * d:.2f} s "
+                         f"(0.5 x {d:g} s)")
+    if kind == "differential":
+        return "fixed", ("two stable rounds: the false variants now answer like the original and the true ones "
+                         f"({res['reason']})")
+    # state_change: the exploit action did not produce the marker on read 3; read once more
+    kid = p["check_flow_id"]
+    d = rp.replay(kid)
+    if d.get("status_code") is not None and p["marker"] in _text(d):
+        return "inconclusive", ("the marker was not in the first read after the exploit action but showed in the next: "
+                                "a late consequence, neither proven nor gone")
+    return "fixed", (f"after the control action and the exploit action (flow {p['action_flow_id']}) two reads of flow "
+                     f"{kid} do not show the marker")
+
+
+def _summary(seen: list[tuple[int, dict]]) -> list[dict]:
+    """A short, value-free summary of what the target answered: per replay the stored flow it re-sent, its own
+    History flow id, the status, the body size and the time. No headers, no bodies."""
+    out = []
+    for fid, d in seen[:30]:
+        e = {"of": abs(fid), "flow_id": d.get("id"), "status": d.get("status_code"),
+             "bytes": len(_body(d)), "ms": round(float(d.get("duration_ms") or 0.0))}
+        if fid < 0:                 # a request the engine built from that flow (not the stored request itself)
+            e["built"] = d.get("_label") or "a request the engine built from this flow"
+        out.append(e)
+    return out
+
+
+def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Optional[dict[int, int]] = None,
+           fresh_session: bool = False, sess_row=None) -> dict:
+    """Replay a proven finding's proof (``rows``: already checked, a fresh session already in them) and judge it.
+    ``sess_row``: the session_from_flow_id flow (replayed once as the witness when the proof needs it).
+    -> {verdict, reason, replay_flow_ids, responses, requests_sent}. Never raises for an expected failure."""
+    seen: list[tuple[int, dict]] = []
+    inner = send or replay._engine_send
+
+    def rec(row, timeout):
+        t = time.time()
+        d = inner(row, timeout)
+        d["_sent_at"] = t
+        if isinstance(row, dict) and row.get("_label"):
+            d["_label"] = row["_label"]
+        seen.append((int(row["id"]), d))
+        return d
+
+    look = dict(rows)
+    if sess_row is not None:
+        look.setdefault(int(sess_row["id"]), sess_row)
+    cap = cap_for(proof) + (OAST_WAIT_S + REQUEST_TIMEOUT_S if proof["kind"] == "oast" else 0)
+    rp = Replayer(rows, rec, cap, costs)
+    if (why := _still_one_param(proof, rows)):           # never replay a proof whose payload is gone: false "fixed"
+        return {"verdict": "inconclusive", "reason": f"the proof's flows no longer carry its payload: {why}",
+                "replay_flow_ids": [], "responses": [], "requests_sent": 0}
+    try:
+        res = _RUN[proof["kind"]](proof, rp, **({"any_label": True} if proof["kind"] == "oast" else {}))
+        if res.get("passed"):
+            verdict, reason = "still_vulnerable", f"the proof passes again: {res['reason']}"
+        elif (why := _answer_problem(seen, look, fresh_session)):
+            verdict, reason = "inconclusive", why
+        elif not res.get("gone"):
+            verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
+        else:
+            verdict, reason = _confirm(proof, rp, seen, res)
+            if verdict == "fixed":
+                _replay_witness(proof, rows, rp, seen, sess_row)
+            if verdict != "still_vulnerable" and (why := _answer_problem(seen, look, fresh_session)):
+                verdict, reason = "inconclusive", why
+            elif verdict == "fixed" and (why := _witness_problem(proof, rows, seen, sess_row)):
+                verdict, reason = "inconclusive", why
+    except Stop as exc:
+        verdict, reason = "inconclusive", f"the retest could not run to the end: {exc}"
+    except Exception as exc:  # noqa: BLE001 — counted, refunded and audited by the caller, never a 500
+        verdict, reason = "inconclusive", f"the retest failed unexpectedly ({type(exc).__name__}); nothing was concluded"
+    if verdict == "fixed":
+        if sess_row is not None:
+            reason += (f"; the verdict rests on flow {sess_row['id']} (session_from_flow_id) belonging to the same user "
+                       f"as the finding's own requests: the engine cannot tell users apart")
+        reason += ("; this proof no longer passes, which does not mean the vulnerability class is closed on the "
+                   "target (another parameter, path or payload may still work)")
+    return {"verdict": verdict, "reason": reason, "replay_flow_ids": rp.flow_ids, "responses": _summary(seen),
+            "requests_sent": rp.sent_cost}

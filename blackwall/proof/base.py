@@ -1,0 +1,30 @@
+"""The limits of a proof (times, sizes, counts), the proof kinds and the exceptions the other modules raise."""
+from __future__ import annotations
+
+KINDS = ("replay_marker", "oast", "timing", "differential", "state_change")
+TOTAL_CAP_S = 60.0          # all replays of one verification (timing: see cap_for)
+REQUEST_TIMEOUT_S = 15.0    # one replay (timing: 2 d + 5)
+OAST_WAIT_S = 20.0
+MIN_MARKER = 6
+MAX_MARKER = 300
+MIN_DELAY_S = 1.0
+MAX_DELAY_S = 8.0
+MAX_BODY = 2_000_000        # response bytes looked at for a marker
+MAX_FINDINGS_PER_TOKEN = 100
+MAX_VERIFICATIONS = 3       # replaying verifications per finding (the record counts as the first), agents only
+MAX_PARALLEL_ENGINE = 4
+MAX_RETESTS = 3             # replaying retests per finding for an agent (a human is not limited)
+MAX_RETEST_HISTORY = 50     # retest entries kept per finding (oldest dropped)
+REFLECTION_CHARS = "<>\"'"
+
+
+class ProofError(ValueError):
+    """The proof (or the finding) is malformed: HTTP 400 with this reason."""
+
+
+class Stop(Exception):
+    """A replay could not run (time cap, ...): the finding stays a candidate with this reason."""
+
+
+class Busy(Exception):
+    """Too many verifications are running (per token / engine-wide)."""

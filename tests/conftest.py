@@ -16,6 +16,7 @@ import socket
 import ssl
 import tempfile
 import threading
+import types
 from pathlib import Path
 
 _TMP = Path(tempfile.mkdtemp(prefix="blackwall-test-"))
@@ -228,6 +229,15 @@ def _module_leaves_no_state():
     config.save(before)
     for t in security.list_minted():
         security.revoke_minted(t["id"])
+
+
+def patch_agent_routes_proof(monkeypatch, **names):
+    """Replace names of ``blackwall.proof`` for ``agent_routes``, their only reader. The package's own names stay as
+    they are: it only re-exports them, and tests/test_module_boundaries.py refuses a patch there."""
+    from blackwall import proof
+    from blackwall.web import agent_routes
+    assert not set(names) - set(vars(proof)), "no such name in blackwall.proof"
+    monkeypatch.setattr(agent_routes, "proof", types.SimpleNamespace(**{**vars(proof), **names}))
 
 
 @pytest.fixture

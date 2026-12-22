@@ -37,7 +37,7 @@ Four checks are code in the engine (the web app), not instructions to a model. T
 - **Scope.** Your allow-list (hosts, `*.domain` wildcards, IP networks) and the out-of-scope list, which wins over it, are checked, once the scope is on, on every send path (proxy, Repeater, Intruder, Raw, Race, WebSocket injection) and on every redirect hop; blocked requests show as `BLOCKED (out of scope)` in History. The active and DOM scanners do not start without a scope. For an agent the scope is **strict**: scope off or empty means nothing goes out; the address actually dialled is checked at connect time, so loopback, private, link-local and cloud-metadata addresses are refused unless listed explicitly (`blackwall/netguard.py`); and `blackwall cage` takes the network away from a shell agent so the proxy is its only way out.
 - **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the agent browser and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
 - **Approval.** Large jobs, `DELETE` / `PUT` / `PATCH`, race attacks and exploit-server writes are `allow`, `ask` or `deny` per category. With `ask` the engine sends nothing until a human approves the exact call in the Agent tab; there is no MCP tool to approve, and the agent token cannot change scope, policy or approvals. Every agent action is written to an audit log.
-- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof.py`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
+- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof/`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
 
 ## Install
 
@@ -483,7 +483,7 @@ view, as the witness. Anything else is `inconclusive` with the reason; a real fi
 proven; retests that sent requests are appended to its history (`list_findings` shows the newest as `last_retest`). `fixed` means only
 that this proof no longer passes, not that the vulnerability class is closed.
 
-Proof kinds (`blackwall/proof.py`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
+Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](docs/plans/proof.md)):
 
 | Kind | Proves |
 |---|---|

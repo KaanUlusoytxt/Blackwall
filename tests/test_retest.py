@@ -275,7 +275,7 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     finally:
         m._client = old_client
     assert mrow["last_retest"]["verdict"] == "fixed" and note in mrow["last_retest"]["reason"]
-    js = (pathlib.Path(proof.__file__).parent / "web" / "static" / "app.js").read_text("utf-8")
+    js = (pathlib.Path(proof.__file__).parent.parent / "web" / "static" / "app.js").read_text("utf-8")
     assert "const last = (f.retests || []).slice(-1)[0];" in js and "v.title = last.reason" in js
     # the session value is in no output: not the answer, not the listing, not the stored history, not the audit
     audit = agent_api.human.get("/api/agent/audit").json()

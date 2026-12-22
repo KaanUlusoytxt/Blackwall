@@ -1883,7 +1883,7 @@ def check_oast() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Findings: a finding is a CANDIDATE until the engine reproduces its proof (blackwall/proof.py).
+# Findings: a finding is a CANDIDATE until the engine reproduces its proof (blackwall/proof/).
 # ---------------------------------------------------------------------------
 _FINDING_LIST_KEYS = ("id", "title", "vuln_class", "url", "status", "confidence", "flow_ids",
                       "proof", "proof_result")

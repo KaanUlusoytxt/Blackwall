@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from conftest import patch_agent_routes_proof
 
 from blackwall import agentpolicy, config, db, netguard, proof
 from blackwall.web import agent_routes
@@ -64,7 +65,7 @@ def spy(monkeypatch):
         agentpolicy.charge_extra("test-extra")   # what a session rule's login macro does inside the replays
         agentpolicy.refund_unsent()
         return real(*a, **k)
-    monkeypatch.setattr(proof, "run", run)
+    patch_agent_routes_proof(monkeypatch, run=run)
     return seen
 
 
