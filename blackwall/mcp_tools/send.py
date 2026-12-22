@@ -224,7 +224,12 @@ def send_request(
                 # a later hop: the response already received (and its flow_id) must not be lost with it
                 not_followed = {"url": redirects.pop(), "reason": str(exc) or type(exc).__name__}
                 break
-            f = r.json()
+            answer = r.json()
+            if redirects and answer.get("status_code") is None and answer.get("error"):
+                # the engine could not reach the hop (connection refused, ftp://, ...): the same
+                not_followed = {"url": redirects.pop(), "reason": str(answer["error"])}
+                break
+            f = answer
             if not same_origin and (borrowed or typed_session):
                 dropped.append(cur_url)
                 dropped_typed |= typed_session

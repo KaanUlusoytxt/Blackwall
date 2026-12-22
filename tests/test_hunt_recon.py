@@ -372,6 +372,19 @@ def test_an_engine_refusal_of_a_later_hop_keeps_the_response_too(sender, monkeyp
     assert r["redirect_not_followed"] == {"url": sender.origin + "/b", "reason": "approval needed (approval_id=ap1)"}
 
 
+@pytest.mark.parametrize("scheme,error", [("http", "ConnectError"), ("ftp", "UnsupportedProtocol")])
+def test_a_later_hop_that_cannot_be_reached_keeps_the_response_too(sender, scheme, error):
+    with socket.socket() as closed:                  # bound, not listening: refuses connections
+        closed.bind(("127.0.0.1", 0))
+        to = f"{scheme}://127.0.0.1:{closed.getsockname()[1]}/x"
+        sender.responses[b"GET /a "] = _redirect(to)
+        r = mcp_server.send_request(sender.origin + "/a", follow_redirects=True)
+        alone = mcp_server.send_request(to)
+    assert r["status"] == 302 and r["flow_id"] and r["redirects"] == [] and r["error"] is None
+    assert r["redirect_not_followed"]["url"] == to and error in r["redirect_not_followed"]["reason"]
+    assert alone["status"] is None and error in alone["error"]       # a first request still reports its own error
+
+
 def test_a_refused_first_request_still_raises(sender):
     with pytest.raises(ValueError, match="allow-list"):
         mcp_server.send_request("http://other.test/", follow_redirects=True)
