@@ -513,6 +513,9 @@ def build(base: Base, ip: InsertionPoint, value: str, raw: bool = False) -> tupl
 
 
 # -- responses ---------------------------------------------------------------------------
+CANCELLED = "cancelled"            # Resp.error of a request that was not sent: the scan was cancelled
+
+
 @dataclass
 class Resp:
     status: Optional[int]
@@ -529,25 +532,6 @@ class Resp:
         return next((v for k, v in self.headers if k.lower() == n), "")
 
 
-def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
-    """``text`` without the payloads as the page may echo them (raw, HTML- or URL-encoded)."""
-    for p in payloads:
-        if p:
-            text = re.sub("".join(map(_echo_forms, p)), "", text)
-    return text
-
-
-def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> bool:
-    """Same status and (nearly) the same body. ``payloads`` are removed from both
-    bodies first, so a page that echoes the injected value does not look changed."""
-    if a.status != b.status:
-        return False
-    ta, tb = (strip_reflections(a.text, payloads), strip_reflections(b.text, payloads)) if payloads \
-        else (a.text, b.text)
-    x, y = ta[:8000], tb[:8000]
-    if ta == tb:
-        return True
-    la, lb = len(ta), len(tb)
 def _echo_forms(c: str) -> str:
     """Regex for one character as a page may echo it: raw, as an HTML reference (``&#39;``, ``&#039;``, ``&#x27;``,
     ``&quot;``), URL-encoded or escaped for a JSON / JS string. Encoded forms first: ``&`` also starts ``&amp;``."""
@@ -567,12 +551,12 @@ def _echo_forms(c: str) -> str:
     return "(?:" + "|".join([*forms, re.escape(c)]) + ")"
 
 
-    if max(la, lb) and abs(la - lb) / max(la, lb) > 0.05:
-        return False
-    return _nearly_equal(x, y)
-
-
-_HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
+def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
+    """``text`` without the payloads as the page may echo them (raw, HTML-, URL- or JSON-encoded)."""
+    for p in payloads:
+        if p:
+            text = re.sub("".join(map(_echo_forms, p)), "", text)
+    return text
 
 
 def _longest_common(a: str, b: str) -> tuple[int, int, int]:
@@ -643,6 +627,28 @@ def _nearly_equal(x: str, y: str) -> bool:
     return False
 
 
+def similar(a: Resp, b: Resp, payloads: tuple[str, ...] | list[str] = ()) -> bool:
+    """Same status and (nearly) the same body. ``payloads`` are removed from both
+    bodies first, so a page that echoes the injected value does not look changed."""
+    if a.status != b.status:
+        return False
+    ta, tb = (strip_reflections(a.text, payloads), strip_reflections(b.text, payloads)) if payloads \
+        else (a.text, b.text)
+    x, y = ta[:8000], tb[:8000]
+    if ta == tb:
+        return True
+    la, lb = len(ta), len(tb)
+    if max(la, lb) and abs(la - lb) / max(la, lb) > 0.05:
+        return False
+    return _nearly_equal(x, y)
+
+
+_HTML_TYPES = ("text/html", "application/xhtml+xml", "image/svg+xml")
+
+
+def html_type(ctype: str) -> bool:
+    """A Content-Type a browser renders as markup that runs scripts (HTML, XHTML, SVG). An echo in JSON or plain
+    text is not XSS."""
     return ctype.split(";", 1)[0].strip().lower() in _HTML_TYPES
 
 
@@ -781,14 +787,17 @@ class Ctx:
     timing_base: float = 0.0          # median baseline latency (s), set before timing checks
     # Renders a URL in headless Chromium and returns the page text (None: no browser).
     render: Optional[Callable[[str], Awaitable[Optional[str]]]] = None
+    log: Callable[[str], None] = lambda _line: None
 
     async def attack(self, ip: InsertionPoint, value: str, raw: bool = False) -> Resp:
         url, headers, body = build(self.base, ip, value, raw)
         return await self.send(url, headers, body)
 
-    async def send_body(self, body: bytes) -> Resp:
-        """The base request with another body (everything else, scope and pacing included, as is)."""
-        return await self.send(self.base.url, list(self.base.headers), body)
+    async def send_body(self, body: bytes, cleanup: bool = False) -> Resp:
+        """The base request with another body (everything else, scope and pacing included, as is). ``cleanup``: it
+        undoes a change of the server's state, so it is sent even after the scan was cancelled."""
+        more = {"cleanup": True} if cleanup else {}
+        return await self.send(self.base.url, list(self.base.headers), body, **more)
 
 
 def _snippet(text: str, needle: str, pad: int = 80) -> str:
@@ -1457,6 +1466,7 @@ async def check_sspp(c: Ctx, ip: InsertionPoint) -> None:
     responses; ``status`` changes the status of a deliberately broken JSON body. Every
     probe is reverted. Run serially, once per request, with nothing else of the scan on
     the wire."""
+    from blackwall import config
     try:
         orig = json.loads(c.base.body)
     except ValueError:
@@ -1467,47 +1477,68 @@ async def check_sspp(c: Ctx, ip: InsertionPoint) -> None:
     def poisoned(wrap, props: dict) -> bytes:
         return json.dumps({**orig, **wrap(props)}).encode("utf-8")
 
+    async def pollute(wrap, props: dict, probe: bytes, clean) -> Optional[tuple[Optional[Resp], Resp, bool]]:
+        """Pollute, send ``probe``, reset, send ``probe`` again: (answer while polluted, answer after the reset, the
+        reset is verified). A polluting request without an answer may still have worked, so it is reset too (the first
+        answer is then None). None: the polluting request was never sent."""
+        r1 = await c.send_body(poisoned(wrap, props))
+        if r1.error in (CANCELLED, config.BLOCKED_REASON):
+            return None
+        seen = None
+        try:
+            if not r1.error:
+                seen = await c.send_body(probe)
+        finally:
+            await c.send_body(poisoned(wrap, dict.fromkeys(props, "")), cleanup=True)
+            after = await c.send_body(probe, cleanup=True)
+        return seen, after, not after.error and clean(after)
+
+    def unverified(label: str, after: Resp) -> None:
+        c.log(f"sspp: {label} of {c.base.url} was polluted and a reset was sent, but the reset could not be verified "
+              f"({after.error or f'status {after.status}'}): restart the application if it behaves oddly")
+
     # A. json spaces ------------------------------------------------------------------
     n = random.randint(5, 10)                      # JSON.stringify caps the indent at 10
     if _is_json(c.baseline.text) and not _indented(c.baseline.text, n):
         for label, wrap in _PROTO_FORMS:
-            r1 = await c.send_body(poisoned(wrap, {"json spaces": n}))
-            if r1.error:
+            got = await pollute(wrap, {"json spaces": n}, c.base.body,
+                                lambda r: _is_json(r.text) and not _indented(r.text, n))
+            if got is None:
                 return
-            hit = restored = None
-            try:
-                r2 = await c.send_body(c.base.body)
-                hit = r2 if _indented(r2.text, n) else None
-            finally:
-                await c.send_body(poisoned(wrap, {"json spaces": ""}))
-                after = await c.send_body(c.base.body)
-                restored = not _indented(after.text, n)
-            if hit is not None:
-                reset = "the indentation went back to normal" if restored else "the indentation did NOT go back to normal"
+            seen, after, restored = got
+            if seen is not None and _indented(seen.text, n):
+                reset = ("the indentation went back to normal" if restored
+                         else "the indentation did NOT go back to normal" if _indented(after.text, n)
+                         else "whether the indentation went back to normal could NOT be verified")
                 c.report("sspp", ip, poisoned(wrap, {"json spaces": n}).decode()[:300],
                          f"{label}: after the polluting request, the unmodified request returned JSON "
                          f"indented by {n} spaces (baseline: not indented).\n" + SSPP_WARNING.format(reset=reset),
-                         hit, "firm")
+                         seen, "firm")
+                return
+            if not restored:
+                unverified(label, after)
+            if seen is None:
                 return
     # B. status ----------------------------------------------------------------------------
     s0 = await c.send_body(_BROKEN_JSON)
     if s0.error or s0.status is None or s0.status == 555:
         return
     for label, wrap in _PROTO_FORMS:
-        r1 = await c.send_body(poisoned(wrap, {"status": 555, "statusCode": 555}))
-        if r1.error:
+        got = await pollute(wrap, {"status": 555, "statusCode": 555}, _BROKEN_JSON, lambda r: r.status != 555)
+        if got is None:
             return
-        try:
-            r2 = await c.send_body(_BROKEN_JSON)
-        finally:
-            await c.send_body(poisoned(wrap, {"status": "", "statusCode": ""}))
-            after = await c.send_body(_BROKEN_JSON)
-        if r2.status == 555:
-            reset = ("the error status went back to " + str(after.status)) if after.status != 555 \
-                else "the error status did NOT go back to normal"
+        seen, after, restored = got
+        if seen is not None and seen.status == 555:
+            reset = (f"the error status went back to {after.status}" if restored
+                     else "the error status did NOT go back to normal" if after.status == 555
+                     else "whether the error status went back to normal could NOT be verified")
             c.report("sspp", ip, poisoned(wrap, {"status": 555}).decode()[:300],
-                     f"{label}: a broken JSON body answered {s0.status} before and {r2.status} after the "
-                     f"polluting request.\n" + SSPP_WARNING.format(reset=reset), r2, "firm")
+                     f"{label}: a broken JSON body answered {s0.status} before and {seen.status} after the "
+                     f"polluting request.\n" + SSPP_WARNING.format(reset=reset), seen, "firm")
+            return
+        if not restored:
+            unverified(label, after)
+        if seen is None:
             return
 
 
@@ -1756,10 +1787,14 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
 
     ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
-              render=_make_renderer(job))
+              render=_make_renderer(job), log=job["log"].append)
     if not ctx.stable:
         job["log"].append(f"unstable response (boolean checks skipped): {base.url}")
     points = insertion_points(base, tuple(job["insertion_points"]), job.get("headers") or ())
+    if base.body and "body" in job["insertion_points"] and not any(
+            p.kind in ("body", "json", "multipart", "xml") for p in points):
+        job["log"].append(f"no field found in the request body ({base.ctype or 'no Content-Type'}), it is not tested: "
+                          f"{base.url}")
     if job.get("points"):
         # Burp "Scan selected insertion point": only the chosen points (by label). Probing
         # neighbouring points too can overwrite a stored value before it is rendered.
@@ -1791,10 +1826,6 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
                             continue
                         await CHECK_FUNCS[name](ctx, ip)
                 await _run_plugins(job, ctx, ip, report_hit)
-    if base.body and "body" in job["insertion_points"] and not any(
-            p.kind in ("body", "json", "multipart", "xml") for p in points):
-        job["log"].append(f"no field found in the request body ({base.ctype or 'no Content-Type'}), it is not tested: "
-                          f"{base.url}")
             except Exception as exc:  # noqa: BLE001 — one point failing must not stop the scan
                 job["log"].append(f"{ip.label}: {type(exc).__name__}: {exc}")
             finally:
@@ -1881,6 +1912,23 @@ async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> Non
         plugins._flush_logs(p)
 
 
+_KEY_MAX_NAMES = 200           # JSON key paths of one body that go into its request key
+
+
+def _json_names(node: Any, path: str, depth: int, out: set[str]) -> None:
+    """Key paths of a JSON document. List positions are left out and ids or numbers inside a key are masked, so an
+    object keyed by id is one shape, not one per id."""
+    if isinstance(node, dict):
+        items = [(f"{path}.{mask_dynamic(k)}", v) for k, v in node.items()]
+    else:
+        items = [(path + "[]", v) for v in node] if isinstance(node, list) else []
+    for name, v in items:
+        if len(out) >= _KEY_MAX_NAMES or depth > JSON_MAX_DEPTH:
+            return
+        out.add(name)
+        _json_names(v, name, depth + 1, out)
+
+
 def request_key(method: str, url: str, body: bytes, ctype: str) -> str:
     """Same endpoint (scheme, host, port, path) + same parameter names = same scan target."""
     sp = urlsplit(url)
@@ -1899,20 +1947,3 @@ def request_key(method: str, url: str, body: bytes, ctype: str) -> str:
         fields = sorted(k for k, _ in parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
     host = sp.netloc.rpartition("@")[2].lower().removesuffix({"http": ":80", "https": ":443"}.get(sp.scheme, "\0"))
     return f"{method.upper()} {sp.scheme}://{host}{sp.path}?{'&'.join(names)} {'&'.join(fields)}"
-_KEY_MAX_NAMES = 200           # JSON key paths of one body that go into its request key
-
-
-def _json_names(node: Any, path: str, depth: int, out: set[str]) -> None:
-    """Key paths of a JSON document. List positions are left out and ids or numbers inside a key are masked, so an
-    object keyed by id is one shape, not one per id."""
-    if isinstance(node, dict):
-        items = [(f"{path}.{mask_dynamic(k)}", v) for k, v in node.items()]
-    else:
-        items = [(path + "[]", v) for v in node] if isinstance(node, list) else []
-    for name, v in items:
-        if len(out) >= _KEY_MAX_NAMES or depth > JSON_MAX_DEPTH:
-            return
-        out.add(name)
-        _json_names(v, name, depth + 1, out)
-
-

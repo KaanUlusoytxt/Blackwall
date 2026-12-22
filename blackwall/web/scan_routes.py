@@ -213,14 +213,21 @@ async def _run_scan(job: dict, bases: list) -> None:
     pace = {"next": 0.0}
     lock = asyncio.Lock()
 
-    async def send(url, headers, body_bytes):
-        if job["state"] != "running":
-            return active.Resp(None, "", [], 0.0, "cancelled")
+    async def send(url, headers, body_bytes, cleanup=False):
+        # cleanup: undoes a change this scan made on the server, so a cancel does not stop it
+        def stopped() -> bool:
+            return job["state"] != "running" and not cleanup
+
+        not_sent = active.Resp(None, "", [], 0.0, active.CANCELLED)
+        if stopped():
+            return not_sent
         if job["delay_ms"]:
             async with lock:
                 wait = pace["next"] - time.monotonic()
-                if wait > 0:
+                if wait > 0 and not stopped():
                     await asyncio.sleep(wait)
+                if stopped():              # cancelled while this request waited for its turn
+                    return not_sent
                 pace["next"] = time.monotonic() + job["delay_ms"] / 1000.0
         started = time.perf_counter()
         try:
