@@ -88,6 +88,11 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["not_tested"] = job["not_tested"]
         out["truncated_note"] = (f"{job['not_tested']} of {job.get('selected')} selected requests were NOT tested "
                                  "(max_requests); raise max_requests or narrow path_prefix / flow_ids")
+    if job.get("other_host_not_tested"):    # a count only: the other host's name is not told
+        out["other_host_not_tested"] = job["other_host_not_tested"]
+        out["other_host_note"] = (f"{job['other_host_not_tested']} request(s) stored under this host were NOT tested: "
+                                  "their URL names another host. Pass their flow_ids to test them (that host must be in "
+                                  "BLACKWALL_ALLOWED_HOSTS)")
     if job.get("skipped_writes"):
         out["skipped_writes_note"] = (f"{job['skipped_writes']} state-changing request(s) (not GET/HEAD/OPTIONS) were "
                                       "not replayed in this host-wide run; pass flow_ids or replay_writes=True to "
@@ -233,6 +238,8 @@ def run_authz(
         max_requests: cap on tested flows (distinct requests). When the selection is larger, the reply
             says so: truncated=true, selected, not_tested and truncated_note. With host, a very long History
             (over 20000 rows of that host) is not read to its end: truncated=true and rows_not_examined.
+            Requests stored under host whose URL names another host are left out and counted in
+            other_host_not_tested; name them in flow_ids to test them.
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
         enforced_snippets: also show the body snippet of "enforced" replays (default False: status, len,
             verdict and reason only; bypassed / unknown / error replays always carry their snippet).

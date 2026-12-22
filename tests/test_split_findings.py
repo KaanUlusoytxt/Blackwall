@@ -48,6 +48,21 @@ def test_host_mode_authz_never_replays_a_flow_whose_url_names_another_host(mcp, 
     assert wire.requests == []
 
 
+def test_host_mode_authz_counts_the_requests_it_leaves_out(mcp, wire, monkeypatch):
+    """Left out without a word, they made the run look complete."""
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
+    prefix = f"/w{uuid.uuid4().hex[:8]}/"
+    _add("127.0.0.1", prefix + "other", url_host="localtest.example", port=wire.port)
+    with pytest.raises(RuntimeError, match="all 1 matching request.* names another host"):
+        mcp.run_authz(host="127.0.0.1", path_prefix=prefix, max_wait=10)
+    _add("127.0.0.1", prefix + "mine", port=wire.port)
+    out = mcp.run_authz(host="127.0.0.1", path_prefix=prefix, max_wait=10)
+    assert out["total"] == 1 and out["other_host_not_tested"] == 1 and "flow_ids" in out["other_host_note"], out
+    assert "localtest.example" not in str(out)              # a count, not the name
+    out = mcp.run_authz(host="127.0.0.1", path_prefix=prefix + "mine", max_wait=10)
+    assert "other_host_not_tested" not in out and "other_host_note" not in out
+
+
 def test_host_mode_authz_keeps_the_flows_of_the_host():
     from blackwall.web.authz_routes import authz_selection
     prefix = f"/w{uuid.uuid4().hex[:8]}/"
@@ -132,6 +147,27 @@ def test_scan_payloads_respect_the_url_cap_and_early_ones_still_count(monkeypatc
     assert seen["kept"] == oast_routes.MAX_OAST_URLS
     assert seen["first"][2] is True
     assert [f["point"] for f in job["found"]] == ["p0"]
+
+
+def test_a_scan_never_pushes_out_a_payload_someone_else_made(monkeypatch):
+    """A person's or a proof's payload is attributed only through the list; a scan's own also through its job."""
+    urls: list = []
+    monkeypatch.setitem(oast_routes.OAST_STATE, "urls", urls)
+    monkeypatch.setitem(oast_routes.OAST_STATE, "backend", "interactsh")
+    client, cap = _Oast(), oast_routes.MAX_OAST_URLS
+    mine = oast_routes._oast_url_record(client, "my manual payload")
+    oast_routes._oast_add_url(mine)
+    for i in range(cap + 50):
+        oast_routes._oast_add_url(oast_routes._oast_url_record(client, f"scan {i}"), scan=True)
+    assert len(urls) == cap and urls[0] is mine and urls[-1]["note"] == f"scan {cap + 49}"
+    assert oast_routes._oast_attribute(mine["label"], protocol="http") == (mine["nonce"], "my manual payload", True)
+    for i in range(cap - 1):                                # newer manual ones replace the scan's first
+        oast_routes._oast_add_url(oast_routes._oast_url_record(client, f"manual {i}"))
+    assert len(urls) == cap and urls[0] is mine and not any(u.get("scan") for u in urls)
+    oast_routes._oast_add_url(oast_routes._oast_url_record(client, "scan"), scan=True)
+    assert len(urls) == cap and urls[0] is mine and urls[-1]["note"] == f"manual {cap - 2}"
+    oast_routes._oast_add_url(oast_routes._oast_url_record(client, "one more"))     # the limit still holds
+    assert len(urls) == cap and urls[0] is not mine and urls[-1]["note"] == "one more"
 
 
 # -- invalid base64 is a 400 ---------------------------------------------------------------------------

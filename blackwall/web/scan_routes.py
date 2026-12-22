@@ -237,7 +237,7 @@ async def _run_scan(job: dict, bases: list) -> None:
         if client_ is None or not OAST_STATE["polling"]:
             return None
         rec = _oast_url_record(client_, f"scan {job['id']}: {note} @ {cur['url']}")
-        _oast_add_url(rec)
+        _oast_add_url(rec, scan=True)
         job["oast"].append({"rec": rec, "note": note, "url": cur["url"], "flow_id": cur["flow_id"]})
         return rec["url"].split("://", 1)[-1].strip("/")
 

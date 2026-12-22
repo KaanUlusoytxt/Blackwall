@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from typing import Any
 
@@ -50,8 +51,9 @@ OAST_STATE: dict[str, Any] = {
 # Scan job id -> that job's payloads (its ``oast`` list), as long as the job is kept: a scan makes more payloads than
 # MAX_OAST_URLS, and a hit on an early one must still be attributed.
 SCAN_PAYLOADS: dict[str, list[dict]] = {}
+_URLS_LOCK = threading.Lock()  # a payload is added from the event loop and from request threads
 MAX_OAST_INTERACTIONS = 2000
-MAX_OAST_URLS = 200            # payload URLs kept (the last ones); status shows at most this many
+MAX_OAST_URLS = 200            # payload URLs kept (the last ones, a scan's go first); status shows at most this many
 MAX_OAST_STATUS_INTERACTIONS = 500
 
 
@@ -148,9 +150,16 @@ async def _oast_stop_current() -> None:
     OAST_STATE["task"] = None
 
 
-def _oast_add_url(rec: dict) -> None:
-    OAST_STATE["urls"].append(rec)
-    del OAST_STATE["urls"][:-MAX_OAST_URLS]
+def _oast_add_url(rec: dict, scan: bool = False) -> None:
+    """Keep a payload URL. Over the limit a scan's own payloads (``scan``) drop out first: SCAN_PAYLOADS still attributes
+    them, while a hit on a dropped manual or proof payload would be lost."""
+    if scan:
+        rec["scan"] = True
+    with _URLS_LOCK:
+        urls = OAST_STATE["urls"]
+        urls.append(rec)
+        while len(urls) > MAX_OAST_URLS:
+            del urls[next((i for i, u in enumerate(urls) if u.get("scan")), 0)]
 
 
 def _oast_hidden_for_caller() -> set:

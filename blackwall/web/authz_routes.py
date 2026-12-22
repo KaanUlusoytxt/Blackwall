@@ -113,19 +113,22 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
     (``agentpolicy._authz_flows``), so the methods the policy judges (``unsafe_methods`` approval) are exactly the
     ones the engine sends. ``bases``: replayed, ``writes``: skipped (``skip_writes``), ``selected``: everything
-    matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit."""
+    matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit, ``other_host``: how
+    many in-scope requests an agent's host-wide run leaves out because their URL names another host."""
     # select everything first: requests cut by max_requests are counted and reported, never silently dropped
     sb = ScanIn(flow_ids=list(flow_ids or []), host=host, path_prefix=path_prefix, max_requests=1_000_000)
     # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
     window: dict = {}
     selected = _scan_bases(conn, sb, window)
+    other_host = 0
     if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
         # The replay goes to the URL's host, which a proxied request's Host header names; the History column is the
         # connected host. The MCP allow-list judged only ``host``: a flow whose URL names another one is not tested.
         if host and not flow_ids:
-            selected = [(f, b) for f, b in selected
-                        if config.canon_host(httpx.URL(b.url).host or "") == config.canon_host(host)]
+            same = [(f, b) for f, b in selected
+                    if config.canon_host(httpx.URL(b.url).host or "") == config.canon_host(host)]
+            other_host, selected = len(selected) - len(same), same
     cap = max(1, min(int(max_requests), 1000))
     writes: list = []
     if skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
@@ -134,7 +137,7 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     else:
         selected_run = selected
     return {"selected": selected, "writes": writes, "run": selected_run, "bases": selected_run[:cap], "window": window,
-            "cap": cap}
+            "cap": cap, "other_host": other_host}
 
 
 @router.post("/api/authz")
@@ -188,12 +191,17 @@ async def api_authz(body: AuthzIn):
         conn.close()
     selected, writes, bases, window, cap = sel["selected"], sel["writes"], sel["bases"], sel["window"], sel["cap"]
     selected_run = sel["run"]
+    if not bases and not writes and sel["other_host"]:
+        raise HTTPException(400, f"nothing was tested: the URL of all {sel['other_host']} matching request(s) names another "
+                                 "host than the one given; name them in flow_ids to test them")
     if not bases and not writes:
         raise HTTPException(400, "Taranacak istek bulunamadı")
     skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
                      "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skipped_write": True,
                      "flow_id": f} for f, b in writes[:cap]]
     cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
+    if sel["other_host"]:
+        cut["other_host_not_tested"] = sel["other_host"]
     for _f, b in bases:
         _require_scope(httpx.URL(b.url).host)
         if low_host and (httpx.URL(b.url).host or "").lower() != low_host:
