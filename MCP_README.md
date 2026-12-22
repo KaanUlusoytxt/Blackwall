@@ -52,7 +52,7 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 ## Tools
 
 The full list (37 tools, one line each) is the MCP table in the [README](README.md#mcp-server-use-blackwall-from-claude--ai-agents);
-each tool's description, as the model sees it, is its docstring in `blackwall/mcp_server.py`. The Raw sender and
+each tool's description, as the model sees it, is its docstring in `blackwall/mcp_tools/`. The Raw sender and
 Race are not exposed as MCP tools.
 
 ## Connect Claude Code

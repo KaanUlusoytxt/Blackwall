@@ -8,12 +8,13 @@ import pytest
 
 from blackwall import agentpolicy, db
 from blackwall import mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 
 
 @pytest.fixture
 def mcp_agent(agent_api, monkeypatch):
     """The MCP tools talk to the real engine app with the agent token."""
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     from blackwall import config     # an agent reads only flows of hosts in its strict scope (agent_api restores it)
     config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["*.test"]))
     return agent_api

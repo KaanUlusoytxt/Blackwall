@@ -9,6 +9,7 @@ import pytest
 from blackwall import netguard
 from blackwall import mcp_server as m
 from blackwall.agentpolicy import MASK, mask_header_urls, mask_raw_head_urls
+from blackwall.mcp_tools import engine as mcp_engine
 from blackwall.web import app as webapp
 
 SECRET = "hunter2"
@@ -72,9 +73,9 @@ def test_send_request_masks_response_url_headers_and_hops_but_follows_the_real_u
         def post(self, url, json=None):
             sent.append(json["url"])
             return _R(hops[len(sent) - 1])
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     out = m.send_request("https://app.test/login", follow_redirects=True)
     assert sent[1] == f"https://app.test/welcome?password={SECRET}"       # the hop itself goes out as answered
     assert SECRET not in repr(out)
@@ -96,9 +97,9 @@ def test_send_request_without_passwords_has_no_masked_fields(monkeypatch):
 
         def post(self, url, json=None):
             return _R(resp)
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     out = m.send_request("https://app.test/x")
     assert out["headers"] == [["Location", "/a?q=1"]] and "masked_fields" not in out
 

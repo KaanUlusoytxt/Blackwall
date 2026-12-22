@@ -233,6 +233,7 @@ def test_subdomains_job_error_when_every_source_fails(api, monkeypatch):
 def test_mcp_tools(api, wire, probe_scope, monkeypatch):
     import contextlib
     from blackwall import mcp_server
+    from blackwall.mcp_tools import engine as mcp_engine
 
     @contextlib.contextmanager
     def _ctx():
@@ -242,8 +243,8 @@ def test_mcp_tools(api, wire, probe_scope, monkeypatch):
         return {"domain": domain, "hosts": ["b.example.com", "a.example.com"], "sources": {"crtsh": {"count": 2}}}
 
     monkeypatch.setattr(recon, "subdomains", fake)
-    monkeypatch.setattr(mcp_server, "_client", _ctx)
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", _ctx)
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
     res = mcp_server.find_subdomains("example.com")
     assert res["state"] == "done" and res["count"] == 2 and res["sources"]["crtsh"]["count"] == 2
@@ -298,11 +299,12 @@ def test_probe_redirect_hop_outside_the_allow_list_is_not_followed(api, wire):
 def test_mcp_probe_hosts_passes_the_allow_list_to_the_job(api, wire, monkeypatch):
     import contextlib
     from blackwall import config, mcp_server
+    from blackwall.mcp_tools import engine as mcp_engine
 
     before = _two_host_scope()
     try:
-        monkeypatch.setattr(mcp_server, "_client", lambda: contextlib.nullcontext(api))
-        monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+        monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(api))
+        monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
         monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
         wire.responses[b"GET / "] = _resp(b"", "302 Found", f"Location: http://localhost:{wire.port}/secret\r\n")
         wire.responses[b"GET /secret"] = _resp(b"<title>Secret</title>")

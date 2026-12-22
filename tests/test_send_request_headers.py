@@ -6,6 +6,7 @@ import pytest
 
 from blackwall import mcp_server as m
 from blackwall.agentpolicy import MASK
+from blackwall.mcp_tools import engine as mcp_engine
 
 SECRET = "hunter2"
 HEADERS = [["Date", "Sat, 20 Dec 2026 10:00:00 GMT"], ["Server", "x"], ["Content-Type", "text/html"],
@@ -39,9 +40,9 @@ def send(monkeypatch):
 
         def post(self, url, json=None):
             return _R(resp)
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     return lambda **kw: m.send_request("https://app.test/login", **kw)
 
 
@@ -95,9 +96,9 @@ def test_redirects_are_followed_on_the_real_location_whatever_is_shown(monkeypat
         def post(self, url, json=None):
             sent.append(json["url"])
             return _R(hops[len(sent) - 1])
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     out = m.send_request("https://app.test/a", follow_redirects=True, response_headers="none")
     assert sent == ["https://app.test/a", f"https://app.test/next?password={SECRET}"]
     assert out["redirects"] == [f"https://app.test/next?password={MASK}"] and out["masked_fields"] == ["password"]

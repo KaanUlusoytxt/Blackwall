@@ -14,6 +14,7 @@ import pytest
 
 from blackwall import config, db
 from blackwall import mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 
 AGENT_PORT = 18082
 
@@ -149,7 +150,7 @@ def test_agent_ws_reads_only_in_scope_connections(agent_api, data):
 
 def test_mcp_get_flow_of_an_out_of_scope_flow_is_404(agent_api, data, monkeypatch):
     _scope(["in.test"])
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     with pytest.raises(Exception) as exc:
         m.get_flow(data["out"])
     assert "404" in str(exc.value)
@@ -184,7 +185,7 @@ def test_engine_masks_ws_c2s_for_the_agent_only(agent_api, data):
 
 def test_mcp_output_shape_unchanged_with_engine_masking(agent_api, data, monkeypatch):
     _scope(["in.test"])
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     out = m.get_flow(data["pw"])
     assert set(out) == {"id", "url", "status", "request", "response", "masked_fields"}
     assert out["masked_fields"] == ["password"]

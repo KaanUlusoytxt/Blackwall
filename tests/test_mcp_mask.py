@@ -11,6 +11,7 @@ import pytest
 from blackwall import db
 from blackwall import mcp_server as m
 from blackwall.mcp_server import MASK, _mask_passwords
+from blackwall.mcp_tools import engine as mcp_engine
 
 
 def test_nested_json_any_depth():
@@ -75,7 +76,7 @@ def test_no_password_field_is_byte_identical(body):
 # -- the tools ---------------------------------------------------------------------------------
 @pytest.fixture
 def mcp_agent(agent_api, monkeypatch):
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     from blackwall import config     # an agent reads only flows of hosts in its strict scope (agent_api restores it)
     config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["app.test"]))
     return agent_api
@@ -179,7 +180,7 @@ def _no_secret(obj) -> bool:
 @pytest.mark.parametrize("engine_masks", [True, False])
 def test_get_flow_and_history_mask_the_url_query(mcp_agent, query_flows, monkeypatch, engine_masks):
     if not engine_masks:     # the MCP pass holds on its own, also against an engine that did not mask
-        monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
+        monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
     out = m.get_flow(query_flows["get"])
     assert _no_secret(out) and out["url"] == f"https://app.test/auth?user=bob&password={MASK}"
     assert out["request"].startswith(f"GET /auth?user=bob&password={MASK} HTTP/1.1")
@@ -265,7 +266,7 @@ def test_mask_header_urls():
 @pytest.mark.parametrize("engine_masks", [True, False])
 def test_get_flow_masks_referer_and_location(mcp_agent, header_flows, monkeypatch, engine_masks):
     if not engine_masks:     # the MCP pass holds on its own, also against an engine that did not mask
-        monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
+        monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(mcp_agent.human))
     ref = m.get_flow(header_flows["referer"])
     assert _no_secret(ref) and f"Referer: https://app.test/auth?user=bob&password={MASK}" in ref["request"]
     assert ref["masked_fields"] == ["password"]

@@ -482,13 +482,14 @@ def test_real_eval_and_text_inside_frames(tmp_path, monkeypatch):
 
 def test_api_and_mcp_pass_frame_through(api, fake, monkeypatch):
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import browser as mcp_browser
     api.post("/api/agent-browser/open", json={"name": "A"})
     r = api.post("/api/agent-browser/eval", json={"name": "A", "expression": "1", "frame": "notes.test"})
     assert r.status_code == 409 and "No frame of this tab match 'notes.test'" in r.json()["detail"]
     r = api.post("/api/agent-browser/text", json={"name": "A", "frame": "notes.test"})
     assert r.status_code == 409 and "No frame" in r.json()["detail"]
     sent = []
-    monkeypatch.setattr(m, "_ab", lambda path, body=None, **k: sent.append((path, body)) or {"value": 1, "text": ""})
+    monkeypatch.setattr(mcp_browser, "_ab", lambda path, body=None, **k: sent.append((path, body)) or {"value": 1, "text": ""})
     m.browser_eval("1", frame="notes.test")
     m.browser_text(frame="notes.test")
     m.browser_eval("1")
@@ -497,8 +498,9 @@ def test_api_and_mcp_pass_frame_through(api, fake, monkeypatch):
 
 def test_mcp_browser_eval_passes_timeout_s(monkeypatch):
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import browser as mcp_browser
     sent = []
-    monkeypatch.setattr(m, "_ab", lambda path, body=None, **k: sent.append(body) or {"value": 1})
+    monkeypatch.setattr(mcp_browser, "_ab", lambda path, body=None, **k: sent.append(body) or {"value": 1})
     m.browser_eval("1")
     m.browser_eval("1", timeout_s=100)
     assert "timeout_s" not in sent[0] and sent[1]["timeout_s"] == 100      # default body unchanged

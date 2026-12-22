@@ -266,14 +266,15 @@ def test_stale_session_is_inconclusive_and_session_from_flow_id_fixes_it(agent_a
     (row,) = [f for f in listing["findings"] if f["id"] == fid]
     assert note in row["retests"][-1]["reason"]
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import engine as mcp_engine
     import contextlib
     import pathlib
-    old_client = m._client
-    m._client = lambda: contextlib.nullcontext(agent_api)
+    old_client = mcp_engine._client
+    mcp_engine._client = lambda: contextlib.nullcontext(agent_api)
     try:
         (mrow,) = [f for f in m.list_findings()["findings"] if f["id"] == fid]
     finally:
-        m._client = old_client
+        mcp_engine._client = old_client
     assert mrow["last_retest"]["verdict"] == "fixed" and note in mrow["last_retest"]["reason"]
     js = (pathlib.Path(proof.__file__).parent.parent / "web" / "static" / "app.js").read_text("utf-8")
     assert "const last = (f.retests || []).slice(-1)[0];" in js and "v.title = last.reason" in js
@@ -692,6 +693,7 @@ def test_history_keeps_the_newest_entries():
 # -- MCP ------------------------------------------------------------------------------------------------------------
 def test_mcp_retest_finding_and_last_retest_in_list_findings(monkeypatch):
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import engine as mcp_engine
     calls = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -708,8 +710,8 @@ def test_mcp_retest_finding_and_last_retest_in_list_findings(monkeypatch):
             return httpx.Response(200, json=[])
         return httpx.Response(200, json={"id": 1, "status": "proven", "verdict": "fixed", "reason": "gone"})
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     out = m.retest_finding(1, session_from_flow_id=12)
     assert out["verdict"] == "fixed" and calls[-1] == ("POST", "/api/agent/findings/1/retest", {"session_from_flow_id": 12})
     m.retest_finding(3)

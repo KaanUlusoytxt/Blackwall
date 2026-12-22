@@ -11,6 +11,7 @@ import time
 import pytest
 
 from blackwall import agentbrowser, browser, cdp, mcp_server
+from blackwall.mcp_tools import engine as mcp_engine
 from test_field_gaps import _ClientOf
 
 # -- 3) browser_close on a window that is already gone -------------------------------------------------
@@ -76,8 +77,8 @@ def test_cdp_close_and_call_after_the_browser_died(fake_chromium, tmp_path):
 
 
 def test_browser_close_after_the_user_closed_the_window(api, fake_chromium, monkeypatch):
-    monkeypatch.setattr(mcp_server, "_client", lambda: _ClientOf(api))
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: _ClientOf(api))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     assert api.post("/api/agent-browser/open", json={"name": "B"}).status_code == 200
     _kill(agentbrowser.manager._sessions["B"].b)
     out = mcp_server.browser_close(name="B")                                   # was: Blackwall API 500

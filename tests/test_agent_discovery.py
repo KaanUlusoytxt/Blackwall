@@ -603,6 +603,7 @@ def test_sitemap_nodes_are_per_origin():
 
 def test_mcp_sitemap_rows_carry_scheme_and_port(monkeypatch):
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import engine
 
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"hosts": [], "host": "app.test", "nodes": [
@@ -611,8 +612,8 @@ def test_mcp_sitemap_rows_carry_scheme_and_port(monkeypatch):
             {"path": "/a", "scheme": "https", "port": 443, "requested": False, "methods": [], "statuses": [],
              "params": [], "count": 0, "last_id": None, "kind": "link"}]})
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(engine, "_check_blackwall_running", lambda: None)
     rows = m.get_sitemap("app.test")["nodes"]
     assert [(r["scheme"], r["port"], r["requested"]) for r in rows] == [("http", 8080, True), ("https", 443, False)]
 
@@ -637,6 +638,7 @@ def test_audit_names_the_new_tools(lab):
 def mcp_engine(monkeypatch):
     """Fake engine behind the MCP server's ``_client()``: records calls, the job stays 'running'."""
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import engine
     calls: list = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -655,7 +657,7 @@ def mcp_engine(monkeypatch):
                  "count": 1, "last_id": i} for i in range(5)]})
         return httpx.Response(200, json={"flows": []})
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "app.test")
     return m, calls
 

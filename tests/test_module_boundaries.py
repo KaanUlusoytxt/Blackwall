@@ -3,7 +3,7 @@
 * Every endpoint an agent can call with a body has its request model in ``web.app.AGENT_MODELS``. A missing entry
   is silent otherwise: ``agentpolicy._read_model`` then takes the unvalidated body.
 * The MCP tools are registered under fixed names, in a fixed order.
-* Tests do not patch a facade. After a split, ``blackwall.proof``, ``blackwall.web.app`` and
+* Tests do not patch a facade. ``blackwall.proof``, ``blackwall.web.app`` and
   ``blackwall.mcp_server`` only re-export names that live in other modules; replacing such a name on the facade
   changes nothing in the code under test, and the test stays green while it tests nothing. Patch the module that
   uses the name instead.
@@ -138,15 +138,32 @@ def test_mcp_tools_and_their_order():
     assert [t.name for t in asyncio.run(mcp_server.mcp.list_tools())] == MCP_TOOLS
 
 
+TOOL_MODULES = sorted(p.stem for p in (Path(mcp_server.__file__).parent / "mcp_tools").glob("*.py"))
+
+
+@pytest.mark.parametrize("name", TOOL_MODULES)
+def test_tool_modules_see_the_replaced_names_and_not_the_server(name):
+    """The names tests replace are reached through their module, never copied by a from-import: a copy would keep the
+    real engine client. And no part imports the facade, which ``python -m`` would then load a second time."""
+    tree = ast.parse((Path(mcp_server.__file__).parent / "mcp_tools" / f"{name}.py").read_text(encoding="utf-8"))
+    imported = [f"{n.module}.{a.name}" if isinstance(n, ast.ImportFrom) else a.name
+                for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names]
+    assert not [i for i in imported if f"{i}.".startswith("blackwall.mcp_server.")]
+    assert not [i for i in imported if i.rpartition(".")[2] in {*FACADES["blackwall.mcp_server"].gone, "*"}]
+
+
+def test_the_mcp_server_shares_the_tool_registry_and_the_run_id():
+    from blackwall.mcp_tools import app, engine
+    assert mcp_server.mcp is app.mcp and mcp_server.RUN_ID is engine.RUN_ID
+
+
 # -- patches aimed at a facade ---------------------------------------------------------
 class Rule(NamedTuple):
     """What tests may do to a facade.
 
-    ``split``: the module has been split, so the rule is enforced. Set it in the commit that splits the module.
     ``rebind``: names that may be replaced on the facade: it defines and uses them itself.
     ``mutate``: containers that may be changed in place (the facade exports the very object the parts use).
     ``gone``: names the facade must not export, so that an old patch or read fails with AttributeError."""
-    split: bool
     rebind: frozenset[str] = frozenset()
     mutate: frozenset[str] = frozenset()
     gone: frozenset[str] = frozenset()
@@ -154,17 +171,14 @@ class Rule(NamedTuple):
 
 FACADES = {
     "blackwall.proof": Rule(
-        split=True,                                                                 # it defines nothing itself: no rebind
-        mutate=frozenset({"_RUN"}),
+        mutate=frozenset({"_RUN"}),                                                 # it defines nothing itself: no rebind
         gone=frozenset({"_rng", "_engine_send", "_engine_slots"})),
     "blackwall.web.app": Rule(
-        split=True,
         rebind=frozenset({"_plain_batch", "_passive_batch"}),                       # the passive loop stays in app.py
         mutate=frozenset({"INTRUDER_JOBS", "TARGET_JOBS", "TOOL_JOBS", "OAST_STATE"}),
         gone=frozenset({"_proxy_listening", "_SCAN_CHUNK_ROWS", "_SCAN_MAX_ROWS", "_intruder_flush",
                         "_run_subdomains"})),
-    "blackwall.mcp_server": Rule(
-        split=False,
+    "blackwall.mcp_server": Rule(                                                   # no test replaces what it defines
         gone=frozenset({"_client", "_raise_for", "_check_blackwall_running", "_require_allowed", "_ab", "_ab_guard"})),
 }
 
@@ -442,18 +456,18 @@ def _refused(site: Site, rule: Rule) -> bool:
     return site.lenient or site.name not in (rule.rebind if site.kind == "rebind" else rule.mutate)
 
 
-def test_no_test_patches_a_split_facade():
+def test_no_test_patches_a_facade():
     bad = []
     for path in sorted(TESTS.rglob("*.py")):
         for s in facade_patches(path.read_text(encoding="utf-8")):
-            if FACADES[s.facade].split and _refused(s, FACADES[s.facade]):
+            if _refused(s, FACADES[s.facade]):
                 bad.append(f"{path.relative_to(TESTS)}:{s.line}: {s.kind} {s.facade}.{s.name}"
                            + (" (raising=False hides a missing name)" if s.lenient else ""))
     assert not bad, "patch the module that uses the name, not the facade:\n" + "\n".join(bad)
 
 
-def test_split_facades_do_not_export_the_patched_names():
-    left = [f"{facade}.{name}" for facade, rule in FACADES.items() if rule.split
+def test_facades_do_not_export_the_patched_names():
+    left = [f"{facade}.{name}" for facade, rule in FACADES.items()
             for name in sorted(rule.gone) if hasattr(importlib.import_module(facade), name)]
     assert not left, "a patch of these on the facade would be accepted and do nothing: " + ", ".join(left)
 

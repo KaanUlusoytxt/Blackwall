@@ -155,10 +155,11 @@ def test_agent_in_scope_hand_over_is_audited_without_values(agent_api, fake):
 
 def test_mcp_browser_open_passes_the_flow_id(monkeypatch):
     from blackwall import mcp_server as m
+    from blackwall.mcp_tools import browser as mcp_browser, engine as mcp_engine
     sent = []
-    monkeypatch.setattr(m, "_ab_guard", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda host: None)
-    monkeypatch.setattr(m, "_ab", lambda path, body=None, **k: sent.append((path, body)) or {"url": "x"})
+    monkeypatch.setattr(mcp_browser, "_ab_guard", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda host: None)
+    monkeypatch.setattr(mcp_browser, "_ab", lambda path, body=None, **k: sent.append((path, body)) or {"url": "x"})
     m.browser_open("A", "http://target.test/", session_from_flow_id=7)
     m.browser_open("A", "http://target.test/")
     assert sent[0] == ("/open", {"name": "A", "url": "http://target.test/", "session_from_flow_id": 7})

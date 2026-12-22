@@ -8,6 +8,7 @@ import json
 import pytest
 
 from blackwall import db, mcp_server, payloads
+from blackwall.mcp_tools import engine as mcp_engine
 from blackwall.web import intruder_routes
 from test_field_gaps import _ClientOf
 from test_tool_options import _intruder, _wait
@@ -86,8 +87,8 @@ def test_no_flow_id_when_history_write_fails(api, wire, monkeypatch):
 
 @pytest.fixture
 def engine(api, monkeypatch):
-    monkeypatch.setattr(mcp_server, "_client", lambda: _ClientOf(api))
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: _ClientOf(api))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     return api
 
 
@@ -127,10 +128,10 @@ def _mcp_rows(data):
 
     mp = pytest.MonkeyPatch()
     try:
-        mp.setattr(mcp_server, "_client", lambda: C())
-        mp.setattr(mcp_server, "_check_blackwall_running", lambda: None)
-        mp.setattr(mcp_server, "_raise_for", lambda r: None)
-        mp.setattr(mcp_server, "_require_allowed", lambda h: None)
+        mp.setattr(mcp_engine, "_client", lambda: C())
+        mp.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+        mp.setattr(mcp_engine, "_raise_for", lambda r: None)
+        mp.setattr(mcp_engine, "_require_allowed", lambda h: None)
         fn = getattr(mcp_server.run_intruder, "fn", mcp_server.run_intruder)
         out = fn(request_text="GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n", payload_sets=[["a", "b"]],
                  target="http://127.0.0.1:1")

@@ -231,8 +231,9 @@ def test_old_style_low_headers_still_work(api, scan_scope, app_server):
 @pytest.fixture
 def mcp(api, monkeypatch, app_server):
     from blackwall import mcp_server
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(mcp_server, "_client", lambda: contextlib.nullcontext(api))   # the real API, in-process
+    from blackwall.mcp_tools import engine as mcp_engine
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(api))   # the real API, in-process
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
     return mcp_server
 
@@ -269,6 +270,7 @@ def test_mcp_run_authz_respects_allow_list(mcp, monkeypatch, app_server):
 
 def test_mcp_run_authz_payload_mapping(monkeypatch):
     from blackwall import mcp_server
+    from blackwall.mcp_tools import engine as mcp_engine
     sent = {}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -279,8 +281,8 @@ def test_mcp_run_authz_payload_mapping(monkeypatch):
             return httpx.Response(200, json={"job_id": "j1"})
         return httpx.Response(200, json={"id": "j1", "kind": "authz", "state": "done", "done": 0, "total": 0, "rows": [], "found": []})
 
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(mcp_server, "_client", lambda: httpx.Client(base_url="http://bw.test", transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://bw.test", transport=httpx.MockTransport(handler)))
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "*.example.com")
     mcp_server.run_authz(host="a.example.com", path_prefix="/api", low_from_flow_id=7, unauth=False,
                          replace=[{"from": "1", "to": "2"}], swap_with_privileged=True, enforce_regex="denied", max_requests=9,

@@ -261,20 +261,21 @@ def test_quiet_polling_not_audited(agent_api, scope):
 # -- MCP side ---------------------------------------------------------------------------------
 def test_mcp_client_uses_agent_token_and_run_id(monkeypatch):
     import blackwall.mcp_server as m
+    from blackwall.mcp_tools import engine as mcp_engine
     monkeypatch.setenv("BLACKWALL_AGENT_TOKEN", "agent-tok")
-    c = m._client()
+    c = mcp_engine._client()
     assert c.headers["x-blackwall-token"] == "agent-tok"
     assert c.headers["x-blackwall-agent-run"] == m.RUN_ID and m.RUN_ID
 
 
 def test_mcp_reports_pending_approval():
     import httpx
-    import blackwall.mcp_server as m
+    from blackwall.mcp_tools import engine as mcp_engine
     resp = httpx.Response(428, json={"detail": "pending approval ab12: x", "approval_id": "ab12", "status": "pending"})
     with pytest.raises(RuntimeError, match=r"pending approval ab12.*approval_id=ab12"):
-        m._raise_for(resp)
+        mcp_engine._raise_for(resp)
     with pytest.raises(RuntimeError, match="429"):
-        m._raise_for(httpx.Response(429, json={"detail": "budget"}))
+        mcp_engine._raise_for(httpx.Response(429, json={"detail": "budget"}))
 
 
 def test_mcp_has_no_approval_tool():

@@ -8,6 +8,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from blackwall import mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 
 
 @pytest.fixture
@@ -22,7 +23,7 @@ def engine(monkeypatch):
              "source": "proxy", "resp_size": 1, "duration_ms": 1.0, "error": None, "scheme": "https",
              "port": 443} for i in (1, 2, 3)]})
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
     return calls
 
 
@@ -70,7 +71,7 @@ def test_get_authz_job_refuses_a_job_id_that_is_not_one(monkeypatch, bad):
     other job tools check it with _job_id_ok. Nothing is requested for such an id."""
     def no_client(*a, **k):
         raise AssertionError("no engine request for a bad job_id")
-    monkeypatch.setattr(m, "_client", no_client)
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", no_client)
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     with pytest.raises(ValueError, match="job_id"):
         m.get_authz_job(bad)

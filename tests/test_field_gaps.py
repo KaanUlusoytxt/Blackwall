@@ -14,11 +14,12 @@ import httpx
 import pytest
 
 from blackwall import config, db, mcp_server, netcfg
+from blackwall.mcp_tools import engine as mcp_engine
 from test_agentbrowser_containment import AGENT_PORT, _cfg, _run_request, agent_port_env  # noqa: F401
 
 
 class _ClientOf:
-    """What ``mcp_server._client()`` returns: the FastAPI test client without closing it on exit."""
+    """What ``mcp_tools.engine._client()`` returns: the FastAPI test client without closing it on exit."""
 
     def __init__(self, api):
         self.api = api
@@ -33,8 +34,8 @@ class _ClientOf:
 @pytest.fixture
 def engine(api, monkeypatch):
     """MCP tools talk to the in-process engine; scope config is restored afterwards."""
-    monkeypatch.setattr(mcp_server, "_client", lambda: _ClientOf(api))
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: _ClientOf(api))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     before = dict(config.load())
     yield api
     config.save(before)
@@ -54,8 +55,8 @@ def test_scope_mode_follows_the_engine_scope(engine, monkeypatch):
     assert not mcp_server._host_allowed("evil.com")
     assert not mcp_server._host_allowed("developers.krisp.ai")            # exclusion wins
     with pytest.raises(ValueError, match=r"excluded by '\*dev\*\.krisp\.ai'"):
-        mcp_server._require_allowed("developers.krisp.ai")
-    mcp_server._require_allowed("app.krisp.ai")
+        mcp_engine._require_allowed("developers.krisp.ai")
+    mcp_engine._require_allowed("app.krisp.ai")
     # the scope is read at call time: a change in the engine applies to the next call
     _scope(allowed_hosts=["*.other.test"], excluded_hosts=[])
     assert not mcp_server._host_allowed("app.krisp.ai") and mcp_server._host_allowed("x.other.test")
@@ -68,7 +69,7 @@ def test_scope_mode_refuses_when_scope_is_off_or_empty(engine, monkeypatch, cfg)
     _scope(excluded_hosts=[], **cfg)
     assert not mcp_server._host_allowed("a.test")
     with pytest.raises(ValueError, match="off or empty"):
-        mcp_server._require_allowed("a.test")
+        mcp_engine._require_allowed("a.test")
 
 
 def test_scope_mode_fails_closed_when_the_engine_is_unreachable(monkeypatch):
@@ -78,11 +79,11 @@ def test_scope_mode_fails_closed_when_the_engine_is_unreachable(monkeypatch):
 
         def __exit__(self, *a):
             return False
-    monkeypatch.setattr(mcp_server, "_client", lambda: Down())
+    monkeypatch.setattr(mcp_engine, "_client", lambda: Down())
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "@scope")
     assert not mcp_server._host_allowed("a.test")
     with pytest.raises(ValueError, match="could not be read"):
-        mcp_server._require_allowed("a.test")
+        mcp_engine._require_allowed("a.test")
 
 
 def test_scope_mode_only_for_the_exact_value(monkeypatch):
@@ -94,7 +95,7 @@ def test_scope_mode_only_for_the_exact_value(monkeypatch):
     assert mcp_server._host_allowed("a.test") and not mcp_server._host_allowed("b.test")
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "")
     with pytest.raises(ValueError, match="not set"):
-        mcp_server._require_allowed("a.test")
+        mcp_engine._require_allowed("a.test")
 
 
 def test_scope_mode_gates_send_request_on_the_wire(engine, wire, monkeypatch):

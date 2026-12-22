@@ -463,9 +463,8 @@ def test_M5_set_cookie_value_stops_at_the_line_end():
 def _mcp_tool_names() -> set[str]:
     import ast
     from blackwall import paths
-    tree = ast.parse((paths.PACKAGE_DIR / "mcp_server.py").read_text())
     out = set()
-    for n in ast.walk(tree):
+    for n in (n for f in (paths.PACKAGE_DIR / "mcp_tools").glob("*.py") for n in ast.walk(ast.parse(f.read_text()))):
         if isinstance(n, ast.FunctionDef) and any(
                 isinstance(d, ast.Call) and getattr(d.func, "attr", "") == "tool" for d in n.decorator_list):
             out.add(n.name)

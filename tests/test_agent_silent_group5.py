@@ -18,6 +18,7 @@ import pytest
 
 from blackwall import config, db, ratelimit, recon
 from blackwall import mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 
 PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
 
@@ -26,7 +27,7 @@ PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\
 @pytest.fixture
 def mcp_agent(agent_api, monkeypatch):
     """The MCP tools talk to the real engine app with the agent token."""
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["app.test"]))
     return agent_api
 
@@ -187,9 +188,9 @@ def _send_with(monkeypatch, resp):
 
         def get(self, url, **kw):
             return _R(resp)
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     return m.send_request("https://app.test/x")
 
 
@@ -200,8 +201,8 @@ def probe_engine(api, monkeypatch):
     config.save(dict(before, scope_enabled=True, allowed_hosts=["127.0.0.1", "*.invalid"], excluded_hosts=[],
                      global_headers=[]))
     ratelimit.reset()
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(api))
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(api))
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1 *.invalid")
     yield api
     config.save(before)
@@ -301,10 +302,10 @@ def _intruder(monkeypatch, request_text, results, target=None):
 
         def get(self, url):
             return _R({"state": "done", "total": len(results), "done": len(results), "results": results})
-    monkeypatch.setattr(m, "_client", lambda: C())
-    monkeypatch.setattr(m, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(m, "_raise_for", lambda r: None)
-    monkeypatch.setattr(m, "_require_allowed", lambda h: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: C())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_raise_for", lambda r: None)
+    monkeypatch.setattr(mcp_engine, "_require_allowed", lambda h: None)
     out = m.run_intruder(request_text=request_text, payload_sets=[["a", "b"]], target=target)
     return out, sent["start"]
 

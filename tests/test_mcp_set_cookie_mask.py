@@ -10,6 +10,7 @@ import json
 import pytest
 
 from blackwall import db, mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 from test_authz import app_server, mcp  # noqa: F401
 from test_field_gaps import _scope, engine  # noqa: F401
 from test_tool_options import _cookie_of, _jar
@@ -141,7 +142,7 @@ def test_session_from_flow_id_sends_the_real_session(target):
 # -- get_flow on the engine, as the agent --------------------------------------------------------------------------
 @pytest.fixture
 def agent_flow(agent_api, monkeypatch):
-    monkeypatch.setattr(m, "_client", lambda: contextlib.nullcontext(agent_api))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(agent_api))
     from blackwall import config
     config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["app.test"]))
     conn = db.connect()

@@ -9,6 +9,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from blackwall import mcp_server as m
+from blackwall.mcp_tools import engine as mcp_engine
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def engine(monkeypatch):
         return httpx.Response(200, json={"id": 1, "status": "proven",
                                          "proof_result": {"passed": True, "reason": "ok", "replay_flow_ids": [5, 6]}})
     transport = httpx.MockTransport(handler)
-    monkeypatch.setattr(m, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
+    monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=transport))
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "app.test")
     return type("E", (), {"calls": calls, "state": state})
 

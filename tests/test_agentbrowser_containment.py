@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from blackwall import agentbrowser, browser, cdp, config, mcp_server
+from blackwall.mcp_tools import engine as mcp_engine
 from test_agentbrowser import FakeBrowser, fake  # noqa: F401  (fixture re-use)
 
 
@@ -86,9 +87,9 @@ class _FakeClient:
 @pytest.fixture
 def mcp(monkeypatch):
     _FakeClient.calls = []
-    monkeypatch.setattr(mcp_server, "_client", lambda: _FakeClient())
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(mcp_server, "_raise_for", lambda r: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: _FakeClient())
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_raise_for", lambda r: None)
     return _FakeClient
 
 

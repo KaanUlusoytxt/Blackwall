@@ -101,8 +101,9 @@ def test_agent_paging_counts_masked_matches(agent_api, flows):
 
 def test_mcp_get_flow_request_line_masked(agent_api, flows, monkeypatch):
     from blackwall import mcp_server
-    monkeypatch.setattr(mcp_server, "_check_blackwall_running", lambda: None)
-    monkeypatch.setattr(mcp_server, "_client", lambda: _Ctx(agent_api))
+    from blackwall.mcp_tools import engine as mcp_engine
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_client", lambda: _Ctx(agent_api))
     out = mcp_server.get_flow(flows["url"])
     assert "hunter2" not in out["request"] and "hunter2" not in out["url"]
 
