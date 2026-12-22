@@ -14,12 +14,14 @@ interesting HTML comments, JWTs, missing Content-Type.
 """
 from __future__ import annotations
 
+import codecs
 import json
 import logging
 import re
 import time
+from itertools import islice
 from typing import Callable, Optional
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -175,10 +177,12 @@ STACK = re.compile(
     # frames without line numbers: "(Unknown Source)", "(Native Method)"
     r"at [a-zA-Z0-9_$./]+\((?:[A-Za-z0-9_$]+\.java:\d+|Unknown Source|Native Method)\)|"
     r"Exception in thread \"|<b>(Fatal error|Warning|Parse error)</b>:|Stack trace:|"
-    r"System\.[A-Za-z.]+Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
+    # one start per run of names and a bounded length: linear on "System.System.System..."
+    r"(?<![A-Za-z.])System\.[A-Za-z.]{1,200}Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
 SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
                      r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
                      r"sk_live_[0-9a-zA-Z]{24,})")
+MAX_SECRETS = 10          # different secrets reported per response
 PRIVATE_IP = re.compile(r"\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|"
                         r"172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b")
 # The body patterns below must stay linear on hostile bodies: ``re`` holds the GIL, so a
@@ -339,7 +343,7 @@ def check_flow(f: dict) -> list[dict]:
 
     # security headers (once per host, on HTML 2xx pages)
     if html and 200 <= status < 300:
-        csp = _h1(rh, "content-security-policy")
+        csp = ", ".join(_h(rh, "content-security-policy")).lower()     # the browser enforces every policy sent
         if not csp:
             add("csp-missing", "", "", url, where="/")
         if not _h1(rh, "x-frame-options") and "frame-ancestors" not in csp:
@@ -364,10 +368,9 @@ def check_flow(f: dict) -> list[dict]:
             add("cookie-samesite", name, sc[:200], f"cookie: {name}", where="/")
 
     # parameters: reflection, open redirect, sensitive data in URL
-    params = _params(url, qh, f.get("req_body"))
+    params = _params(url, qh, f.get("req_body"))      # decoded once, as the server does: never decode again
     location = _h1(rh, "location")
     for k, v in params:
-        v = unquote_plus(v) if "%" in v or "+" in v else v
         if location and re.match(r"(?i)^(https?:)?//", v) and location.startswith(v[:60]):
             add("open-redirect", f"{path}|{k}", f"{k}={v} → Location: {location}", f"parameter: {k}")
         if len(v) >= 4 and body and v in body and not v.isdigit() and v.lower() not in ("true", "false", "null"):
@@ -390,16 +393,18 @@ def check_flow(f: dict) -> list[dict]:
             reqtext += "\n" + f["req_body"][:20000].decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-    m = JWT.search(reqtext)
-    if m:
+    jwts = list(dict.fromkeys(m.group(0) for m in islice(JWT.finditer(reqtext), 20)))
+    for token in jwts:
         import base64
         try:
-            head = json.loads(base64.urlsafe_b64decode(m.group(0).split(".")[0] + "=="))
+            head = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
             if str(head.get("alg", "")).lower() == "none":
-                add("jwt-none", "", m.group(0)[:80], "alg: none", where="/")
+                add("jwt-none", "", token[:80], "alg: none", where="/")
+                break
         except Exception:  # noqa: BLE001
             pass
-        add("jwt", "", m.group(0)[:80], url, where="/")
+    if jwts:
+        add("jwt", "", jwts[0][:80], url, where="/")
 
     # CORS
     acao = _h1(rh, "access-control-allow-origin")
@@ -407,8 +412,9 @@ def check_flow(f: dict) -> list[dict]:
     origin = _h1(qh, "origin")
     if acao:
         if acao == "null":
-            # without credentials a null-origin page can only read what any page could
-            add("cors-null", path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
+            # without credentials a null-origin page can only read what any page could. The two cases have
+            # their own key: record() keeps the first severity of a key, so one would hide the other
+            add("cors-null", f"{path}|credentials" if acac else path, f"Access-Control-Allow-Origin: null{' / credentials: true' if acac else ''}",
                 "" if acac else "no Access-Control-Allow-Credentials: true, so no session data is exposed",
                 severity=None if acac else "info")
         elif origin and acao == origin and acac and urlsplit(origin).hostname != host:
@@ -437,15 +443,19 @@ def check_flow(f: dict) -> list[dict]:
         m = BODY_VERSION.search(sample) if any(h in low for h in BODY_VERSION_HINTS) else None
         if m:
             add("version-disclosure", f"body|{m.group(0)}", m.group(0), url, where=path)
-        m = SECRETS.search(sample)
-        if m:
-            add("secret-in-response", f"{path}|{m.group(0)[:20]}", m.group(0)[:60] + "…")
+        secrets: dict[str, str] = {}             # key part -> value: one issue each, at most MAX_SECRETS
+        for m in SECRETS.finditer(sample):
+            secrets.setdefault(m.group(0)[:20], m.group(0))
+            if len(secrets) >= MAX_SECRETS:
+                break
+        for prefix, value in secrets.items():
+            add("secret-in-response", f"{path}|{prefix}", value[:60] + "…")
         ips = PRIVATE_IP.finditer(sample) if any(h in sample for h in PRIVATE_IP_HINTS) else ()
         for ip in sorted({x.group(0) for x in ips})[:5]:
             add("private-ip", ip, ip, url, where="/")
         emails = sorted({x.group("addr") for x in EMAIL.finditer(sample)})[:10] if "@" in sample else []
-        if emails:
-            add("email-disclosure", ",".join(emails), ", ".join(emails), url)
+        for email in emails:
+            add("email-disclosure", email, email, url)
         if any(h in low for h in DIR_HINTS) and \
                 re.search(r"(?i)<title>\s*Index of /|<h1>\s*Index of /|Directory listing for /", sample):
             add("directory-listing", path, "Index of …")
@@ -530,7 +540,8 @@ def flow_for_check(row) -> dict:
     text = ""
     if body:
         try:
-            text = body[:1_000_000].decode("utf-8")
+            # a character split by the cut is left out; it does not make the page "not UTF-8"
+            text = codecs.getincrementaldecoder("utf-8")().decode(body[:1_000_000], final=len(body) <= 1_000_000)
         except UnicodeDecodeError:
             text = body[:1_000_000].decode("latin-1")
     return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
