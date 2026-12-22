@@ -1011,6 +1011,25 @@ class AgentSession:
             time.sleep(0.1)
             return {"key": key, **self.info()}
 
+    def _capture_hidden(self, params: dict, sid: str) -> dict:
+        """Capture a tab while the user has another one in front (it stays there). Chromium then does not answer
+        every second capture; setting the viewport anew makes it draw the tab. On a busy machine that drawing can
+        be over before the capture waits for it, so a capture without an answer is asked again, each time with
+        more patience, within the usual time limit."""
+        deadline = time.monotonic() + self.b.timeout
+        wait = 2.0
+        while True:
+            self.b.call("Emulation.clearDeviceMetricsOverride", {}, sid)
+            self._apply_viewport()
+            left = deadline - time.monotonic()
+            last = left <= wait * 1.5
+            try:
+                return self.b.call("Page.captureScreenshot", params, sid, timeout=max(left, 0.1) if last else wait)
+            except cdp.CDPError as exc:
+                if last or "timeout" not in str(exc):
+                    raise
+            wait *= 2
+
     def screenshot(self, width: Optional[int] = None, height: Optional[int] = None,
                    full_page: bool = False) -> dict:
         with self.lock, self._acting():
@@ -1029,13 +1048,9 @@ class AgentSession:
                     "height": min(cs.get("height", self.viewport[1]), MAX_FULL_HEIGHT), "scale": 1})
             state = self.b.call("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, sid)
             hidden = self._result(state) == "hidden"
-            if hidden:
-                # The user has another tab in front (it stays there). Chromium then does not answer every second
-                # capture; setting the viewport anew makes it draw the tab.
-                self.b.call("Emulation.clearDeviceMetricsOverride", {}, sid)
-                self._apply_viewport()
             try:
-                data = self.b.call("Page.captureScreenshot", params, sid)["data"]
+                data = (self._capture_hidden(params, sid) if hidden
+                        else self.b.call("Page.captureScreenshot", params, sid))["data"]
             except cdp.CDPError as exc:
                 if not hidden or "timeout" not in str(exc):
                     raise

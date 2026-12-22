@@ -470,9 +470,10 @@ def test_ipv6_literals_get_brackets():
 
 
 def test_intruder_reaches_an_ipv6_target(api, cfg):
+    from conftest import _free_port
     srv = socket.socket(socket.AF_INET6)
     try:
-        srv.bind(("::1", 0))
+        srv.bind(("::1", _free_port()))      # not 0: see serve() in test_hunt_raw.py
     except OSError:
         pytest.skip("no IPv6 loopback here")
     srv.listen(1)

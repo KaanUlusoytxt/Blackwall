@@ -15,7 +15,7 @@ from blackwall import config, db, mcp_server, recon, target
 from blackwall.mcp_tools import engine as mcp_engine
 from blackwall.mcp_tools import render
 from blackwall.web import oast_routes
-from conftest import WireServer
+from conftest import WireServer, _free_port
 from test_field_gaps import engine, sender  # noqa: F401
 from test_lab_gaps import _job
 from test_recon import _probe
@@ -57,7 +57,7 @@ class _Site:
         class S(ThreadingHTTPServer):
             address_family = family
             daemon_threads = True
-        self.srv = S((host, 0), H)
+        self.srv = S((host, _free_port() if family == socket.AF_INET6 else 0), H)
         self.port = self.srv.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()

@@ -228,6 +228,42 @@ def test_key_types_punctuation_and_non_ascii_characters(session):
 
 
 # -- another tab in front ------------------------------------------------------------------------
+def test_capture_of_a_hidden_tab_is_asked_again():
+    """A busy machine: Chromium did not answer the first capture. The tab is drawn anew before each try."""
+    class B:
+        timeout = 20.0
+        calls: list = []
+
+        def call(self, method, params=None, session=None, timeout=None):
+            self.calls.append((method, timeout))
+            if method == "Page.captureScreenshot" and self.answer is not True:
+                raise cdp.CDPError(self.answer)
+            return {"data": "x"} if method == "Page.captureScreenshot" else {}
+
+    s = agentbrowser.AgentSession.__new__(agentbrowser.AgentSession)
+    s.b, s.viewport, s.sid = B(), (800, 600), "S"
+
+    class Once(B):
+        calls: list = []
+
+        def call(self, method, params=None, session=None, timeout=None):
+            self.answer = True if any(m == "Page.captureScreenshot" for m, _ in self.calls) \
+                else "timeout waiting for Page.captureScreenshot"
+            return super().call(method, params, session, timeout)
+
+    s.b = Once()
+    assert s._capture_hidden({"format": "png"}, "S") == {"data": "x"}
+    draw = ["Emulation.clearDeviceMetricsOverride", "Emulation.setDeviceMetricsOverride", "Page.captureScreenshot"]
+    assert [m for m, _ in s.b.calls] == draw * 2
+    assert all(t is None or t < B.timeout for _, t in s.b.calls)
+    # any other failure is not asked again
+    s.b = B()
+    s.b.answer = "browser exited during Page.captureScreenshot"
+    with pytest.raises(cdp.CDPError, match="exited"):
+        s._capture_hidden({"format": "png"}, "S")
+    assert [m for m, _ in s.b.calls] == draw
+
+
 def test_screenshot_of_a_tab_behind_another_one(pages, tmp_path, monkeypatch):
     monkeypatch.undo()        # the fixture's headless wrapper: only a windowed browser hides a background tab
     windowed = cdp.Browser

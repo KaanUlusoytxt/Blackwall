@@ -16,7 +16,7 @@ import time
 import pytest
 
 from blackwall import config, db, raw, rawrequest, wsclient
-from conftest import _self_signed
+from conftest import _free_port, _self_signed
 
 GET = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
 
@@ -28,7 +28,8 @@ def serve():
 
     def make(handler, fam=socket.AF_INET, addr="127.0.0.1"):
         s = socket.socket(fam)
-        s.bind((addr, 0))
+        # ::1 needs this worker's own port: a client of another worker's 127.0.0.1 server that says "localhost" tries ::1 first
+        s.bind((addr, _free_port() if fam == socket.AF_INET6 else 0))
         s.listen(64)
         socks.append(s)
 
@@ -298,13 +299,16 @@ def test_h2_answers_before_a_reset_are_kept(h2serve):
             time.sleep(0.3)
             rst(s)
             raise OSError
+    # Python 3.12's ssl reports a reset as an end of the connection: no error for the whole, the open stream has one
+    def ended(error, text):
+        return ("ConnectionResetError" in error and "ConnectionResetError" in text) if error \
+            else "connection closed by the server" in text
+
     r = h2race(h2serve(on), 2)
-    assert "ConnectionResetError" in r["error"]
     assert [x["status"] for x in r["results"]] == [200, None]
-    assert r["results"][0]["error"] is None and "ConnectionResetError" in r["results"][1]["error"]
+    assert r["results"][0]["error"] is None and ended(r["error"], r["results"][1]["error"])
     r = raw.h2_send(host="127.0.0.1", port=h2serve(on), requests=[rq(), rq()], timeout=4)
-    assert "ConnectionResetError" in r["error"]
-    assert resp(r["requests"][0]).endswith(b"good") and "ConnectionResetError" in r["requests"][1]["recv_error"]
+    assert resp(r["requests"][0]).endswith(b"good") and ended(r["error"], r["requests"][1]["recv_error"])
 
 
 def test_h2_protocol_error_keeps_the_answers_in_front_of_it(h2serve):
