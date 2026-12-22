@@ -7,8 +7,8 @@ content discovery, and find comments / scripts / links / forms / emails.
 * **Crawler** — BFS from a start URL over same-host GET links (scope enforced,
   logout-like links skipped); every page is stored in History as ``crawler``.
 * **Content discovery** — wordlist × extensions against a directory, with a
-  "not found" baseline from a random path so soft-404s are filtered; hits are
-  stored as ``discovery`` and can recurse into found directories.
+  "not found" baseline from a random path per extension so soft-404s are
+  filtered; hits are stored as ``discovery`` and can recurse into found directories.
 """
 from __future__ import annotations
 
@@ -28,6 +28,8 @@ import httpx
 WORDLIST_DIR = Path(__file__).resolve().parent / "wordlists"
 DEFAULT_EXCLUDE = r"(?i)log-?out|sign-?out|logoff|delete|remove|destroy"
 MAX_PARSE = 2_000_000        # bytes of a response body parsed for links
+MAX_ROBOTS_CHARS = 500_000   # of a robots.txt read for paths (Google's own limit is 500 KiB)
+MAX_ROBOTS_PATHS = 2000      # content discovery requests every one of them
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS discovered (
@@ -132,7 +134,7 @@ def _is_js(ctype: str, path: str) -> bool:
 def parse_response(url: str, ctype: str, text: str) -> dict:
     """Links/forms/comments/scripts of one response (HTML, plus paths inside JS)."""
     out: dict[str, Any] = {"links": [], "forms": [], "comments": [], "scripts": [], "emails": []}
-    path = urlsplit(url).path
+    path = _path_of(url)
     text = text[:MAX_PARSE]
     if _is_html(ctype, text):
         p = _Extractor()
@@ -141,7 +143,7 @@ def parse_response(url: str, ctype: str, text: str) -> dict:
             p.close()
         except Exception:  # noqa: BLE001 — broken HTML: keep what was parsed
             pass
-        base = urljoin(url, p.base) if p.base else url
+        base = (resolve(url, p.base) if p.base else None) or url      # an unusable <base> is ignored
         for raw, kind in p.links:
             u = resolve(base, raw)
             if u:
@@ -162,11 +164,24 @@ def parse_response(url: str, ctype: str, text: str) -> dict:
     return out
 
 
+def _path_of(url: str) -> str:
+    try:
+        return urlsplit(url).path
+    except ValueError:
+        return ""
+
+
 def resolve(base: str, raw: str) -> Optional[str]:
+    """``raw`` as an absolute http(s) URL without its fragment, else None (also for a link that is not a URL,
+    e.g. ``http://[domain]/``: one bad link must not cost the page its other links)."""
     raw = (raw or "").strip()
     if not raw or raw.startswith(("javascript:", "mailto:", "tel:", "data:", "#")):
         return None
-    u = urldefrag(urljoin(base, raw))[0]
+    try:
+        u = urldefrag(urljoin(base, raw))[0]
+        urlsplit(u)
+    except ValueError:
+        return None
     return u if u.startswith(("http://", "https://")) else None
 
 
@@ -206,7 +221,10 @@ def analyze_new(conn, batch: int = 500) -> int:
 def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int]) -> None:
     now = time.time()
     for url, kind in links:
-        sp = urlsplit(url)
+        try:
+            sp = urlsplit(url)
+        except ValueError:          # the browser crawl hands its links over unchecked
+            continue
         if not sp.hostname:
             continue
         path = sp.path or "/"
@@ -351,6 +369,15 @@ async def _fetch(client: httpx.AsyncClient, tool: str, url: str, verify_tls: boo
     return resp, req
 
 
+def _text(resp: httpx.Response) -> str:
+    """The body as text, whatever charset the target declares. ``resp.text`` raises for a Python codec that is
+    not a text encoding (``charset=hex``, ``rot13``), ``idna``, ``undefined`` or ``utf-16`` without a BOM."""
+    try:
+        return resp.text
+    except Exception:  # noqa: BLE001 — each of these codecs raises something else
+        return resp.content.decode("utf-8", "replace")
+
+
 def _store(conn, source: str, req: httpx.Request, resp: Optional[httpx.Response],
            started: float, error: Optional[str] = None) -> int:
     from blackwall import db
@@ -402,9 +429,14 @@ async def _pace(job: dict, lock: asyncio.Lock) -> None:
 def parse_robots(text: str) -> list[str]:
     """Paths named by Disallow / Allow lines, made fetchable: ``$`` anchors are dropped,
     a wildcard keeps only its literal directory prefix (``/a/*/b`` -> ``/a/``; a leading or
-    non-directory wildcard like ``/*.json`` is skipped), bare ``/`` is ignored."""
-    out: list[str] = []
+    non-directory wildcard like ``/*.json`` is skipped), bare ``/`` is ignored.
+    At most ``MAX_ROBOTS_PATHS`` paths, from the first ``MAX_ROBOTS_CHARS`` characters."""
+    out: dict[str, None] = {}
+    if len(text) > MAX_ROBOTS_CHARS:
+        text = text[:MAX_ROBOTS_CHARS].rpartition("\n")[0]        # no half path at the cut
     for ln in text.splitlines():
+        if len(out) >= MAX_ROBOTS_PATHS:
+            break
         ln = ln.split("#", 1)[0].strip()
         key, _, val = ln.partition(":")
         if key.strip().lower() not in ("disallow", "allow"):
@@ -417,14 +449,15 @@ def parse_robots(text: str) -> list[str]:
         if "*" in val:
             val = val[:val.index("*")]
             val = val[:val.rfind("/") + 1]
-        if val in ("", "/") or "$" in val or val in out:
+        if val in ("", "/") or "$" in val:
             continue
-        out.append(val)
-    return out
+        out[val] = None
+    return list(out)
 
 
 async def robots_urls(client, job: dict, origin: str, tool: str) -> list[str]:
-    """Fetch /robots.txt (it lands in History) and return the absolute URLs it lists."""
+    """Fetch /robots.txt (it lands in History) and return the absolute URLs it lists. Sets
+    ``job["robots_truncated"]`` when the file reached a limit of ``parse_robots``."""
     from blackwall import db
     if not job.get("robots", True):
         return []
@@ -441,7 +474,30 @@ async def robots_urls(client, job: dict, origin: str, tool: str) -> list[str]:
         conn.close()
     if resp.status_code != 200 or "html" in resp.headers.get("content-type", "").lower():
         return []
-    return [origin.rstrip("/") + p for p in parse_robots(resp.text)]
+    text = _text(resp)
+    paths = parse_robots(text)
+    if len(text) > MAX_ROBOTS_CHARS or len(paths) >= MAX_ROBOTS_PATHS:
+        job["robots_truncated"] = True
+    return [origin.rstrip("/") + p for p in paths]
+
+
+def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> list[tuple[str, str]]:
+    """What a crawled page leads to: its redirect, its links (also recorded for the site map) and, when asked
+    for, its GET forms."""
+    nexts: list[tuple[str, str]] = []
+    if resp.is_redirect:
+        to = resolve(url, resp.headers.get("location", ""))
+        if to:
+            nexts.append((to, "link"))
+    parsed = parse_response(url, resp.headers.get("content-type", "").lower(), _text(resp))
+    record_links(conn, parsed["links"], fid)
+    nexts += parsed["links"]
+    if job["submit_get_forms"]:
+        for f in parsed["forms"]:
+            if f["method"] == "GET" and f["inputs"]:
+                qs = "&".join(f"{i['name']}={i['value'] or 'test'}" for i in f["inputs"])
+                nexts.append((f["action"].split("?", 1)[0] + "?" + qs, "form"))
+    return nexts
 
 
 async def crawl(job: dict) -> None:
@@ -483,19 +539,14 @@ async def crawl(job: dict) -> None:
                     continue
                 fid = _store(conn, "crawler", req, resp, started)
                 job["done"] += 1
-                job["pages"].append({"url": url, "status": resp.status_code, "length": len(resp.content),
-                                     "depth": depth, "flow_id": fid, "error": None})
-                nexts: list[tuple[str, str]] = []
-                if resp.is_redirect and resp.headers.get("location"):
-                    nexts.append((urljoin(url, resp.headers["location"]), "link"))
-                parsed = parse_response(url, resp.headers.get("content-type", "").lower(), resp.text)
-                record_links(conn, parsed["links"], fid)
-                nexts += parsed["links"]
-                if job["submit_get_forms"]:
-                    for f in parsed["forms"]:
-                        if f["method"] == "GET" and f["inputs"]:
-                            qs = "&".join(f"{i['name']}={i['value'] or 'test'}" for i in f["inputs"])
-                            nexts.append((f["action"].split("?", 1)[0] + "?" + qs, "form"))
+                page = {"url": url, "status": resp.status_code, "length": len(resp.content),
+                        "depth": depth, "flow_id": fid, "error": None}
+                job["pages"].append(page)
+                try:
+                    nexts = _page_links(conn, job, url, resp, fid)
+                except Exception as exc:  # noqa: BLE001 — one page the parser cannot take never ends the crawl
+                    page["error"] = f"links not read: {type(exc).__name__}: {exc}"
+                    continue
                 if depth >= job["max_depth"]:
                     continue
                 for u, kind in nexts:
@@ -545,30 +596,44 @@ async def discover(job: dict) -> None:
     sem = asyncio.Semaphore(job["concurrency"])
     exts = job["extensions"] or [""]
 
-    async def baseline(client, base: str) -> dict:
-        token = _rand()
-        resp, _ = await _fetch(client, "discovery", base + token + (("." + exts[-1]) if exts[-1] else ""),
-                               job["verify_tls"])
-        return {"status": resp.status_code, "length": len(resp.content.replace(token.encode(), b"")),
-                "token": token}
+    scanned: set[str] = set()
 
-    def is_hit(resp: httpx.Response, base_fp: dict, word: str) -> bool:
+    async def baseline(client, base: str, ext: str) -> tuple[int, bytes]:
+        """(status, body without the requested name) of a random path with this extension."""
+        token = _rand()
+        name = token + (("." + ext) if ext else "")
+        await _pace(job, lock)
+        resp, _ = await _fetch(client, "discovery", base + name, job["verify_tls"])
+        body = resp.content.replace(name.encode(), b"")
+        job["baselines"][base + (("*." + ext) if ext else "")] = {
+            "status": resp.status_code, "length": len(body), "token": token}
+        return resp.status_code, b"" if resp.status_code == 404 else body      # is_hit never reads a 404's body
+
+    def is_hit(resp: httpx.Response, base_fp: tuple[int, bytes], word: str) -> bool:
+        status, body = base_fp
         if resp.status_code == 404:
             return False
-        if resp.status_code != base_fp["status"] or base_fp["status"] == 404:
+        if resp.status_code != status or status == 404:
             return True
-        # Same status as a random path: a soft-404 unless the body differs. Pages that
-        # echo the requested path are normalised by removing it before comparing.
-        length = len(resp.content.replace(word.encode(), b""))
-        return abs(length - base_fp["length"]) > 2
+        # Same status as a random path: a soft-404 unless the body differs. Pages that echo the requested
+        # path are normalised by removing it before comparing; it is removed from the baseline too, because
+        # the page may hold the word itself (a link to /login on every page).
+        name = word.encode()
+        return abs(len(resp.content.replace(name, b"")) - len(body.replace(name, b""))) > 2
 
     async def scan_dir(client, base: str, depth: int) -> None:
-        try:
-            fp = await baseline(client, base)
-        except Exception as exc:  # noqa: BLE001
-            job["errors"].append(f"baseline {base}: {type(exc).__name__}: {exc}")
+        scanned.add(base)
+        # One baseline per extension: a site can answer 200 for any unknown path and 404 for an unknown *.php.
+        fps: dict[str, tuple[int, bytes]] = {}
+        for ext in exts:
+            if job["state"] != "running":
+                return
+            try:
+                fps[ext] = await baseline(client, base, ext)
+            except Exception as exc:  # noqa: BLE001 — without a baseline this extension is not tried
+                job["errors"].append(f"baseline {base}{'*.' + ext if ext else ''}: {type(exc).__name__}: {exc}")
+        if not fps:
             return
-        job["baselines"][base] = fp
         found_dirs: list[str] = []
 
         async def one(word: str, ext: str) -> None:
@@ -585,7 +650,7 @@ async def discover(job: dict) -> None:
                     job["errors"].append(f"{url}: {type(exc).__name__}")
                     return
                 job["done"] += 1
-                if not is_hit(resp, fp, word + (("." + ext) if ext else "")):
+                if not is_hit(resp, fps[ext], word + (("." + ext) if ext else "")):
                     return
                 fid = _store(conn, "discovery", req, resp, started)
                 loc = resp.headers.get("location", "")
@@ -596,7 +661,7 @@ async def discover(job: dict) -> None:
                 if is_dir:
                     found_dirs.append(url.rstrip("/") + "/")
 
-        await asyncio.gather(*(one(w, e) for w in job["words"] for e in exts))
+        await asyncio.gather(*(one(w, e) for w in job["words"] for e in fps))
         if depth == 0:
             sp = urlsplit(base)
             for ru in await robots_urls(client, job, f"{sp.scheme}://{sp.netloc}", "discovery"):
@@ -621,6 +686,8 @@ async def discover(job: dict) -> None:
             for d in found_dirs:
                 if job["state"] != "running":
                     break
+                if d in scanned:            # found by the wordlist and listed in robots.txt
+                    continue
                 job["total"] += len(job["words"]) * len(exts)
                 await scan_dir(client, d, depth + 1)
 

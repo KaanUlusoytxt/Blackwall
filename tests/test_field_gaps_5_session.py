@@ -173,6 +173,6 @@ def test_typed_session_headers_same_origin_redirect_keeps_them_and_reports_nothi
 def test_typed_session_headers_redirect_off_the_allow_list_is_still_refused(sender):
     sender.responses[b"GET /out "] = (b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/x\r\n"
                                       b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-    with pytest.raises(ValueError, match="allow-list"):
-        mcp_server.send_request(sender.origin + "/out", headers=TYPED, follow_redirects=True)
+    r = mcp_server.send_request(sender.origin + "/out", headers=TYPED, follow_redirects=True)
+    assert r["status"] == 302 and "allow-list" in r["redirect_not_followed"]["reason"]
     assert len(sender.requests) == 1

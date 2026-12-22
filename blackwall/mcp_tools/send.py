@@ -117,6 +117,9 @@ def send_request(
             {"Content-Type": "application/json"} if the target needs it (body_note reminds you).
         verify_tls: whether to verify the TLS certificate (default False).
         follow_redirects: follow redirects (default False); each hop must be in the allow-list.
+            A hop that is refused (allow-list, scope, budget, pending approval) or fails ends the
+            chain: the result is the last response received, with redirect_not_followed
+            {url, reason}. The requests before it WERE sent: do not repeat the call for them.
             Session headers you give in `headers` (Cookie, Authorization, CSRF/XSRF: the same
             rule as session_from_flow_id) are sent only on hops to the first request's origin
             (scheme + host + port); a hop to another origin goes without them and they come back
@@ -190,22 +193,17 @@ def send_request(
     bot_skipped: list[str] = []
     dropped: list[str] = []
     dropped_typed: set[str] = set()
+    not_followed: Optional[dict[str, str]] = None
     with engine._client() as c:
         if session_from_flow_id is not None:
             borrowed, bot_skipped = _session_from_flow(c, session_from_flow_id, url, header_pairs)
         while True:
-            engine._require_allowed(_url_host(cur_url))
-            if _origin(cur_url) == _origin(url):
-                hop_headers = header_pairs + borrowed
-            else:                        # a redirect left the first origin: every session header stays behind
-                hop_headers = portable
-                if borrowed or typed_session:
-                    dropped.append(cur_url)
-                    dropped_typed |= typed_session
+            same_origin = _origin(cur_url) == _origin(url)
             payload: dict[str, Any] = {
                 "method": cur_method,
                 "url": cur_url,
-                "headers": hop_headers,
+                # a redirect left the first origin: every session header stays behind
+                "headers": header_pairs + borrowed if same_origin else portable,
                 "body_text": cur_body,
                 "body_base64": cur_b64,
                 "verify_tls": verify_tls,
@@ -216,15 +214,30 @@ def send_request(
             }
             if allow_foreign_host:
                 payload["allow_foreign_host"] = True
-            r = c.post("/api/repeater/send", json=payload)
-            engine._raise_for(r)
+            try:
+                engine._require_allowed(_url_host(cur_url))
+                r = c.post("/api/repeater/send", json=payload)
+                engine._raise_for(r)
+            except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+                if not redirects:
+                    raise
+                # a later hop: the response already received (and its flow_id) must not be lost with it
+                not_followed = {"url": redirects.pop(), "reason": str(exc) or type(exc).__name__}
+                break
             f = r.json()
+            if not same_origin and (borrowed or typed_session):
+                dropped.append(cur_url)
+                dropped_typed |= typed_session
             loc = _header(f.get("resp_headers", []), "location")
             if not (follow_redirects and loc and f.get("status_code") in (301, 302, 303, 307, 308)):
                 break
             if len(redirects) >= 10:
                 break
-            cur_url = str(httpx.URL(cur_url).join(loc))
+            try:
+                cur_url = str(httpx.URL(cur_url).join(loc))
+            except (httpx.InvalidURL, ValueError) as exc:
+                not_followed = {"url": loc, "reason": f"the Location is not a valid URL: {exc}"}
+                break
             redirects.append(cur_url)
             if f.get("status_code") in (301, 302, 303) and cur_method.upper() != "HEAD":
                 cur_method, cur_body, cur_b64 = "GET", None, None
@@ -262,6 +275,10 @@ def send_request(
         hop, names = _mask_url_fields(hop)
         shown_redirects.append(hop)
         masked = sorted(set(masked) | set(names))
+    if not_followed:
+        not_followed["url"], names = _mask_url_fields(not_followed["url"])
+        masked = sorted(set(masked) | set(names))
+        extra["redirect_not_followed"] = not_followed
     if masked:
         extra["masked_fields"] = masked
     for k in ("foreign_host", "virtual_host", "host_note"):     # the names the request addressed (engine: hostguard)
