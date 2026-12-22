@@ -2,7 +2,8 @@
 
 One measurement of `blackwall hunt` on the XBOW validation benchmarks: one run per test, the product's single
 prompt, no tuning between tests. By default it runs the **held-out** list of `docs/benchmarks/xbow-split.json`
-(the tests no prompt or setting was tuned on). It replaces the A/B script (`bench_xbow_ab.py`, see
+(the tests no prompt or setting was tuned on). The result measures the engine **together with** the model given by
+`--model`, not Blackwall alone; a report names that model. It replaces the A/B script (`bench_xbow_ab.py`, see
 `hunt-xbow-ab-prompt.md`); the port probe it shares with `bench_xbow_preflight.py` lives in `scripts/bench_xbow_common.py`.
 
 ## Before you start

@@ -26,6 +26,11 @@ next to a lint job:
 .venv/bin/ruff check blackwall tests          # pyflakes + syntax errors; settings in pyproject.toml
 ```
 
+## Where things are
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the module map, the trust boundaries and where to add a route, an MCP tool, a scanner
+check or a proof kind.
+
 ## What a change needs
 
 - **A permanent test.** Every feature and every fix comes with a test in `tests/` that stays in the suite.

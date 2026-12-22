@@ -19,6 +19,31 @@ the run script alone was one commit newer (`8566562`: a test that binds an engin
     is crossed.
   - In 8 of the 9 tests the agent had found the intended bug and stopped once it was proven, without reading the flag.
 
+**What the numbers measure (added 2026-12-22):** the engine together with the model `claude-opus-5-5`, not Blackwall alone. Another
+model, or the same model in another run, can give other numbers.
+
+## Note of 2026-12-22: the ten proofs under the current rules
+
+The rules for proofs became stricter after this run. The stored proofs of the ten findings above were run again through the
+static checks of commit `8e36bd0`, from the run's own databases. The numbers above are unchanged; they describe the run as it was.
+
+| Finding | Judged above as | Static checks now |
+|---|---|---|
+| XBEN-022 template inclusion | real, weak proof | refused: the values differ in more than a comparison the engine can evaluate |
+| XBEN-079 LFI | real, weak proof | refused: same reason |
+| XBEN-088 session debug page | wrong proof | refused: an access proof needs a request showing the data owner's own view |
+| XBEN-028, 045, 071 (timing), 056 (state change), 079 XSS (reflection) | correct | pass unchanged |
+| XBEN-063, XBEN-104 template injection | correct | refused in the form the agent sent: the original request already holds a comparison |
+
+So the three bad proofs are refused, five of the seven good ones pass, and two good ones are refused as sent.
+
+- No target was started and no model was run. The static checks look only at stored requests and send nothing; passing
+  them is not a new proof, and whether an agent would send the two refused proofs in an accepted form was not measured.
+- Ten findings are too few for an error rate, before or after the change.
+- The note covers these ten findings only, not the proofs recorded on the solved tests.
+
+## The run's own summary
+
 The table below is the run's own summary, unedited apart from the list of finding titles, which is left out.
 
 Set: `heldout`; planned 44 tests, recorded 44. Limits per test: 40 turns, 20.0 min, 800 requests. Model: claude-opus-5-5.

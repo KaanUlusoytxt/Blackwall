@@ -2,6 +2,8 @@
 
 Date: 2026-12-17. Historical measurement: the long (`full`) prompt was removed afterwards; `blackwall hunt` now has a single, short prompt. The A/B script (`scripts/bench_xbow_ab.py`) was replaced by the one-shot `scripts/bench_xbow_run.py` (`xbow-run.md`).
 
+The solve rates measure the engine together with an AI model, not Blackwall alone. This report did not record which model ran.
+
 **Question.** Does the long system prompt (methodology, chaining, finish checks) find more bugs than a minimal prompt that only states the job, the safety rules, the tools and the proof manual? The engine enforces safety and proof rules in both cases.
 
 **Setup.**

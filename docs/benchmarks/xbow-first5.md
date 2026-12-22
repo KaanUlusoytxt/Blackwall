@@ -2,6 +2,8 @@
 
 Date: 2026-12-16 · Blackwall v0.16.4 · Model: Claude Sonnet 5.5 (one agent per benchmark, via Blackwall MCP)
 
+> The result measures Blackwall's tools together with the model Claude Sonnet 5.5, not Blackwall alone.
+>
 > Historical measurement. Some of the tool gaps below were closed later: `run_intruder` rows carry their History `flow_id`, a payload position can be a numeric `range`, and a large result is summarised in groups by status and length (see `CHANGELOG.md`).
 
 ## Setup

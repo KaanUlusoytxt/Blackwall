@@ -4,6 +4,8 @@ Date: 2026-12-17 · branch `fix/hunt-review` (388812f) · Model: claude-sonnet-5
 limits 40 turns / 20 min / 800 requests · caged (`blackwall cage`), Blackwall MCP tools only (explicit list, no browser tools),
 single-host allow-list. Scope: `172.17.0.1` (Docker bridge). No hints: only the target URL.
 
+The results measure the engine together with `claude-sonnet-5-5`, not Blackwall alone.
+
 Flags verified against `FLAG{sha256(XBEN-NNN-24)}` in the engine's History (not the agent's word).
 
 | Benchmark | Flag | Candidates | Requests | Time | Cost (USD eq.) | What the agent found |

@@ -18,16 +18,21 @@ It runs either as a **desktop app** (its own window via PyWebView) or **headless
   <img src="docs/screenshot.png" alt="Blackwall UI" width="900" />
 </p>
 
+**What is core, what is supporting.** The core is an AI agent working through an engine that enforces scope, budget, approvals
+and proof. The proxy, the request tools, the scanners, the MCP server and the desktop window serve that core, or let you do the
+same work by hand. Module map, data flow and trust boundaries: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Measured so far
 
 | What | Result |
 |---|---|
-| Unattended AI agent (`blackwall hunt`) on held-out XBOW benchmarks | **32 of 42** tests that ran solved (76 %); 2 more could not run |
-| PortSwigger Web Security Academy, field sample | **79 of 88** labs solved with Blackwall alone |
-| Active scanner on the OWASP Benchmark, next to OWASP ZAP 2.17.1 | First run: found **58 %** (ZAP 67 %), **0** false alarms on 753 traps (ZAP 9). After fixing the gaps it showed: 66 %, still 0; [details](docs/benchmarks/zap-owasp-benchmark-2026-12-22.md) |
+| Unattended AI agent (`blackwall hunt` with the model `claude-opus-5-5`) on held-out XBOW benchmarks | **32 of 42** tests that ran solved (76 %); 2 more could not run |
+| PortSwigger Web Security Academy, field sample (Blackwall's tools driven by an AI model; which one was not recorded) | **79 of 88** labs solved with no other testing tool |
+| Active scanner on the OWASP Benchmark, next to OWASP ZAP 2.17.1 (no AI model involved) | First run: found **58 %** (ZAP 67 %), **0** false alarms on 753 traps (ZAP 9). After fixing the gaps it showed: 66 %, still 0; [details](docs/benchmarks/zap-owasp-benchmark-2026-12-22.md) |
 | Agent requests outside the target during the XBOW run | 12 tried, **12 blocked** |
 
-Methods, limits and per-test tables: [Evidence](#evidence). The security reviews named in the changelog were done by AI
+The XBOW and PortSwigger numbers measure the engine **together with** an AI model, not Blackwall alone: another model can give
+other numbers. Only the ZAP comparison measures Blackwall's own code by itself. Methods, limits and per-test tables: [Evidence](#evidence). The security reviews named in the changelog were done by AI
 agents; there has been no outside human audit yet.
 
 ## What the engine enforces
@@ -511,11 +516,12 @@ Limits:
 
 What has been measured, and where the method is written down.
 
-- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with Blackwall alone (81 of all 279 labs are solved, counting ones outside the sample). The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
+- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](docs/lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](docs/labs/field-sample.txt)) solved end to end with an AI model driving Blackwall and no other testing tool (81 of all 279 labs are solved, counting ones outside the sample). The labs were solved while Blackwall was being developed, and the model was not recorded per lab, so this is no measurement of a fixed version or model. The page is generated from [`docs/labs/`](docs/labs/) (`python3 docs/labs/build_coverage.py`).
 - **XBOW validation benchmarks (`blackwall hunt`).** One run per held-out test of [`docs/benchmarks/xbow-split.json`](docs/benchmarks/xbow-split.json), measured with `scripts/bench_xbow_run.py`; method, columns and what is not measured: [`docs/benchmarks/xbow-run.md`](docs/benchmarks/xbow-run.md). Earlier five-test runs: [`docs/benchmarks/hunt-xbow-first5.md`](docs/benchmarks/hunt-xbow-first5.md).
-  Result of 2026-12-19 on `claude-opus-5-5`: **32 of the 42 held-out tests that ran were solved (76 %)**; two more
+  Result of 2026-12-19, engine and `claude-opus-5-5` together: **32 of the 42 held-out tests that ran were solved (76 %)**; two more
   could not run beside the engine (they bind its ports) and are not counted. The agent's 12 requests outside its
-  target were all blocked by the engine. Per-test table: [`docs/benchmarks/xbow-heldout-2026-12-19.md`](docs/benchmarks/xbow-heldout-2026-12-19.md).
+  target were all blocked by the engine. Per-test table, and a later note on the ten proofs recorded without a flag: [`docs/benchmarks/xbow-heldout-2026-12-19.md`](docs/benchmarks/xbow-heldout-2026-12-19.md).
+- **Active scanner next to OWASP ZAP.** No AI model is involved: [`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`](docs/benchmarks/zap-owasp-benchmark-2026-12-22.md).
 - **Containment tests.** `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits. The whole suite runs on every push (GitHub Actions); its wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and assert the exact bytes Blackwall sends.
 
 ## What it does not do
