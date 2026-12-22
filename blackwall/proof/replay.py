@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import sqlite3
+import threading
 import time
 from typing import Callable, Optional
 
 from blackwall import active, db
 from blackwall.proof.base import MAX_BODY, REQUEST_TIMEOUT_S, Stop, TOTAL_CAP_S
 from blackwall.proof.planning import request_of
+
+
+class _CapReached(Stop):
+    """The time cap ended a replay that was already sent."""
 
 
 # -- replays -------------------------------------------------------------------------
@@ -29,6 +35,27 @@ class Replayer:
     def remaining(self) -> float:
         return self.deadline - time.monotonic()
 
+    def _send_within(self, row, timeout: float, left: float) -> dict:
+        """``send``, given up after ``left`` seconds. ``timeout`` limits each wait for bytes, not the whole answer: a
+        target that drips one byte at a time would hold the verification and its slot for as long as it likes. A send
+        given up ends on its own later (when the target closes, or at the size limit); its answer is not used."""
+        box: dict = {}
+
+        def work() -> None:
+            try:
+                box["detail"] = self.send(row, timeout)
+            except BaseException as exc:  # noqa: BLE001 - raised again below, in the caller's thread
+                box["exc"] = exc
+        t = threading.Thread(target=contextvars.copy_context().run, args=(work,), name="proof-replay", daemon=True)
+        t.start()
+        t.join(left)
+        if "exc" in box:
+            raise box["exc"]
+        if "detail" not in box:
+            raise _CapReached(f"time cap of {self.cap:g} s reached during replay {self.sent + 1}: the target had not "
+                              f"finished its answer")
+        return box["detail"]
+
     def replay(self, flow_id: int, timeout: float = REQUEST_TIMEOUT_S, row=None) -> dict:
         left = self.remaining()
         if left < 1.0:
@@ -36,7 +63,10 @@ class Replayer:
         r = row if row is not None else self.rows[flow_id]
         cost = self.costs.get(flow_id, 1)
         try:
-            detail = self.send(r, min(timeout, left))
+            detail = self._send_within(r, min(timeout, left), left)
+        except _CapReached:
+            self.sent_cost += cost                   # it went out and is never answered in time
+            raise
         except Stop:
             raise                                    # refused before anything was sent
         except Exception:

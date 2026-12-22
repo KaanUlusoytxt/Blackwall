@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Callable, Optional
 from urllib.parse import urlsplit
@@ -9,11 +10,14 @@ from urllib.parse import urlsplit
 from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, Stop
 from blackwall.proof.spec import cap_for, primary_flow, schedule
 from blackwall.proof.flows import (
-    _col, _cookies_of, _headers_of, _scrub, _session_identity, _set_cookie, one_param_variant, plain_read,
+    _body_params, _col, _cookies_of, _headers_of, _params_of, _scrub, _session_identity, _set_cookie,
+    one_param_variant, plain_read,
 )
+from blackwall.proof.checks import _TOKEN_PARAM
+from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import replay
 from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
-from blackwall.proof.kinds import _RUN
+from blackwall.proof.kinds import _RUN, _same_answer
 
 # -- retest: replay a PROVEN finding's proof after a fix ------------------------------------------------------------
 # Three verdicts. ``still_vulnerable``: the proof passes again. ``fixed`` needs all three of: (1) every replay answered
@@ -35,10 +39,17 @@ _NOTE_SESSION = ("the stored requests carry the session of the day the finding w
 _AUTH = ("cookie", "authorization")
 
 
+# A request parameter that is likely bound to a session (an anti-CSRF token, ViewState), by its name
+_SESSION_PARAM = re.compile(_TOKEN_PARAM + r"|sess(?:ion)?_?key|form_?key|crumb", re.I)
+# Session headers that session_from_flow_id does not replace
+_KEPT_TOKENS = frozenset({"x-api-key", "x-auth-token", "x-access-token", "x-session-id", "x-session"})
+
+
 def retest_schedule(proof: dict) -> list[int]:
     """The most replays one retest sends: the proof's schedule, twice for ``oast`` (two fresh-label rounds). The
     confirmations of the other kinds fit inside their schedule (the proof stops early when the evidence is gone);
-    a session witness (``needs_session_witness``) is planned by the caller on top."""
+    a session witness (``needs_session_witness``) is planned by the caller on top, the same request without its
+    session by ``plan`` (``with_session`` puts it in the rows)."""
     return schedule(proof) * (2 if proof["kind"] == "oast" else 1)
 
 
@@ -88,7 +99,9 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
     """``rows`` (copies) with a fresh session: every proof flow whose session identity is the primary flow's (the
     identity that showed the bug) gets the session headers of ``sess_row`` (Cookie, Authorization, CSRF/XSRF: the
     rule of send_request's / run_authz's session_from_flow_id) in place of ALL its own session headers. A flow of
-    another identity (the control of an access proof) keeps its own. -> (rows, header names; never values).
+    another identity (the control of an access proof) keeps its own. -> (rows, header names; never values). A row
+    whose own CSRF / token headers have no fresh value carries their names as ``_stale`` (``_stale_token``). When
+    ``sess_row`` will be the witness, the rows also hold it without its session, under its negative id.
     ``sess_row`` must be on the primary flow's origin (checked by the caller). Raises ProofError when it carries no
     Cookie / Authorization, when the finding's own request has no session to refresh, when it is the session of
     another identity of this proof (a control), or when it lacks a Cookie / Authorization the finding's requests
@@ -149,10 +162,15 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
                     [[k, (v + "; " if v.strip() else "") + f"{inj}={mine_val}" if n == ck[0] else v]
                      for n, (k, v) in enumerate(new)]
             d["req_headers"] = json.dumps(hs + new)
+            fresh_vals = {k.lower(): v for k, v in _headers_of(sess_row)}
+            d["_stale"] = sorted({k for k, _ in own if k.lower() not in names} | {
+                k for k, v in _headers_of(r) if k.lower() in _KEPT_TOKENS and fresh_vals.get(k.lower()) != v})
         out[i] = d
     if (why := _still_one_param(proof, out)):
         raise ProofError(f"with the session of session_from_flow_id={sid} the proof would not test the same "
                          f"payload any more ({why}): retest without session_from_flow_id")
+    if needs_session_witness(proof, out) and plain_read(sess_row):
+        out[-int(sid)] = _as_identity(sess_row, None, _WITNESS_AS_GUEST)
     return out, sorted(names)
 
 
@@ -238,21 +256,54 @@ def _like_stored(d: dict, row) -> Optional[str]:
     return None
 
 
-def _witness_flows(p: dict) -> tuple[list[tuple[int, bool]], bool]:
-    """([(flow, first replay only)], any one suffices) of the proof flows a fix does not touch (when the finding's
-    identity needs no session witness, see ``needs_session_witness``)."""
+def _stale_token(p: dict, rows: dict) -> Optional[str]:
+    """With a fresh session: the token of the OLD session that the finding's own request still carries (a CSRF field
+    in its query / body, a token header), None when it has none. The target may refuse such a request with an ordinary
+    page (200 "the form has expired", a redirect back), which looks exactly like a fix. A parameter that carries the
+    payload is no token."""
+    row = rows[primary_flow(p)]
+    names = [f"header {k}" for k in _col(row, "_stale") or []]
+    if p["kind"] == "replay_marker" and p.get("reflection"):
+        ch, _ = one_param_variant(row, rows[p["control_flow_id"]])
+        payload = ch[0] if ch else None
+    else:
+        payload = _changed_param(p, rows)
+    params = _params_of(row)
+    ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
+    kind, fields = _body_params(ctype, row["req_body"] or b"")
+    if kind == "multipart":
+        params |= {"body:" + f: () for f in fields}
+    names += [k for k, vs in params.items() if k != payload and _SESSION_PARAM.search(k.partition(":")[2])
+              and not (p["kind"] == "oast" and any(p["oast_id"] in v.lower() for v in vs))]
+    return ", ".join(_scrub(n) for n in names) or None
+
+
+def _shows_marker(p: dict, row) -> bool:
+    """The stored answer of ``row`` holds the proof's marker (the check flow was read after the exploit)."""
+    b = _col(row, "resp_plain")
+    if b is None:
+        b = _col(row, "resp_body")
+    return p["marker"] in bytes(b or b"").decode("utf-8", "replace")
+
+
+def _witness_flows(p: dict, rows: dict) -> list[tuple[int, bool]]:
+    """[(flow, first replay only)] of the proof flows a fix does not touch, each of which must answer as stored (when
+    the finding's identity needs no session witness, see ``needs_session_witness``)."""
     k = p["kind"]
     if k == "timing":
-        return [(p["baseline_flow_id"], False)], False
+        return [(p["baseline_flow_id"], False)]
     if k == "differential":
-        return [(p["original_flow_id"], False)], False
-    if k == "state_change":                     # the first read (before any action) or the control action
-        return [(p["check_flow_id"], True), (p["control_action_flow_id"], False)], True
+        return [(p["original_flow_id"], False)]
+    if k == "state_change":
+        # the control action (a refused one, such as an expired form, is no action) and the first read, before any
+        # action. A check flow stored AFTER the exploit shows the changed state: the first read is not like it
+        kid, ctl = p["check_flow_id"], (p["control_action_flow_id"], False)
+        return [ctl] if _shows_marker(p, rows[kid]) else [(kid, True), ctl]
     if k == "replay_marker":                     # reflection: the benign control; access without a session: the
         if p.get("control_flow_id"):             # control, or (no control given) the owner's own view
-            return [(p["control_flow_id"], False)], False
-        return [(p["owner_flow_id"], False)], False
-    return [(p["flow_id"], False)], False        # oast without a session: its own request answers as before
+            return [(p["control_flow_id"], False)]
+        return [(p["owner_flow_id"], False)]
+    return [(p["flow_id"], False)]        # oast without a session: its own request answers as before
 
 
 def _replay_witness(p: dict, rows: dict, rp: Replayer, seen: list, sess_row) -> None:
@@ -260,10 +311,12 @@ def _replay_witness(p: dict, rows: dict, rp: Replayer, seen: list, sess_row) -> 
     it, the session flow is planned by the caller)."""
     if needs_session_witness(p, rows):
         if sess_row is not None and plain_read(sess_row):
-            rp.replay(int(sess_row["id"]), row=sess_row)
+            sid = int(sess_row["id"])
+            rp.replay(sid, row=sess_row)
+            rp.replay(sid, row=rows.get(-sid) or _as_identity(sess_row, None, _WITNESS_AS_GUEST))
         return
     done = {i for i, _d in seen}
-    for fid, _first in _witness_flows(p)[0]:
+    for fid, _first in _witness_flows(p, rows):
         if fid not in done:
             rp.replay(fid)
 
@@ -282,19 +335,28 @@ def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]
         ds = [d for i, d in seen if i == sid]
         if not ds:
             return pre + f"session_from_flow_id={sid} is not a GET without a body, so it is not replayed as a witness"
-        why = _like_stored(ds[0], sess_row)
-        return pre + f"the session flow {sid} {why}" if why else None
-    flows, any_of = _witness_flows(p)
+        if (why := _like_stored(ds[0], sess_row)):
+            return pre + f"the session flow {sid} {why}"
+        # the stored answer may itself be a login page (a dead session): a page a visitor gets shows no session
+        guest = next((d for i, d in seen if i == -sid), None)
+        if guest is None or guest.get("status_code") is None or guest["status_code"] >= 500:
+            return pre + (f"the session flow {sid} sent without its session got no usable answer, so the engine cannot "
+                          f"tell whether that session is logged in")
+        if _same_answer(ds[0], guest):
+            return pre + (f"the session flow {sid} is answered the same way without any session: that session is not "
+                          f"logged in, or the page is public. Give a fresh GET, after a new login, of a page that "
+                          f"only a logged-in user sees (its profile, its orders)")
+        return None
     whys = []
-    for fid, first in flows:
+    for fid, first in _witness_flows(p, rows):
         ds = [d for i, d in seen if i == fid][:1 if first else None]
         if not ds:
             whys.append(f"flow {fid} was not replayed")
             continue
         why = next((w for d in ds if (w := _like_stored(d, rows[fid]))), None)
-        whys.append(f"flow {fid} {why}" if why else None)
-    ok = any(w is None for w in whys) if any_of else all(w is None for w in whys)
-    return None if ok else pre + "; ".join(w for w in whys if w)
+        if why:
+            whys.append(f"flow {fid} {why}")
+    return pre + "; ".join(whys) if whys else None
 
 
 def _oast_unpolled(since: float) -> Optional[str]:
@@ -423,6 +485,12 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
             verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
         else:
             verdict, reason = _confirm(proof, rp, seen, res)
+            if verdict == "fixed" and fresh_session and (tok := _stale_token(proof, rows)):
+                verdict, reason = "inconclusive", (
+                    f"the evidence is gone, but the finding's own request (flow {primary_flow(proof)}) still carries a "
+                    f"token of the old session ({tok}), which session_from_flow_id does not replace: the target may have "
+                    f"refused the request for that token, which looks just like a fix. Send the request again with a "
+                    f"token of the new session and check it by hand (or record a new proof)")
             if verdict == "fixed":
                 _replay_witness(proof, rows, rp, seen, sess_row)
             if verdict != "still_vulnerable" and (why := _answer_problem(seen, look, fresh_session)):

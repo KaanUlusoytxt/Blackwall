@@ -62,6 +62,7 @@ def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str
 _OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
 _OWNER_AS_CONTROL = "the owner's view sent with the control identity's session (built by the engine)"
 _OWNER_AS_GUEST = "the owner's view sent without any session (built by the engine)"
+_WITNESS_AS_GUEST = "the session flow sent without any session (built by the engine)"
 
 
 def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
@@ -118,6 +119,9 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
             probe.append(derived(r, r["_label"] + what + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: "
                                  "picked at random when sent)", t))
         out += probe * PROBE_ROUNDS
+    for i, r in rows.items():
+        if i < 0:               # a retest's session witness asked without its session (retesting.with_session)
+            out.append(derived(r, r["_label"], -i))
     return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out],
             "unsafe_ids": [f for f in per if per[f][1]["unsafe"]], "costs": {f: per[f][0] for f in per}}
 

@@ -22,9 +22,13 @@ def host_of(url: str) -> str:
 
 
 def _origin_of(url: str) -> tuple[str, str, int, str]:
-    u = urlsplit(url)
+    try:
+        u = urlsplit(url)
+        port = u.port
+    except ValueError as exc:
+        raise ProofError(f"url is not a valid URL ({exc})")
     scheme = (u.scheme or "").lower()
-    port = u.port or (443 if scheme == "https" else 80)
+    port = port or (443 if scheme == "https" else 80)
     return scheme, (u.hostname or "").lower(), port, u.path or "/"
 
 
@@ -165,6 +169,9 @@ def _params_of(row) -> dict[str, tuple]:
 
 
 def _json_leaves(v: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """(dotted name, JSON text) of every value without members; an empty object / list is such a value too."""
+    if v == {} or v == []:
+        return [(prefix.rstrip("."), json.dumps(v))]
     if isinstance(v, dict):
         return [x for k, e in v.items() for x in _json_leaves(e, f"{prefix}{k}.")]
     if isinstance(v, list):
@@ -317,18 +324,19 @@ def describe_diff(proof: dict, rows: dict) -> str:
     return _scrub(d or "")
 
 
-def _plain_value(row, pname: str) -> str:
+def _plain_values(row, pname: str) -> list[str]:
     """The value of parameter ``pname`` (a name of ``_params_of``, or ``cookie:<name>``) as the application reads it:
     a cookie percent-decoded once (``_cookie_plain``); query / form values
     URL-decoded, a JSON string unquoted, an opaque body (XML, text) with its entities decoded; then percent-escapes
-    left in it decoded up to twice (a double-encoded payload)."""
+    left in it decoded up to twice (a double-encoded payload). A list: a parameter sent several times (id=1&id=5, a
+    JSON array) has several values."""
     kind, _, name = pname.partition(":")
     if kind == "cookie":            # see _cookie_plain: decoded once, not up to twice
-        return _cookie_plain(next((v for k, v in (_cookies_of(row) or []) if k == name), ""))
+        return [_cookie_plain(next((v for k, v in (_cookies_of(row) or []) if k == name), ""))]
+    vals: list[str] = []
     if pname == "body":
-        text = html.unescape((row["req_body"] or b"").decode("utf-8", "replace"))
+        vals = [html.unescape((row["req_body"] or b"").decode("utf-8", "replace"))]
     else:
-        vals: list[str] = []
         if kind == "query":
             vals = [v for k, v in parse_qsl(urlsplit(str(row["url"])).query, keep_blank_values=True) if k == name]
         else:
@@ -343,12 +351,14 @@ def _plain_value(row, pname: str) -> str:
                     if k == name:
                         j = json.loads(v)
                         vals.append(j if isinstance(j, str) else v)
-        text = "\n".join(vals)
     for _ in range(2):
-        if not re.search(r"%[0-9A-Fa-f]{2}", text):
-            break
-        text = unquote(text)
-    return text
+        vals = [unquote(v) if re.search(r"%[0-9A-Fa-f]{2}", v) else v for v in vals]
+    return vals
+
+
+def _plain_value(row, pname: str) -> str:
+    """``_plain_values`` as one text, a value per line."""
+    return "\n".join(_plain_values(row, pname))
 
 
 def _shown(pname: str, value: str, orig: Optional[str]) -> str:
@@ -398,6 +408,13 @@ def _session_identity(row, without: Optional[str] = None) -> dict[str, Any]:
     return out
 
 
+def _filled(name: str, mine: dict, other: dict) -> bool:
+    """Parameter ``name`` is an empty object / list in one request that has members in the other: the members are
+    the difference ({"roles": []} vs {"roles": ["admin"]} is ONE parameter added), not the emptiness as well."""
+    return name in mine and name not in other and set(mine[name]) <= {"{}", "[]"} and any(
+        k.startswith(name + ".") for k in other) and not any(k.startswith(name + ".") for k in mine)
+
+
 def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[str]]], str]:
     """(change, reason): ``b`` (the control action) is ``a`` (the exploit action) with exactly ONE parameter value
     changed, or exactly ONE parameter added / removed (mass assignment: the extra parameter is absent in the
@@ -411,7 +428,8 @@ def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[
     if _all_headers(a) != _all_headers(b):
         return None, "headers differ (this proof needs identical headers, identity headers included)"
     pa, pb = _params_of(a), _params_of(b)
-    diff = sorted({k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)})
+    diff = sorted({k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)
+                   and not _filled(k, pa, pb) and not _filled(k, pb, pa)})
     if len(diff) != 1:
         return None, (f"{len(diff)} parameters differ ({', '.join(diff) or 'none'}): exactly ONE parameter may change "
                       f"(a value, or the one parameter that is added / removed)")

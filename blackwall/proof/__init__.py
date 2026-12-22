@@ -72,7 +72,7 @@ from blackwall.proof.checks import (
     _TOKEN_PARAM, _check_state,
 )
 from blackwall.proof.planning import (
-    _as_identity, _owner_rows, request_of, _OWNER_AS_EXPLOIT, _OWNER_AS_CONTROL, _OWNER_AS_GUEST, plan,
+    _as_identity, _owner_rows, request_of, _OWNER_AS_EXPLOIT, _OWNER_AS_CONTROL, _OWNER_AS_GUEST, _WITNESS_AS_GUEST, plan,
     approval_notes,
 )
 from blackwall.proof.replay import (
@@ -84,6 +84,6 @@ from blackwall.proof.kinds import (
 )
 from blackwall.proof.retesting import (
     VERDICTS, WITNESS_TOL, _NOTE_SESSION, _AUTH, retest_schedule, needs_session_witness, _changed_param,
-    _still_one_param, with_session, _cls, _location, _answer_problem, _like_stored, _witness_flows, _replay_witness,
-    _witness_problem, _oast_unpolled, _confirm, _summary, retest,
+    _still_one_param, with_session, _cls, _location, _answer_problem, _like_stored, _stale_token, _witness_flows,
+    _replay_witness, _witness_problem, _oast_unpolled, _confirm, _summary, retest,
 )
