@@ -408,13 +408,26 @@ def _session_identity(row, without: Optional[str] = None) -> dict[str, Any]:
     return out
 
 
-def _filled(name: str, mine: dict, other: dict, whole: bool) -> bool:
-    """JSON parameter ``name`` is an empty object / list in one request that has members in the other: the members are
-    the difference ({"roles": []} vs {"roles": ["admin"]} is ONE parameter added), not the emptiness as well.
-    ``whole``: the request's body has no member at all, so 'body:' is the body itself ({} vs {"role": "admin"})."""
-    prefix = name if whole and name == "body:" else name + "."
-    return name in mine and name not in other and set(mine[name]) <= {"{}", "[]"} and any(
-        k.startswith(prefix) for k in other) and not any(k.startswith(prefix) and k != name for k in mine)
+def _filled(a: Any, b: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """The leaves (as ``_json_leaves`` names them) of JSON value ``a`` that are an empty object / list where ``b`` has
+    members at the same place: the members are the difference ({"roles": []} vs {"roles": ["admin"]} is ONE parameter
+    added), not the emptiness as well."""
+    if a == {} or a == []:
+        return [(prefix.rstrip("."), json.dumps(a))] if isinstance(b, (dict, list)) and b else []
+    if isinstance(a, dict) and isinstance(b, dict):
+        return [x for k in a if k in b for x in _filled(a[k], b[k], f"{prefix}{k}.")]
+    if isinstance(a, list) and isinstance(b, list):
+        return [x for e, f in zip(a, b) for x in _filled(e, f, f"{prefix}[].")]
+    return []
+
+
+def _without_filled(params: dict[str, tuple], mine, other) -> dict[str, tuple]:
+    """``params`` (``_params_of`` of request ``mine``) without the empty JSON containers that ``other`` fills."""
+    ja, jb = (json.loads(r["req_body"].decode("utf-8", "replace")) for r in (mine, other))
+    out = {k: list(v) for k, v in params.items()}
+    for name, value in _filled(ja, jb):
+        out["body:" + name].remove(value)
+    return {k: tuple(v) for k, v in out.items() if v}
 
 
 def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[str]]], str]:
@@ -430,10 +443,12 @@ def state_param_diff(a, b) -> tuple[Optional[tuple[str, Optional[str], Optional[
     if _all_headers(a) != _all_headers(b):
         return None, "headers differ (this proof needs identical headers, identity headers included)"
     pa, pb = _params_of(a), _params_of(b)
-    js = sa["body_kind"] == sb["body_kind"] == "json"      # in a query or a form, a={} and a.b=1 are two parameters
-    diff = sorted({k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)
-                   and not (js and k.startswith("body:") and (
-                       _filled(k, pa, pb, not sa["body_names"]) or _filled(k, pb, pa, not sb["body_names"])))})
+    differ = lambda x, y: sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k))      # noqa: E731
+    diff = differ(pa, pb)
+    if sa["body_kind"] == sb["body_kind"] == "json":       # in a query or a form, a={} and a.b=1 are two parameters
+        fa, fb = _without_filled(pa, a, b), _without_filled(pb, b, a)
+        if (rest := differ(fa, fb)):       # none: an empty element was added or removed, that is the difference
+            pa, pb, diff = fa, fb, rest
     if len(diff) != 1:
         return None, (f"{len(diff)} parameters differ ({', '.join(diff) or 'none'}): exactly ONE parameter may change "
                       f"(a value, or the one parameter that is added / removed)")

@@ -42,7 +42,7 @@ class _H(BaseHTTPRequestHandler):
 
     def _form(self, q, sid, done):
         s = self.server
-        token = self.headers.get("X-CSRF-Token") if s.header_token else q.get("csrf")
+        token = self.headers.get(s.header_token) if s.header_token else q.get("csrf")
         ok = token == "tok-" + sid
         if ok:
             done()
@@ -56,8 +56,10 @@ class _H(BaseHTTPRequestHandler):
         sid = (self.headers.get("Cookie") or "").replace("sid=", "")
         user, u, st = s.sess.get(sid), urlsplit(self.path), 200
         q = {k: v[0] for k, v in parse_qs(raw).items()}
-        if u.path == "/ids":                        # evaluates the condition of the FIRST id
-            conds = re.findall(r"AND (\d+)\s*(=|<)\s*(\d+)", parse_qs(u.query)["id"][0])
+        if s.api_key and not self.headers.get("X-Api-Key"):
+            st, body = 403, "missing application key"
+        elif u.path == "/ids":                      # evaluates the condition of the FIRST id
+            conds = [] if s.fixed else re.findall(r"AND (\d+)\s*(=|<)\s*(\d+)", parse_qs(u.query)["id"][0])
             bad = any(not (a == b if op == "=" else int(a) < int(b)) for a, op, b in conds)
             body = "none" if bad else "rows " + "r" * 500
         elif u.path == "/acct":
@@ -107,7 +109,7 @@ class _H(BaseHTTPRequestHandler):
 def app():
     s = ThreadingHTTPServer(("127.0.0.1", 0), _H)
     s.sess = {"a": "alice", "b": "bob", "c": "carol"}
-    s.admin = s.fixed = s.back = s.header_token = False
+    s.admin = s.fixed = s.back = s.header_token = s.api_key = False
     s.locks, s.fetches = True, 0
     threading.Thread(target=s.serve_forever, daemon=True).start()
     s.origin = f"http://127.0.0.1:{s.server_address[1]}"
@@ -158,7 +160,7 @@ def test_state_change_with_the_old_csrf_field_is_not_fixed(agent_api, app, back)
 def test_state_change_needs_the_control_action_as_witness(agent_api, app):
     """The token went stale by itself (same session): both actions are refused with a page, the reads look as before."""
     fid = _mass_assignment(agent_api, app)
-    app.header_token = True                                  # the form field is not accepted any more
+    app.header_token = "X-CSRF-Token"                        # the form field is not accepted any more
     r = _retest(agent_api, fid)
     assert r["verdict"] == "inconclusive" and "witness" in r["reason"], r
 
@@ -184,7 +186,7 @@ def test_oast_with_the_old_csrf_field_is_not_fixed(agent_api, app, fake_oast):  
 
 def test_oast_whose_csrf_header_is_dropped_is_not_fixed(agent_api, app, fake_oast):        # noqa: F811
     """The fresh flow (a GET) has no X-CSRF-Token, so the replay is sent without one and is refused with a page."""
-    mine, app.header_token = fake_oast["mine"], True
+    mine, app.header_token = fake_oast["mine"], "X-CSRF-Token"
     f = _flow(agent_api, app, "/fetch", "POST", _sid("a") + FORM + [["X-CSRF-Token", "tok-a"]],
               f"url=http://{mine}.oast.example/")
     _calls_back(fake_oast, 1)
@@ -199,13 +201,86 @@ def test_the_payload_parameter_is_no_token():
     rows = {1: _req(1, f"state=http://{mine}.oast.example/".encode(), FORM)}
     p = {"kind": "oast", "flow_id": 1, "oast_id": mine}
     assert proof._stale_token(p, rows) is None
-    rows[1] = _req(1, b"state=abc", FORM)
+    rows[1] = _req(1, b"state=af0ifjsldkj", FORM)
     assert proof._stale_token(p, rows) == "body:state"
     rows[1] = _req(1, b'{"meta": {"_csrf": "z"}}')
     assert proof._stale_token(p, rows) == "body:meta._csrf"
     multi = [["Content-Type", "multipart/form-data; boundary=B"]]
     rows[1] = _req(1, b'--B\r\nContent-Disposition: form-data; name="form_key"\r\n\r\nz\r\n--B--\r\n', multi)
     assert proof._stale_token(p, rows) == "body:form_key"
+    rows[1] = _req(1, rows[1]["req_body"].replace(b"form_key", b"state"), multi)
+    assert proof._stale_token(p, rows) is None
+
+
+@pytest.mark.parametrize("name,value,token", [
+    ("state", "open", False), ("state", "New York", False), ("state", "2024", False), ("us_state", "california", False),
+    ("statement", "a1b2c3d4e5f6", False), ("estate_id", "a1b2c3d4e5f6", False), ("max_tokens", "5000000", False),
+    ("tokenize", "true", False), ("tokenid", "a1b2c3d4e5f6", True), ("token_count", "120000", False), ("breadcrumb", "a1b2c3d4", False),
+    ("announce", "a1b2c3d4", False), ("token", "BTC", False), ("use_token", "false", False),
+    ("state", "af0ifjsldkj", True), ("oauthState", "qwertyuiopasdfgh", True), ("token", "tok-a", True),
+    ("accessToken", "839201", True), ("csrfmiddlewaretoken", "z", True), ("__RequestVerificationToken", "abcdef", True),
+    ("_wpnonce", "1", True), ("__VIEWSTATE", "/w", True), ("sesskey", "z", True), ("session_key", "z", True),
+    ("Jenkins-Crumb", "z", True), ("meta.CSRFToken", "z", True),
+])
+def test_a_token_is_told_from_an_ordinary_parameter(name, value, token):
+    rows = {1: dict(_row(1, "x", cookie="sid=a"), url=f"http://h/x?{quote(name)}={quote(value)}")}
+    got = proof._stale_token({"kind": "oast", "flow_id": 1, "oast_id": "a" * 24}, rows)
+    assert got == (f"query:{name}" if token else None)
+    rows[1] = _req(1, json.dumps({name: value}).encode())
+    got = proof._stale_token({"kind": "oast", "flow_id": 1, "oast_id": "a" * 24}, rows)
+    assert got == (f"body:{name}" if token else None)
+
+
+@pytest.mark.parametrize("extra", ["&state=NY", "&max_tokens=5", "&csrf=tok-a"])
+def test_a_really_fixed_injection_is_fixed_with_a_new_session(agent_api, app, extra):
+    """Also with a real token: the original request carries it too and is answered as before."""
+    ids = [_flow(agent_api, app, f"/ids?id={quote(v)}{extra}", headers=_sid("a"))
+           for v in ("1", "1 AND 1=1", "1 AND 2=2", "1 AND 1=2", "1 AND 2=3")]
+    r = _post(agent_api, app, "/ids", {"kind": "differential", "original_flow_id": ids[0], "true_flow_ids": ids[1:3],
+                                       "false_flow_ids": ids[3:]}).json()
+    assert r["status"] == "proven", r
+    fresh = _new_login(agent_api, app)
+    assert _retest(agent_api, r["id"], session_from_flow_id=fresh)["verdict"] == "still_vulnerable"
+    app.fixed = True
+    r = _retest(agent_api, r["id"], session_from_flow_id=fresh)
+    assert r["verdict"] == "fixed", r
+
+
+def test_an_old_token_is_only_accepted_when_the_original_is_answered_exactly_as_stored():
+    page = "".join(f"<p>line {w}</p>" for w in "abcdefghijklmnopqrstuvwxyz") + "<b>saved</b>"
+    p = {"kind": "timing", "baseline_flow_id": 1, "flow_id": 2, "double_flow_id": 3, "min_delay_s": 1}
+
+    def ok(text, stored=page, status=200, kind=p):
+        row = dict(_row(1, "x", cookie="sid=a"), status_code=status, resp_body=stored.encode(), resp_plain=None)
+        return proof.retesting._token_accepted(kind, {1: row}, [(1, {"status_code": status,
+                                                                   "resp_body": {"text": text}})])
+    assert ok(page)
+    assert not ok(page.replace("saved", "retry"))            # close enough for a witness, but it may be the refusal
+    assert not ok("", "") and not ok(page, status=302)       # a refusal may look just like this
+    assert not ok(page, kind={"kind": "oast", "flow_id": 1, "oast_id": "a" * 24})
+
+
+@pytest.mark.parametrize("name", ["RequestVerificationToken", "X-WP-Nonce", "X-Session-Token"])
+def test_an_old_token_in_another_header_is_not_fixed(agent_api, app, fake_oast, name):        # noqa: F811
+    mine, app.header_token = fake_oast["mine"], name
+    f = _flow(agent_api, app, "/fetch", "POST", _sid("a") + FORM + [[name, "tok-a"]], f"url=http://{mine}.oast.example/")
+    _calls_back(fake_oast, 1)
+    r = _record(agent_api, app, [f], {"kind": "oast", "flow_id": f, "oast_id": mine}, "/fetch", "ssrf")
+    assert r["status"] == "proven", r
+    r = _retest(agent_api, r["id"], session_from_flow_id=_new_login(agent_api, app))
+    assert r["verdict"] == "inconclusive" and f"header {name}" in r["reason"] and "tok-a" not in r["reason"], r
+
+
+def test_a_token_header_with_the_payload_or_the_fresh_value_is_not_stale():
+    mine = "a" * 24
+    p = {"kind": "oast", "flow_id": 1, "oast_id": mine}
+
+    def stale(value, fresh):
+        row = _row(1, "x", cookie="sid=a", headers=[["X-Device-Token", value]])
+        sess = _row(9, "w", cookie="sid=a2", headers=[["X-Device-Token", fresh]])
+        return proof.with_session(p, {1: row}, sess)[0][1]["_stale"]
+    assert stale("dev-12345", "dev-12345") == [] and stale(f"http://{mine}.oast.example/", "dev-12345") == []
+    assert stale("dev-12345", "dev-67890") == ["X-Device-Token"]
 
 
 # -- 95: a login page as the session witness ---------------------------------------------------------------------------
@@ -224,6 +299,23 @@ def test_a_login_page_is_no_session_witness(agent_api, app):
     dead = _flow(agent_api, app, "/home", headers=_sid("a"))
     r = _retest(agent_api, fid, session_from_flow_id=dead)
     assert r["verdict"] == "inconclusive" and "not logged in" in r["reason"], r
+
+
+@pytest.mark.parametrize("alive", [False, True])
+def test_a_static_api_key_does_not_make_a_dead_session_a_witness(agent_api, app, alive):
+    app.api_key = True
+    key = [["X-Api-Key", "public-app-key"]]
+    v, ctl = (_flow(agent_api, app, "/order/2", headers=_sid(x) + key) for x in "ac")
+    own = _flow(agent_api, app, "/orders", headers=_sid("b") + key)
+    r = _record(agent_api, app, [v], {"kind": "replay_marker", "flow_id": v, "control_flow_id": ctl,
+                                      "owner_flow_id": own, "marker": KEY}, "/order/2")
+    assert r["status"] == "proven", r
+    if alive:
+        app.fixed = True
+    else:
+        del app.sess["a"]
+    r = _retest(agent_api, r["id"], session_from_flow_id=_flow(agent_api, app, "/home", headers=_sid("a") + key))
+    assert r["verdict"] == ("fixed" if alive else "inconclusive"), r
 
 
 def test_a_logged_in_page_is_a_witness_and_a_public_one_is_not(agent_api, app):
@@ -378,12 +470,17 @@ def test_state_change_names_an_empty_list_as_the_difference(agent_api, app):
     ('{"role":"admin"}', "{}", "body:role"),
     ('{"locks":[]}', "{}", "body:locks"),
     ('[{"a":1}]', "[]", "body:[].a"),
+    ('{"items":[{"id":1},{"price":0}]}', '{"items":[{"id":1},{}]}', "body:items.[].price"),
+    ('{"items":[{},{"price":0}]}', '{"items":[{},{}]}', "body:items.[].price"),
+    ('[{"id":1},{"id":2}]', '[{"id":1},{}]', "body:[].id"),
+    ('[{"id":1},{}]', '[{"id":1}]', "body:[]"),
+    ('[{},{"id":1}]', '[{"id":1}]', "body:[]"),
 ])
 def test_filling_an_empty_container_is_one_parameter(full, empty, name):
     a, b = (_req(i, v.encode()) for i, v in ((1, full), (2, empty)))
     assert proof.state_param_diff(a, b)[0][0] == name and proof.state_param_diff(b, a)[0][0] == name
     # ... but not when something else differs too
-    if len(empty) > 2:
+    if len(empty) > 2 and empty[0] == "{":
         c = _req(3, empty[:-1].encode() + b',"z":{}}')
         assert proof.state_param_diff(a, c)[0] is None
 
@@ -396,6 +493,8 @@ def test_only_the_filled_container_itself_is_left_out_of_the_difference():
     assert diff(b'{"role":"admin"}', b'{"":{}}') is None             # a member with an empty name was removed as well
     assert diff(b"a.b=1", b"a={}", form) is None                      # a form: two parameters, no container
     assert diff(b"role=admin", b"={}", form) is None
+    assert diff(b'[{"id":1},{"x":0}]', b'[{"id":2},{}]') is None       # another element changed too
+    assert diff(b'[{"x":0,"y":0}]', b"[{}]") is None                   # two members
 
 
 def test_an_empty_json_body_as_the_control_of_a_state_change_is_proven(agent_api, app):

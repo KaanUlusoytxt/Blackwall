@@ -308,7 +308,7 @@ def test_the_engine_client_ignores_the_environment_proxy(wire, monkeypatch):
         proxy.close()
 
 
-ODD = ["hex", "base64", "rot13", "zlib", "uu", "undefined", "idna", "punycode", "unicode_escape", "no-such"]
+ODD = ["utf-7", "UTF7", "hex", "base64", "rot13", "zlib", "uu", "undefined", "idna", "punycode", "unicode_escape", "no-such"]
 
 
 @pytest.mark.parametrize("charset", ODD)
@@ -336,6 +336,20 @@ def test_send_request_and_get_flow_read_a_page_with_charset_hex(sender):
     assert "ab\ufffdc" in str(mcp_server.get_flow(r["flow_id"]))
 
 
+@pytest.mark.parametrize("charset", ["utf-7", "utf7", "unicode-1-1-utf-7", "u7"])
+def test_a_utf7_page_reaches_the_agent(sender, charset):
+    """Python's utf-7 decoder makes a lone surrogate of it, and the tool answer could not be encoded."""
+    body = b"secret +2AA- \xe9 tail"
+    sender.responses[b"GET /u7 "] = (f"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset={charset}\r\n"
+                                     f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
+
+    def call(name, **args):
+        return str(asyncio.run(mcp_server.mcp.call_tool(name, args)))
+    assert "secret +2AA-" in call("send_request", url=sender.origin + "/u7")
+    fid = mcp_server.send_request(sender.origin + "/u7")["flow_id"]
+    assert "secret +2AA-" in call("get_flow", flow_id=fid)
+
+
 def test_a_refused_redirect_hop_keeps_the_response_received(sender):
     to = "https://sso.other.test/cb?password=pw1"
     sender.responses[b"POST /login "] = _redirect("/step")
@@ -355,6 +369,14 @@ def test_a_location_that_is_no_url_keeps_the_response_too(sender):
     r = mcp_server.send_request(sender.origin + "/a", headers=[["Host", host], ["Host", host]], follow_redirects=True)
     assert r["status"] == 302 and r["flow_id"]
     assert r["redirect_not_followed"]["url"] == "http://h:abc/" and "not a valid URL" in r["redirect_not_followed"]["reason"]
+
+
+@pytest.mark.parametrize("to", ["http://xn--/", "https://xn--a/cb"])
+def test_a_location_with_an_invalid_punycode_host_keeps_the_response_too(sender, to):
+    sender.responses[b"POST /a "] = _redirect(to)
+    r = mcp_server.send_request(sender.origin + "/a", method="POST", body="a=1", follow_redirects=True)
+    assert r["status"] == 302 and r["flow_id"] and r["redirects"] == [] and len(sender.requests) == 1
+    assert r["redirect_not_followed"]["url"] == to and r["redirect_not_followed"]["reason"]
 
 
 def test_an_engine_refusal_of_a_later_hop_keeps_the_response_too(sender, monkeypatch):

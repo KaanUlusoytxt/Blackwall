@@ -115,10 +115,10 @@ def _origin(url: str) -> tuple[str, str, Optional[int]]:
     """(scheme, host, port) of a URL, default port filled in; ("", "", None) if it does not parse."""
     try:
         u = httpx.URL(url)
-    except Exception:  # noqa: BLE001
+        scheme = (u.scheme or "").lower()
+        return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
+    except Exception:  # noqa: BLE001 - reading the host of http://xn--/ raises too
         return "", "", None
-    scheme = (u.scheme or "").lower()
-    return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
 
 
 def _client() -> httpx.Client:

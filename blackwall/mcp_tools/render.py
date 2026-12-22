@@ -43,8 +43,9 @@ def _ct_param(ct: str, name: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
-# Python codecs that are no charset of a page: they fail on, or rewrite, ordinary text.
-_NO_CHARSET = frozenset({"undefined", "idna", "punycode", "unicode_escape", "raw_unicode_escape"})
+# Python codecs that are no charset of a page: they fail on, or rewrite, ordinary text (browsers dropped UTF-7; its
+# decoder also returns lone surrogates, which no answer can carry).
+_NO_CHARSET = frozenset({"utf_7", "undefined", "idna", "punycode", "unicode_escape", "raw_unicode_escape"})
 
 
 def _codec(name: Optional[str]) -> Optional[str]:
