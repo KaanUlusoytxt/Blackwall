@@ -111,6 +111,37 @@ def test_scan_reports_history_rows_it_did_not_examine(api, scan_scope, monkeypat
     assert "window_truncated" not in d and "rows_not_examined" not in d
 
 
+@pytest.fixture
+def no_scan(monkeypatch):
+    async def no_run(job, bases):
+        job["state"] = "done"
+    monkeypatch.setattr(scan_routes, "_run_scan", no_run)
+
+
+def test_scan_reports_what_max_requests_cuts(api, scan_scope, no_scan):
+    prefix = f"/w{uuid.uuid4().hex[:8]}/"
+    ids = [_add("127.0.0.1", prefix + f"n{i}", port=9) for i in range(7)]
+    for sel in ({"host": "127.0.0.1", "path_prefix": prefix}, {"flow_ids": ids}):
+        d = api.post("/api/scan", json={**sel, "max_requests": 5}).json()
+        assert (d["requests"], d["selected"], d["not_tested"]) == (5, 7, 2), d
+        job = api.get(f"/api/scan/{d['job_id']}").json()
+        assert job["not_tested"] == 2 and any("2 of 7 selected requests are not scanned" in x for x in job["log"])
+        d = api.post("/api/scan", json={**sel, "max_requests": 7}).json()       # nothing is cut: nothing is said
+        assert d["requests"] == 7 and "not_tested" not in d and api.get(f"/api/scan/{d['job_id']}").json()["log"] == []
+
+
+def test_scan_and_authz_report_the_flow_ids_they_do_not_read(api, scan_scope, no_scan, monkeypatch, wire):
+    monkeypatch.setattr(scan_routes, "MAX_FLOW_IDS", 3)
+    prefix = f"/w{uuid.uuid4().hex[:8]}/"
+    ids = [_add("127.0.0.1", prefix + f"n{i}", port=wire.port) for i in range(5)]
+    for path, job_path in (("/api/scan", "/api/scan/"), ("/api/authz", "/api/tools/job/")):
+        d = api.post(path, json={"flow_ids": ids}).json()
+        assert d["requests"] == 3 and d["flow_ids_not_read"] == 2 and "window_truncated" not in d, d
+        job = api.get(job_path + d["job_id"]).json()
+        assert job["flow_ids_not_read"] == 2 and any("2 flow_ids were not read" in x for x in job["log"]), job
+        assert "flow_ids_not_read" not in api.post(path, json={"flow_ids": ids[:3]}).json()
+
+
 class _Oast:
     correlation_id = "c" * 20
 

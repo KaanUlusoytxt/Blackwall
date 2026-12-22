@@ -125,6 +125,7 @@ class ScanIn(BaseModel):
 _SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz")   # tool traffic is never a scan base
 _SCAN_CHUNK_ROWS = 2000      # host mode reads History newest-first in chunks of this many rows
 _SCAN_MAX_ROWS = 20000       # ...and examines at most this many (static files and duplicates included)
+MAX_FLOW_IDS = 500           # the first flow_ids of a call that are read
 
 
 def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[int, active.Base]]:
@@ -132,7 +133,8 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
 
     Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
     files cannot fill the window and hide the real requests. When the row cap is hit before
-    max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]."""
+    max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]. The flow_ids past
+    the first MAX_FLOW_IDS are not read: info["flow_ids_not_read"]."""
     out, seen = [], set()
 
     def take(r) -> bool:          # False once max_requests is reached
@@ -148,7 +150,9 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
         return len(out) < body.max_requests
 
     if body.flow_ids:
-        for fid in body.flow_ids[:500]:
+        if len(body.flow_ids) > MAX_FLOW_IDS and info is not None:
+            info["flow_ids_not_read"] = len(body.flow_ids) - MAX_FLOW_IDS
+        for fid in body.flow_ids[:MAX_FLOW_IDS]:
             r = db.get_flow_raw(conn, fid)
             if r is not None and not take(r):
                 break
@@ -179,6 +183,21 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
             if left:
                 info["rows_not_examined"] = left
     return out
+
+
+def selection_cut(window: dict) -> tuple[dict, list[str]]:
+    """What ``_scan_bases`` left out (its ``info``): the fields of the reply and the job, and the job's log lines."""
+    cut: dict[str, Any] = {}
+    log = []
+    if window.get("rows_not_examined"):
+        cut |= {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]}
+        log.append(f"{window['rows_not_examined']} older History rows of this host were not examined (row window): "
+                   "narrow the path prefix")
+    if window.get("flow_ids_not_read"):
+        cut["flow_ids_not_read"] = window["flow_ids_not_read"]
+        log.append(f"{window['flow_ids_not_read']} flow_ids were not read (at most {MAX_FLOW_IDS} per call): "
+                   "split them over several calls")
+    return cut, log
 
 
 async def _run_scan(job: dict, bases: list) -> None:
@@ -315,16 +334,21 @@ async def api_scan_start(body: ScanIn):
     window: dict = {}
     conn = db.connect()
     try:
-        bases = _scan_bases(conn, body, window)
+        # everything is selected first, so what max_requests cuts can be counted
+        selected = _scan_bases(conn, body.model_copy(update={"max_requests": 1_000_000}), window)
     finally:
         conn.close()
+    bases = selected[:max(1, body.max_requests)]
     if not bases:
         raise HTTPException(400, "Taranacak istek bulunamadı")
     for _fid, b in bases:
         host = httpx.URL(b.url).host
         if not config.host_in_strict_scope(host, scope):
             raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
-    cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
+    cut, cut_log = selection_cut(window)
+    if len(selected) > len(bases):
+        cut |= {"selected": len(selected), "not_tested": len(selected) - len(bases)}
+        cut_log.append(f"{cut['not_tested']} of {len(selected)} selected requests are not scanned (max_requests)")
     job_id = uuid.uuid4().hex[:10]
     if len(SCAN_JOBS) > 20:
         for jid, _ in sorted(SCAN_JOBS.items(), key=lambda kv: kv[1]["created"])[:5]:
@@ -339,8 +363,7 @@ async def api_scan_start(body: ScanIn):
            "oast_wait": max(0, min(body.oast_wait, 120)), "verify_tls": body.verify_tls,
            "requests_total": len(bases), "requests_done": 0, "points_total": 0, "points_done": 0,
            "requests": 0, "current": "", "found": [], "oast": [], **cut,
-           "log": [f"{cut['rows_not_examined']} older History rows of this host were not examined (row window): "
-                   "narrow the path prefix"] if cut else [],
+           "log": cut_log,
            "targets": [b.method + " " + b.url for _f, b in bases]}
     SCAN_JOBS[job_id] = job
     asyncio.create_task(_run_scan(job, bases))

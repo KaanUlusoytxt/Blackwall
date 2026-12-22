@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import active, authz, config, db, hostguard, netguard
 from blackwall.web.common import _agent_may_read_flow, _require_scope
-from blackwall.web.scan_routes import ScanIn, _scan_bases
+from blackwall.web.scan_routes import ScanIn, _scan_bases, selection_cut
 from blackwall.web.tool_routes import _new_tool_job, _record_tool_issue, _run_tool, _sender, _tool_client
 
 router = APIRouter()
@@ -113,7 +113,8 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
     (``agentpolicy._authz_flows``), so the methods the policy judges (``unsafe_methods`` approval) are exactly the
     ones the engine sends. ``bases``: replayed, ``writes``: skipped (``skip_writes``), ``selected``: everything
-    matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit, ``other_host``: how
+    matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit and
+    ``flow_ids_not_read`` when more ids were named than are read, ``other_host``: how
     many in-scope requests an agent's host-wide run leaves out because their URL names another host."""
     # select everything first: requests cut by max_requests are counted and reported, never silently dropped
     sb = ScanIn(flow_ids=list(flow_ids or []), host=host, path_prefix=path_prefix, max_requests=1_000_000)
@@ -199,7 +200,7 @@ async def api_authz(body: AuthzIn):
     skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
                      "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skipped_write": True,
                      "flow_id": f} for f, b in writes[:cap]]
-    cut = {"window_truncated": True, "rows_not_examined": window["rows_not_examined"]} if window else {}
+    cut, cut_log = selection_cut(window)
     if sel["other_host"]:
         cut["other_host_not_tested"] = sel["other_host"]
     for _f, b in bases:
@@ -217,6 +218,7 @@ async def api_authz(body: AuthzIn):
                         done=len(skipped_rows), selected=len(selected),
                         not_tested=len(selected_run) - len(bases), **cut,
                         **({"skipped_writes": len(writes)} if body.skip_writes else {}))
+    job["log"].extend(cut_log)
 
     async def run():
         async with _tool_client() as client:
