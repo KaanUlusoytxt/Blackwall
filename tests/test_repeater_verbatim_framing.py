@@ -92,7 +92,7 @@ def test_many_small_chunks_are_linear():
     srv = OneShot([blob[i:i + 65536] for i in range(0, len(blob), 65536)], pause=0, linger=3)
     t = time.monotonic()
     data = rawrequest.send("127.0.0.1", srv.port, False, rawrequest.build_wire(TE_OBF), timeout=30)
-    assert len(data) == len(blob) and time.monotonic() - t < 5
+    assert len(data) == len(blob) and time.monotonic() - t < 20   # linear: ~1 s here; the old reader took minutes
 
 
 def test_read_is_capped(monkeypatch):

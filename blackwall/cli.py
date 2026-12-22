@@ -69,6 +69,11 @@ def run_headless(args: argparse.Namespace) -> int:
     from blackwall import launch
 
     host = args.listen_host
+    try:
+        launch.claim_instance(host, args.web_port, args.proxy_port, args.agent_proxy_port)
+    except launch.AlreadyRunning as exc:
+        print(exc, file=sys.stderr)
+        return 1
     proxy = launch.start_proxy(args.proxy_port, host, args.agent_proxy_port)
     web = launch.WebServer(host, args.web_port)
     web.start()

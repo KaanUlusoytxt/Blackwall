@@ -828,7 +828,8 @@ def test_low_replay_redirected_to_its_own_object_is_enforced_end_to_end(api, sca
 def test_body_csrf_fields_and_swap_units():
     rx = authz.csrf_regex()
     jh = [("Content-Type", "application/json"), ("Content-Length", "30")]
-    assert authz.body_csrf_fields(b'{"name":"b","_csrf":"tok-B","inner":{"csrf":"n"}}', jh, rx) == [("_csrf", "tok-B")]
+    assert authz.body_csrf_fields(b'{"name":"b","_csrf":"tok-B","inner":{"csrf":"n"}}', jh, rx) == [
+        ("_csrf", "tok-B"), ("inner.csrf", "n")]
     fh = [("Content-Type", "application/x-www-form-urlencoded")]
     assert authz.body_csrf_fields(b"name=b&xsrf_token=tok%2BB&csrf=", fh, rx) == [("xsrf_token", "tok+B"), ("csrf", "")]
     assert authz.body_csrf_fields(b"name=b", fh, rx) == []

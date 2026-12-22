@@ -97,6 +97,57 @@ def close_browsers() -> None:
         pass
 
 
+class AlreadyRunning(RuntimeError):
+    """Another engine uses the same token files or ports; starting would break it."""
+
+
+_instance_lock = None     # open file holding this process's lock; released by the OS when the process ends
+
+
+def claim_instance(listen_host: str, web_port: int, proxy_port: int, agent_port: int) -> None:
+    """Refuse to start next to a running engine, BEFORE anything is written. Every start publishes new API
+    tokens; a second engine that then failed on the busy port left the first one running with tokens nobody
+    could read any more (every MCP call: 401 until a restart).
+
+    A lock next to the token file covers a second engine on other ports with the same data folder; the port
+    check covers another program (or an engine of another folder) on ours."""
+    global _instance_lock
+    from blackwall import security
+    if _instance_lock is None:
+        path = security.TOKEN_PATH.with_name(security.TOKEN_PATH.name + ".lock")
+        try:
+            import fcntl
+            path.parent.mkdir(parents=True, exist_ok=True)
+            f = open(path, "a")   # noqa: SIM115 - held for the life of the process
+        except (ImportError, OSError):
+            f = None              # no flock here (Windows) or an unwritable folder: the port check remains
+        if f is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                raise AlreadyRunning(
+                    f"Blackwall is already running with this data folder ({path.parent}). Use that one, or close "
+                    "it first; for a second, separate instance give it its own --db and ports.") from None
+            except OSError:
+                f.close()         # a file system without locks
+            else:
+                _instance_lock = f
+    host = connect_host(listen_host)
+    for name, port in (("web UI", web_port), ("proxy", proxy_port), ("agent proxy", agent_port)):
+        if port and port_open(host, port):
+            release_instance()
+            raise AlreadyRunning(f"Port {port} ({name}) is already in use, maybe by another Blackwall. "
+                                 "Nothing was started; close it or choose other ports.")
+
+
+def release_instance() -> None:
+    global _instance_lock
+    if _instance_lock is not None:
+        _instance_lock.close()
+        _instance_lock = None
+
+
 class WebServer:
     """uvicorn in a background thread, with clean shutdown."""
 

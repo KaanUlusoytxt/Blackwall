@@ -203,6 +203,18 @@ def h2server(tmp_path):
     srv.close()
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_leaves_no_state():
+    """A module's config changes (scope!) and minted agent tokens end with it, so any subset of the test files
+    passes in any order (the suite can be split and run in parallel)."""
+    from blackwall import config, security
+    before = dict(config.load())
+    yield
+    config.save(before)
+    for t in security.list_minted():
+        security.revoke_minted(t["id"])
+
+
 @pytest.fixture
 def api():
     """FastAPI test client authenticated like a local client (MCP)."""

@@ -200,6 +200,7 @@ class Browser:
         self._next = 0
         self._lock = threading.Lock()
         self._pending: dict[int, dict] = {}
+        self._waiting: set[int] = set()     # calls someone still waits for; a later answer is dropped
         self._events: list[dict] = []
         self._base = 0      # absolute sequence number of _events[0]: marks stay valid after trimming
         self._cond = threading.Condition()
@@ -249,7 +250,8 @@ class Browser:
     def _push(self, msg: dict) -> None:
         with self._cond:
             if "id" in msg:
-                self._pending[msg["id"]] = msg
+                if msg["id"] in self._waiting:
+                    self._pending[msg["id"]] = msg
             else:
                 self._events.append(msg)
                 if len(self._events) > MAX_EVENTS:
@@ -266,22 +268,29 @@ class Browser:
             msg: dict[str, Any] = {"id": mid, "method": method, "params": params or {}}
             if session:
                 msg["sessionId"] = session
+            with self._cond:
+                self._waiting.add(mid)
             try:
                 self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
             except (OSError, ValueError) as exc:
                 # BrokenPipeError: the browser exited (e.g. the user closed its window);
                 # ValueError: our end of the pipe was already closed by close()
+                with self._cond:
+                    self._waiting.discard(mid)
                 raise CDPError(f"browser exited before {method} ({type(exc).__name__})") from exc
         deadline = time.monotonic() + (timeout or self.timeout)
         with self._cond:
-            while mid not in self._pending:
-                if self._closed:
-                    raise CDPError(f"browser exited during {method}")
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise CDPError(f"timeout waiting for {method}")
-                self._cond.wait(left)
-            res = self._pending.pop(mid)
+            try:
+                while mid not in self._pending:
+                    if self._closed:
+                        raise CDPError(f"browser exited during {method}")
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise CDPError(f"timeout waiting for {method}")
+                    self._cond.wait(left)
+                res = self._pending.pop(mid)
+            finally:
+                self._waiting.discard(mid)
         if "error" in res:
             raise CDPError(f"{method}: {res['error'].get('message')}")
         return res.get("result", {})
