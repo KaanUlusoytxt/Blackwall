@@ -43,9 +43,31 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+PATH_VARS = ("BLACKWALL_DB", "BLACKWALL_CONFIG", "BLACKWALL_HOME", "BLACKWALL_TOKEN_FILE", "BLACKWALL_AGENT_TOKEN_FILE",
+             "BLACKWALL_PLUGINS")
+
+
+def _check_listen(args: argparse.Namespace) -> None:
+    ports = {"--web-port": args.web_port, "--proxy-port": args.proxy_port, "--agent-proxy-port": args.agent_proxy_port}
+    for name, port in ports.items():
+        if not 1 <= port <= 65535:
+            raise SystemExit(f"{name}: {port} is not a port (1-65535)."
+                             + (" It defaults to the proxy port + 1; give another one." if name == "--agent-proxy-port" else ""))
+    if args.agent_proxy_port in (args.proxy_port, args.web_port):
+        raise SystemExit("The agent proxy port must differ from the proxy and web ports (--agent-proxy-port).")
+    if args.web_port == args.proxy_port:
+        raise SystemExit("The web port and the proxy port must differ (--web-port, --proxy-port).")
+    if ":" in args.listen_host:
+        raise SystemExit(f"--listen-host {args.listen_host}: IPv6 listen addresses are not supported; "
+                         "use 127.0.0.1 (or 0.0.0.0 in a container).")
+
+
 def configure_env(args: argparse.Namespace) -> None:
     """Pin the DB path and ports for this process and its children (the addon)."""
     # Must run before any `blackwall` module that reads BLACKWALL_DB is imported.
+    for var in PATH_VARS:        # the proxy child runs in the data directory: a relative path would name another file there
+        if os.environ.get(var):
+            os.environ[var] = os.path.abspath(os.path.expanduser(os.environ[var]))
     if args.db:
         os.environ["BLACKWALL_DB"] = os.path.abspath(os.path.expanduser(args.db))
     elif not os.environ.get("BLACKWALL_DB"):
@@ -58,8 +80,7 @@ def configure_env(args: argparse.Namespace) -> None:
     if not args.agent_proxy_port:
         os.environ.pop("AGENT_PROXY_PORT", None)   # not given: proxy port + 1
         args.agent_proxy_port = config.agent_proxy_port(args.proxy_port)
-    if args.agent_proxy_port == args.proxy_port or args.agent_proxy_port == args.web_port:
-        raise SystemExit("The agent proxy port must differ from the proxy and web ports (--agent-proxy-port).")
+    _check_listen(args)
     os.environ["AGENT_PROXY_PORT"] = str(args.agent_proxy_port)   # the agent browser + the proxy child use it
     os.environ["WEB_PORT"] = str(args.web_port)
     os.environ["BLACKWALL_LISTEN_HOST"] = args.listen_host   # the proxy child's internal-address guard reads it
@@ -74,60 +95,70 @@ def run_headless(args: argparse.Namespace) -> int:
     except launch.AlreadyRunning as exc:
         print(exc, file=sys.stderr)
         return 1
-    proxy = launch.start_proxy(args.proxy_port, host, args.agent_proxy_port)
-    web = launch.WebServer(host, args.web_port)
-    web.start()
 
     done = threading.Event()
-    cleaned = threading.Event()
-
-    def cleanup() -> None:
-        if cleaned.is_set():
-            return
-        cleaned.set()
-        launch.close_browsers()
-        launch.stop_proxy(proxy)
-        web.stop()
 
     def on_signal(signum, frame) -> None:  # noqa: ANN001
         done.set()
 
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    # Before the proxy is started: from then on every way out goes through the cleanup below.
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):       # HUP: the terminal was closed (Windows has none)
+        sig = getattr(signal, name, None)
         try:
-            signal.signal(sig, on_signal)
+            if sig is not None and not (name == "SIGHUP" and signal.getsignal(sig) == signal.SIG_IGN):    # nohup
+                signal.signal(sig, on_signal)
         except (ValueError, OSError):
             pass
 
+    proxy = launch.start_proxy(args.proxy_port, host, args.agent_proxy_port)
+    web = None
+    try:
+        web = launch.WebServer(host, args.web_port)
+        web.start()
+        return _serve(args, proxy, done)
+    finally:
+        launch.close_browsers()
+        launch.stop_proxy(proxy)
+        if web is not None:
+            web.stop()
+
+
+def _serve(args: argparse.Namespace, proxy, done: threading.Event) -> int:
+    """Wait for the listeners, print where they are, then run until ``done`` is set or the proxy dies."""
+    from blackwall import launch
+
+    host = args.listen_host
     dial = launch.connect_host(host)
-    if not launch.wait_port(dial, args.web_port):
+    web_up = launch.wait_port(dial, args.web_port, stop=done)
+    if done.is_set():
+        return 0
+    if not web_up:
         print("Failed to start the web server (is the port in use?).", file=sys.stderr)
-        cleanup()
         return 1
-    if not launch.wait_port(dial, args.proxy_port, timeout=15.0):
+    if not launch.wait_port(dial, args.proxy_port, timeout=15.0, stop=done) and not done.is_set():
         print(f"Warning: proxy not visible on port {args.proxy_port} (is it in use?).",
               file=sys.stderr)
 
-    if not launch.wait_port(dial, args.agent_proxy_port, timeout=5.0):
+    if not launch.wait_port(dial, args.agent_proxy_port, timeout=5.0, stop=done) and not done.is_set():
         print(f"Warning: agent proxy listener not visible on port {args.agent_proxy_port}; "
               "the agent browser will refuse to open.", file=sys.stderr)
 
+    if done.is_set():
+        return 0
     print(f"Proxy  : http://{dial}:{args.proxy_port}  (browser/device proxy setting)")
     print(f"Agent  : http://{dial}:{args.agent_proxy_port}  (AI agent browser only; scope-strict, never loopback)")
     print(f"Web UI : http://{dial}:{args.web_port}")
     print(f"Login  : {launch.login_url(host, args.web_port)}   (one-time link: open it in your browser)")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    if host not in ("127.0.0.1", "localhost"):
         print(f"Warning: listening on {host} — anyone who can reach these ports can use the "
               "proxy; publish them on 127.0.0.1 only (see README).", file=sys.stderr)
     sys.stdout.flush()
-    try:
-        # Wake up regularly: also notice a proxy that died on its own.
-        while not done.wait(1.0):
-            if proxy.poll() is not None:
-                print("The proxy process exited; shutting down.", file=sys.stderr)
-                break
-    finally:
-        cleanup()
+    # Wake up regularly: also notice a proxy that died on its own.
+    while not done.wait(1.0):
+        if proxy.poll() is not None:
+            print("The proxy process exited; shutting down.", file=sys.stderr)
+            break
     return 0
 
 

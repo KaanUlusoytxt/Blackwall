@@ -17,6 +17,7 @@ addon while it runs (mitmproxy rebuilds its listeners when ``mode`` changes):
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Optional
@@ -53,6 +54,8 @@ def normalize_settings(data, strict: bool = False) -> dict:
         m = _REVERSE.fullmatch(r)
         if not m or not (1 <= int(m.group(3)) <= 65535):
             errors.append(f"reverse listener must look like https://target.com@8081: {r}")
+    bad = [h for h in out["passthrough"] if not _compiles(h)]
+    errors += [f"invalid pass-through pattern: {h}" for h in bad]
     if errors:
         if strict:
             raise ValueError("; ".join(errors))
@@ -61,7 +64,18 @@ def normalize_settings(data, strict: bool = False) -> dict:
         out["reverse"] = [r for r in out["reverse"] if _REVERSE.fullmatch(r)]
         if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
             out["client_cert"] = ""
+        if bad:     # one broken entry must not keep the proxy from applying the rest (the upstream!)
+            logging.getLogger("blackwall.netcfg").warning("ignoring invalid pass-through pattern(s): %s", ", ".join(bad))
+            out["passthrough"] = [h for h in out["passthrough"] if h not in bad]
     return out
+
+
+def _compiles(entry: str) -> bool:
+    try:
+        re.compile(host_pattern(entry), re.IGNORECASE)
+        return True
+    except (re.error, OverflowError, RecursionError):
+        return False
 
 
 def host_pattern(h: str) -> str:
@@ -153,9 +167,11 @@ def apply_env(settings: dict) -> None:
             up = f"{scheme}://{quote(user, safe='')}:{quote(password, safe='')}@{rest}"
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             os.environ[k] = up
+        for k in ("ALL_PROXY", "all_proxy"):
+            os.environ.pop(k, None)
         # Everything the tools send goes upstream, localhost targets included (as in Burp).
         for k in ("NO_PROXY", "no_proxy"):
             os.environ.pop(k, None)
     else:
-        for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
             os.environ.pop(k, None)

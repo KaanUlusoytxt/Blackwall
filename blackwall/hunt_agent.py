@@ -177,10 +177,13 @@ _GENERIC_NAME = (r"(?:[A-Za-z0-9]+[-_])*(?:" + _GENERIC_WORDS + r")(?:[-_][A-Za-
                  r"|[a-z0-9]+(?-i:Token|Key|Secret|Session|Cookie)")
 _GENERIC_NAME_RE = re.compile(_GENERIC_NAME, re.I)
 _KEY_ALT = "|".join(re.escape(k) for k in sorted(_SECRET_KEYS, key=len, reverse=True)) + "|" + _GENERIC_NAME
-_JSON_SECRET = re.compile(r'(?i)("(?:' + _KEY_ALT + r')"\s*:\s*)("(?:[^"\\]|\\.)*")')
+# A name is looked at only when it is at most 256 characters long: on a hostile page of "key-key-key-..." the name
+# patterns take time quadratic in its length.
+_JSON_SECRET = re.compile(r'(?i)("(?=[^"\\]{1,256}")(?:' + _KEY_ALT + r')"\s*:\s*)("(?:[^"\\]|\\.)*")')
 # the same inside a JSON-escaped string (also when its value holds escaped backslashes):
 # \"password\": \"hunter2\"   /   \"access_token\": \"ab\\/cd\"
-_JSON_SECRET_ESC = re.compile(r'(?i)(\\"(?:' + _KEY_ALT + r')\\"\s*:\s*\\")((?:[^"\\]|\\\\|\\(?!"))*)(\\")')
+# (one reading per backslash: a second alternative for a pair of them makes a hostile page exponential)
+_JSON_SECRET_ESC = re.compile(r'(?i)(\\"(?=[^"\\]{1,256}\\")(?:' + _KEY_ALT + r')\\"\s*:\s*\\")((?:[^"\\]|\\(?!"))*)(\\")')
 # credential headers: at a line start, after a real newline or after an ESCAPED one (\n inside JSON text);
 # the value ends at the line end, an escaped \n, or the closing quote
 _HEADER_KEYS = ("set-cookie", "cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
@@ -189,11 +192,11 @@ _HEADER_LINE = re.compile(
     r'(?i)((?<![A-Za-z0-9_-])|(?<=\\n)|(?<=\\r))(' + "|".join(re.escape(k) for k in _HEADER_KEYS) +
     r')(\s*[:=]\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
 _HEADER_GENERIC = re.compile(
-    r'(?im)(^|(?<=\\n)|(?<=\\r)|(?<=^")|(?<=[\[,]\s")|(?<=: "))((?:' + _GENERIC_NAME + r'))(\s*:\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
+    r'(?im)(^|(?<=\\n)|(?<=\\r)|(?<=^")|(?<=[\[,]\s")|(?<=: "))(?=[A-Za-z0-9_-]{1,256}\s*:)((?:' + _GENERIC_NAME + r'))(\s*:\s*)(?:(?!\\[nrt"]|[\r\n"]).)+')
 _QS_SECRET = re.compile(r"(?i)\b(token|access_token|api[_-]?key|apikey|password|passwd|secret|session|sessionid|auth|jwt)="
                         r"[^&\s\"'\\]+")
 # query / form parameters: any credential-looking name (+ sid, code) right after ? & or ;
-_QS_GENERIC = re.compile(r"(?i)(?<=[?&;])((?:[A-Za-z0-9_.-]*?(?:token|session|sessid|sid|key|auth|secret|passw(?:or)?d|jwt|csrf|code)"
+_QS_GENERIC = re.compile(r"(?i)(?<=[?&;])(?=[A-Za-z0-9_.-]{1,256}=)((?:[A-Za-z0-9_.-]*?(?:token|session|sessid|sid|key|auth|secret|passw(?:or)?d|jwt|csrf|code)"
                          r"[A-Za-z0-9_.-]*))=[^&\s\"'\\]+")
 _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
@@ -214,7 +217,7 @@ def _jwt_sub(m: "re.Match[str]") -> str:
 
 
 def _secret_name(name: Any) -> bool:
-    return isinstance(name, str) and (name.lower() in _SECRET_KEYS or bool(_GENERIC_NAME_RE.fullmatch(name)))
+    return isinstance(name, str) and len(name) <= 256 and (name.lower() in _SECRET_KEYS or bool(_GENERIC_NAME_RE.fullmatch(name)))
 
 
 _API_KEY_SHAPE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{8,}")      # API keys and OAuth sk-ant-oat.. / sk-ant-ort..
@@ -236,12 +239,10 @@ class Redactor:
         s = str(value if value is not None else "")
         st = s.lstrip()
         if st[:1] in ("{", "[") and len(s) < 5_000_000:
-            try:
+            with contextlib.suppress(ValueError, RecursionError):      # (nested too deep: the patterns below only)
                 parsed = json.loads(s)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                s = json.dumps(self.obj(parsed), ensure_ascii=False)
+                if isinstance(parsed, (dict, list)):
+                    s = json.dumps(self.obj(parsed), ensure_ascii=False)
         s = _HEADER_LINE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]", s)
         s = _HEADER_GENERIC.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]", s)
         s = _BEARER.sub(lambda m: f"{m.group(1)} [redacted]", s)
@@ -307,9 +308,14 @@ def _host(url: str) -> str:
         return ""
 
 
+# How every output file writes a lone surrogate (a target's "\ud83d" cut out of an emoji): as that escape text,
+# which is valid JSON. UTF-8 has no form for it, and one such answer used to end the run.
+LONE_SURROGATES = "backslashreplace"
+
+
 def _atomic_write(path: str, text: str) -> None:
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", errors=LONE_SURROGATES) as f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -679,8 +685,11 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
     prompt = (f"Target: {args.target}\nTest this target for vulnerabilities as described in your "
               f"instructions. Record findings with record_finding (with a proof) and call finish when done.")
     async for msg in query_fn(prompt=prompt, options=options):
-        line = redactor.obj(_jsonable(msg))
-        transcript.write(json.dumps(line, ensure_ascii=False) + "\n")
+        try:
+            line = json.dumps(redactor.obj(_jsonable(msg)), ensure_ascii=False)
+        except (ValueError, RecursionError) as exc:       # never the reason to end a run
+            line = json.dumps({"_type": type(msg).__name__, "not_logged": type(exc).__name__})
+        transcript.write(line + "\n")
         transcript.flush()
         _observe(msg, state, counts)
 
@@ -724,7 +733,8 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
         try:
-            with open(os.path.join(out, "transcript.jsonl"), "w", encoding="utf-8") as transcript:
+            with open(os.path.join(out, "transcript.jsonl"), "w", encoding="utf-8",
+                      errors=LONE_SURROGATES) as transcript:
                 try:
                     await asyncio.wait_for(
                         _drive(args, query_fn or _default_query, state, findings, transcript, redactor, counts),
