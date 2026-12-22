@@ -18,6 +18,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, proof, security
+from blackwall.web.common import _agent_may_read_flow, _url_host
 
 router = APIRouter()
 
@@ -184,6 +185,16 @@ def _candidate(reason: str, ids: Optional[list[int]] = None) -> dict:
     return {"passed": False, "reason": reason, "replay_flow_ids": ids or []}
 
 
+def _check_replay_host(rows: dict, ids: list[int], host: str) -> None:
+    """The proof's flows are replayed to their URL's host, which a proxied request's Host header names;
+    ``proof.check_flows`` judged the ``host`` column, the connected host. Both must be the finding's host. Raises
+    ProofError; the message does not tell the other name."""
+    for i in ids:
+        if config.canon_host(_url_host(rows[i]["url"])) != config.canon_host(host):
+            raise proof.ProofError(f"flow {i} was sent to {host} but its URL names another host: a replay would go "
+                                   f"there, not to the finding's host")
+
+
 def _check_ids(ids: list[int], host: str, in_scope):
     try:
         return proof.check_flows(ids, host, in_scope)
@@ -221,6 +232,7 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
+        _check_replay_host(rows, ids, f["host"])
         proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
@@ -364,6 +376,7 @@ def api_finding_record(body: dict, request: Request):
     rows = _check_ids(ids, host, in_scope)
     if p:
         try:
+            _check_replay_host(rows, proof.proof_flow_ids(p), host)
             proof.check_proof_flows(p, rows, m.url, agentpolicy.owner_key(key, label) if agent else None, m.vuln_class)
         except proof.ProofError as exc:
             raise HTTPException(400, str(exc))
@@ -440,13 +453,16 @@ def _session_row(fid: int, f: dict, prim, in_scope):
     out-of-scope flow is as absent as an unknown id) and it is on the origin of the finding's own request."""
     rows = proof.load_flows([fid])
     r = rows.get(fid)
-    if r is None or not in_scope(str(r["host"]).lower()):
+    if r is None or not in_scope(str(r["host"]).lower()) or not _agent_may_read_flow(dict(r)):
         raise HTTPException(404, f"session_from_flow_id={fid}: no such flow in History")
     want = (str(prim["scheme"]).lower(), str(prim["host"]).lower(), int(prim["port"]))
     got = (str(r["scheme"]).lower(), str(r["host"]).lower(), int(r["port"]))
     if got != want:
         raise HTTPException(400, f"session_from_flow_id={fid} is on another origin ({got[0]}://{got[1]}:{got[2]}) than "
                                  f"the finding ({want[0]}://{want[1]}:{want[2]}): a session is never sent to another host")
+    if config.canon_host(_url_host(r["url"])) != config.canon_host(want[1]):    # the name its cookies belong to
+        raise HTTPException(400, f"session_from_flow_id={fid} was sent to {want[1]} but its URL names another host: "
+                                 "a session is never sent to another host")
     return r
 
 
@@ -491,6 +507,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
+        _check_replay_host(rows, ids, f["host"])
         proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
     except proof.ProofError as exc:
         return base | _inconclusive(f"the proof cannot be replayed now: {exc}") | {"recorded": False}

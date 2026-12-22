@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, db, hostguard, httpsend, netguard, payloads, session, tools
+from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, session, tools
 from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
@@ -52,6 +52,9 @@ class IntruderStart(BaseModel):
     save_history: bool = True             # write every request to History (source "intruder")
     # AGENT calls only: Host header / request line may name hosts outside the scope (hostguard; audited)
     allow_foreign_host: bool = False
+    # refuse a request whose request line is an absolute URL of another host than ``host`` (the MCP server sets it: its
+    # allow-list judged ``host``, and an absolute URL in the request line wins over it)
+    stay_on_host: bool = False
 
 
 INTRUDER_HISTORY_BATCH = 100   # flows per History write (one transaction)
@@ -188,6 +191,8 @@ async def _run_intruder(job_id: str) -> None:
                     if job["http2"]:
                         headers, _ = httpsend.strip_h2_headers(headers)
                     url = _intruder_url(job["scheme"], job["host"], job["port"], headers, path)
+                    if job["stay_on_host"] and not _same_host(url, job["host"]):
+                        raise PermissionError(OTHER_HOST_WHY)
                     resp, _req, sent_raw, notes = await session.send_async(
                         client, tool="intruder", method=method, url=url, headers=headers,
                         body=body, follow_redirects=job["follow_redirects"],
@@ -295,6 +300,15 @@ def _intruder_url(scheme: str, host: str, port: int, headers: list, path: str) -
     return tools.resolve_url(scheme, host or tools.host_header(headers), port, path)
 
 
+OTHER_HOST_WHY = "the request line names another host than the target; request not sent"
+
+
+def _same_host(url: str, host: str) -> bool:
+    """Does ``url`` go to ``host`` (one spelling for both; a name that is none matches nothing)?"""
+    want = config.canon_host(tools.clean_host(host)[0])
+    return bool(want) and config.canon_host(httpx.URL(url).host or "") == want
+
+
 def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optional[dict], list[list[str]]]:
     """(segments, defaults, recursive spec, cases): the attack's concrete payload combinations. Shared
     with the agent policy, which charges and describes exactly this list. Raises ValueError / re.error."""
@@ -370,6 +384,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "extract": [rx for rx in cfg.grep_extract if rx],
         "recursive": recursive,
         "agent": is_agent,
+        "stay_on_host": cfg.stay_on_host,
         "allow_unsafe": allow_unsafe,
         "last_extract": None,
         "stopped": None,

@@ -109,7 +109,8 @@ def run_intruder(
         attack: "sniper" | "battering" | "pitchfork" | "cluster".
         target: target "https://host:port" (if omitted, taken from the Host header with its port; scheme
             http when that port is 80, else https: give target="http://host:port" for plain http on
-            another port; the result's scheme_note says when https was assumed for a custom port).
+            another port; the result's scheme_note says when https was assumed for a custom port). A request whose
+            request line is an absolute URL of another host than the target is not sent (its row says so).
         grep: strings to search in the response body; each is flagged present/absent per result.
         concurrency: number of concurrent requests (default 10).
         timeout: per-request timeout (s).
@@ -155,6 +156,8 @@ def run_intruder(
         "follow_redirects": False,
         "grep": grep or [],
         "use_jar": bool(use_jar),
+        # The allow-list judged ``host``: an absolute URL of another host in the request line must not win over it.
+        "stay_on_host": True,
     }
     if allow_foreign_host:
         payload["allow_foreign_host"] = True
