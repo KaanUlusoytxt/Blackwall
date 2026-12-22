@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from blackwall.proof.base import ProofError
 from blackwall.proof.flows import (
-    _cookie_diff, _cookies_of, _headers_of, _params_of, _plain_value, _scrub, _set_cookie, _shown,
+    _cookie_diff, _cookies_of, _headers_of, _params_of, _plain_value, _plain_values, _scrub, _set_cookie, _shown,
     one_param_variant,
 )
 
@@ -150,6 +150,27 @@ _PROBE_LABELS = ("engine probe: the comparison with fresh literals that make it 
                  "engine probe 2: the same two fresh numbers in the order that makes it FALSE")
 
 
+def _added_to_one(rows: dict, pname: str, oid: int, ids: tuple) -> bool:
+    """Parameter ``pname`` is sent several times (id=1&id=5, a JSON array) and in every flow of ``ids`` the SAME one of
+    its values, and only that one, is the original's with something added. No comparison may reach from one value into
+    the next (they are read as one text elsewhere; the target never reads them so)."""
+    orig = _plain_values(rows[oid], pname)
+    where = set()
+    for i in ids:
+        vals = _plain_values(rows[i], pname)
+        changed = [n for n, (a, b) in enumerate(zip(orig, vals)) if a != b]
+        if len(vals) != len(orig) or len(changed) != 1 or not vals[changed[0]].startswith(orig[changed[0]]):
+            return False
+        where.add(changed[0])
+        spans, pos = [], 0
+        for v in vals:
+            spans += [(pos + s, pos + e) for s, e, _t, _m in _b_parts(v)]
+            pos += len(v) + 1
+        if spans != [(s, e) for s, e, _t, _m in _b_parts("\n".join(vals))]:
+            return False
+    return len(where) == 1
+
+
 def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
     """The static rule of a differential (above). -> {pname, true, k}: the true flow the engine builds its own probe
     from and the index of its comparison that flips. Raises ProofError."""
@@ -228,7 +249,7 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
                              f"after it: {BOOLEAN_HOWTO}")
         # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
         # word a filter blocks) says nothing about how the page answers the payload
-        if ov and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
+        if ov and not _added_to_one(rows, pname, oid, (*trues, *falses)) and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
             raise ProofError(f"the {'true' if bad[0] in trues else 'false'} value of {name} ({q(bad[0])}) does not start "
                              f"with the original value ({qo}): each of the four values must be the "
                              f"original with the condition added to it (1 / 1 AND 1=1, bob / bob' AND 'a'='a): "

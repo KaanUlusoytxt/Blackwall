@@ -19,9 +19,10 @@ _PROOF_SOURCES = ("repeater", "intruder", "proof")     # flows an agent's own re
 
 
 def _num_in(value: str, x: float) -> bool:
-    """The decimal number ``x`` stands in ``value`` as a number of its own (SLEEP(3), 3, pg_sleep(3.0), not 13 / 3.5)."""
+    """The decimal number ``x`` stands in ``value`` as a number of its own (SLEEP(3), 3, pg_sleep(3.0), '00:00:03', not
+    13 / 3.5 / 0.03)."""
     t = str(int(x)) if x == int(x) else repr(x)
-    return re.search(r"(?<![\d.])" + re.escape(t) + r"(?:\.0+)?(?![\d]|\.\d)", value) is not None
+    return re.search(r"(?<![\d.])0*" + re.escape(t) + r"(?:\.0+)?(?![\d]|\.\d)", value) is not None
 
 
 def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None,
