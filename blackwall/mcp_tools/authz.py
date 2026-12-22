@@ -8,6 +8,8 @@ from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import _job_id_ok, _url_host
 from blackwall.mcp_tools.render import _clip, _mask_rows_url
 
+MAX_FLOW_IDS = 500             # the engine reads this many flow_ids per job and ignores the rest
+
 
 def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
     """Compact verdict rows + summary counts of an authz job (no cookies, no raw dumps). An "enforced" replay
@@ -247,10 +249,12 @@ def run_authz(
     engine._check_blackwall_running()
     if not flow_ids and not host:
         raise ValueError("give flow_ids or host (+ path_prefix)")
+    if len(flow_ids or []) > MAX_FLOW_IDS:
+        raise ValueError(f"at most {MAX_FLOW_IDS} flow_ids per call, got {len(flow_ids)}: split them over several calls")
     if host:
         engine._require_allowed(host)
     with engine._client() as c:
-        for fid in (flow_ids or [])[:500]:
+        for fid in flow_ids or []:
             fr = c.get(f"/api/flows/{fid}")
             engine._raise_for(fr)
             engine._require_allowed(_url_host(fr.json().get("url", "")))

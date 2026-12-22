@@ -121,6 +121,11 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     selected = _scan_bases(conn, sb, window)
     if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
+        # The replay goes to the URL's host, which a proxied request's Host header names; the History column is the
+        # connected host. The MCP allow-list judged only ``host``: a flow whose URL names another one is not tested.
+        if host and not flow_ids:
+            selected = [(f, b) for f, b in selected
+                        if config.canon_host(httpx.URL(b.url).host or "") == config.canon_host(host)]
     cap = max(1, min(int(max_requests), 1000))
     writes: list = []
     if skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
