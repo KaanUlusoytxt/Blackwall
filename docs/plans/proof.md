@@ -100,10 +100,14 @@ where it does not have to (`proof/scripturl.py`): the marker is the WHOLE value 
 `<a href>` (runs on a click), and reads, after a browser's decoding (character references, dropped tabs / newlines and
 leading control characters), as `javascript:` plus one simple call (`alert('zq')`). Checked with Chromium and Firefox;
 neither runs one in img / script / embed / video `src`, link `href`, object `data`, a meta refresh or `data-*`. Refused:
-anything before or after the marker in the value, `sandbox` / `srcdoc`, a link with `target`, `download` or `onclick`, a
-`<base target>`, an element inside a comment, raw text, `<template>`, SVG / MathML, `<select>` or media / object
-fallback, a page that is not text/html, a Content-Security-Policy that may block it, markup the tokenizer does not follow.
-Whether the link is visible is for a human.
+anything before or after the marker in the value, `sandbox` / `srcdoc`, a link with `target` or `download`, a link with
+`onclick`, `contenteditable` or `inert` on itself or on an element around or inside it, a link with a control (such as
+`<button>`) in it, a `<base target>`, an element inside a comment, raw text, `<template>`, SVG / MathML, `<select>`,
+`<button>` or media / object fallback, a page with a `<frameset>`, a page that is not text/html, a
+Content-Security-Policy that may block it, markup the tokenizer does not follow. In the marker: a character reference
+without its semicolon and anything that is not printable ASCII once decoded (Python and browsers read those differently).
+The engine reads only the markup: whether the link is visible, and whether a handler added by a script or a style of the
+page blocks the click, is for a human; the stored reason says so.
 
 **Template injection with `differential`.** The original is a plain value and a true condition adds nothing to the page:
 `1` / `1{% if 1 == 1 %}{% else %}2{% endif %}` / ... `2 == 2`, `1 == 2`, `2 == 3`. `1{{1==1}}` prints `True` and fails the

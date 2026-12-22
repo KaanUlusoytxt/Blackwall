@@ -34,6 +34,9 @@ def _prove(page, marker=JS, headers=HTML, vuln_class="xss"):
     ("<script>if (1<2) { var s = '<b>'; }</script><!-- <x --><iframe src=\"@\"></iframe>", "when the page loads"),
     ('<p>@</p><a class=x href="@">open @</a>', "when the link is clicked"),
     ('<a href="@" target="_self">open</a>', "when the link is clicked"),
+    ('<div onclick="x()"><p>menu<br></p></div><button><svg><path d="M0"/></svg></button><a href="@"><b>x</b></a>'
+     '<i onclick="x()">y</i>', "when the link is clicked"),
+    ('<body onclick="return false"><div contenteditable><iframe src="@"></iframe></div>', "when the page loads"),
 ])
 def test_a_javascript_url_that_runs_is_proven(page, how):
     r = _prove(page)
@@ -74,6 +77,24 @@ NOT_RUN = {
     "inside a tag's value": "<div title='<iframe src=\"@\"></iframe>'>x</div>",
     "svg style holds markup": '<svg><style><a title="</style></svg><iframe src=@ >">x</a></svg>',
     "script with <!-- <script": '<script><!-- <script> </script> <iframe src="@"></iframe> --></script>',
+    **{f"{el} in {box}": f"<{box}>{tag}</{box}>" for box in ("object", "video", "audio", "canvas", "button", "frameset")
+       for el, tag in (("link", '<a href="@">x</a>'), ("iframe", '<iframe src="@"></iframe>'))},
+    "video left open": '<video><div></video><a href="@">x</a>',
+    "svg desc left open": '<svg><desc></svg><a href="@">x</a>',
+    "CDATA": '<svg><![CDATA[ > ]]></svg><iframe src="@"></iframe>',
+    "a click handler around": '<div onclick="return false"><p>y</p><a href="@">x</a></div>',
+    "a click handler around, left open": '<span onclick="return false"><div></span><a href="@">x</a>',
+    "a click handler around, end tag ignored": '<div onclick="return false"><table><tr><td></div><a href="@">x</a>',
+    "a click handler inside": '<a href="@"><span onclick="return false">x</span></a>',
+    "a click handler on a later body tag": '<a href="@">x</a><body onclick="return false">',
+    "a button inside": '<a href="@"><button>x</button></a>', "inert": '<div inert><a href="@">x</a></div>',
+    "contenteditable": '<div contenteditable><a href="@">x</a></div>',
+    "after a frameset": '<frameset cols="*"><frame src="/b"></frameset><a href="@">x</a>',
+    "iframe after a frameset": '<frameset cols="*"><frame src="/b"></frameset><iframe src="@"></iframe>',
+    "before a frameset": '<a href="@"></a><frameset cols="*"></frameset>',
+    "a window named ' _self'": '<a target=" _self" href="@">x</a>',
+    "a very long character reference": f'<a target="&#{"9" * 5000};" href="@">x</a>',
+    "a very long reference in a meta tag": f'<meta http-equiv="&#{"9" * 5000};"><iframe src="@"></iframe>',
     "an unfinished tag": '<iframe src="@"', "meta CSP": '<meta http-equiv="Content-Security-Policy" '
     'content="default-src \'self\'"><iframe src="@"></iframe>',
 }
@@ -92,6 +113,9 @@ def test_a_javascript_url_that_does_not_surely_run_is_not_proven(case):
     "java script:alert('x')", "java&#1;script:alert('x')", "java&#x01;script:alert('x')", "javascript&amp;colon;alert('x')",
     "javascript%3Aalert('x')", "xjavascript:alert('x')", "vbscript:alert('x')", "javascript;alert('x')", "//x/'javascript:",
     "data:text/html,'x'", "javascript:", "javascript:'x'", "javascript:alert('x' is not found", "javascript:alert('x')'",
+    "javascript:alert(&quotzq&quot)//'", "javascript:alert(&nbsp1)//'", "javascript:alert('x')//&notit;",
+    "javascript:\x85alert('x')", "javascript:\x1calert('x')", "javascript:alert('x')//\u2028)(",
+    "javascript:alert('x')//\u2029)(", "javascript:alert('x')//&#x2028;)(", "\0javascript:alert('x')",
     "javascript:alert(nosuchname,'x')", "javascript:return('x')", "javascript:%61lert('x')", "javascript://alert('x')",
 ])
 def test_a_broken_scheme_or_code_is_not_proven(marker):
