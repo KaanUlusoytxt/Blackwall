@@ -72,6 +72,15 @@ def test_content_length_as_written_without_te(api, wire):
     assert f["error"]
 
 
+def test_the_sent_pane_shows_typed_letters_as_typed(api, wire):
+    f, got = _send(api, wire, f"GET /ü HTTP/1.1\nHost: 127.0.0.1:{wire.port}\nTransfer-Encoding: x\nX: café\n\n")
+    assert f["verbatim"] and got.startswith("GET /ü HTTP/1.1\r\n".encode()) and "X: café\r\n".encode() in got
+    assert f["sent_raw"].startswith("GET /ü HTTP/1.1\r\n") and "\r\nX: café\r\n" in f["sent_raw"]
+    # bytes that are not UTF-8 are still shown one character each
+    f, got = _send(api, wire, f"POST / HTTP/1.1\nHost: 127.0.0.1:{wire.port}\nTransfer-Encoding: x\n\n{{{{hex:ff41}}}}")
+    assert got.endswith(b"\r\n\r\n\xffA") and f["sent_raw"].endswith("\r\n\r\n\xffA")
+
+
 def test_global_headers_in_verbatim_mode(api, wire):
     from blackwall import config
     data = dict(config.load())

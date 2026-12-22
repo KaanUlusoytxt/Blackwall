@@ -123,7 +123,10 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     finally:
         conn.close()
     detail["session_notes"] = notes
-    detail["sent_raw"] = wire.decode("latin-1")
+    try:                                                      # as httpsend.render_sent shows it
+        detail["sent_raw"] = wire.decode("utf-8")
+    except UnicodeDecodeError:
+        detail["sent_raw"] = wire.decode("latin-1")
     detail["verbatim"] = True
     detail.update(_host_info(pre))
     return detail

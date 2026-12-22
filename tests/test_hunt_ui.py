@@ -583,17 +583,26 @@ def test_discovery_hits_of_the_old_project_do_not_come_back(state, in_flight):
     assert out == [1, 0, 0, [False, True, ""], False, True]
 
 
-@pytest.mark.parametrize("source,kept", [("proxy", False), ("agent-proxy", False), ("repeater", True)])
+@pytest.mark.parametrize("source,kept", [("proxy", False), ("agent-proxy", False), ("repeater", True), ("proof", True)])
 def test_a_captured_chunked_request_loads_without_transfer_encoding(source, kept):
     from blackwall import rawrequest
     f = {"method": "POST", "source": source, "req_headers": [["Host", "a.test"], ["Transfer-Encoding", "chunked"]],
          "req_body": {"size": 3, "text": "a=1", "base64": None}}
     texts = _page("""current = flow(1, undefined, %s); $("#intr-load").click();
-      done([repInitFromFlow(current).raw, $("#intr-req").value]);""" % json.dumps(f))
+      done([repInitFromFlow(current).raw, $("#intr-req").value, raceRawFromFlow(current)]);""" % json.dumps(f))
     for x in texts:
         assert ("Transfer-Encoding" in x) is kept and ("Transfer-Encoding body sent as written" in rawrequest.raw_reasons(x)) is kept
     if not kept:
         assert b"Content-Length: 3\r\n" in rawrequest.build_wire(texts[0])
+
+
+def test_the_scope_tab_tells_why_a_save_was_refused():
+    out = _page("""engine = (m, u) => m === "POST" && u === "/api/scope" ? [409, { detail: "repair <the file>" }] : undefined;
+      await saveScope(); const refused = $("#scope-state").textContent;
+      engine = (m, u) => m === "POST" && u === "/api/scope" ? { scope_enabled: true, allowed_hosts: ["a.test"], excluded_hosts: [],
+        global_headers: [], rate_limit: {} } : undefined;
+      await saveScope(); done([refused, $("#scope-state").textContent === t("js.scopeSaved"), errors]);""")
+    assert out == ["⚠ repair <the file>", True, []]
 
 
 def test_adding_to_a_race_group_keeps_the_body_in_the_box():

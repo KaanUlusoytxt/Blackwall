@@ -376,9 +376,9 @@ function bodyForEditor(b, headers) {
 }
 
 // The proxy stores a chunked request body decoded: its Transfer-Encoding no longer fits (Content-Length is computed).
-// A request of the Repeater is stored as it was written, a chunked body included, and keeps the header.
+// A request of the Repeater (a proof's replay too) is stored as it was written, a chunked body included, and keeps the header.
 function editorHeaders(f) {
-  return f.source === "repeater" ? f.req_headers : f.req_headers.filter(([k]) => k.toLowerCase() !== "transfer-encoding");
+  return ["repeater", "proof"].includes(f.source) ? f.req_headers : f.req_headers.filter(([k]) => k.toLowerCase() !== "transfer-encoding");
 }
 
 // Initial fields for a new tab from a History/flow record.
@@ -858,12 +858,9 @@ function collectScope() {
 
 async function saveScope() {
   $("#scope-state").textContent = t("js.scopeSaving");
-  const res = await fetch("/api/scope", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(collectScope()),
-  });
-  if (!res.ok) { $("#scope-state").textContent = "⚠"; return; }
-  applyScope(await res.json());
+  const { ok, data } = await ssJson("/api/scope", "POST", collectScope());
+  if (!ok) { ssMsg("#scope-state", ok, data); return; }
+  applyScope(data);
   $("#scope-state").textContent = t("js.scopeSaved");
   setTimeout(() => { $("#scope-state").textContent = ""; }, 2500);
 }
@@ -1901,7 +1898,7 @@ const raceSel = { idx: null };
 // request line HTTP/1.1; target host/port/scheme from the flow (do not trust the Host line).
 function raceRawFromFlow(f) {
   const line = `${f.method} ${f.path} HTTP/1.1`;
-  const hdr = f.req_headers.map(([k, v]) => `${k}: ${v}`).join("\n");
+  const hdr = editorHeaders(f).map(([k, v]) => `${k}: ${v}`).join("\n");
   return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
 }
 

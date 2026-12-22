@@ -8,7 +8,7 @@ Short notes per release; the full text of each is on the
 Bug hunt on the whole code base: AI agents searched for bugs group by group, others fixed and checked them, with regression tests (`tests/test_hunt_*.py`).
 
 Security
-- A settings file that is damaged or cannot be read no longer turns the scope off: the last good settings stay, or nothing is in scope (and the agent cage opens no tunnel) and the reason is told. Until the scope is saved again (or turned off), other settings are not saved over that file and the reason is told; the save that replaces it keeps the old file as `blackwall_config.json.damaged`, and is refused when no copy can be kept. The file is replaced in one step, two settings saved at the same time are both kept, and relative `BLACKWALL_*` paths name the same file in the engine and the proxy.
+- A settings file that is damaged or cannot be read no longer turns the scope off: the last good settings stay, or nothing is in scope (and the agent cage opens no tunnel) and the reason is told. Until the scope is saved again (or turned off), other settings are not saved over that file and the reason is told (in the Scope tab too); the save that replaces it keeps the old file as `blackwall_config.json.damaged`, and is refused when no copy can be kept. The file is replaced in one step, two settings saved at the same time are both kept, and relative `BLACKWALL_*` paths name the same file in the engine and the proxy.
 - `blackwall cage` with a command directly in `/tmp` (or `--ro /tmp`) gave it the host's real `/tmp`, writable. Only the command's file is visible now, and `/tmp`, `/var/tmp`, `/dev/shm` and `/run` are refused as `--ro` and work dir. Where the settings file is a symlink, the directory it leads to is hidden too.
 - The MCP server, `cage` and `hunt` sent their calls to the local engine, token included, through a proxy set in the environment. They ignore it now.
 - A saved project file held this machine's agent audit log, plugin log and proxy status (with the upstream password). It holds only project data now; save older files again before you share them.
@@ -49,7 +49,7 @@ Repeater, Intruder, Raw and Race
 - What arrived before a reset, GOAWAY or protocol error is shown, and a response cut inside its headers is marked as truncated; a bad chunk size no longer hangs the engine; read-idle counts only after the first byte. Raw HTTP/2 follows the line-ending mode, so H2.TE / H2.CL payloads arrive intact.
 - WebSocket Repeater: subprotocols, late rejection bodies, big messages and more than 2000 messages work.
 - A session rule on status, `Location` or 'any' also sees the redirects that were followed.
-- A captured request with a chunked body loads into Repeater and Intruder without its `Transfer-Encoding` header: the stored body is already decoded, and Intruder refused the header.
+- A captured request with a chunked body loads into Repeater, Intruder and Race without its `Transfer-Encoding` header: the stored body is already decoded, and Intruder refused the header.
 
 Agent browser, UI and start-up
 - `browser_click` works on pages with smooth scrolling and on a tab behind another tab, `browser_key` with punctuation, `browser_screenshot` with another tab in front, and half an emoji breaks nothing. `browser_close` ends a running action, and a click that opens a tab with an `alert()` no longer waits for a timeout. A session hand-over removes older cookies of the same name (`cookies_replaced`).
