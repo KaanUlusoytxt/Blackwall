@@ -136,3 +136,29 @@ def test_bad_url_and_unreachable(api):
     port = _free_port()
     d = api.post("/api/wsrep/open", json={"url": f"ws://127.0.0.1:{port}/", "timeout": 2}).json()
     assert d["state"] == "error" and "Connection" in d["error"]
+
+
+def test_a_message_is_listed_before_its_answer(api, ws_server):
+    """The answer can arrive while the send is still returning (seen on a busy machine)."""
+    from blackwall import wsclient
+    s = wsclient.WsSession(f"ws://127.0.0.1:{ws_server.port}/chat", [("X-Forwarded-For", "1.1.1.1")])
+    s.connect()
+
+    class SlowReturn:
+        def __init__(self, sock):
+            self._s = sock
+
+        def sendall(self, data):
+            self._s.sendall(data)
+            end = time.monotonic() + 3
+            while not any((m["dir"], m["type"]) == ("in", "text") for m in s.messages) and time.monotonic() < end:
+                time.sleep(0.01)
+
+        def __getattr__(self, name):
+            return getattr(self._s, name)
+
+    s._sock = SlowReturn(s._sock)
+    s.send("hello")
+    assert [(m["dir"], m["text"]) for m in s.messages if m["type"] == "text"] == [("out", "hello"), ("in", "echo: hello")]
+    s._sock = s._sock._s
+    s.close()

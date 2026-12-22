@@ -217,6 +217,9 @@ class WsSession:
                 raise ConnectionError(f"connection is {self.state}")
             with self._lock:
                 payload = self._ws.send(Message(data=data))
+                # before it is sent: the answer can be read (and logged) before sendall returns. When the send
+                # fails the entry stays, part of the message may be out; ``error`` tells it
+                self._log("out", "binary" if binary else "text", data)
             try:
                 self._sock.sendall(payload)
             except Exception as exc:
@@ -225,8 +228,6 @@ class WsSession:
                     self.state, self.error = "error", f"message not sent completely: {type(exc).__name__}: {exc}"
                 self._close_socket()
                 raise
-            with self._lock:
-                self._log("out", "binary" if binary else "text", data)
 
     def close(self) -> None:
         if self.state == "open":
@@ -235,10 +236,9 @@ class WsSession:
                 try:
                     with self._lock:
                         payload = self._ws.send(CloseConnection(code=1000, reason=""))
+                        self._log("out", "close", "1000")
                     self._sock.settimeout(1.0)
                     self._sock.sendall(payload)
-                    with self._lock:
-                        self._log("out", "close", "1000")
                 except Exception:  # noqa: BLE001
                     pass
                 finally:
