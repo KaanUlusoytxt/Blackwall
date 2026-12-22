@@ -64,14 +64,17 @@ def raw_reasons(text: str, update_content_length: bool = True) -> list[str]:
     return reasons
 
 
-def build_wire(text: str, update_content_length: bool = True) -> bytes:
+def build_wire(text: str, update_content_length: bool = True, body: Optional[bytes] = None) -> bytes:
     """The bytes to send: the editor text with CRLF line endings, Content-Length
-    optionally updated, nothing else touched."""
-    line, headers, body = _split(text)
+    optionally updated, nothing else touched. ``body``: the exact body bytes of a structured
+    call, sent as they are in place of the text's body."""
+    line, headers, text_body = _split(text)
     parts = line.split(" ")
     if len(parts) == 3 and parts[2].upper() in ("HTTP/2", "HTTP/2.0"):
         line = " ".join(parts[:2] + ["HTTP/1.1"])   # this path speaks HTTP/1.1
-    body_b = httpsend.expand_bytes(body.replace("\n", "\r\n").encode("utf-8")) or b""
+    body_b = body
+    if body_b is None:
+        body_b = httpsend.expand_bytes(text_body.replace("\n", "\r\n").encode("utf-8")) or b""
     headers = [h for h in headers if h != ""]
     if update_content_length:
         has_te = any(h.partition(":")[0].strip().lower() == "transfer-encoding" for h in headers)
@@ -131,10 +134,11 @@ class _Framing:
             elif "chunked" in hdrs.get("transfer-encoding", "").lower():
                 self.mode, self.cpos = "chunked", body_start
             elif "content-length" in hdrs:
-                try:
-                    self.mode, self.need = "length", body_start + int(hdrs["content-length"])
-                except ValueError:
+                length = raw._content_length(hdrs["content-length"])
+                if length is None:
                     self.mode = "close"
+                else:
+                    self.mode, self.need = "length", body_start + length
             else:
                 self.mode = "close"   # read until the server closes
         if self.mode == "done":
@@ -157,9 +161,8 @@ class _Framing:
                     return True
                 self.cpos = le + 2
                 continue
-            try:
-                size = int(bytes(buf[self.cpos:le]).split(b";", 1)[0].strip(), 16)
-            except ValueError:
+            size = raw._chunk_size(bytes(buf[self.cpos:le]))
+            if size is None:
                 self.mode = "close"       # not chunked framing after all: read until the server closes
                 return False
             if size == 0:
@@ -182,11 +185,13 @@ def read_response(sock: socket.socket, timeout: float, head_request: bool = Fals
     """Read one HTTP/1.1 response: stops as soon as the final response is complete by its own framing
     (Content-Length / chunked; interim 1xx responses before it are read past), else when the server closes or
     the timeout ends. At most ``httpsend.MAX_WIRE_BODY`` bytes are kept (as on the httpx path); what was cut or
-    skipped is told in ``notes``."""
+    skipped is told in ``notes``. A connection that fails after part of the response came: that part, with a note
+    (retest reads "truncated" in it); an OSError only when nothing came."""
     data = bytearray()
     framing = _Framing(head_request)
     cap = httpsend.MAX_WIRE_BODY
     deadline = time.monotonic() + timeout
+    cut: Optional[str] = None
     while not framing.complete(data):
         if len(data) > cap:
             del data[cap:]
@@ -196,17 +201,28 @@ def read_response(sock: socket.socket, timeout: float, head_request: bool = Fals
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            cut = f"not complete after {timeout:g} s"
             break
         sock.settimeout(remaining)
         try:
             chunk = sock.recv(262144)
         except (socket.timeout, TimeoutError):
+            cut = f"not complete after {timeout:g} s"
             break
         except ssl.SSLWantReadError:
             continue
+        except OSError as exc:
+            if not data:
+                raise
+            cut = f"{type(exc).__name__}: {exc}"
+            break
         if not chunk:
+            if framing.mode in ("length", "chunked"):
+                cut = "the server closed the connection before the end of the body"
             break
         data += chunk
+    if cut and data and notes is not None:
+        notes.append(f"response truncated: {cut}; showing what arrived")
     if framing.interim and notes is not None:
         notes.append("interim response(s) before the final one: " + ", ".join(map(str, framing.interim))
                      + " (read past; the final response is shown)")
@@ -222,7 +238,19 @@ def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 3
     sock, _ = raw.open_connection(host, port, use_tls, timeout, sni)
     try:
         sock.settimeout(timeout)
-        sock.sendall(wire)
+        try:
+            sock.sendall(wire)
+        except ConnectionError as exc:      # refused before all was sent: the answer may be there already
+            try:
+                data = read_response(sock, timeout, head_request, notes)
+            except OSError:
+                data = b""
+            if not data:
+                raise exc
+            if notes is not None:
+                notes.append(f"response possibly truncated: the request could not be sent completely "
+                             f"({type(exc).__name__}: {exc}); showing what arrived")
+            return data
         return read_response(sock, timeout, head_request, notes)
     finally:
         try:
