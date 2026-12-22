@@ -31,10 +31,11 @@ _rng: Any = random.SystemRandom()       # the literals of the engine's own probe
 # -- the four proofs -----------------------------------------------------------------
 def _is_html(d: dict) -> bool:
     """The answer declares a markup type a browser runs scripts in and is drawn at all, not a redirect or a download
-    (both rules are shared with the active scanner)."""
+    (both rules are shared with the active scanner). With several Content-Type headers each must be such a type: which
+    one counts is the browser's choice."""
     hs = d.get("resp_headers") or []
-    return (any(str(k).lower() == "content-type" and active.html_type(str(v)) for k, v in hs)
-            and not active.not_rendered(d.get("status_code"), hs))
+    types = [str(v) for k, v in hs if str(k).lower() == "content-type"]
+    return bool(types) and all(map(active.html_type, types)) and not active.not_rendered(d.get("status_code"), hs)
 
 
 def _no_breakout(text: str, marker: str, headers=()) -> tuple[str, str]:

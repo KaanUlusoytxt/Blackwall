@@ -39,6 +39,7 @@ def _prove(page, marker=JS, headers=HTML, vuln_class="xss"):
     '<base target="_blank"><a href="/x"><iframe loading="lazy" src="@"></iframe></a>',
     '<video><p>x</p></video><svg><desc>x</desc></svg><math><mi>x</mi></math><select><option>a</select><iframe src="@"></iframe>',
     '<p>@</p><a href="@">x</a><iframe src="@"></iframe>',
+    '<button><svg><path d="M0"/><g><circle/></g></svg>x</button><iframe src="@"></iframe>',       # an icon button
 ])
 def test_a_javascript_url_that_runs_is_proven(page):
     r = _prove(page)
@@ -107,6 +108,12 @@ NOT_RUN = {
     "video left open": '<video><div></video><iframe src="@"></iframe>',
     "deep in a video": '<video><div><p><b><iframe src="@"></iframe></b></p></div></video>',
     "svg desc left open": '<svg><desc></svg><iframe src="@"></iframe>',
+    "a self-closing shape in desc is HTML": '<svg><desc><path/></desc></svg></path></desc><iframe src="@"></iframe>',
+    "a shape in mi": '<math><mi><path/></mi></math></path></mi><iframe src="@"></iframe>',
+    "a shape in foreignObject": '<svg><foreignObject><circle/></foreignObject></svg></circle></foreignObject><iframe src="@"></iframe>',
+    "a shape after an svg that was left in desc": '<svg><desc><svg><br><path/></svg></desc></svg></path></desc><iframe src="@"></iframe>',
+    "a Kelvin sign is no k": '<svg><desc><lin\u212a></desc></svg></lin\u212a></desc><iframe src="@"></iframe>',
+    "a Kelvin sign in a button": '<button><lin\u212a></button><iframe src="@"></iframe>',
     "CDATA": '<svg><![CDATA[ > ]]></svg><iframe src="@"></iframe>',
     "iframe after a frameset": '<frameset cols="*"><frame src="/b"></frameset><iframe src="@"></iframe>',
     "before a frameset": '<iframe src="@"></iframe><frameset cols="*"></frameset>',
@@ -154,10 +161,38 @@ def test_a_filtered_value_is_not_proven(enc):
 @pytest.mark.parametrize("headers", [
     HTML + [["Content-Security-Policy", "script-src 'self'"]], HTML + [["content-security-policy", "img-src *; sandbox"]],
     [["Content-Type", "application/json"]], [["Content-Type", "text/plain"]], [["Content-Type", "image/svg+xml"]],
+    HTML + [["content-type", "text/plain"]], HTML + [["content-type", "image/svg+xml"]],
+    [["Content-Type", "text/html; charset=iso-2022-jp"]], [["Content-Type", "text/html; charset=utf-16"]],
+    [["Content-Type", "text/html;a=b, text/plain"]],
     [["Content-Type", "application/xhtml+xml"]], HTML + [["Content-Disposition", "attachment"]],
 ])
 def test_the_answer_must_be_a_page_that_lets_it_run(headers):
     assert not _prove('<iframe src="@"></iframe>', headers=headers)["passed"]
+
+
+def test_several_content_types_prove_no_echo_unless_all_are_markup():
+    """The rule for every reflection proof, not only javascript: URLs."""
+    page, marker = "<p>@</p>", "<script>zq17()</script>"
+    assert _prove(page, marker, HTML + HTML)["passed"]
+    assert not _prove(page, marker, HTML + [["content-type", "text/plain"]])["passed"]
+
+
+@pytest.mark.parametrize("ctype", ["text/html", "TEXT/HTML;charset=UTF-8", 'text/html; charset="utf-8"', "text/html;",
+                                   "text/html; charset=ISO-8859-1", "text/html; charset=windows-1252"])
+def test_the_usual_charsets_are_accepted(ctype):
+    assert _prove('<meta charset="utf-8"><iframe src="@"></iframe>', headers=[["Content-Type", ctype]])["passed"]
+
+
+@pytest.mark.parametrize("meta", ["<meta charset=iso-2022-kr>", "<noscript><meta charset='iso-2022-kr'></noscript>",
+                                  "<meta http-equiv=content-type content='text/html; charset = iso-2022-jp'>"])
+def test_a_charset_named_in_the_page_counts_when_the_header_has_none(meta):
+    page = meta + '<iframe src="@"></iframe>'
+    assert not _prove(page, headers=[["Content-Type", "text/html"]])["passed"]
+    assert _prove(page)["passed"]                                   # the header's charset wins
+
+
+def test_the_reason_says_that_the_pages_scripts_are_not_judged():
+    assert "the page's own scripts do is not judged" in _prove('<iframe src="@"></iframe>')["reason"]
 
 
 def test_a_policy_that_cannot_stop_it_does_not_matter():
@@ -209,3 +244,20 @@ def test_the_markup_check_is_linear_in_the_size_of_the_page(case):
     where, why = proof.script_url(page, JS, HTML)
     assert time.process_time() - t < 20, case
     assert bool(where) is proven, (case, why)
+
+
+SLOW = {        # pages on which finding the place of an echo took seconds to minutes
+    "a long attribute name": "<iframe " + "a" * 19_900 + ' src="@">',
+    "long names that end in no value": "<p " + ("a" * 3000 + "! ") * 6 + 'x="@">',
+    "raw elements left open": ("<title>" * 2900 + '<img alt="@">') * 10,
+    "raw tags left open": "<title" * 3300 + '<img alt="@">' * 10,
+    "regex literals left open": ("<script>" + "=/[" * 6500 + '\n"@"</script>') * 10,
+}
+
+
+@pytest.mark.parametrize("case", list(SLOW))
+def test_a_whole_proof_is_fast_on_a_hostile_page(case):
+    t = time.process_time()
+    r = _prove(SLOW[case])
+    assert time.process_time() - t < 5, case                        # about 0.2 s; 13 s and more before
+    assert r["passed"] is (case == "a long attribute name"), r

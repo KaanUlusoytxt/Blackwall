@@ -6,7 +6,8 @@ value, read as a browser reads it, is ``javascript:`` followed by one simple cal
 (2026-12): neither runs a javascript: URL in img / script / embed / video ``src``, link ``href``, object ``data``, a meta
 refresh or a ``data-*`` attribute. Both run it in ``<a href>``, ``<area href>``, ``<form action>`` and ``formaction``
 after a click, but whether a click gets there depends on the rest of the page (what is around, inside and on top of the
-element, its styles and handlers): those are left to a human.
+element, its styles and handlers): those are left to a human. Only the markup is read: what the page's own scripts do
+(one can keep the iframe from being created) is not judged, and the stored reason says so.
 
 Everything unclear is refused: a refusal costs a candidate, a mistake proves something untrue."""
 from __future__ import annotations
@@ -16,12 +17,15 @@ import re
 from html.entities import html5
 from typing import Optional
 
+from blackwall.active import ascii_lower
+
 _WS = "\t\n\f\r "
 # elements whose content is text up to their end tag (noscript: scripting is on)
 _RAW = frozenset({"script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"})
 # elements in which an iframe is not created or is not an HTML element
 _INERT = frozenset({"template", "svg", "math", "select"})
-# elements in SVG / MathML that hold HTML: with HTML open in them, </svg> and </math> are ignored
+# elements in SVG / MathML that hold HTML: with HTML open in them, </svg> and </math> are ignored, so only text is
+# followed in them
 _HTML_POINTS = frozenset({"desc", "foreignobject", "mi", "mo", "mn", "ms", "mtext", "annotation-xml"})
 # elements refused to be safe, although Chromium loads one in them (fallback content, a control). Their end tag counts
 # only when everything opened inside was closed before it, see _start_tags
@@ -34,12 +38,17 @@ _CSP_HARMLESS = frozenset({"frame-ancestors", "report-uri", "report-to", "upgrad
                            "media-src", "connect-src", "manifest-src"})
 _ARG = (r"(?:\d{1,9}|'[^'\"\\%<>&]*'|\"[^'\"\\%<>&]*\"|(?:window\.)?(?:origin|document\.(?:domain|cookie|title|URL)|"
         r"location(?:\.(?:href|origin|host))?))")
+# in another charset the browser may read other markup than the engine; no charset is taken as UTF-8
+_CHARSET = r"(?:utf-?8|us-ascii|iso-8859-1|windows-1252)"
+_CONTENT_TYPE = re.compile(rf"\s*text/html\s*(?:;\s*(?:charset=(\"?){_CHARSET}\1)?\s*)?", re.I | re.A)
+_OTHER_CHARSET = re.compile(rf"charset\s*=[\s\"']*(?!{_CHARSET}(?![-\w]))[-\w&]", re.I | re.A)     # in a <meta>
 _MAX_FRAMES = 500           # Chromium loads no more than 1000 frames in a page
 _CALL = re.compile(rf" *(?:(?:window|self|top|parent)\.)?(?:alert|confirm|prompt|print)\( *(?:{_ARG})? *\) *;? *"
                    r"(?://[^%]*)?")
 _REF = re.compile(r"&(?:#\d{1,7};|#x[0-9a-f]{1,6};|([a-z][a-z0-9]*;))", re.I)
 _CONTROL_REF = re.compile(r"&#(?:x([0-9a-f]+)|(\d+))", re.I)
 EXAMPLE = "javascript:alert('zq')"
+_NOT_HTML = "the page is not surely text/html in UTF-8, ISO-8859-1 or Windows-1252"
 _LINK = ("it is the href of a link, and the engine cannot tell from the markup whether a click on it runs the code: a "
          "human should click it in a browser")
 
@@ -55,7 +64,7 @@ def _tag(text: str, i: int) -> Optional[tuple[str, dict[str, tuple[int, int]], b
     j = i
     while j < n and text[j] not in _WS + "/>":
         j += 1
-    name, attrs, closing = text[i:j].lower(), {}, False
+    name, attrs, closing = ascii_lower(text[i:j]), {}, False
     while j < n:
         ch = text[j]
         if ch == ">":
@@ -67,7 +76,7 @@ def _tag(text: str, i: int) -> Optional[tuple[str, dict[str, tuple[int, int]], b
         k = j + 1                                   # a name may start with "="
         while k < n and text[k] not in _WS + "/>=":
             k += 1
-        attr, j = text[j:k].lower(), k
+        attr, j = ascii_lower(text[j:k]), k
         while k < n and text[k] in _WS:
             k += 1
         if k >= n or text[k] != "=":
@@ -139,6 +148,8 @@ def _start_tags(text: str):
                 if nested:
                     nested.pop()
             continue
+        if nested and nested[-1] in _HTML_POINTS:
+            raise _Unclear(f"a tag in a <{nested[-1]}>")
         frames += name in ("iframe", "frame", "object", "embed")
         if frames > _MAX_FRAMES:
             raise _Unclear("too many frames")
@@ -196,8 +207,11 @@ def script_url(text: str, marker: str, headers) -> tuple[str, str]:
     """(where it runs, "") when ``marker`` is the whole value of an ``<iframe src>`` of the page ``text`` and a browser
     runs it as a javascript: URL, else ("", why not)."""
     hs = [(str(k).lower(), str(v)) for k, v in headers or []]
-    if not any(k == "content-type" and v.split(";")[0].strip().lower() == "text/html" for k, v in hs):
-        return "", "the page is not text/html"
+    types = [v for k, v in hs if k == "content-type"]
+    if not types or not all(_CONTENT_TYPE.fullmatch(v) for v in types):
+        return "", _NOT_HTML
+    if not any("charset" in v.lower() for v in types) and _OTHER_CHARSET.search(text):
+        return "", _NOT_HTML
     if (why := _runs(marker)):
         return "", why
     csp = any(k == "content-security-policy" and _csp_may_block(v) for k, v in hs)
@@ -225,4 +239,5 @@ def script_url(text: str, marker: str, headers) -> tuple[str, str]:
         return "", whys[0] if whys else "it is not the whole value of an <iframe src>"
     if csp:
         return "", "the page's Content-Security-Policy may block it"
-    return "the src of an <iframe>, which a browser runs when the page loads", ""
+    return ("the src of an <iframe>, which a browser runs when the page loads (what the page's own scripts do is not "
+            "judged)"), ""
