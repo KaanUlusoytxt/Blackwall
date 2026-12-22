@@ -16,16 +16,9 @@ import struct
 import pytest
 
 from blackwall import browser, cdp
+from conftest import _free_port
 
 needs_browser = pytest.mark.skipif(browser.find_browser() is None, reason="no Chromium/Chrome on this machine")
-
-
-def _closed_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 _ICE_JS = ("new Promise(async r=>{try{var pc=new RTCPeerConnection({iceServers:[%s]});pc.createDataChannel('x');"
@@ -63,7 +56,7 @@ def _ice_probe(b: cdp.Browser) -> tuple[list[str], int]:
 
 @needs_browser
 def test_webrtc_sends_no_udp_around_the_proxy(tmp_path):
-    with cdp.Browser(f"127.0.0.1:{_closed_port()}", headless=True, timeout=30) as b:
+    with cdp.Browser(f"127.0.0.1:{_free_port()}", headless=True, timeout=30) as b:
         cands, datagrams = _ice_probe(b)
     assert datagrams == 0
     assert not [c for c in cands if " typ host" in c or " typ srflx" in c or " typ relay" in c], cands
@@ -77,7 +70,7 @@ def test_webrtc_policy_holds_in_a_persistent_profile(tmp_path):
     (prof / "Default").mkdir(parents=True)
     (prof / "Default" / "Preferences").write_text(json.dumps({
         "webrtc": {"ip_handling_policy": "default"}, "bw_marker": {"kept": 1}}))
-    with cdp.Browser(f"127.0.0.1:{_closed_port()}", headless=True, timeout=30, profile_dir=str(prof),
+    with cdp.Browser(f"127.0.0.1:{_free_port()}", headless=True, timeout=30, profile_dir=str(prof),
                      isolate_services=False) as b:
         cands, datagrams = _ice_probe(b)
     assert datagrams == 0

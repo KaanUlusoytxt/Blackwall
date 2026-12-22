@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from blackwall import config, ratelimit, recon
+from conftest import _free_port
 
 CRT = [
     {"name_value": "www.example.com\n*.api.example.com", "common_name": "www.example.com"},
@@ -169,11 +170,7 @@ def test_probe_location_no_redirect_by_default_and_follow(api, wire, probe_scope
 
 
 def test_probe_errors_dns_and_connection(api, probe_scope):
-    import socket
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    dead = s.getsockname()[1]
-    s.close()                                              # nothing listens here
+    dead = _free_port()                                    # nothing listens here
     st = _probe(api, [f"127.0.0.1:{dead}", "no-such-host.invalid"], timeout=3)
     by = {r["host"]: r for r in st["rows"]}
     assert by["no-such-host.invalid"]["error"].startswith("DNS") and by["no-such-host.invalid"]["status"] is None

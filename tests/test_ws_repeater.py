@@ -6,6 +6,7 @@ import threading
 import time
 
 import pytest
+from conftest import _free_port
 from wsproto import ConnectionType, WSConnection
 from wsproto.connection import ConnectionState
 from wsproto.events import (AcceptConnection, BytesMessage, CloseConnection, Message, Ping, Pong,
@@ -132,6 +133,6 @@ def test_handshake_recorded_in_history(api, ws_server):
 
 def test_bad_url_and_unreachable(api):
     assert api.post("/api/wsrep/open", json={"url": "ftp://x/"}).status_code == 400
-    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    port = _free_port()
     d = api.post("/api/wsrep/open", json={"url": f"ws://127.0.0.1:{port}/", "timeout": 2}).json()
     assert d["state"] == "error" and "Connection" in d["error"]

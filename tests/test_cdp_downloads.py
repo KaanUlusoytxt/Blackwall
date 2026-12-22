@@ -3,22 +3,14 @@ a page script (``browser_eval``) saving a Blob or data: URL through ``<a downloa
 user's ``~/Downloads`` without asking."""
 from __future__ import annotations
 
-import socket
 import time
 
 import pytest
 
 from blackwall import browser, cdp
+from conftest import _free_port
 
 needs_browser = pytest.mark.skipif(browser.find_browser() is None, reason="no Chromium/Chrome on this machine")
-
-
-def _closed_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
 
 
 @needs_browser
@@ -30,7 +22,7 @@ def test_downloads_are_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.delenv("XDG_DOWNLOAD_DIR", raising=False)
     prof = tmp_path / "prof"
-    with cdp.Browser(f"127.0.0.1:{_closed_port()}", headless=True, timeout=30, profile_dir=str(prof)) as b:
+    with cdp.Browser(f"127.0.0.1:{_free_port()}", headless=True, timeout=30, profile_dir=str(prof)) as b:
         sid = b.new_page()
         js = ("var a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['AGENT-WROTE-THIS']));"
               "a.download='agent-note.txt';document.body.appendChild(a);a.click();"

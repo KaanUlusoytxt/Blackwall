@@ -7,12 +7,12 @@ engine in a thread), so a leak shows up as ``hits > 0``.
 """
 from __future__ import annotations
 
-import socket
 import time
 
 import pytest
 
 from blackwall import agentpolicy, config, db, launch, netguard, security
+from conftest import _free_port
 from test_agent_containment import Srv, _allow_race, _send, _set_scope, lab, resolver  # noqa: F401
 
 HUMAN = "test-token"
@@ -86,10 +86,7 @@ def test_b3_proxy_listener_ports_are_never_a_target(lab, own_ports, which):
 
 def test_b3_real_engine_does_not_hand_its_token_to_an_agent_fetch(lab, monkeypatch):
     """The reviewer's exploit: 127.0.0.1 in scope, send_request GET http://127.0.0.1:<engine>/ -> bw_token."""
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
+    port = _free_port()
     monkeypatch.setenv("WEB_PORT", str(port))
     web = launch.WebServer("127.0.0.1", port)
     web.start()

@@ -21,19 +21,12 @@ import urllib.request
 import pytest
 
 from blackwall import cage, config, db, launch, paths
+from conftest import _free_port
 
 pytestmark = pytest.mark.skipif(cage.unshare_available() is not None or sys.platform != "linux",
                                 reason="unprivileged user namespaces unavailable")
 
 ROOT = str(paths.SOURCE_ROOT)
-
-
-def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
 
 
 def _lan_ips() -> list[str]:

@@ -8,7 +8,10 @@ Blackwall really puts on the wire.
 from __future__ import annotations
 
 import datetime
+import itertools
 import os
+import random
+import re
 import socket
 import ssl
 import tempfile
@@ -256,17 +259,39 @@ import time  # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 
 
+_PORTS_PER_WORKER = 400
+_ports = None
+
+
 def _free_port() -> int:
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+    """A port nothing listens on and nothing else will take before the caller does.
+
+    Asking the OS for one (bind to 0) is not enough when test files run in parallel: between closing it and the
+    start of the process it is meant for, another worker's server can be handed the same port. So every worker has
+    its own range below the ephemeral ports (32768 up), where bind-to-0 servers and outgoing connections live."""
+    global _ports
+    if _ports is None:
+        worker = int(re.sub(r"\D", "", os.environ.get("PYTEST_XDIST_WORKER", "")) or 0) % 30
+        first = 20000 + worker * _PORTS_PER_WORKER
+        start = random.randrange(_PORTS_PER_WORKER)
+        _ports = itertools.cycle([first + (start + i) % _PORTS_PER_WORKER for i in range(_PORTS_PER_WORKER)])
+    for _ in range(_PORTS_PER_WORKER):
+        port = next(_ports)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise RuntimeError("no free port in this worker's range")
 
 
 def start_mitm(confdir, port: int, agent_port: int):
     """mitmdump with Blackwall's addon: the normal listener on ``port`` and the agent browser's
     on ``agent_port`` (the addon learns it from AGENT_PROXY_PORT, as in launch.start_proxy)."""
+    for p in (port, agent_port):          # a server that already answers there would pass for the proxy below
+        with socket.socket() as s:
+            assert s.connect_ex(("127.0.0.1", p)) != 0, f"port {p} is taken by another process"
     mitmdump = Path(sys.executable).with_name("mitmdump")
     env = dict(os.environ, PYTHONPATH=str(ROOT), AGENT_PROXY_PORT=str(agent_port))
     proc = subprocess.Popen([str(mitmdump), "-q", "-s", str(ROOT / "blackwall" / "addon.py"),
@@ -285,6 +310,8 @@ def start_mitm(confdir, port: int, agent_port: int):
         else:
             proc.kill()
             pytest.skip("mitmdump did not start")
+    # whatever answered on the port must be this process: it exits when it cannot listen
+    assert proc.poll() is None, f"mitmdump exited with {proc.returncode}: port {port} or {agent_port} was taken"
     return proc
 
 
