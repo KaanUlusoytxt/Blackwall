@@ -89,6 +89,17 @@ def test_answers_that_come_after_the_timeout_are_dropped():
     assert b.call("Fast") == {"ok": 1} and b._pending == {} and b._waiting == set()
 
 
+def test_reader_ends_quietly_when_the_pipe_was_closed():
+    b = object.__new__(cdp.Browser)
+    b._cond, b._closed = threading.Condition(), False
+    r, w = os.pipe()
+    b._r = os.fdopen(r, "rb", buffering=0)
+    b._r.close()
+    os.close(w)
+    b._reader()
+    assert b._closed is True
+
+
 # -- agent browser: a dialog left open for the user -----------------------------------------------
 def _user_dialog(s, msg="Leave?"):
     s._grace_until = 0.0

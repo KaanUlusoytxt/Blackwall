@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -43,7 +44,9 @@ def test_rate_for():
     assert ratelimit.rate_for("www.target.test", "intruder", cfg) is None
 
 
-def test_slots_are_shared_across_threads(limited):
+def test_slots_are_shared_across_threads(limited, monkeypatch):
+    # a stopped clock: the slots are what is tested, not how fast this machine starts ten threads
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(monotonic=lambda: 1000.0))
     waits: list[float] = []
     lock = threading.Lock()
 
@@ -77,11 +80,17 @@ def test_tools_wait_but_repeater_does_not(limited, wire):
     fast = time.monotonic() - t0
     ratelimit.reset()
     t0 = time.monotonic()
-    waits = [_send("intruder", url)[1].extensions["bw_rate_wait"] for _ in range(6)]
+    for _ in range(6):
+        _send("intruder", url)
     slow = time.monotonic() - t0
     assert slow >= 0.25 - 0.02          # 5 gaps × 50 ms
     assert fast < slow
-    assert waits[0] == 0 and sum(waits) > 0.15
+    # The wait each request reports is the gap minus the time the previous one took, so it is measured with a
+    # gap that is long next to a request, also on a busy machine (50 ms was not).
+    config.save(dict(config.load(), rate_limit=dict(config.load()["rate_limit"], rps=2)))
+    ratelimit.reset()
+    waits = [_send("intruder", url)[1].extensions["bw_rate_wait"] for _ in range(3)]
+    assert waits[0] == 0 and all(0.3 < w <= 0.5 for w in waits[1:]), waits
 
 
 def test_async_tools_share_the_limit(limited, wire):

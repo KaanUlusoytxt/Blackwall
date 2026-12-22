@@ -205,7 +205,8 @@ class Browser:
         self._base = 0      # absolute sequence number of _events[0]: marks stay valid after trimming
         self._cond = threading.Condition()
         self._closed = False
-        threading.Thread(target=self._reader, daemon=True).start()
+        self._reader_thread = threading.Thread(target=self._reader, daemon=True)
+        self._reader_thread.start()
         # A cold start can take a while: the very first launch on a fresh machine took 19 s
         # on a CI runner (0.4 s afterwards) and over 30 s under load. Wait for the browser
         # to answer before the first real command, and say why if it does not.
@@ -231,7 +232,7 @@ class Browser:
         while True:
             try:
                 chunk = self._r.read(65536)
-            except OSError:
+            except (OSError, ValueError):     # ValueError: close() closed our end between two reads
                 chunk = b""
             if not chunk:
                 with self._cond:
@@ -359,6 +360,8 @@ class Browser:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        # The browser is gone, so the reader sees the end of the pipe: let it finish before its file is closed.
+        self._reader_thread.join(timeout=2)
         for f in (self._w, self._r, self._log):
             try:
                 f.close()
