@@ -165,7 +165,10 @@ SQL_ERRORS = re.compile(
     r"(You have an error in your SQL syntax|SQLSTATE\[|ORA-\d{5}|PostgreSQL.{0,40}ERROR|pg_query\(\)|"
     r"unterminated quoted string|SQLite3?::|sqlite3\.OperationalError|Microsoft OLE DB Provider for SQL Server|"
     r"Unclosed quotation mark after the character string|quoted string not properly terminated|"
-    r"syntax error at or near|Warning: mysqli?_)", re.I)
+    r"syntax error at or near|Warning: mysqli?_|"
+    # syntax errors only: a data or cast error also comes from a bound parameter, which is not injection
+    r"SQLSyntaxErrorException|Syntax error in SQL statement|SQLITE_ERROR: |near \"[^\"\n]{0,60}\": syntax error|"
+    r"Incorrect syntax near|Dynamic SQL Error)", re.I)
 STACK = re.compile(
     r"(Traceback \(most recent call last\)|"
     # Java frames, incl. module prefixes (java.base/java.lang.X) and obfuscated
@@ -194,7 +197,7 @@ BODY_VERSION_HINTS = ("struts", "tomcat", "jetty", "spring boot", "php version",
 # Cheap substring pre-checks (on the lower-cased body) before the slower patterns:
 # a pattern can only match when one of its literals is present.
 SQL_HINTS = ("sql", "ora-", "postgres", "pg_query", "unterminated quoted", "ole db", "unclosed quotation",
-             "quoted string not properly", "syntax error at or near")
+             "quoted string not properly", "syntax error at or near", ": syntax error", "incorrect syntax near")
 DIR_HINTS = ("index of /", "directory listing for /")
 PRIVATE_IP_HINTS = ("10.", "192.168.", "172.")
 JWT = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")

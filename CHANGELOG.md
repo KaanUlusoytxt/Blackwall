@@ -4,6 +4,7 @@ Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
 ## Unreleased
+- Active scanner, three gaps found by running it next to OWASP ZAP on the OWASP Benchmark (`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`): file content is recognised when the page HTML-encodes it (path traversal, XXE, XInclude); command injection also tries the whole value as the command, for programs started without a shell; SQL syntax errors of Java databases (HSQLDB, H2), SQLite, SQL Server and Firebird are recognised.
 - Fixed: closing a browser could end its reader thread with an `I/O operation on closed file` error when the machine was busy.
 - Tests: the suite runs in parallel (`pytest -n 8`, pytest-xdist in the `dev` extra): about 2 minutes instead of about 15. CI uses it and no longer repeats the whole run for a release tag.
 

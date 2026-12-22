@@ -63,6 +63,19 @@ class _Lab(BaseHTTPRequestHandler):
             if re.search(r"sleep [1-9]", v):
                 time.sleep(2.5)
             body = "<p>ok</p>"
+        elif p == "/file-encoded":    # the file's content, HTML-encoded down to the colon
+            body = "root&#x3a;x&#x3a;0&#x3a;0&#x3a;root&#x3a;&#x2f;root" if v.endswith("../etc/passwd") else "no such file"
+        elif p == "/file-echo":       # shows the name it was given, reads nothing
+            body = f"cannot open {html.escape(v)}"
+        elif p == "/exec":            # Runtime.exec(value): split on spaces, no shell
+            a = v.split(" ")
+            ok = len(a) == 4 and a[0] == "expr" and a[2] == "*"
+            body = str(int(a[1]) * int(a[3])) if ok else f"Cannot run program {html.escape(a[0])}"
+        elif p == "/sqli-hsqldb":     # a stored procedure call built from the value
+            odd = v.count("'") % 2
+            body = "java.sql.SQLSyntaxErrorException: malformed string: '" if odd else "<p>ok</p>"
+        elif p == "/bound":           # a bound parameter: a cast error, no injection
+            body = "<p>ok</p>" if v.isdigit() else "java.sql.SQLDataException: data exception: invalid character value for cast"
         elif p == "/noisy":           # jitter: every other response is slow
             if next(_noisy) % 2:
                 time.sleep(0.8)
@@ -242,3 +255,25 @@ def test_timing_math():
     assert active.timing_too_noisy([0.1, 0.1, 0.9], 2)
     assert not active.timing_too_noisy([0.10, 0.12, 0.11], 2)
     assert active._fill("||ping -c {N1} x||", 0) == "||ping -c 1 x||"
+
+
+# -- gaps found next to OWASP ZAP (2026-12-22) ----------------------------------------------
+@pytest.mark.parametrize("path,check,itype", [
+    ("/file-encoded?q=a.txt", "traversal", "path-traversal"),
+    ("/exec?q=ls", "cmdi", "cmdi"),
+    ("/sqli-hsqldb?q=1", "sqli", "sqli"),
+])
+def test_gaps_found_next_to_zap(api, lab, scan_scope, path, check, itype):
+    _scan(api, _flow(api, lab, path), [check])
+    got = [i for i in _issues(api, itype) if i["path"] == path.split("?")[0]]
+    assert len(got) == 1 and got[0]["confidence"] == "firm"
+
+
+@pytest.mark.parametrize("path,check,itype", [
+    ("/file-echo?q=a.txt", "traversal", "path-traversal"),
+    ("/file-echo?q=b.txt", "cmdi", "cmdi"),
+    ("/bound?q=1", "sqli", "sqli"),
+])
+def test_gap_checks_stay_quiet_without_the_bug(api, lab, scan_scope, path, check, itype):
+    _scan(api, _flow(api, lab, path), [check])
+    assert not [i for i in _issues(api, itype) if i["path"] == path.split("?")[0]]
