@@ -424,6 +424,7 @@ class AgentSession:
         self._open_dialogs: dict[str, dict] = {}   # target -> the JS dialog left open there for the user
         self._sid_target: dict[str, str] = {}      # CDP session -> its page target (dialog events name the session)
         self._dlock = threading.Lock()        # guards the dialog state above and the action window below
+        self._dialog_sid: dict[str, str] = {}      # target -> the CDP session that reported its open dialog first
         self._acting_n = 0                    # agent actions in progress
         self._grace_until = 0.0               # monotonic time until which dialogs are still auto-handled
         self._own_frames: set[str] = set()    # iframe targets attached by _frame_eval (the watcher keeps them)
@@ -500,10 +501,18 @@ class AgentSession:
             rec = {"type": kind, "message": _clip(params.get("message", ""))}
             if not self._agent_is_acting():
                 # The user triggered it (or it has nothing to do with the agent): theirs to answer.
+            sid = ev.get("sessionId") or ""
+            with self._dlock:
+                tid = self._sid_target.get(sid)
+                if tid:
+                    # Every session of the tab reports the same dialog, and a tab has one open at a time. Act on
+                    # the first report only: by the time the second one is read, the page may already show its
+                    # next dialog, and accepting "the alert" again would accept that confirm.
+                    if self._dialog_sid.get(tid, sid) != sid:
+                        return
+                    self._dialog_sid[tid] = sid
+                    self._open_dialogs.pop(tid, None)
                 with self._dlock:
-                    tid = self._sid_target.get(ev.get("sessionId") or "")
-                    if tid and tid in self._open_dialogs:
-                        return      # the same dialog, seen through another session of the tab (one can be open)
                     if tid:
                         self._open_dialogs[tid] = rec
                     self._dialogs.append({**rec, "action": "left open for the user"})
@@ -515,14 +524,16 @@ class AgentSession:
             try:
                 self.b.call("Page.handleJavaScriptDialog", {"accept": accept}, ev.get("sessionId"))
             except cdp.CDPError:
-                return    # already handled through another session of the same tab
+                return    # already gone (the user answered it, the tab closed)
             with self._dlock:
                 self._dialogs.append({**rec, "action": "accepted" if accept else "dismissed"})
                 del self._dialogs[:-10]
 
         elif method == "Page.javascriptDialogClosed":
             with self._dlock:
-                self._open_dialogs.pop(self._sid_target.get(ev.get("sessionId") or "", ""), None)
+                tid = self._sid_target.get(ev.get("sessionId") or "", "")
+                self._open_dialogs.pop(tid, None)
+                self._dialog_sid.pop(tid, None)
         elif method == "Target.detachedFromTarget":
             with self._dlock:
                 self._sid_target.pop(params.get("sessionId", ""), None)
@@ -877,7 +888,7 @@ class AgentSession:
         is not the expected length (masking, maxlength, or the page reset the field). ``submit`` presses
         Enter in that element afterwards."""
         with self.lock, self._acting():
-            sid = self._ensure_page()
+            sid = self._answering_page()
             picked = self.b.call("Runtime.evaluate", {"expression": _PICK_JS % json.dumps(selector or ""),
                                                       "returnByValue": False, "userGesture": True}, sid)
             if "exceptionDetails" in picked:
@@ -952,7 +963,7 @@ class AgentSession:
     def screenshot(self, width: Optional[int] = None, height: Optional[int] = None,
                    full_page: bool = False) -> dict:
         with self.lock, self._acting():
-            sid = self._ensure_page()
+            sid = self._answering_page()
             if width or height:
                 w = int(width or self.viewport[0])
                 h = int(height or self.viewport[1])
@@ -1053,8 +1064,9 @@ class Manager:
     def close(self, name: str) -> dict:
         """Close a session's window; idempotent. ``{"closed": True}`` when a live window was
         closed, else ``{"closed": False, "reason": ...}`` (never open, or its window / browser
-        process was already gone, e.g. closed by the user). Either way the name is free again."""
-        with self._lock:
+        process was already gone, e.g. closed by the user). Either way the name is free again.
+        An action still running in the session is ended, not waited for."""
+        with self._name_lock(name):
             return self._close_locked(name)
 
     def _close_locked(self, name: str) -> dict:

@@ -98,6 +98,49 @@ def test_an_element_that_cannot_be_scrolled_into_view_is_not_reported_as_clicked
         session.click(**how)
 
 
+# -- dialogs -------------------------------------------------------------------------------------
+def test_a_confirm_or_prompt_right_after_an_alert_is_dismissed(session):
+    for sel, kind, want in (("#ac", "confirm", False), ("#ap", "prompt", None)):
+        for _ in range(3):
+            _nav(session, "/dialogs")
+            session.take_dialogs()
+            out = session.click(selector=sel)
+            assert session.evaluate("window.res") is want
+            assert [(d["type"], d["action"]) for d in out["dialogs"]] == [("alert", "accepted"), (kind, "dismissed")]
+    session.click(selector="#many")
+    assert session.evaluate("window.res") == [False] * 8
+
+
+def test_a_dialog_left_for_the_user_is_not_answered_by_an_action_that_starts_meanwhile(session):
+    """The same dialog is reported once per CDP session of the tab; the second report must not answer it."""
+    _nav(session, "/dialogs")
+    calls, real = [], session.b.call
+    session.b.call = lambda m, *a, **k: calls.append(m) or real(m, *a, **k)
+    session._sid_target.update({"S-1": "TX", "S-2": "TX"})
+    ev = {"method": "Page.javascriptDialogOpening", "params": {"type": "alert", "message": "m"}}
+    session._grace_until = 0.0
+    session._on_event({**ev, "sessionId": "S-1"})
+    with session._acting():
+        session._on_event({**ev, "sessionId": "S-2"})
+    assert "Page.handleJavaScriptDialog" not in calls and "waits for the user" in session._open_dialog("TX")
+    session._on_event({"method": "Page.javascriptDialogClosed", "sessionId": "S-2", "params": {}})
+    assert session._open_dialog("TX") == ""
+
+
+def test_type_and_screenshot_name_an_open_dialog_at_once(session, monkeypatch):
+    monkeypatch.setattr(agentbrowser, "DIALOG_GRACE", 0.0)
+    _nav(session, "/dialogs")
+    session.click(selector="#late")
+    deadline = time.monotonic() + 5
+    while not session._open_dialog(session.target) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for act in (lambda: session.type("x", selector="#i"), session.screenshot):
+        t0 = time.monotonic()
+        with pytest.raises(agentbrowser.AgentBrowserError, match="late.*waits for the user"):
+            act()
+        assert time.monotonic() - t0 < 3
+
+
 # -- type and key --------------------------------------------------------------------------------
 def test_type_counts_like_the_page_does(session):
     _nav(session, "/fields")
