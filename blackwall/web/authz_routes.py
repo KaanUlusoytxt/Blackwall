@@ -22,8 +22,9 @@ router = APIRouter()
 # -- Authorization tester
 class AuthzReplace(BaseModel):
     model_config = {"populate_by_name": True}
-    from_: str = Field(alias="from")
-    to: str = ""
+    # bounded: undoing an echo of the value (active.strip_reflections) takes time with its length, on the event loop
+    from_: str = Field(alias="from", max_length=8192)
+    to: str = Field("", max_length=8192)
 
 
 class AuthzIn(BaseModel):

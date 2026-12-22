@@ -259,6 +259,15 @@ def test_27_swapped_ids_are_shown_as_they_will_be_sent(agent_api, lab):
     assert "[2x] DELETE /users/2002" in what and "[1x] DELETE /users/1001" in what       # low + privileged; no session
 
 
+@pytest.mark.parametrize("key", ["from", "to"])
+def test_a_replaced_id_has_a_length_limit(agent_api, lab, key):
+    """Undoing its echo takes time with its length: 64 KiB of ``&%\\`` held the engine for half a minute."""
+    fid = _flow(lab, "GET", "/users/1001")
+    pair = {"from": "1001", "to": "2002"}
+    assert _authz(agent_api, flow_ids=[fid], replace=[{**pair, key: "a" * 8193}]).status_code in (400, 422)
+    _rows(agent_api, _authz(agent_api, flow_ids=[fid], replace=[{**pair, key: "a" * 8192}]))
+
+
 @pytest.mark.parametrize("mode", ["ask", "deny"])
 def test_27_a_delete_recorded_between_the_policy_and_the_engine_is_not_replayed(agent_api, lab, monkeypatch, mode):
     _policy(agent_api, approval={"unsafe_methods": mode})

@@ -305,7 +305,8 @@ def build_plan(args: argparse.Namespace) -> dict:
     hide = []
     if not args.share_token:
         # human token, the launch's agent token (a second budget identity), the config, the DB
-        for p in (token_path, security.AGENT_TOKEN_PATH, agent_token, config.CONFIG_PATH, db_path,
+        for p in (token_path, security.AGENT_TOKEN_PATH, agent_token, config.CONFIG_PATH,
+                  real_cfg.with_name(real_cfg.name + ".damaged"), db_path,
                   Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
             with contextlib.suppress(OSError):
                 if p.is_file() and str(p.resolve()) not in hide:
@@ -321,7 +322,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
         "home_links": _home_links(home_src, list(args.home_keep or HOME_KEEP), protect) if home_src else {},
-        "ro_paths": _tool_paths(args.cmd, ro_extra, home, [*sens, str(real_cfg.parent)]),
+        "ro_paths": _tool_paths(args.cmd, ro_extra, home, [*sens, str(real_cfg)]),
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),

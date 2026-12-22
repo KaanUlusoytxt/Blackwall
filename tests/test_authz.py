@@ -539,11 +539,13 @@ def test_state_changing_original_without_stored_response_is_skipped_unless_opted
 
 
 def test_every_authz_request_is_written_to_history_as_authz(api, scan_scope, app_server):
+    # the host-wide run below replays every flow of 127.0.0.1: one left by an earlier test names a port that may be
+    # another test's server by now
+    conn = db.connect()
+    conn.execute("DELETE FROM flows")
+    conn.close()
     a = _flow(app_server, "sessA", "/own/100")
     b = _flow(app_server, "sessB", "/own/200")
-    conn = db.connect()
-    conn.execute("DELETE FROM flows WHERE source = 'authz'")
-    conn.close()
     _wait(api, api.post("/api/authz", json={"flow_ids": [a], "low_from_flow_id": b, "unauth": True}).json()["job_id"])
     conn = db.connect()
     try:

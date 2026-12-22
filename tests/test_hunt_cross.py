@@ -129,8 +129,8 @@ def test_global_header_stays_out_of_a_body_with_other_line_ends():
 def test_ipv6_url_of_a_verbatim_request(api, cfg, monkeypatch):
     config.save(dict(cfg, scope_enabled=False))
     monkeypatch.setattr(repeater_routes.rawrequest, "send", lambda *a, **k: b"HTTP/1.1 200 OK\r\n\r\n")
-    r = api.post("/api/repeater/send", json={"raw": "GET /p HTTP/1.1\nHost: a\nHost: b\n\n", "target": "http://[::1]:81"})
-    assert r.json()["url"] == "http://[::1]:81/p"
+    r = api.post("/api/repeater/send", json={"raw": "GET /p HTTP/1.1\nHost: a\nHost: b\n\n", "target": "::1"})
+    assert r.json()["url"] == "https://[::1]/p"
 
 
 # -- the jar and Secure (111) -----------------------------------------------------------------------
@@ -191,7 +191,7 @@ def test_passive_checks_run_on_a_malformed_url_and_origin():
 
 def test_deliver_goes_on_after_an_unusable_location(api, cfg, wire):
     config.save(dict(cfg, scope_enabled=False))
-    wire.responses[b"POST"] = _resp("302 Found", "Location: http://[bad")
+    wire.responses[b"POST"] = _resp("302 Found", "Location: http://127.0.0.1:x/")      # joining it raises
     r = api.post("/api/poc/exploit-server", json={"server": wire.origin, "html": "<p>x</p>", "action": "DELIVER_TO_VICTIM"})
     assert r.status_code == 200 and r.json()["delivered"]
     assert [q.split(b" ")[1] for q in wire.requests] == [b"/", b"/deliver-to-victim"]

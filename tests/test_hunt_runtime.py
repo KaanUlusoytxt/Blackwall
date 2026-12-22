@@ -244,6 +244,12 @@ def test_the_cage_hides_where_a_linked_config_leads(plan_env, tmp_path, engine, 
     args.cmd = [str(_exe(tmp_path / "srv" / "agent.sh"))]
     ro = cage.build_plan(args)["ro_paths"]
     assert str(tmp_path / "srv" / "agent.sh") in ro and str(tmp_path / "srv") not in ro
+    (tmp_path / "srv" / "tool" / "bin").mkdir(parents=True)
+    args.cmd = [str(_exe(tmp_path / "srv" / "tool" / "bin" / "agent"))]      # its own directory holds no config: whole
+    (tmp_path / "srv" / "c.json.damaged").write_text("{}")
+    plan = cage.build_plan(args)
+    assert str(tmp_path / "srv" / "tool" / "bin") in plan["ro_paths"]
+    assert {str(tmp_path / "srv" / n) for n in ("c.json", "c.json.damaged")} <= set(plan["hide_files"])
 
 
 needs_cage = pytest.mark.skipif(cage.unshare_available() is not None or sys.platform != "linux",

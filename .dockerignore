@@ -14,6 +14,7 @@ scripts
 *.db-wal
 *.db-shm
 blackwall_config.json
+blackwall_config.json.damaged
 blackwall_token
 *.pem
 .mitmproxy
