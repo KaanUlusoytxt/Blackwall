@@ -42,6 +42,7 @@ CREDENTIALS_REL = ".claude/.credentials.json"   # the Claude Code login: the ONL
 RESULT_MAX_BYTES = 1 << 20      # result.json comes from the caged agent: never read more than this
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
+DEADLINE_GRACE_S = 180          # on top of --max-minutes: the agent stops by itself then and writes its report
 AGENT_MODULE = "blackwall.hunt_agent"
 # the agent SDK's bundled CLI must not wait on telemetry / update hosts the cage blocks
 CLI_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
@@ -121,12 +122,12 @@ def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: floa
 
 def check_target(url: str, scope: dict) -> str:
     """The URL's host if hunt may attack it, else CageError. Needs a strict scope the host is in."""
-    u = urllib.parse.urlparse(url)
     try:
-        host = (u.hostname or "").lower()
+        u = urllib.parse.urlparse(url)
+        scheme, host = u.scheme, (u.hostname or "").lower()
     except ValueError:
-        host = ""
-    if u.scheme not in ("http", "https") or not host:
+        scheme = host = ""
+    if scheme not in ("http", "https") or not host:
         raise cage.CageError(f"not an http(s) URL: {url}")
     if not (scope.get("scope_enabled") and scope.get("allowed_hosts")):
         raise cage.CageError("no strict scope is defined (scope off or empty): hunt needs the target's host "
@@ -219,7 +220,8 @@ def _write_json(path: Path, data: dict) -> None:
     """Write ``path`` atomically through a fresh O_EXCL temp file in the same (launcher-only) directory."""
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # (a lone surrogate, which the caged side can put into any text, is written as its \udXXX escape)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace") as f:
             f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
     except BaseException:
@@ -257,7 +259,8 @@ def read_result(work_dir: Path) -> dict | None:
         if total > RESULT_MAX_BYTES:
             return None
         raw = json.loads(b"".join(chunks).decode("utf-8"))
-    except (OSError, ValueError):
+        json.dumps(raw, indent=2)         # nested too deep to be written into run.json again: unusable
+    except (OSError, ValueError, RecursionError):
         return None
     finally:
         os.close(fd)
@@ -271,7 +274,10 @@ def read_result(work_dir: Path) -> dict | None:
         out[key] = v if isinstance(v, typ) and not isinstance(v, bool) else None
     for key in ("cost_usd", "duration_s"):
         v = raw.get(key)
-        out[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        try:
+            out[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        except OverflowError:
+            out[key] = None
     out["usage"] = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     err = raw.get("error")
     out["error"] = str(err)[:2000] if err else None
@@ -345,6 +351,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
+    cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
 
     if auth == "subscription" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         _warn_login_expiry(args.max_minutes)
