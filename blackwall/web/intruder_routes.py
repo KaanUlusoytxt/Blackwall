@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, rawrequest, session, tools
+from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, rawrequest, session, tools
 from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
@@ -162,11 +162,12 @@ async def _attack(job_id: str) -> None:
             pace["next"] = time.monotonic() + gap / 1000.0
 
     history: list[tuple[dict, dict]] = []     # (result row, History flow)
+    generation = project.generation()
 
     async def flush_history() -> None:
         # swap first: other tasks keep appending while the (threaded) write runs
         batch, history[:] = list(history), []
-        if batch:
+        if batch and project.generation() == generation:      # never into the History of another project
             try:
                 ids = await asyncio.to_thread(_intruder_flush, [flow for _, flow in batch])
                 for (res, _), fid in zip(batch, ids or ()):
@@ -288,6 +289,9 @@ async def _attack(job_id: str) -> None:
                             await flush_history()
                 except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot
                     sent = False
+                except asyncio.CancelledError:      # the project is being changed (project_routes): no row for it
+                    sent = False
+                    raise
                 except Exception as exc:
                     result["error"] = f"{type(exc).__name__}: {exc}"
                     result["duration_ms"] = (time.perf_counter() - started) * 1000.0

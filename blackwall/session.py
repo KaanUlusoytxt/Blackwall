@@ -439,25 +439,31 @@ def response_text(resp: httpx.Response) -> str:
 
 
 def is_invalid(rule: dict, resp: httpx.Response, notes: Optional[list] = None) -> bool:
-    """Does the response match the rule's ``invalid_regex``? The match is time-limited;
-    a timeout counts as "valid" and is reported in ``notes`` when given."""
+    """Does the response match the rule's ``invalid_regex``? After followed redirects every response of the chain is
+    tested (a dead session mostly shows in a 302 to the login page), except for "body": the last one only. The match
+    is time-limited; a timeout counts as "valid" and is reported in ``notes`` when given."""
     from blackwall import payloads
     rx = rule.get("invalid_regex")
     if not rx:
         return False
     where = rule.get("invalid_where", "any")
-    if where == "status":
-        subject = str(resp.status_code)
-    elif where == "location":
-        subject = resp.headers.get("location", "")
-    elif where == "body":
-        subject = resp.text
-    else:
-        subject = response_text(resp)
-    match, timed_out = payloads.regex_search(rx, subject)
-    if timed_out and notes is not None:
-        notes.append(f"rule '{rule.get('name', '?')}': invalid_regex hit the time limit; session treated as valid")
-    return match is not None
+    for r in [resp] if where == "body" else [*resp.history, resp]:
+        if where == "status":
+            subject = str(r.status_code)
+        elif where == "location":
+            subject = r.headers.get("location", "")
+        elif where == "body":
+            subject = r.text
+        else:
+            subject = response_text(r)
+        match, timed_out = payloads.regex_search(rx, subject)
+        if match is not None:
+            return True
+        if timed_out:
+            if notes is not None:
+                notes.append(f"rule '{rule.get('name', '?')}': invalid_regex hit the time limit; session treated as valid")
+            return False
+    return False
 
 
 # -- macros --------------------------------------------------------------------
@@ -489,7 +495,7 @@ def normalize_macro(m: dict) -> dict:
 
 
 def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
-              target: Optional[str] = None) -> dict:
+              target: Optional[str] = None, should_send: Optional[Callable[[], bool]] = None) -> dict:
     """Run every step; returns {"values", "cookies", "cookie_rows", "steps", "ok"}.
 
     Cookies are kept per run (seeded from the jar) and also written back to the jar. Each goes only to the steps
@@ -505,11 +511,17 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     sent and ``agentpolicy.BudgetExceeded`` is raised to the caller: the tool's own request is not sent with a
     half-done login (an "always" rule's refusal gives back the one request the tool's call was charged for up
     front, ``send_sync``), and the refusal shows where the tool reports errors (flow error, crawl page error).
-    """
-    from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, tools
-    charged = [0]
 
-    def scope_hook(request: httpx.Request) -> None:
+    ``should_send`` (a job's "still running") is asked right before every request goes out, redirect hops included:
+    False raises ``httpsend.SendCancelled``. The same after a project switch, for a run started before it.
+    """
+    from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, project, tools
+    charged = [0]
+    generation = project.generation()
+
+    def scope_hook(request: httpx.Request) -> None:      # runs after the rate-limit wait
+        if (should_send is not None and not should_send()) or project.generation() != generation:
+            raise httpsend.SendCancelled("cancelled before the macro's request was sent")
         host = request.url.host
         if netguard.agent_ctx.get():
             # a macro run for an agent's request / job: the STRICT scope (no defined scope = nothing), like the
@@ -563,6 +575,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                         req.extensions["bw_cookies"] = known
                         resp = httpsend.send_sync(client, req, step["follow_redirects"])
                         info["json_fallback"] = True
+                    if project.generation() != generation:      # the jar is another project's now
+                        raise httpsend.SendCancelled("cancelled: the project was changed")
                     for r in list(resp.history) + [resp]:
                         sc = set_cookies_of(r)
                         if sc:
@@ -586,8 +600,9 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     if timed_out:
                         info["error"] = f"extract regex hit the time limit: {', '.join(timed_out)}"
                         break
-                except agentpolicy.BudgetExceeded as exc:
-                    agentpolicy.audit_extra("session_macro", macro.get("name") or "macro", charged[0], str(exc))
+                except (agentpolicy.BudgetExceeded, httpsend.SendCancelled) as exc:
+                    agentpolicy.audit_extra("session_macro", macro.get("name") or "macro", charged[0],
+                                            str(exc) if isinstance(exc, agentpolicy.BudgetExceeded) else None)
                     raise
                 except Exception as exc:  # noqa: BLE001
                     info["error"] = f"{type(exc).__name__}: {exc}"
@@ -648,8 +663,9 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
         finally:
             conn.close()
         if not takes_secure(u):      # the jar pick does not look at Secure
+            macro_secure = withheld      # an older plain row of the jar does not stand in for a fresh login's cookie
             withheld = {n for n, c in pick_cookies(rows + macro_rows, u.host, u.path).items() if c.get("secure")}
-            cookies = [(n, v) for n, v in cookies if n not in withheld]
+            cookies = [(n, c["value"]) for n, c in pick_for_url(rows, u).items() if n not in macro_secure]
         if known is not None:
             known += rows
         if cookies:
@@ -696,15 +712,15 @@ def _target_of(url: str) -> str:
     return host + (f":{u.port}" if u.port else "")
 
 
-def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool,
-                     target: Optional[str] = None) -> list[dict]:
+def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool, target: Optional[str] = None,
+                     should_send: Optional[Callable[[], bool]] = None) -> list[dict]:
     results = []
     for rule in rules:
         macro = _macro_for(rule)
         if macro is None:
             notes.append(f"rule '{rule['name']}': macro not found")
             continue
-        res = run_macro(macro, verify_tls=verify_tls, target=target)
+        res = run_macro(macro, verify_tls=verify_tls, target=target, should_send=should_send)
         res["update_params"] = rule["update_params"]
         shown = ", ".join(f"{k}={str(v)[:24]}" for k, v in res["values"].items()) or "no values"
         notes.append(f"macro '{macro['name']}' ({rule['name']}): {shown}"
@@ -791,13 +807,14 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
     raise AssertionError("unreachable")
 
 
-def _always_macros(rules: list[dict], notes: list[str], verify_tls: bool, target: Optional[str]) -> list[dict]:
+def _always_macros(rules: list[dict], notes: list[str], verify_tls: bool, target: Optional[str],
+                   should_send: Optional[Callable[[], bool]] = None) -> list[dict]:
     """The "always" rules' macros, run before the tool's request. When the agent budget refuses a macro step,
     the tool's request is not sent either: the one request its call was charged for up front is given back
     (``agentpolicy.refund_unsent``) and the refusal goes on to the tool."""
     from blackwall import agentpolicy
     try:
-        return _run_rule_macros(rules, notes, verify_tls, target)
+        return _run_rule_macros(rules, notes, verify_tls, target, should_send)
     except agentpolicy.BudgetExceeded:
         agentpolicy.refund_unsent()
         raise
@@ -827,7 +844,8 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
                      follow_redirects: bool, verify_tls: bool = False, jar: Optional[bool] = None,
                      should_send: Optional[Callable[[], bool]] = None):
     """Async twin of send_sync (macros run in a worker thread). ``should_send``: see ``httpsend.send_async``; a
-    cancelled job's "invalid session" macro and retry are not sent either."""
+    cancelled job's macro steps and "invalid session" retry are not sent either (cancelled before the retry: the
+    first response is the result)."""
     from blackwall import config, httpsend
     cfg = config.load()
     host = httpx.URL(url).host
@@ -850,7 +868,8 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         return resp, req, sent_raw, notes
     always = [r for r in rules if r["when"] == "always"]
     on_invalid = [r for r in rules if r["when"] == "invalid"]
-    results = await asyncio.to_thread(_always_macros, always, notes, verify_tls, target) if always else []
+    results = await asyncio.to_thread(_always_macros, always, notes, verify_tls, target, should_send) if always else []
+    first = None                 # what the first attempt returned, while the retry has not been answered
     for attempt in (0, 1):
         known: list[dict] = []
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results,
@@ -859,16 +878,30 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         req.extensions["bw_cookies"] = known
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
-        resp = await httpsend.send_async(client, req, follow_redirects, should_send)
+        try:
+            resp = await httpsend.send_async(client, req, follow_redirects, should_send)
+        except httpsend.SendCancelled:
+            if first is None:
+                raise
+            break
         if not keep:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
         bad = [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad and (should_send is None or should_send()):
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
-            results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls, target)
+            first = resp, req, sent_raw
+            try:
+                results = results + await asyncio.to_thread(_run_rule_macros, bad, notes, verify_tls, target, should_send)
+            except httpsend.SendCancelled:
+                break
+            if should_send is not None and not should_send():      # not charged to an agent either
+                break
             _charge_retry(follow_redirects)
             continue
         _add_redirect_note(notes, resp)
         return resp, req, sent_raw, notes
-    raise AssertionError("unreachable")
+    notes.append("cancelled: not sent again")
+    resp, req, sent_raw = first
+    _add_redirect_note(notes, resp)
+    return resp, req, sent_raw, notes

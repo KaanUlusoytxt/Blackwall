@@ -138,7 +138,7 @@ def get_form_url(form: dict) -> Optional[str]:
     from urllib.parse import urlencode
     pairs = [(f["name"], _fill_value(f)) for f in form["fields"]
              if f["type"] not in ("submit", "button", "file", "reset", "image")]
-    if not pairs:
+    if not pairs or not form["action"]:       # EXTRACT_JS gives no action for one that is not a URL
         return None
     return form["action"].split("#", 1)[0].split("?", 1)[0] + "?" + urlencode(pairs)
 
@@ -243,8 +243,42 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             queue.append((k, depth))
             job["queued"] = len(queue)
 
+    fill = f"({FILL_JS})"
     conn = db.connect()
     target.init(conn)
+
+    def follow(b, page: _Page, info: dict, clicked: list[str], mark: int, rec: dict) -> None:
+        """Queue what the open page leads to: links, routes, navigations and forms."""
+        url, depth = rec["url"], rec["depth"]
+        found: list[tuple[str, str]] = [(u, "link") for u in info.get("links", [])]
+        found += [(u, "route") for u in info.get("routed", []) + clicked]
+        found += [(u, "navigation") for u in page.navigated_urls(mark)]
+        for f in info.get("forms", []):
+            if job["state"] != "running":
+                return
+            if exclude and exclude.search(f["action"] or ""):
+                continue
+            if f["method"] == "GET":
+                gu = get_form_url(f)
+                if gu:
+                    found.append((gu, "form"))
+            elif job.get("submit_post_forms") or (f["login"] and user and password):
+                fmark = b.mark()
+                try:
+                    page.eval(f"{fill}({f['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, true)")
+                    page.settle(fmark, timeout)
+                    found.append((page.eval("location.href"), "form-post"))
+                    job["forms_submitted"] = job.get("forms_submitted", 0) + 1
+                except cdp.CDPError as exc:
+                    job["log"].append(f"form {f['action']}: {exc}")
+                page.goto(url, timeout)          # back to the page for the next form
+        if job["state"] != "running":
+            return
+        rec["found"] = len(found)
+        target.record_links(conn, [(u, k) for u, k in found if u.startswith(("http://", "https://"))], None)
+        for u, kind in found:
+            push(u, depth + 1, kind)
+
     try:
         with cdp.Browser(proxy, timeout=timeout + 10) as b:
             s = b.new_page()
@@ -252,7 +286,6 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                 b.call("Network.setExtraHTTPHeaders", {"headers": {"X-Blackwall-Source": "crawler-js"}}, s)
             b.call("Page.addScriptToEvaluateOnNewDocument", {"source": HOOK_JS}, s)
             page = _Page(b, s)
-            fill = f"({FILL_JS})"
             click_fn = CLICK_JS.replace("EXCLUDE", _js_regex(exclude))
             clicks = f"({click_fn.strip()})({int(job.get('max_clicks', 15))})"
 
@@ -278,6 +311,8 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                 job["queued"] = len(queue)
                 if job.get("delay_ms"):
                     time.sleep(job["delay_ms"] / 1000.0)
+                    if job["state"] != "running":
+                        break
                 mark = b.mark()
                 status, err = page.goto(url, timeout)
                 rec = {"url": url, "status": status, "length": None, "depth": depth, "flow_id": None,
@@ -299,30 +334,14 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                     except cdp.CDPError:
                         pass                          # a click loaded another page: seen below as a navigation
                 rec["title"] = info.get("title")
-                found: list[tuple[str, str]] = [(u, "link") for u in info.get("links", [])]
-                found += [(u, "route") for u in info.get("routed", []) + clicked]
-                found += [(u, "navigation") for u in page.navigated_urls(mark)]
-                for f in info.get("forms", []):
-                    if exclude and exclude.search(f["action"] or ""):
-                        continue
-                    if f["method"] == "GET":
-                        gu = get_form_url(f)
-                        if gu:
-                            found.append((gu, "form"))
-                    elif job.get("submit_post_forms") or (f["login"] and user and password):
-                        fmark = b.mark()
-                        try:
-                            page.eval(f"{fill}({f['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, true)")
-                            page.settle(fmark, timeout)
-                            found.append((page.eval("location.href"), "form-post"))
-                            job["forms_submitted"] = job.get("forms_submitted", 0) + 1
-                        except cdp.CDPError as exc:
-                            job["log"].append(f"form {f['action']}: {exc}")
-                        page.goto(url, timeout)          # back to the page for the next form
-                rec["found"] = len(found)
-                target.record_links(conn, [(u, k) for u, k in found if u.startswith(("http://", "https://"))], None)
-                for u, kind in found:
-                    push(u, depth + 1, kind)
+                if job["state"] != "running":     # cancelled while the page was open: nothing more is sent or recorded
+                    break
+                try:
+                    follow(b, page, info, clicked, mark, rec)
+                except cdp.CDPError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - one page with odd links or forms never ends the crawl
+                    rec["error"] = f"links not read: {type(exc).__name__}: {exc}"
     except cdp.CDPError as exc:
         job["state"], job["error"] = "error", str(exc)
     finally:

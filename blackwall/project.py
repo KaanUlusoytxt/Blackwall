@@ -70,6 +70,8 @@ def list_projects() -> list[dict]:
 def save(name: str) -> dict:
     """Write the live project (tables + config) to projects/<name>.bwproj."""
     path = _path(name)
+    if config.is_placeholder(config.load()):    # it would replace the scope an older save of this project holds
+        raise ValueError("the config file could not be read: repair it or save the scope again, then save the project")
     PROJECT_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     if tmp.exists():
@@ -124,13 +126,34 @@ def clear_all(conn) -> None:
     conn.execute("DELETE FROM sqlite_sequence WHERE name <> 'intercepts'")
 
 
-def open_project(name: str) -> dict:
-    """Replace the live data with the project's rows and restore its config (except ``MACHINE_KEYS``)."""
-    from blackwall import proof
+_switches = 0
+
+
+def generation() -> int:
+    """Changes when this process starts to open or create a project: what began before that must not write into the
+    data any more."""
+    return _switches
+
+
+def _switch() -> None:
+    global _switches
+    _switches += 1
+
+
+def check_openable(name: str) -> Path:
+    """The file of a project that can be opened. FileNotFoundError / ValueError when it cannot."""
     path = _path(name)
     if not path.exists():
         raise FileNotFoundError(name)
     _check_project_file(path)
+    return path
+
+
+def open_project(name: str) -> dict:
+    """Replace the live data with the project's rows and restore its config (except ``MACHINE_KEYS``)."""
+    from blackwall import proof
+    path = check_openable(name)
+    _switch()
     conn = db.connect()
     counts = {}
     try:
@@ -195,6 +218,7 @@ def new_project(keep_config: bool = True) -> None:
     """Clear every project row. ``keep_config=False`` also resets the project's settings to the defaults; this
     machine's settings (``MACHINE_KEYS``: agent policy, rate limit, network / upstream proxy, agent cage, plugins)
     stay as they are live, as when a project is opened."""
+    _switch()
     conn = db.connect()
     try:
         _ensure_tables(conn)

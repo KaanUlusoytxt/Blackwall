@@ -141,6 +141,10 @@ async def _run_target_job(job: dict, coro) -> None:
         job["error"] = f"{type(exc).__name__}: {exc}"
 
 
+async def _run_js_crawl(job: dict, proxy: str) -> None:
+    await _run_target_job(job, asyncio.to_thread(jscrawl.crawl, job, proxy))
+
+
 @router.post("/api/target/crawl")
 async def api_crawl(c: CrawlIn):
     u = _target_url(c.start_url)
@@ -186,7 +190,7 @@ def _start_js_crawl(c: "CrawlIn", u: httpx.URL) -> dict:
         max_clicks=max(0, min(c.max_clicks, 50)), login_url=c.login_url or None,
         username=c.username, _password=c.password, pages=[], queued=0, skipped=0, log=[])
     job = TARGET_JOBS[job_id]
-    asyncio.create_task(_run_target_job(job, asyncio.to_thread(jscrawl.crawl, job, f"http://127.0.0.1:{port}")))
+    asyncio.create_task(_run_js_crawl(job, f"http://127.0.0.1:{port}"))
     return {"job_id": job_id, "engine": "browser"}
 
 
