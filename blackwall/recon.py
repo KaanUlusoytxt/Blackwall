@@ -152,14 +152,17 @@ async def subdomains(domain: str, *, client: Optional[httpx.AsyncClient] = None,
 # DNS
 # ---------------------------------------------------------------------------
 def split_host(entry: str) -> tuple[str, Optional[int]]:
-    """'Host', 'host:8443' or 'https://host/x' -> (bare host, port or None)."""
+    """'Host', 'host:8443', '[::1]:8443', '::1' or 'https://host/x' -> (bare host, port or None);
+    ("", None) when it names no host or an impossible port."""
     e = (entry or "").strip()
     if not e:
         return "", None
-    if "://" in e:
-        u = urlsplit(e)
-        return (u.hostname or "").lower(), u.port
+    if _is_ip(e):                    # a bare IPv6 address: its colons are no port
+        return e.lower(), None
     try:
+        if "://" in e:
+            u = urlsplit(e)
+            return (u.hostname or "").lower(), u.port
         u = urlsplit("//" + e.split("/", 1)[0])
         return (u.hostname or "").lower().rstrip("."), u.port
     except ValueError:
@@ -274,10 +277,14 @@ def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps
     sch = [s for s in (str(x).lower() for x in schemes) if s in ("https", "http")]
     sch = list(dict.fromkeys(sch)) or ["https", "http"]
     seen: dict[str, None] = {}
+    invalid: dict[str, None] = {}
     for h in hosts:
         host, port = split_host(h)
         if host:
-            seen[f"{host}:{port}" if port else host] = None
+            name = f"[{host}]" if ":" in host else host
+            seen[f"{name}:{port}" if port else name] = None
+        elif (h or "").strip():
+            invalid[h.strip()[:200]] = None
     entries = list(seen)
     if not entries and not allow_empty:
         raise ReconError("no hosts to probe")
@@ -287,7 +294,11 @@ def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps
                 truncated_hosts=entries[max_hosts:max_hosts + TRUNCATED_SAMPLE], schemes=sch,
                 follow_redirects=bool(follow_redirects), max_hosts=max_hosts,
                 rps=max(0.0, min(float(rps), 1000.0)), concurrency=max(1, min(int(concurrency), 50)),
-                timeout=max(2.0, min(float(timeout), 60.0)), rows=[], skipped=[])
+                timeout=max(2.0, min(float(timeout), 60.0)), skipped=[],
+                # an entry that names no host is a row too, not silently gone (it is no part of "total")
+                rows=[{"host": h, "status": None, "skipped": "", "error": "not a valid host or port", "server": "",
+                       "location": "", "title": "", "length": None, "time_ms": None, "scheme": "", "ips": []}
+                      for h in list(invalid)[:max_hosts]])
 
 
 async def probe(job: dict) -> None:
