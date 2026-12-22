@@ -13,7 +13,10 @@ Rules, fixed before the first measurement:
 - securecookie is left out for both: scanners merge one cookie's finding per site, so it cannot be counted per test.
 - ZAP's browser-driven DOM XSS rule (40026) is off: Blackwall's DOM scanner is a separate tool and does not run here
   either. The Benchmark's XSS tests are server-side reflections.
-- Tools run one after the other, each against a freshly started target.
+- Tools run one after the other, each against a NEW container of the target with /etc/passwd mounted read-only: some
+  tests write to the file name they are given, so a scanner that tries /etc/passwd empties it and takes the proof away
+  from every later path traversal test (a restart does not bring it back).
+- Every seed request must reach the tested code; the run stops when one gets the test's form page instead.
 """
 from __future__ import annotations
 
@@ -72,13 +75,15 @@ def seed(tests: list[dict], proxy: str) -> None:
             if t["cookie"]:
                 headers["Cookie"] = "; ".join(f"{k}={httpx.QueryParams({'v': v})!s}".replace("=v=", "=") for k, v in t["cookie"])
             url = t["url"] + ("?" + urlencode(t["query"]) if t["query"] else "")
-            if t["form"]:
+            if t["form"] or t["cookie"]:      # a cookie test only shows its form on GET; the tested code runs on POST
                 headers["Content-Type"] = "application/x-www-form-urlencoded"
                 r = cl.post(url, content=urlencode(t["form"]), headers=headers)
             else:
                 r = cl.get(url, headers=headers)
             if r.status_code in (404, 502, 503):
                 raise SystemExit(f"target not ready: {r.status_code} for {t['name']}")
+            if "Test it!" in r.text:          # the form page, not the tested code: the tools would scan nothing
+                raise SystemExit(f"{t['name']}: the seed request does not reach the tested code")
 
 
 class PeakMemory:
