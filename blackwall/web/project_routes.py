@@ -1,9 +1,12 @@
 """Projects, export and import, report."""
 from __future__ import annotations
 
+import asyncio
 import json
+import tempfile
 import time
-from typing import Iterator, Optional
+from contextlib import closing
+from typing import BinaryIO, Iterator, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response as _RawResponse, StreamingResponse
@@ -35,14 +38,57 @@ def api_project_save(body: ProjectName):
         raise HTTPException(400, str(exc))
 
 
+# The tasks that run jobs. ``_WAITED``: not ended by force, because a thread behind the task would go on (a headless
+# browser, a raw send) or because it undoes a change on the target when it is cancelled (the scanner's cleanup).
+_FORCED = {"_run_intruder", "_run_tool", "_run_target_job"}
+_WAITED = {"_run_scan", "_run_domscan", "_run_js_crawl", "_run_raw_repeat"}
+_STOP_GRACE = 1.0        # seconds a cancelled job gets to end by itself
+_STOP_WAIT = 15.0        # ... and the ones in _WAITED
+
+
+def _cancel_jobs() -> None:
+    from blackwall.web import intruder_routes, raw_routes, scan_routes, target_routes, tool_routes
+    for jobs in (intruder_routes.INTRUDER_JOBS, raw_routes.RAW_JOBS, scan_routes.SCAN_JOBS, target_routes.TARGET_JOBS,
+                 tool_routes.TOOL_JOBS):
+        for job in list(jobs.values()):
+            if job["state"] == "running":
+                job["state"] = "cancelled"
+
+
+def _job_tasks(names: set) -> set:
+    return {t for t in asyncio.all_tasks() if getattr(t.get_coro(), "__name__", "") in names}
+
+
+async def _stop_jobs() -> None:
+    """Cancel every running job and wait until it has ended, so that a job of one project neither attacks on nor
+    writes into the next. 409, with nothing changed in the project, when one is still ending."""
+    _cancel_jobs()
+    if tasks := _job_tasks(_FORCED | _WAITED):
+        await asyncio.wait(tasks, timeout=_STOP_GRACE)
+    if tasks := _job_tasks(_FORCED):        # waiting for a slow answer or for a rate-limit slot
+        for t in tasks:
+            t.cancel()
+        await asyncio.wait(tasks, timeout=_STOP_WAIT)
+    if tasks := _job_tasks(_WAITED):
+        await asyncio.wait(tasks, timeout=_STOP_WAIT)
+    if _job_tasks(_FORCED | _WAITED):
+        raise HTTPException(409, "Running jobs were cancelled but one is still ending; the project was not changed. "
+                                 "Try again in a moment.")
+
+
 @router.post("/api/project/open")
-def api_project_open(body: ProjectName):
+async def api_project_open(body: ProjectName):
     try:
-        out = project.open_project(body.name)
+        await asyncio.to_thread(project.check_openable, body.name)      # a refused name stops no job
+        await _stop_jobs()
+        out = await asyncio.to_thread(project.open_project, body.name)
+        _cancel_jobs()                      # started while the data was replaced
     except FileNotFoundError:
         raise HTTPException(404, "Proje bulunamadı")
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    except config.NotSaved as exc:
+        raise HTTPException(409, str(exc))
     netcfg.apply_env(config.load()["network"])
     return out
 
@@ -52,8 +98,13 @@ class NewProject(BaseModel):
 
 
 @router.post("/api/project/new")
-def api_project_new(body: NewProject = NewProject()):
-    project.new_project(body.keep_config)
+async def api_project_new(body: NewProject = NewProject()):
+    await _stop_jobs()
+    try:
+        await asyncio.to_thread(project.new_project, body.keep_config)
+    except config.NotSaved as exc:          # the data is cleared, the settings are not: no 4xx ("nothing changed")
+        raise HTTPException(500, str(exc))
+    _cancel_jobs()                          # started while the data was replaced
     netcfg.apply_env(config.load()["network"])
     return {"ok": True}
 
@@ -99,16 +150,40 @@ def _export_history(fmt: str, flow_ids: Optional[str] = None, **filters) -> Iter
     return project.export_history(fmt, ids, filters)
 
 
+class _FileStream(StreamingResponse):
+    """Streams an open file and closes it when the answer ends, a client that went away included."""
+
+    def __init__(self, f: BinaryIO, **kwargs) -> None:
+        super().__init__(iter(lambda: f.read(project.EXPORT_CHUNK), b""), **kwargs)
+        self._file = f
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._file.close()
+
+
 @router.get("/api/export/history")
 def api_export_history(fmt: str = "har", flow_ids: Optional[str] = None, q: Optional[str] = None,
                        methods: Optional[str] = None, status: Optional[str] = None,
                        sources: Optional[str] = None, host: Optional[str] = None,
                        hide_static: bool = False):
     name = f"blackwall-history-{time.strftime('%Y%m%d-%H%M')}.{'json' if fmt == 'json' else 'har'}"
-    return StreamingResponse(
-        _export_history(fmt, flow_ids, q=q, methods=_csv(methods), status=_csv(status), sources=_csv(sources),
-                        host=host, hide_static=hide_static),
-        media_type="application/json", headers={"content-disposition": f'attachment; filename="{name}"'})
+    # Written to a file without a name first: the export reads one database snapshot, and one held open while a slow
+    # or vanished client downloads would keep deleted requests on disk after History is cleared.
+    f = tempfile.TemporaryFile(dir=db.DB_PATH.parent)
+    try:
+        with closing(_export_history(fmt, flow_ids, q=q, methods=_csv(methods), status=_csv(status),
+                                     sources=_csv(sources), host=host, hide_static=hide_static)) as parts:
+            f.writelines(parts)
+        size = f.tell()
+        f.seek(0)
+    except BaseException:
+        f.close()
+        raise
+    return _FileStream(f, media_type="application/json", headers={
+        "content-disposition": f'attachment; filename="{name}"', "content-length": str(size)})
 
 
 @router.post("/api/import/har")
@@ -180,8 +255,8 @@ def api_export_save(request: Request, body: ExportSave):
         path = out_dir / f"blackwall-history-{stamp}.{body.kind}"
         part = path.with_suffix(".part")        # a failed export leaves no file that looks complete
         try:
-            with open(part, "wb") as f:
-                f.writelines(_export_history(body.kind, host=body.host))
+            with open(part, "wb") as f, closing(_export_history(body.kind, host=body.host)) as parts:
+                f.writelines(parts)
             part.replace(path)
         finally:
             part.unlink(missing_ok=True)

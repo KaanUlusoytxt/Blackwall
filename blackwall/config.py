@@ -180,7 +180,8 @@ def _norm_headers(value) -> list[dict]:
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
-    if len(hosts) > 1:                          # a real scope was saved next to the marker: it has done its job
+    if len(hosts) > 1 or not data.get("scope_enabled", True):
+        # a real scope was saved next to the marker, or the scope turned off: the marker has done its job
         hosts = [h for h in hosts if h != UNREADABLE_HOST]
     excluded = _norm_hosts(data.get("excluded_hosts"))
     # local imports: these modules have no config dependency
@@ -217,6 +218,15 @@ def _seed() -> dict:
 # resolves), so every check that takes the scope from the config refuses. The UI shows it in the scope list. While
 # it is there, the agent cage's tunnels are refused too (``cage_tunnel_allowed``).
 UNREADABLE_HOST = "blackwall-config-unreadable.invalid"
+
+
+class NotSaved(OSError):
+    """A save was refused because it would lose the settings of a config file that could not be read."""
+
+
+def is_placeholder(data: dict) -> bool:
+    """Is this the closed config that stands in for a file that could not be read (``_closed``)?"""
+    return data.get("allowed_hosts") == [UNREADABLE_HOST]
 
 
 def _closed() -> dict:
@@ -331,21 +341,27 @@ def update(change) -> dict:
 
 def _keep_damaged() -> None:
     """Copy a config file that could not be read to ``<name>.damaged`` before a save replaces it: what it held may
-    still be repaired by hand. Best effort, readable by the owner only (it can hold passwords). Caller holds ``_lock``."""
+    still be repaired by hand. Readable by the owner only (it can hold passwords). ``NotSaved`` when no copy can be
+    kept. Caller holds ``_lock``."""
     path = Path(os.path.realpath(CONFIG_PATH))
     copy = path.with_name(path.name + ".damaged")
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     try:
-        copy.unlink(missing_ok=True)
         try:
-            raw = path.read_bytes()
-        except PermissionError:
-            os.link(path, copy)                      # the save puts a new file in its place; this name keeps the old one
-        else:
-            with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
-                f.write(raw)
-        _log.warning("the config file that could not be read was kept as %s", copy)
+            try:
+                raw = path.read_bytes()
+            except PermissionError:
+                os.link(path, tmp)                   # the save puts a new file in its place; this name keeps the old one
+            else:
+                with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                    f.write(raw)
+            os.replace(tmp, copy)                    # an older copy goes only once the new one is there
+        finally:
+            tmp.unlink(missing_ok=True)
     except OSError as exc:
-        _log.warning("no copy of the unreadable config file could be kept (%s)", exc)
+        raise NotSaved(f"the config file {path} could not be read and no copy of it could be kept ({exc}); not "
+                       "saved: repair it, fix its permissions or move it away") from exc
+    _log.warning("the config file that could not be read was kept as %s", copy)
 
 
 def _write(text: str) -> tuple:
@@ -357,7 +373,8 @@ def _write(text: str) -> tuple:
         try:
             with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w", encoding="utf-8") as f:
                 if path.exists():
-                    os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
+                    mode = stat.S_IMODE(path.stat().st_mode)
+                    os.chmod(tmp, mode if mode & stat.S_IRUSR else 0o600)      # never a file its owner cannot read
                 f.write(text)
                 f.flush()
                 os.fsync(f.fileno())
@@ -375,8 +392,12 @@ def _write(text: str) -> tuple:
 
 
 def save(data: dict) -> dict:
-    """Write the config (normalized) and refresh the cache."""
+    """Write the config (normalized) and refresh the cache. ``NotSaved`` for the closed placeholder: only a config
+    with a scope decision of its own (a host, or the scope turned off) replaces a file that could not be read."""
     data = _normalize(data)
+    if is_placeholder(data):
+        raise NotSaved(f"the config file {CONFIG_PATH} could not be read, so nothing is saved over it: repair it, or "
+                       "list a host in the scope and save the scope first")
     if not dir_pin_ok(CONFIG_PATH.parent):
         raise OSError(f"config directory {CONFIG_PATH.parent} changed identity since startup; not writing")
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)

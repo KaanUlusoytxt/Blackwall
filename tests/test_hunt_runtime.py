@@ -447,14 +447,17 @@ def test_an_unreadable_config_never_opens_the_scope(cfg, monkeypatch, junk, capl
 def test_the_first_save_after_a_damaged_config_keeps_the_old_file(cfg, monkeypatch, caplog):
     damaged = '{"allowed_hosts": ["keep.test"], "network": {"upstream_auth": "u:p"},}'
     cfg.write_text(damaged)
-    config.update(lambda d: dict(d, match_replace=[]))                     # a setting that has nothing to do with it
-    copy = cfg.with_name(cfg.name + ".damaged")
-    assert copy.read_text() == damaged and stat.S_IMODE(copy.stat().st_mode) == 0o600
+    with pytest.raises(config.NotSaved):
+        config.update(lambda d: dict(d, match_replace=[]))                 # a setting that has nothing to do with it
+    assert cfg.read_text() == damaged
     assert not config.host_in_scope("keep.test") and not config.cage_tunnel_allowed("api.anthropic.com")
     config.update(lambda d: dict(d, allowed_hosts=[config.UNREADABLE_HOST, "in.test"]))      # added below the marker
+    copy = cfg.with_name(cfg.name + ".damaged")
+    assert copy.read_text() == damaged and stat.S_IMODE(copy.stat().st_mode) == 0o600
     assert config.load()["allowed_hosts"] == ["in.test"] and config.out_of_scope_note("other.test") == ""
     assert not config.host_in_scope("other.test") and config.host_in_scope("in.test")
     assert config.cage_tunnel_allowed("api.anthropic.com")                 # the default is back with the scope
+    config.update(lambda d: dict(d, match_replace=[]))
     assert copy.read_text() == damaged                                     # a later save leaves the copy alone
 
 

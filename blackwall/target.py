@@ -360,12 +360,19 @@ def load_wordlist(name: str) -> list[str]:
 
 
 # -- shared request helper ---------------------------------------------------------
-async def _fetch(client: httpx.AsyncClient, tool: str, url: str, verify_tls: bool):
-    from blackwall import session
+def _running(job: dict) -> bool:
+    return job["state"] == "running"
+
+
+async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
+    """GET for a job. ``httpsend.SendCancelled`` when the job was cancelled before the request went out."""
+    from blackwall import httpsend, session
+    if not _running(job):           # cancelled while it waited for its turn (semaphore, delay)
+        raise httpsend.SendCancelled("cancelled before the request was sent")
     headers = [("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Blackwall"), ("Accept", "*/*")]
     resp, req, _raw, _notes = await session.send_async(
         client, tool=tool, method="GET", url=url, headers=headers, body=None,
-        follow_redirects=False, verify_tls=verify_tls)
+        follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
     return resp, req
 
 
@@ -418,6 +425,8 @@ async def _pace(job: dict, lock: asyncio.Lock) -> None:
     if not job["delay_ms"]:
         return
     async with lock:
+        if job["state"] != "running":      # cancelled: nothing goes out any more, so nothing has to wait
+            return
         wait = job["_next"] - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
@@ -464,7 +473,7 @@ async def robots_urls(client, job: dict, origin: str, tool: str) -> list[str]:
     url = origin.rstrip("/") + "/robots.txt"
     try:
         started = time.time()
-        resp, req = await _fetch(client, tool, url, job["verify_tls"])
+        resp, req = await _fetch(client, tool, url, job)
     except Exception:  # noqa: BLE001
         return []
     conn = db.connect()
@@ -502,7 +511,7 @@ def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> li
 
 async def crawl(job: dict) -> None:
     """BFS crawl. ``job`` holds the settings and receives progress/results."""
-    from blackwall import db
+    from blackwall import db, httpsend
     start = job["start_url"]
     host = urlsplit(start).hostname
     exclude = re.compile(job["exclude"]) if job["exclude"] else None
@@ -531,7 +540,9 @@ async def crawl(job: dict) -> None:
                 await _pace(job, lock)
                 started = time.time()
                 try:
-                    resp, req = await _fetch(client, "crawler", url, job["verify_tls"])
+                    resp, req = await _fetch(client, "crawler", url, job)
+                except httpsend.SendCancelled:
+                    return
                 except Exception as exc:  # noqa: BLE001
                     job["done"] += 1
                     job["pages"].append({"url": url, "status": None, "length": None,
@@ -589,7 +600,7 @@ def _rand(n: int = 12) -> str:
 
 
 async def discover(job: dict) -> None:
-    from blackwall import db
+    from blackwall import db, httpsend
     lock = asyncio.Lock()
     conn = db.connect()
     init(conn)
@@ -603,7 +614,7 @@ async def discover(job: dict) -> None:
         token = _rand()
         name = token + (("." + ext) if ext else "")
         await _pace(job, lock)
-        resp, _ = await _fetch(client, "discovery", base + name, job["verify_tls"])
+        resp, _ = await _fetch(client, "discovery", base + name, job)
         body = resp.content.replace(name.encode(), b"")
         job["baselines"][base + (("*." + ext) if ext else "")] = {
             "status": resp.status_code, "length": len(body), "token": token}
@@ -630,6 +641,8 @@ async def discover(job: dict) -> None:
                 return
             try:
                 fps[ext] = await baseline(client, base, ext)
+            except httpsend.SendCancelled:
+                return
             except Exception as exc:  # noqa: BLE001 — without a baseline this extension is not tried
                 job["errors"].append(f"baseline {base}{'*.' + ext if ext else ''}: {type(exc).__name__}: {exc}")
         if not fps:
@@ -641,10 +654,14 @@ async def discover(job: dict) -> None:
                 return
             url = base + word + (("." + ext) if ext else "")
             async with sem:
+                if not _running(job):
+                    return
                 await _pace(job, lock)
                 started = time.time()
                 try:
-                    resp, req = await _fetch(client, "discovery", url, job["verify_tls"])
+                    resp, req = await _fetch(client, "discovery", url, job)
+                except httpsend.SendCancelled:
+                    return
                 except Exception as exc:  # noqa: BLE001
                     job["done"] += 1
                     job["errors"].append(f"{url}: {type(exc).__name__}")
@@ -670,7 +687,9 @@ async def discover(job: dict) -> None:
                 await _pace(job, lock)
                 started = time.time()
                 try:
-                    resp, req = await _fetch(client, "discovery", ru, job["verify_tls"])
+                    resp, req = await _fetch(client, "discovery", ru, job)
+                except httpsend.SendCancelled:
+                    break
                 except Exception as exc:  # noqa: BLE001
                     job["errors"].append(f"{ru}: {type(exc).__name__}")
                     continue

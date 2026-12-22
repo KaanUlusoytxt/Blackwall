@@ -16,6 +16,14 @@ from blackwall.web.common import _require_scope
 router = APIRouter()
 
 
+def _update(change) -> dict:
+    """``config.update``; 409 with the reason when the save is refused (``config.NotSaved``)."""
+    try:
+        return config.update(change)
+    except config.NotSaved as exc:
+        raise HTTPException(409, str(exc))
+
+
 # ---------------------------------------------------------------------------
 # Scope (bug-bounty allow-list) + global (researcher) headers
 # ---------------------------------------------------------------------------
@@ -39,7 +47,7 @@ def api_scope_get():
 def api_scope_set(cfg: ScopeConfig):
     new = {k: v for k in ("scope_enabled", "allowed_hosts", "excluded_hosts", "global_headers")
            if (v := getattr(cfg, k)) is not None}
-    return config.update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
+    return _update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
 
 
 class ScopeImport(BaseModel):
@@ -59,7 +67,7 @@ def api_scope_import(body: ScopeImport):
     if body.apply:
         if not parsed["allowed"] and not parsed["excluded"]:
             raise HTTPException(400, "İçe alınacak web varlığı yok")
-        parsed["config"] = config.update(lambda d: h1scope.merge(d, parsed, body.replace))
+        parsed["config"] = _update(lambda d: h1scope.merge(d, parsed, body.replace))
     return parsed
 
 
@@ -81,7 +89,7 @@ def api_mr_set(body: RuleList):
         rules = matchreplace.normalize_rules(body.rules, strict=True)
     except ValueError as exc:
         raise HTTPException(400, f"Geçersiz kural: {exc}")
-    return {"rules": config.update(lambda d: dict(d, match_replace=rules))["match_replace"]}
+    return {"rules": _update(lambda d: dict(d, match_replace=rules))["match_replace"]}
 
 
 class SessionSettings(BaseModel):
@@ -98,7 +106,7 @@ def api_session_get():
 def api_session_set(body: SessionSettings):
     new = {k: v for k in ("cookie_jar", "rules") if (v := getattr(body, k)) is not None}
     try:
-        return config.update(lambda d: dict(d, session=session.normalize_settings({**d["session"], **new},
+        return _update(lambda d: dict(d, session=session.normalize_settings({**d["session"], **new},
                                                                                   strict=True)))["session"]
     except ValueError as exc:
         raise HTTPException(400, f"Geçersiz kural: {exc}")
@@ -252,7 +260,7 @@ def api_network_set(body: dict):
         clean = netcfg.normalize_settings(body, strict=True)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    saved = config.update(lambda d: dict(d, network=clean))["network"]
+    saved = _update(lambda d: dict(d, network=clean))["network"]
     netcfg.apply_env(saved)
     return saved
 
@@ -287,7 +295,7 @@ def api_plugins_enable(body: PluginToggle):
     def toggle(d: dict) -> dict:
         others = set(d["plugins"]["enabled"]) - {body.file}
         return dict(d, plugins={"enabled": sorted(others | {body.file} if body.enabled else others)})
-    enabled = config.update(toggle)["plugins"]["enabled"]
+    enabled = _update(toggle)["plugins"]["enabled"]
     plugins._state["checked"] = 0.0     # reload now
     plugins.current()
     return {"enabled": enabled, "error": plugins._state["errors"].get(body.file)}
