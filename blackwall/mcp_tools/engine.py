@@ -127,7 +127,9 @@ def _client() -> httpx.Client:
     # applies the agent policy (budget, approval, audit) to it and refuses scope/policy/approval
     # endpoints. Only an engine without agent tokens (older version) falls back to the API token.
     token = security.read_agent_token_file() or security.read_token_file()
-    return httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT, cookies={"lang": "en"},
+    # trust_env=False: HTTP_PROXY / ALL_PROXY are for the internet; httpx would send the calls to the local
+    # engine, token included, through that proxy too (it has no built-in exception for localhost).
+    return httpx.Client(base_url=BASE_URL, timeout=HTTP_TIMEOUT, trust_env=False, cookies={"lang": "en"},
                         headers={"X-Blackwall-Token": token, "X-Blackwall-Agent-Run": RUN_ID})
 
 

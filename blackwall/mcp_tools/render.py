@@ -43,15 +43,22 @@ def _ct_param(ct: str, name: str) -> Optional[str]:
     return m.group(1) if m else None
 
 
+# Python codecs that are no charset of a page: they fail on, or rewrite, ordinary text.
+_NO_CHARSET = frozenset({"undefined", "idna", "punycode", "unicode_escape", "raw_unicode_escape"})
+
+
 def _codec(name: Optional[str]) -> Optional[str]:
-    """A Python codec name for a declared charset, or None if unknown."""
+    """A Python codec name for a declared charset, or None if unknown or not a text encoding (``hex``, ``zlib``)."""
     import codecs
     if not name:
         return None
     try:
-        return codecs.lookup(name.strip().strip("'\"")).name
-    except LookupError:
+        found = codecs.lookup(name.strip().strip("'\""))
+    except (LookupError, ValueError):     # ValueError: a NUL in the name
         return None
+    if not getattr(found, "_is_text_encoding", True) or found.name.replace("-", "_") in _NO_CHARSET:
+        return None
+    return found.name
 
 
 def _looks_binary(raw: bytes) -> bool:
@@ -69,7 +76,10 @@ def _decode_text(raw: bytes, charset: Optional[str]) -> tuple[str, str, bool]:
     try:
         return raw.decode(enc), enc, False
     except UnicodeDecodeError:
-        return raw.decode(enc, errors="replace"), enc, True
+        pass
+    except (LookupError, UnicodeError):   # a codec _codec should not have let through
+        enc = "utf-8"
+    return raw.decode(enc, errors="replace"), enc, True
 
 
 def _bytes_preview(raw: bytes, n: int = FILE_PREVIEW_BYTES) -> str:
