@@ -373,7 +373,8 @@ def login(request: Request, launch: str = ""):
         return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
     resp = RedirectResponse("/", status_code=303)
     resp.headers["cache-control"] = "no-store"
-    resp.set_cookie(security.TOKEN_COOKIE, security.login_cookie(request.cookies.get(security.TOKEN_COOKIE, "")), httponly=True, samesite="strict", path="/")
+    cookie = security.login_cookie(request.cookies.get(security.TOKEN_COOKIE, ""), request.headers.get("host", ""))
+    resp.set_cookie(security.TOKEN_COOKIE, cookie, httponly=True, samesite="strict", path="/")
     return resp
 
 

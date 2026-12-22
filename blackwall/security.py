@@ -260,23 +260,26 @@ def token_ok(supplied: str) -> bool:
 
 
 # Cookies do not know ports, so two Blackwall instances on 127.0.0.1 share the one ``bw_token`` cookie of a browser.
-# It holds the tokens of the last few instances the browser logged in to (each accepts only its own); under a
-# single name the proxy strips it whole.
+# It holds ``<port>.<token>`` for the last few instances the browser logged in to (each accepts only its own token);
+# a restarted instance takes the place of its dead token. Under a single name the proxy strips it whole.
 _COOKIE_SEP = "|"
 MAX_COOKIE_TOKENS = 8
 
 
 def cookie_token_ok(cookie: str) -> bool:
-    return token_ok(cookie) or any(token_ok(t) for t in cookie.split(_COOKIE_SEP))
+    return token_ok(cookie) or any(token_ok(t.rpartition(".")[2]) for t in cookie.split(_COOKIE_SEP))
 
 
-def login_cookie(current: str) -> str:
-    """The cookie value after a login: this instance's token added to what the browser already holds."""
-    plain = re.compile(r"[A-Za-z0-9_-]{1,128}")
-    if not plain.fullmatch(token()):            # a BLACKWALL_API_TOKEN with other characters: alone, as it is
+def login_cookie(current: str, host_header: str = "") -> str:
+    """The cookie value after a login: this instance's token added to what the browser already holds, in the one
+    place of the port the browser reached it on (``host_header``: the request's Host)."""
+    entry = re.compile(r"(?:(\d{1,5})\.)?([A-Za-z0-9_-]{1,128})")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", token()):      # a BLACKWALL_API_TOKEN with other characters: alone, as it is
         return token()
-    others = [t for t in current.split(_COOKIE_SEP) if plain.fullmatch(t) and t != token()]
-    return _COOKIE_SEP.join([*others[-(MAX_COOKIE_TOKENS - 1):], token()])
+    port = str(_port(host_header, "http") or 80)
+    others = [m[0] for t in current.split(_COOKIE_SEP)
+              if (m := entry.fullmatch(t)) and m[1] != port and m[2] != token()]
+    return _COOKIE_SEP.join([*others[-(MAX_COOKIE_TOKENS - 1):], f"{port}.{token()}"])
 
 
 def _digest(supplied: str) -> str:

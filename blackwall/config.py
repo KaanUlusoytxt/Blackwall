@@ -180,6 +180,8 @@ def _norm_headers(value) -> list[dict]:
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _norm_hosts(data.get("allowed_hosts"))
+    if len(hosts) > 1:                          # a real scope was saved next to the marker: it has done its job
+        hosts = [h for h in hosts if h != UNREADABLE_HOST]
     excluded = _norm_hosts(data.get("excluded_hosts"))
     # local imports: these modules have no config dependency
     from blackwall import agentpolicy, dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
@@ -212,13 +214,14 @@ def _seed() -> dict:
 
 
 # The one allowed host of a config that could not be read: scope on, and no real name matches (".invalid" never
-# resolves), so every check that takes the scope from the config refuses. The UI shows it in the scope list.
+# resolves), so every check that takes the scope from the config refuses. The UI shows it in the scope list. While
+# it is there, the agent cage's tunnels are refused too (``cage_tunnel_allowed``).
 UNREADABLE_HOST = "blackwall-config-unreadable.invalid"
 
 
 def _closed() -> dict:
     """What applies when the config file exists but cannot be read and no good one was ever loaded."""
-    return _normalize({"scope_enabled": True, "allowed_hosts": [UNREADABLE_HOST], "cage_allow_hosts": []})
+    return _normalize({"scope_enabled": True, "allowed_hosts": [UNREADABLE_HOST]})
 
 
 # -- directory identity pin ----------------------------------------------------
@@ -306,15 +309,16 @@ _unreadable_seen: set[str] = set()
 
 def _unreadable(exc: Exception) -> dict:
     """The config to use while the file cannot be read: the last good one, else a closed one. Not cached, so the
-    file counts again as soon as it can be read. Logged once per reason."""
+    file counts again as soon as it can be read. Logged once per reason, as a warning: mitmproxy ends the proxy
+    process on any error logged while it starts."""
     msg = f"{type(exc).__name__}: {exc}"
     with _lock:
         last, new = _cache["data"], msg not in _unreadable_seen
         _unreadable_seen.add(msg)
     if new:
-        _log.error("the config file %s could not be read (%s); %s", CONFIG_PATH, msg,
-                   "the last good settings stay in use" if last is not None else
-                   "nothing is in scope until it is repaired or the settings are saved again")
+        _log.warning("the config file %s could not be read (%s); %s", CONFIG_PATH, msg,
+                     "the last good settings stay in use" if last is not None else
+                     "nothing is in scope until it is repaired or the scope is saved again")
     return last if last is not None else _closed()
 
 
@@ -323,6 +327,25 @@ def update(change) -> dict:
     changed at the same time are both kept (``load`` + ``save`` by hand loses one of them)."""
     with _lock:
         return save(change(dict(load())))
+
+
+def _keep_damaged() -> None:
+    """Copy a config file that could not be read to ``<name>.damaged`` before a save replaces it: what it held may
+    still be repaired by hand. Best effort, readable by the owner only (it can hold passwords). Caller holds ``_lock``."""
+    path = Path(os.path.realpath(CONFIG_PATH))
+    copy = path.with_name(path.name + ".damaged")
+    try:
+        copy.unlink(missing_ok=True)
+        try:
+            raw = path.read_bytes()
+        except PermissionError:
+            os.link(path, copy)                      # the save puts a new file in its place; this name keeps the old one
+        else:
+            with open(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                f.write(raw)
+        _log.warning("the config file that could not be read was kept as %s", copy)
+    except OSError as exc:
+        _log.warning("no copy of the unreadable config file could be kept (%s)", exc)
 
 
 def _write(text: str) -> tuple:
@@ -360,6 +383,8 @@ def save(data: dict) -> dict:
     dir_pin_ok(CONFIG_PATH.parent)                    # first sight of a directory we just created
     text = json.dumps(data, indent=2, ensure_ascii=False)
     with _lock:
+        if _unreadable_seen and CONFIG_PATH.exists():
+            _keep_damaged()
         _cache["mtime"] = _write(text)
         _cache["data"] = data
         _unreadable_seen.clear()
@@ -466,7 +491,7 @@ def cage_tunnel_allowed(host: str, port: int | str = 443, data: dict | None = No
     Never for loopback / Blackwall's own UI. Says nothing about scope: these hosts stay out of it."""
     data = data if data is not None else load()
     h = bare_host(host)
-    if not h or is_loopback_host(h) or h in ui_hosts():
+    if not h or is_loopback_host(h) or h in ui_hosts() or UNREADABLE_HOST in (data.get("allowed_hosts") or ()):
         return False
     port = int(port)
     for entry in data.get("cage_allow_hosts") or ():

@@ -3319,6 +3319,7 @@ const TL_CTRL = { pm: "#pm", ds: "#dsc", az: "#az" };
 async function tlPollJob(kind, id, render) {
   clearTimeout(tl.poll[kind]);
   const { ok, data } = await ssJson("/api/tools/job/" + id).catch(() => ({ ok: false, data: {} }));
+  if (tl[kind + "Job"] !== id) return;      // another job was started, or the project changed, meanwhile
   if (!ok) {
     const p = TL_CTRL[kind];
     if (p) {
@@ -3473,6 +3474,11 @@ async function projectChanged() {
   poc.flow = null;
   $("#csrf-state").textContent = "";
   $("#az-lowflow").value = "";
+  // its rows name requests of the old project: they go, and so does a job nobody could see or stop any more
+  if (tl.azJob && !$("#az-cancel").disabled) ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {}).catch(() => {});
+  clearTimeout(tl.poll.az);
+  tl.azJob = null;
+  $("#az-start").disabled = false; $("#az-cancel").disabled = true; $("#az-state").textContent = "";
   Object.assign(tg, { host: null, nodes: [], sel: null });
   tg.collapsed.clear();
   $("#tg-host").value = "";

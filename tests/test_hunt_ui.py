@@ -370,6 +370,21 @@ def test_nothing_of_the_old_project_stays_selected(how):
     assert posts == [] and asked == 2
 
 
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_authorization_rows_of_the_old_project_do_not_come_back(in_flight):
+    """The job's poll went on after the project change and drew the old rows again."""
+    out = _page(_PROJECT + """const job = { state: "running", done: 1, total: 2, found: [], rows: [{ flow_id: 2, method: "GET", url: "http://OLD.test/x", orig_status: 200, orig_len: 1 }] };
+      let wait = null;
+      engine = (m, u) => m === "POST" && u === "/api/authz" ? { job_id: "j1" } : u === "/api/tools/job/j1" ? (wait || job) : base(m, u);
+      $("#az-lowflow").value = ""; $("#az-target").value = "flow"; await $("#az-start").onclick(); await sleep();
+      const n = () => $("#az-rows").children.length, before = n(); let go = null;
+      if (%s) { [wait, go] = later(); await sleep(850); }
+      calls.length = 0; await press.new(); const right = n(); if (go) go(job); await sleep(900);
+      done([before, right, n(), $("#az-start").disabled, $("#az-cancel").disabled, $("#az-state").textContent, tl.azJob,
+            calls.filter((c) => c.url.startsWith("/api/tools/job/")).map((c) => c.url)]);""" % json.dumps(in_flight))
+    assert out == [1, 0, 0, False, True, "", None, ["/api/tools/job/j1/cancel"]]
+
+
 @pytest.mark.parametrize("how", ["open", "new"])
 def test_a_refused_project_change_keeps_the_screen(how):
     out = _page(_PROJECT + """const before = state(); engine = (m, u) => m === "POST" ? [400, { detail: "NO" }] : base(m, u);

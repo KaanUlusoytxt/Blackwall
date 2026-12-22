@@ -238,6 +238,12 @@ def test_the_cage_hides_where_a_linked_config_leads(plan_env, tmp_path, engine, 
     link.symlink_to(tmp_path / "work" / "c.json")
     with pytest.raises(cage.CageError, match="config file"):
         cage.build_plan(_plan_args(tmp_path, engine))
+    link.unlink()                                             # the command lies beside the real file: only it is bound
+    link.symlink_to(tmp_path / "srv" / "c.json")
+    args = _plan_args(tmp_path, engine)
+    args.cmd = [str(_exe(tmp_path / "srv" / "agent.sh"))]
+    ro = cage.build_plan(args)["ro_paths"]
+    assert str(tmp_path / "srv" / "agent.sh") in ro and str(tmp_path / "srv") not in ro
 
 
 needs_cage = pytest.mark.skipif(cage.unshare_available() is not None or sys.platform != "linux",
@@ -432,6 +438,20 @@ def test_an_unreadable_config_never_opens_the_scope(cfg, monkeypatch, junk, capl
     assert config.host_in_scope("in.test") and json.loads(cfg.read_text())["allowed_hosts"] == ["in.test"]
 
 
+def test_the_first_save_after_a_damaged_config_keeps_the_old_file(cfg, monkeypatch, caplog):
+    damaged = '{"allowed_hosts": ["keep.test"], "network": {"upstream_auth": "u:p"},}'
+    cfg.write_text(damaged)
+    config.update(lambda d: dict(d, match_replace=[]))                     # a setting that has nothing to do with it
+    copy = cfg.with_name(cfg.name + ".damaged")
+    assert copy.read_text() == damaged and stat.S_IMODE(copy.stat().st_mode) == 0o600
+    assert not config.host_in_scope("keep.test") and not config.cage_tunnel_allowed("api.anthropic.com")
+    config.update(lambda d: dict(d, allowed_hosts=[config.UNREADABLE_HOST, "in.test"]))      # added below the marker
+    assert config.load()["allowed_hosts"] == ["in.test"] and config.out_of_scope_note("other.test") == ""
+    assert not config.host_in_scope("other.test") and config.host_in_scope("in.test")
+    assert config.cage_tunnel_allowed("api.anthropic.com")                 # the default is back with the scope
+    assert copy.read_text() == damaged                                     # a later save leaves the copy alone
+
+
 def test_an_unreadable_config_permission_is_not_a_missing_file(cfg, monkeypatch):
     config.save(SCOPED)
     _forget(monkeypatch)
@@ -602,6 +622,28 @@ def test_no_proxy_is_left_behind(tmp_path, sig, ready):
             os.kill(child, signal.SIGKILL)
 
 
+def test_the_proxy_starts_with_a_damaged_config_and_refuses_everything(tmp_path, monkeypatch):
+    """mitmproxy ends the process when an error is logged while it starts."""
+    (tmp_path / "c.json").write_text('{"a":1,}')
+    for k, v in {"HOME": tmp_path, "BLACKWALL_CONFIG": tmp_path / "c.json", "BLACKWALL_DB": tmp_path / "bw.db"}.items():
+        monkeypatch.setenv(k, str(v))
+    port = _free_port()
+    p = launch.start_proxy(port, agent_port=_free_port())
+    try:
+        end = time.time() + 40
+        while not cage._port_open("127.0.0.1", port):
+            assert p.poll() is None and time.time() < end, "the proxy did not start"
+            time.sleep(0.05)
+        time.sleep(1)
+        assert p.poll() is None
+        for host in ("in.test", "127.0.0.1:9"):
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                s.sendall(f"GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                assert b" 403 " in s.recv(4096).split(b"\r\n")[0]
+    finally:
+        launch.stop_proxy(p)
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 def test_nohup_still_works(tmp_path):
     p, (web, *_rest) = _start(tmp_path, "sh", "-c", 'trap "" HUP; exec "$@"', "sh")
@@ -664,29 +706,27 @@ def test_two_instances_share_a_browser(monkeypatch):
     """Cookies do not know ports: both instances see the one ``bw_token`` cookie of 127.0.0.1."""
     from fastapi.testclient import TestClient
     from blackwall.web import app as appmod
-    c = TestClient(appmod.app, base_url="http://127.0.0.1:8000")
+    c = TestClient(appmod.app, base_url="http://127.0.0.1")
 
-    def as_instance(tok):
+    def get(tok, port, path):
         monkeypatch.setattr(security, "_token", tok)
+        return c.get(f"http://127.0.0.1:{port}{path}", follow_redirects=False)
 
-    def login():
-        r = c.get(security.login_url("http://127.0.0.1:8000"), follow_redirects=False)
-        assert r.status_code == 303
-    as_instance("A" * 43)
-    login()
-    as_instance("B" * 43)
-    assert c.get("/api/scope").status_code == 401
-    login()
-    login()                                                       # twice: its token is held once
-    for tok in ("A" * 43, "B" * 43):
-        as_instance(tok)
-        assert c.get("/").status_code == 200 and c.get("/api/scope").status_code == 200
-    as_instance("C" * 43)
-    assert c.get("/").status_code == 401 and c.get("/api/scope").status_code == 401
+    def login(tok, port):
+        assert get(tok, port, security.login_url("")).status_code == 303
+    login("A" * 43, 8000)
+    assert get("B" * 43, 8001, "/api/scope").status_code == 401
+    login("B" * 43, 8001)
+    login("B" * 43, 8001)                                         # twice: its token is held once
     assert len(c.cookies) == 1 and c.cookies["bw_token"].count("B" * 43) == 1      # one name: the proxy strips it
+    for i in range(20):                                           # restarts of the second one: always the same place
+        login(f"{i:043d}", 8001)
+    for tok, port in (("A" * 43, 8000), (f"{19:043d}", 8001)):
+        assert get(tok, port, "/").status_code == 200 and get(tok, port, "/api/scope").status_code == 200
+    for tok in ("B" * 43, "C" * 43):
+        assert get(tok, 8001, "/").status_code == 401 and get(tok, 8001, "/api/scope").status_code == 401
     for i in range(20):
-        as_instance(f"{i:043d}")
-        login()
+        login(f"{i:043d}", 9000 + i)
     assert len(c.cookies["bw_token"]) < 500
 
 
