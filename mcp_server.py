@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Blackwall MCP server (thin wrapper; the code lives in blackwall/mcp_server.py).
+"""Blackwall MCP server (thin wrapper; the code lives in blackwall/mcp_server.py
+and the tools in blackwall/mcp_tools/).
 
 Kept so existing MCP client configs that point at this file keep working.
 The installed equivalent is the ``blackwall-mcp`` command.

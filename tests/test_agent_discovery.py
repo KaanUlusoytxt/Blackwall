@@ -680,6 +680,19 @@ def test_mcp_crawl_passes_parameters_and_points_to_get_target_job(mcp_engine):
     assert not any(c[2] and c[2].get("start_url") == "http://other.test/" for c in calls)
 
 
+@pytest.mark.parametrize("name, args", [
+    ("discover_content", {"base_url": "http://other.test/", "timeout": 1}),
+    ("run_intruder", {"request_text": "GET /?q=§1§ HTTP/1.1\nHost: other.test\n\n", "payload_sets": [["a"]],
+                      "target": "http://other.test", "max_wait": 0}),
+    ("exploit_server", {"server": "https://other.test", "html": "x"}),
+])
+def test_mcp_tool_refuses_a_host_outside_the_allow_list(mcp_engine, name, args):
+    m, calls = mcp_engine
+    with pytest.raises(ValueError, match="'other.test' is not in the allow-list"):
+        getattr(m, name)(**args)
+    assert not [c for c in calls if c[0] == "POST"]                # nothing was started; the liveness check is a GET
+
+
 def test_mcp_discover_and_sitemap(mcp_engine):
     m, calls = mcp_engine
     m.discover_content("http://app.test/dir/", extra_words=["admin"], extensions=["php"], timeout=1)
