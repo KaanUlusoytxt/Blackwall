@@ -13,6 +13,11 @@ mcp_server.py.bak
 # Loglar (QtWebEngine/Chromium teşhis logu vb.)
 *.log
 
+# Kafesin önceki çalışma dizinleri, model kapısının döndürülmüş günlüğü
+cage-workdirs.jsonl
+.cage-workdirs.jsonl.*.tmp
+model-gate.log*
+
 # mitmproxy CA ve sertifikalar
 *.pem
 *.cer

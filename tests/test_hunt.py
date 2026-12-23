@@ -166,6 +166,30 @@ def _result(rd, **kw):
     open(os.path.join(rd, "result.json"), "w").write(json.dumps(d))
 
 
+def test_out_is_not_followed_through_a_link_that_a_cage_left(hunt_env, tmp_path, capsys):
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "proj" / "runs").symlink_to(tmp_path / "other")
+    (tmp_path / "mine").symlink_to(tmp_path / "other")
+    cage._remember_workdir(str(tmp_path / "proj"))
+    for out in ("proj/runs/1", str(tmp_path / "proj" / "runs" / "1")):
+        assert hunt.main(["https://target.test/", "--out", out]) == 125
+        assert "leads through the link" in capsys.readouterr().err and "args" not in hunt_env
+    assert not os.listdir(tmp_path / "other")
+    assert hunt.make_run_dir("mine/1", "h") == tmp_path / "other" / "1"         # a link of the user's own
+
+
+def test_out_does_not_lie_where_a_cage_can_write(hunt_env, tmp_path, capsys):
+    """A cage that still runs there could swap the run directory, and run.json would be written elsewhere."""
+    (tmp_path / "proj").mkdir()
+    cage._remember_workdir(str(tmp_path / "proj"))
+    for out in ("proj/run1", "proj/a/b"):
+        assert hunt.main(["https://target.test/", "--out", out]) == 125
+        assert "give one outside of it" in capsys.readouterr().err and "args" not in hunt_env
+    assert not os.listdir(tmp_path / "proj")
+    assert hunt.make_run_dir("proj2/run1", "h") == tmp_path / "proj2" / "run1"
+
+
 @pytest.mark.parametrize("url", ["ftp://target.test/", "target.test", "file:///etc/passwd", "http://"])
 def test_hunt_refuses_non_http_urls(hunt_env, url, capsys):
     assert hunt.main([url]) == 125
@@ -303,6 +327,9 @@ def test_hunt_run_dir_run_json_and_cage_args(hunt_env, tmp_path):
     assert start["started_at"] and start["blackwall_version"] and "git_commit" in start
     a = hunt_env["args"]
     assert a.workdir == str(out.resolve() / "work") and a.clean_env and set(a.env_keep) >= {"ANTHROPIC_API_KEY", "PYTHONPATH"}
+    # "m1" is no full model name: no pin
+    assert a.gate_model is a.gate_fallback is None and a.gate_max_requests == 9 * 4 + 100 and a.gate_max_bytes == 4 << 30
+    assert a.gate_log == str(out.resolve() / "model-gate.log")
     assert a.max_requests == 50 and a.max_minutes == 3 and a.label.startswith("hunt-target.test-")
     assert a.proxy_port == 9999
     assert not a.ro                                       # H1: the repo root (= data dir in a checkout) is NOT bound
@@ -553,7 +580,7 @@ def env_cage_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(cage, "_port_open", lambda h, p: True)
     ca = tmp_path / "ca" / "ca.pem"
     ca.parent.mkdir()
-    ca.write_text("x")
+    ca.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     monkeypatch.setattr(cage, "find_ca_cert", lambda: ca)
     monkeypatch.setattr(security, "read_token_file", lambda: "t")
     monkeypatch.setenv("HOME", str(tmp_path / "h2"))
@@ -658,7 +685,7 @@ def test_L6_refuse_protected_path_also_checks_the_ca_dir(tmp_path, monkeypatch):
     ca_dir = tmp_path / "ca"
     ca_dir.mkdir()
     ca = ca_dir / "mitmproxy-ca-cert.pem"
-    ca.write_text("x")
+    ca.write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     monkeypatch.setattr(cage, "find_ca_cert", lambda: ca)
     with pytest.raises(cage.CageError, match="CA"):
         cage.refuse_protected_path(ca_dir / "run")

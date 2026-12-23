@@ -77,7 +77,8 @@ def test_hunt_runs_a_stub_agent_in_the_cage(env, tmp_path, monkeypatch):
     assert rc == 0
     seen = json.loads((out / "work" / "seen.json").read_text())
     assert seen["body"] == "in-scope-target"
-    assert seen["key"] == "sk-test" and seen["gh"] is None            # allow-list env: only the API key
+    # allow-list env: only the API key, as a placeholder for the model gate
+    assert seen["key"].startswith("blackwall-cage-") and seen["gh"] is None
     assert seen["tel"] == "1"
     if hidden_home:
         # H1: not the checkout (data dir) as a whole. A venv inside the checkout is bound read-only for the

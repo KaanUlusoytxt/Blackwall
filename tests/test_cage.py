@@ -236,16 +236,16 @@ print(json.dumps(dict(ok=ok, other_port=other_port, plain=plain)))
 
 def test_cage_allow_hosts_never_loopback_and_narrow():
     cfg = dict(config.load(), cage_allow_hosts=config._norm_cage_hosts(
-        ["api.anthropic.com", "*", "*.evil.*", "10.0.0.0/8", "localhost", "127.0.0.1:9", "*.claude.ai"]))
+        ["api.model.example", "*", "*.evil.*", "10.0.0.0/8", "localhost", "127.0.0.1:9", "*.assistant.example"]))
     assert "*" not in cfg["cage_allow_hosts"] and "10.0.0.0/8" not in cfg["cage_allow_hosts"]
-    assert config.cage_tunnel_allowed("api.anthropic.com", 443, cfg)
-    assert not config.cage_tunnel_allowed("api.anthropic.com", 8443, cfg)
-    assert config.cage_tunnel_allowed("a.claude.ai", 443, cfg)
+    assert config.cage_tunnel_allowed("api.model.example", 443, cfg)
+    assert not config.cage_tunnel_allowed("api.model.example", 8443, cfg)
+    assert config.cage_tunnel_allowed("a.assistant.example", 443, cfg)
     assert not config.cage_tunnel_allowed("localhost", 443, cfg)
     assert not config.cage_tunnel_allowed("127.0.0.1", 9, cfg)
     assert not config.cage_tunnel_allowed("evil.com", 443, cfg)
     assert config._norm_cage_hosts(None) == []
-    assert config._normalize({})["cage_allow_hosts"] == ["api.anthropic.com"]
+    assert config._normalize({})["cage_allow_hosts"] == []
 
 
 def test_token_hidden_data_readonly_and_host_isolated(env, tmp_path):

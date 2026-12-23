@@ -96,7 +96,9 @@ Paths are under `blackwall/`.
 | `security.py` | Local API: Host / Origin checks, human and agent tokens, login secret |
 | `agentpolicy.py` | Which endpoints an agent may call; cost, budget, approval, audit, password masking |
 | `approvalview.py` | The requests of a pending approval as the human sees them (header values, body), secrets masked |
-| `cage.py` | Namespaces, read-only file system and the two relays of `blackwall cage` |
+| `cage.py` | Namespaces, read-only file system and the relays of `blackwall cage` |
+| `cage_model.py` | Takes the Anthropic credentials out of what the caged command gets (environment, home files) |
+| `model_gate.py` | The caged command's only way to the model API: runs in the launcher, checks each request, adds the real key |
 | `hunt.py`, `hunt_agent.py` | Launcher outside the cage; agent runner, tool list and prompt inside it |
 
 **Proof (`proof/`)**
@@ -190,6 +192,7 @@ Not trusted: the target's answers, the model, everything in the cage, other loca
 | May this call run now? | `agentpolicy._decide` | The MCP server, the prompt |
 | Who approves? | A human call to `web/agent_routes.py`; those endpoints are not in `_ROUTES` | The agent token |
 | Can the process bypass the proxy? | `cage.py` (kernel namespaces) | Proxy environment variables |
+| What may the cage send to the model API? | `model_gate.check_request`, outside the cage | The agent's own tool settings |
 | Is a finding proven? | `proof.run` through `web/agent_routes.py` | The model; `record_finding` has no status argument |
 
 What these boundaries do not cover:

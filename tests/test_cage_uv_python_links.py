@@ -18,10 +18,10 @@ def _uv_layout(tmp_path):
     return real, short, venv
 
 
-def test_link_hops_follow_every_link(tmp_path):
+def test_the_way_names_every_link(tmp_path):
     real, short, venv = _uv_layout(tmp_path)
-    assert cage._link_hops(str(venv / "bin/python")) == [str(venv / "bin/python"), str(short)]
-    assert cage._link_hops(str(real / "bin/python3.13")) == []
+    assert cage._way(str(venv / "bin/python"))[1] == [str(venv / "bin/python"), str(short)]
+    assert cage._way(str(real / "bin/python3.13")) == (str(real / "bin/python3.13"), [])
 
 
 def test_tool_paths_bind_the_directory_link_only_when_it_leads_into_a_bound_install(tmp_path, monkeypatch):

@@ -10,7 +10,7 @@ a file a human (or step 5) can check.
 ## Done when
 1. `blackwall hunt https://target/ [--model M] [--max-turns N] [--max-requests N] [--max-minutes N]`
    starts, runs and stops on its own; exit code says why it stopped (done / budget / turns / error).
-2. The agent runs in `blackwall cage`; its only network is the agent proxy + the model API tunnel.
+2. The agent runs in `blackwall cage`; its only network is the agent proxy + the model gate.
    A test proves a hunt that tries an out-of-scope host is refused and the run keeps going.
 3. Every target request is charged to a per-run token minted for this hunt (own budget, own
    audit rows); the token is revoked at exit, also on Ctrl+C.

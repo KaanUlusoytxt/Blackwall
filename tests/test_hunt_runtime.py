@@ -201,7 +201,7 @@ def _plan_args(tmp_path, engine, *extra):
 def plan_env(monkeypatch, tmp_path):
     ca = tmp_path / "ca"
     ca.mkdir()
-    (ca / "ca.pem").write_text("x")
+    (ca / "ca.pem").write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     (tmp_path / "home").mkdir()
     monkeypatch.setenv("BLACKWALL_CA_CERT", str(ca / "ca.pem"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -262,7 +262,7 @@ def real_cage(engine):
     base = Path(tempfile.mkdtemp(prefix="bw-runtime-", dir="/var/tmp"))
     for d in ("home", "data", "work"):
         (base / d).mkdir()
-    (base / "data" / "ca.pem").write_text("x")
+    (base / "data" / "ca.pem").write_text("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("BLACKWALL_")}
     env.update(HOME=str(base / "home"), BLACKWALL_DB=str(base / "data" / "blackwall.db"), BLACKWALL_API_TOKEN="human",
                BLACKWALL_CA_CERT=str(base / "data" / "ca.pem"), PYTHONPATH=ROOT)
@@ -450,13 +450,13 @@ def test_the_first_save_after_a_damaged_config_keeps_the_old_file(cfg, monkeypat
     with pytest.raises(config.NotSaved):
         config.update(lambda d: dict(d, match_replace=[]))                 # a setting that has nothing to do with it
     assert cfg.read_text() == damaged
-    assert not config.host_in_scope("keep.test") and not config.cage_tunnel_allowed("api.anthropic.com")
+    assert not config.host_in_scope("keep.test")
     config.update(lambda d: dict(d, allowed_hosts=[config.UNREADABLE_HOST, "in.test"]))      # added below the marker
     copy = cfg.with_name(cfg.name + ".damaged")
     assert copy.read_text() == damaged and stat.S_IMODE(copy.stat().st_mode) == 0o600
     assert config.load()["allowed_hosts"] == ["in.test"] and config.out_of_scope_note("other.test") == ""
     assert not config.host_in_scope("other.test") and config.host_in_scope("in.test")
-    assert config.cage_tunnel_allowed("api.anthropic.com")                 # the default is back with the scope
+    assert config.load()["cage_allow_hosts"] == []                         # the default: no tunnel
     config.update(lambda d: dict(d, match_replace=[]))
     assert copy.read_text() == damaged                                     # a later save leaves the copy alone
 

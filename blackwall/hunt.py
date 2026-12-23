@@ -3,10 +3,12 @@
 This is the launcher (outside the cage). It refuses to start unless the engine runs and the target's host
 is already in the engine's strict scope (hunt never widens scope), mints a per-run agent token with the
 hunt's own request/time budget (through ``blackwall cage``), creates the run directory and runs ``python -m blackwall.hunt_agent`` inside the cage
-with only the user's own ``ANTHROPIC_API_KEY`` passed in. Layout of a run::
+with a placeholder for the user's own ``ANTHROPIC_API_KEY``: the key stays with the model gate in this process,
+which takes this run's model (and the one Claude Code falls back to) only and a limited number of requests. Layout of a run::
 
     <run>/            launcher only (0700, never bound into the cage)
     <run>/run.json    the launcher's authoritative record
+    <run>/model-gate.log   one line per model request (no content)
     <run>/work/       the cage's ONE writable directory: findings.json, report.md, transcript.jsonl, result.json
 
 When the cage exits the launcher merges the agent's ``result.json`` (opened without following links,
@@ -37,13 +39,17 @@ from blackwall.hunt_agent import DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MOD
 EXIT_REFUSED = cage.EXIT_REFUSED
 AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_SUBSCRIPTION_ENV)
 # DEV_SUBSCRIPTION_ENV (hunt_agent): maintainer-only switch for local testing; enables the unlisted `--auth subscription`
-# path (the Claude Code login copied into the cage). Not documented and not offered to users: third-party products may not offer claude.ai login.
+# path (the Claude Code login, held by the model gate). Not documented and not offered to users: third-party products may not offer claude.ai login.
 CREDENTIALS_REL = ".claude/.credentials.json"   # the Claude Code login: the ONLY file of ~/.claude the cage gets
 RESULT_MAX_BYTES = 1 << 20      # result.json comes from the caged agent: never read more than this
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
 DEADLINE_GRACE_S = 180          # on top of --max-minutes: the agent stops by itself then and writes its report
 AGENT_MODULE = "blackwall.hunt_agent"
+# Model requests of a run, at most: one per turn, plus what the CLI repeats when the API is busy and its side jobs
+# (a summary of a long conversation). It bounds what other code in the cage can spend; --max-usd is the CLI's own limit.
+GATE_REQUESTS_PER_TURN, GATE_REQUESTS_EXTRA = 4, 100
+GATE_MAX_BYTES = 4 * 1024 ** 3      # and so much model input in all
 # the agent SDK's bundled CLI must not wait on telemetry / update hosts the cage blocks
 CLI_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1"}
 STOP_REASONS = ("done", "max_turns", "budget", "error", "interrupted")
@@ -163,22 +169,39 @@ def resolve_auth(choice: str, environ: Any = None) -> str:
     return choice
 
 
+def gate_model(model: str) -> str | None:
+    """The model name the gate is pinned to. ``[1m]`` is the CLI's own suffix and is not sent. An alias (``sonnet``)
+    is resolved by the CLI, so there is nothing to pin: None."""
+    name = re.sub(r"\[[^\]]*\]$", "", model.strip())
+    return name if name.startswith("claude-") else None
+
+
+# Where the CLI goes on by itself when the API declines a request for safety reasons (common in security work). The gate
+# takes that model too. A model that is not listed here has no such step, or not one we know: then it is turned off, and
+# the run ends with the reason. tests/test_cage_model.py checks this against the bundled CLI.
+REFUSAL_FALLBACK = {**dict.fromkeys(("claude-fable-5-2", "claude-fable-5", "claude-opus-5-6", "claude-opus-5-5",
+                                     "claude-opus-5"), "claude-opus-4-8"), "claude-sonnet-5-5": "claude-sonnet-5"}
+
+
 def _warn_login_expiry(minutes: float) -> None:
-    """The caged CLI refreshes an expiring login inside its private home; the rotated refresh token would be
-    lost there and the real login could stop working. Warn when the access token will not last the run."""
+    """The login is not renewed from inside the cage, nor by the gate: it only reads the file again. Warn when the
+    access token will not last the run."""
     try:
         exp = json.loads(credentials_path().read_text())["claudeAiOauth"]["expiresAt"] / 1000
     except (OSError, ValueError, KeyError, TypeError):
         return
     if isinstance(exp, (int, float)) and exp < time.time() + minutes * 60:
         print("blackwall hunt: warning: your Claude Code access token expires before this run's time budget "
-              "ends; a refresh inside the cage is lost afterwards and could invalidate your login. Run `claude` "
-              "once first, or shorten --max-minutes.", file=sys.stderr)
+              "ends, and nothing in the cage can renew it. Run `claude` outside the cage before or during the "
+              "run (the renewed login is picked up), or shorten --max-minutes.", file=sys.stderr)
 
 
 def _git_commit() -> str | None:
+    git = cage.system_tool("git")       # (not one that an earlier command left in a directory of PATH)
+    if not git:
+        return None
     try:
-        r = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+        r = subprocess.run([git, "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
                            capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -191,9 +214,13 @@ def make_run_dir(out: str | None, host: str) -> Path:
     An explicit ``--out`` must not exist yet or be an empty directory; the default is a new random-suffixed
     directory under ``~/blackwall-hunts`` (outside Blackwall's data dir, so the cage accepts it)."""
     if out:
-        d = Path(os.path.abspath(Path(out).expanduser()))
-        if d.is_symlink():
-            raise cage.CageError(f"--out {d} is a symlink; give a real directory")
+        if Path(out).expanduser().is_symlink():
+            raise cage.CageError(f"--out {out} is a symlink; give a real directory")
+        places = cage._earlier_workdirs()
+        d = Path(cage._vetted("--out", out, places))
+        if any(cage._within(str(d), t) for t in places):    # (run.json is written there when the hunt ends)
+            raise cage.CageError(f"--out {d} lies in {cage._place(str(d), places)}. The command could put another "
+                                 "directory in its place while the hunt runs: give one outside of it.")
         if d.exists() and d.is_dir() and d.stat().st_uid != os.getuid():
             raise cage.CageError(f"--out {d} belongs to another user; give a directory you own")
         if d.exists() and (not d.is_dir() or any(d.iterdir())):
@@ -304,6 +331,11 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
         run["engine"] = {"requests_used": req.get("used"), "requests_limit": req.get("limit"),
                          "duration_s": (status.get("duration_s") or {}).get("used"),
                          "blocked": status.get("blocked")}
+    if isinstance(status, dict) and status.get("model_gate"):
+        run["model_gate"] = status["model_gate"]
+        other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
+        if other:               # (not what was asked for: a result must not be put down to the wrong model)
+            run["fallback_requests"] = other
     _write_json(run_dir / "run.json", run)
     return run
 
@@ -341,7 +373,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--engine", engine, "--proxy-port", str(args.proxy_port),
         "--workdir", str(work_dir), "--clean-env", "--env-keep", "PYTHONPATH",
         *(["--env-keep", "ANTHROPIC_API_KEY"] if auth == "api-key"
-          # (dev) a long-lived `claude setup-token` token needs no refresh; else copy the login file only
+          # (dev) a long-lived `claude setup-token` token needs no refresh; else the login file only
           else ["--env-keep", "CLAUDE_CODE_OAUTH_TOKEN"] if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
           else ["--home-from", str(Path.home()), "--home-keep", CREDENTIALS_REL]),
         *(a for k in CLI_ENV for a in ("--env-keep", k)),
@@ -352,6 +384,14 @@ def run_hunt(args: argparse.Namespace) -> int:
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
+    cage_args.gate_model = gate_model(args.model)
+    cage_args.gate_fallback = REFUSAL_FALLBACK.get(cage_args.gate_model or "")
+    cage_args.gate_max_requests = args.max_turns * GATE_REQUESTS_PER_TURN + GATE_REQUESTS_EXTRA
+    cage_args.gate_max_bytes = GATE_MAX_BYTES
+    cage_args.gate_log = str(run_dir / "model-gate.log")
+    if cage_args.gate_model is None:
+        print(f"blackwall hunt: {args.model} is an alias: the model gate cannot hold the run to one model "
+              "(give the full name for that)", file=sys.stderr)
 
     if auth == "subscription" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         _warn_login_expiry(args.max_minutes)
@@ -406,6 +446,9 @@ def _summary(run: dict, run_dir: Path) -> None:
     if run.get("cost_usd") is not None:
         bits.append(f"cost: ${run['cost_usd']:.2f}")
     print("blackwall hunt: " + ", ".join(bits), file=sys.stderr)
+    for name, n in (run.get("fallback_requests") or {}).items():
+        print(f"blackwall hunt: note: {n} model requests went to {name}: the API declined a request on {run['model']} "
+              "and Claude Code went on with that model", file=sys.stderr)
     if run.get("error"):
         print(f"blackwall hunt: {run['error']}", file=sys.stderr)
     print(f"blackwall hunt: run directory {run_dir}", file=sys.stderr)

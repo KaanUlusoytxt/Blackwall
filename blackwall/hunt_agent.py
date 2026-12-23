@@ -2,7 +2,7 @@
 
 ``python -m blackwall.hunt_agent --target URL --model M --max-turns N --out DIR`` runs unattended
 inside ``blackwall cage`` with the Claude Agent SDK and the user's own credentials (``--auth api-key``: ``ANTHROPIC_API_KEY``;
-``--auth subscription``: the Claude Code login copied into the cage's private $HOME).
+``--auth subscription``: the Claude Code login). In the cage both are placeholders for the model gate.
 
 Containment is enforced in code, not by the prompt: the SDK gets only Blackwall's MCP tools plus the
 in-process ``hunt`` tool (``finish``); findings are recorded and proven through Blackwall's MCP tools
@@ -755,7 +755,8 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
 
     try:
         if auth == "api-key" and not os.environ.get("ANTHROPIC_API_KEY"):
-            raise HuntAgentError("ANTHROPIC_API_KEY is not set (pass it with --env-keep ANTHROPIC_API_KEY)")
+            raise HuntAgentError("ANTHROPIC_API_KEY is not set (pass it with --env-keep ANTHROPIC_API_KEY; "
+                                 "in the cage it is the model gate's placeholder)")
         if not _host(args.target):
             raise HuntAgentError(f"--target is not a URL: {args.target!r}")
         if query_fn is None:

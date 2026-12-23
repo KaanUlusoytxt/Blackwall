@@ -328,22 +328,91 @@ blackwall cage -- claude                     # or any command; exit code = the c
 ```
 
 The command runs in new user + network + mount + pid + IPC + UTS + cgroup namespaces: only loopback exists, no
-route, no DNS. Two endpoints are relayed in over UNIX sockets: Blackwall's **agent proxy
+route, no DNS. Two endpoints (three with the model gate) are relayed in over UNIX sockets: Blackwall's **agent proxy
 listener** (strict scope, loopback and the UI always refused; `HTTP(S)_PROXY`, `ALL_PROXY` and
 the CA variables point at it) and the **engine API** (so the MCP server works). Out-of-scope
 requests get Blackwall's blocked response and show as BLOCKED in History.
 
-The model API must stay reachable: `cage_allow_hosts` (config, default `["api.anthropic.com"]`;
-`host`, `host:port` or `*.domain`, port 443 unless given) is tunnelled by the agent listener as a
-plain CONNECT, not intercepted, not in History, and **not** added to the scope (MCP tools,
-Repeater and the scanner still refuse it). Everything else on that listener stays strict-scope.
+**The model gate.** The Anthropic API is reached through a small gate that runs **outside** the cage, in the launcher
+(`blackwall/model_gate.py`), not through a tunnel. When the command is given an Anthropic API key or Claude login (your
+environment, `--env-keep`, or the files of `--home-from`), it gets a random placeholder instead and `ANTHROPIC_BASE_URL`
+points at the gate, which puts the real credential on the requests it lets through:
 
-**The cage is network isolation plus the model API.** The model API's server-side tools (for example a web
-search or web fetch tool that the model provider runs on its own servers) are outside the cage: a caged agent
-(`blackwall cage -- claude`) can ask the model API to fetch an out-of-scope address, and that request leaves
-from the provider, not through Blackwall's scope, History or budget. Turn such tools off in the agent's own
-settings if this matters for your engagement. `blackwall hunt` is not affected (its agent may use only Blackwall's tools; web
-search / fetch are disallowed, see `blackwall/hunt_agent.py`).
+- Only `POST /v1/messages` and `/v1/messages/count_tokens`, only with this cage's placeholder, and only request fields,
+  content blocks and beta values on an **allow-list**. Provider-run tools (web search, web fetch, code execution), remote MCP
+  servers, image or document URLs, the Files and Batches APIs and anybody else's API key are refused.
+- The agent listener opens **no tunnel** to the Anthropic API (`anthropic.com`, `claude.com`, `claude.ai` and Anthropic's published
+  addresses, in any spelling), also when `cage_allow_hosts` or TLS pass-through lists it or an older version saved it there.
+  The proxy for your own browser is unchanged.
+- A Claude login keeps working: `blackwall cage --home-from ~ -- claude`. The access token is read from your login file for
+  each request, so a login that Claude Code renews *outside* the cage is picked up; the gate itself never renews it. If the
+  token runs out (`401`), run `claude` once outside.
+- At start the cage says in one line whether the gate is **on or off**. It is off when the command has no Anthropic
+  credential (`cage -- bash`, Bedrock, Vertex), and when `ANTHROPIC_BASE_URL` names another service. Then that service's
+  credentials are passed as they are, and its host has to be in the scope or in `cage_allow_hosts`.
+- Each request that is sent is one line in `model-gate.log` in Blackwall's data directory (time, model, status, sizes; no
+  content). So is each refusal, with its reason; after 200 that were not sent, only every 100th of those is logged.
+- The real files are hidden in the cage wherever they lie: your home directory (without a usable `$HOME`, the one of your
+  account), `CLAUDE_CONFIG_DIR`, the `--home-from` directory and the targets of links. If `$HOME` names another directory, the
+  `.claude` of your account's own home is hidden, and all of that home when a key lies in its `.claude.json`. Under `--ro`,
+  Claude's own directory (`~/.claude`, `CLAUDE_CONFIG_DIR`) is searched: files with a credential are masked (empty, not
+  writable, named at start), its `backups/` (copies of `.claude.json`) is empty. Links in that directory are followed the same
+  way. Behind such a link (a skill in a repo of its own) only a credential the cage was given or one that can be a real key
+  counts, not `sk-ant-api03-your-key-here` in a README; if that repo is the work dir and holds a real one, or a file or
+  directory of yours that cannot be read, the cage does not start. (A command that is given nothing of Claude's, no key,
+  `CLAUDE_CONFIG_DIR` or `--home-from`, runs there as in any other project, and can read what that repo holds.)
+- See also "What an earlier cage left" below: Claude's directory may not lie in a work dir.
+- A `CLAUDE_CONFIG_DIR` outside `$HOME` or under `--ro` is replaced by a cleaned
+  copy in the private home, `~/.claude-config-dir`, and the variable points there: settings and a login in it work without
+  `--home-from`, what is written there is lost at exit, and a setting that names a script by its full path in the old place
+  does not find it. Over 100 MB only the settings and the login are copied.
+- Claude Code's first-run screens look for hosts the cage does not reach and would end the session, so they are marked as done in
+  the private home. Without `--home-from` it still asks whether to use the API key it found (the placeholder): answer yes.
+
+What to expect: Claude Code's WebSearch does not work in the cage. Its WebFetch asks Anthropic about each host first, on an
+address the gate does not serve, and then says "Unable to verify if domain ... is safe to fetch", also for a host in the scope.
+To use it, turn that check off for the cage: `claude --settings '{"skipWebFetchPreflight": true}'` (or in the `settings.json`
+that `--home-from` copies); the scope still decides which hosts it reaches. New request fields of a later Claude Code version are
+refused until the gate knows them, and a tool that ignores `ANTHROPIC_BASE_URL` cannot reach the API. `apiKeyHelper` is not
+run for the cage (export `ANTHROPIC_API_KEY`). With both `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` set, Claude Code sends
+both and the gate answers `401`: unset one.
+
+What stays open: what the agent sends to the model reaches Anthropic and is kept under *your* account's terms; code in the
+cage can use the gate, and so spend on your account (`blackwall cage` sets no limit on requests or input size, `hunt` does;
+set a spend limit in the Console); the gate judges the request's form,
+not its text. **If the Anthropic API itself is in your scope**, it is a target like any other: the command can reach it through
+the proxy, recorded in History, past the gate; the cage warns about it.
+
+**What an earlier cage left.** A command can leave files, links and permissions in its work dir that are meant for the next
+cage, or for you. Blackwall therefore keeps a list of the work dirs that cages had (`cage-workdirs.jsonl` in its data
+directory, at most 1000, not visible in the cage), and nothing from the current one or those decides what the next cage gets. When in doubt the cage does not start and says which path is meant and what to do:
+
+- With a key or login, or with `CLAUDE_CONFIG_DIR` set: Claude's directory, or a settings or login file it links to, may not lie
+  in such a directory, nor the work dir in Claude's directory. (A repo that a skill in `~/.claude` links to is fine as a work dir.)
+- `--home-from` may not lie there. A link there that leads out of it is not followed for `--ro`, `--workdir` (or the current
+  directory, if you changed to it through such a link), `--home-from` entries, the command or `hunt --out` (which may not lie there at all). Links to what the cage shows anyway are fine (`node_modules/.bin`, a venv on `/usr/bin/python3`);
+  for a venv on an interpreter in your home, name the directory of all its versions: `--ro ~/.local/share/uv/python` (uv links
+  one version to another there), `--ro ~/.pyenv/versions`.
+- The launcher takes `unshare` and `git` from the system's directories, not from your `PATH` (an activated venv is first in it).
+- `SSL_CERT_FILE`: only the certificates in that file reach the cage. With the model gate on, `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  `NODE_EXTRA_CA_CERTS` may not lie in such a directory: the gate would trust them with your real key.
+- Once you have checked an old work dir you can take its line out of the list (one directory a line). A damaged list is a refusal: repair or delete it.
+
+Limits: work dirs of cages before this version, of an instance with another data directory, and directories that were moved since are not known.
+That you came to the current directory through a link is known from `$PWD` only, which your shell sets: if a program started the cage
+without it or in another directory, or the link was changed after your `cd`, the directory you are really in is used. Name it with `--workdir` there.
+A file you redirect to or from the command (`< prompt.txt`, `>> notes.log`) can be read and rewritten by it as a whole; to
+prevent that put a pipe between: `cat prompt.txt | blackwall cage ...`, `... | tee -a notes.log`.
+The cage does not search your project's own files: a key in the work dir's `.env` is what you give the command. What you run
+yourself in a work dir afterwards (`make`, a git hook, `python -m ...`, which loads modules from the current directory) is not in a cage: start
+the cage there with `blackwall cage`, not `python -m blackwall cage`, and with no `PYTHONPATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD` or `OPENSSL_CONF`
+that leads into a work dir: Python loads code from there before Blackwall can look. While another cage still runs in a directory *inside*
+`~/.claude`, do not start one with `--home-from ~`.
+
+`cage_allow_hosts` (config, default empty; `host`, `host:port` or `*.domain`, port 443 unless given) opens a plain CONNECT
+tunnel for other hosts, for example another model provider: not intercepted, not in History, and **not** added to the scope
+(MCP tools, Repeater and the scanner still refuse it). Whatever such a host can do with data is then open to the cage, which
+warns about it at start. Everything else on that listener stays strict-scope.
 
 The same tunnel exists for Network → TLS pass-through hosts (captcha / SSO / CDN; named hosts only, TLS with a matching SNI): the caged agent (`blackwall cage`, `hunt`) can reach them too, uninspected and not in History, so they are a data channel out of the cage. List only hosts you consent to.
 
@@ -367,11 +436,10 @@ Hardening inside:
   visible, pass a subdirectory with `--ro` for them. Those directories themselves are refused as `--ro` and `--workdir`.
 - **Agent CLI config**: `--home-from ~` copies `.claude`, `.claude.json`, `.gitconfig` (override
   with `--home-keep NAME`; caches, transcripts and history are skipped, 200 MB cap; linked entries are followed) into the private
-  home. It is a *copy*: the CLI can read its credentials and refresh them, but anything it writes
-  there (settings, hooks, MCP config) is lost at exit, so nothing planted runs outside later. The
-  trade-off: the agent can read those credentials (they reach only `cage_allow_hosts`) and a token
-  refresh is not saved back, so re-login on the host when it expires. Claude Code needs only its
-  config, a writable `$HOME` and the model API: `blackwall cage --home-from ~ -- claude`.
+  home. It is a *copy*: anything the CLI writes there (settings, hooks, MCP config) is lost at exit, so nothing planted
+  runs outside later. The Claude login and Anthropic keys in these files are **replaced by placeholders** before they enter
+  the cage (no refresh token, no logins of remote MCP servers). Other secrets in them, for example a token in an MCP
+  server's settings, are copied as they are. A file or directory that cannot be read is left out, with a warning. A real login file under a `--ro` path is refused.
 - **Private `/dev`**: a tmpfs with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, a **new**
   devpts instance (`/dev/ptmx` -> `pts/ptmx`), a private `/dev/shm` and the `fd`/`stdin`/`stdout`/`stderr`
   links. The host's `uinput`, sound, `kvm`, `dri`, `fuse` and input nodes and your other terminals' ptys are
@@ -386,9 +454,9 @@ Hardening inside:
   human token readable, which lets the agent rewrite its own scope: unsafe.
 - **Environment**: by default the command inherits **your whole environment** (minus the Blackwall tokens,
   `SSH_AUTH_SOCK`, `DBUS_*`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `TMUX*`, GPG variables),
-  because the agent needs its model API key. That also hands it any `GH_TOKEN`, cloud key or similar
-  in your shell, and it can send them to the `cage_allow_hosts` hosts. To pass only what it needs, use an
-  allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
+  with placeholders for Anthropic credentials (a variable that holds a copy of one is dropped, and named). That still
+  hands it any `GH_TOKEN`, cloud key or similar in your shell, which it can put into its requests. To pass only what it
+  needs, use an allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
   `PATH`, `HOME`, `LANG`/`LC_*`, `TERM`, `TZ`, `USER`, the proxy/CA/token variables it sets itself, and
   the names given.
 - **Budget and approvals cover MCP/engine tool calls only (H2)**: they do not apply to the agent's browser
@@ -456,7 +524,9 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
 - Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
   empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
   works in `work/` below it, the cage's only writable place. Its only network is the agent proxy plus the
-  model API tunnel. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
+  [model gate](#agent-cage), which holds your API key and takes only the run's model (when `--model` is a full name), the one Claude Code goes on with when the API declines a
+  request for safety reasons (then `run.json` has `fallback_requests` and the run says so), and at
+  most 4 model requests per turn plus 100, 4 GiB of input in all; `model-gate.log` in the run directory lists them. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
 - The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
   `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
   unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",

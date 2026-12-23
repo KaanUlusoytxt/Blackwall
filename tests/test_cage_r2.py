@@ -245,7 +245,8 @@ def test_env_keep_cli_inside_the_cage(env, tmp_path):
         print(json.dumps({k: os.environ.get(k) for k in ("GH_TOKEN", "ANTHROPIC_API_KEY", "HTTPS_PROXY")}))
     """, tmp_path / "wd", "--env-keep", "ANTHROPIC_API_KEY",
         extra_env={"GH_TOKEN": "ghp_x", "ANTHROPIC_API_KEY": "sk-test"}))
-    assert r["GH_TOKEN"] is None and r["ANTHROPIC_API_KEY"] == "sk-test" and r["HTTPS_PROXY"]
+    assert r["GH_TOKEN"] is None and r["HTTPS_PROXY"]
+    assert r["ANTHROPIC_API_KEY"].startswith("blackwall-cage-")         # the real key stays with the model gate
 
 
 # ---------------------------------------------------------------------------------------------

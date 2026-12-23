@@ -66,7 +66,7 @@ def test_open_keeps_machine_network_cage_and_agent_policy(cfg_restore):
 
     live = config.load()
     config.save({**live, "scope_enabled": True, "allowed_hosts": ["machine-target.example"],
-                 "cage_allow_hosts": ["api.anthropic.com:443"],
+                 "cage_allow_hosts": ["api.model.example:443"],
                  "network": {**live["network"], "upstream": "http://corp-proxy.example:3128",
                              "upstream_auth": "bob:machinepw", "verify_upstream_tls": True}})
     mine = _machine(config.load())

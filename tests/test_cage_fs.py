@@ -133,7 +133,8 @@ def test_home_dotfiles_repo_and_venv_are_not_writable(env, tmp_path):
     assert not (home / "new-rc").exists()
     assert r["pkg"] == r["venv"] == r["repo_cfg"] == r["usr"] == r["etc"] == "ERR"
     assert not (pkg / "planted.py").exists() and not (Path(ROOT) / "planted.txt").exists()
-    assert r["creds"] == '{"tok": 1}' and r["claude_json"] == "{}"      # --home-from copies the CLI config in
+    # --home-from copies the CLI config in; of a login file only a placeholder login, and here there is none
+    assert r["creds"] == "{}" and r["claude_json"] == "{}"
     assert r["wd"] == "WROTE" and (tmp_path / "work" / "proof.txt").read_text() == "PWNED"
 
 

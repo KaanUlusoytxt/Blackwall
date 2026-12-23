@@ -7,6 +7,7 @@ the only thing standing between the agent and the server is the CONNECT/raw-TCP 
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import ssl
@@ -93,7 +94,7 @@ def agent(tmp_path, monkeypatch):
     wrapper.write_text(WRAPPER)
     before = dict(config.load())
     sink = Sink(ip)
-    state = {"sink": sink, "port": agent_port, "proc": None}
+    state = {"sink": sink, "port": agent_port, "main_port": port, "proc": None}
 
     def start(scope=("inscope.example",), allow=(), passthrough=(), private=False):
         net = dict(before["network"], passthrough=list(passthrough))
@@ -336,3 +337,56 @@ def test_refused_passthrough_tunnel_leaves_a_blocked_row_with_the_reason(agent):
     # an allowed tunnel leaves no row (see test_passthrough_tunnel_is_not_recorded_in_history)
     assert b"SECRET" in _connect(agent, f"pass.example:{sink.port}", _hello("pass.example"))
     assert len(_rows("pass.example")) == 1
+
+
+# -- the model API is never tunnelled for an agent (it goes through the model gate) ------------------------------
+MODEL_API = ["api.anthropic.com:443", "API.Anthropic.COM:443", "api.anthropic.com.:443", "console.anthropic.com:443",
+             "160.79.104.10:443", "2689558538:443", "[2607:6bc0::10]:443"]
+
+
+def test_model_api_connect_is_refused_whatever_is_listed(agent):
+    agent["start"](allow=("api.anthropic.com", "*.anthropic.com", "160.79.104.10", "2607:6bc0::10"),
+                   passthrough=("api.anthropic.com", "*.anthropic.com"))
+    for target in MODEL_API:
+        assert _connect(agent, target, b"").startswith(b"HTTP/1.1 403"), target
+    s = socket.create_connection(("127.0.0.1", agent["port"]), timeout=5)
+    s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+    out = b""
+    while b"ANTHROPIC_BASE_URL" not in out and (d := s.recv(4096)):
+        out += d
+    s.close()
+    assert b"model gate" in out                                                  # the refusal says where to go
+    # the human's own listener is as before (nothing is sent after the CONNECT, so nothing is dialled)
+    assert _connect({"port": agent["main_port"]}, "api.anthropic.com:443", b"").startswith(b"HTTP/1.1 200")
+
+
+def test_listed_ip_is_not_a_tunnel_to_the_model_api(agent):
+    sink = agent["sink"]
+    agent["start"](allow=(f"{sink.ip}:{sink.port}",))
+    target, hello = f"{sink.ip}:{sink.port}", _hello("API.anthropic.com")
+    assert b"SECRET" not in _connect(agent, target, hello) and sink.conns == 0
+    s = socket.create_connection(("127.0.0.1", agent["port"]), timeout=5)       # the name arrives in small pieces
+    s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
+    assert b" 200 " in s.recv(4096)
+    for part in (hello[:1], hello[1:2], hello[2:40], hello[40:]):
+        with contextlib.suppress(OSError):
+            s.sendall(part)
+        time.sleep(0.2)
+    s.close()
+    assert sink.conns == 0
+    assert b"SECRET" in _connect(agent, target, _hello(None)) and sink.conns == 1      # the address itself still works
+
+
+def test_a_client_hello_in_two_segments_still_opens_an_allowed_tunnel(agent):
+    sink, hello = agent["sink"], _hello("allowed.example")
+    agent["start"](allow=(f"allowed.example:{sink.port}",))
+    for cut in (1, 100):
+        s = socket.create_connection(("127.0.0.1", agent["port"]), timeout=5)
+        s.sendall(f"CONNECT allowed.example:{sink.port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        assert b" 200 " in s.recv(4096)
+        s.sendall(hello[:cut])
+        time.sleep(0.3)
+        s.sendall(hello[cut:])
+        assert b"SECRET" in s.recv(4096), cut
+        s.close()
+    assert sink.data == hello * 2

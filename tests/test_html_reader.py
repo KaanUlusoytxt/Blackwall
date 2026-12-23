@@ -157,7 +157,7 @@ def test_time_is_linear(unit, head):
         t = time.process_time()
         active.reflection_breaks_out(page, "zq\"<'>7")
         return time.process_time() - t
-    small, big = min(cost(N // 16) for _ in range(2)), cost(N // 4)
+    small, big = (min(cost(n) for _ in range(2)) for n in (N // 16, N // 4))        # (the better of two: a busy machine)
     assert big < 0.3 or big < 12 * small, (small, big)               # linear: 4 times; quadratic: 16 times
 
 

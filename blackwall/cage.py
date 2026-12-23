@@ -3,11 +3,14 @@
 An AI agent with a shell can bypass any proxy setting with ``curl --noproxy '*'`` or a raw socket.
 The cage takes the network away instead: the command runs in fresh user + network + mount + pid
 namespaces (``unshare``, no root). Inside, only loopback exists - no interface, no route, no DNS.
-Two things are bridged back in over UNIX sockets (filesystem objects cross network namespaces):
+Two or three things are bridged back in over UNIX sockets (filesystem objects cross network namespaces):
 
 * Blackwall's AGENT proxy listener (strict scope, loopback / UI always refused) appears as
   127.0.0.1:<agent port>; HTTP(S)_PROXY, ALL_PROXY and the CA bundle variables point at it;
-* the engine API (for the MCP server) appears as 127.0.0.1:<engine port>.
+* the engine API (for the MCP server) appears as 127.0.0.1:<engine port>;
+* the model gate (``model_gate.py``, running in the launcher) appears as 127.0.0.1:<gate port> when the command
+  was given an Anthropic key or login: ANTHROPIC_BASE_URL points at it. The agent listener opens no tunnel to the
+  model API, and the command holds a placeholder instead of the real credential (``cage_model.py``).
 
 Hardening done by the in-cage helper before the command starts (all fail closed):
 * the human API token file is masked (``/dev/null`` bound over it) and BLACKWALL_API_TOKEN scrubbed;
@@ -158,16 +161,27 @@ def serve_tcp_to_unix(srv: socket.socket, path: str) -> None:
 # ============================================================================================
 # Outside: checks and launch
 # ============================================================================================
+# What the launcher runs itself, outside the cage, never comes from the user's PATH: an activated venv or
+# node_modules/.bin there can be a work dir, where an earlier command left an `unshare` of its own.
+SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin:/run/current-system/sw/bin"        # (the last: NixOS)
+
+
+def system_tool(name: str) -> str | None:
+    """The real path of one of the system's own programs."""
+    exe = shutil.which(name, path=SYSTEM_PATH)
+    return os.path.realpath(exe) if exe else None
+
+
 def unshare_available() -> str | None:
     """None when unprivileged user + network namespaces work, else the reason."""
-    exe = shutil.which("unshare")
+    exe = system_tool("unshare")
     if not exe:
-        return "'unshare' (util-linux) is not installed"
+        return f"'unshare' (util-linux) is not installed (looked in {SYSTEM_PATH})"
     if not sys.platform.startswith("linux"):
         return "the cage needs Linux namespaces"
     try:
         r = subprocess.run([exe, "--user", "--map-root-user", "--net", "--mount", "--pid", "--ipc", "--uts", "--cgroup", "--fork",
-                            "true"], capture_output=True, text=True, timeout=15)
+                            exe, "--version"], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"could not run unshare: {exc}"
     if r.returncode != 0:
@@ -187,7 +201,12 @@ def _port_open(host: str, port: int) -> bool:
 
 
 # Engine calls carry the human token: they never go through a proxy named in the environment (http_proxy).
-_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# Plain http only, and no redirects. (An https handler reads SSL_CERT_FILE as soon as it is made: a FIFO that an earlier
+# command left there would hang every start.)
+_direct = urllib.request.OpenerDirector()
+for _h in (urllib.request.HTTPHandler, urllib.request.HTTPDefaultErrorHandler, urllib.request.HTTPErrorProcessor,
+           urllib.request.UnknownHandler):
+    _direct.add_handler(_h())
 
 
 def engine_scope(engine: str, token: str) -> dict:
@@ -220,12 +239,26 @@ def find_ca_cert() -> Path:
                     "Start Blackwall once so it is created, or set BLACKWALL_CA_CERT.")
 
 
+_CERTIFICATE = re.compile(r"-----BEGIN ((?:TRUSTED )?CERTIFICATE)-----[A-Za-z0-9+/=\s]+-----END \1-----")
+
+
+def _certificates(path: str | Path) -> str:
+    """The certificates in a PEM file and nothing else of it: the command gets to read them, and where SSL_CERT_FILE
+    names a file in a work dir, an earlier command can have put a link to a private key there."""
+    from blackwall import cage_model
+    try:
+        text = cage_model._read(str(path)).decode("utf-8", "ignore")
+    except OSError:
+        return ""
+    return "".join(m[0] + "\n" for m in _CERTIFICATE.finditer(text))
+
+
 def _system_ca_bundle() -> str:
     paths = ssl.get_default_verify_paths()
     for p in (paths.cafile, paths.openssl_cafile, "/etc/ssl/certs/ca-certificates.crt",
               "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"):
-        if p and Path(p).is_file():
-            return Path(p).read_text(errors="ignore")
+        if p and (found := _certificates(p)):
+            return found
     return ""
 
 
@@ -271,18 +304,30 @@ def build_plan(args: argparse.Namespace) -> dict:
     token_path = Path(security.TOKEN_PATH)
     agent_token = token_path.with_name("blackwall_agent_token")
     db_path = Path(os.environ.get("BLACKWALL_DB", "") or paths.default_db())
+    try:        # (now, not when the work dir is noted: only a directory that exists is hidden in the cage)
+        paths.data_dir().mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise CageError(f"cannot create the data directory {paths.data_dir()}: {exc.strerror or exc}") from exc
     sensitive = _sensitive_dirs(ca)
     # Directories whose contents Blackwall (or the human) executes or trusts later: the work dir may
     # neither be nor contain any of them (the agent could then replace them from inside).
     protect = _resolved_dirs(*sensitive, paths.PACKAGE_DIR, Path(sys.prefix), Path(sys.base_prefix))
     home = _home_dir()
-    workdir = _resolve_workdir(args.workdir, home, protect)
+    earlier = _earlier_workdirs()
+    workdir = _resolve_workdir(args.workdir, home, protect, earlier)
+    places = [str(workdir), *(d for d in earlier if d != str(workdir))]
     home_src = None
     if args.home_from:
-        home_src = Path(args.home_from).expanduser().resolve()
+        home_src = Path(_vetted("--home-from", args.home_from, places))
         if not home_src.is_dir():
             raise CageError(f"--home-from {args.home_from} is not a directory")
-    ro_extra = [str(Path(p).expanduser().resolve()) for p in (args.ro or [])]
+        if any(_within(str(home_src), t) for t in places):
+            raise CageError(f"--home-from {home_src} lies in {_place(str(home_src), places)}. The command could "
+                            "change what the next cage takes from it: keep that home elsewhere.")
+    private = [*([str(home)] if str(home) != "/nonexistent-home" else []), *_SCRATCH_DIRS]
+    # (a second look, now that the paths that need no trust are known: a link to one of those shows nothing new)
+    plain = [real for real, link in (_way_out(str(Path(p).expanduser()), places) for p in args.ro or []) if not link]
+    ro_extra = list(filter(None, (_vetted("--ro", p, places, private, [str(workdir), *_own_dirs(), *plain]) for p in args.ro or [])))
     sens = _resolved_dirs(*sensitive)
     for p in ro_extra:
         if not os.path.exists(p):
@@ -312,6 +357,8 @@ def build_plan(args: argparse.Namespace) -> dict:
                 if p.is_file() and str(p.resolve()) not in hide:
                     hide.append(str(p.resolve()))
     return {
+        "outside": {"network": scope.get("network") or {}, "allow": scope.get("cage_allow_hosts") or [],
+                    "api_in_scope": config.host_in_strict_scope(config.MODEL_API_HOST, scope)},   # never in the SPEC
         "engine_host": engine_host, "engine_port": engine_port,
         "agent_host": agent_host, "agent_port": agent_port,
         "ca": str(ca),
@@ -321,8 +368,12 @@ def build_plan(args: argparse.Namespace) -> dict:
         "hide_files": hide, "cover_dirs": _cover_dirs(_resolved_dirs(*sensitive, real_cfg.parent), home, keep=_resolved_dirs(ca.parent)),
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
         "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
-        "home_links": _home_links(home_src, list(args.home_keep or HOME_KEEP), protect) if home_src else {},
-        "ro_paths": _tool_paths(args.cmd, ro_extra, home, [*sens, str(real_cfg)]),
+        "home_links": _home_links(home_src, list(args.home_keep or HOME_KEEP), protect, places) if home_src else {},
+        "ro_paths": (ro := _tool_paths(args.cmd, ro_extra, home, [*sens, str(real_cfg)], places)),
+        # bound under the link's own path, with where it leads: whatever else the helper finds there was swapped
+        "ro_links": {p: _vetted_way("the command", p, places, private, [str(workdir), *ro])[0]
+                     for p in ro if os.path.islink(p) and not any(_within(p, t) for t in places)},
+        "places": places,
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
@@ -355,20 +406,166 @@ def _holds_scratch(path: str) -> bool:
     return any(_within(os.path.realpath(d), p) for d in (*_SCRATCH_DIRS, f"/run/user/{os.getuid()}"))
 
 
-def _home_links(home_src: Path, names: list[str], protect: list[str]) -> dict[str, str]:
+# ==== what an earlier cage can have left ====
+# Every work dir a cage had is a place where a command could write: files, links, modes. What the launcher reads there
+# with the user's rights must not lead the next cage to anything it does not show anyway.
+WORKDIRS_MAX = 1000
+
+
+def _workdirs_file() -> Path:
+    from blackwall import paths
+    return paths.data_dir() / "cage-workdirs.jsonl"
+
+
+def _place(path: str, places: list[str] | tuple) -> str:
+    """For a refusal: the place ``path`` lies in, and the way out."""
+    return (f"{next(t for t in places if _within(path, t))}, where a caged command can write or could (this work dir, or "
+            f"an earlier one: once you have checked it, you can take its line out of {_workdirs_file()})")
+
+
+def _earlier_workdirs() -> list[str]:
+    """The work dirs of earlier cages (real paths), the latest last. One JSON string a line: the user may take lines out."""
+    p = _workdirs_file()
+    try:
+        with open(os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), encoding="utf-8") as f:
+            dirs = [json.loads(line) for line in f if line.strip()]
+        if not all(isinstance(d, str) and d.startswith("/") for d in dirs):
+            raise ValueError("not a list of paths")
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError) as exc:
+        raise CageError(f"the list of earlier work dirs, {p}, cannot be read ({exc}). Repair it, or delete it: cages then "
+                        "start again, without knowing in which directories an earlier command can have left links.") from exc
+    return dirs
+
+
+def _remember_workdir(workdir: str) -> str:
+    """Note ``workdir`` before a command can write there; the path of the list. Only a full list forgets: first what
+    no longer exists (old hunts), then the oldest."""
+    import fcntl
+    p = _workdirs_file()
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lock = os.open(p.parent, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            old = _earlier_workdirs()
+            new = [*(d for d in old if d != workdir), workdir]
+            if len(new) > WORKDIRS_MAX:
+                new = [d for d in new if os.path.isdir(d)]
+                if len(new) > WORKDIRS_MAX:
+                    print(f"blackwall cage: warning: more than {WORKDIRS_MAX} work dirs in {p}: the oldest are forgotten",
+                          file=sys.stderr)
+                    new = new[-WORKDIRS_MAX:]
+            if new != old:
+                tmp.unlink(missing_ok=True)
+                with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                    f.writelines(json.dumps(d) + "\n" for d in new)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, p)
+        finally:
+            os.close(lock)
+            tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        raise CageError(f"cannot note the work dir in {p}: {exc.strerror or exc}") from exc
+    return os.path.realpath(p)
+
+
+def _cwd() -> str:
+    """The current directory as the shell names it: the kernel's own path no longer shows a link that led there."""
+    try:
+        here, named = os.getcwd(), os.environ.get("PWD") or ""
+    except OSError as exc:
+        raise CageError(f"the current directory cannot be used ({exc.strerror}): change to another one") from exc
+    with contextlib.suppress(OSError, ValueError):
+        if named.startswith("/") and os.path.samefile(named, here):
+            return named
+    return here
+
+
+def _way(path: str, limit: int = 40) -> tuple[str, list[str]]:
+    """(real path, every symlink met on the way, by its own real path): in one walk, so that no link can be swapped
+    between the look at it and its use. Nobody may resolve the path again after that."""
+    links: list[str] = []
+    todo, cur = (path if path.startswith("/") else os.path.join(_cwd(), path)).split("/")[::-1], "/"
+    while todo:
+        name = todo.pop()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur)
+            continue
+        p = os.path.join(cur, name)
+        try:
+            to = os.readlink(p)
+        except OSError:
+            cur = p
+            continue
+        links.append(p)
+        if len(links) > limit:              # the kernel's own limit: nothing can be opened there
+            raise CageError(f"{path} leads through more than {limit} links, or in a circle (at {p}): name its target itself")
+        cur = "/" if to.startswith("/") else cur
+        todo += to.split("/")[::-1]
+    return cur, links
+
+
+def _way_out(path: str, places: list[str] | tuple) -> tuple[str, str]:
+    """(real path, the link in one of ``places`` that leads out of that place, "" = none)."""
+    real, links = _way(path)
+    return real, next((k for k in links for t in places if k != t and _within(k, t) and not _within(real, t)), "")
+
+
+def _vetted_way(what: str, path: str, places: list[str] | tuple, private: list[str] | tuple = ("/",),
+                shown: list[str] | tuple = ()) -> tuple[str, bool]:
+    """(real path of what the user named, does it need a bind), unless an earlier cage can have chosen it. No bind:
+    a link of such a cage leads to what this one shows already (``shown``), or to a place outside ``private``, which is
+    visible or hidden for a reason of its own."""
+    path = str(Path(path).expanduser())
+    real, link = _way_out(path, places)
+    if not link:
+        return real, True
+    if any(_within(real, s) for s in shown) or not any(_within(real, p) for p in private):
+        return real, False
+    raise CageError(f"{what} {path} leads through the link {link} to {real}. That link lies in {_place(link, places)}. If "
+                    "you mean its target, name that yourself (what a command needs, with --ro: for an interpreter from uv "
+                    "or pyenv the directory of all its versions, such as ~/.local/share/uv/python).")
+
+
+def _vetted(what: str, path: str, places: list[str] | tuple, private: list[str] | tuple = ("/",),
+            shown: list[str] | tuple = ()) -> str:
+    """``_vetted_way`` for a path to bind: "" = it needs none."""
+    real, bind = _vetted_way(what, path, places, private, shown)
+    return real if bind else ""
+
+
+def _own_dirs() -> list[str]:
+    from blackwall import paths
+    return [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
+
+
+def _home_links(home_src: Path, names: list[str], protect: list[str], places: list[str] | tuple = ()) -> dict[str, str]:
     """``--home-from`` entries that are links, or lie behind one (dotfiles kept with stow and the like), and what
     they point to: the cage hides the real home, so the link alone would lead nowhere. A link into Blackwall's
-    own directories, or to a directory that holds the home, is not followed."""
+    own directories, or to a directory that holds the home, is not followed, nor one that leads out of one of
+    ``places``: an earlier cage can have put it there."""
     out: dict[str, str] = {}
     for name in names:
         src = os.path.join(home_src, name)
-        real = os.path.realpath(src)
+        try:
+            real, link = _way_out(src, places)
+        except CageError as exc:
+            print(f"blackwall cage: warning: {name} is not copied into the private home: {exc}", file=sys.stderr)
+            out[name] = ""
+            continue
         if name in HOME_SKIP or not os.path.lexists(src) or real == os.path.normpath(src):
             continue
         why = ("does not exist" if not os.path.exists(real)
                else "holds your home directory" if _within(str(home_src), real)
                else "is, contains or lies inside one of Blackwall's own directories"
-               if any(_within(d, real) or _within(real, d) for d in protect) else "")
+               if any(_within(d, real) or _within(real, d) for d in protect)
+               else f"a caged command can have chosen: the link {link} lies in {_place(link, places)}" if link else "")
         if why:
             print(f"blackwall cage: warning: {name} is not copied into the private home: it links to {real}, "
                   f"which {why}", file=sys.stderr)
@@ -452,23 +649,34 @@ def _resolved_dirs(*dirs: Path) -> list[str]:
     return out
 
 
+def _account_home() -> str:
+    """The home directory of the user's account, whatever $HOME says ("" = none of its own)."""
+    import pwd
+    try:
+        h = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir or "/")
+    except KeyError:
+        return ""
+    return h if h != "/" and os.path.isdir(h) else ""
+
+
 def _home_dir() -> Path:
+    """The home the cage replaces by a private one. Without a usable $HOME (cron, a service, ``env -i``) it is the
+    account's: the real one must not stay visible because a variable is missing."""
     h = os.environ.get("HOME") or ""
-    return Path(os.path.realpath(h)) if h and os.path.isdir(h) else Path("/nonexistent-home")
+    return Path(os.path.realpath(h) if h and os.path.isdir(h) else _account_home() or "/nonexistent-home")
 
 
 def _within(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip("/") + "/")
 
 
-def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
-    wd = Path(arg).expanduser() if arg else Path.cwd()
+def _resolve_workdir(arg: str | None, home: Path, protect: list[str], places: list[str] | tuple = ()) -> Path:
+    wd = Path(_vetted("--workdir" if arg else "the current directory", arg or _cwd(), places))
     try:
-        wd = wd.resolve(strict=True)
+        if not stat.S_ISDIR(wd.lstat().st_mode):
+            raise CageError(f"--workdir {wd} is not a directory")
     except OSError as exc:
         raise CageError(f"--workdir {wd}: {exc.strerror or exc}") from exc
-    if not wd.is_dir():
-        raise CageError(f"--workdir {wd} is not a directory")
     w = str(wd)
     if w == "/" or _within(str(home), w):
         raise CageError(f"work dir {w} is the filesystem root, your home directory or a parent of it: "
@@ -498,29 +706,8 @@ def _resolve_workdir(arg: str | None, home: Path, protect: list[str]) -> Path:
     return wd
 
 
-def _link_hops(path: str, limit: int = 40) -> list[str]:
-    """Every symlink met while resolving ``path`` (each path component, link by link), in order. A venv's
-    ``bin/python`` from uv points at ``~/.local/share/uv/python/cpython-3.13-<arch>/bin/python3.13``, where
-    ``cpython-3.13-<arch>`` is itself a link to the versioned install: binding only the resolved install leaves
-    the link chain missing in the cage (the home is hidden), so the interpreter is "not found"."""
-    hops: list[str] = []
-    cur = os.path.abspath(path)
-    for _ in range(limit):
-        parts = cur.split(os.sep)
-        for i in range(2, len(parts) + 1):
-            pre = os.sep.join(parts[:i]) or os.sep
-            if os.path.islink(pre):
-                hops.append(pre)
-                target = os.path.join(os.path.dirname(pre), os.readlink(pre))
-                cur = os.path.normpath(os.path.join(target, *parts[i:]))
-                break
-        else:
-            return hops
-    return hops
-
-
 def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
-                sensitive: list[str] | None = None) -> list[str]:
+                sensitive: list[str] | None = None, places: list[str] | tuple = ()) -> list[str]:
     """Read-only bind list: the Blackwall code and venv, the command's own install dir and --ro paths.
     Only needed where $HOME/tmp would otherwise hide them; the rest of / is visible anyway.
     A directory that IS $HOME or an ancestor of it is never bound whole (it would bring the real home,
@@ -529,7 +716,9 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
     or another scratch directory (``_holds_scratch``), and for a command directory
     that is, contains or lies inside one of Blackwall's ``sensitive`` directories (default: those of
     ``_sensitive_dirs``): ``cage -- ~/projects/agent.sh`` with the data dir at ~/projects/Blackwall
-    would otherwise bring its project files, browser profiles and DB backups into the cage."""
+    would otherwise bring its project files, browser profiles and DB backups into the cage.
+    ``places`` (the work dir first): see ``_vetted``; ``extra`` is vetted already. What lies in the work dir is there
+    with it, and gets no bind of its own."""
     from blackwall import paths
     if sensitive is None:
         ca_dir = None
@@ -538,50 +727,48 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
         sensitive = _resolved_dirs(*_sensitive_dirs(ca_dir))
     sens = [os.path.realpath(s) for s in sensitive]
     h = os.path.realpath(str(home)) if home and str(home) != "/nonexistent-home" else ""
-    cand = [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
     out: list[str] = []
 
-    def add(c: str, keep_link: bool = False) -> None:
-        # keep_link: a symlink is bound under its own path too (the cage resolves the link there)
-        c = os.path.abspath(c) if keep_link and os.path.islink(c) else os.path.realpath(c)
-        if c != "/" and os.path.exists(c) and c not in out:
+    def add(c: str) -> None:            # a real path, or a link to be bound under its own path
+        if c != "/" and os.path.exists(c) and c not in out and not any(_within(c, w) for w in places[:1]):
             out.append(c)
-    for c in cand:
-        if h and _within(h, os.path.realpath(c)) and os.path.realpath(c) != "/":
+    for c in _own_dirs():
+        if h and _within(h, c) and c != "/":
             raise CageError(f"{c} (Blackwall's code or its Python install) is your home directory or a "
                             "parent of it; binding it would expose your real home. Install Blackwall "
                             "in a subdirectory, or bind just what you need with --ro PATH.")
         add(c)
-    # The links on the way to the interpreter (a uv-managed Python), bound under their own path, but only a link
-    # that resolves inside what is already bound: nothing new becomes visible, the cage only finds its way there.
-    bound = list(out)
-    for link in _link_hops(sys.executable):
-        if any(_within(os.path.realpath(os.path.dirname(link)), b) for b in bound):
-            continue                    # the link's own directory is bound: it is there already
-        if any(_within(os.path.realpath(link), b) for b in bound):
-            add(link, keep_link=True)
     # A source checkout's MCP shim (`mcp_server.py` beside the package) is what `claude mcp add` was
     # told to run; bind the file alone (its directory may hold the DB, tokens and config).
     shim = paths.PACKAGE_DIR.parent / "mcp_server.py"
     if shim.is_file():
-        add(str(shim))
+        add(os.path.realpath(shim))
     for c in extra:
         add(c)
     exe = shutil.which(cmd[0]) if cmd else None
     if exe:
-        for f in (exe, os.path.realpath(exe)):
-            d = os.path.dirname(f)
-            rd = os.path.realpath(d)
+        private, shown = [*([h] if h else []), *_SCRATCH_DIRS], [*places[:1], *out]
+        folder, real = (_vetted("the command", p, places, private, shown) for p in (os.path.dirname(exe) or ".", exe))
+        for f in (os.path.join(folder, os.path.basename(exe)) if folder else "", real):
+            rd = os.path.dirname(f)
+            if not f or rd in out:
+                continue
             if (h and _within(h, rd)) or _holds_scratch(rd) or any(_within(rd, s) or _within(s, rd) for s in sens):
-                add(f, keep_link=True)    # the file only; its siblings (the real home, /tmp, Blackwall's data) stay hidden
+                add(f)      # the file only; its siblings (the real home, /tmp, Blackwall's data) stay hidden
             else:
-                rd = os.path.realpath(d)
                 if h and rd != h and _within(rd, h) and rd[len(h.rstrip("/")) + 1:].startswith("."):
                     print(f"blackwall cage: warning: the command lives in {rd}, a dot-directory of your home "
                           "that usually holds credentials or tool config; all of it becomes visible "
                           "(read-only) inside the cage. Move the command or pass it by a path outside.",
                           file=sys.stderr)
-                add(d)
+                add(rd)
+    # The links on the way to an interpreter (a venv's bin/python from uv leads through ~/.local/share/uv/python/
+    # cpython-3.13-<arch>, itself a link to the versioned install), bound under their own path, but only a link that
+    # resolves inside what is already bound: nothing new becomes visible, the cage only finds its way there.
+    bound = [*out, *places[:1]]
+    for link in (*_way(sys.executable)[1], *(_way(exe)[1] if exe else ())):
+        if not any(_within(link, b) for b in (*bound, *places)) and any(_within(os.path.realpath(link), b) for b in bound):
+            add(link)
     return out
 
 
@@ -602,8 +789,8 @@ ENV_BASE = ("PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "C
 
 
 def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
-    """The command's environment. DEFAULT: the caller's whole environment minus ``ENV_SCRUB`` (a model
-    API key must reach the agent; so would any ``GH_TOKEN`` or cloud key in your shell: use
+    """The command's environment, before ``cage_model.prepare`` takes the model credentials out of it. DEFAULT:
+    the caller's whole environment minus ``ENV_SCRUB`` (with any ``GH_TOKEN`` or cloud key in your shell: use
     ``--clean-env`` / ``--env-keep NAME``, an allow-list). The proxy, CA and token variables are set after."""
     if plan.get("clean_env"):
         keep = set(ENV_BASE) | set(plan.get("env_keep") or [])
@@ -611,6 +798,8 @@ def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     else:
         env = {k: v for k, v in os.environ.items() if k not in ENV_SCRUB}
     env["TMPDIR"] = "/tmp"
+    if not os.path.isdir(env.get("HOME") or ""):        # what the helper will set
+        env["HOME"] = plan["home"] if os.path.isdir(plan["home"]) else "/tmp/home"
     proxy = f"http://127.0.0.1:{plan['agent_port']}"
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env[k] = proxy
@@ -661,6 +850,115 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
         f.write(res["token"])
     plan["minted_token_id"] = res["id"]
     return dst
+
+
+LONG_LISTS = ("unreachable_mounts", "hide_files", "home_leave")
+MODEL_PORTS = (8790, 8791, 8792)        # inside the cage, where only the two relays can be in the way
+
+
+def _model_upstream(network: dict):
+    """Where the model gate sends what it lets through (tests put a local server here)."""
+    from blackwall import cage_model
+    return cage_model.upstream(network)
+
+
+def _system_dir(d: str) -> bool:
+    """Not to be hidden whole: the command, or everything else of /, needs it."""
+    return d == "/" or d in _SYSTEM_DIRS or any(_within(d, t) for t in _SYSTEM_TREES)
+
+
+def _keep_out(plan: dict, files: list[str], dirs: list[str] | tuple = ()) -> None:
+    """Real files with a model credential must not be readable in the cage. Most are not there: the home and the
+    scratch directories are private. Elsewhere their directory is hidden, not the file alone: Claude Code outside
+    replaces the login file when it renews it, and a replaced file sheds its mask. ``dirs``: hidden whole, unless they
+    are the command's to see (the work dir, --ro) or the system's; ``files`` holds what must be masked there (also
+    directories of backups, where new ones appear while the cage runs). Not in the work dir: the command could move the
+    directory around a mask, or take away its permissions, and the next cage would not find the file."""
+    shown, private = (plan["workdir"], *plan["ro_paths"]), (plan["home"], *_SCRATCH_DIRS)
+    cover = [d for d in dirs if not _system_dir(d) and not any(_within(d, t) for t in (*shown, *private))]
+    masked, whole = [], []
+    for p in dict.fromkeys(files):
+        if _within(p, plan["workdir"]):
+            raise CageError(f"{p} lies in the work dir and belongs to your Claude directory or is linked from it. It holds an "
+                            "Anthropic credential, or cannot be read to rule that out. The command could read it: move it "
+                            "out of the work dir (or make it readable, if it holds none).")
+        if any(_within(p, d) for d in shown):
+            if os.path.basename(p) == ".credentials.json":
+                raise CageError(f"your Claude login {p} lies in a --ro path, where the command could "
+                                "read it. Use another directory; --home-from gives the command a placeholder login.")
+            plan["hide_files"].append(p)
+            masked.append(p)
+            continue
+        if any(_within(p, d) for d in private):
+            continue
+        d = plan["home_from"] if plan["home_from"] and _within(p, plan["home_from"]) else \
+            p if os.path.isdir(p) else os.path.dirname(p)
+        if _system_dir(d):
+            plan["hide_files"].append(p)
+            masked.append(p)
+        else:
+            cover.append(d)
+            if d not in (p, plan["home_from"]) and not any(_within(d, t) for t in dirs):
+                whole.append(f"{d} (for {os.path.basename(p)})")
+    for what, found in (("empty and not writable in the cage", masked),
+                        ("not visible in the cage (--ro shows it without that file)", whole)):
+        if found:
+            more = f" and {len(found) - 8} more" if len(found) > 8 else ""
+            print(f"blackwall cage: warning: {what}, an Anthropic credential can be read there: {', '.join(found[:8])}{more}",
+                  file=sys.stderr)
+    every = list(dict.fromkeys([*plan["cover_dirs"], *cover]))
+    # (a directory below a covered one is gone: it cannot be covered again)
+    top = [d for d in every if not any(d != o and _within(d, o) for o in every)]
+    if (real := _account_home()) in top and real not in plan["cover_dirs"] and real != plan["home_from"]:
+        print(f"blackwall cage: warning: your account's home directory {real} is hidden as well: it holds an Anthropic "
+              "credential and $HOME names another directory. Pass what the command needs from it with --ro.", file=sys.stderr)
+    plan["cover_dirs"] = top
+
+
+def start_model_gate(args: argparse.Namespace, plan: dict, env: dict, sockdir: str):
+    """Take the model credentials out of what the command gets and, if there were any, start the model gate for
+    them. Returns (gate or None, ``ModelAccess``); adds what the helper needs to ``plan``. Fails closed."""
+    from blackwall import cage_model, model_gate, paths
+    out = plan["outside"]
+    port = next(p for p in MODEL_PORTS if p not in (plan["agent_port"], plan["engine_port"]))
+    model, fallback = getattr(args, "gate_model", None), getattr(args, "gate_fallback", None)
+    sight = cage_model.Sight([plan["workdir"], *plan["ro_paths"]], [plan["home"], *_SCRATCH_DIRS], _system_dir, plan["places"])
+    try:
+        acc = cage_model.prepare(env, out_dir=sockdir, base_url=f"http://127.0.0.1:{port}", home_from=plan["home_from"],
+                                 names=plan["home_keep"], links=plan["home_links"], skip=HOME_SKIP,
+                                 model=model, homes=[plan["home"], _account_home()],
+                                 config_dir=os.environ.get("CLAUDE_CONFIG_DIR") or "", sight=sight, fallback=fallback)
+    except OSError as exc:
+        raise CageError(f"could not prepare the model credentials for the cage: {exc.strerror or exc}") from exc
+    _keep_out(plan, acc.hide, acc.hide_dirs)
+    plan["home_overlay"], plan["home_leave"] = acc.overlay, acc.leave
+    gate = None
+    if acc.on:
+        for name in ("SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"):
+            for path in filter(None, (os.environ.get(name) or "").split(os.pathsep)):
+                if by := sight.planted(path):
+                    raise CageError(f"{name} names {path}, which lies in, or is linked through, {_place(by, plan['places'])}. The model "
+                                    "gate would trust the certificates there with your real key: unset the variable for the "
+                                    "cage, or keep that file elsewhere.")
+        plan["model_port"], plan["model_sock"] = port, os.path.join(sockdir, "model.sock")
+        try:
+            gate = model_gate.serve(plan["model_sock"], acc.credentials, upstream=_model_upstream(out["network"]),
+                                    model=[model, fallback] if model and fallback else model, max_requests=getattr(args, "gate_max_requests", None),
+                                    max_bytes=getattr(args, "gate_max_bytes", None),
+                                    log=cage_model.open_log(getattr(args, "gate_log", None)
+                                                            or paths.data_dir() / "model-gate.log"))
+        except (OSError, ValueError) as exc:
+            raise CageError(f"the model gate could not start: {exc}") from exc
+    print(f"blackwall cage: {acc.note}", file=sys.stderr)
+    from blackwall import config
+    tunnels = [e for e in out["allow"] if not config.is_model_api_host(e.removeprefix("*."))]
+    if tunnels:
+        print(f"blackwall cage: warning: cage_allow_hosts opens uninspected tunnels, a way out for data: "
+              f"{', '.join(tunnels)[:300]}", file=sys.stderr)
+    if out["api_in_scope"]:
+        print(f"blackwall cage: warning: {config.MODEL_API_HOST} is in the scope: the command can also reach it "
+              "through the proxy (recorded in History), past the model gate", file=sys.stderr)
+    return gate, acc
 
 
 HEARTBEAT_S = 15 * 60
@@ -771,13 +1069,15 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
     view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt.
     ``signalled``, if given, receives the number of every INT/TERM/HUP this launcher got while the cage ran,
     so a caller can tell an interrupt from a crash even when the cage had to be killed (rc -9).
-    ``args.deadline_s``, if set, ends a command that is still running after that many seconds."""
+    ``args.deadline_s``, if set, ends a command that is still running after that many seconds.
+    ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt)."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()
     sockdir = os.path.realpath(tempfile.mkdtemp(prefix=f"bw-cage-{os.getpid()}-", dir="/tmp"))
     os.chmod(sockdir, 0o700)
-    servers: list[socket.socket] = []
+    servers: list = []
+    gate = None
     try:
         agent_sock = os.path.join(sockdir, "agent.sock")
         engine_sock = os.path.join(sockdir, "engine.sock")
@@ -786,26 +1086,36 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
         servers.append(serve_unix_to_tcp(engine_sock, "127.0.0.1" if plan["engine_host"] == "localhost" else plan["engine_host"], plan["engine_port"],
                                          security.CAGE_SOURCE_IP if loop4 else None))
         # CA bundle: the system roots PLUS mitmproxy's CA. SSL_CERT_FILE replaces the roots, and the
-        # cage_allow_hosts tunnel (the model API) is verified against the real chain, not by mitmproxy.
+        # cage_allow_hosts tunnel is verified against the real chain, not by mitmproxy.
         bundle = os.path.join(sockdir, "ca-bundle.pem")
-        Path(bundle).write_text(_system_ca_bundle() + "\n" + Path(plan["ca"]).read_text())
+        if not (own_ca := _certificates(plan["ca"])):
+            raise CageError(f"{plan['ca']} holds no certificate that can be read: it should be mitmproxy's CA certificate")
+        Path(bundle).write_text(_system_ca_bundle() + own_ca)
         plan["agent_token"] = stage_agent_token(plan, sockdir)
-        # The list of mounts the caller cannot reach can be long (a k8s node): it goes in a file, not into
+        gate, access = start_model_gate(args, plan, child_env(plan, sockdir, bundle), sockdir)
+        if gate:
+            servers.append(gate)
+        plan["hide_files"].append(_remember_workdir(plan["workdir"]))
+        # Some lists can be long (the mounts of a k8s node, transcripts that hold a key): they go in a file, not into
         # the one env string (E2BIG at 128 KiB).
-        unreach_file = os.path.join(sockdir, "unreachable-mounts.json")
-        Path(unreach_file).write_text(json.dumps(plan["unreachable_mounts"]))
-        spec = dict(plan, unreachable_mounts=[], unreachable_file=unreach_file, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
-                    env=child_env(plan, sockdir, bundle), cmd=list(args.cmd),
+        lists_file = os.path.join(sockdir, "long-lists.json")
+        Path(lists_file).write_text(json.dumps({k: plan[k] for k in LONG_LISTS}))
+        unshare = system_tool("unshare")
+        spec = dict({k: v for k, v in plan.items() if k not in ("outside", "places", *LONG_LISTS)}, lists_file=lists_file, unshare=unshare, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
+                    env=access.env, cmd=list(args.cmd),
                     uid=os.getuid(), gid=os.getgid(), cwd=plan["workdir"])
         root = str(Path(__file__).resolve().parent.parent)
-        henv = dict(os.environ)
+        from blackwall.cage_model import helper_env
+        henv = helper_env(dict(os.environ))
         henv[SPEC_ENV] = json.dumps(spec)
-        henv["PYTHONPATH"] = root + (os.pathsep + henv["PYTHONPATH"] if henv.get("PYTHONPATH") else "")
-        cmd = [sys.executable, "-c", _PDEATHSIG_EXEC, str(os.getpid()),
-               shutil.which("unshare"), "--user", "--map-root-user", "--net", "--mount", "--pid",
+        # Both Pythons start outside the cage: no module may come from the work dir, by the current directory (-P, cwd)
+        # or a PYTHONPATH of the user's. An earlier command can have left a ctypes.py there.
+        henv["PYTHONPATH"] = root
+        cmd = [sys.executable, "-P", "-c", _PDEATHSIG_EXEC, str(os.getpid()),
+               unshare, "--user", "--map-root-user", "--net", "--mount", "--pid",
                "--ipc", "--uts", "--cgroup", "--fork", "--kill-child", "--",
-               sys.executable, "-m", "blackwall.cage", "--inner"]
-        proc = subprocess.Popen(cmd, env=henv)
+               sys.executable, "-P", "-m", "blackwall.cage", "--inner"]
+        proc = subprocess.Popen(cmd, env=henv, cwd="/")
 
         def forward(signum, frame):   # noqa: ANN001
             if signalled is not None:
@@ -841,6 +1151,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
         # hold the signals back while cleaning up and nest the steps.
         with _deferred_interrupts():
             try:
+                if final_status is not None and gate:
+                    final_status["model_gate"] = gate.stats
                 if final_status is not None and plan.get("minted_token_id"):
                     with contextlib.suppress(OSError, ValueError):
                         final_status.update(_engine_call(
@@ -873,7 +1185,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "or contains Blackwall's data/config/plugin/CA/DB dirs or code, or is / or $HOME")
     p.add_argument("--home-from", metavar="DIR",
                    help="copy agent-CLI config (default: .claude, .claude.json, .gitconfig) from this home "
-                        "directory into the cage's private $HOME; writes there are lost at exit")
+                        "directory into the cage's private $HOME, with placeholders for the Claude login and "
+                        "Anthropic keys (the model gate holds the real ones); writes there are lost at exit")
     p.add_argument("--home-keep", action="append", metavar="NAME",
                    help="entry of --home-from to copy (repeatable; replaces the default list)")
     p.add_argument("--ro", action="append", metavar="PATH",
@@ -888,7 +1201,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "the scope through the API and widen its own cage)")
     p.add_argument("--env-keep", action="append", metavar="NAME",
                    help="allow-list mode: pass ONLY PATH, HOME, LANG, TERM (and friends), the proxy/CA/token "
-                        "variables and the variables named here (repeatable; e.g. ANTHROPIC_API_KEY)")
+                        "variables and the variables named here (repeatable; e.g. ANTHROPIC_API_KEY, "
+                        "which arrives as a placeholder for the model gate)")
     p.add_argument("--clean-env", action="store_true",
                    help="allow-list mode with no extra variables (implied by --env-keep). Default: the "
                         "caller's whole environment is passed, minus Blackwall tokens and session sockets")
@@ -923,32 +1237,50 @@ def main(argv: list[str] | None = None) -> int:
 # Inside (pid 1 of the new namespaces)
 # ============================================================================================
 MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 1, 2, 4, 8
-MS_REC, MS_PRIVATE = 16384, 1 << 18
+MS_REC, MS_PRIVATE, MS_NOSYMFOLLOW = 16384, 1 << 18, 256
 MS_REMOUNT, MS_BIND, MS_NOATIME, MS_NODIRATIME, MS_RELATIME = 32, 4096, 1024, 2048, 2097152
 _ST_TO_MS = ((os.ST_NOSUID, MS_NOSUID), (os.ST_NODEV, MS_NODEV), (os.ST_NOEXEC, MS_NOEXEC),
              (os.ST_NOATIME, MS_NOATIME), (os.ST_NODIRATIME, MS_NODIRATIME), (os.ST_RELATIME, MS_RELATIME))
 _libc = None
 
 
-def _mount(src, target, fstype, flags, data=None) -> None:
+def _mount(src, target, fstype, flags, data=None, at=None) -> None:
+    """``at``: another path of ``target``, for the kernel."""
     global _libc
     if _libc is None:
         _libc = ctypes.CDLL(None, use_errno=True)
         _libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
     enc = lambda x: x.encode() if x is not None else None   # noqa: E731
-    if _libc.mount(enc(src), enc(target), enc(fstype), flags, enc(data)) != 0:
+    if _libc.mount(enc(src), enc(at or target), enc(fstype), flags, enc(data)) != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"mount {src or fstype} on {target}: {os.strerror(err)}")
 
 
-def _remount_ro(path: str) -> None:
+def _is_still(path: str, fd: int) -> None:
+    """The launcher checked ``path``, a real path. Another cage that can write there can have put a link in it since."""
+    if os.readlink(f"/proc/self/fd/{fd}") != path:
+        raise OSError(0, f"{path} was replaced while the cage started")
+
+
+def _mount_on(src, target: str, fstype, flags, data=None) -> None:
+    """``_mount`` on ``target`` itself, never on what a link leads to: a directory of a command's choice would
+    otherwise end up over one of the system's, and the helper would run programs from it."""
+    fd = os.open(target, os.O_PATH | os.O_CLOEXEC)
+    try:
+        _is_still(target, fd)
+        _mount(src, target, fstype, flags, data, at=f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+
+
+def _remount_ro(path: str, more: int = 0) -> None:
     # A remount must keep the locked flags of the original mount (nosuid, nodev, ...) or it is refused.
     keep = 0
     flags = os.statvfs(path).f_flag
     for st_flag, ms_flag in _ST_TO_MS:
         if flags & st_flag:
             keep |= ms_flag
-    _mount(None, path, None, MS_REMOUNT | MS_BIND | MS_RDONLY | keep)
+    _mount(None, path, None, MS_REMOUNT | MS_BIND | MS_RDONLY | keep | more)
 
 
 def _umount_lazy(path: str) -> None:
@@ -1032,19 +1364,28 @@ def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str]
             raise OSError(exc.errno, f"cannot make {mp} ({fstype}) read-only: {exc.strerror}{hint}") from exc
 
 
-def _copy_home(src: str, dst: str, names: list[str], links: dict[str, str] | None = None) -> None:
+def _copy_home(src: str, dst: str, names: list[str], links: dict[str, str] | None = None, overlay: str = "",
+               leave: list[str] | tuple = ()) -> None:
     """Copy the named entries of the real home into the private one (best effort, size-capped). ``links``:
-    for an entry that is a link, where its target is staged ("" = leave it out); links inside an entry stay links."""
+    for an entry that is a link, where its target is staged ("" = leave it out); links inside an entry stay links.
+    ``overlay``: files to put in place of the real ones, which are then never copied (``cage_model.prepare``: they
+    hold credentials); a login file without a replacement is left out. ``leave``: what the launcher could not read, and so
+    not search; this helper could (it is root in its namespace)."""
     total = 0
     links = links or {}
+    instead = {*leave, *((str(f.relative_to(overlay)) for f in Path(overlay).rglob("*") if f.is_file()) if overlay else ())}
+
+    def replaced(rel: str) -> bool:
+        return os.path.normpath(rel) in instead or bool(overlay) and os.path.basename(rel) == ".credentials.json"
     for name in names:
         s_, d_ = links.get(name, os.path.join(src, name)), os.path.join(dst, name)
-        if name in HOME_SKIP or not os.path.lexists(s_):
+        if name in HOME_SKIP or not os.path.lexists(s_) or replaced(name):
             continue
         os.makedirs(os.path.dirname(d_), exist_ok=True)
 
-        def ignore(d, entries, _top=s_):
-            return [e for e in entries if d == _top and e in HOME_SKIP]
+        def ignore(d, entries, _top=s_, _name=name):
+            rel = os.path.join(_name, os.path.relpath(d, _top))
+            return [e for e in entries if (d == _top and e in HOME_SKIP) or replaced(os.path.join(rel, e))]
         try:
             if os.path.isdir(s_) and not os.path.islink(s_):
                 shutil.copytree(s_, d_, symlinks=True, ignore=ignore, dirs_exist_ok=True)
@@ -1057,6 +1398,8 @@ def _copy_home(src: str, dst: str, names: list[str], links: dict[str, str] | Non
                   file=sys.stderr)
         if total > HOME_COPY_LIMIT:
             raise OSError(0, f"--home-from copy exceeds {HOME_COPY_LIMIT // 2**20} MB; narrow it with --home-keep")
+    if overlay:
+        shutil.copytree(overlay, dst, symlinks=True, dirs_exist_ok=True)
 
 
 DEV_NODES = ("null", "zero", "full", "random", "urandom", "tty")
@@ -1105,6 +1448,8 @@ def _build_filesystem(spec: dict) -> None:
     links = {name: src for name, src in (spec.get("home_links") or {}).items() if src}
     held = {src: os.open(src, os.O_PATH | os.O_CLOEXEC)
             for src in dict.fromkeys([*wanted, *links.values(), *([spec["home_from"]] if spec["home_from"] else [])])}
+    for src, fd in held.items():
+        _is_still(spec["ro_links"].get(src, src), fd)
 
     def bind_held(src: str, target: str, flags: int = MS_BIND | MS_REC) -> None:
         if stat.S_ISDIR(os.fstat(held[src]).st_mode):
@@ -1131,6 +1476,9 @@ def _build_filesystem(spec: dict) -> None:
         for i, (name, src) in enumerate(links.items()):
             home_links[name] = f"{stage_root}/home-link-{i}"
             bind_held(src, home_links[name])
+        # Nothing is copied through a link: one swapped in now could lead to the rest of the real home, staged here.
+        for st in (home_stage, *filter(None, home_links.values())):
+            _remount_ro(st, MS_NOSYMFOLLOW)
     for fd in held.values():
         os.close(fd)
 
@@ -1148,23 +1496,30 @@ def _build_filesystem(spec: dict) -> None:
     # Sensitive dirs outside $HOME and /tmp (data dir, config, plugins, CA, DB, a checkout in /opt ...):
     # hidden by an empty tmpfs; what the command needs from them comes back in step 3 (ro_paths).
     for c in sorted((c for c in spec.get("cover_dirs") or [] if os.path.isdir(c)), key=len):
-        _mount("tmpfs", c, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755,size=1m")
+        _mount_on("tmpfs", c, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755,size=1m")
     os.makedirs(home_mount, exist_ok=True)
     if home_mount != "/tmp/home":
-        _mount("tmpfs", home_mount, "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=512m")
+        _mount_on("tmpfs", home_mount, "tmpfs", MS_NOSUID | MS_NODEV, "mode=700,size=512m")
     os.chmod(home_mount, 0o700)
-    if home_stage:
-        _copy_home(home_stage, home_mount, spec["home_keep"], home_links)
+    if home_stage or spec.get("home_overlay"):
+        # (the overlay lies in the socket dir: read from its staged bind, and before a work dir is put back in $HOME)
+        overlay = spec.get("home_overlay") or ""
+        if overlay:
+            stage = next(st for st, target in binds if target == sockdir)
+            overlay = os.path.join(stage, os.path.relpath(overlay, sockdir))
+        _copy_home(home_stage, home_mount, spec["home_keep"] if home_stage else [], home_links, overlay, spec["home_leave"])
 
     # 3. Put the staged paths back where they were, shallowest first.
     for st, target in sorted(binds, key=lambda b: len(b[1])):
+        if target in spec["ro_links"] and os.path.islink(target):
+            continue                    # the link itself is visible, and its target is bound or visible too
         if os.path.isdir(st):
             os.makedirs(target, exist_ok=True)
         else:
             os.makedirs(os.path.dirname(target), exist_ok=True)
             if not os.path.lexists(target):
                 Path(target).touch()
-        _mount(st, target, None, MS_BIND | MS_REC)
+        _mount_on(st, target, None, MS_BIND | MS_REC)
     for st, _t in binds:
         _umount_lazy(st)
     for st in (home_stage, *home_links.values()):
@@ -1172,10 +1527,12 @@ def _build_filesystem(spec: dict) -> None:
             _umount_lazy(st)
     shutil.rmtree(stage_root, ignore_errors=True)
 
-    # 4. Mask files that must not be readable (the human token, the DB).
+    # 4. Mask files that must not be readable (the human token, the DB), and directories of such files.
     for f in spec["hide_files"]:
-        if os.path.lexists(f):
-            _mount("/dev/null", f, None, MS_BIND)
+        if os.path.isdir(f):
+            _mount_on("tmpfs", f, "tmpfs", MS_NOSUID | MS_NODEV, "mode=755,size=1m")
+        elif os.path.lexists(f):
+            _mount_on("/dev/null", f, None, MS_BIND)
 
     # 5. Everything read-only, except the work dir and the private scratch mounts.
     rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}     # (/dev/pts is its own devpts instance)
@@ -1227,9 +1584,8 @@ def _new_session_keyring() -> None:
 def inner_main() -> int:
     spec = json.loads(os.environ.pop(SPEC_ENV))
     try:
-        if spec.get("unreachable_file"):
-            with open(spec["unreachable_file"], encoding="utf-8") as fh:
-                spec["unreachable_mounts"] = list(json.load(fh))
+        with open(spec["lists_file"], encoding="utf-8") as fh:
+            spec.update(json.load(fh))
         _loopback_up()
         _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).
@@ -1238,15 +1594,16 @@ def inner_main() -> int:
         serve_tcp_to_unix(agent_srv, spec["agent_sock"])
         if engine_srv:
             serve_tcp_to_unix(engine_srv, spec["engine_sock"])
+        if spec.get("model_sock"):
+            serve_tcp_to_unix(listen_tcp(spec["model_port"]), spec["model_sock"])
         _new_session_keyring()
         _lock_down_helper()
     except OSError as exc:
         print(f"blackwall cage: refusing to start: could not set up the cage: {exc}", file=sys.stderr)
         return EXIT_REFUSED
 
-    unshare = shutil.which("unshare")
     # Back to the caller's own uid/gid in a nested user namespace: no capabilities over this cage.
-    cmd = [unshare, "--user", f"--map-user={spec['uid']}", f"--map-group={spec['gid']}", "--", *spec["cmd"]]
+    cmd = [spec["unshare"], "--user", f"--map-user={spec['uid']}", f"--map-group={spec['gid']}", "--", *spec["cmd"]]
     try:
         env = dict(spec["env"], HOME=spec["home"])
         # New session = no controlling terminal (TIOCSTI on the caller's tty is refused) unless --tty.

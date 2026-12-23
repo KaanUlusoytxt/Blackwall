@@ -108,12 +108,15 @@ def passthrough_tunnel_allowed(host: str, port: int | str, settings: dict) -> bo
     """May the agent listener open an inspected-at-the-edge tunnel (TLS + matching SNI only, see
     ``BlackwallAddon.next_layer``) to host:port because of the pass-through list? Same pattern
     meaning as the ``ignore_hosts`` option. Only named hosts: never loopback / the UI, never an IP
-    literal (it has no SNI to check), and entries that reach loopback are not applied here either.
+    literal (it has no SNI to check), never the model API (``config.is_model_api_host``), and entries that
+    reach loopback are not applied here either.
     Only plain ``host`` / ``*.host`` entries and only ``AGENT_PASSTHROUGH_PORTS`` count here; regex
     entries stay a main-listener feature."""
     from blackwall import config, netguard
     h = config.bare_host(host)
     if not h or config.is_loopback_host(h) or h in config.ui_hosts() or netguard.parse_ip(h) is not None:
+        return False
+    if config.is_model_api_host(h):
         return False
     if int(port) not in AGENT_PASSTHROUGH_PORTS:
         return False

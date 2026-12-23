@@ -35,7 +35,7 @@ def test_an_unrelated_setting_never_replaces_a_config_that_could_not_be_read(bro
         config.update(lambda d: dict(d, match_replace=[]))
     assert broken.read_bytes() == before
     _forget(monkeypatch)
-    assert not config.host_in_scope("keep.test") and not config.cage_tunnel_allowed("api.anthropic.com")
+    assert not config.host_in_scope("keep.test")
 
 
 @pytest.mark.parametrize("hosts", [["in.test"], [config.UNREADABLE_HOST, "in.test"]])
@@ -43,7 +43,7 @@ def test_saving_the_scope_after_a_broken_config_leaves_nothing_of_the_placeholde
     before = broken.read_bytes()
     config.update(lambda d: dict(d, allowed_hosts=hosts))
     _forget(monkeypatch)                                # after a restart
-    assert config.load()["allowed_hosts"] == ["in.test"] and config.cage_tunnel_allowed("api.anthropic.com")
+    assert config.load()["allowed_hosts"] == ["in.test"] and config.load()["cage_allow_hosts"] == []
     assert not config.host_in_scope("other.test") and config.out_of_scope_note("other.test") == ""
     assert broken.with_name(broken.name + ".damaged").read_bytes() == before
 

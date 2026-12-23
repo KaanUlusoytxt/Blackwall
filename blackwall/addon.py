@@ -25,6 +25,7 @@ from typing import Optional
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 from mitmproxy.addons.next_layer import NeedsMoreData, NextLayer
+from mitmproxy.proxy.layer import NextLayer as NextLayer_
 from mitmproxy.net.tls import starts_like_tls_record
 from mitmproxy.proxy import layers
 from mitmproxy.proxy.layers.http import HTTPMode
@@ -104,6 +105,22 @@ class _StreamCopy:
         return "; ".join(out) or None
 
 
+class _MoreData(NextLayer_):
+    """Holds a tunnel decision until more of the ClientHello is here. Leaving ``nextlayer.layer`` unset would not:
+    mitmproxy's own addon then decides on the part that has arrived (a raw relay for one byte, interception for a
+    ClientHello in two segments)."""
+    MAX_PARTS = 50
+
+    def __init__(self, before) -> None:
+        super().__init__(before.context)
+        self.parts = getattr(before, "parts", 0) + 1
+        self.seen = len(before.data_client())
+
+    def _ask(self):
+        if len(self.data_client()) > self.seen:
+            yield from super()._ask()
+
+
 class BlackwallAddon:
     def __init__(self) -> None:
         db.init_db()
@@ -146,8 +163,8 @@ class BlackwallAddon:
 
     @staticmethod
     def _agent_tunnel_source(host: str, port: int, cfg: Optional[dict] = None) -> Optional[str]:
-        """Why the agent listener may open an uninspected tunnel to host:port: ``cage_allow_hosts``
-        (the model API), ``network.passthrough`` (captcha / SSO / CDN), or None."""
+        """Why the agent listener may open an uninspected tunnel to host:port: ``cage_allow_hosts``,
+        ``network.passthrough`` (captcha / SSO / CDN), or None. Never to the model API: both refuse it."""
         cfg = cfg if cfg is not None else config.load()
         if config.cage_tunnel_allowed(host, port, cfg):
             return "cage_allow_hosts"
@@ -191,8 +208,10 @@ class BlackwallAddon:
         if self._agent_tunnel_source(host, port, cfg):
             return
         reason = config.agent_block_reason(host, cfg)
-        if reason is None:
+        if reason is None:      # in scope: intercepted and recorded like any target, the model API too
             return
+        if config.is_model_api_host(host):
+            reason = config.MODEL_GATE_HINT
         flow.metadata["blackwall_blocked"] = True
         flow.response = http.Response.make(
             403, f"Blocked by Blackwall: {reason}.\n".encode(),
@@ -210,11 +229,12 @@ class BlackwallAddon:
     def next_layer(self, nextlayer) -> None:
         """Agent listener, the layer right after a CONNECT:
 
-        * ``cage_allow_hosts`` entry (the model API) or ``network.passthrough`` host (captcha / SSO /
+        * ``cage_allow_hosts`` entry or ``network.passthrough`` host (captcha / SSO /
           CDN): a plain TCP tunnel - no TLS interception, no History, not in scope - but only when
           the TLS ClientHello names that same host (SNI), so the tunnel cannot reach other sites
           behind the same address. Otherwise refused (a ``cage_allow_hosts`` IP literal listed by
-          hand has no name and is tunnelled as is; a pass-through IP literal is never tunnelled).
+          hand has no name and is tunnelled as is, unless the ClientHello names the model API; a
+          pass-through IP literal is never tunnelled).
           This hook runs before mitmproxy's own ``ignore_hosts`` check, so that option never opens
           an unchecked tunnel on this listener.
         * anything else: never a raw TCP relay (``rawtcp`` is a global mitmproxy option, so the
@@ -243,16 +263,23 @@ class BlackwallAddon:
                 nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)
             return
         label = "cage" if via == "cage_allow_hosts" else "agent"
-        if netguard.parse_ip(addr[0]) is not None:
+        by_ip = netguard.parse_ip(addr[0]) is not None
+        try:
+            if len(data) < 3 and b"\x16\x03".startswith(data):     # may become a ClientHello
+                raise NeedsMoreData
+            hello = NextLayer._get_client_hello(context, data)
+        except NeedsMoreData:
+            if getattr(nextlayer, "parts", 0) >= _MoreData.MAX_PARTS:
+                nextlayer.layer = layers.HttpLayer(context, HTTPMode.transparent)       # never a tunnel
+            else:
+                nextlayer.layer = _MoreData(nextlayer)      # decided again when more of it has arrived
+            return
+        sni = ((hello.sni if hello else None) or "").lower().rstrip(".")
+        if by_ip and not config.is_model_api_host(sni):
             # an IP the user listed by hand: no name to confuse (a client sends no SNI for an IP)
             ctx.log.info(f"Blackwall cage: tunnel to {addr[0]}:{addr[1]} (cage_allow_hosts, IP literal)")
             nextlayer.layer = layers.TCPLayer(context, ignore=True)
             return
-        try:
-            hello = NextLayer._get_client_hello(context, data)
-        except NeedsMoreData:
-            return   # decided again when the rest of the ClientHello has arrived
-        sni = ((hello.sni if hello else None) or "").lower().rstrip(".")
         if sni != config.bare_host(addr[0]).lower():
             self._log_refused(addr[0], addr[1], "BLOCKED (tunnel refused: " + (
                 "SNI mismatch)" if starts_like_tls_record(data) else "not TLS)"))

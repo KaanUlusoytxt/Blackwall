@@ -145,7 +145,27 @@ def _norm_hosts(value) -> list[str]:
     return out
 
 
-DEFAULT_CAGE_ALLOW_HOSTS = ["api.anthropic.com"]
+DEFAULT_CAGE_ALLOW_HOSTS: list[str] = []
+
+# The model API, which no agent may reach through a raw tunnel: whoever runs in the cage could use an API key of
+# their own there, or have the provider fetch a URL for them. The way to it is the model gate (model_gate.py).
+# All of their domains, because names served by one edge can stand in for each other (SNI of one, Host of another).
+MODEL_API_HOST = "api.anthropic.com"
+_MODEL_API_DOMAINS = ("anthropic.com", "claude.com", "claude.ai")
+_MODEL_API_NETS = tuple(ipaddress.ip_network(n) for n in ("160.79.104.0/21", "153.61.208.0/20", "153.61.224.0/22",
+                                                             "2607:6bc0::/48"))     # platform.claude.com/docs/en/api/ip-addresses
+MODEL_GATE_HINT = ("the model API is not tunnelled for agents; a command in `blackwall cage` reaches it through the "
+                   "model gate (ANTHROPIC_BASE_URL inside the cage)")
+
+
+def is_model_api_host(host: str) -> bool:
+    """Does this host, in any spelling (case, trailing dot, IDNA, an address), name the model API?"""
+    from blackwall import netguard
+    h = bare_host(host)
+    ip = netguard.parse_ip(h) if h else None
+    if ip is not None:
+        return any(ip.version == n.version and ip in n for n in _MODEL_API_NETS)
+    return any(h == d or h.endswith("." + d) for d in _MODEL_API_DOMAINS)
 
 
 def _norm_cage_hosts(value) -> list[str]:
@@ -190,7 +210,7 @@ def _normalize(data: dict) -> dict:
         "scope_enabled": bool(data.get("scope_enabled", bool(hosts))),
         "allowed_hosts": hosts,
         "excluded_hosts": excluded,
-        # Hosts the agent cage lets through as a plain CONNECT tunnel (the model API); never in scope.
+        # Hosts the agent cage lets through as a plain CONNECT tunnel; never in scope, never the model API.
         "cage_allow_hosts": _norm_cage_hosts(data.get("cage_allow_hosts", DEFAULT_CAGE_ALLOW_HOSTS)),
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
@@ -509,10 +529,13 @@ def agent_block_reason(host: str, data: dict | None = None) -> str | None:
 
 def cage_tunnel_allowed(host: str, port: int | str = 443, data: dict | None = None) -> bool:
     """May the agent listener open an uninspected CONNECT tunnel to host:port (``cage_allow_hosts``)?
-    Never for loopback / Blackwall's own UI. Says nothing about scope: these hosts stay out of it."""
+    Never for loopback / Blackwall's own UI, nor for the model API, whatever is listed (settings saved by an
+    older version still name it). Says nothing about scope: these hosts stay out of it."""
     data = data if data is not None else load()
     h = bare_host(host)
     if not h or is_loopback_host(h) or h in ui_hosts() or UNREADABLE_HOST in (data.get("allowed_hosts") or ()):
+        return False
+    if is_model_api_host(h):
         return False
     port = int(port)
     for entry in data.get("cage_allow_hosts") or ():
