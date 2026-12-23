@@ -147,9 +147,9 @@ def _slow(c, _n):
 
 
 def test_slow_first_byte_is_waited_for(serve):
-    (e,) = send(serve(_slow), read_idle=0.2)
+    (e,) = send(serve(_slow), read_idle=0.6)
     assert resp(e).endswith(b"ok") and e["recv_error"] is None
-    assert 600 < e["duration_ms"] < 880          # without the read_idle wait after it
+    assert 600 < e["duration_ms"] < 1250         # without the read_idle wait after it (that would be 1300)
 
 
 def test_race_waits_for_serialised_answers_and_marks_missing_ones(serve):

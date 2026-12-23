@@ -74,17 +74,14 @@ def _send(tool: str, url: str):
 
 def test_tools_wait_but_repeater_does_not(limited, wire):
     url = wire.origin + "/"
-    t0 = time.monotonic()
-    for _ in range(6):
-        _send("repeater", url)
-    fast = time.monotonic() - t0
+    # not timed: six plain requests can take longer than the paced ones on a busy machine
+    assert [_send("repeater", url)[1].extensions["bw_rate_wait"] for _ in range(6)] == [0] * 6
     ratelimit.reset()
     t0 = time.monotonic()
     for _ in range(6):
         _send("intruder", url)
     slow = time.monotonic() - t0
     assert slow >= 0.25 - 0.02          # 5 gaps × 50 ms
-    assert fast < slow
     # The wait each request reports is the gap minus the time the previous one took, so it is measured with a
     # gap that is long next to a request, also on a busy machine (50 ms was not).
     config.save(dict(config.load(), rate_limit=dict(config.load()["rate_limit"], rps=2)))

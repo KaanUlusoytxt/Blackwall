@@ -121,7 +121,8 @@ def test_pipeline_is_still_default(api):
     assert r.status_code == 200, r.text
     t_b = next(t for t, d in srv.chunks if b"GET /b" in d)
     # request 2 was already on the wire while the server was still busy with request 1
-    assert t_b - srv.responded_at[0] < 0.2
+    # (waiting for the first response would add the whole read_idle, 1.2 s)
+    assert t_b - srv.responded_at[0] < 0.8
 
 
 def test_pause_default_marker_in_lf_mode(api):
