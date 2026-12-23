@@ -95,6 +95,7 @@ Paths are under `blackwall/`.
 | `hostguard.py` | Agent traffic: `Host`, request line, `:authority` and SNI |
 | `security.py` | Local API: Host / Origin checks, human and agent tokens, login secret |
 | `agentpolicy.py` | Which endpoints an agent may call; cost, budget, approval, audit, password masking |
+| `approvalview.py` | The requests of a pending approval as the human sees them (header values, body), secrets masked |
 | `cage.py` | Namespaces, read-only file system and the two relays of `blackwall cage` |
 | `hunt.py`, `hunt_agent.py` | Launcher outside the cage; agent runner, tool list and prompt inside it |
 
@@ -138,6 +139,7 @@ Paths are under `blackwall/`.
 | `payloads.py`, `tools.py`, `compare.py`, `pocgen.py`, `mcpclient.py` | Payload lists; decoder and JWT; diff; PoC pages; MCP discovery |
 | `addon.py`, `intercept.py`, `matchreplace.py`, `netcfg.py`, `dommon.py` | mitmproxy hooks; Intercept; rewrite rules; proxy network settings; DOM monitor |
 | `active.py`, `passive.py`, `domscan.py`, `paramminer.py`, `authz.py` | The scanners and the authorization tester |
+| `htmlread.py` | Where in a page an echo lands (HTML tokenizer states, JS strings); for the active scanner and the reflection proof |
 | `target.py`, `jscrawl.py`, `recon.py`, `coverage.py` | Site map, crawler and discovery; browser crawl; subdomains and probe; coverage |
 | `oast.py`, `collaborator.py` | Out-of-band clients |
 | `browser.py`, `agentbrowser.py`, `cdp.py` | Starting Chromium; the shared agent window; DevTools protocol |

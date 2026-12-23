@@ -1,0 +1,164 @@
+"""What a human sees of the requests a pending approval covers: method, URL, headers with values and body.
+
+Built from the same concrete requests as the approval text (``agentpolicy._fact``) when the approval is created, kept
+in memory while it is pending, and served only by the human's ``GET /api/agent/approvals``. Secrets follow the rules of
+``agentpolicy`` (``redact``, ``mask_passwords``); whatever is masked, cut or escaped is marked as such, so a request
+cannot hide a part of itself from the person who approves it.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+import unicodedata
+from typing import Any
+
+from blackwall import agentpolicy as ap
+
+MAX_REQUESTS = 20             # distinct requests shown per approval, the state-changing ones first
+MAX_TOTAL = 128 * 1024        # characters shown per approval, all its requests together
+MAX_BODY = 32 * 1024          # ... of one body (bytes when it is binary)
+MAX_URL = 4000
+MAX_HEADERS = 60
+MAX_VALUE = 2000              # ... of one header value
+_WINDOW = 256 * 1024          # of a longer body only this much is read (masking looks further than what is shown)
+REDACTED = "[redacted]"
+
+_NUMBER_PAIR = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)(-?\d[\d.eE+-]*)')
+# user:password@ of a URL. Anchored on "://", not on the scheme: a scheme scan is quadratic on a long "a.a.a." header.
+_USERINFO = re.compile(r"(?i)([a-z0-9+.-]://)[^/?#\s]*@")
+# a credential header line of a request inside the body: whole lines only, or `{"a":"cookie: ","role":"admin"}` would
+# hide the rest of its line
+_SECRET_LINE = re.compile(r"(?im)^[ \t]*(" + "|".join(re.escape(h) for h in ap._SECRET_HEADERS) + r")[ \t]*:[^\r\n]*")
+
+
+def digest(fact: dict) -> str:
+    """Identity of one concrete request: method, URL, every header and the body."""
+    url, headers, body = fact.get("raw") or ("", [], b"")
+    h = hashlib.sha256(repr((fact["method"], fact["line"], fact["connect"], url, [tuple(x) for x in headers]))
+                       .encode("utf-8", "backslashreplace"))
+    h.update(b"\0" + bytes(body))
+    return h.hexdigest()
+
+
+def _visible(text: str, keep: str = "") -> str:
+    """Control, bidi and other invisible characters written out (``\\u202e``): they could reorder or hide text."""
+    return "".join(c if c in keep or unicodedata.category(c) not in ap._BAD_CHARS
+                   else f"\\u{ord(c):04x}" if ord(c) < 0x10000 else f"\\U{ord(c):08x}" for c in text)
+
+
+def _mask_line(text: str) -> str:
+    return _tokens(ap.mask_url(_USERINFO.sub(rf"\1{REDACTED}@", text)) or "")
+
+
+def _tokens(text: str) -> str:
+    text = ap._BEARER.sub(lambda m: f"{m.group(1)} {REDACTED}", text)
+    return ap._SECRET_QS.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
+
+
+def _passwords(text: str) -> tuple[str, bool]:
+    """(text with password values masked, was it written anew). ``mask_passwords`` parses JSON and writes it anew: of
+    two equal keys only the last is left, and the target may read the first. So the values are masked in place where
+    that finds all of them."""
+    out, names = ap.mask_passwords(text)
+    if not names:
+        return text, False
+
+    def pair(m: re.Match) -> str:
+        hide = m.group(3) and ap.is_password_field(m.group(1))
+        return f'"{m.group(1)}"{m.group(2)}"{ap.MASK}"' if hide else m.group(0)
+    try:
+        data = json.loads(out)
+    except (ValueError, RecursionError):
+        return out, False                       # not JSON: masked in place already
+    inplace = _NUMBER_PAIR.sub(pair, ap._JSON_PAIR_RE.sub(pair, text))
+    try:
+        if json.loads(inplace) == data:
+            return inplace, False
+    except (ValueError, RecursionError):
+        pass
+    return out, True
+
+
+def _mask_body(text: str) -> tuple[str, bool, bool]:
+    """(text, masked, written anew)."""
+    out, anew = _passwords(text)
+    out = _SECRET_LINE.sub(lambda m: f"{m.group(1)}: {REDACTED}", out)
+    out = _tokens(out)
+    return out, out != text, anew
+
+
+def _field(text: str, masked: str, limit: int) -> dict:
+    shown = _visible(masked[:limit])
+    return {"size": len(text.encode("utf-8", "surrogatepass")), "masked": masked != text,
+            "truncated": len(masked) > limit or len(shown) > limit, "text": shown[:limit]}
+
+
+def _body(body: bytes, limit: int) -> dict:
+    part = body[:_WINDOW]
+    try:
+        text = part.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        # a character cut by the window is no reason to call the body binary
+        text = part[:exc.start].decode("utf-8") if len(body) > _WINDOW and exc.start > len(part) - 4 else None
+    if text is not None:
+        out, masked, anew = _mask_body(text)
+        shown = _visible(out[:limit], "\r\n\t")
+        return {"encoding": "text", "text": shown[:limit], "size": len(body), "masked": masked, "rewritten": anew,
+                "truncated": len(body) > _WINDOW or len(out) > limit or len(shown) > limit}
+    out, masked, anew = _mask_body(part.decode("latin-1"))
+    raw = out.replace(ap.MASK, ap.MASK.encode().decode("latin-1")).encode("latin-1", "backslashreplace")
+    return {"encoding": "base64", "base64": base64.b64encode(raw[:limit]).decode("ascii"), "size": len(body),
+            "masked": masked, "rewritten": anew, "truncated": len(body) > _WINDOW or len(raw) > limit}
+
+
+def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
+    """(one request as shown, characters it took of ``room``)."""
+    url, headers, body = fact["raw"]
+    u = _field(url, _mask_line(url), min(MAX_URL, room))
+    used = len(u["text"])
+    rows: list[dict] = []
+    secret = False
+    for name, value in headers:
+        if len(rows) >= MAX_HEADERS or used >= room:
+            break
+        name, value = str(name), str(value).strip()
+        folded = name[:1] in (" ", "\t") and bool(rows)      # obs-fold: the line continues the value of the one above
+        secret = name.strip().lower() in ap._SECRET_HEADERS or (folded and secret)
+        f = _field(value, REDACTED if secret and value else _mask_line(value), min(MAX_VALUE, room - used))
+        # the name of a line without a colon is the whole line
+        label = f" {REDACTED}" if folded and secret else _mask_line(name)
+        shown = _visible(label)
+        rows.append({"name": shown[:200], "value": f.pop("text"), **f, "masked": f["masked"] or label != name,
+                     "truncated": f["truncated"] or len(shown) > 200})
+        used += len(rows[-1]["name"]) + len(rows[-1]["value"])
+    b = _body(body, max(0, min(MAX_BODY, room - used)))
+    used += len(b.get("text") or b.get("base64") or "")
+    return {"times": times, "method": fact["method"], "url": u, "connect": fact["connect"],
+            "state_changing": fact["unsafe"], "notes": [*fact["why"], *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,
+            "headers_total": len(headers), "headers_truncated": len(rows) < len(headers), "body": b}, used
+
+
+def view(facts: list[dict], total: int, max_requests: int) -> dict[str, Any]:
+    """The ``request_details`` of an approval. ``facts``: the concrete requests, ``raw`` missing where only its
+    identity (``same``) was kept; ``total``: how many requests the call makes (an estimate where the engine cannot
+    know yet: probe, crawl); ``max_requests``: what it is charged for (redirect hops included). A fact may carry
+    ``label`` (which request of a proof it is) and ``varies`` (why only the first of these requests is known: it counts
+    once and the rest as not shown)."""
+    groups: dict[tuple, list] = {}
+    for f in sorted(facts, key=lambda f: not f["unsafe"]):
+        g = groups.setdefault((f.get("same") or digest(f), f.get("label")), [f, 0])
+        g[1] = 1 if f.get("varies") else g[1] + 1
+        if g[0].get("raw") is None:
+            g[0] = f
+    rows, room = [], MAX_TOTAL
+    for f, n in groups.values():
+        if len(rows) >= MAX_REQUESTS or room <= 0:
+            break
+        if f.get("raw") is not None:
+            row, used = _request(f, n, room)
+            rows.append(row)
+            room -= used
+    return {"requests": rows, "requests_total": total, "max_requests": max_requests,
+            "truncated": sum(r["times"] for r in rows) < total}

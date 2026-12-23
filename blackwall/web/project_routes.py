@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, Response as _RawResponse, StreamingR
 from pydantic import BaseModel
 
 from blackwall import config, db, netcfg, passive, project
-from blackwall.web.common import _csv
+from blackwall.web.common import _csv, req_lang
 
 router = APIRouter()
 
@@ -205,7 +205,7 @@ async def api_import_har(request: Request):
 
 @router.get("/api/export/issues")
 def api_export_issues(request: Request, host: Optional[str] = None):
-    lang = "en" if request.cookies.get("lang") == "en" else "tr"
+    lang = req_lang(request)
     conn = db.connect()
     try:
         items = passive.list_issues(conn, lang, host)
@@ -221,7 +221,7 @@ def api_report(request: Request, min_sev: str = "info", host: Optional[str] = No
                requests: bool = True, download: bool = False):
     if min_sev not in passive.SEV_ORDER:
         raise HTTPException(400, "min_sev high | medium | low | info olmalı")
-    lang = "en" if request.cookies.get("lang") == "en" else "tr"
+    lang = req_lang(request)
     conn = db.connect()
     try:
         doc = project.report_html(conn, lang, min_sev, host, title, requests)

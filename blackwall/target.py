@@ -25,6 +25,8 @@ from urllib.parse import urldefrag, urljoin, urlsplit
 
 import httpx
 
+from blackwall.htmlread import short_refs
+
 WORDLIST_DIR = Path(__file__).resolve().parent / "wordlists"
 DEFAULT_EXCLUDE = r"(?i)log-?out|sign-?out|logoff|delete|remove|destroy"
 MAX_PARSE = 2_000_000        # bytes of a response body parsed for links
@@ -139,7 +141,7 @@ def parse_response(url: str, ctype: str, text: str) -> dict:
     if _is_html(ctype, text):
         p = _Extractor()
         try:
-            p.feed(text)
+            p.feed(short_refs(text))
             p.close()
         except Exception:  # noqa: BLE001 — broken HTML: keep what was parsed
             pass

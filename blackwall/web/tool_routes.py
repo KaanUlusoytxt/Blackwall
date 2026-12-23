@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from blackwall import (
     active, agentpolicy, browser, config, db, dommon, domscan, httpsend, netguard, paramminer, passive, recon, session, target,
 )
-from blackwall.web.common import _enforce_scope, _proxy_listening, _require_scope
+from blackwall.web.common import _enforce_scope, _proxy_listening, _require_scope, req_lang
 
 router = APIRouter()
 
@@ -142,7 +142,7 @@ def api_tool_job(job_id: str, request: Request = None):
         raise HTTPException(404, "İş bulunamadı")
     out = dict(job)
     out["log"] = job["log"][-30:]
-    lang = 1 if request is not None and request.cookies.get("lang") == "en" else 0
+    lang = 1 if req_lang(request) == "en" else 0
     out["found"] = [{"name": passive.CATALOG[f["type"]]["name"][lang], **f} if f.get("type") in passive.CATALOG else f
                     for f in job.get("found", ())]
     if netguard.agent_ctx.get():

@@ -412,9 +412,18 @@ def test_the_probe_line_of_the_approval_text_names_the_cookie_with_placeholders(
     built = [f["line"] for f in pl["facts"] if "engine probe" in f["line"]]
     assert built and all("cookie:session = …' AND " in ln for ln in built), built
     assert any("NNNNNN=NNNNNN" in ln for ln in built) and any("MMMMMM<NNNNNN" in ln for ln in built), built
-    txt = json.dumps(pl["facts"]) + json.dumps(proof.approval_notes(p, rows))
+    # "raw" is the request itself, for the human's masked view only (approvalview)
+    txt = json.dumps([{k: v for k, v in f.items() if k != "raw"} for f in pl["facts"]]) + json.dumps(proof.approval_notes(p, rows))
     assert TOKEN not in txt and "TrackingId=abc" not in txt
     assert pl["cost"] == 10 + 4 * proof.PROBE_ROUNDS == 22
+    # the human's view: the cookie is masked in every row, so each row says which request it is
+    from blackwall import approvalview
+    d = approvalview.view(pl["facts"], len(pl["facts"]), pl["cost"])
+    notes = ["; ".join(q["notes"]) for q in d["requests"]]
+    assert len(set(notes)) == len(notes) == 9 and sum(q["times"] for q in d["requests"]) == 22, notes
+    assert sum(n.startswith("History flow ") for n in notes) == 5
+    assert sum("engine probe" in n and "picked at random when sent" in n for n in notes) == 4, notes
+    assert TOKEN not in json.dumps(d) and "TrackingId=abc" not in json.dumps(d)
 
 
 def test_a_failed_probe_reason_does_not_show_the_original_cookie_value(agent_api, tgt):

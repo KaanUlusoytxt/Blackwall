@@ -1,8 +1,6 @@
 """Repeater (also the send path of agents and proofs), WebSocket Repeater, stored tabs."""
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import time
 from typing import Optional
@@ -181,7 +179,7 @@ def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
         method, url = reqdata.method, reqdata.url
         if reqdata.body_base64 is not None:
             try:
-                body = base64.b64decode(reqdata.body_base64)
+                body = tools.decode_base64(reqdata.body_base64)
             except ValueError as exc:       # binascii.Error, or non-ASCII text
                 raise HTTPException(400, f"body_base64 is not valid base64: {exc}")
         elif reqdata.body_text is not None:
@@ -384,11 +382,15 @@ def api_wsrep_open(body: WsRepOpen):
 def api_wsrep_send(sid: str, body: WsRepSend):
     sess = _wsrep(sid)
     try:
-        if body.base64 is not None:
-            sess.send(base64.b64decode(body.base64), binary=True)
+        data = tools.decode_base64(body.base64) if body.base64 is not None else None
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz base64: {exc}")
+    try:
+        if data is not None:
+            sess.send(data, binary=True)
         else:
             sess.send(body.text or "")
-    except (ConnectionError, OSError, binascii.Error, ValueError) as exc:
+    except (ConnectionError, OSError, ValueError) as exc:
         raise HTTPException(409, f"{type(exc).__name__}: {exc}")
     return {"ok": True}
 

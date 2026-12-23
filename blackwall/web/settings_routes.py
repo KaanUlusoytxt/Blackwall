@@ -10,8 +10,8 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, h1scope, matchreplace, netcfg, netguard, plugins, session
-from blackwall.web.common import _require_scope
+from blackwall import agentpolicy, config, db, h1scope, matchreplace, netcfg, netguard, plugins, session, uiprefs
+from blackwall.web.common import TwoLanguageError, _require_scope
 
 router = APIRouter()
 
@@ -48,6 +48,39 @@ def api_scope_set(cfg: ScopeConfig):
     new = {k: v for k in ("scope_enabled", "allowed_hosts", "excluded_hosts", "global_headers")
            if (v := getattr(cfg, k)) is not None}
     return _update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
+
+
+class ScopeHost(BaseModel):
+    host: str                               # one entry: host, *.domain, IP network or glob
+    scope_enabled: Optional[bool] = None    # as in POST /api/scope: left out, the switch stays as it is
+
+
+@router.post("/api/scope/hosts")
+def api_scope_add_host(body: ScopeHost):
+    """Human only: add one entry to ``allowed_hosts``; everything else stays, also what is saved at the same time."""
+    shown = agentpolicy.clean_text(body.host.strip(), 200)
+    try:
+        entry = config.scope_entry(body.host)
+    except ValueError:
+        raise TwoLanguageError(400, f"Geçerli bir host değil: '{shown}' (host, *.alan, IP ağı; şema, port ve yol olmadan)",
+                               f"Not a valid host: '{shown}' (host, *.domain, IP network; without scheme, port or path)")
+    out: dict = {}
+
+    def add(d: dict) -> dict:
+        allowed = list(d["allowed_hosts"])
+        if entry in allowed and "*" not in entry and "/" not in entry:
+            rule = config.excluded_by(entry, dict(d, scope_enabled=True))      # listed by name it may win over a pattern
+        else:
+            rule = next((e for e in d["excluded_hosts"] if config.entry_covers(e, entry)), None)
+        if rule:
+            raise TwoLanguageError(409, f"'{entry}' kapsama eklenmedi: dışlama kuralı '{rule}' engelliyor",
+                                   f"'{entry}' was not added to the scope: the exclusion '{rule}' blocks it")
+        by = next((e for e in allowed if config.entry_covers(e, entry)), None)
+        out.update(host=entry, added=by is None, covered_by=by)
+        new = {} if body.scope_enabled is None else {"scope_enabled": body.scope_enabled}
+        return dict(d, allowed_hosts=allowed if by else [*allowed, entry], **new)
+    saved = _update(add)
+    return {**out, "config": saved}
 
 
 class ScopeImport(BaseModel):
@@ -265,6 +298,29 @@ def api_network_set(body: dict):
     saved = _update(lambda d: dict(d, network=clean))["network"]
     netcfg.apply_env(saved)
     return saved
+
+
+# ---------------------------------------------------------------------------
+# UI preferences (the desktop window keeps no localStorage between starts)
+# ---------------------------------------------------------------------------
+class UiPrefs(BaseModel):
+    prefs: dict = Field(default_factory=dict)      # {"bw-...": any JSON value; null removes the key}
+
+
+@router.get("/api/ui/prefs")
+def api_ui_prefs_get():
+    return {"prefs": uiprefs.load()}
+
+
+@router.post("/api/ui/prefs")
+def api_ui_prefs_set(body: UiPrefs):
+    """Human only. Changes the keys given, keeps the others."""
+    try:
+        return {"prefs": uiprefs.update(body.prefs)}
+    except ValueError as exc:
+        raise HTTPException(400, f"Geçersiz tercih: {exc}")
+    except OSError as exc:
+        raise HTTPException(409, f"Tercihler kaydedilemedi: {exc}")
 
 
 # ---------------------------------------------------------------------------

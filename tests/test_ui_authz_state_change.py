@@ -47,7 +47,7 @@ def _render(rows: list, lang: str) -> list:
               "const dump = (n) => ({ tag: n.tag, cls: n.className, title: n.attrs.title, text: n.textContent,\n"
               "  kids: n.children.map(dump) });\n"
               f"console.log(JSON.stringify({json.dumps(rows)}.map((r) => dump(azRow(r)))));")
-    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    out = subprocess.run(["node", "-"], input=script, capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 

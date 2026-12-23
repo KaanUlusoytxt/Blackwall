@@ -109,7 +109,8 @@ def api_agent_policy_set(body: dict):
 
 @router.get("/api/agent/approvals")
 def api_agent_approvals(status: Optional[str] = None):
-    return {"approvals": agentpolicy.list_approvals(status)}
+    """Human only. A pending approval carries ``request_details``: what exactly will be sent (``approvalview``)."""
+    return {"approvals": agentpolicy.list_approvals(status, details=True)}
 
 
 def _decide(approval_id: str, approve: bool) -> dict:

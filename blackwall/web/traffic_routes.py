@@ -1,7 +1,6 @@
 """Captured traffic: History, coverage, annotations, the Intercept queue, WebSocket messages."""
 from __future__ import annotations
 
-import base64
 import json
 import time
 from typing import Optional
@@ -9,7 +8,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
-from blackwall import agentpolicy, config, coverage, db, intercept, netguard
+from blackwall import agentpolicy, config, coverage, db, intercept, netguard, tools
 from blackwall.web.common import _agent_may_read, _agent_may_read_flow, _csv, _require_scope
 from blackwall.web.oast_routes import _oast_hidden_for_caller, _oast_is_hidden
 
@@ -301,7 +300,7 @@ def api_ws_inject(reqdata: WsInjectRequest):
         raise HTTPException(400, "direction c2s veya s2c olmalı")
     if reqdata.content_base64 is not None:
         try:
-            content = base64.b64decode(reqdata.content_base64)
+            content = tools.decode_base64(reqdata.content_base64)
         except ValueError as exc:           # binascii.Error, or non-ASCII text
             raise HTTPException(400, f"Geçersiz base64: {exc}")
     elif reqdata.content_text is not None:

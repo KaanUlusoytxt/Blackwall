@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import html
 import ipaddress
 import re
 import socket
@@ -25,6 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from blackwall import netguard
+from blackwall.htmlread import unescape
 
 SOURCE_TAG = "probe"
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -208,7 +208,7 @@ def extract_title(body: bytes, content_type: str = "") -> str:
     m = _TITLE_RE.search(text)
     if not m:
         return ""
-    return re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:200]
+    return re.sub(r"\s+", " ", unescape(m.group(1))).strip()[:200]
 
 
 def _short_error(exc: BaseException) -> str:

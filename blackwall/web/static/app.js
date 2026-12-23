@@ -2,21 +2,74 @@
 
 const $ = (sel) => document.querySelector(sel);
 
-// The API token is regenerated at every server start. If the server restarted
-// while this page stayed open, its cookie is stale: reload once to get a new one.
+// ui.js (the shell) loads after this file and sets window.bwUi; everything here also works without it.
+// A message for the user: in the page, or as a dialog when the shell is not there. `go` = a pane the message links to.
+function say(msg, go, opt) { if (window.bwUi) window.bwUi.notice(msg, go, opt); else alert(msg); }
+// Put `nodes` in `parent` in this order. The shell moves only what changed, so scroll, focus and clicks survive a refresh.
+function placeRows(parent, nodes) {
+  if (window.bwUi) { window.bwUi.place(parent, nodes); return; }
+  parent.innerHTML = "";
+  for (const n of nodes) parent.appendChild(n);
+}
+// Give an element the focus, also one that is no Tab stop (a row, a heading).
+function focusOn(n) {
+  if (!n) return false;
+  if (n.tabIndex < 0 && !n.hasAttribute("tabindex")) n.tabIndex = -1;
+  n.focus({ preventScroll: true });
+  return true;
+}
+// Redraw a list without losing the keyboard position in it. The focus goes back to the same item (its data-key), never
+// to the one that took its place; when the item is gone, to what `lost` returns.
+function keepFocus(box, draw, lost) {
+  const act = document.activeElement;
+  if (!act || act === document.body || !box.contains || !box.contains(act)) { draw(); return; }
+  const inside = (r) => [r, ...r.querySelectorAll("button, input, select, textarea, a, summary, tr, li")];
+  const item = act.closest("[data-key]"), key = item && box.contains(item) ? item.dataset.key : null;
+  const at = inside(key == null ? box : item).indexOf(act), id = act.id;
+  draw();
+  if (box.contains(document.activeElement)) return;      // nothing was replaced
+  const again = key == null ? null : [...box.querySelectorAll("[data-key]")].find((n) => n.dataset.key === key);
+  if (key != null) { const n = again && (inside(again)[at] || again); if (n && !n.disabled ? focusOn(n) : focusOn(again)) return; }
+  else if (id && box.querySelector("#" + id) ? focusOn(box.querySelector("#" + id)) : focusOn(inside(box)[at])) return;
+  focusOn(lost ? lost() : null);
+}
+// A status line written by a script: kept as a function, so a language switch can say it again.
+const stateLines = {};
+function stateLine(sel, say) { stateLines[sel] = say; $(sel).textContent = say(); }
+// The line that names what is open; "off": nothing is, and the line says what to do.
+function headLine(sel, text, off) { $(sel).textContent = text; $(sel).classList.toggle("off", !!off); }
+// The selected row: a colour, and the same said to a screen reader.
+function markRow(r, on) {
+  if (on) { r.classList.add("sel"); r.setAttribute("aria-current", "true"); }
+  else { r.classList.remove("sel"); if (r.getAttribute("aria-current")) r.removeAttribute("aria-current"); }
+}
+// A table without results says why. The text it has before the first run is ui.js's (NO_ROWS), this is for a reason of its own.
+function noRows(sel, cols, key) {
+  $(sel).innerHTML = "";
+  $(sel).appendChild(el("tr", { class: "none", "data-why": key }, el("td", { colspan: String(cols), class: "empty", text: t(key) })));
+}
+// Characters of the target that cannot be seen or that turn the reading direction are written out (\u202e) where a value
+// stands on one line of the page: they could make it read as another address. Copied and sent text is never changed.
+const UNSEEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
+function vis(s) { return String(s ?? "").replace(UNSEEN, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")); }
+// The same for a text of several lines: its line ends and tabs stay.
+function visText(s) { return String(s ?? "").replace(/\r\n/g, "\n").replace(UNSEEN, (c) => (c === "\n" || c === "\t" ? c : vis(c))); }
+
+// Every request of the page passes here: a server that cannot be reached, and a session that ended (the API token is new
+// at every start), are said once. The page is not reloaded by itself: what the user typed would be lost.
 (() => {
   const origFetch = window.fetch.bind(window);
-  let reloading = false;
+  let failed = 0, ended = false;
   window.fetch = async (...args) => {
-    const res = await origFetch(...args);
-    if (res.status === 401 && !reloading) {
-      const last = Number(sessionStorage.getItem("bw-reauth") || 0);
-      if (Date.now() - last > 10000) {          // avoid a reload loop
-        reloading = true;
-        sessionStorage.setItem("bw-reauth", String(Date.now()));
-        location.reload();
-      }
+    let res;
+    try { res = await origFetch(...args); }
+    catch (e) {
+      if (!(e && e.name === "AbortError") && ++failed === 2 && window.bwUi) window.bwUi.serverState("down");
+      throw e;
     }
+    if (failed) { failed = 0; if (window.bwUi) window.bwUi.serverState(""); }
+    if (res.status === 401 && !ended && window.bwUi) { ended = true; window.bwUi.serverState("ended"); }
+    else if (ended && res.ok) { ended = false; window.bwUi.serverState("back"); }      // signed in again in another tab
     return res;
   };
 })();
@@ -37,7 +90,10 @@ async function loadFlows() {
 }
 
 function fmtTime(ts) {
-  return new Date(ts * 1000).toLocaleTimeString();
+  return new Date(ts * 1000).toLocaleTimeString(getLang() === "en" ? "en-GB" : "tr-TR");
+}
+function fmtDateTime(ts) {
+  return new Date(ts * 1000).toLocaleString(getLang() === "en" ? "en-GB" : "tr-TR");
 }
 function statusClass(code) {
   if (!code) return "s-err";
@@ -47,36 +103,50 @@ function statusClass(code) {
 // The highlight colours the engine accepts. A project file can hold anything else: such a value gets no class.
 const HIGHLIGHTS = ["red", "orange", "yellow", "green", "blue", "purple"];
 let bwLastFlowId = null;   // newest id already shown: newer rows get the detection sweep
+let flowRows = new Map();  // id -> { sig, tr }: an unchanged row keeps its element between refreshes
+function flowRow(f) {
+  const tr = document.createElement("tr");
+  const blocked = f.source === "blocked";
+  const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
+  const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
+  const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
+  tr.innerHTML = `
+      <td class="num">${escapeHtml(f.id)}</td>
+      <td>${escapeHtml(fmtTime(f.created_at))}</td>
+      <td class="${srcCls}">${escapeHtml(f.source)}</td>
+      <td class="m-${escapeHtml(f.method)}">${escapeHtml(vis(f.method))}</td>
+      <td title="${escapeHtml(vis(f.host))}">${escapeHtml(vis(f.host))}</td>
+      <td title="${escapeHtml(vis(f.note ? f.note + " — " + f.path : f.path))}">${escapeHtml(vis(f.path))}${f.note ? '<span class="note-mark">✎</span>' : ""}</td>
+      <td class="${statusCls}" title="${blocked ? escapeHtml(t("his.blocked")) : ""}">${escapeHtml(status)}</td>
+      <td class="num">${escapeHtml(f.resp_size ?? "—")}</td>
+      <td class="num">${f.duration_ms != null ? Math.round(f.duration_ms) : "—"}</td>`;
+  tr.dataset.key = "flow:" + f.id;
+  tr.setAttribute("aria-label", `${vis(f.method)} ${vis(f.host + f.path)}, ${status}`);
+  tr.onclick = () => selectFlow(f.id);
+  return tr;
+}
 function renderFlows(flows) {
-  body.innerHTML = "";
   const top = flows.reduce((m, f) => Math.max(m, f.id), 0);
   const fresh = bwLastFlowId == null ? 0 : flows.filter((f) => f.id > bwLastFlowId).length;
   if (fresh && window.bwHorizon) window.bwHorizon.pulse(fresh);
+  const rows = new Map();
   for (const f of flows) {
-    const tr = document.createElement("tr");
-    if (bwLastFlowId != null && f.id > bwLastFlowId) tr.classList.add("bw-new");
-    if (f.id === selectedId) tr.classList.add("sel");
-    const blocked = f.source === "blocked";
-    if (blocked) tr.classList.add("blocked");
-    if (HIGHLIGHTS.includes(f.highlight)) tr.classList.add("hl-" + f.highlight);
-    const status = blocked ? "BLOCKED" : (f.error ? "ERR" : (f.status_code ?? "—"));
-    const statusCls = blocked ? "s-blocked" : (f.error ? "s-err" : statusClass(f.status_code));
-    const srcCls = blocked ? "src-blocked" : (f.source === "repeater" ? "src-repeater" : "");
-    tr.innerHTML = `
-      <td>${escapeHtml(f.id)}</td>
-      <td>${escapeHtml(fmtTime(f.created_at))}</td>
-      <td class="${srcCls}">${escapeHtml(f.source)}</td>
-      <td class="m-${escapeHtml(f.method)}">${escapeHtml(f.method)}</td>
-      <td title="${escapeHtml(f.host)}">${escapeHtml(f.host)}</td>
-      <td title="${escapeHtml(f.note ? f.note + " — " + f.path : f.path)}">${escapeHtml(f.path)}${f.note ? '<span class="note-mark">✎</span>' : ""}</td>
-      <td class="${statusCls}" title="${blocked ? "out of scope" : ""}">${escapeHtml(status)}</td>
-      <td>${escapeHtml(f.resp_size ?? "—")}</td>
-      <td>${f.duration_ms != null ? Math.round(f.duration_ms) : "—"}</td>`;
-    tr.onclick = () => selectFlow(f.id);
-    body.appendChild(tr);
+    const sig = getLang() + JSON.stringify(f);
+    let r = flowRows.get(f.id);
+    if (!r || r.sig !== sig) r = { sig, tr: flowRow(f) };
+    const cls = [];
+    if (bwLastFlowId != null && f.id > bwLastFlowId) cls.push("bw-new");
+    if (f.id === selectedId) cls.push("sel");
+    if (f.source === "blocked") cls.push("blocked");
+    if (HIGHLIGHTS.includes(f.highlight)) cls.push("hl-" + f.highlight);
+    if (r.tr.className !== cls.join(" ")) { r.tr.className = cls.join(" "); markRow(r.tr, f.id === selectedId); }
+    rows.set(f.id, r);
   }
+  flowRows = rows;
+  placeRows(body, [...rows.values()].map((r) => r.tr));
   if (top > (bwLastFlowId || 0)) bwLastFlowId = top;
   else if (bwLastFlowId == null) bwLastFlowId = top;
+  if (window.bwUi) window.bwUi.flows(flows);
 }
 
 function escapeHtml(s) {
@@ -93,6 +163,7 @@ function clearDetail(msg) {
   $("#req-view").textContent = msg || "";
   $("#resp-view").textContent = "";
   renderInspector(null);
+  if (window.bwUi) window.bwUi.flowShown(null);
 }
 
 // An answer that arrives after another flow was selected (or History / the project changed) is dropped:
@@ -102,20 +173,19 @@ async function selectFlow(id) {
   const res = await fetch("/api/flows/" + id).catch(() => null);
   if (selectedId !== id) return;
   if (!res || !res.ok) {
-    clearDetail(t("js.flowGone", { id }));
-    for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
+    clearDetail(res ? t("js.flowGone", { id }) : t("js.down"));
+    for (const tr of body.querySelectorAll("tr")) markRow(tr, false);
     return;
   }
   const flow = await res.json();
   if (selectedId !== id) return;
   current = flow;
+  $("#ann-hl").value = flow.highlight || "";      // here, not in renderDetail: a language switch draws the detail again
+  $("#ann-note").value = flow.note || "";
   renderDetail(current);
-  for (const tr of body.querySelectorAll("tr")) tr.classList.remove("sel");
-  // mark the selected row
-  for (const tr of body.querySelectorAll("tr")) {
-    if (tr.firstElementChild && tr.firstElementChild.textContent == String(id)) tr.classList.add("sel");
-  }
+  for (const [k, r] of flowRows) markRow(r.tr, k === id);
   renderInspector(current);
+  if (window.bwUi) window.bwUi.flowPicked();
 }
 
 function headersToText(headers) {
@@ -129,8 +199,7 @@ function bodyToText(b) {
 }
 
 function renderDetail(f) {
-  $("#ann-hl").value = f.highlight || "";
-  $("#ann-note").value = f.note || "";
+  if (window.bwUi) window.bwUi.flowShown(f);
   const reqLine = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   $("#req-view").textContent =
     reqLine + "\n" + headersToText(f.req_headers) + "\n\n" + bodyToText(f.req_body);
@@ -233,6 +302,7 @@ function repFieldsToDom(t) {
   $("#rep-jar").checked = typeof t.useJar === "boolean" ? t.useJar : jarGlobal.repeater;
   $("#rep-resp").textContent = t.resp || "";
   $("#rep-sent").textContent = t.sent || "";
+  if (window.bwUi) window.bwUi.repShown(t);
 }
 
 // Split an absolute URL into origin ("https://host:port") and the request-target
@@ -308,6 +378,11 @@ function repRename(id) {
 
 function renderRepTabs() {
   const bar = $("#rep-tabs");
+  keepFocus(bar, () => repDrawTabs(bar), () => bar.querySelector(".active .rt"));
+  if (window.bwUi) window.bwUi.repTabs();
+  repPersist();
+}
+function repDrawTabs(bar) {
   bar.innerHTML = "";
   for (const tab of rep.tabs) {
     // Auto-named (not user-renamed) tabs should update when the language changes.
@@ -315,21 +390,26 @@ function renderRepTabs() {
     const el = document.createElement("div");
     el.className = "rep-tab" + (tab.id === rep.activeId ? " active" : "");
     el.title = t("js.tabDblRename");
-    const label = document.createElement("span");
-    label.textContent = tab.name;
+    const label = document.createElement("button");
+    label.className = "rt"; label.textContent = tab.name;
+    label.setAttribute("aria-pressed", String(tab.id === rep.activeId));
+    label.dataset.key = "tab:" + tab.id;
+    label.title = tab.name + " · " + t("js.tabTip");
     label.onclick = () => repSwitch(tab.id);
+    label.onkeydown = (e) => { if (e.key === "F2") { e.preventDefault(); repRename(tab.id); } };
     el.ondblclick = () => repRename(tab.id);
-    const x = document.createElement("span");
-    x.className = "x"; x.textContent = "×"; x.title = t("js.close");
+    const x = document.createElement("button");
+    x.className = "x"; x.textContent = "×"; x.title = t("js.close"); x.setAttribute("aria-label", t("js.close") + " " + tab.name);
+    x.dataset.key = "x:" + tab.id;
     x.onclick = (e) => { e.stopPropagation(); repCloseTab(tab.id); };
     el.appendChild(label); el.appendChild(x);
     bar.appendChild(el);
   }
   const add = document.createElement("button");
-  add.className = "rep-tab-add"; add.textContent = "+"; add.title = t("js.newTab");
+  add.className = "rep-tab-add"; add.textContent = "+"; add.title = t("js.newTab"); add.setAttribute("aria-label", t("js.newTab"));
+  add.dataset.key = "add";
   add.onclick = () => repNewTab(null);
   bar.appendChild(add);
-  repPersist();
 }
 
 // Binary request bodies in the text editor: readable runs stay text, binary runs
@@ -396,13 +476,13 @@ function repInitFromFlow(f) {
 async function sendRepeater() {
   const btn = $("#rep-send");
   btn.disabled = true;
-  btn.textContent = "…";
+  btn.textContent = t("js.sending");
   // The answer belongs to the tab that sent it, even if another tab is open when it arrives.
   repSaveActive();
   // Compared as an object too: tab ids start again in every project.
   const tabId = rep.activeId;
   const from = repActive();
-  let resp = null, sent = null;
+  let resp = null, sent = null, meta = null;
   try {
     const payload = {
       target: $("#rep-target").value.trim() || null,
@@ -424,6 +504,7 @@ async function sendRepeater() {
       return;
     }
     sent = f.sent_raw || "";
+    if (!f.error) meta = { status: f.status_code, reason: f.reason || "", ms: f.duration_ms, size: f.resp_body ? f.resp_body.size : null };
     if (f.error) {
       resp = t("js.errPrefix") + f.error;
     } else {
@@ -440,9 +521,11 @@ async function sendRepeater() {
     if (tab && tab === from && resp != null) {
       tab.resp = resp;
       if (sent != null) tab.sent = sent;
+      tab.meta = meta;
       if (rep.activeId === tabId) {
         $("#rep-resp").textContent = resp;
         if (sent != null) $("#rep-sent").textContent = sent;
+        if (window.bwUi) window.bwUi.repShown(tab);
       }
       repPersist();
     }
@@ -452,23 +535,41 @@ async function sendRepeater() {
 }
 
 $("#req-to-repeater").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   repNewTab(repInitFromFlow(current));
   const t2 = document.querySelector('.tab[data-pane="repeater"]');
   if (t2) t2.click();
 };
 
 // ---- Tabs & events -----------------------------------------------------
+// "req", "resp" and "inspector" are views inside the History screen; every other name is a screen of its own.
+const SUB_PANES = { req: "history", resp: "history", inspector: "history" };
+function showPane(name) {
+  const main = SUB_PANES[name] || name;
+  const mark = (n, on) => { if (on) n.classList.add("active"); else n.classList.remove("active"); };
+  for (const tab of document.querySelectorAll(".tab")) {
+    const p = tab.dataset.pane, sub = !!SUB_PANES[p];
+    if (sub && main === name) continue;                       // the menu leaves History's own view as it was
+    const on = p === name || p === main;
+    mark(tab, on);
+    if (sub) tab.setAttribute("aria-pressed", String(on));
+    else tab.setAttribute("aria-current", on ? "page" : "false");
+  }
+  for (const pane of document.querySelectorAll(".pane")) {
+    const p = pane.id.slice(5);
+    if (!SUB_PANES[p]) mark(pane, p === main);
+    else if (main !== name) mark(pane, p === name || (name === "req" && p === "resp"));   // request and response side by side
+  }
+  if (window.bwUi) window.bwUi.paneShown(main, name);
+}
 for (const tab of document.querySelectorAll(".tab")) {
   tab.onclick = () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
-    tab.classList.add("active");
-    $("#pane-" + tab.dataset.pane).classList.add("active");
+    showPane(tab.dataset.pane);
     if (tab.dataset.pane === "websocket") { wsLoadFlows(); startWsPolling(); }
     else stopWsPolling();
     if (tab.dataset.pane === "scope") loadScope();
     if (tab.dataset.pane === "agent") agLoad();
+    if (tab.dataset.pane === "report") rpHosts();
   };
 }
 
@@ -492,16 +593,17 @@ $("#open-browser").onclick = async () => {
     const res = await fetch("/api/browser/open", { method: "POST" });
     const data = await res.json();
     if (!res.ok) {
-      alert(data.detail || t("js.browserFailed"));
+      say(data.detail || t("js.browserFailed"));
       return;
     }
+    if (window.bwUi) window.bwUi.browserOpened();
     const name = (data.browser || "").split("/").pop();
     const cert = data.cert_method === "spki"
       ? t("js.browserCertNss")
       : t("js.browserCertIgnore");
-    alert(t("js.browserOpened", { name, cert }));
+    say(t("js.browserOpened", { name, cert }));
   } catch (e) {
-    alert(t("js.browserFailedPrefix") + e);
+    say(t("js.browserFailedPrefix") + e);
   } finally {
     btn.disabled = false;
     btn.textContent = label;
@@ -558,7 +660,7 @@ function renderInspector(f) {
   const empty = $("#insp-empty"), content = $("#insp-content");
   if (!f) { empty.hidden = false; content.hidden = true; return; }
   empty.hidden = true; content.hidden = false;
-  $("#insp-line").textContent = `${f.method} ${f.url}`;
+  $("#insp-line").textContent = vis(`${f.method} ${f.url}`);
   kvRows("#insp-query", parseQuery(f.url));
   kvRows("#insp-cookies", parseCookies(f.req_headers));
   kvRows("#insp-headers", f.req_headers);
@@ -796,7 +898,7 @@ function scopeHeaderRow(h) {
   const row = document.createElement("div");
   row.className = "rep-row scope-hrow";
   const en = document.createElement("input");
-  en.type = "checkbox"; en.className = "scope-h-en"; en.checked = h.enabled !== false;
+  en.type = "checkbox"; en.className = "scope-h-en"; en.setAttribute("aria-label", t("ss.on")); en.checked = h.enabled !== false;
   const name = document.createElement("input");
   name.type = "text"; name.className = "scope-h-name"; name.placeholder = "Header-Name";
   name.value = h.name || ""; name.style.flex = "1";
@@ -828,6 +930,7 @@ function applyScope(cfg) {
   $("#rl-perhost").value = Object.entries(rl.per_host || {}).map(([h, r]) => `${h} ${r}`).join("\n");
   renderScopeHeaders(cfg.global_headers || []);
   $("#scope-active").textContent = JSON.stringify(cfg, null, 2);
+  if (window.bwUi) window.bwUi.scope(cfg);
 }
 
 async function loadScope() {
@@ -1234,7 +1337,7 @@ function updateEstimate() {
 }
 
 $("#intr-load").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   $("#intr-req").value = rawFromFlow(current);
   // Take the target (scheme+host+port) from the flow automatically — no manual Host/https needed.
   $("#intr-target").value = flowTargetUrl(current);
@@ -1245,7 +1348,7 @@ $("#intr-load").onclick = () => {
 $("#intr-mark").onclick = () => {
   const ta = $("#intr-req");
   const s = ta.selectionStart, e = ta.selectionEnd;
-  if (s === e) { alert(t("js.intrSelectText")); return; }
+  if (s === e) { say(t("js.intrSelectText")); return; }
   const v = ta.value;
   ta.value = v.slice(0, s) + "§" + v.slice(s, e) + "§" + v.slice(e);
   rebuildPayloadEditors();
@@ -1256,9 +1359,9 @@ $("#intr-attack").onchange = rebuildPayloadEditors;
 
 async function intruderStart() {
   const pos = countPositions($("#intr-req").value);
-  if (pos === 0) { alert(t("js.intrNeedPosition")); return; }
+  if (pos === 0) { say(t("js.intrNeedPosition")); return; }
   const tgt = parseTarget($("#intr-target").value);
-  if (!tgt.host) { alert(t("js.intrTargetEmpty")); return; }
+  if (!tgt.host) { say(t("js.intrTargetEmpty")); return; }
   const payload = {
     request_text: $("#intr-req").value,
     scheme: tgt.scheme,
@@ -1284,7 +1387,7 @@ async function intruderStart() {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
-  if (!res.ok) { alert(t("js.startFailedPrefix") + (data.detail || JSON.stringify(data))); return; }
+  if (!res.ok) { say(t("js.startFailedPrefix") + (data.detail || JSON.stringify(data))); return; }
   intr.jobId = data.job_id;
   intr.results = [];
   intr.selIdx = null;
@@ -1300,7 +1403,7 @@ async function pollIntruder() {
   const data = res && res.ok ? await res.json().catch(() => null) : null;
   if (!data) {      // the job cannot be read any more: free the buttons instead of leaving them locked
     const d = res ? await res.json().catch(() => ({})) : {};
-    $("#intr-progress").textContent = "⚠ " + (d.detail || t("js.jobGone"));
+    stateLine("#intr-progress", () => "⚠ " + (d.detail || t("js.jobGone")));
     $("#intr-start").disabled = false;
     $("#intr-cancel").disabled = true;
     return;
@@ -1308,9 +1411,7 @@ async function pollIntruder() {
   intr.results = data.results;
   ensureGrepUI(data.grep_terms || []);
   ensureExtractUI(data.extract || []);
-  $("#intr-progress").textContent =
-    `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total}` +
-    (data.stopped ? " · " + data.stopped : "");
+  intrProgress(data);
   renderIntrTable();
   if (data.state === "running") {
     intr.poll = setTimeout(pollIntruder, 500);
@@ -1318,6 +1419,10 @@ async function pollIntruder() {
     $("#intr-start").disabled = false;
     $("#intr-cancel").disabled = true;
   }
+}
+
+function intrProgress(d) {
+  stateLine("#intr-progress", () => `${t("istate." + d.state, null, d.state)} · ${d.done}/${d.total}` + (d.stopped ? " · " + d.stopped : ""));
 }
 
 $("#intr-start").onclick = intruderStart;
@@ -1445,10 +1550,15 @@ function renderIntrTable() {
     if (x > y) return 1 * dir;
     return 0;
   });
+  if (!rows.length) { if (intr.results.length) noRows("#intr-tbody", 6, "intr.noMatch"); else tbody.innerHTML = ""; return; }
+  keepFocus(tbody, () => intrDrawRows(tbody, rows));
+}
+function intrDrawRows(tbody, rows) {
   tbody.innerHTML = "";
   for (const r of rows) {
     const tr = document.createElement("tr");
-    if (r.index === intr.selIdx) tr.classList.add("sel");
+    tr.dataset.key = "r:" + r.index;
+    if (r.index === intr.selIdx) markRow(tr, true);
     const pl = (r.payloads || []).join(" | ");
     let grepCells = "";
     for (let i = 0; i < intr.grepTerms.length; i++) {
@@ -1459,8 +1569,8 @@ function renderIntrTable() {
       <td>${escapeHtml(r.index)}</td>
       <td title="${escapeHtml(pl)}">${escapeHtml(pl)}</td>
       <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
-      <td>${escapeHtml(r.length ?? "—")}</td>
-      <td>${r.duration_ms != null ? Math.round(r.duration_ms) : "—"}</td>
+      <td class="num">${escapeHtml(r.length ?? "—")}</td>
+      <td class="num">${r.duration_ms != null ? Math.round(r.duration_ms) : "—"}</td>
       <td title="${escapeHtml(r.error || "")}">${escapeHtml(r.error || "")}</td>${grepCells}${
         intr.extract.map((_, i) => {
           const v = r.extract ? r.extract[i] : null;
@@ -1480,9 +1590,13 @@ async function showIntrDetail(index) {
   const data = await res.json();
   if (intr.selIdx !== index || intr.jobId !== job) return;      // another row or attack was chosen meanwhile
   $("#intr-detail-idx").textContent = `#${index}`;
-  const row = (intr.results || []).find((r) => r.index === index);
-  const notes = row && row.session ? row.session.map((n) => "# session: " + n).join("\n") + "\n\n" : "";
   intr.detail = data;
+  intrDetail();
+}
+function intrDetail() {
+  const data = intr.detail, row = (intr.results || []).find((r) => r.index === intr.selIdx);
+  if (!data || intr.selIdx == null) return;
+  const notes = row && row.session ? row.session.map((n) => "# session: " + n).join("\n") + "\n\n" : "";
   $("#intr-detail").textContent = notes +
     "=== " + t("js.reqSection") + " ===\n" + data.request + "\n\n=== " + t("js.respSection") + " ===\n" + data.response;
 }
@@ -1530,11 +1644,16 @@ function renderOastUrls(urls) {
 
 function renderOastTable(interactions) {
   const tbody = $("#oast-tbody");
+  if (!interactions.length) { tbody.innerHTML = ""; return; }
+  keepFocus(tbody, () => oastDrawRows(tbody, interactions));
+}
+function oastDrawRows(tbody, interactions) {
   tbody.innerHTML = "";
   // newest on top
   for (const it of [...interactions].reverse()) {
     const tr = document.createElement("tr");
-    if (it.index === oast.selIdx) tr.classList.add("sel");
+    tr.dataset.key = "hit:" + it.index;
+    if (it.index === oast.selIdx) markRow(tr, true);
     if (it.matched) tr.classList.add("oast-matched");
     const t2 = it.timestamp ? it.timestamp.replace("T", " ").slice(0, 19) : "";
     tr.innerHTML = `
@@ -1624,7 +1743,7 @@ async function showOastDetail(index) {
   if (d.raw_response) out += `\n\n=== ` + t("js.rawResponseSection") + ` ===\n${d.raw_response}`;
   $("#oast-detail").textContent = out;
   for (const tr of $("#oast-tbody").querySelectorAll("tr")) {
-    tr.classList.toggle("sel", tr.firstElementChild && tr.firstElementChild.textContent === String(index));
+    markRow(tr, !!tr.firstElementChild && tr.firstElementChild.textContent === String(index));
   }
 }
 
@@ -1640,6 +1759,7 @@ function insertAtCursor(ta, text) {
   ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
   const pos = start + text.length;
   ta.selectionStart = ta.selectionEnd = pos;
+  ta.dispatchEvent(new Event("input", { bubbles: true }));      // what listens to typing (the coloured layer, saving) sees it
 }
 
 $("#rep-oob").onclick = async () => {
@@ -1685,13 +1805,13 @@ function bytesToLatin1(arr) {
   for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
   return s;
 }
-function bytesToHex(arr) {
+function bytesToHex(arr, per = 16) {
   let out = "";
-  for (let off = 0; off < arr.length; off += 16) {
-    const slice = arr.subarray(off, off + 16);
+  for (let off = 0; off < arr.length; off += per) {
+    const slice = arr.subarray(off, off + per);
     const hex = [...slice].map((b) => b.toString(16).padStart(2, "0")).join(" ");
     const asc = [...slice].map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : ".")).join("");
-    out += off.toString(16).padStart(8, "0") + "  " + hex.padEnd(16 * 3 - 1) + "  " + asc + "\n";
+    out += off.toString(16).padStart(8, "0") + "  " + hex.padEnd(per * 3 - 1) + "  " + asc + "\n";
   }
   return out;
 }
@@ -1703,7 +1823,7 @@ function renderBytes(b64) {
 async function rawSend() {
   const h2 = $("#raw-httpver").value === "2";      // the HTTP/2 boxes are hidden, not cleared, in HTTP/1.1 mode
   const btn = $("#raw-send");
-  btn.disabled = true; $("#raw-state").textContent = t("js.sending");
+  btn.disabled = true; stateLine("#raw-state", () => t("js.sending"));
   const payload = {
     host: $("#raw-host").value.trim(),
     port: parseInt($("#raw-port").value, 10) || 80,
@@ -1745,11 +1865,11 @@ async function rawSend() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) { $("#raw-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+    if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
     if (data.job_id) { await rawFollowJob(data.job_id); return; }
     renderRawResult(data);
-    $("#raw-state").textContent = data.error ? "⚠ " + data.error
-      : t("js.rawConnOk", { tls: data.tls_version ? " · " + data.tls_version : "", n: data.requests.length });
+    stateLine("#raw-state", () => data.error ? "⚠ " + data.error
+      : t("js.rawConnOk", { tls: data.tls_version ? " · " + data.tls_version : "", n: data.requests.length }));
   } finally {
     btn.disabled = false;
   }
@@ -1765,10 +1885,10 @@ async function rawFollowJob(jobId) {
     for (;;) {
       const res = await fetch("/api/raw/jobs/" + encodeURIComponent(jobId));
       j = await res.json();
-      if (!res.ok) { $("#raw-state").textContent = "⚠ " + (j.detail || t("js.errorWord")); return; }
-      $("#raw-state").textContent = t("js.rawRunning", {
+      if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (j.detail || t("js.errorWord"))); return; }
+      stateLine("#raw-state", () => t("js.rawRunning", {
         round: j.round, repeat: j.repeat, matches: j.matches, sec: Math.round(j.elapsed),
-        wait: j.waiting ? t("js.rawWaiting") : "" });
+        wait: j.waiting ? t("js.rawWaiting") : "" }));
       renderRawJob(j);
       if (j.state !== "running") break;
       await new Promise((r) => setTimeout(r, 700));
@@ -1779,11 +1899,8 @@ async function rawFollowJob(jobId) {
   const key = j.error ? "js.rawDoneError" : j.solved ? "js.rawDoneSolved"
     : j.stopped === "matched" ? "js.rawDoneMatched" : j.stopped === "cancelled" ? "js.rawDoneCancelled"
     : j.stopped === "max_seconds" ? "js.rawDoneMax" : "js.rawDoneExhausted";
-  let msg = t(key, { round: j.round, matches: j.matches });
-  if (j.error) msg += ": " + j.error;
-  if (j.check_url && j.check_matched === false) msg += " · " + t("js.rawCheckNo");
-  if (j.check_error) msg += " · " + t("js.rawCheckErr") + ": " + j.check_error;
-  $("#raw-state").textContent = (j.error ? "⚠ " : "") + msg;
+  stateLine("#raw-state", () => (j.error ? "⚠ " : "") + t(key, { round: j.round, matches: j.matches }) + (j.error ? ": " + j.error : "")
+    + (j.check_url && j.check_matched === false ? " · " + t("js.rawCheckNo") : "") + (j.check_error ? " · " + t("js.rawCheckErr") + ": " + j.check_error : ""));
   // final: full round table
   try {
     const full = await (await fetch("/api/raw/jobs/" + encodeURIComponent(jobId) + "?full=true")).json();
@@ -1873,19 +1990,19 @@ $("#raw-httpver").onchange = () => {
   $("#raw-malformed-wrap").style.display = h2 ? "" : "none";
   $("#raw-smuggle-wrap").style.display = h2 ? "" : "none";
   $("#raw-rounds-wrap").style.display = (h2 && $("#raw-smuggle").checked) ? "" : "none";
-  $("#raw-state").textContent = h2 ? t("js.rawH2State") : "";
+  stateLine("#raw-state", () => h2 ? t("js.rawH2State") : "");
   $("#raw-h1-opts").style.display = h2 ? "none" : "";   // pause / sequential: HTTP/1.1 only
-  $("#raw-repeat-opts").style.display = h2 ? "none" : "";   // repeat: HTTP/1.1 only
+  $("#raw-repeat-card").hidden = h2;   // repeat: HTTP/1.1 only
 };
 $("#raw-malformed").onchange = () => {
-  $("#raw-state").textContent = $("#raw-malformed").checked
+  stateLine("#raw-state", () => $("#raw-malformed").checked
     ? t("js.rawMalformedOn")
-    : t("js.rawMalformedOff");
+    : t("js.rawMalformedOff"));
 };
 $("#raw-smuggle").onchange = () => {
   const on = $("#raw-smuggle").checked;
   $("#raw-rounds-wrap").style.display = on ? "" : "none";
-  $("#raw-state").textContent = on ? t("js.rawSmuggleOn") : "";
+  stateLine("#raw-state", () => on ? t("js.rawSmuggleOn") : "");
 };
 $("#raw-hex").onchange = () => { if (rawRedraw) rawRedraw(); };
 rawHint();
@@ -1910,7 +2027,7 @@ builtinListsFill($("#race-builtin"), (items) => {
 
 // Append the selected request to the group (requests are separated by "---").
 $("#race-add").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   const cur = $("#race-req").value;            // as typed: line breaks at its end belong to the body
   $("#race-req").value = cur.trim() ? cur + "\n---\n" + raceRawFromFlow(current) : raceRawFromFlow(current);
   if (!$("#race-host").value.trim()) {
@@ -1921,7 +2038,7 @@ $("#race-add").onclick = () => {
 };
 
 $("#race-load").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   $("#race-req").value = raceRawFromFlow(current);
   $("#race-host").value = current.host;
   $("#race-port").value = current.port;
@@ -1931,7 +2048,7 @@ $("#race-load").onclick = () => {
 
 async function raceRun() {
   const btn = $("#race-run");
-  btn.disabled = true; $("#race-state").textContent = t("js.raceRunning");
+  btn.disabled = true; stateLine("#race-state", () => t("js.raceRunning"));
   const payload = {
     host: $("#race-host").value.trim(),
     port: parseInt($("#race-port").value, 10) || (($("#race-tls").checked) ? 443 : 80),
@@ -1952,21 +2069,20 @@ async function raceRun() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) { $("#race-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+    if (!res.ok) { stateLine("#race-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
     lastRaceData = data;
+    raceSel.idx = null;      // the open row belongs to the run before
+    $("#race-detail").textContent = $("#race-detail-idx").textContent = "";
     renderRaceTable(data);
-    const distinct = data.results.filter((r) => r.distinct).length;
-    $("#race-state").textContent =
-      (data.error ? "⚠ " + data.error + " · " : "") +
-      t("js.raceSummary", {
-        count: data.count,
-        majority: data.majority || "—",
-        sync: data.sync_spread_ms.toFixed(2),
-        distinct,
-      });
+    raceSummary();
   } finally {
     btn.disabled = false;
   }
+}
+function raceSummary() {
+  const data = lastRaceData;
+  stateLine("#race-state", () => (data.error ? "⚠ " + data.error + " · " : "") + t("js.raceSummary", {
+    count: data.count, majority: data.majority || "—", sync: data.sync_spread_ms.toFixed(2), distinct: data.results.filter((r) => r.distinct).length }));
 }
 
 function renderRaceTable(data) {
@@ -1975,19 +2091,30 @@ function renderRaceTable(data) {
   for (const r of data.results) {
     const tr = document.createElement("tr");
     if (r.distinct) tr.classList.add("distinct");
-    if (r.index === raceSel.idx) tr.classList.add("sel");
+    if (r.index === raceSel.idx) markRow(tr, true);
     tr.innerHTML = `
       <td>${escapeHtml(r.index)}</td>
       <td title="${escapeHtml(r.label || "")}">${escapeHtml((r.label || "").slice(0, 48))}</td>
       <td class="${r.error ? "s-err" : statusClass(r.status)}">${r.error ? "ERR" : escapeHtml(r.status ?? "—")}</td>
-      <td>${escapeHtml(r.response_size)}</td>
-      <td>${r.sent_offset_ms != null ? r.sent_offset_ms.toFixed(1) : "—"}</td>
-      <td>${r.arrival_ms != null ? r.arrival_ms.toFixed(1) : "—"}</td>
+      <td class="num">${escapeHtml(r.response_size)}</td>
+      <td class="num">${r.sent_offset_ms != null ? r.sent_offset_ms.toFixed(1) : "—"}</td>
+      <td class="num">${r.arrival_ms != null ? r.arrival_ms.toFixed(1) : "—"}</td>
       <td>${r.distinct ? "★ " : ""}${escapeHtml(r.signature)}</td>
       <td title="${escapeHtml(r.error || r.note || "")}">${escapeHtml(r.error || r.note || "")}</td>`;
     tr.onclick = () => showRaceDetail(r.index);
     tbody.appendChild(tr);
   }
+}
+
+// What this row sent. A group or a payload list comes back as one text, its requests separated by a line; a text that does
+// not split into exactly one part per request is shown whole and named so.
+function raceSentOf(data, index, hex) {
+  const n = data.group_size || 1, all = data.sent_request || "";
+  if (n < 2) return [t(hex ? "js.raceSentHex" : "js.raceSent"), hex ? data.sent_request_hex || "" : all];
+  const parts = all.split("\r\n\r\n--- next request ---\r\n\r\n");
+  if (parts.length !== n || !(index < n)) return [t("js.raceSentAll"), hex ? data.sent_request_hex || "" : all];
+  const own = parts[index];
+  return [t("js.raceSentOwn"), hex ? bytesToHex(Uint8Array.from(own, (c) => (c.charCodeAt(0) > 255 ? 63 : c.charCodeAt(0)))) : own];
 }
 
 function showRaceDetail(index) {
@@ -1999,15 +2126,11 @@ function showRaceDetail(index) {
   const resp = r.response_base64
     ? bytesToLatin1(b64ToBytes(r.response_base64))
     : (r.error ? t("js.errPrefix") + r.error : t("js.noResponse"));
-  const hex = $("#race-hex").checked;
-  const sent = lastRaceData
-    ? (hex ? (lastRaceData.sent_request_hex || "") : (lastRaceData.sent_request || ""))
-    : t("js.noneParen");
-  const label = hex ? t("js.raceSentHex") : t("js.raceSent");
+  const [label, sent] = raceSentOf(lastRaceData, index, $("#race-hex").checked);
   $("#race-detail").textContent =
     "=== " + label + " ===\n" + sent + "\n\n=== " + t("js.respSection") + " ===\n" + resp;
   for (const tr of $("#race-tbody").querySelectorAll("tr")) {
-    tr.classList.toggle("sel", tr.firstElementChild && tr.firstElementChild.textContent === String(index));
+    markRow(tr, !!tr.firstElementChild && tr.firstElementChild.textContent === String(index));
   }
 }
 
@@ -2017,7 +2140,7 @@ $("#race-sync").onchange = () => {
   const sp = $("#race-sync").value === "single-packet";
   if (sp) { $("#race-tls").checked = true; }   // h2 ALPN → TLS zorunlu
   $("#race-tls").disabled = sp;
-  $("#race-state").textContent = sp ? t("js.raceSpState") : "";
+  stateLine("#race-state", () => sp ? t("js.raceSpState") : "");
 };
 
 // ---- WebSocket ---------------------------------------------------------
@@ -2028,19 +2151,26 @@ async function wsLoadFlows() {
   if (!res.ok) return;
   const data = await res.json();
   const ul = $("#ws-conn-list");
+  const sig = getLang() + ws.flowId + ws.state + JSON.stringify(data.flows);
+  if (sig === ws.sig) return;      // polled every 1.5 s: an unchanged list is left alone
+  ws.sig = sig;
+  keepFocus(ul, () => wsDrawFlows(ul, data));
+}
+function wsDrawFlows(ul, data) {
   ul.innerHTML = "";
   if (!data.flows.length) {
     ul.innerHTML = `<li class="hint" style="cursor:default;border:none">${escapeHtml(t("js.wsNone"))}</li>`;
   }
   for (const f of data.flows) {
     const li = document.createElement("li");
+    li.dataset.key = "ws:" + f.flow_id;
     if (f.flow_id === ws.flowId) {
-      li.classList.add("sel");
+      markRow(li, true);
       if (f.state !== ws.state) { ws.state = f.state; wsShowState(); }      // closed since it was selected
     }
-    const when = new Date(f.created_at * 1000).toLocaleTimeString();
+    const when = fmtTime(f.created_at);
     li.innerHTML = `
-      <div class="host">${escapeHtml(f.host)}:${escapeHtml(f.port)}${escapeHtml(f.path)}</div>
+      <div class="host">${escapeHtml(vis(f.host))}:${escapeHtml(f.port)}${escapeHtml(vis(f.path))}</div>
       <div class="meta">
         <span class="ws-state-${escapeHtml(f.state)}">●</span> ${escapeHtml(f.state)} ·
         ${escapeHtml(t("js.wsMsgCount", { n: f.msg_count }))} · ${when}
@@ -2052,6 +2182,7 @@ async function wsLoadFlows() {
 
 function wsShowState() {
   $("#ws-send").disabled = ws.state !== "open";
+  $("#ws-msg-head").classList.remove("off");
   $("#ws-msg-head").textContent =
     `${ws.flowId.slice(0, 8)}… · ${ws.state}` + (ws.state === "open" ? t("js.wsInjectActive") : t("js.wsConnClosed"));
 }
@@ -2076,15 +2207,15 @@ async function wsLoadMessages(reset) {
   if (!res || !res.ok || flowId !== ws.flowId || gen !== ws.gen) return;
   const data = await res.json().catch(() => null);
   if (!data || flowId !== ws.flowId || gen !== ws.gen) return;
-  const box = $("#ws-messages");
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const box = $("#ws-messages"), sc = box.parentElement || box;      // the frame around the list scrolls
+  const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 40;
   for (const m of data.messages || []) {
     if (m.id <= ws.lastId) continue;
     ws.lastId = m.id;
     const div = document.createElement("div");
     div.className = "ws-msg " + m.direction + (m.injected ? " injected" : "");
     const arrow = m.direction === "c2s" ? "▲" : "▼";
-    const when = new Date(m.created_at * 1000).toLocaleTimeString();
+    const when = fmtTime(m.created_at);
     const bodyTxt = m.type === "text" && m.content.text != null
       ? m.content.text
       : t("js.wsBinary", { type: m.type, size: m.content.size, b64: m.content.base64 || "" });
@@ -2092,7 +2223,12 @@ async function wsLoadMessages(reset) {
       `<span class="t">${when}</span>` + (m.injected ? `<span class="inj">${escapeHtml(t("js.wsInjected"))}</span>` : "");
     box.appendChild(div);
   }
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  if (atBottom) sc.scrollTop = sc.scrollHeight;
+}
+
+function isBase64(s) {
+  s = s.replace(/\s+/g, "");
+  return s.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(s);
 }
 
 $("#ws-refresh").onclick = wsLoadFlows;
@@ -2102,7 +2238,9 @@ $("#ws-send").onclick = async () => {
   const type = $("#ws-type").value;
   const payload = { flow_id: ws.flowId, direction: $("#ws-dir").value, type };
   const bodyVal = $("#ws-inject-body").value;
-  if (type === "binary") payload.content_base64 = bodyVal.trim();
+  // the engine drops what is not base64 and would send the rest: such a text is refused here
+  if (type === "binary" && !isBase64(bodyVal)) { $("#ws-inject-state").textContent = "⚠ " + t("js.badBase64"); return; }
+  if (type === "binary") payload.content_base64 = bodyVal.replace(/\s+/g, "");
   else payload.content_text = bodyVal;
   $("#ws-inject-state").textContent = t("js.sending");
   const res = await fetch("/api/ws/inject", {
@@ -2139,16 +2277,13 @@ function stopWsPolling() { if (ws.poll) { clearInterval(ws.poll); ws.poll = null
 
 // ---- Kopyalama ---------------------------------------------------------
 async function copyText(text) {
-  // Desktop app (PyWebView): use the native clipboard API. navigator.clipboard
-  // triggers a QtWebEngine permission request that crashes the app, so avoid it here.
-  if (window.pywebview && window.pywebview.api && window.pywebview.api.copy) {
-    try { await window.pywebview.api.copy(text); return; } catch {}
-  }
-  // Browser: the async Clipboard API (needs a secure context).
-  if (navigator.clipboard && window.isSecureContext) {
+  // Not in the desktop window: there navigator.clipboard asks QtWebEngine for a permission and pywebview's handler
+  // of that request ends the whole app. execCommand asks nothing.
+  const desktop = window.pywebview || /QtWebEngine/.test(navigator.userAgent);
+  if (!desktop && navigator.clipboard && window.isSecureContext) {      // needs a secure context
     try { await navigator.clipboard.writeText(text); return; } catch {}
   }
-  // Last resort: execCommand on a temporary textarea.
+  // execCommand on a temporary textarea.
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.style.position = "fixed";
@@ -2164,19 +2299,26 @@ window.onLangChange = () => {
   rawHint();
   renderRepTabs();
   if (current) { renderDetail(current); renderInspector(current); }
+  rebuildPayloadEditors();      // keeps what was typed in them
   if (intr.results && intr.results.length) renderIntrTable();
+  intrDetail();
   if (oast.last) applyOastStatus(oast.last);
   if (rawRedraw) rawRedraw();
+  for (const [sel, say] of Object.entries(stateLines)) $(sel).textContent = say();
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
+  loadFlows();
   icRenderToggles();
   icRenderHead(); icRenderList();      // not icSelect: it would reset an edit not yet forwarded
-  if (typeof issLoad === "function") issLoad();
+  if (typeof issLoad === "function") issLoad().then(issAgain);
+  tgLang();
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) wsShowState();
   ssRedraw();
+  scPoll();
+  if (window.bwUi) window.bwUi.lang();
 };
 
-// Otomatik yenileme
+// Auto refresh
 setInterval(() => { if ($("#autorefresh").checked) loadFlows(); }, 2000);
 loadFlows();
 
@@ -2218,6 +2360,8 @@ function icRenderToggles() {
   rs.textContent = t(s.responses ? "ic.respOn" : "ic.respOff");
   rq.classList.toggle("on", !!s.requests);
   rs.classList.toggle("on", !!s.responses);
+  rq.setAttribute("aria-pressed", String(!!s.requests));
+  rs.setAttribute("aria-pressed", String(!!s.responses));
 }
 
 function icRenderRules() {
@@ -2235,15 +2379,23 @@ function icItemLabel(it) {
 
 function icRenderList() {
   const ul = $("#ic-list");
+  const sig = getLang() + ic.selId + JSON.stringify(ic.pending.map((it) => [it.id, it.phase, icItemLabel(it)]));
+  if (sig === ic.sig) return;      // polled every 600 ms: an unchanged queue is left alone
+  ic.sig = sig;
+  keepFocus(ul, icDrawList, () => ul.querySelector(".sel") || $("#ic-toggle-req"));
+}
+function icDrawList() {
+  const ul = $("#ic-list");
   ul.innerHTML = "";
   for (const it of ic.pending) {
     const li = document.createElement("li");
-    if (it.id === ic.selId) li.classList.add("sel");
+    li.dataset.key = "held:" + it.id;
+    if (it.id === ic.selId) markRow(li, true);
     li.innerHTML = `
-      <div class="host">${escapeHtml(icItemLabel(it))}</div>
+      <div class="host">${escapeHtml(vis(icItemLabel(it)))}</div>
       <div class="meta"><span class="ic-phase-${escapeHtml(it.phase)}">●</span>
         ${escapeHtml(t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp"))} · #${escapeHtml(it.id)} ·
-        ${escapeHtml(new Date(it.created_at * 1000).toLocaleTimeString())}</div>`;
+        ${escapeHtml(fmtTime(it.created_at))}</div>`;
     li.onclick = () => icSelect(it.id);
     ul.appendChild(li);
   }
@@ -2252,6 +2404,7 @@ function icRenderList() {
   const badge = $("#ic-badge");
   badge.hidden = !n;
   badge.textContent = n;
+  if (window.bwUi) window.bwUi.badges();
 }
 
 function icSelected() { return ic.pending.find((x) => x.id === ic.selId) || null; }
@@ -2280,8 +2433,9 @@ function icSelect(id) {
 // The header line only (the language switch redraws this, never the editor and its unsaved edit).
 function icRenderHead() {
   const it = icSelected();
+  $("#ic-head").classList.toggle("off", !it);
   $("#ic-head").textContent = it
-    ? `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${icItemLabel(it)}`
+    ? `#${it.id} · ${t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp")} · ${vis(icItemLabel(it))}`
     : t("ic.headEmpty");
 }
 
@@ -2726,6 +2880,7 @@ function ssRedraw() {
 function cmpSet(side, text) {
   $("#cmp-" + side).value = text || "";
   $("#cmp-state").textContent = t("cmp.loaded", { side: side.toUpperCase() });
+  if (window.bwUi) window.bwUi.notice(t("cmp.loaded", { side: side.toUpperCase() }), "comparer", { short: true });
 }
 function cmpRender(target, segs) {
   const out = $(target);
@@ -2755,7 +2910,7 @@ $("#cmp-run").onclick = cmpRun;
 $("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; };
 $("#cmp-clear").onclick = () => { $("#cmp-a").value = ""; $("#cmp-b").value = ""; $("#cmp-result").hidden = true; $("#cmp-state").textContent = ""; };
 function cmpFromFlow(side, part) {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   cmpSet(side, $(part === "req" ? "#req-view" : "#resp-view").textContent);
 }
 $("#req-cmp-a").onclick = () => cmpFromFlow("a", "req");
@@ -2791,15 +2946,15 @@ function histFilterQuery() {
   for (const k of ["hide_static", "scope_only", "params_only", "highlighted_only"]) if (f[k]) q += `&${k}=true`;
   const active = q !== "";
   $("#hf-toggle").classList.toggle("on", active);
+  $("#hf-reset").hidden = !active;
   return q;
 }
 function histFilterSave() {
-  try { localStorage.setItem(HF_KEY, JSON.stringify(histFilterState())); } catch {}
+  bwPrefs.set(HF_KEY, histFilterState());
   loadFlows();
 }
 function histFilterLoad() {
-  let f = null;
-  try { f = JSON.parse(localStorage.getItem(HF_KEY) || "null"); } catch {}
+  const f = bwPrefs.get(HF_KEY);
   if (!f) return;
   document.querySelectorAll(".hf-st").forEach((x) => { x.checked = (f.status || []).includes(x.value); });
   $("#hf-methods").value = f.methods || "";
@@ -2810,26 +2965,76 @@ function histFilterLoad() {
   $("#hf-params").checked = !!f.params_only;
   $("#hf-hl").checked = !!f.highlighted_only;
 }
-$("#hf-toggle").onclick = () => { $("#hist-filters").hidden = !$("#hist-filters").hidden; };
-document.querySelectorAll("#hist-filters input[type=checkbox]").forEach((x) => { x.onchange = histFilterSave; });
+$("#hf-toggle").onclick = () => {
+  const open = $("#hist-filters").hidden;
+  $("#hist-filters").hidden = !open;
+  $("#hf-toggle").setAttribute("aria-expanded", String(open));
+};
+document.querySelectorAll(".hf-st, #hist-filters input[type=checkbox]").forEach((x) => { x.onchange = histFilterSave; });
 ["#hf-methods", "#hf-sources", "#hf-body"].forEach((sel) => { $(sel).oninput = debounce(histFilterSave, 300); });
 $("#hf-reset").onclick = () => {
-  document.querySelectorAll("#hist-filters input[type=checkbox]").forEach((x) => { x.checked = false; });
+  document.querySelectorAll(".hf-st, #hist-filters input[type=checkbox]").forEach((x) => { x.checked = false; });
   ["#hf-methods", "#hf-sources", "#hf-body"].forEach((sel) => { $(sel).value = ""; });
   histFilterSave();
 };
 histFilterLoad();
 histFilterQuery();
+bwPrefs.onFill(HF_KEY, () => { histFilterLoad(); loadFlows(); });
 
 $("#ann-save").onclick = async () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   const { ok, data } = await ssJson(`/api/flows/${current.id}/annotate`, "POST",
     { highlight: $("#ann-hl").value || null, note: $("#ann-note").value });
-  if (!ok) { alert(data.detail || t("js.errorWord")); return; }
+  if (!ok) { say(data.detail || t("js.errorWord")); return; }
   current.highlight = $("#ann-hl").value || null;
   current.note = $("#ann-note").value;
   loadFlows();
 };
+
+// ---- Scope: is a host in it? ---------------------------------------------
+// The engine's rules (config.host_in_scope) for the lists of a scope answer: a host, *.host for it and the names below it, a
+// pattern with * anywhere, an IP network. Used to say what a host is and to refuse adding one that the user excluded; the
+// engine alone decides what may be sent.
+function scopeHost(h) { return String(h || "").toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, ""); }
+function ipBits(s) {      // [bits as a string, 32 | 128], or null for a name
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+  const bin = (n, w) => n.toString(2).padStart(w, "0");
+  if (v4) { const p = v4.slice(1).map(Number); return p.every((n) => n < 256) ? [p.map((n) => bin(n, 8)).join(""), 32] : null; }
+  if (!/^[0-9a-f:.]+$/.test(s) || !s.includes(":")) return null;
+  const last = s.slice(s.lastIndexOf(":") + 1), tail = last.includes(".") ? ipBits(last) : null;
+  if (last.includes(".") && !tail) return null;
+  const cut = tail ? s.slice(0, -last.length) + parseInt(tail[0].slice(0, 16), 2).toString(16) + ":" + parseInt(tail[0].slice(16), 2).toString(16) : s;
+  const halves = cut.split("::").map((x) => (x ? x.split(":") : []));
+  const have = halves.flat().length;
+  if (halves.length > 2 || (halves.length === 1 ? have !== 8 : have > 7) || halves.flat().some((x) => !/^[0-9a-f]{1,4}$/.test(x))) return null;
+  const all = halves.length === 1 ? halves[0] : [...halves[0], ...Array(8 - have).fill("0"), ...halves[1]];
+  return [all.map((x) => bin(parseInt(x, 16), 16)).join(""), 128];
+}
+function scopeMatch(host, entry, excluding) {
+  const p = String(entry).toLowerCase();
+  if (p === host) return true;
+  if ((p.startsWith("*.") ? p.slice(2) : p).includes("*")) {
+    // the host is known here in its xn-- spelling only: a Unicode exclusion that may mean it counts as a match
+    if (/[^\x00-\x7f]/.test(p)) return !!excluding && host.includes("xn--");
+    const rx = p.replace(/\[(!?)([^\]]+)\]|[\s\S]/g, (c, no, set) => (set ? `[${no ? "^" : ""}${set.replace(/[\\\]^]/g, "\\$&")}]`
+      : c === "*" ? "[^]*" : c === "?" ? "[^]" : c.replace(/[.+^${}()|[\]\\/]/g, "\\$&")));
+    return new RegExp("^" + rx + "$").test(host);
+  }
+  if (p.startsWith("*.")) return host === p.slice(2) || host.endsWith(p.slice(1));
+  if (p.includes("/")) {
+    const [net, len] = p.split("/"), a = ipBits(host), b = ipBits(net);
+    return !!a && !!b && a[1] === b[1] && /^\d+$/.test(len) && +len <= a[1] && a[0].slice(0, +len) === b[0].slice(0, +len);
+  }
+  return false;
+}
+// Only to say what is in scope. Whether a host may be added is decided by the engine (/api/scope/hosts).
+function scopeCovers(host, cfg) {
+  host = scopeHost(host);
+  const allowed = cfg.allowed_hosts || [], hits = (cfg.excluded_hosts || []).filter((e) => scopeMatch(host, e, true));
+  // a name in the allowed list beats a pattern in the excluded one
+  if (hits.length && !(allowed.some((a) => String(a).toLowerCase() === host) && hits.every((e) => String(e).includes("*")))) return false;
+  return allowed.some((e) => scopeMatch(host, e));
+}
 
 // ---- Target: site map, crawler, discovery, engagement tools -------------
 const tg = { host: null, nodes: [], sel: null, collapsed: new Set(), crawlJob: null, discJob: null, poll: null };
@@ -2842,13 +3047,27 @@ async function tgLoadHosts() {
   sel.innerHTML = "";
   sel.appendChild(el("option", { value: "", text: data.hosts.length ? t("tg.pickHost") : t("tg.noHosts") }));
   for (const h of data.hosts) {
-    sel.appendChild(el("option", { value: h.host, text: `${h.host}  (${h.requests} / +${h.discovered})` }));
+    sel.appendChild(el("option", { value: h.host, text: `${vis(h.host)}  (${h.requests} / +${h.discovered})` }));
   }
   if (prev && data.hosts.some((h) => h.host === prev)) { sel.value = prev; await tgLoadHost(prev); }
+  else await tgLoadHost(null);
+}
+// Without a host these have nothing to work on.
+function tgButtons() {
+  for (const id of ["#tg-scope-add", "#tg-use-crawl", "#tg-use-disc", "#tg-scan"]) $(id).disabled = !tg.host;
+}
+// Language switch: what the site map wrote itself.
+function tgLang() {
+  if (tg.host) tgRenderTree();
+  if (tg.node) tgHead(); else headLine("#tg-node-head", t("tg.pickNode"), true);
+  const h = $("#tg-host").options, w = $("#ds-wordlist").options;
+  if (h && h.length) h[0].textContent = t(h.length > 1 ? "tg.pickHost" : "tg.noHosts");
+  for (const o of w || []) o.textContent = o.value ? t("tg.wordlist", { name: o.value }) : t("tg.onlyExtra");
 }
 
 async function tgLoadHost(host) {
   tg.host = host || null;
+  tgButtons();
   if (!host) { $("#tg-nodes").innerHTML = ""; return; }
   const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host));
   if (!ok || tg.host !== host) return;      // another host was chosen meanwhile
@@ -2891,6 +3110,9 @@ function tgOrigin(n) {
 
 function tgRenderTree() {
   const ul = $("#tg-nodes");
+  keepFocus(ul, () => tgDrawTree(ul), () => ul.querySelector("li"));
+}
+function tgDrawTree(ul) {
   ul.innerHTML = "";
   const showDisc = $("#tg-show-disc").checked;
   const hasReq = (t2) => (t2.node && t2.node.requested) || [...t2.children.values()].some(hasReq);
@@ -2898,16 +3120,16 @@ function tgRenderTree() {
     if (!showDisc && !hasReq(tn)) return;
     const kids = [...tn.children.values()].sort((a, b) => a.name.localeCompare(b.name));
     const n = tn.node;
-    const li = el("li", { title: tn.path });
+    const li = el("li", { title: vis(tn.path), "data-key": "node:" + tn.path });
     if (n && !n.requested) li.classList.add("disc");
-    if (tg.sel === tn.path) li.classList.add("sel");
+    if (tg.sel === tn.path) markRow(li, true);
     li.style.paddingLeft = (4 + depth * 14) + "px";
     const open = !tg.collapsed.has(tn.path);
     li.appendChild(el("span", { class: "tw", text: kids.length ? (open ? "▾" : "▸") : "" }));
-    li.appendChild(document.createTextNode(depth === 0 ? tg.host : tn.name + (kids.length ? "/" : "")));
+    li.appendChild(document.createTextNode(vis(depth === 0 ? tg.host : tn.name + (kids.length ? "/" : ""))));
     if (n && n.requested) {
       const meta = [n.methods.join(","), n.statuses.join(","), n.params.length ? "?" + n.params.join("&") : ""].filter(Boolean).join(" ");
-      li.appendChild(el("span", { class: "st", text: meta }));
+      li.appendChild(el("span", { class: "st", text: vis(meta) }));
     }
     li.onclick = (e) => {
       if (e.target.classList.contains("tw") && kids.length) {
@@ -2937,10 +3159,15 @@ function tgNodeUrl(path) {
   return tgOrigin(pick(tg.nodes.filter((x) => tgTreePath(x.path).startsWith(path + "/"))) || pick(tg.nodes)) + path;
 }
 
-async function tgShowNode(tn) {
+function tgHead() {
+  const tn = tg.node;
   const origins = [...new Set(tg.nodes.filter((x) => tgTreePath(x.path) === tn.path).map(tgOrigin))];
-  $("#tg-node-head").textContent = tgNodeUrl(tn.path) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
-    + (origins.length > 1 ? "  · " + origins.join(" ") : "");
+  headLine("#tg-node-head", vis(tgNodeUrl(tn.path)) + (tn.node && !tn.node.requested ? "  · " + t("tg.notRequested") : "")
+    + (origins.length > 1 ? "  · " + vis(origins.join(" ")) : ""));
+}
+async function tgShowNode(tn) {
+  tg.node = tn;
+  tgHead();
   const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
   const tb = $("#tg-flows");
   tb.innerHTML = "";
@@ -2951,13 +3178,13 @@ async function tgShowNode(tn) {
   if (!ok) return;
   for (const f of data.flows) {
     const tr = el("tr", {},
-      el("td", { text: String(f.id) }), el("td", { text: f.method }), el("td", { text: f.path }),
-      el("td", { text: f.error ? "ERR" : String(f.status_code ?? "—") }), el("td", { text: String(f.resp_size ?? "—") }),
+      el("td", { text: String(f.id) }), el("td", { text: vis(f.method) }), el("td", { text: vis(f.path) }),
+      el("td", { text: f.error ? "ERR" : String(f.status_code ?? "—") }), el("td", { class: "num", text: String(f.resp_size ?? "—") }),
       el("td", { text: f.source }));
     tr.onclick = () => tgOpenFlow(f.id);
     tb.appendChild(tr);
   }
-  if (!data.flows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("tg.noFlows") })));
+  if (!data.flows.length) noRows("#tg-flows", 6, "tg.noFlows");
 }
 
 function tgOpenFlow(id) {
@@ -2966,16 +3193,21 @@ function tgOpenFlow(id) {
   if (tab) tab.click();
 }
 
-$("#tg-host").onchange = () => { tg.sel = null; tg.collapsed.clear(); tgLoadHost($("#tg-host").value); };
+$("#tg-host").onchange = () => {
+  Object.assign(tg, { sel: null, node: null });
+  tg.collapsed.clear();
+  $("#tg-flows").innerHTML = "";
+  headLine("#tg-node-head", t("tg.pickNode"), true);
+  tgLoadHost($("#tg-host").value);
+};
 $("#tg-refresh").onclick = tgLoadHosts;
 $("#tg-show-disc").onchange = tgRenderTree;
 $("#tg-scope-add").onclick = async () => {
   if (!tg.host) return;
-  const cur = await ssJson("/api/scope");
-  if (!cur.ok) return;
-  const hosts = cur.data.allowed_hosts.includes(tg.host) ? cur.data.allowed_hosts : cur.data.allowed_hosts.concat([tg.host]);
-  const { ok, data } = await ssJson("/api/scope", "POST", { allowed_hosts: hosts });
-  $("#tg-state").textContent = ok ? t("tg.scopeAdded", { host: tg.host }) : "⚠ " + (data.detail || "");
+  const host = tg.host;
+  const { ok, data } = await ssJson("/api/scope/hosts", "POST", { host }).catch(() => ({ data: { detail: t("js.down") } }));
+  if (ok) applyScope(data.config);
+  $("#tg-state").textContent = ok ? t(data.added ? "tg.scopeAdded" : "tg.scopeHad", { host: vis(host), by: vis(data.covered_by) }) : "⚠ " + (agDetail(data) || t("js.errorWord"));
 };
 $("#tg-use-crawl").onclick = () => { if (tg.host) $("#cr-url").value = tgNodeUrl(tg.sel || "/"); };
 $("#tg-use-disc").onclick = () => {
@@ -3010,13 +3242,16 @@ async function tgPoll() {
       $("#ds-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
         (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : "");
       const tb = $("#ds-hits");
-      tb.innerHTML = "";
-      for (const h of data.hits) {
-        const tr = el("tr", {}, el("td", { text: h.url }), el("td", { text: String(h.status) }),
-          el("td", { text: String(h.length) }), el("td", { text: h.location || "" }));
-        tr.onclick = () => tgOpenFlow(h.flow_id);
-        tb.appendChild(tr);
-      }
+      if (!data.hits.length) noRows("#ds-hits", 4, data.state === "running" ? "tg.looking" : "is.none");
+      else keepFocus(tb, () => {
+        tb.innerHTML = "";
+        for (const h of data.hits) {
+          const tr = el("tr", { "data-key": "hit:" + h.url }, el("td", { text: vis(h.url) }), el("td", { text: String(h.status) }),
+            el("td", { class: "num", text: String(h.length) }), el("td", { text: vis(h.location) }));
+          tr.onclick = () => tgOpenFlow(h.flow_id);
+          tb.appendChild(tr);
+        }
+      });
       running = running || data.state === "running";
       $("#ds-start").disabled = data.state === "running";
       $("#ds-cancel").disabled = data.state !== "running";
@@ -3064,10 +3299,11 @@ $("#fd-run").onclick = async () => {
   if (!ok) { $("#fd-state").textContent = "⚠ " + (data.detail || ""); return; }
   $("#fd-state").textContent = t("tg.found", { n: data.items.length });
   for (const it of data.items) {
-    const tr = el("tr", {}, el("td", { text: it.value }), el("td", { text: it.url }));
+    const tr = el("tr", {}, el("td", { text: vis(it.value) }), el("td", { text: vis(it.url) }));
     tr.onclick = () => tgOpenFlow(it.flow_id);
     tb.appendChild(tr);
   }
+  if (!data.items.length) noRows("#fd-items", 2, "is.none");
 };
 
 // -- Recon: subdomains + host probe
@@ -3082,6 +3318,7 @@ function rcRender() {
       el("td", { text: r.server || "" }), el("td", { text: r.title || "" }), el("td", { text: r.location || "" }),
       el("td", { text: err || "" })));
   }
+  if (!rows.length && rc.rows.length) noRows("#rc-rows", 6, "rc.noLive");
 }
 function rcCsvCell(v) {
   let s = v == null ? "" : String(v);
@@ -3145,7 +3382,7 @@ async function tgInit() {
   const { ok, data } = await ssJson("/api/target/wordlists");
   const sel = $("#ds-wordlist");
   if (ok && !sel.options.length) {
-    for (const w of data.wordlists) sel.appendChild(el("option", { value: w, text: "wordlist: " + w }));
+    for (const w of data.wordlists) sel.appendChild(el("option", { value: w, text: t("tg.wordlist", { name: w }) }));
     sel.appendChild(el("option", { value: "", text: t("tg.onlyExtra") }));
   }
   tgLoadHosts();
@@ -3157,6 +3394,35 @@ document.querySelector('.tab[data-pane="target"]').addEventListener("click", tgI
 const iss = { items: [], sel: null, poll: null };
 const SEVS = ["high", "medium", "low", "info"];
 
+// Severity and confidence are always shown as a sign and a word, never by colour alone.
+const sevLabel = (s) => (SEVS.includes(s) ? t("is.sev" + s[0].toUpperCase() + s.slice(1)) : String(s));
+function sevBadge(s) { return el("span", { class: "bdg " + (SEVS.includes(s) ? s : "info") }, el("i", { class: "sv", "aria-hidden": "true" }), sevLabel(s)); }
+function confBadge(c) {
+  const n = { tentative: 1, firm: 2, certain: 3 }[c] || 0;
+  const bars = el("i", { class: "cf cf" + n, "aria-hidden": "true" }, el("b"), el("b"), el("b"));
+  return el("span", { class: "conf" }, bars, n ? t("is.conf" + c[0].toUpperCase() + c.slice(1)) : String(c));
+}
+// The summary cards double as the severity filter.
+function issCounts() {
+  const c = $("#is-counts"), counts = iss.counts || {};
+  if (c.children.length !== SEVS.length) {
+    c.textContent = "";
+    for (const sv of SEVS) {
+      const b = el("button", { class: "stat sev-" + sv }, el("span", { class: "k" }), el("span", { class: "v" }));
+      b.onclick = () => { $("#is-sev").value = $("#is-sev").value === sv ? "" : sv; issRender(); };
+      c.appendChild(b);
+    }
+  }
+  SEVS.forEach((sv, i) => {
+    const b = c.children[i];
+    b.children[0].textContent = "";
+    b.children[0].append(el("i", { class: "sv", "aria-hidden": "true" }), sevLabel(sv));
+    b.children[1].textContent = String(counts[sv] || 0);
+    b.title = t("is.only");
+    b.setAttribute("aria-pressed", String($("#is-sev").value === sv));
+  });
+}
+
 async function issLoad() {
   const q = new URLSearchParams();
   if ($("#is-fp").checked) q.set("include_fp", "true");
@@ -3164,9 +3430,8 @@ async function issLoad() {
   if (!ok) return;
   iss.items = data.issues;
   $("#is-passive").checked = data.passive;
-  const c = $("#is-counts");
-  c.textContent = "";
-  for (const sv of SEVS) c.appendChild(el("span", { class: "sev-" + sv, text: `${sv} ${data.counts[sv] || 0}` }));
+  iss.counts = data.counts;
+  issCounts();
   const badge = $("#is-badge");
   const urgent = (data.counts.high || 0) + (data.counts.medium || 0);
   badge.hidden = !urgent;
@@ -3185,34 +3450,52 @@ async function issLoad() {
   const hosts = [...new Set(data.issues.map((i) => i.host))].sort();
   hs.innerHTML = "";
   hs.appendChild(el("option", { value: "", text: t("is.allHosts") }));
-  for (const h of hosts) hs.appendChild(el("option", { value: h, text: h }));
+  for (const h of hosts) hs.appendChild(el("option", { value: h, text: vis(h) }));
   hs.value = hosts.includes(cur) ? cur : "";
   issRender();
 }
 
 function issRender() {
-  const sev = $("#is-sev").value, host = $("#is-host").value;
+  issCounts();
+  const sev = $("#is-sev").value, host = $("#is-host").value, q = $("#is-q").value.trim().toLowerCase();
   const tb = $("#is-list");
-  tb.innerHTML = "";
-  const rows = iss.items.filter((i) => (!sev || i.severity === sev) && (!host || i.host === host));
-  for (const it of rows) {
-    const tr = el("tr", {},
-      el("td", { class: "sev-" + it.severity, text: it.severity }), el("td", { text: it.name }),
-      el("td", { text: it.host }), el("td", { text: it.path, title: it.url }),
-      el("td", { text: it.confidence }), el("td", { text: String(it.count) }));
-    if (it.status === "false_positive") tr.classList.add("is-fp");
-    if (iss.sel === it.id) tr.classList.add("sel");
-    tr.onclick = () => { iss.sel = it.id; issRender(); issShow(it); };
-    tb.appendChild(tr);
-  }
-  if (!rows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("is.none") })));
+  const rows = iss.items.filter((i) => (!sev || i.severity === sev) && (!host || i.host === host)
+    && (!q || `${i.name} ${i.host} ${i.path}`.toLowerCase().includes(q)));
+  $("#is-shown").textContent = t("is.shown", { n: rows.length });
+  if (window.bwUi) window.bwUi.issues(iss);
+  const sig = getLang() + iss.sel + "/" + iss.items.length + JSON.stringify(rows);
+  if (sig === iss.sig) return;      // polled every 4 s: an unchanged list is left alone
+  iss.sig = sig;
+  keepFocus(tb, () => {
+    tb.innerHTML = "";
+    for (const it of rows) {
+      const tr = el("tr", { "data-key": "issue:" + it.id, "aria-label": `${it.name}, ${sevLabel(it.severity)}, ${vis(it.host + it.path)}` },
+        el("td", { class: "sev-" + it.severity }, sevBadge(it.severity)), el("td", { class: "nm", text: it.name }),
+        el("td", { text: vis(it.host) }), el("td", { class: "mono", text: vis(it.path), title: vis(it.url) }),
+        el("td", {}, confBadge(it.confidence)), el("td", { class: "num", text: String(it.count) }));
+      if (it.status === "false_positive") tr.classList.add("is-fp");
+      if (iss.sel === it.id) markRow(tr, true);
+      tr.onclick = () => { iss.sel = it.id; issRender(); issShow(it); };
+      tb.appendChild(tr);
+    }
+    if (!rows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t(iss.items.length ? "is.noneF" : "home.noIss") })));
+  }, () => tb.querySelector("tr"));
 }
 
-function issShow(it) {
+// Language switch: the open finding again, from the list read in the new language.
+function issAgain() {
+  const it = iss.items.find((x) => x.id === iss.shown);
+  if (it && !$("#is-detail").hidden) issShow(it, true);
+}
+function issShow(it, again) {
+  iss.shown = it.id;
   $("#is-detail").hidden = false;
   $("#is-d-title").textContent = it.name;
   $("#is-d-title").className = "is-title sev-" + it.severity;
-  $("#is-d-meta").textContent = `${it.severity} · ${it.confidence} · ${it.origin} · ${it.url} · ${t("is.seen", { n: it.count })}`;
+  $("#is-d-sev").textContent = ""; $("#is-d-sev").appendChild(sevBadge(it.severity));
+  $("#is-d-conf").textContent = ""; $("#is-d-conf").appendChild(confBadge(it.confidence));
+  const org = { active: "is.orgActive", passive: "is.orgPassive" }[it.origin];
+  $("#is-d-meta").textContent = `${vis(it.url)} · ${org ? t(org) : it.origin} · ${t("is.seen", { n: it.count })}`;
   $("#is-d-desc").textContent = it.description;
   $("#is-d-detail").textContent = it.detail || "—";
   $("#is-d-evidence").textContent = it.evidence || "—";
@@ -3225,14 +3508,13 @@ function issShow(it) {
     if (again) issShow(again); else $("#is-detail").hidden = true;
   };
   $("#is-open").onclick = () => { if (it.flow_id) tgOpenFlow(it.flow_id); };
-  $("#h1-box").hidden = true;
-  h1.id = null;
+  if (!again) { $("#h1-box").hidden = true; h1.id = null; }
   $("#is-h1").onclick = () => h1Load(it.id);
   $("#is-repeater").onclick = async () => {
     if (!it.flow_id) return;
     await selectFlow(it.flow_id);
     if (selectedId !== it.flow_id) return;      // the user picked another request meanwhile
-    if (!current || Number(current.id) !== Number(it.flow_id)) { alert(t("js.flowGone", { id: it.flow_id })); return; }
+    if (!current || Number(current.id) !== Number(it.flow_id)) { say(t("js.flowGone", { id: it.flow_id })); return; }
     repNewTab(repInitFromFlow(current));
     const tab = document.querySelector('.tab[data-pane="repeater"]');
     if (tab) tab.click();
@@ -3240,6 +3522,9 @@ function issShow(it) {
 }
 
 $("#is-sev").onchange = issRender;
+$("#is-q").oninput = issRender;
+$("#is-close").onclick = () => { iss.sel = null; $("#is-detail").hidden = true; issRender(); };
+$("#is-to-report").onclick = () => document.querySelector('.tab[data-pane="report"]').click();
 $("#is-host").onchange = issRender;
 $("#is-fp").onchange = issLoad;
 $("#is-passive").onchange = async () => { await ssJson("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
@@ -3271,11 +3556,10 @@ function scSettings() {
     time_checks: $("#sc-time").checked, sleep_s: num("#sc-sleep", 5), oast_wait: num("#sc-oast", 20),
   };
 }
-function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings())); } catch {} }
-(function scLoad() {
-  let s = null;
-  try { s = JSON.parse(localStorage.getItem(SC_KEY) || "null"); } catch {}
-  if (!s) return;
+function scSave() { bwPrefs.set(SC_KEY, scSettings()); }
+function scLoad() {
+  const s = bwPrefs.get(SC_KEY);
+  if (!s || !Array.isArray(s.checks) || !Array.isArray(s.insertion_points)) return;
   // Settings saved before a check existed keep that check at its default.
   const knownChecks = s.check_kinds || ["sqli", "xss", "bxss", "ssti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf"];
   document.querySelectorAll(".sc-chk").forEach((x) => {
@@ -3289,17 +3573,26 @@ function scSave() { try { localStorage.setItem(SC_KEY, JSON.stringify(scSettings
   $("#sc-conc").value = s.concurrency; $("#sc-delay").value = s.delay_ms; $("#sc-time").checked = s.time_checks;
   $("#sc-sleep").value = s.sleep_s; $("#sc-oast").value = s.oast_wait;
   $("#sc-headers").value = (s.headers || []).join(", ");
-})();
+}
+scLoad();
+bwPrefs.onFill(SC_KEY, scLoad);
 document.querySelectorAll("#sc-sec input").forEach((x) => x.addEventListener("change", scSave));
 
 async function scStart(target) {
   const settings = scSettings();
   delete settings.ip_kinds;   // UI bookkeeping only
-  const { ok, data } = await ssJson("/api/scan", "POST", Object.assign(settings, target));
-  if (!ok) { alert(t("sc.startFailed") + (data.detail || "")); return; }
-  const tab = document.querySelector('.tab[data-pane="issues"]');
+  const { ok, status, data } = await ssJson("/api/scan", "POST", Object.assign(settings, target)).catch(() => ({ status: 0, data: {} }));
+  if (!status) { say(t("js.down")); return; }
+  if (!ok) {
+    // the engine refuses without a scope: say what to do, next to the button that leads there
+    const cfg = await ssJson("/api/scope").catch(() => null);
+    const noScope = cfg && cfg.ok && !(cfg.data.scope_enabled && (cfg.data.allowed_hosts || []).length);
+    say(noScope ? t("sc.needScope") : t("sc.startFailed") + agDetail(data), noScope || status === 403 ? "scope" : null, { stay: true });      // the reason can be long: it stays until it is closed
+    return;
+  }
+  if (window.bwUi) window.bwUi.notice("");       // the refusal of an earlier try
+  const tab = document.querySelector('.tab[data-pane="scanner"]');
   if (tab) tab.click();
-  $("#sc-sec").open = true;
   // in its own place, until the next start: the issue list refresh rewrites #is-progress at once
   $("#sc-no-oast").hidden = !!data.oast || !settings.checks.some((c) => SC_OAST_CHECKS.includes(c));
   scPoll();
@@ -3310,32 +3603,33 @@ async function scPoll() {
   const { ok, data } = await ssJson("/api/scan");
   if (!ok) return;
   const tb = $("#sc-jobs");
-  tb.innerHTML = "";
-  let running = false;
-  for (const j of data.jobs) {
-    running = running || j.state === "running";
-    const pct = j.points_total ? Math.round((j.points_done / j.points_total) * 100) : 0;
-    const tr = el("tr", {},
-      el("td", { text: j.id }),
-      el("td", { text: t("istate." + j.state, null, j.state) }),
-      el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}` })),
-      el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
-      el("td", { text: j.current || "" }),
-      el("td", {}, j.state === "running"
-        ? el("button", { class: "mini danger", text: t("intr.cancel"), onclick: () => ssJson(`/api/scan/${j.id}/cancel`, "POST", {}).then(scPoll) })
-        : el("button", { class: "mini", text: t("sc.log"), onclick: () => {
-            $("#sc-log").hidden = false;
-            $("#sc-log").textContent = [...j.targets.map((x) => "→ " + x), ...j.found.map((f) => `★ ${f.name} — ${f.point} — ${f.url}`), ...j.log].join("\n") || "—";
-          } })));
-    tb.appendChild(tr);
-  }
-  if (!data.jobs.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("sc.noJobs") })));
+  const running = data.jobs.some((j) => j.state === "running");
+  keepFocus(tb, () => {
+    tb.innerHTML = "";
+    for (const j of data.jobs) {
+      const pct = j.points_total ? Math.round((j.points_done / j.points_total) * 100) : 0;
+      const tr = el("tr", { "data-key": "job:" + j.id },
+        el("td", { text: j.id }),
+        el("td", { text: t("istate." + j.state, null, j.state) }),
+        el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}` })),
+        el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
+        el("td", { text: j.current || "" }),
+        el("td", {}, j.state === "running"
+          ? el("button", { class: "mini danger", text: t("intr.cancel"), onclick: () => ssJson(`/api/scan/${j.id}/cancel`, "POST", {}).then(scPoll) })
+          : el("button", { class: "mini", text: t("sc.log"), onclick: () => {
+              $("#sc-log").hidden = false;
+              $("#sc-log").textContent = [...j.targets.map((x) => "→ " + x), ...j.found.map((f) => `★ ${f.name} — ${f.point} — ${f.url}`), ...j.log].join("\n") || "—";
+            } })));
+      tb.appendChild(tr);
+    }
+    if (!data.jobs.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("sc.noJobs") })));
+  });
   issLoad();
   if (running) sc.poll = setTimeout(scPoll, 1200);
 }
 
 $("#req-scan").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   scStart({ flow_ids: [current.id] });
 };
 $("#tg-scan").onclick = () => {
@@ -3343,6 +3637,7 @@ $("#tg-scan").onclick = () => {
   scStart({ host: tg.host, path_prefix: tg.sel || "/" });
 };
 document.querySelector('.tab[data-pane="issues"]').addEventListener("click", scPoll);
+document.querySelector('.tab[data-pane="scanner"]').addEventListener("click", scPoll);
 
 // ---- Tools: Param Miner, authorization tester, DOM monitor ----
 const tl = { pmJob: null, azJob: null, poll: {} };
@@ -3463,6 +3758,7 @@ $("#az-start").onclick = async () => {
       tr.onclick = () => tgOpenFlow(r.flow_id);
       tb.appendChild(tr);
     }
+    if (!j.rows.length) noRows("#az-rows", 6, j.state === "running" ? "tg.looking" : "is.none");
     if (j.state !== "running") { $("#az-start").disabled = false; $("#az-cancel").disabled = true; issLoad(); }
   });
 };
@@ -3521,15 +3817,17 @@ async function projectChanged() {
     $(p + "-start").disabled = false; $(p + "-cancel").disabled = true; $(p + "-state").textContent = "";
   }
   clearTimeout(tg.poll);
-  Object.assign(tg, { host: null, nodes: [], sel: null, crawlJob: null, discJob: null });
+  Object.assign(tg, { host: null, nodes: [], sel: null, node: null, crawlJob: null, discJob: null });
   tg.collapsed.clear();
+  tgButtons();
+  if (window.bwUi) window.bwUi.projectChanged();
   $("#tg-host").value = "";
-  $("#tg-node-head").textContent = t("tg.pickNode");
+  headLine("#tg-node-head", t("tg.pickNode"), true);
   for (const id of ["#tg-nodes", "#tg-flows", "#fd-items", "#ds-hits", "#az-rows"]) $(id).innerHTML = "";
   Object.assign(ws, { flowId: null, state: null, lastId: 0, gen: ws.gen + 1, url: null });
   $("#ws-messages").innerHTML = "";
   $("#ws-send").disabled = true;
-  $("#ws-msg-head").textContent = t("ws.headEmpty");
+  headLine("#ws-msg-head", t("ws.headEmpty"), true);
   macroShow(null);
   Object.assign(ssSaved, { mr: null, jar: null, sr: null });      // edits of the old project go too
   ssLoadAll();
@@ -3569,7 +3867,7 @@ async function pjLoad() {
         await ssJson(`/api/project/${encodeURIComponent(p.name)}`, "DELETE"); pjLoad();
       } }));
     tb.appendChild(el("tr", {}, el("td", { text: p.name }), el("td", { text: fmtSize(p.size) }),
-      el("td", { text: new Date(p.modified * 1000).toLocaleString() }), actions));
+      el("td", { text: fmtDateTime(p.modified) }), actions));
   }
   if (!data.projects.length) tb.appendChild(el("tr", {}, el("td", { colspan: "4", class: "empty", text: t("pj.none") })));
 }
@@ -3708,7 +4006,7 @@ async function plLog() {
   const { ok, data } = await ssJson("/api/plugins/log?limit=200");
   if (!ok) return;
   $("#pl-log").textContent = data.log.map((l) =>
-    `${new Date(l.created_at * 1000).toLocaleTimeString()}  ${l.process.padEnd(5)}  ${l.level.padEnd(5)}  ${l.plugin}: ${l.message}`).join("\n") || "—";
+    `${fmtTime(l.created_at)}  ${l.process.padEnd(5)}  ${l.level.padEnd(5)}  ${l.plugin}: ${l.message}`).join("\n") || "—";
 }
 $("#pl-refresh").onclick = plLoad;
 $("#pl-examples").onclick = async () => {
@@ -3744,63 +4042,6 @@ function scTiles(j) {
   st.box.title = `${j.points_done}/${j.points_total}`;
   return st.box;
 }
-
-// ---- Signal: the horizon under the top bar follows live proxy traffic ------
-// A bright core line with symmetric bars; idle it breathes slowly, new History
-// rows swell it, and it settles back. Edges dissolve into the ground.
-window.bwHorizon = (() => {
-  const cv = document.getElementById("bw-horizon");
-  if (!cv || !cv.getContext) return null;
-  const ctx = cv.getContext("2d");
-  const still = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let level = 0, target = 0, t0 = performance.now(), raf = 0;
-  const seeds = Array.from({ length: 512 }, (_, i) => Math.sin(i * 12.9898) * 43758.5453 % 1);
-
-  function size() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    cv.width = Math.max(1, Math.floor(cv.clientWidth * dpr));
-    cv.height = Math.max(1, Math.floor(cv.clientHeight * dpr));
-  }
-  function draw(now) {
-    const w = cv.width, h = cv.height, mid = h / 2, cx = w / 2;
-    const time = (now - t0) / 1000;
-    level += (target - level) * 0.04;
-    target *= 0.985;
-    ctx.clearRect(0, 0, w, h);
-    const step = Math.max(3, Math.round(w / 220));
-    for (let x = 0; x <= cx; x += step) {
-      const d = x / cx;                                   // 0 centre .. 1 edge
-      const fade = Math.pow(1 - d, 1.6);                  // edges dissolve
-      const n = Math.abs(seeds[((x / step) | 0) % 512]);
-      const breath = 0.18 + 0.12 * Math.sin(time * 0.9 + d * 7 + n * 6);
-      const amp = (breath + level * (0.45 + 0.55 * n)) * fade * mid;
-      if (amp < 0.4) continue;
-      const a = Math.min(1, 0.35 + level) * fade;
-      ctx.fillStyle = `rgba(${level > 0.55 && n > 0.7 ? "255,88,128" : "204,59,94"},${a.toFixed(3)})`;
-      ctx.fillRect(cx + x, mid - amp, Math.max(1, step - 2), amp * 2);
-      ctx.fillRect(cx - x - step + 2, mid - amp, Math.max(1, step - 2), amp * 2);
-    }
-    const core = ctx.createLinearGradient(0, 0, w, 0);
-    core.addColorStop(0, "rgba(204,59,94,0)");
-    core.addColorStop(0.35, "rgba(204,59,94,.9)");
-    core.addColorStop(0.5, "rgba(255,240,244,1)");
-    core.addColorStop(0.65, "rgba(204,59,94,.9)");
-    core.addColorStop(1, "rgba(204,59,94,0)");
-    ctx.fillStyle = core;
-    ctx.shadowColor = "rgba(204,59,94,.8)";
-    ctx.shadowBlur = 6 + level * 10;
-    ctx.fillRect(0, mid - 0.5, w, Math.max(1, (window.devicePixelRatio || 1)));
-    ctx.shadowBlur = 0;
-    if (!still) raf = requestAnimationFrame(draw);
-  }
-  size();
-  window.addEventListener("resize", () => { size(); if (still) draw(performance.now()); });
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) cancelAnimationFrame(raf); else if (!still) raf = requestAnimationFrame(draw);
-  });
-  raf = requestAnimationFrame(draw);
-  return { pulse(n) { target = Math.min(1, target + 0.12 + Math.min(n, 20) * 0.04); } };
-})();
 
 // ---- MCP discovery -------------------------------------------------------
 // Everything shown here comes from the target server: only textContent is used.
@@ -3931,7 +4172,7 @@ $("#rep-file").onchange = async (e) => {
   const f = e.target.files[0];
   e.target.value = "";
   if (!f) return;
-  if (f.size > 10 * 1024 * 1024) { alert(t("rep.fileTooBig")); return; }
+  if (f.size > 10 * 1024 * 1024) { say(t("rep.fileTooBig")); return; }
   const bytes = new Uint8Array(await f.arrayBuffer());
   let bin = "";
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -3963,9 +4204,10 @@ function wsrAppend(msgs) {
     box.appendChild(el("div", { class: "ws-msg " + (m.dir === "out" ? "c2s" : "s2c") },
       el("span", { class: "dir", text: arrow }),
       (m.type === "text" || m.type === "binary") ? body : `[${m.type}] ${body}`,
-      el("span", { class: "t", text: new Date(m.t * 1000).toLocaleTimeString() })));
+      el("span", { class: "t", text: fmtTime(m.t) })));
   }
-  box.scrollTop = box.scrollHeight;
+  const sc = box.parentElement || box;
+  sc.scrollTop = sc.scrollHeight;
 }
 
 async function wsrPoll() {
@@ -3982,7 +4224,7 @@ async function wsrPoll() {
 }
 
 $("#wsr-from-history").onclick = () => {
-  if (!current) { alert(t("js.selectFlowFirst")); return; }
+  if (!current) { say(t("js.selectFlowFirst")); return; }
   const scheme = current.scheme === "https" ? "wss" : "ws";
   const def = (current.scheme === "https" && current.port === 443) || (current.scheme === "http" && current.port === 80);
   $("#wsr-url").value = `${scheme}://${current.host}${def ? "" : ":" + current.port}${current.path}`;
@@ -4026,6 +4268,7 @@ $("#wsr-close").onclick = async () => {
 const poc = { flow: null };
 function pocShow(out) {
   $("#ex-html").value = out.html;
+  if (window.bwUi) window.bwUi.reveal($("#ex-html"));
   $("#ex-head").value = out.head;
   $("#ex-notes").textContent = (out.notes || []).map((n) => "· " + n).join("  ");
 }
@@ -4131,7 +4374,7 @@ $("#h1-download").onclick = () => {
 // ---- Agent policy: budget, approvals, audit -------------------------------------------
 const AG_MODES = ["allow", "ask", "deny"];
 for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) {
-  $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}">${m}</option>`).join("");
+  $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}" data-i18n="ag.m.${m}">${escapeHtml(t("ag.m." + m))}</option>`).join("");
 }
 
 function agCell(tr, text, cls) {
@@ -4163,7 +4406,12 @@ async function agDecide(id, verb) {
     const d = res ? await res.json().catch(() => ({})) : {};
     $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
   }
-  agLoadTables();
+  return agLoadTables();
+}
+// Why the engine asks, in the user's language; an unknown reason in the engine's own words.
+function agWhy(a) {
+  const own = (a.categories || []).map((c) => t("ag.cat." + c, null, ""));
+  return own.length && own.every(Boolean) ? own.join("; ") : a.why || "—";
 }
 
 async function agLoadApprovals() {
@@ -4175,21 +4423,268 @@ async function agLoadApprovals() {
   badge.hidden = !pending.length;
   badge.textContent = pending.length;
   $("#ag-pend-count").textContent = pending.length ? `(${pending.length})` : "";
-  const tb = $("#ag-approvals");
-  tb.innerHTML = "";
-  for (const a of list.slice(0, 50)) {
-    const tr = document.createElement("tr");
-    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, a.what, "ag-what"); agCell(tr, a.why); agCell(tr, t("ag.ap." + a.status, null, a.status));
-    const td = document.createElement("td");
-    if (a.status === "pending") {
-      td.appendChild(agBtn(t("ag.approve"), "", () => agDecide(a.id, "approve")));
-      td.appendChild(agBtn(t("ag.deny"), "danger", () => agDecide(a.id, "deny")));
-    }
-    tr.appendChild(td);
-    tb.appendChild(tr);
-  }
+  if (window.bwUi) window.bwUi.approvals(pending);
+  const sig = getLang() + JSON.stringify(list);
+  if (sig === agSig) return list;      // polled every 4 s: nothing moves under the pointer unless something changed
+  agSig = sig;
+  agDrawPending(pending, list);
+  const tb = $("#ag-approvals"), done = list.filter((a) => a.status !== "pending").slice(0, 50);
+  keepFocus(tb, () => agDrawDone(tb, done));
   return list;
 }
+let agSig = null;
+const agOpen = new Set();      // decisions whose whole text is shown
+// A decision is one row: the request and the tool. Its button opens the whole text of the action in a row below.
+function agDrawDone(tb, done) {
+  tb.innerHTML = "";
+  for (const a of done) {
+    const r = agRequestLine(a.what), tool = a.tool || "—";
+    const full = el("tr", { class: "ag-full", id: "ag-full-" + a.id, hidden: !agOpen.has(a.id) },
+      el("td", { colspan: "5" }, el("p", { class: "hint ag-more", text: [a.id, a.run_id, agWhy(a)].join(" · ") }), el("pre", { class: "ask-what", text: visText(a.what), tabindex: "0", role: "region", "aria-label": t("ag.whatFull") + " " + a.id })));
+    const btn = el("button", { class: "ag-row", "aria-expanded": String(agOpen.has(a.id)), "aria-controls": "ag-full-" + a.id, onclick: () => {
+      full.hidden = agOpen.has(a.id);
+      if (full.hidden) agOpen.delete(a.id); else agOpen.add(a.id);
+      btn.setAttribute("aria-expanded", String(!full.hidden));
+    } }, el("i", { class: "i i-chevron", "aria-hidden": "true" }),
+      el("span", { class: "ag-req" }, el("span", { class: "mono", text: r ? vis(agAddress(r)) : tool }),
+        r && r.more > 0 ? el("b", { text: t("ag.moreN", { n: r.more }) }) : null, r ? el("small", { text: tool }) : null));
+    const tr = el("tr", { "data-key": "done:" + a.id });
+    agCell(tr, a.id); agCell(tr, a.run_id); agCell(tr, "").appendChild(btn); agCell(tr, agWhy(a)); agCell(tr, t("ag.ap." + a.status, null, a.status));
+    tb.append(tr, full);
+  }
+  if (!done.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: t("ag.noDec") })));
+}
+// The cards of #ag-pending by approval id. While the pointer is over the list no card moves: a decided or expired one stays
+// where it is, at its height and without buttons, so the next click cannot land on another request.
+const agCards = new Map();      // id -> { box, foot, done }
+let agList = [[], []], agQuiet = 0;
+// One card per waiting request, the oldest first so a new one never pushes a card away from the pointer.
+function agDrawPending(pending, list) {
+  const box = $("#ag-pending");
+  agList = [pending, list || []];
+  const open = new Map(pending.map((a) => [a.id, a])), lang = getLang();
+  const hover = !!box.matches && box.matches(":hover");
+  const top = (c) => (c.box.getBoundingClientRect ? c.box.getBoundingClientRect().top : 0);
+  const before = new Map([...agCards].map(([id, c]) => [id, top(c)]));
+  let held = null, moved = false;      // held: the control of a card that is drawn again (language switch); moved: the card with the focus goes
+  for (const [id, c] of agCards) {
+    if (open.has(id) && c.lang === lang && c.sig === JSON.stringify(open.get(id))) continue;
+    if (c.watch) c.watch.disconnect();
+    if (open.has(id)) { if (c.box.contains(document.activeElement)) held = document.activeElement.dataset.key; agCards.delete(id); continue; }
+    if (!c.done) agSettle(c, (agList[1].find((a) => a.id === id) || {}).status || "expired");
+    if (hover) continue;
+    // decided with the keyboard: it waits until the focus moves on. With the mouse: the pointer has left, the focus goes on.
+    const has = c.box.contains(document.activeElement);
+    if (!has || c.mouse) { agCards.delete(id); moved = moved || has; }
+  }
+  for (const a of [...pending].sort((x, y) => (x.created || 0) - (y.created || 0))) if (!agCards.has(a.id)) agCards.set(a.id, agCard(a, lang));
+  for (const id of agSeen.keys()) if (!agCards.has(id)) agSeen.delete(id);
+  const cards = [...agCards.values()].sort((x, y) => x.created - y.created);
+  const calm = el("section", { class: "card calm" }, el("h2", { text: t("ag.noPending") }), el("p", { text: t("ag.noPendingD") }));
+  placeRows(box, cards.length ? cards.map((c) => c.box) : [calm]);
+  // cards moved: a click aimed at the old picture is not taken for a moment
+  if ([...agCards].some(([id, c]) => before.has(id) && Math.abs(top(c) - before.get(id)) > 4)) {
+    agHold(1000);
+  }
+  if (held) for (const b of [...box.querySelectorAll("button"), ...box.querySelectorAll("summary")]) if (b.dataset.key === held) focusOn(b);
+  if (moved) focusOn((cards.length ? cards[0].box : calm).querySelector("h2"));      // the name of the next request, never its button
+}
+function agHold(ms) {
+  const box = $("#ag-pending");
+  agQuiet = Math.max(agQuiet, Date.now() + ms);
+  box.classList.add("quiet");
+  setTimeout(() => { if (Date.now() >= agQuiet) box.classList.remove("quiet"); }, ms + 50);
+}
+// The buttons stick to the bottom of the window: with several cards, scrolling puts those of another card under the pointer.
+$("#page").addEventListener("scroll", () => { if (agCards.size > 1 && Date.now() + 300 > agQuiet) agHold(400); });
+// The request line of the action, when its summary names requests (agentpolicy._render); the whole summary stays below it.
+function agRequestLine(what) {
+  const rows = [...String(what).matchAll(/^ {2}\[(\d+)x\] (.*?) {2}-> {2}(\S+)/gm)];
+  if (!rows.length) return null;
+  // the list is cut when there are many; the headings carry the full number
+  const sum = (all) => all.reduce((n, r) => n + Number(r[1]), 0), heads = [...String(what).matchAll(/^(?:STATE-CHANGING OR NON-STANDARD|OTHER) REQUESTS \((\d+)\):$/gm)];
+  return { line: rows[0][2], to: rows[0][3], more: Math.max(sum(rows), sum(heads)) - 1 };
+}
+// Method and address of that line. A target that is no plain path stays as it is, beside the server it goes to.
+function agAddress(r) {
+  const m = /^(\S+) (\/\S*)(?: HTTP\/[\d.]+)?$/.exec(r.line);
+  return m ? `${m[1]} ${r.to}${m[2]}` : `${r.line} → ${r.to}`;
+}
+function agCard(a, lang) {
+  const c = { lang, sig: JSON.stringify(a), created: a.created || 0, done: false };
+  const btn = (key, cls, verb) => {
+    // the second click of a double click could land on the next card
+    const b = el("button", { class: cls, text: t(key), onclick: (e) => {
+      if ((e && e.detail > 1) || (e && e.detail && Date.now() < agQuiet) || c.done || c.busy) return;
+      if (verb === "approve" && !c.kept.seen) { if (window.bwUi) window.bwUi.tell(t("ag.seeFirst")); return; }
+      c.busy = true; c.mouse = !!(e && e.detail);
+      agDecide(a.id, verb).finally(() => { c.busy = false; });
+    } });
+    b.dataset.key = verb + ":" + a.id;
+    return b;
+  };
+  const fact = (k, v) => el("div", {}, el("dt", { text: t(k) }), el("dd", { text: v }));
+  const time = (s) => (s ? fmtTime(s) : "—"), r = agRequestLine(a.what), d = a.request_details || {}, reqs = d.requests || [];
+  const kept = agSeen.get(a.id) || { seen: false, open: new Set() };      // what was looked at, also after a language switch
+  agSeen.set(a.id, kept);
+  Object.assign(c, { kept, closed: new Set(), left: el("div", { class: "ask-l" }), allow: btn("ag.allowOnce", "", "approve") });
+  c.foot = el("div", { class: "ask-f" }, c.left, c.allow, btn("ag.denyBtn", "strong", "deny"));
+  c.id = a.id; c.icon = el("i", { class: "i i-warn", "aria-hidden": "true" }); c.name = el("span", { class: "ask-k", text: t("ag.waiting") });
+  c.end = el("div", { class: "ask-end" });
+  const shown = reqs.reduce((n, q) => n + (q.times || 1), 0), total = Math.max(d.requests_total || 0, shown), one = reqs.length === 1 && total === 1;
+  const warn = d.truncated ? (reqs.length ? t("ag.partial", { n: total, m: shown }) : d.requests_total ? t("ag.unknownReqs", { n: d.requests_total }) : "") : "";
+  const raw = el("pre", { class: "ask-what", text: visText(a.what), tabindex: "0", role: "region", "aria-label": t(reqs.length ? "ag.raw" : "ag.whatFull") });
+  const title = one ? agLine(reqs[0]) : reqs.length ? t("ag.nReq", { tool: a.tool || "—", n: total }) : r ? vis(r.line) : a.tool || "—";
+  c.box = el("section", { class: "card ask", "aria-label": t("ag.waiting") + " " + a.id },
+    el("div", { class: "ask-h" }, c.icon, c.name, el("span", { class: "hint mono", text: a.id })),
+    el("h2", { class: "ask-t", text: title }),
+    r && !reqs.length ? el("p", { class: "hint mono", text: "→ " + vis(r.to) + (r.more > 0 ? " · " + t("ag.moreReq", { n: r.more }) : "") }) : null,
+    warn ? el("p", { class: "ask-n" }, el("i", { class: "i i-warn", "aria-hidden": "true" }), el("b", { text: warn })) : null,
+    el("h3", { text: t("ag.whyT") }), el("p", { class: "ask-why", text: agWhy(a) }),
+    d.max_requests > total ? el("p", { class: "hint", text: t("ag.charged", { n: d.max_requests }) }) : null,
+    ...(reqs.length ? reqs.map((q, i) => agRequest(c, q, i, one)) : [el("h3", { text: t("ag.whatFull") }), raw]),
+    c.end,
+    reqs.length ? el("details", { class: "fold" }, el("summary", { text: t("ag.raw") }), raw) : null,
+    el("dl", { class: "facts" }, fact("ag.tool", a.tool || "—"), fact("ag.runL", a.run_id || "—"), fact("ag.asked", time(a.created)), fact("ag.expires", time(a.expires))),
+    c.foot);
+  // The buttons stay in view, so a long request could be allowed unread: "allow" waits until its end was on the screen.
+  if (!window.IntersectionObserver) kept.seen = true;
+  if (!kept.seen) {
+    c.watch = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { kept.seen = true; c.watch.disconnect(); agFoot(c); } }, { rootMargin: "0px 0px -64px 0px" });
+    c.watch.observe(c.end);
+  }
+  agFoot(c);
+  return c;
+}
+const agSeen = new Map();      // id -> { seen: its end was on the screen, open: the parts that were opened }
+const AG_OPEN = 3, AG_LINES = 16, AG_CHARS = 1200;      // requests that start open; how much of a body
+const agSize = (n) => Number(n || 0).toLocaleString(getLang() === "en" ? "en-GB" : "tr-TR") + " B";
+const agLine = (q) => vis(q.method) + " " + vis((q.url || {}).text);
+// The left end of the buttons: the way on while the end was not seen, then what the decision covers.
+function agFoot(c) {
+  if (c.done) return;
+  const had = c.left.contains && c.left.contains(document.activeElement), k = c.kept;
+  if (k.seen) { c.allow.removeAttribute("aria-disabled"); c.allow.removeAttribute("title"); }
+  else { c.allow.setAttribute("aria-disabled", "true"); c.allow.setAttribute("title", t("ag.seeFirst")); }
+  c.left.textContent = "";
+  if (!k.seen) {
+    const b = el("button", { class: "bi i-down", text: t("ag.seeRest"), title: t("ag.seeFirst"), onclick: () => { const p = $("#page"); p.scrollTop += Math.max(120, p.clientHeight - 200); } });
+    b.dataset.key = "rest:" + c.id;
+    c.left.appendChild(b);
+    return;
+  }
+  const p = el("p", { class: "hint", text: (c.closed.size ? t("ag.unopened", { n: c.closed.size }) + " " : "") + t("ag.once") });
+  c.left.appendChild(p);
+  if (had) focusOn(p);      // never the button beside it
+}
+function agPart(c, key, open) {
+  if (open) { c.closed.delete(key); c.kept.open.add(key); } else if (!c.kept.open.has(key)) c.closed.add(key);
+}
+// What was changed or left out of a value (approvalview.py), in words. `text`: what is shown of it.
+function agMarks(f, text, bytes) {
+  const n = agSize(f.size), out = [];
+  if (f.masked) out.push(f.size ? t("ag.masked", { n }) : t("ag.maskedName"));
+  // an escaped or masked text has another length than its original
+  if (f.truncated) out.push(bytes == null && (f.masked || /\\u[0-9a-f]{4}/i.test(text)) ? t("ag.cutSome", { n }) : t("ag.cut", { n, m: agSize(bytes ?? new TextEncoder().encode(text).length) }));
+  if (f.rewritten) out.push(t("ag.rewritten"));
+  return out.map((x) => el("span", { class: "mark", text: x }));
+}
+// A long text shows its beginning and how much is left.
+function agLong(c, key, text, cls) {
+  const cut = text.split("\n").slice(0, AG_LINES).join("\n").slice(0, AG_CHARS).replace(/[\ud800-\udbff]$/, "");
+  const pre = el("pre", { class: "ask-what" + (cls || "") });
+  if (text.length - cut.length < 200) { pre.textContent = text; return [pre]; }
+  const b = el("button", { class: "mini ag-rest" });
+  b.dataset.key = key + ":" + c.id;
+  const show = (all) => {
+    pre.textContent = all ? text : cut;
+    b.textContent = all ? t("ag.showLess") : t("ag.showRest", { n: Number(text.length - cut.length).toLocaleString(getLang() === "en" ? "en-GB" : "tr-TR") });
+    b.setAttribute("aria-expanded", String(all));
+    agPart(c, key, all);
+  };
+  let all = c.kept.open.has(key);
+  b.onclick = () => { all = !all; show(all); agFoot(c); };
+  show(all);
+  return [pre, b];
+}
+// One request as it will be sent. Its line, the engine's notes and what is missing are always there; of many requests
+// only the first show their headers and body at once.
+function agRequest(c, q, i, one) {
+  const url = q.url || {}, body = q.body || {}, heads = q.headers || [], key = "req" + i;
+  const tags = [q.times > 1 ? t("ag.times", { n: q.times }) : "", q.state_changing ? t("ag.changes") : ""].filter(Boolean).map((x) => el("span", { class: "tag", text: x }));
+  const at = String(q.connect || ""), text = String(url.text || "");
+  const same = [at, at.replace(/^(http:.*):80$|^(https:.*):443$/, "$1$2")].some((s) => s && text.startsWith(s) && /^(?:[/?#]|$)/.test(text.slice(s.length)));
+  const binary = body.encoding === "base64", bytes = binary ? b64ToBytes(body.base64) : null;
+  const inside = [
+    el("h3", { text: heads.length || q.headers_total ? t("ag.headers", { n: q.headers_total ?? heads.length }) : t("ag.noHeaders") }),
+    q.headers_truncated ? el("p", { class: "ask-n" }, el("b", { text: t("ag.headersCut", { n: q.headers_total, m: heads.length }) })) : null,
+    heads.length ? el("ul", { class: "rq-hs" }, ...heads.map((h) => el("li", {}, el("b", { text: vis(h.name) }), h.value ? ": " + vis(h.value) : null,
+      ...(h.value || h.masked || h.truncated ? agMarks(h, h.value) : [el("span", { class: "mark", text: t("ag.noValue") })])))) : null,
+    el("h3", {}, body.size ? `${t("ag.body")} · ${agSize(body.size)}` : t("ag.bodyNone"), binary ? el("span", { class: "mark", text: t("ag.binary") }) : null, ...agMarks(body, body.text || "", binary ? bytes.length : null)),
+    ...(body.size ? agLong(c, key + "b", binary ? bytesToHex(bytes, window.innerWidth > 700 ? 16 : 8) : visText(body.text), binary ? " hex" : "") : []),
+  ];
+  const notes = (q.notes || []).map((n) => el("li", {}, el("i", { class: "i i-warn", "aria-hidden": "true" }), el("span", { text: agNote(n) })));
+  const head = [
+    !one || tags.length ? el("div", { class: "rq-h" }, one ? null : el("span", { class: "hint", text: `#${i + 1}` }), ...tags) : null,
+    one ? null : el("p", { class: "rq-l", text: agLine(q) }),
+    url.masked || url.truncated ? el("p", {}, ...agMarks(url, text)) : null,
+    same ? null : el("p", { class: "ask-n" }, el("i", { class: "i i-warn", "aria-hidden": "true" }), el("span", { text: t("ag.connects", { to: vis(at) || "—" }) })),
+    notes.length ? el("ul", { class: "rq-n" }, ...notes) : null,
+  ];
+  if (one) return el("div", { class: "rq one" }, ...head, ...inside);
+  const open = i < AG_OPEN || c.kept.open.has(key);
+  const sum = el("summary", { text: t("ag.parts", { h: q.headers_total ?? heads.length, n: agSize(body.size) }) });
+  sum.dataset.key = key + ":" + c.id;
+  const more = el("details", { class: "fold", ontoggle: () => { if (more.open) { agPart(c, key, true); agFoot(c); } } }, sum, ...inside);
+  if (open) more.setAttribute("open", "");
+  agPart(c, key, open);
+  return el("div", { class: "rq" }, ...head, more);
+}
+// The engine's notes are English. The known ones in the user's language, any other as it is.
+const AG_NOTES = [
+  [/^History flow (\d+)$/, "ag.n.flow"], [/^History flow (\d+); its OAST label is replaced by a fresh one when sent$/, "ag.n.oast"],
+  [/^recursive grep: later payloads come from the response$/, "ag.n.grepFrom"],
+  [/^recursive grep: only the first of (\d+) requests is known; the target's answers decide what the others carry at the marked position$/, "ag.n.grep"],
+  [/^sent byte for byte \(verbatim path\): ([^]*)$/, "ag.n.verbatim"], [/^Transfer-Encoding header \(the body can carry another request\)$/, "ag.n.te"],
+  [/^method override header \(([^]*)\)$/, "ag.n.override"], [/^unparseable request \(the engine refuses it\)$/, "ag.n.bad"],
+  [/^exploit server write \(([^]*)\)$/, "ag.n.exploit"], [/^then up to 3 redirects on the same host are followed \(GET\)$/, "ag.n.redirects"],
+  [/^the page is delivered to the victim: GET ([^]*)$/, "ag.n.victim"], [/^state_change proof: this replay changes state on the target$/, "ag.n.state"],
+  [/^engine probe:? ?([^]*) \(shown as ([^]*): picked at random when sent\)$/, "ag.n.probe"],
+];
+const AG_REASONS = [
+  [/^absolute-form or unusual request target$/, "ag.r.target"], [/^request line is not 'METHOD target HTTP\/1\.1'$/, "ag.r.line"],
+  [/^header line kept as written: ([^]*)$/, "ag.r.header"], [/^folded header line kept as written$/, "ag.r.folded"], [/^more than one Host header$/, "ag.r.hosts"],
+  [/^Transfer-Encoding body sent as written$/, "ag.r.te"], [/^Content-Length left as written$/, "ag.r.cl"],
+];
+function agSay(list, s) {
+  for (const [rx, key] of list) { const m = rx.exec(s); if (m) return t(key, m); }
+  return s;
+}
+function agNote(n) {
+  const s = String(n), m = /^(sent byte for byte \(verbatim path\): )([^]*)$/.exec(s);
+  return vis(agSay(AG_NOTES, m ? m[1] + m[2].split("; ").map((x) => agSay(AG_REASONS, x)).join("; ") : s));
+}
+// The decision (or the end of the waiting time) as the card's name and in place of the buttons; the card keeps its height.
+function agSettle(c, status) {
+  const had = c.box.contains(document.activeElement);
+  if (c.box.offsetHeight) c.box.style.minHeight = c.box.offsetHeight + "px";
+  c.done = true;
+  if (c.watch) c.watch.disconnect();
+  c.box.classList.add("done");
+  const result = t("ag.res." + status, null, t("ag.ap." + status, null, status)), yes = status === "approved" || status === "used";
+  c.name.textContent = result;
+  c.icon.className = "i " + (yes ? "i-check" : "i-x");
+  c.box.setAttribute("aria-label", result + " " + c.id);
+  const said = el("p", { class: "ask-r", text: t("ag.did." + status, null, result) });
+  c.foot.textContent = "";
+  c.foot.appendChild(said);
+  if (window.bwUi) window.bwUi.tell(result + ". " + said.textContent);
+  if (had) focusOn(said);
+}
+// The pointer or the focus left the list: the finished cards go.
+function agRelease() { if ([...agCards.values()].some((c) => c.done)) setTimeout(() => agDrawPending(...agList), 0); }
+$("#ag-pending").onpointerleave = agRelease;
+if ($("#ag-pending").addEventListener) $("#ag-pending").addEventListener("focusout", agRelease);
 
 async function agSetFinding(id, status) {
   await fetch(`/api/agent/findings/${id}/status`, { method: "POST", headers: { "content-type": "application/json" },
@@ -4204,9 +4699,13 @@ async function agLoadFindings() {
   const n = (s) => list.filter((f) => f.status === s).length;
   $("#ag-find-count").textContent = list.length ? t("ag.count", { p: n("proven"), c: n("candidate") }) : "";
   const tb = $("#ag-findings");
+  keepFocus(tb, () => agDrawFindings(tb, list), () => $("#ag-findings-h"));
+}
+function agDrawFindings(tb, list) {
   tb.innerHTML = "";
   for (const f of list.slice(0, 200)) {
     const tr = document.createElement("tr");
+    tr.dataset.key = "found:" + f.id;
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
     agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id);
@@ -4234,7 +4733,7 @@ async function agLoadFindings() {
     const last = (f.retests || []).slice(-1)[0];
     if (last) {
       const v = document.createElement("div");
-      v.textContent = `${t("ag.rt." + last.verdict, null, last.verdict)} · ${new Date(last.at * 1000).toLocaleString()}`;
+      v.textContent = `${t("ag.rt." + last.verdict, null, last.verdict)} · ${fmtDateTime(last.at)}`;
       rt.className = last.verdict === "fixed" ? "" : last.verdict === "still_vulnerable" ? "bad" : "hint";
       v.title = last.reason || "";
       rt.appendChild(v);
@@ -4265,6 +4764,7 @@ async function agLoadFindings() {
     tr.appendChild(td);
     tb.appendChild(tr);
   }
+  if (!list.length) tb.appendChild(el("tr", {}, el("td", { colspan: "8", class: "empty", text: t("ag.noFind") })));
 }
 
 async function agLoad() {
@@ -4276,6 +4776,7 @@ async function agLoad() {
     $("#ag-max-jobs").value = p.budget.max_concurrent_jobs;
     $("#ag-thr").value = p.approval.large_job_threshold;
     for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) $("#ag-" + k).value = p.approval[k];
+    if (window.bwUi) window.bwUi.agentLimits(p);
   }
   await agLoadTables();
 }
@@ -4286,21 +4787,8 @@ async function agLoadTables() {
   await agLoadFindings();
   const rr = await fetch("/api/agent/runs");
   if (rr.ok) {
-    const tb = $("#ag-runs");
-    tb.innerHTML = "";
-    for (const r of (await rr.json()).runs) {
-      const lim = (x) => `${x.used}/${x.limit ?? t("ag.unlimited")}`;
-      const tr = document.createElement("tr");
-      agCell(tr, r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id); agCell(tr, lim(r.requests)); agCell(tr, lim(r.duration_s));
-      agCell(tr, lim(r.concurrent_jobs)); agCell(tr, r.blocked);
-      const td = document.createElement("td");
-      td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
-        await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
-        agLoadTables();
-      }));
-      tr.appendChild(td);
-      tb.appendChild(tr);
-    }
+    const tb = $("#ag-runs"), runs = (await rr.json()).runs;
+    keepFocus(tb, () => agDrawRuns(tb, runs));
   }
   const ar = await fetch("/api/agent/audit?limit=200");
   if (ar.ok) {
@@ -4308,14 +4796,33 @@ async function agLoadTables() {
     tb.innerHTML = "";
     for (const a of (await ar.json()).audit) {
       const tr = document.createElement("tr");
-      agCell(tr, new Date(a.ts * 1000).toLocaleTimeString());
+      agCell(tr, fmtTime(a.ts));
       agCell(tr, a.run_id); agCell(tr, a.tool);
       agCell(tr, JSON.stringify(a.summary) + (a.reason ? " - " + a.reason : ""));
       agCell(tr, a.decision, a.decision === "allowed" ? "" : "bad");
-      agCell(tr, a.requests);
+      agCell(tr, a.requests, "num");
       tb.appendChild(tr);
     }
+    if (!tb.children.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("ag.noAudit") })));
   }
+}
+function agDrawRuns(tb, runs) {
+  tb.innerHTML = "";
+  for (const r of runs) {
+    const lim = (x) => `${x.used}/${x.limit ?? t("ag.unlimited")}`;
+    const tr = document.createElement("tr");
+    tr.dataset.key = "run:" + r.run_id;
+    agCell(tr, r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id); agCell(tr, lim(r.requests), "num"); agCell(tr, lim(r.duration_s), "num");
+    agCell(tr, lim(r.concurrent_jobs), "num"); agCell(tr, r.blocked, "num");
+    const td = document.createElement("td");
+    td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
+      await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
+      agLoadTables();
+    }));
+    tr.appendChild(td);
+    tb.appendChild(tr);
+  }
+  if (!tb.children.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("ag.noRuns") })));
 }
 
 $("#ag-save").onclick = async () => {
@@ -4333,3 +4840,4 @@ $("#ag-save").onclick = async () => {
 };
 $("#ag-refresh").onclick = agLoad;
 setInterval(() => { if (!document.hidden) agLoadApprovals(); }, 4000);
+tgButtons();

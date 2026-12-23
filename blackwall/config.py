@@ -554,6 +554,45 @@ def host_matches(host: str, entry: str, unicode_names: bool = False) -> bool:
     return False
 
 
+def scope_entry(text: str) -> str:
+    """One scope entry a person names (exact host, ``*.domain``, IP network or glob), in the stored spelling.
+    ValueError for a text that could never match a host (a URL, a port, two hosts), which a list would keep in vain."""
+    e = canon_entry(text)
+    if e.startswith("[") and e.endswith("]") and ":" in e:
+        e = e[1:-1]
+    if "/" in e:
+        try:
+            ipaddress.ip_network(e, strict=False)
+            return e
+        except ValueError:
+            raise ValueError(text) from None
+    if _is_glob(e):
+        if re.fullmatch(r"[\w.*-]+", e):
+            return e
+        raise ValueError(text)
+    head, name = ("*.", e[2:]) if e.startswith("*.") else ("", e)
+    if not canon_host(name):
+        raise ValueError(text)
+    return head + canon_host(name)
+
+
+def entry_covers(broad: str, entry: str) -> bool:
+    """Does the scope entry ``broad`` match everything ``entry`` can match? False when it is not certain."""
+    if broad == entry:
+        return True
+    if "/" in entry:
+        try:
+            a, b = ipaddress.ip_network(entry, strict=False), ipaddress.ip_network(broad, strict=False)
+            return a.version == b.version and a.subnet_of(b)
+        except ValueError:
+            return False
+    if _is_glob(entry):
+        return False
+    if entry.startswith("*."):
+        return all(host_matches(h, broad, unicode_names=True) for h in (entry[2:], "any-name." + entry[2:]))
+    return host_matches(entry, broad, unicode_names=True)
+
+
 def excluded_by(host: str, data: dict | None = None) -> str | None:
     """The ``excluded_hosts`` entry that keeps this host out of scope (the first match), else None.
     Exclusions win over the allow-list — except that a host the program lists by name stays in scope

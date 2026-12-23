@@ -76,7 +76,10 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
             c, facts, _summ = agentpolicy._plan_send_request(request_of(rows[fid]))
         except agentpolicy.BadArgs as exc:
             raise ProofError(f"flow {fid} cannot be replayed: {exc}")
-        per[fid] = (c, facts[0])
+        label = f"History flow {fid}"
+        if proof["kind"] == "oast" and fid == proof["flow_id"]:
+            label += "; its OAST label is replaced by a fresh one when sent"
+        per[fid] = (c, dict(facts[0], label=label))
     if proof["kind"] == "state_change":
         # Replays that change state are unsafe whatever their HTTP method: they follow unsafe_methods (allow / ask /
         # deny) through the same decision as DELETE / PUT / PATCH. The read must really be a read.
@@ -98,7 +101,8 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
             c, facts, _summ = agentpolicy._plan_send_request(request_of(row))
         except agentpolicy.BadArgs as exc:
             raise ProofError(f"the request the engine builds from flow {key} cannot be sent: {exc}")
-        return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400))
+        return c, dict(facts[0], line=agentpolicy.clean_text(f"{facts[0]['line']}  [{label}]", 400),
+                       label=agentpolicy.clean_text(label, 300))
     sched = schedule(proof)
     out = [per[f] for f in sched]
     if own:                     # the owner requests the engine builds itself (see _owner_rows)

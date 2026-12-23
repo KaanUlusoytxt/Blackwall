@@ -16,28 +16,6 @@ from pathlib import Path
 from blackwall import launch, paths
 
 
-class _ClipboardApi:
-    """Native clipboard for the desktop app, exposed to JS as window.pywebview.api.
-
-    The web Clipboard API (navigator.clipboard) triggers a QtWebEngine feature-
-    permission request that pywebview's Qt backend mishandles and crashes the whole
-    app. So in the desktop window the UI copies via this method instead, which sets
-    the Qt clipboard directly. Headless (browser) mode does not use this.
-    """
-
-    def copy(self, text: str) -> bool:
-        try:
-            from PyQt6.QtWidgets import QApplication
-
-            clipboard = QApplication.clipboard()
-            if clipboard is not None:
-                clipboard.setText("" if text is None else str(text))
-                return True
-        except Exception:
-            pass
-        return False
-
-
 def _configure_qtwebengine() -> None:
     """Stabilize the embedded QtWebEngine (Chromium) before the window opens.
 
@@ -163,13 +141,14 @@ def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> i
         height=900,
         min_size=(900, 600),
         background_color="#080103",  # avoid a white flash while loading
-        js_api=_ClipboardApi(),      # native copy (avoids a Qt clipboard-permission crash)
     )
 
     window.events.closed += cleanup
 
     # Pin the Qt backend (avoid a noisy traceback when the GTK 'gi' module is missing).
-    webview.start(gui="qt", icon=str(paths.PACKAGE_DIR / "web" / "static" / "blackwall.png"))
+    # Private mode (the default) stays on: a persistent profile would write the token cookie and cached captured
+    # traffic to disk. The UI keeps its preferences on the server (blackwall/uiprefs.py).
+    webview.start(gui="qt", private_mode=True, icon=str(paths.PACKAGE_DIR / "web" / "static" / "blackwall.png"))
     return 0
 
 

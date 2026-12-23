@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 import os
 import re
@@ -11,6 +10,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from blackwall import db
+from blackwall.htmlread import unescape
 from blackwall.proof.base import ProofError
 
 
@@ -337,7 +337,7 @@ def _plain_values(row, pname: str) -> list[str]:
         return [_cookie_plain(next((v for k, v in (_cookies_of(row) or []) if k == name), ""))]
     vals: list[str] = []
     if pname == "body":
-        vals = [html.unescape((row["req_body"] or b"").decode("utf-8", "replace"))]
+        vals = [unescape((row["req_body"] or b"").decode("utf-8", "replace"))]
     else:
         if kind == "query":
             vals = [v for k, v in parse_qsl(urlsplit(str(row["url"])).query, keep_blank_values=True) if k == name]

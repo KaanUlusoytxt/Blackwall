@@ -4,13 +4,42 @@ from __future__ import annotations
 from typing import Optional
 
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from blackwall import config, hostguard, netguard
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
 MAX_JOBS = 20              # number of jobs kept in memory
+
+
+class TwoLanguageError(HTTPException):
+    """An error whose text has variable parts in the middle, written in both UI languages by the endpoint. Fixed texts
+    and texts with a variable tail stay Turkish ``HTTPException`` details, translated in ``web.app``."""
+
+    def __init__(self, status_code: int, tr: str, en: str) -> None:
+        super().__init__(status_code, tr)
+        self.detail_en = en
+
+
+def req_lang(request: Optional[Request], default: str = "tr") -> str:
+    """'tr' | 'en': the UI's ``lang`` cookie, else the browser's Accept-Language (Turkish first, else English, as the
+    UI itself chooses), else ``default`` (a client that names no language)."""
+    if request is None:
+        return default
+    if request.cookies.get("lang") in ("tr", "en"):
+        return request.cookies["lang"]
+    best = (0.0, default)
+    for part in request.headers.get("accept-language", "").split(","):
+        tag, _, q = part.partition(";")
+        tag = tag.strip().lower()
+        try:
+            weight = float(q.strip().removeprefix("q=") or 1)
+        except ValueError:
+            weight = 0.0
+        if tag and tag != "*" and weight > best[0]:
+            best = (weight, "tr" if tag.split("-")[0] == "tr" else "en")
+    return best[1]
 
 
 def _in_scope(host: str) -> bool:

@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from blackwall import (
     __version__, agentbrowser, agentpolicy, browser, config, db, netcfg, netguard, passive, plugins, proof, security,
-    target,
+    target, uiprefs,
 )
 from blackwall.web import (
     agent_routes, authz_routes, browser_routes, intruder_routes, oast_routes, project_routes, raw_routes,
@@ -43,7 +43,7 @@ from blackwall.web.toolbox_routes import DecoderRequest, ExploitIn, JwtDecodeReq
 # module that uses it: a patch here changes nothing there. Not re-exported, so that an old patch fails:
 # ``_proxy_listening``, ``_SCAN_CHUNK_ROWS``, ``_SCAN_MAX_ROWS``, ``_intruder_flush``, ``_run_subdomains``.
 from blackwall.web.authz_routes import _authz_history, authz_selection  # noqa: F401
-from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _in_scope  # noqa: F401
+from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _in_scope, req_lang  # noqa: F401
 from blackwall.web.intruder_routes import (  # noqa: F401
     MAX_CONCURRENCY, _intruder_cases, _intruder_url, _prune_jobs, api_intruder_result,
 )
@@ -212,8 +212,8 @@ def _shutdown() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Error-message i18n: endpoints raise a Turkish `detail`; if the client cookie
-# (lang=en) is set, the response is translated to English. Endpoints are not
+# Error-message i18n: endpoints raise a Turkish `detail`; for a client that wants
+# English (common.req_lang: the lang cookie, else Accept-Language) it is translated. Endpoints are not
 # touched and `data.detail` stays a string (the frontend contract is preserved).
 # ---------------------------------------------------------------------------
 _ERR_EN = {
@@ -279,6 +279,8 @@ _ERR_EN_PREFIX = {
     "Geçersiz regex: ": "Invalid regex: ",
     "Geçersiz base64: ": "Invalid base64: ",
     "Eklenti hatası: ": "Plugin error: ",
+    "Geçersiz tercih: ": "Invalid preference: ",
+    "Tercihler kaydedilemedi: ": "Preferences could not be saved: ",
     "Bilinmeyen seçenek: ": "Unknown option: ",
     "JWT çözülemedi: ": "JWT decode failed: ",
     "İmzalama başarısız: ": "Signing failed: ",
@@ -314,8 +316,8 @@ def _translate_detail(detail: str) -> str:
 @app.exception_handler(HTTPException)
 async def _localized_http_exception(request: Request, exc: HTTPException):
     detail = exc.detail
-    if isinstance(detail, str) and request.cookies.get("lang") == "en":
-        detail = _translate_detail(detail)
+    if isinstance(detail, str) and req_lang(request) == "en":
+        detail = getattr(exc, "detail_en", None) or _translate_detail(detail)
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": detail},
@@ -345,13 +347,23 @@ agentpolicy.set_job_canceller(_agent_job_cancel)
 # ---------------------------------------------------------------------------
 # Statik UI
 # ---------------------------------------------------------------------------
-_LOGIN_PAGE = """<!doctype html><meta charset="utf-8"><title>Blackwall</title>
+_LOGIN_PAGE = """<!doctype html><html lang="{lang}"><meta charset="utf-8"><title>Blackwall</title>
 <body style="background:#080103;color:#c9b8bd;font:15px/1.5 monospace;padding:3em">
 <h1 style="color:#ff2b4a">Blackwall</h1>
-<p>This page needs the one-time login URL that Blackwall printed when it started
+{text}</body></html>"""
+_LOGIN_TEXT = {"en": """<p>This page needs the one-time login URL that Blackwall printed when it started
 (<code>http://127.0.0.1:PORT/login?launch=...</code>). The desktop window opens it by itself.</p>
 <p>Lost it? Restart Blackwall, or ask a logged-in session for a new one
-(<code>POST /api/auth/launch-url</code>).</p></body>"""
+(<code>POST /api/auth/launch-url</code>).</p>""", "tr": """<p>Bu sayfa, Blackwall'ın açılırken yazdırdığı tek kullanımlık giriş adresini ister
+(<code>http://127.0.0.1:PORT/login?launch=...</code>). Masaüstü penceresi onu kendisi açar.</p>
+<p>Adresi kaybettin mi? Blackwall'ı yeniden başlat ya da oturumu açık bir pencereden yenisini iste
+(<code>POST /api/auth/launch-url</code>).</p>"""}
+
+
+def _login_hint(request: Request) -> HTMLResponse:
+    lang = req_lang(request, "en")
+    return HTMLResponse(_LOGIN_PAGE.format(lang=lang, text=_LOGIN_TEXT[lang]), status_code=401,
+                        headers={"cache-control": "no-store", "vary": "Cookie, Accept-Language"})
 
 
 def _is_human_browser(request: Request) -> bool:
@@ -365,7 +377,7 @@ def index(request: Request):
     """The UI. The human token is NEVER set here: the cookie is only handed out by ``/login`` against the
     one-time launch secret (a browser that already has the cookie gets the page; anyone else a hint)."""
     if not _is_human_browser(request) or not security.cookie_token_ok(request.cookies.get(security.TOKEN_COOKIE, "")):
-        return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
+        return _login_hint(request)
     resp = FileResponse(STATIC_DIR / "index.html")
     resp.headers["cache-control"] = "no-store"
     return resp
@@ -375,11 +387,14 @@ def index(request: Request):
 def login(request: Request, launch: str = ""):
     """Swap the one-time launch secret for the UI cookie, then show the UI (the secret leaves the URL)."""
     if not _is_human_browser(request) or not security.consume_launch_secret(launch):
-        return HTMLResponse(_LOGIN_PAGE, status_code=401, headers={"cache-control": "no-store"})
+        return _login_hint(request)
     resp = RedirectResponse("/", status_code=303)
     resp.headers["cache-control"] = "no-store"
     cookie = security.login_cookie(request.cookies.get(security.TOKEN_COOKIE, ""), request.headers.get("host", ""))
     resp.set_cookie(security.TOKEN_COOKIE, cookie, httponly=True, samesite="strict", path="/")
+    saved = uiprefs.lang()
+    if saved and request.cookies.get("lang") not in ("tr", "en"):      # a window that starts empty: its last language
+        resp.set_cookie("lang", saved, max_age=31536000, samesite="lax", path="/")
     return resp
 
 

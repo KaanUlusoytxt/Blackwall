@@ -741,12 +741,12 @@ def _read_model(tool: str, body: bytes):
 
 
 _METHOD_TOKEN = re.compile(r"[A-Za-z]+")
-_BAD_CHARS = ("Cc", "Cf", "Zl", "Zp")
+_BAD_CHARS = ("Cc", "Cf", "Zl", "Zp", "Cs")      # Cs: a lone surrogate, which no JSON answer can carry
 
 
 def clean_text(s: Any, limit: int = 0) -> str:
     """Text for a human to read in an approval: control characters, bidi overrides / isolates and other
-    format characters removed (they could reorder or hide what is shown), optionally clipped."""
+    format characters removed (they could reorder or hide what is shown), lone surrogates too; optionally clipped."""
     out = "".join(c for c in str(s if s is not None else "") if unicodedata.category(c) not in _BAD_CHARS)
     return out if not limit or len(out) <= limit else out[:limit] + "..."
 
@@ -775,9 +775,10 @@ def override_unsafe(headers) -> Optional[str]:
     return None
 
 
-def _fact(method: str, line: str, connect: str, body_len: int, headers, why=()) -> dict:
+def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), raw=None) -> dict:
     """One concrete request as the human will read it. ``unsafe``: a state-changing method, OR something that
-    can put more on the wire than its first line says (the verbatim path, Transfer-Encoding)."""
+    can put more on the wire than its first line says (the verbatim path, Transfer-Encoding). ``raw``: its
+    (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary."""
     why = list(why)
     framing = []
     for k, v in headers or ():
@@ -792,20 +793,26 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=()) 
     m = (method or "").strip()
     return {"method": clean_text(m.upper(), 40), "line": clean_text(redact(line, 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
-            "unsafe": method_is_unsafe(m) or bool(why)}
+            "unsafe": method_is_unsafe(m) or bool(why), "raw": raw}
 
 
 def _fact_from_text(text: str, connect: str, why=()) -> dict:
     """A concrete request text (Intruder / Race): read with the parser the engine sends with."""
-    from blackwall import tools
+    from blackwall import httpsend, tools
     norm = (text or "").replace("\r\n", "\n").lstrip("\n")
     line = norm.split("\n", 1)[0]
     try:
-        method, _path, headers, body = tools.parse_request(text)
+        method, path, headers, body = tools.parse_request(text)
     except ValueError:
         return _fact(line.split(None, 1)[0] if line.split() else "", line, connect, 0, [],
-                     list(why) + ["unparseable request (the engine refuses it)"])
-    return _fact(method, line, connect, len(body or b""), headers, why)
+                     list(why) + ["unparseable request (the engine refuses it)"], (connect, [], norm.encode("utf-8", "replace")))
+    body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body)) or b""      # as Intruder / Race send it
+    return _fact(method, line, connect, len(body), headers, why, (_full_url(connect, path), headers, body))
+
+
+def _full_url(connect: str, target: str) -> str:
+    """The URL of a request line's target sent to ``connect``; an absolute-form target is one already."""
+    return connect + target if target.startswith("/") else target
 
 
 def _url_target(url: str) -> str:
@@ -828,12 +835,12 @@ def _render(facts: list[dict]) -> tuple[list[str], dict]:
     never dropped silently; identical requests are folded into one line with a count."""
     groups: dict[tuple, int] = {}
     for f in facts:
-        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"])
+        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"], f.get("varies"))
         groups[k] = groups.get(k, 0) + 1
 
     def row(k, n):
-        _u, _m, line, connect, body, framing, why = k
-        extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in why]
+        _u, _m, line, connect, body, framing, why, varies = k
+        extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in (*why, varies) if w]
         return f"  [{n}x] {line}  ->  {connect}  | " + "; ".join(extra)
 
     unsafe = [(k, n) for k, n in groups.items() if k[0]]
@@ -891,7 +898,7 @@ def _authz_fact(base) -> dict:
     except ValueError:
         target = "?"
     return _fact(base.method, f"{base.method} {mask_url(target)} HTTP/1.1", _url_target(base.url), len(base.body or b""),
-                 base.headers)
+                 base.headers, raw=(base.url, base.headers, base.body or b""))
 
 
 def authz_write_key(_flow_id: int, base) -> Optional[str]:
@@ -934,9 +941,10 @@ def _with_headers(base, headers: list):
     return active.Base(base.method, base.url, [h for h in base.headers if h[0].lower() not in names] + headers, base.body)
 
 
-def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
+def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[dict]]:
     """(cost, approval text lines, summary, needs the unsafe_method category, ``authz_write_key`` of every
-    state-changing request) of a run_authz call: the requests ``authz.test_request`` sends for each selected flow."""
+    state-changing request, the ``_fact`` of every replay) of a run_authz call: the requests ``authz.test_request``
+    sends for each selected flow."""
     from blackwall import authz
     cap = max(1, min(int(b["max_requests"]), 1000))
     nflows, bases = _authz_flows(b, cap)
@@ -977,7 +985,16 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset]:
     summ = {"host": b.get("host"), "flows": flows, "max_requests_est": cost,
             "methods": sorted({clean_text(str(base.method or "").upper(), 40) for _f, base in bases})[:10],
             "resend_original": bool(b.get("resend_original"))}
-    return cost, lines, summ, unsafe, frozenset(k for f, base in bases if (k := authz_write_key(f, base)))
+    return cost, lines, summ, unsafe, frozenset(k for f, base in bases if (k := authz_write_key(f, base))), facts
+
+
+_FOLDED = re.compile(r"""^header line kept as written: ['"](?: |\\t).*""", re.S)
+
+
+def _reason(text: str) -> str:
+    """A reason of ``rawrequest.raw_reasons`` for the approval text. It quotes the header line: a folded one can be the
+    value of the ``Authorization`` line above it, so it is not quoted; any other follows ``redact``."""
+    return redact(_FOLDED.sub("folded header line kept as written", text))
 
 
 def _plan_send_request(m) -> tuple[int, list[dict], dict]:
@@ -1006,9 +1023,12 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         parts = line.split()
         if len(parts) < 2:
             raise BadArgs(f"invalid request line: {clean_text(line, 100)!r} (expected 'METHOD target [HTTP/x]')")
-        why = ["sent byte for byte (verbatim path): " + "; ".join(plan["reasons"][:4])]
-        fact = _fact(parts[0] if parts else "", line, connect, len(wire.partition(b"\r\n\r\n")[2]),
-                     [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why)
+        why = ["sent byte for byte (verbatim path): " + "; ".join(list(dict.fromkeys(map(_reason, plan["reasons"])))[:4])]
+        sent_body = wire.partition(b"\r\n\r\n")[2]
+        fact = _fact(parts[0] if parts else "", line, connect, len(sent_body),
+                     [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why,
+                     # every line as it is, one without a colon too
+                     (_full_url(connect, parts[1]), [h.partition(":")[::2] for h in head.split("\n")[1:]], sent_body))
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
         # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
@@ -1026,7 +1046,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
             line = f"{plan['method']} {u.path or '/'}" + (f"?{u.query}" if u.query else "") + " HTTP/1.1"
         except ValueError:
             line = f"{plan['method']} ?"
-        facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), headers)]
+        facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), headers,
+                       raw=(plan["url"], headers, plan["body"] or b""))]
     f0 = facts[0]
     summ = {"connect": f0["connect"], "method": f0["method"], "url": _url_summary(m.url or m.target or ""),
             "headers": sorted({str(h[0]) for h in (m.headers or []) if h})[:20], "body_bytes": f0["body"],
@@ -1062,6 +1083,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     if len(cases) > eng.MAX_REQUESTS:
         raise BadArgs(f"{len(cases)} requests; the limit is {eng.MAX_REQUESTS}")
     rec_why: tuple = ()
+    varies = None
     if rec:
         # Recursive grep: the engine sends the (processed) ``initial`` first and whatever the regex takes from
         # the previous response after it. Judge the first request as it will really go out, and treat the
@@ -1074,7 +1096,12 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         cases = [[first] for _ in cases]
         if not _BODY_START.search((segments[0] if segments else "").lstrip("\r\n")):
             rec_why = ("recursive grep: later payloads come from the response",)
+        if len(cases) > 1:          # wherever the position is, the first request says nothing about the others
+            varies = (f"recursive grep: only the first of {len(cases)} requests is known; the target's answers decide "
+                      f"what the others carry at the marked position")
+    from blackwall import approvalview
     facts = []
+    shown: dict = {True: set(), False: set()}
     for values in cases:
         concrete = tools.build_request(segments, values)
         connect = "?"
@@ -1083,7 +1110,16 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
             connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
         except ValueError:
             pass
-        facts.append(_fact_from_text(concrete, connect, rec_why))
+        fact = _fact_from_text(concrete, connect, rec_why)
+        # thousands of requests: only those a human will be shown keep their body, the others just their identity
+        fact["same"] = approvalview.digest(fact)
+        fact["varies"] = varies
+        kept = shown[fact["unsafe"]]
+        if fact["same"] in kept or len(kept) >= approvalview.MAX_REQUESTS:
+            fact["raw"] = None
+        else:
+            kept.add(fact["same"])
+        facts.append(fact)
     per = _hops(m.follow_redirects)
     cost = len(cases) * per
     sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))
@@ -1250,9 +1286,33 @@ def _check_exploit(b: dict, action: str) -> None:
         raise BadArgs(f"{action} needs a non-empty html body")
 
 
+def _exploit_fact(m, action: str) -> dict:
+    """The first request ``pocgen.send_to_exploit_server`` makes for a call that writes: the form POST, or the GET of
+    the stored page (VIEW_EXPLOIT without html)."""
+    import httpx
+    from blackwall import pocgen
+    u = httpx.URL(m.server.strip())
+    path = m.path if m.path.startswith("/") else "/" + m.path
+    if action == "VIEW_EXPLOIT" and not m.html.strip():
+        method, url, headers, body = "GET", str(u.copy_with(path=path, query=None, fragment=None)), [], b""
+    else:
+        method, url = "POST", str(u.copy_with(path="/", query=None, fragment=None))
+        headers = [("Content-Type", "application/x-www-form-urlencoded")]
+        body = pocgen.exploit_form(path, m.head, m.html, action, u.scheme == "https")
+    why = []
+    if method == "POST":
+        why.append(f"exploit server write ({action})")
+        if action != "STORE":
+            why.append("then up to 3 redirects on the same host are followed (GET)")
+        if action in pocgen._ACTION_PATH:
+            why.append(f"the page is delivered to the victim: GET {pocgen._ACTION_PATH[action]}")
+    return _fact(method, "", _url_target(url), len(body), headers, why, (url, headers, body))
+
+
 def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
+    shown: Optional[list[dict]] = None          # concrete requests of a call without ``facts``, for the human's view
     detail: list[str] = []
     judged: Optional[tuple[frozenset, int]] = None
     if tool == "send_request":
@@ -1263,7 +1323,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cost, facts, summ = _plan_race(m)
         cats.append("race")
     elif tool == "run_authz":
-        cost, detail, summ, unsafe, writes = _plan_authz(b)
+        cost, detail, summ, unsafe, writes, shown = _plan_authz(b)
         if unsafe:
             cats.append("unsafe_method")        # replays of state-changing flows (low / no / privileged session)
         judged = (writes, summ["flows"])
@@ -1279,6 +1339,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         hosts = len(f["entries"]) or max_hosts
         cost = hosts * len(f["schemes"]) * _hops(bool(b["follow_redirects"]))   # a redirect hop is a request too
         summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
+        shown = [_fact("GET", "", _url_target(u), 0, (), raw=(u, [], b""))
+                 for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
     elif tool in ("crawl", "discover_content"):
         cost, summ = _plan_target(tool, m, b)
     elif tool == "exploit_server":
@@ -1291,6 +1353,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
                 "html_bytes": len(b.get("html") or "")}
         if action in ("STORE", "DELIVER_TO_VICTIM", "VIEW_EXPLOIT"):     # VIEW_EXPLOIT posts the form too
             cats.append("exploit_write")
+            shown = [_exploit_fact(m, action)]
     elif tool in ("browser_open", "browser_nav"):
         cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
         summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
@@ -1335,7 +1398,9 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
     return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
-            "canon": b if m is not None else None, "authz_judged": judged}
+            "canon": b if m is not None else None, "authz_judged": judged,
+            "shown": facts if facts is not None else shown or [],
+            "count": len(facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}
 
 
 def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
@@ -1379,10 +1444,14 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     else:                                               # e.g. the requests the engine builds itself (differential)
         detail[1:1] = [clean_text(line, 300) for line in notes or ()]
     d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
+         "shown": facts, "count": len(facts),
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}
+    # the ids alone do not name the requests: another project gives them to other flows
+    from blackwall import approvalview
     fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/{action}", b"",
-                     {"proof": proof, "flows": flow_ids, "plan": lines, **(extra or {})})
+                     {"proof": proof, "flows": flow_ids, "plan": lines,
+                      "wire": [approvalview.digest(f) for f in facts], **(extra or {})})
     run = get_run(key, label)
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     if decision != "allowed":
@@ -1499,12 +1568,16 @@ def _sweep(now: Optional[float] = None) -> None:
             if a["status"] in ("pending", "approved") and now > a.get("expires", now + 1):
                 a["status"] = "expired"
                 a["decided"] = a["decided"] or now
+                a.pop("view", None)
 
 
-def list_approvals(status_filter: Optional[str] = None) -> list[dict]:
+def list_approvals(status_filter: Optional[str] = None, details: bool = False) -> list[dict]:
+    """``details``: a pending row gets ``request_details`` (``approvalview.view``: header values and body). For the
+    human's endpoint only; ``status`` (what an agent reads), the audit log and the messages never carry it."""
     _sweep()
     with _lock:
-        rows = [_public(a) for a in _approvals.values() if not status_filter or a["status"] == status_filter]
+        rows = [_public(a) | ({"request_details": a["view"]} if details and a.get("view") else {})
+                for a in _approvals.values() if not status_filter or a["status"] == status_filter]
     return sorted(rows, key=lambda r: r["created"], reverse=True)
 
 
@@ -1519,6 +1592,7 @@ def decide(approval_id: str, approve: bool) -> Optional[dict]:
             raise ValueError(f"approval {approval_id} is already {a['status']}")
         a["status"] = "approved" if approve else "denied"
         a["decided"] = time.time()
+        a.pop("view", None)             # only a pending request keeps its bytes in memory
         if approve:
             a["expires"] = a["decided"] + APPROVAL_TTL      # the grant is good for 30 minutes, once
         return _public(a)
@@ -1729,7 +1803,9 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 what = f"{tool} {clean_text(json.dumps(d['summary'], ensure_ascii=False))}"
                 if d.get("detail"):
                     what += "\n" + "\n".join(d["detail"])
+                from blackwall import approvalview
                 _approvals[aid] = {"id": aid, "key": run.id, "run_id": run.label, "tool": tool, "fp": fp,
+                                   "view": approvalview.view(d["shown"], d["count"], cost),
                                    "status": "pending", "what": what, "why": why, "categories": cats,
                                    "created": now, "decided": None, "expires": now + APPROVAL_TTL}
                 msg = (f"pending approval {aid}: {tool} needs human approval ({why}). Ask the user to approve it "

@@ -14,7 +14,7 @@ Checks (each stops at the first confirmed finding for that insertion point):
     time-based (see below),
     out-of-band (Oracle/MSSQL/PostgreSQL/MySQL payloads) when an OAST session runs.
   * Reflected XSS — a canary finds the reflection, its context (HTML text, comment,
-    title/textarea/style, attribute with its quote, script string with its quote)
+    raw text such as title/textarea/style, attribute with its quote, script string with its quote)
     decides the probe, and the probe must come back unencoded *in that same context*.
     A bare reflection in a URL attribute, an event handler or script code is
     reported as tentative.
@@ -54,7 +54,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import html
 import json
 import statistics
 import random
@@ -64,14 +63,16 @@ import socket
 import string
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html.entities import codepoint2name
+from itertools import islice
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 
 import httpx
 
-from blackwall import passive
+from blackwall import agentpolicy, httpsend, passive
+from blackwall.htmlread import XssCtx, contexts, unescape
 
 # -- issue catalog (merged into the shared Issues catalog) --------------------------
 passive.CATALOG.update({
@@ -158,7 +159,7 @@ WININI = re.compile(r"(?i)\[fonts\]|; for 16-bit app support")
 
 def _file_hit(text: str, *patterns: re.Pattern) -> Optional[tuple[str, str]]:
     """(text, match) of a known file's content, also when the page shows it HTML-encoded (root&#x3a;x&#x3a;0)."""
-    for t in (text, html.unescape(text)) if "&" in text else (text,):
+    for t in (text, unescape(text)) if "&" in text else (text,):
         for p in patterns:
             m = p.search(t)
             if m:
@@ -568,11 +569,20 @@ def _echo_regex(payload: str) -> str:
     return "|".join("".join(_echo_forms(c, w) for c in payload) for w in ways)
 
 
+_ALNUM_RUN = re.compile(r"[0-9A-Za-z]+")
+
+
 def strip_reflections(text: str, payloads: tuple[str, ...] | list[str]) -> str:
-    """``text`` without the payloads as the page may echo them (raw, HTML-, URL- or JSON-encoded)."""
+    """``text`` without the payloads as the page may echo them (raw, HTML-, URL- or JSON-encoded). The regex takes
+    len(text) * len(payload) steps on a page that repeats the payload's start, so it is left out where the answer is
+    known without it: letters and digits are echoed as they are, and every encoded form starts with & % \\ or +."""
     for p in payloads:
-        if p:
+        if not p or max(_ALNUM_RUN.findall(p), key=len, default="") not in text:
+            continue
+        if any(c in text for c in "&%\\") or ("+" in text and " " in p):
             text = re.sub(_echo_regex(p), "", text)
+        else:
+            text = text.replace(p, "")
     return text
 
 
@@ -994,194 +1004,36 @@ TIME_CHECK_FUNCS = {"sqli": check_sqli_time, "cmdi": check_cmdi_time, "nosqli": 
 
 
 # -- reflected XSS: where does the reflection land? ---------------------------------------
-_XSS_WINDOW = 20_000                       # characters before a reflection that are parsed
-_RAW_TEXT_TAGS = ("title", "textarea", "style")
 _URL_ATTRS = frozenset({"href", "src", "action", "formaction", "data", "poster", "background",
                         "srcdoc", "xlink:href"})
-_TAG_OPEN = re.compile(r"<[a-z]")
-
-
-@dataclass(frozen=True)
-class XssCtx:
-    kind: str           # html | comment | rawtext | attr | script
-    quote: str = ""     # open quote (attr value / JS string), "//" or "/*" in a JS comment, "" if none
-    tag: str = ""       # rawtext element
-    attr: str = ""      # attribute name ("" if the reflection is not in a value)
-
-
-_ASCII_LOWER = {c: c + 32 for c in range(ord("A"), ord("Z") + 1)}
-_JS_REGEX_BEFORE = frozenset("(,=:[!&|?{};+-*%<>~^")
-
-
-def ascii_lower(s: str) -> str:
-    """Lower case as HTML has it: only A-Z. ``str.lower`` also turns the Kelvin sign into k and changes the length of
-    some text."""
-    return s.translate(_ASCII_LOWER)
-
-
-def _js_open_quote(code: str) -> str:
-    """State at the end of the JS ``code``: the quote of an open string (' " `), ``//`` / ``/*`` inside a
-    comment, "" in code. Honours escapes, ``//`` and ``/* */`` comments, the HTML-like ``<!--`` and line-start
-    ``-->`` comments (legacy ``<script><!-- ... //-->``) and regex literals (heuristic: a ``/`` where an
-    operand is expected), so a quote in a comment or a regex does not look like an open string."""
-    st, i, n = "", 0, len(code)
-    prev = ""                                   # last significant code character ("" at a line start / start)
-    line_start = True                           # only whitespace / comments since the last newline
-    no_regex = 0                                # no regex literal starts before this position
-    while i < n:
-        ch = code[i]
-        if st in ("'", '"', "`"):
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == st:
-                st, prev = "", ch
-            elif ch == "\n" and st != "`":     # a string never spans a raw newline (a syntax error otherwise)
-                st, prev, line_start = "", "", True
-        elif st == "//":
-            if ch == "\n":
-                st, line_start = "", True
-        elif st == "/*":
-            if code.startswith("*/", i):
-                st = ""
-                i += 2
-                continue
-        else:
-            if ch in "\"'`":
-                st, line_start = ch, False
-            elif code.startswith("//", i) or code.startswith("/*", i):
-                st = code[i:i + 2]
-                i += 2
-                continue
-            elif code.startswith("<!--", i) or (line_start and code.startswith("-->", i)):
-                st = "//"
-                i += 3
-                continue
-            elif ch == "/" and i >= no_regex and (prev == "" or prev in _JS_REGEX_BEFORE):
-                j, cls = i + 1, False           # skip a regex literal: /.../ with \ escapes and [...] classes
-                while j < n and code[j] != "\n":
-                    c2 = code[j]
-                    if c2 == "\\":
-                        j += 2
-                        continue
-                    if c2 == "[":
-                        cls = True
-                    elif c2 == "]":
-                        cls = False
-                    elif c2 == "/" and not cls:
-                        break
-                    j += 1
-                if j >= n:                      # still open at the end: treat as code, not a string
-                    return ""
-                if code[j] == "/":
-                    i, prev, line_start = j + 1, "/", False
-                    continue
-                prev = "/"                      # a newline before the closing /: it was a division after all, and
-                no_regex = j                    # the line is not read again for its other slashes
-            elif ch == "\n":
-                prev, line_start = prev, True
-            elif not ch.isspace():
-                prev, line_start = ch, False
-        i += 1
-    return st
-
-
-def _in_tag(tagtext: str) -> Optional[str]:
-    """For text starting at a '<name', the open attribute quote ("" if none) while still
-    inside the tag, or None if the tag was already closed by an unquoted '>'. A quote opens a value
-    only right after ``=`` (``<a title=a"b`` is an unquoted value holding a quote, not a quoted one)."""
-    q, last = "", ""
-    for ch in tagtext:
-        if q:
-            if ch == q:
-                q, last = "", ch
-        elif ch in "\"'" and last == "=":
-            q = ch
-        elif ch == ">":
-            return None
-        elif not ch.isspace():
-            last = ch
-    return q
-
-
-_NAME_END = " \t\n\f\r/>"                    # one of these ends a tag name: </title<b> and <title-x> are other tags
-_RAW_OPEN = re.compile(rf"<(script|style|textarea|title)(?=[{_NAME_END}])")
-_RAW_CLOSE = {t: re.compile(rf"</{t}(?=[{_NAME_END}])") for t in ("script", *_RAW_TEXT_TAGS)}
-# the attribute whose value is open at the end of a tag's text; each run of name characters is tried only once
-_ATTR_NAME = r"(?<![-a-z0-9_:.])[-0-9.]*([a-z_:][-a-z0-9_:.]*)\s*=\s*"
-_ATTR_QUOTED = re.compile(_ATTR_NAME + "$")
-_ATTR_UNQUOTED = re.compile(_ATTR_NAME + r"[^\s\"'>=]*$")
-
-
-def _rfind_tag(lw: str, tag: str) -> int:
-    """Where the last ``tag`` (``<name`` or ``</name``) with a complete name starts, or -1."""
-    at = lw.rfind(tag)
-    while at >= 0 and lw[at + len(tag):at + len(tag) + 1] not in tuple(_NAME_END):
-        at = lw.rfind(tag, 0, at)
-    return at
-
-
-def _mask_raw(lw: str) -> str:
-    """``lw`` (lower case) with the bodies of closed script / style / textarea / title elements blanked (same length):
-    a ``<!--``, a quote or a ``<b`` inside them is text of that element, not markup. Linear: an end tag that is not
-    there is looked for once."""
-    out, done, pos, unclosed = [], 0, 0, set()
-    while m := _RAW_OPEN.search(lw, pos):
-        pos = m.end()
-        if m[1] in unclosed:
-            continue
-        gt = lw.find(">", pos)
-        if gt < 0:
-            break
-        end = _RAW_CLOSE[m[1]].search(lw, gt)
-        if not end:
-            unclosed.add(m[1])
-            continue
-        out += [lw[done:gt + 1], " " * (end.start() - gt - 1)]
-        done = pos = end.start()
-    return "".join(out) + lw[done:]
 
 
 def xss_context(text: str, pos: int) -> XssCtx:
-    """Parsing context of ``text`` at ``pos`` (a light HTML tokenizer, enough for scanning)."""
-    start = max(0, pos - _XSS_WINDOW)
-    w = text[start:pos]
-    lw = ascii_lower(w)
-    so = _rfind_tag(lw, "<script")
-    if so > _rfind_tag(lw, "</script"):
-        gt = lw.find(">", so)
-        before = _mask_raw(lw[:so])
-        # inside a script element a <!-- does not open a comment (only JS's own line comment); the open
-        # <script itself only counts when it is not inside an HTML comment
-        if gt != -1 and not before.rfind("<!--") > before.rfind("-->"):
-            return XssCtx("script", quote=_js_open_quote(w[gt + 1:]))
-    lw = _mask_raw(lw)
-    if lw.rfind("<!--") > lw.rfind("-->"):
-        return XssCtx("comment")
-    for tag in _RAW_TEXT_TAGS:
-        o = _rfind_tag(lw, "<" + tag)
-        if o > _rfind_tag(lw, "</" + tag) and lw.find(">", o) != -1:
-            return XssCtx("rawtext", tag=tag)
-    opens = list(_TAG_OPEN.finditer(lw))
-    if opens:
-        lt = opens[-1].start()
-        tagtext = lw[lt:]
-        q = _in_tag(tagtext)
-        if q is not None:
-            m = _ATTR_QUOTED.search(tagtext[:tagtext.rfind(q)]) if q else _ATTR_UNQUOTED.search(tagtext)
-            return XssCtx("attr", quote=q, attr=m.group(1) if m else "")
-    return XssCtx("html")
+    """Parsing context of ``text`` at ``pos`` (the whole page is read up to there, see ``htmlread``)."""
+    return contexts(text, [pos])[0]
+
+
+def _starts(text: str, needle: str, limit: int = 10) -> list[int]:
+    return [m.start() for m in islice(re.finditer(re.escape(needle), text), limit)]
 
 
 def describe_xss_context(c: XssCtx) -> str:
+    if c.doubt:
+        return f"{describe_xss_context(replace(c, doubt=''))} ({c.doubt})"
+    if c.js_doubt:
+        return f"{describe_xss_context(replace(c, js_doubt=''))} (the JS around it proves nothing: {c.js_doubt})"
+    if c.kind == "cdata":
+        return "a CDATA section inside <svg> or <math>"
     if c.kind == "html":
         return "an HTML text node"
     if c.kind == "comment":
         return "an HTML comment"
     if c.kind == "rawtext":
-        return f"the raw text of a <{c.tag}> element"
+        return f"the raw text of a <{c.tag}> element" + " that is not run as JS" * (c.tag == "script")
     if c.kind == "attr":
-        name = f"the {c.attr} attribute" if c.attr else "a tag"
+        if c.tag == "<":
+            return "the name of a tag"
+        name = f"the {c.attr} attribute" if c.attr else "an end tag" if c.tag else "a tag"
         return f"a {c.quote}-quoted value of {name}" if c.quote else f"an unquoted value of {name}"
     if c.quote in ("//", "/*"):
         return "a JS comment inside <script>"
@@ -1193,7 +1045,7 @@ def xss_breakout_hint(c: XssCtx) -> str:
     return _xss_probes(c, "zq")[0][0]
 
 
-_BREAK_CHARS = "<>\"'"
+_BREAK_CHARS = "<>\"'`{/\n\r"
 
 
 def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool, list[XssCtx]]:
@@ -1202,18 +1054,18 @@ def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool
     starts. A quote in a text node or in a value quoted with the other quote, a < inside <textarea>/<title>/
     <style> or a JS string, an escaped quote in a JS string: no change, so the echo proves nothing. Moving
     only into an HTML or JS comment does not count either. Returns (breaks, contexts the marker starts in)."""
-    seen: list[XssCtx] = []
     n = len(marker)
-    ks = sorted({n} | {j + d for j, ch in enumerate(marker) if ch in _BREAK_CHARS for d in (1, 2) if j + d <= n})
-    for i, m in enumerate(re.finditer(re.escape(marker), text)):
-        if i >= limit:
-            break
-        c0 = xss_context(text, m.start())
+    ks = [0, *sorted({n} | {j + d for j, ch in enumerate(marker) if ch in _BREAK_CHARS for d in (1, 2) if j + d <= n})]
+    at = contexts(text, [i + k for i in _starts(text, marker, limit) for k in ks])
+    seen: list[XssCtx] = []
+    for i in range(0, len(at), len(ks)):
+        c0 = at[i]
         if c0 not in seen:
             seen.append(c0)
-        for k in ks:
-            c = xss_context(text, m.start() + k)
-            if (c.kind, c.quote, c.tag) == (c0.kind, c0.quote, c0.tag):
+        for c in at[i + 1:i + len(ks)]:
+            if c0.doubt or c.doubt or _place(c) == _place(c0):
+                continue
+            if c.kind == c0.kind == "script" and (c0.js_doubt or c.js_doubt):
                 continue
             if c.kind == "comment" or (c.kind == "script" and c.quote in ("//", "/*")):
                 continue
@@ -1221,15 +1073,16 @@ def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool
     return False, seen
 
 
+def _place(c: XssCtx) -> tuple[str, str, str]:
+    """What must change for a breakout. Attributes of an end tag do nothing: it counts as the text around it. So does a
+    CDATA section: behind ]]> it takes a tag to change something."""
+    if c.kind == "cdata" or (c.kind == "attr" and c.tag == "/"):
+        return "html", "", ""
+    return c.kind, c.quote, "" if c.kind == "script" else c.tag
+
+
 def _xss_contexts(text: str, canary: str, limit: int = 3) -> list[XssCtx]:
-    out: list[XssCtx] = []
-    for i, m in enumerate(re.finditer(re.escape(canary), text)):
-        if i >= 10 or len(out) >= limit:
-            break
-        c = xss_context(text, m.start())
-        if c not in out:
-            out.append(c)
-    return out
+    return list(dict.fromkeys(contexts(text, _starts(text, canary))))[:limit]
 
 
 def _xss_probes(c: XssCtx, mark: str) -> list[tuple[str, str, bool]]:
@@ -1240,32 +1093,34 @@ def _xss_probes(c: XssCtx, mark: str) -> list[tuple[str, str, bool]]:
         return [(f"--><{mark}>", f"--><{mark}>", False)]
     if c.kind == "rawtext":
         return [(f"</{c.tag}><{mark}>", f"</{c.tag}><{mark}>", False)]
+    if c.kind == "cdata":
+        return [(f"]]><{mark}>", f"]]><{mark}>", False)]
+    if c.kind == "attr" and c.tag == "/":        # inside an end tag: another attribute there does nothing
+        return [(f"{c.quote}><{mark}>", f"{c.quote}><{mark}>", True)]
     if c.kind == "attr":
         if c.quote:
             return [(f"{c.quote} {mark}=1", f"{c.quote} {mark}=1", True)]
         return [(f" {mark}=1", f" {mark}=1", True), (f"><{mark}>", f"><{mark}>", True)]
     # script
-    probes = [(f"</script><{mark}>", f"</script><{mark}>", False)]
+    out = "]]>" if c.tag == "cdata" else "</script>"
+    probes = [(f"{out}<{mark}>", f"{out}<{mark}>", False)]
     if c.quote == "/*":                   # inside a JS block comment
         probes.insert(0, (f"*/;{mark}(1);/*", f"*/;{mark}(1);", True))
     elif c.quote == "//":                 # inside a JS line comment: only a raw newline ends it
         probes.insert(0, (f"\n;{mark}(1);", f"\n;{mark}(1);", True))
     elif c.quote:
+        if c.quote == "`":
+            probes.insert(0, (f"${{{mark}}}", f"${{{mark}}}", True))
         probes.insert(0, (f"{c.quote}-{mark}-{c.quote}", f"{c.quote}-{mark}", True))
     else:
         probes.insert(0, (f";{mark}(1);", f";{mark}(1);", True))
     return probes
 
 
-def _found_in_context(text: str, literal: str, c: XssCtx, same_quote: bool) -> bool:
-    """``literal`` occurs at a position whose context is ``c`` (kind, and quote if asked)."""
-    for i, m in enumerate(re.finditer(re.escape(literal), text)):
-        if i >= 10:
-            break
-        at = xss_context(text, m.start())
-        if at.kind == c.kind and (not same_quote or at.quote == c.quote):
-            return True
-    return False
+def _found_in_context(text: str, literal: str, c: XssCtx, same_quote: bool) -> list[XssCtx]:
+    """The contexts at which ``literal`` occurs that are ``c`` (kind and element, and quote if asked)."""
+    return [at for at in contexts(text, _starts(text, literal))
+            if at.kind == c.kind and at.tag == c.tag and (not same_quote or at.quote == c.quote)]
 
 
 def _tentative(c: XssCtx) -> Optional[str]:
@@ -1290,7 +1145,11 @@ async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
             rr = await c.attack(ip, payload)
             # canary + literal contiguous: an escape inserted between them (\' in a JS
             # string) or any encoding breaks the match.
-            if _found_in_context(rr.text, canary + literal, ctx, same_quote):
+            found = _found_in_context(rr.text, canary + literal, ctx, same_quote)
+            doubts = [at.doubt or (at.js_doubt if same_quote else "") for at in found]
+            if found and all(doubts):
+                tentative = tentative or (f"the probe came back unencoded, but {doubts[0]}", rr)
+            elif found:
                 where = ctx.kind + (f" ({ctx.attr})" if ctx.attr else "") + (f" quote {ctx.quote}" if ctx.quote else "")
                 c.report("xss", ip, payload, f"context: {where}; probe returned unencoded in the same context: "
                          f"{_snippet(rr.text, literal, 60)}", rr, "firm")
@@ -1299,9 +1158,10 @@ async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
             # The value may *be* the URL: try a javascript: URL as the whole value.
             js = f"javascript:bwx{_rand(5)}(1)"
             rr = await c.attack(ip, js)
-            for m in re.finditer(re.escape(js), rr.text):
-                at = xss_context(rr.text, m.start())
-                if at.kind == "attr" and at.attr == ctx.attr and rr.text[:m.start()].rstrip()[-1:] in ("=", '"', "'"):
+            starts = _starts(rr.text, js)
+            for i, at in zip(starts, contexts(rr.text, starts)):
+                if at.kind == "attr" and at.attr == ctx.attr and not at.doubt \
+                        and rr.text[max(0, i - 100):i].rstrip()[-1:] in ("=", '"', "'"):
                     c.report("xss", ip, js, f"context: {ctx.attr} attribute value is the injected javascript: URL: "
                              f"{_snippet(rr.text, js, 60)}", rr, "firm")
                     return
@@ -1469,7 +1329,7 @@ def _is_json(text: str) -> bool:
     try:
         json.loads(text)
         return True
-    except ValueError:
+    except (ValueError, RecursionError):           # nested too deep to read
         return False
 
 
@@ -1619,12 +1479,11 @@ async def check_csti(c: Ctx, ip: InsertionPoint) -> None:
         return                                       # evaluated server side: that is SSTI, not this check
     app = _NG_APP_TAG.search(rr.text)
     where = ""
-    for i, m in enumerate(re.finditer(re.escape(expr), rr.text)):
-        if i >= 10:
-            break
-        if xss_context(rr.text, m.start()).kind not in ("html", "attr"):
+    starts = _starts(rr.text, expr)
+    for i, at in zip(starts, contexts(rr.text, starts)):
+        if at.kind not in ("html", "attr"):
             continue
-        if app and m.start() >= app.start():
+        if app and i >= app.start():
             where = "inside the ng-app region"
             break
         if not app and not where:
@@ -1788,6 +1647,20 @@ CHECK_FUNCS = {
 
 
 # -- the scan job ---------------------------------------------------------------------------
+_STOP = (agentpolicy.BudgetExceeded, httpsend.SendCancelled)       # nothing more may be sent: these end the scan
+
+
+async def _guarded(job: dict, what: str, check, *args) -> None:
+    """Run one check. An error in it is logged and the scan goes on with the next check: the pages are the target's,
+    and one that breaks a check must not hide the point from the others."""
+    try:
+        await check(*args)
+    except _STOP:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        job["log"].append(f"{what}: {type(exc).__name__}: {exc}")
+
+
 async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
     """Scan one base request: baseline, every insertion point through the checks in
     parallel, then the time-based checks one request at a time."""
@@ -1830,25 +1703,26 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
             try:
                 if ip.kind == "xml":
                     if "xxe" in job["checks"]:
-                        await check_xml(ctx, ip)
+                        await _guarded(job, f"{ip.label} (xxe)", check_xml, ctx, ip)
                 else:
                     for name in job["checks"]:
                         if job["state"] != "running":
                             return
                         if name == "xxe":
                             if ip.kind not in ("header", "cookie"):
-                                await check_xinclude(ctx, ip)
+                                await _guarded(job, f"{ip.label} (xxe)", check_xinclude, ctx, ip)
                             continue
                         if name == "sspp" or (name == "traversal" and ip.kind == "header"):
                             continue
-                        await CHECK_FUNCS[name](ctx, ip)
+                        await _guarded(job, f"{ip.label} ({name})", CHECK_FUNCS[name], ctx, ip)
                 await _run_plugins(job, ctx, ip, report_hit)
-            except Exception as exc:  # noqa: BLE001 — one point failing must not stop the scan
-                job["log"].append(f"{ip.label}: {type(exc).__name__}: {exc}")
             finally:
                 job["points_done"] += 1
 
-    await asyncio.gather(*(one(ip) for ip in points))
+    # every point is waited for, so that nothing is still sending when an error ends the scan
+    for res in await asyncio.gather(*(one(ip) for ip in points), return_exceptions=True):
+        if isinstance(res, BaseException):
+            raise res
     await _scan_sspp(job, ctx, points)
     await _scan_timing(job, ctx, [ip for ip in points if ip.kind != "xml"], found)
 
@@ -1859,10 +1733,7 @@ async def _scan_sspp(job: dict, ctx: Ctx, points: list[InsertionPoint]) -> None:
     if "sspp" not in job["checks"] or ip is None or job["state"] != "running":
         return
     job["current"] = f"{ctx.base.method} {urlsplit(ctx.base.url).path} · server-side prototype pollution"
-    try:
-        await check_sspp(ctx, ip)
-    except Exception as exc:  # noqa: BLE001
-        job["log"].append(f"sspp: {type(exc).__name__}: {exc}")
+    await _guarded(job, "sspp", check_sspp, ctx, ip)
 
 
 async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], found: set) -> None:
@@ -1893,10 +1764,7 @@ async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], found:
             if (ip.label, name) in found:
                 continue
             job["current"] = f"{base.method} {urlsplit(base.url).path} · {ip.label} · {name} timing"
-            try:
-                await TIME_CHECK_FUNCS[name](ctx, ip)
-            except Exception as exc:  # noqa: BLE001
-                job["log"].append(f"{ip.label} ({name} timing): {type(exc).__name__}: {exc}")
+            await _guarded(job, f"{ip.label} ({name} timing)", TIME_CHECK_FUNCS[name], ctx, ip)
 
 
 class _PluginPoint:
@@ -1924,6 +1792,8 @@ async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> Non
             return
         try:
             await p.active_check(_PluginPoint(ctx, ip, p, report))
+        except _STOP:
+            raise
         except Exception as exc:  # noqa: BLE001 — a plugin must not stop the scan
             plugins._fail(p, "active_check", exc)
         plugins._flush_logs(p)

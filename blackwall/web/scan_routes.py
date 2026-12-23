@@ -14,6 +14,7 @@ from fastapi.responses import Response as _RawResponse
 from pydantic import BaseModel, Field
 
 from blackwall import active, config, db, h1report, httpsend, passive, session, target
+from blackwall.web.common import TwoLanguageError, req_lang
 from blackwall.web.oast_routes import OAST_STATE, SCAN_PAYLOADS, _oast_add_url, _oast_scan_evidence, _oast_url_record
 
 router = APIRouter()
@@ -24,7 +25,7 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 @router.get("/api/issues")
 def api_issues(request: Request, host: Optional[str] = None, include_fp: bool = False):
-    lang = "en" if request.cookies.get("lang") == "en" else "tr"
+    lang = req_lang(request)
     conn = db.connect()
     try:
         items = passive.list_issues(conn, lang, host, include_fp)
@@ -185,6 +186,36 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
             if left:
                 info["rows_not_examined"] = left
     return out
+
+
+def nothing_to_scan(conn, body: ScanIn) -> TwoLanguageError:
+    """The 400 of a selection that left nothing (``_scan_bases``), with the reason of every row it skipped. For a
+    human: it tells of flows on any host."""
+    if body.flow_ids:
+        ids = list(dict.fromkeys(body.flow_ids[:MAX_FLOW_IDS]))
+        # not the whole rows: the bodies of 500 flows can be a gigabyte
+        found = (conn.execute("SELECT source, path FROM flows WHERE id = ?", (i,)).fetchone() for i in ids)
+        rows = [r for r in found if r is not None]
+        missing = len(ids) - len(rows)
+    else:
+        rows, missing = conn.execute("SELECT source, path FROM flows WHERE host = ? ORDER BY id DESC LIMIT ?",
+                                     (body.host, _SCAN_MAX_ROWS)).fetchall(), 0
+        prefix = (body.path_prefix or "/").lower()
+        rows = [r for r in rows if prefix == "/" or str(r["path"]).lower().startswith(prefix)]
+    blocked = sum(r["source"] == "blocked" for r in rows)
+    tools_ = [r["source"] for r in rows if r["source"] in _SCAN_SKIP_SOURCES and r["source"] != "blocked"]
+    static = sum(r["source"] not in _SCAN_SKIP_SOURCES and db._ext(r["path"]) in db.STATIC_EXT for r in rows)
+    names = ", ".join(sorted(set(tools_)))
+    why = [(n, tr, en) for n, tr, en in (
+        (blocked, "kapsam dışı olduğu için engellenmiş", "blocked as out of scope"),
+        (len(tools_), f"araç trafiği ({names})", f"tool traffic ({names})"),
+        (static, "statik dosya", "static file"),
+        (missing, "Geçmiş'te yok", "not in History")) if n]
+    if not why:
+        why = [(0, "bu host ve yol için Geçmiş'te kayıt yok", "History has no request for this host and path")]
+    return TwoLanguageError(
+        400, "Taranacak istek bulunamadı: " + "; ".join(f"{n} {tr}" if n else tr for n, tr, _en in why),
+        "No request found to scan: " + "; ".join(f"{n} {en}" if n else en for n, _tr, en in why))
 
 
 def selection_cut(window: dict) -> tuple[dict, list[str]]:
@@ -353,11 +384,11 @@ async def api_scan_start(body: ScanIn):
     try:
         # everything is selected first, so what max_requests cuts can be counted
         selected = _scan_bases(conn, body.model_copy(update={"max_requests": 1_000_000}), window)
+        if not selected:
+            raise nothing_to_scan(conn, body)
     finally:
         conn.close()
     bases = selected[:max(1, body.max_requests)]
-    if not bases:
-        raise HTTPException(400, "Taranacak istek bulunamadı")
     for _fid, b in bases:
         host = httpx.URL(b.url).host
         if not config.host_in_strict_scope(host, scope):
@@ -389,7 +420,7 @@ async def api_scan_start(body: ScanIn):
 
 
 def _scan_summary(job: dict, request: Request) -> dict:
-    lang = 1 if request.cookies.get("lang") == "en" else 0
+    lang = 1 if req_lang(request) == "en" else 0
     return {k: v for k, v in job.items() if k != "oast"} | {
         "oast_payloads": len(job["oast"]), "log": job["log"][-30:],
         "found": [{"type": f["type"], "name": passive.CATALOG[f["type"]]["name"][lang], **f} for f in job["found"]]}

@@ -287,6 +287,27 @@ def test_strip_reflections_does_not_backtrack(payload, page):
     subprocess.run([sys.executable, "-c", code, payload, page], check=True, timeout=20)
 
 
+def test_strip_reflections_shortcuts_give_the_regex_answer():
+    rnd, changed = random.Random(11), 0
+    for _ in range(3000):
+        letters = rnd.choice(["A", "A1'", "A'\"", "A&;m", "A%25", "A\\n\n", "A +é&"])
+        p = "".join(rnd.choice(letters) for _ in range(rnd.randint(1, 9)))
+        page = "".join(rnd.choice([p, p[1:], html.escape(p), quote(p, safe=""), json.dumps(p)[1:-1], p.replace(" ", "+"),
+                                   rnd.choice(letters), "&", "-"]) for _ in range(rnd.randint(1, 8)))
+        want = re.sub(active._echo_regex(p), "", page)
+        assert active.strip_reflections(page, [p]) == want, (page, p)
+        changed += want != page
+    assert changed > 1000
+
+
+@pytest.mark.parametrize("payload,page", [("'" * 4000 + "x", "'" * 1_000_000), ("'" * 4000 + "x", "'" * 1_000_000 + " x"),
+                                          ("'\"" * 2000 + "x", "&'\"" * 300_000)])
+def test_strip_reflections_on_a_repetitive_page(payload, page):
+    t = time.process_time()                                  # the regex alone: about a minute
+    assert active.strip_reflections(page, [payload]) == page
+    assert time.process_time() - t < 2
+
+
 def test_similar_gives_difflibs_answer():
     rnd, seen = random.Random(7), set()
     for _ in range(400):

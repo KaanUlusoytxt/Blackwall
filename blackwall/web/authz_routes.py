@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from blackwall import active, agentpolicy, authz, config, db, hostguard, netguard
 from blackwall.web.common import _agent_may_read_flow, _require_scope
-from blackwall.web.scan_routes import ScanIn, _scan_bases, selection_cut
+from blackwall.web.scan_routes import ScanIn, _scan_bases, nothing_to_scan, selection_cut
 from blackwall.web.tool_routes import _new_tool_job, _record_tool_issue, _run_tool, _sender, _tool_client
 
 router = APIRouter()
@@ -221,7 +221,13 @@ async def api_authz(body: AuthzIn):
         raise HTTPException(400, f"nothing was tested: the URL of all {sel['other_host']} matching request(s) names another "
                                  "host than the one given; name them in flow_ids to test them")
     if not bases and not writes:
-        raise HTTPException(400, "Taranacak istek bulunamadı")
+        if netguard.agent_ctx.get() or selected:
+            raise HTTPException(400, "Taranacak istek bulunamadı")
+        conn = db.connect()
+        try:
+            raise nothing_to_scan(conn, ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix))
+        finally:
+            conn.close()
     skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
                      "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skipped_write": True,
                      "flow_id": f} for f, b in writes[:cap]]

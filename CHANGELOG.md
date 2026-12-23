@@ -18,6 +18,16 @@ Security
 - Passwords in bodies that are not UTF-8 and in deeply nested JSON are masked for agents, and a crafted multipart body can no longer hold the engine for a minute while it is masked.
 - The agent browser accepted a page's `confirm()` or `prompt()` right after an `alert()`. Both are always dismissed now.
 
+- The human's approval list (`GET /api/agent/approvals`) shows what exactly will be sent: header values and body, with secrets masked and every cut marked. Where later requests depend on the target's answers (recursive grep), or the engine picks a value when it sends (its own proof probes), the list says so. Agents, the audit log and the disk do not get it. An approval of a proof's replays is bound to the content of the requests, not only to their flow numbers.
+- Binary bodies and WebSocket messages given as base64 with a foreign character are refused (400) instead of being sent as something else.
+
+Desktop window
+- A copy button no longer ends the whole app: the UI's CSP kept pywebview from loading the native copy function, and the web clipboard used instead crashed the window.
+
+UI API
+- `POST /api/scope/hosts` adds one host to the scope in one step and names the exclusion that blocks it; `GET` / `POST /api/ui/prefs` keep the UI's preferences, which the desktop window forgot at every start.
+- An active scan that finds nothing to scan says why (out of scope, tool traffic, static file). Error texts and the login page follow the browser's language when no language was chosen.
+
 Proofs and findings
 - Retest no longer says `fixed` when the request still carries a CSRF / session token of the old session (in a parameter or in a header such as `X-WP-Nonce`), or when the session witness is a page a visitor gets too (that flow is sent once more, without its session: +1 request). Ordinary parameters such as `state=open` or `max_tokens=5` do not count as a token. `state_change` needs the first read and the control action to answer as stored.
 - An answer that was cut off (reset, timeout, size limit) is no answer for a proof, and a target that drips its answer cannot hold a verification past the time cap. A verification or retest given up during its first request counts against the agent's limit of 3, and such a retest is recorded.
@@ -30,6 +40,8 @@ Scanners
 - Nothing queued goes out after a cancel (scans, attacks, crawls, content discovery, Param Miner, the authorization tester, login macro steps), except the reset of the prototype pollution check.
 - Authorization tester: 429, 5xx and other unclear errors are `unknown`, and an original that failed or was sent to a login page reports nothing. A camelCase path segment or an API version (`/rest/api/3/myself`) is not taken for an object id.
 - Passive scanner: every secret, a .NET stack trace inside a JSON answer and an `alg:none` JWT behind a signed one are reported, and a credentialed null-origin CORS answer after an uncredentialed one; no false clickjacking or reflected-XSS issue for a second CSP header or a double-encoded value. A project change no longer mixes the issues of two projects, and a faulty plugin cannot stop the scan.
+- The reflected XSS check and the `reflection` proof read the page as a browser's tokenizer does, from its start and in linear time (`htmlread.py`). Before, a `<x` inside an open attribute value, one raw text element inside another (`<textarea><script></textarea>`, `<title><!--</title>`) and `<noscript>`, `<iframe>` or `<xmp>` could make a harmless echo a "firm" XSS or a proven one, and hide a real one. Where browsers may read the page differently (a raw text element behind a badly closed `<svg>`, inside a `<select>`, a `<frameset>`, a tag that never closes) nothing is proven and the reason says so. A quote behind a regex literal, a `${ }` or a line continuation is matched to the right JS string; a script the browser does not run (JSON data, one with a `src`, one in a `<template>`) proves no JS breakout, and one in an `<svg>` is read through its CDATA sections and comments. A probe counts only in the same element as the echo.
+- An error in one scanner check is logged and the next checks of that insertion point still run. A page with a character reference of thousands of digits (`&#111...;`) no longer breaks the reflected XSS and file content checks, the page title of recon or the decoder.
 - The DOM scan waits until the page has done its work (at most 1.5 s more per step) instead of a fixed time only: on a busy machine or a slow target it missed a real DOM XSS.
 - WebSocket Repeater lists a sent message before its answer, and a screenshot of a tab behind another one is asked again when the browser does not answer.
 - A hostile page can no longer end a DOM scan, a crawl or a hunt, or hold the engine for seconds; a form whose action is not a URL no longer ends a browser-powered crawl. Content discovery takes a "not found" baseline per extension and drops words of the soft-404 page.

@@ -18,6 +18,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
+from blackwall.htmlread import unescape
+
 DEFAULT_HEAD = "HTTP/1.1 200 OK\nContent-Type: text/html; charset=utf-8"
 ENCODINGS = ("auto", "urlencoded", "multipart", "text/plain")
 DELIVERIES = ("form", "navigate")
@@ -238,8 +240,8 @@ _LOG_LINE = re.compile(r'^(?P<ip>\S+)\s+(?P<time>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(
 def parse_access_log(page: str) -> tuple[str, list[dict]]:
     """The exploit server's log page: the text of its <pre> block and one dict per line."""
     pres = re.findall(r"<pre[^>]*>(.*?)</pre>", page, re.S | re.I)
-    text = html.unescape("\n".join(re.sub(r"<[^>]+>", "", p) for p in pres)) if pres else \
-        html.unescape(re.sub(r"<[^>]+>", "", page)).strip()
+    text = unescape("\n".join(re.sub(r"<[^>]+>", "", p) for p in pres)) if pres else \
+        unescape(re.sub(r"<[^>]+>", "", page)).strip()
     rows = []
     for ln in text.splitlines():
         if not ln.strip():

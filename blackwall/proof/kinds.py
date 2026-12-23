@@ -75,7 +75,7 @@ def _no_breakout(text: str, marker: str) -> str:
     return (f"the marker came back verbatim, but where it lands none of its characters changes how the page is "
             f"parsed, so the echo alone does not prove XSS: it lands in {where}. A quote only counts inside a value or "
             f"a JS string opened with the same quote (and not escaped with \\); < only where a tag can start (not in "
-            f"<textarea>, <title>, <style>, a comment or a JS string). Use a marker that leaves the context it lands "
+            f"<textarea>, <title>, <style>, <noscript>, a comment or a JS string). Use a marker that leaves the context it lands "
             f"in{url}")
 
 

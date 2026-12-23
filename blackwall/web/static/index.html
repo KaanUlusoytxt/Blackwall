@@ -8,237 +8,334 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <!-- Boot screen: pure CSS, disappears after ~3s and reveals the app -->
-  <div id="boot" aria-hidden="true">
-    <div class="boot-title">Blackwall</div>
-    <div class="boot-bar"></div>
-  </div>
+  <a class="skip" href="#page" data-i18n="ui.skip">İçeriğe geç</a>
+  <!-- Boot screen: pure CSS, gone after about a second -->
+  <div id="boot" aria-hidden="true"><div class="boot-title">Blackwall</div><div class="boot-bar"></div></div>
 
-  <header class="topbar">
-    <div class="brand">Blackwall</div>
+  <div class="app" id="app">
+  <aside class="side" id="side">
+    <div class="brand"><img src="/static/blackwall.svg" alt="" width="40" height="40"><span class="tx">Blackwall</span></div>
+    <nav class="nav" data-i18n-aria="nav.main" aria-label="Ana menü">
+<div class="grp"><div class="its"><button class="tab item active" data-pane="home" data-i18n-title="nav.home" title="Başlangıç" aria-current="page"><i class="i i-home" aria-hidden="true"></i><span class="tx" data-i18n="nav.home">Başlangıç</span></button>
+<button class="tab item" data-pane="agent" data-i18n-title="nav.agent" title="Ajan ve onaylar"><i class="i i-agent" aria-hidden="true"></i><span class="tx" data-i18n="nav.agent">Ajan ve onaylar</span><span id="ag-badge" class="ic-badge" hidden></span></button>
+</div></div>
+<div class="grp"><button class="grp-h" data-group="traffic" aria-expanded="true"><span data-i18n="nav.gTraffic">Trafik</span><i class="i i-chevron" aria-hidden="true"></i></button><div class="its"><button class="tab item" data-pane="history" data-i18n-title="nav.history" title="Geçmiş"><i class="i i-history" aria-hidden="true"></i><span class="tx" data-i18n="nav.history">Geçmiş</span></button>
+<button class="tab item" data-pane="intercept" data-i18n-title="nav.intercept" title="Durdur ve düzenle"><i class="i i-intercept" aria-hidden="true"></i><span class="tx" data-i18n="nav.intercept">Durdur ve düzenle</span><span id="ic-badge" class="ic-badge" hidden></span></button>
+<button class="tab item" data-pane="websocket" data-i18n-title="nav.ws" title="WebSocket"><i class="i i-ws" aria-hidden="true"></i><span class="tx" data-i18n="nav.ws">WebSocket</span></button>
+<button class="tab item" data-pane="target" data-i18n-title="nav.target" title="Site haritası"><i class="i i-map" aria-hidden="true"></i><span class="tx" data-i18n="nav.target">Site haritası</span></button>
+</div></div>
+<div class="grp"><button class="grp-h" data-group="test" aria-expanded="true"><span data-i18n="nav.gTest">Test araçları</span><i class="i i-chevron" aria-hidden="true"></i></button><div class="its"><button class="tab item" data-pane="repeater" data-i18n-title="nav.repeater" title="Repeater"><i class="i i-repeater" aria-hidden="true"></i><span class="tx" data-i18n="nav.repeater">Repeater</span></button>
+<button class="tab item" data-pane="intruder" data-i18n-title="nav.intruder" title="Intruder"><i class="i i-intruder" aria-hidden="true"></i><span class="tx" data-i18n="nav.intruder">Intruder</span></button>
+<button class="tab item" data-pane="scanner" data-i18n-title="nav.scanner" title="Tarama"><i class="i i-scanner" aria-hidden="true"></i><span class="tx" data-i18n="nav.scanner">Tarama</span></button>
+<button class="tab item" data-pane="race" data-i18n-title="nav.race" title="Yarış"><i class="i i-race" aria-hidden="true"></i><span class="tx" data-i18n="nav.race">Yarış</span></button>
+<button class="tab item" data-pane="raw" data-i18n-title="nav.raw" title="Ham istek"><i class="i i-raw" aria-hidden="true"></i><span class="tx" data-i18n="nav.raw">Ham istek</span></button>
+<button class="tab item" data-pane="tools" data-i18n-title="nav.tools" title="Diğer araçlar"><i class="i i-tools" aria-hidden="true"></i><span class="tx" data-i18n="nav.tools">Diğer araçlar</span></button>
+</div></div>
+<div class="grp"><button class="grp-h" data-group="results" aria-expanded="true"><span data-i18n="nav.gResults">Sonuçlar</span><i class="i i-chevron" aria-hidden="true"></i></button><div class="its"><button class="tab item" data-pane="issues" data-i18n-title="nav.issues" title="Bulgular"><i class="i i-issues" aria-hidden="true"></i><span class="tx" data-i18n="nav.issues">Bulgular</span><span id="is-badge" class="ic-badge" hidden></span></button>
+<button class="tab item" data-pane="oast" data-i18n-title="nav.oast" title="OAST"><i class="i i-oast" aria-hidden="true"></i><span class="tx" data-i18n="nav.oast">OAST</span></button>
+<button class="tab item" data-pane="report" data-i18n-title="nav.report" title="Rapor"><i class="i i-report" aria-hidden="true"></i><span class="tx" data-i18n="nav.report">Rapor</span></button>
+</div></div>
+<div class="grp"><button class="grp-h" data-group="convert" aria-expanded="true"><span data-i18n="nav.gConvert">Çevir ve karşılaştır</span><i class="i i-chevron" aria-hidden="true"></i></button><div class="its"><button class="tab item" data-pane="decoder" data-i18n-title="nav.decoder" title="Decoder"><i class="i i-decoder" aria-hidden="true"></i><span class="tx" data-i18n="nav.decoder">Decoder</span></button>
+<button class="tab item" data-pane="comparer" data-i18n-title="nav.comparer" title="Comparer"><i class="i i-comparer" aria-hidden="true"></i><span class="tx" data-i18n="nav.comparer">Comparer</span></button>
+<button class="tab item" data-pane="jwt" data-i18n-title="nav.jwt" title="JWT"><i class="i i-jwt" aria-hidden="true"></i><span class="tx" data-i18n="nav.jwt">JWT</span></button>
+</div></div>
+<div class="grp"><button class="grp-h" data-group="project" aria-expanded="true"><span data-i18n="nav.gProject">Proje ayarları</span><i class="i i-chevron" aria-hidden="true"></i></button><div class="its"><button class="tab item" data-pane="scope" data-i18n-title="nav.scope" title="Kapsam"><i class="i i-scope" aria-hidden="true"></i><span class="tx" data-i18n="nav.scope">Kapsam</span></button>
+<button class="tab item" data-pane="session" data-i18n-title="nav.session" title="Oturum"><i class="i i-session" aria-hidden="true"></i><span class="tx" data-i18n="nav.session">Oturum</span></button>
+<button class="tab item" data-pane="project" data-i18n-title="nav.project" title="Proje"><i class="i i-project" aria-hidden="true"></i><span class="tx" data-i18n="nav.project">Proje</span></button>
+<button class="tab item" data-pane="plugins" data-i18n-title="nav.plugins" title="Eklentiler"><i class="i i-plugins" aria-hidden="true"></i><span class="tx" data-i18n="nav.plugins">Eklentiler</span></button>
+</div></div>
+</nav>
+    <button class="foot" id="scope-foot"><i class="i i-scope" aria-hidden="true"></i><b class="tx" id="scope-foot-t">Kapsam ayarlı değil</b><small class="tx" id="scope-foot-n"></small></button>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+  <div class="main">
     <canvas id="bw-horizon" aria-hidden="true"></canvas>
-    <div class="controls">
-      <select id="lang-select" title="language / dil">
-        <option value="tr">TR</option>
-        <option value="en">EN</option>
-      </select>
-      <input id="search" type="search" data-i18n-ph="search.ph" placeholder="url / host / method filtrele…" />
-      <label class="auto"><input id="autorefresh" type="checkbox" checked /> <span data-i18n="topbar.autorefresh">otomatik yenile</span></label>
-      <button id="open-browser" data-i18n="topbar.openBrowser" data-i18n-title="topbar.openBrowser.title" title="Proxy'ye ayarlı, sertifikası yüklü geçici tarayıcı aç">Tarayıcı Aç</button>
-      <button id="hf-toggle" data-i18n="hf.toggle">Filtre ▾</button>
-      <button id="refresh" data-i18n="topbar.refresh">Yenile</button>
-      <button id="clear" class="danger" data-i18n="topbar.clear">Temizle</button>
-    </div>
-  </header>
+    <header class="topbar">
+      <button class="icb" id="nav-toggle" data-i18n-title="nav.toggle" title="Menüyü aç ya da daralt" data-i18n-aria="nav.toggle" aria-label="Menüyü aç ya da daralt" aria-controls="side"><i class="i i-panel" aria-hidden="true"></i></button>
+      <button class="find" id="pal-open" data-i18n-aria="top.find" aria-label="Ekran ya da eylem ara"><i class="i i-search" aria-hidden="true"></i><span data-i18n="top.find">Ekran ya da eylem ara</span><kbd>Ctrl K</kbd></button>
+      <span class="sp"></span>
+      <label class="lang"><i class="i i-globe" aria-hidden="true"></i><select id="lang-select" data-i18n-aria="top.lang" aria-label="Dil"><option value="tr">TR</option><option value="en">EN</option></select></label>
+    </header>
+    <div id="bw-ended" class="notice" role="alert" hidden></div>
+    <div id="bw-notice" class="notice" role="alert" hidden></div>
+    <main class="page" id="page">
 
-  <main>
-    <section class="history">
-      <div id="hist-filters" class="hist-filters" hidden>
-        <span class="hint" data-i18n="hf.status">durum:</span>
-        <label class="inline"><input type="checkbox" class="hf-st" value="2" />2xx</label>
-        <label class="inline"><input type="checkbox" class="hf-st" value="3" />3xx</label>
-        <label class="inline"><input type="checkbox" class="hf-st" value="4" />4xx</label>
-        <label class="inline"><input type="checkbox" class="hf-st" value="5" />5xx</label>
-        <label class="inline"><input type="checkbox" class="hf-st" value="err" />ERR</label>
-        <input id="hf-methods" type="text" data-i18n-ph="hf.methodsPh" placeholder="metotlar (GET POST)" />
-        <input id="hf-sources" type="text" data-i18n-ph="hf.sourcesPh" placeholder="kaynak (proxy crawler…)" />
-        <input id="hf-body" type="text" data-i18n-ph="hf.bodyPh" placeholder="header/gövdede ara" />
-        <label class="inline"><input type="checkbox" id="hf-static" /> <span data-i18n="hf.static">statikleri gizle</span></label>
-        <label class="inline"><input type="checkbox" id="hf-scope" /> <span data-i18n="hf.scope">yalnız scope</span></label>
-        <label class="inline"><input type="checkbox" id="hf-params" /> <span data-i18n="hf.params">parametreli</span></label>
-        <label class="inline"><input type="checkbox" id="hf-hl" /> <span data-i18n="hf.hl">vurgulu / notlu</span></label>
-        <button id="hf-reset" class="mini" data-i18n="hf.reset">sıfırla</button>
-      </div>
-      <table id="flows">
-        <thead>
-          <tr>
-            <th>#</th><th data-i18n="th.time">Zaman</th><th data-i18n="th.source">Kaynak</th><th data-i18n="th.method">Method</th>
-            <th data-i18n="th.host">Host</th><th data-i18n="th.path">Path</th><th data-i18n="th.status">Durum</th><th data-i18n="th.size">Boyut</th><th data-i18n="th.ms">ms</th>
-          </tr>
-        </thead>
+<section class="pane active" id="pane-home">
+<div class="ph"><div><h1 data-i18n="nav.home">Başlangıç</h1><p id="home-desc"></p></div><div class="acts" id="home-acts"></div></div>
+<div id="home-body" class="stack"></div>
+</section>
+
+<section class="pane fill" id="pane-history">
+<div class="ph"><div><h1 data-i18n="nav.history">Geçmiş</h1><p data-i18n="d.history">Tarayıcıdan ve araçlardan geçen her istek ve yanıtı.</p></div><div class="acts"><button id="open-browser" class="pri bi i-browser" data-i18n="topbar.openBrowser" data-i18n-title="topbar.openBrowser.title" title="Proxy&#x27;ye ayarlı, sertifikası yüklü geçici tarayıcı aç">Tarayıcıyı aç</button></div></div>
+
+<div class="his" id="his">
+<section class="card list">
+  <div class="bar">
+    <label class="field"><i class="i i-search" aria-hidden="true"></i><input id="search" type="search" data-i18n-ph="search.ph" placeholder="Adres ya da yöntem ara" data-i18n-aria="search.ph" aria-label="Adres ya da yöntem ara" /></label>
+    <div class="pills" role="group" data-i18n-aria="hf.statusAria" aria-label="Duruma göre süz"><label class="pill"><input type="checkbox" class="hf-st" value="2" /><span>2xx</span></label><label class="pill"><input type="checkbox" class="hf-st" value="3" /><span>3xx</span></label><label class="pill"><input type="checkbox" class="hf-st" value="4" /><span>4xx</span></label><label class="pill"><input type="checkbox" class="hf-st" value="5" /><span>5xx</span></label><label class="pill"><input type="checkbox" class="hf-st" value="err" /><span>ERR</span></label></div>
+    <button id="hf-toggle" class="bi i-filter" aria-expanded="false" aria-controls="hist-filters" data-i18n="hf.toggle">Süzgeç</button>
+    <button id="hf-reset" class="ghost" data-i18n="hf.reset" hidden>Süzgeci temizle</button>
+    <span class="cnt" id="his-count"></span>
+    <label class="inline auto"><input id="autorefresh" type="checkbox" checked /> <span data-i18n="topbar.autorefresh">Kendiliğinden yenile</span></label>
+    <button id="refresh" class="icb" data-i18n-title="topbar.refresh" title="Yenile" data-i18n-aria="topbar.refresh" aria-label="Yenile"><i class="i i-repeater" aria-hidden="true"></i></button>
+    <button id="clear" class="danger" data-i18n="topbar.clear">Geçmişi temizle</button>
+  </div>
+  <div id="hist-filters" class="hist-filters" hidden>
+        <input id="hf-methods" type="text" data-i18n-ph="hf.methodsPh" placeholder="Metotlar (GET POST)" />
+        <input id="hf-sources" type="text" data-i18n-ph="hf.sourcesPh" placeholder="Kaynak (proxy crawler…)" />
+        <input id="hf-body" type="text" data-i18n-ph="hf.bodyPh" placeholder="Başlık ve gövdede ara" />
+        <label class="inline"><input type="checkbox" id="hf-static" /> <span data-i18n="hf.static">Statikleri gizle</span></label>
+        <label class="inline"><input type="checkbox" id="hf-scope" /> <span data-i18n="hf.scope">Yalnız kapsamdakiler</span></label>
+        <label class="inline"><input type="checkbox" id="hf-params" /> <span data-i18n="hf.params">Parametreli</span></label>
+        <label class="inline"><input type="checkbox" id="hf-hl" /> <span data-i18n="hf.hl">Vurgulu / notlu</span></label>
+  </div>
+  <div class="scroll" id="flows-scroll">
+      <table id="flows" class="dense" data-i18n-aria="his.table" aria-label="İstekler">
+        <thead><tr>
+            <th class="num" data-i18n="th.no">No</th><th data-i18n="th.time">Saat</th><th data-i18n="th.source">Kaynak</th><th data-i18n="th.method">Yöntem</th>
+            <th data-i18n="th.host">Host</th><th data-i18n="th.path">Yol</th><th data-i18n="th.status">Durum</th><th class="num" data-i18n="th.sizeB">Boyut (B)</th><th class="num" data-i18n="th.ms">Süre (ms)</th>
+        </tr></thead>
         <tbody id="flows-body"></tbody>
       </table>
-      <p id="flows-cap" class="hint" hidden data-i18n="hist.cap">Yalnız en yeni 300 istek gösteriliyor; daha eskileri için arama ya da filtre kullanın.</p>
-    </section>
-
-    <section class="detail">
-      <div class="tabs">
-        <button class="tab active" data-pane="req" data-i18n="tab.req">İstek</button>
-        <button class="tab" data-pane="resp" data-i18n="tab.resp">Yanıt</button>
-        <button class="tab" lang="en" data-pane="target">Target</button>
-        <button class="tab" data-pane="issues"><span data-i18n="tab.issues">Bulgular</span> <span id="is-badge" class="ic-badge" hidden></span></button>
-        <button class="tab" lang="en" data-pane="intercept">Intercept <span id="ic-badge" class="ic-badge" hidden></span></button>
-        <button class="tab" lang="en" data-pane="repeater">Repeater</button>
-        <button class="tab" lang="en" data-pane="inspector">Inspector</button>
-        <button class="tab" lang="en" data-pane="intruder">Intruder</button>
-        <button class="tab" lang="en" data-pane="raw">Raw</button>
-        <button class="tab" lang="en" data-pane="race">Race</button>
-        <button class="tab" lang="en" data-pane="websocket">WebSocket</button>
-        <button class="tab" lang="en" data-pane="oast">OAST</button>
-        <button class="tab" lang="en" data-pane="comparer">Comparer</button>
-        <button class="tab" data-pane="tools" data-i18n="tab.tools">Araçlar</button>
-        <button class="tab" lang="en" data-pane="decoder">Decoder</button>
-        <button class="tab" lang="en" data-pane="jwt">JWT</button>
-        <button class="tab" lang="en" data-pane="scope">Scope</button>
-        <button class="tab" lang="en" data-pane="agent">Agent <span id="ag-badge" class="ic-badge" hidden></span></button>
-        <button class="tab" data-pane="session" data-i18n="tab.session">Oturum</button>
-        <button class="tab" data-pane="project" data-i18n="tab.project">Proje</button>
-        <button class="tab" data-pane="plugins" data-i18n="tab.plugins">Eklentiler</button>
-      </div>
-
-      <div class="pane active" id="pane-req">
-        <div class="rep-row">
-          <button id="req-to-repeater" data-i18n="req.toRepeater">→ Repeater (yeni sekme)</button>
-          <select id="ann-hl" data-i18n-title="ann.hl" title="vurgu rengi">
-            <option value="">—</option><option value="red" data-i18n="hl.red">kırmızı</option><option value="orange" data-i18n="hl.orange">bordo</option>
-            <option value="yellow" data-i18n="hl.yellow">gül</option><option value="green" data-i18n="hl.green">beyaz</option><option value="blue" data-i18n="hl.blue">gri</option><option value="purple" data-i18n="hl.purple">karanlık</option>
-          </select>
-          <input id="ann-note" type="text" data-i18n-ph="ann.notePh" placeholder="not" />
-          <button id="ann-save" class="mini" data-i18n="ann.save">not kaydet</button>
-          <button id="req-scan" class="mini" data-i18n="sc.scanThis">aktif tara</button>
-          <button id="req-cmp-a" class="mini" data-i18n="cmp.reqToA">istek → Comparer A</button>
-          <button id="req-cmp-b" class="mini" data-i18n="cmp.reqToB">istek → Comparer B</button>
-          <button id="resp-cmp-a" class="mini" data-i18n="cmp.respToA">yanıt → Comparer A</button>
-          <button id="resp-cmp-b" class="mini" data-i18n="cmp.respToB">yanıt → Comparer B</button>
+      <div class="empty" id="his-empty" hidden><div class="ic"><i class="i i-history" aria-hidden="true"></i></div><h2 id="his-empty-t"></h2><p id="his-empty-d"></p><button id="his-empty-b"></button></div>
+  </div>
+  <p id="flows-cap" class="tf" hidden data-i18n="hist.cap">Yalnız en yeni 300 istek gösteriliyor; daha eskileri için arama ya da süzgeç kullan.</p>
+</section>
+<div class="divider" id="his-divider" role="separator" tabindex="0" aria-orientation="horizontal" aria-valuemin="20" aria-valuemax="80" aria-valuenow="50" data-i18n-aria="his.resize" aria-label="Liste ve ayrıntı arasındaki sınır"></div>
+<section class="card sheet" id="his-detail" data-i18n-aria="his.detail" aria-label="İstek ayrıntısı">
+  <div class="sh">
+    <div class="seg" role="group" data-i18n-aria="his.view" aria-label="Görünüm">
+      <button class="tab sub active" data-pane="req" data-i18n="tab.req">İstek ve yanıt</button>
+      <button class="tab sub" data-pane="resp" data-i18n="tab.resp">Yalnız yanıt</button>
+      <button class="tab sub" lang="en" data-pane="inspector">Inspector</button>
+    </div>
+    <span class="mono cut" id="his-line"></span><span id="his-status" class="st" hidden></span><span id="his-meta" class="hint"></span>
+    <div class="fa">
+      <button id="req-to-repeater" class="bi i-repeater" data-i18n="req.toRepeater" data-i18n-title="req.toRepeater" title="Repeater'a gönder" data-i18n-aria="req.toRepeater" aria-label="Repeater'a gönder">Repeater'a gönder</button>
+      <button id="req-scan" class="bi i-scanner" data-i18n="sc.scanThis" data-i18n-title="sc.scanThis" title="Bu isteği tara" data-i18n-aria="sc.scanThis" aria-label="Bu isteği tara">Bu isteği tara</button>
+      <details class="pop"><summary class="btn icb" data-i18n-title="his.note" title="Not" data-i18n-aria="his.note" aria-label="Not"><i class="i i-note" aria-hidden="true"></i><span class="note-dot" id="his-note-dot" hidden></span></summary><div class="pop-b">
+        <label class="f"><span data-i18n="his.color">Vurgu rengi</span><select id="ann-hl" data-i18n-title="ann.hl" title="vurgu rengi">
+            <option value="">—</option><option value="red" data-i18n="hl.red">Kırmızı</option><option value="orange" data-i18n="hl.orange">Bordo</option>
+            <option value="yellow" data-i18n="hl.yellow">Gül</option><option value="green" data-i18n="hl.green">Beyaz</option><option value="blue" data-i18n="hl.blue">Gri</option><option value="purple" data-i18n="hl.purple">Karanlık</option>
+          </select></label>
+        <label class="f"><span data-i18n="his.note">Not</span><input id="ann-note" type="text" /></label>
+        <button id="ann-save" data-i18n="ann.save">Notu kaydet</button></div></details>
+      <details class="pop"><summary class="btn icb" data-i18n-title="his.compare" title="Karşılaştır" data-i18n-aria="his.compare" aria-label="Karşılaştır"><i class="i i-comparer" aria-hidden="true"></i></summary><div class="pop-b">
+        <button id="req-cmp-a" class="ghost" data-i18n="cmp.reqToA">İstek → Comparer A</button>
+<button id="req-cmp-b" class="ghost" data-i18n="cmp.reqToB">İstek → Comparer B</button>
+<button id="resp-cmp-a" class="ghost" data-i18n="cmp.respToA">Yanıt → Comparer A</button>
+<button id="resp-cmp-b" class="ghost" data-i18n="cmp.respToB">Yanıt → Comparer B</button></div></details>
+      <button class="icb" id="his-close" data-i18n-title="ui.close" title="Kapat" data-i18n-aria="ui.close" aria-label="Kapat"><i class="i i-x" aria-hidden="true"></i></button>
+    </div>
+  </div>
+  <div class="his-panes" id="his-panes">
+    <div class="pane active" id="pane-req"><div class="pt"><h3 data-i18n="his.req">İstek</h3><button class="icb s" data-copy="#req-view" data-i18n-title="ui.copy" title="Kopyala" data-i18n-aria="ui.copy" aria-label="Kopyala"><i class="i i-copy" aria-hidden="true"></i></button></div><pre id="req-view" class="raw http" tabindex="0" role="region" data-i18n-aria="his.req" aria-label="İstek" data-i18n="req.empty">Listeden bir istek seç.</pre></div>
+    <div class="pane active" id="pane-resp"><div class="pt"><h3 data-i18n="his.resp">Yanıt</h3><button class="icb s" data-copy="#resp-view" data-i18n-title="ui.copy" title="Kopyala" data-i18n-aria="ui.copy" aria-label="Kopyala"><i class="i i-copy" aria-hidden="true"></i></button></div><pre id="resp-view" class="raw http" tabindex="0" role="region" data-i18n-aria="his.resp" aria-label="Yanıt"></pre></div>
+    <!-- Inspector -->
+    <div class="pane" id="pane-inspector">
+        <div id="insp-empty" class="muted-note" data-i18n="insp.empty">Geçmiş'ten ya da Repeater'dan bir istek seç.</div>
+        <div id="insp-content" hidden>
+          <div class="insp-head" id="insp-line"></div>
+          <h3 data-i18n="insp.query">Query parametreleri</h3>
+          <table class="kv" id="insp-query"><tbody></tbody></table>
+          <h3 data-i18n="insp.cookies">Cookie'ler</h3>
+          <table class="kv" id="insp-cookies"><tbody></tbody></table>
+          <h3 data-i18n="insp.headers">İstek başlıkları</h3>
+          <table class="kv" id="insp-headers"><tbody></tbody></table>
         </div>
-        <pre id="req-view" class="raw" data-i18n="req.empty">Soldan bir akış seçin.</pre>
-      </div>
-
-      <div class="pane" id="pane-resp">
-        <pre id="resp-view" class="raw"></pre>
-      </div>
-
-      <!-- Target -->
-      <div class="pane" id="pane-target">
+    </div>
+  </div>
+</section>
+</div>
+</section>
+<!-- Target -->
+<section class="pane" id="pane-target">
+<div class="ph"><div><h1 data-i18n="nav.target">Site haritası</h1><p data-i18n="d.target">Gezilen ve keşfedilen adresler; Crawler, içerik keşfi ve alt alan adı araçları.</p></div></div>
         <div class="tg-layout">
-          <div class="tg-tree">
-            <div class="lbl"><span data-i18n="tg.sitemap">Site map</span> <button id="tg-refresh" class="mini" data-i18n="ss.refresh">yenile</button></div>
-            <select id="tg-host"></select>
-            <label class="inline"><input type="checkbox" id="tg-show-disc" checked /> <span data-i18n="tg.showDisc">keşfedilmemişleri göster</span></label>
+          <section class="card tg-tree"><div class="ch"><h2 data-i18n="tg.sitemap">Adresler</h2><button id="tg-refresh" class="mini" data-i18n="ss.refresh">Yenile</button></div><div class="cb">
+            <select data-i18n-aria="is.hostAria" aria-label="Site" id="tg-host"></select>
+            <label class="inline"><input type="checkbox" id="tg-show-disc" checked /> <span data-i18n="tg.showDisc">Keşfedilmemişleri göster</span></label>
             <ul id="tg-nodes" class="tg-nodes"></ul>
-          </div>
+          </div></section>
           <div class="tg-main">
-            <div id="tg-node-head" class="insp-head" data-i18n="tg.pickNode">Soldan bir host ve yol seçin.</div>
+            <section class="card"><div class="ch"><h2 data-i18n="tg.cNode">Seçili adres</h2></div><div class="cb"><div id="tg-node-head" class="insp-head off" data-i18n="tg.pickNode">Soldan bir host ve yol seç.</div>
             <div class="rep-row">
-              <button id="tg-scope-add" class="mini" data-i18n="tg.scopeAdd">host'u scope'a ekle</button>
-              <button id="tg-use-crawl" class="mini" data-i18n="tg.useCrawl">buradan crawl</button>
-              <button id="tg-use-disc" class="mini" data-i18n="tg.useDisc">burada keşif</button>
-              <button id="tg-scan" class="mini" data-i18n="sc.scanPath">bu yolu aktif tara</button>
+              <button id="tg-scope-add" class="mini" data-i18n="tg.scopeAdd">Host'u kapsama ekle</button>
+              <button id="tg-use-crawl" class="mini" data-i18n="tg.useCrawl">Crawler'a gönder</button>
+              <button id="tg-use-disc" class="mini" data-i18n="tg.useDisc">İçerik keşfine gönder</button>
+              <button id="tg-scan" class="mini" data-i18n="sc.scanPath">Bu yolu aktif tara</button>
               <span id="tg-state" class="hint"></span>
             </div>
-            <table class="ss-table"><thead><tr><th>#</th><th>method</th><th>path</th><th data-i18n="th.status">durum</th><th data-i18n="th.size">boyut</th><th data-i18n="th.source">kaynak</th></tr></thead>
-              <tbody id="tg-flows"></tbody></table>
+            <div class="tw"><table class="ss-table"><thead><tr><th>#</th><th data-i18n="th.method">Yöntem</th><th data-i18n="th.path">Yol</th><th data-i18n="th.status">Durum</th><th class="num" data-i18n="th.sizeB">Boyut (B)</th><th data-i18n="th.source">Kaynak</th></tr></thead>
+              <tbody id="tg-flows"></tbody></table></div></div></section>
 
-            <details class="ss-sec" open>
-              <summary data-i18n="tg.crawler">Crawler</summary>
+            <details class="ss-sec card">
+<summary data-i18n="tg.crawler">Crawler</summary><div class="cb">
               <div class="ss-row">
-                <input id="cr-url" type="text" placeholder="https://target/" />
-                <span class="hint" data-i18n="tg.maxPages">sayfa</span><input id="cr-max" class="ss-narrow" type="text" value="200" />
-                <span class="hint" data-i18n="tg.depth">derinlik</span><input id="cr-depth" class="ss-narrow" type="text" value="5" />
-                <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="cr-conc" class="ss-narrow" type="text" value="4" />
-                <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="cr-delay" class="ss-narrow" type="text" value="0" />
+                <input id="cr-url" type="text" placeholder="https://example.com/" />
+                <label class="f"><span data-i18n="tg.maxPages">Sayfa</span><input id="cr-max" class="ss-narrow" type="text" value="200" /></label>
+                <label class="f"><span data-i18n="tg.depth">Derinlik</span><input id="cr-depth" class="ss-narrow" type="text" value="5" /></label>
+                <label class="f"><span data-i18n="intr.conc">Eşzamanlılık</span><input id="cr-conc" class="ss-narrow" type="text" value="4" /></label>
+                <label class="f"><span data-i18n="intr.delay">Gecikme (ms)</span><input id="cr-delay" class="ss-narrow" type="text" value="0" /></label>
               </div>
               <div class="ss-row">
-                <span class="hint" data-i18n="tg.exclude">hariç (regex)</span><input id="cr-exclude" type="text" value="(?i)log-?out|sign-?out|logoff|delete|remove|destroy" />
-                <label class="inline"><input type="checkbox" id="cr-res" /> <span data-i18n="tg.resources">kaynakları da çek (css/img)</span></label>
+                <label class="f grow"><span data-i18n="tg.exclude">Hariç (regex)</span><input id="cr-exclude" type="text" value="(?i)log-?out|sign-?out|logoff|delete|remove|destroy" /></label>
+                <label class="inline"><input type="checkbox" id="cr-res" /> <span data-i18n="tg.resources">Kaynakları da çek (css/img)</span></label>
                 <label class="inline"><input type="checkbox" id="cr-forms" /> <span data-i18n="tg.getForms">GET formlarını gönder</span></label>
               </div>
               <div class="ss-row">
-                <label class="inline" data-i18n-title="tg.jsTitle" title="Headless Chromium sayfaları JavaScript'iyle çalıştırır; trafik Blackwall proxy'sinden geçer ve History'ye crawler-js olarak düşer. SPA rotaları, JS'in eklediği linkler ve düğmeler de bulunur."><input type="checkbox" id="cr-js" /> <span data-i18n="tg.js">tarayıcıyla (JavaScript çalıştır)</span></label>
-                <label class="inline cr-js-opt"><input type="checkbox" id="cr-click" checked /> <span data-i18n="tg.click">düğmelere tıkla</span></label>
+                <label class="inline" data-i18n-title="tg.jsTitle" title="Headless Chromium sayfaları JavaScript&#x27;iyle çalıştırır; trafik Blackwall proxy&#x27;sinden geçer ve Geçmiş&#x27;e crawler-js olarak düşer. SPA rotaları, JS&#x27;in eklediği linkler ve düğmeler de bulunur."><input type="checkbox" id="cr-js" /> <span data-i18n="tg.js">Tarayıcıyla (JavaScript çalıştır)</span></label>
+                <label class="inline cr-js-opt"><input type="checkbox" id="cr-click" checked /> <span data-i18n="tg.click">Düğmelere tıkla</span></label>
                 <label class="inline cr-js-opt"><input type="checkbox" id="cr-post" /> <span data-i18n="tg.postForms">POST formlarını da gönder</span></label>
               </div>
               <div class="ss-row cr-js-opt">
-                <span class="hint" data-i18n="tg.login">giriş</span>
-                <input id="cr-login-url" type="text" data-i18n-ph="tg.loginUrlPh" placeholder="giriş sayfası (boşsa başlangıç)" />
-                <input id="cr-user" type="text" class="ss-narrow-wide" data-i18n-ph="tg.userPh" placeholder="kullanıcı" autocomplete="off" />
-                <input id="cr-pass" type="password" class="ss-narrow-wide" data-i18n-ph="tg.passPh" placeholder="parola" autocomplete="new-password" />
-                <button id="cr-start" data-i18n="tg.start">Başlat</button>
+                <label class="f grow"><span data-i18n="tg.login">Giriş</span><input id="cr-login-url" type="text" data-i18n-ph="tg.loginUrlPh" placeholder="Giriş sayfası (boşsa başlangıç)" /></label>
+                <input id="cr-user" type="text" class="ss-narrow-wide" data-i18n-ph="tg.userPh" placeholder="Kullanıcı" autocomplete="off" />
+                <input id="cr-pass" type="password" class="ss-narrow-wide" data-i18n-ph="tg.passPh" placeholder="Parola" autocomplete="new-password" />
+                </div>
+<div class="rep-row">
+<button id="cr-start" data-i18n="tg.start">Başlat</button>
                 <button id="cr-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
                 <span id="cr-state" class="hint"></span>
               </div>
-            </details>
+            </div></details>
 
-            <details class="ss-sec" open>
-              <summary data-i18n="tg.discovery">Content discovery</summary>
+            <details class="ss-sec card">
+<summary data-i18n="tg.discovery">İçerik keşfi</summary><div class="cb">
               <div class="ss-row">
-                <input id="ds-url" type="text" placeholder="https://target/dir/" />
-                <select id="ds-wordlist"></select>
-                <span class="hint" data-i18n="tg.exts">uzantılar</span><input id="ds-ext" class="ss-narrow" type="text" placeholder="php bak txt" />
-                <span class="hint" data-i18n="tg.recursion">özyineleme</span><input id="ds-rec" class="ss-narrow" type="text" value="0" />
-                <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="ds-conc" class="ss-narrow" type="text" value="10" />
-                <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="ds-delay" class="ss-narrow" type="text" value="0" />
+                <input id="ds-url" type="text" placeholder="https://example.com/dir/" />
+                <select data-i18n-aria="tg.wlAria" aria-label="Kelime listesi" id="ds-wordlist"></select>
+                <label class="f"><span data-i18n="tg.exts">Uzantılar</span><input id="ds-ext" class="ss-narrow" type="text" placeholder="php bak txt" /></label>
+                <label class="f"><span data-i18n="tg.recursion">Özyineleme</span><input id="ds-rec" class="ss-narrow" type="text" value="0" /></label>
+                <label class="f"><span data-i18n="intr.conc">Eşzamanlılık</span><input id="ds-conc" class="ss-narrow" type="text" value="10" /></label>
+                <label class="f"><span data-i18n="intr.delay">Gecikme (ms)</span><input id="ds-delay" class="ss-narrow" type="text" value="0" /></label>
               </div>
-              <textarea id="ds-words" rows="2" spellcheck="false" data-i18n-ph="tg.extraWordsPh" placeholder="ek kelimeler (her satır bir)"></textarea>
+              <textarea id="ds-words" rows="2" spellcheck="false" data-i18n-ph="tg.extraWordsPh" placeholder="Ek kelimeler (her satır bir)"></textarea>
               <div class="rep-row">
                 <button id="ds-start" data-i18n="tg.start">Başlat</button>
                 <button id="ds-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
                 <span id="ds-state" class="hint"></span>
               </div>
-              <table class="ss-table"><thead><tr><th>url</th><th data-i18n="th.status">durum</th><th data-i18n="th.size">boyut</th><th>location</th></tr></thead><tbody id="ds-hits"></tbody></table>
-            </details>
+              <div class="tw"><table class="ss-table"><thead><tr><th>URL</th><th data-i18n="th.status">Durum</th><th class="num" data-i18n="th.sizeB">Boyut (B)</th><th>Location</th></tr></thead><tbody id="ds-hits"></tbody></table></div>
+            </div></details>
 
-            <details class="ss-sec" open>
-              <summary data-i18n="rc.title">Recon: alt alan adları + host probe</summary>
+            <details class="ss-sec card">
+<summary data-i18n="rc.title">Keşif: alt alan adları ve host yoklama</summary><div class="cb">
               <div class="ss-row">
                 <input id="rc-domain" type="text" placeholder="example.com" />
-                <button id="rc-find" data-i18n="rc.find">alt alan adlarını bul</button>
+                <button id="rc-find" data-i18n="rc.find">Alt alan adlarını bul</button>
                 <span id="rc-find-state" class="hint"></span>
               </div>
-              <p class="hint" data-i18n="rc.hint">Alt alan adı araması yalnız pasif kaynaklara (crt.sh, HackerTarget) gider; hedefe istek atmaz. Probe kapsam dışı hostlara istek atmaz; istekler History'ye "probe" kaynağıyla düşer.</p>
-              <textarea id="rc-hosts" rows="5" spellcheck="false" data-i18n-ph="rc.hostsPh" placeholder="hostlar (her satır bir; host ya da host:port)"></textarea>
+              <p class="hint" data-i18n="rc.hint">Alt alan adı araması yalnız pasif kaynaklara (crt.sh, HackerTarget) gider; hedefe istek atmaz. Probe kapsam dışı hostlara istek atmaz; istekler Geçmiş'e "probe" kaynağıyla düşer.</p>
+              <textarea id="rc-hosts" rows="5" spellcheck="false" data-i18n-ph="rc.hostsPh" placeholder="Hostlar (her satır bir; host ya da host:port)"></textarea>
               <div class="ss-row">
                 <label class="inline"><input type="checkbox" id="rc-https" checked /> https</label>
                 <label class="inline"><input type="checkbox" id="rc-http" checked /> http</label>
-                <label class="inline"><input type="checkbox" id="rc-follow" /> <span data-i18n="rc.follow">yönlendirmeleri izle</span></label>
-                <span class="hint" data-i18n="rc.max">en çok host</span><input id="rc-max" class="ss-narrow" type="text" value="500" />
-                <span class="hint">req/s</span><input id="rc-rps" class="ss-narrow" type="text" value="5" />
-                <button id="rc-probe" data-i18n="rc.probe">probe</button>
+                <label class="inline"><input type="checkbox" id="rc-follow" /> <span data-i18n="rc.follow">Yönlendirmeleri izle</span></label>
+                <label class="f"><span data-i18n="rc.max">En çok host</span><input id="rc-max" class="ss-narrow" type="text" value="500" /></label>
+                <label class="f"><span>req/s</span><input id="rc-rps" class="ss-narrow" type="text" value="5" /></label>
+                <button id="rc-probe" data-i18n="rc.probe">Yokla</button>
                 <button id="rc-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
                 <button id="rc-csv" class="mini" data-i18n="rc.csv">CSV indir</button>
-                <label class="inline"><input type="checkbox" id="rc-live" /> <span data-i18n="rc.liveOnly">yalnız canlılar</span></label>
+                <label class="inline"><input type="checkbox" id="rc-live" /> <span data-i18n="rc.liveOnly">Yalnız canlılar</span></label>
                 <span id="rc-state" class="hint"></span>
               </div>
-              <table class="ss-table"><thead><tr><th>host</th><th data-i18n="th.status">durum</th><th>server</th><th data-i18n="rc.title2">başlık</th><th>location</th><th data-i18n="rc.err">hata</th></tr></thead><tbody id="rc-rows"></tbody></table>
-            </details>
+              <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="th.host">Host</th><th data-i18n="th.status">Durum</th><th>Server</th><th data-i18n="rc.title2">Başlık</th><th>Location</th><th data-i18n="rc.err">Hata</th></tr></thead><tbody id="rc-rows"></tbody></table></div>
+            </div></details>
 
-            <details class="ss-sec" open>
-              <summary data-i18n="tg.find">Engagement araçları</summary>
+            <details class="ss-sec card">
+<summary data-i18n="tg.find">Sayfaların içinde bul</summary><div class="cb">
               <div class="rep-row">
-                <select id="fd-kind">
-                  <option value="comments" data-i18n="tg.kComments">yorumları bul</option>
-                  <option value="scripts" data-i18n="tg.kScripts">script'leri bul</option>
-                  <option value="links" data-i18n="tg.kLinks">referansları / linkleri bul</option>
-                  <option value="forms" data-i18n="tg.kForms">formları bul</option>
-                  <option value="emails" data-i18n="tg.kEmails">e-postaları bul</option>
+                <select data-i18n-aria="tg.kindAria" aria-label="Aranacak şey" id="fd-kind">
+                  <option value="comments" data-i18n="tg.kComments">Yorumları bul</option>
+                  <option value="scripts" data-i18n="tg.kScripts">Script'leri bul</option>
+                  <option value="links" data-i18n="tg.kLinks">Referansları / linkleri bul</option>
+                  <option value="forms" data-i18n="tg.kForms">Formları bul</option>
+                  <option value="emails" data-i18n="tg.kEmails">E-postaları bul</option>
                 </select>
                 <button id="fd-run" data-i18n="tg.findRun">Seçili host'ta ara</button>
                 <span id="fd-state" class="hint"></span>
               </div>
-              <table class="ss-table"><thead><tr><th data-i18n="ss.value">değer</th><th data-i18n="tg.foundIn">bulunduğu yer</th></tr></thead><tbody id="fd-items"></tbody></table>
-            </details>
+              <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ss.value">Değer</th><th data-i18n="tg.foundIn">Bulunduğu yer</th></tr></thead><tbody id="fd-items"></tbody></table></div>
+            </div></details>
           </div>
         </div>
-      </div>
+</section>
+<!-- Issues (scanner findings) -->
+<section class="pane fill" id="pane-issues">
+<div class="ph"><div><h1 data-i18n="nav.issues">Bulgular</h1><p data-i18n="d.issues">Bulunan açıklar, en önemlisi üstte.</p></div><div class="acts"><button id="is-to-report" class="pri bi i-report" data-i18n="is.report">Rapor oluştur</button></div></div>
 
-      <!-- Issues (scanner findings) -->
-      <div class="pane" id="pane-issues">
-        <div class="rep-row is-bar">
-          <label class="inline"><input type="checkbox" id="is-passive" /> <span data-i18n="is.passive">pasif tarama</span></label>
-          <span id="is-counts" class="is-counts"></span>
-          <select id="is-sev">
-            <option value="" data-i18n="is.allSev">tüm önem dereceleri</option>
-            <option value="high">high</option><option value="medium">medium</option><option value="low">low</option><option value="info">info</option>
+<div id="is-counts" class="is-counts stats" role="group" data-i18n-aria="is.bySev" aria-label="Öneme göre süz"></div>
+<div class="is-layout" id="is-layout">
+<section class="card list">
+  <div class="bar is-bar">
+    <label class="field"><i class="i i-search" aria-hidden="true"></i><input id="is-q" type="search" data-i18n-ph="is.searchPh" placeholder="Bulgu ya da yol ara" data-i18n-aria="is.searchPh" aria-label="Bulgu ya da yol ara" /></label>
+    <select id="is-sev" data-i18n-aria="is.sev" aria-label="Önem">
+            <option value="" data-i18n="is.allSev">Her önem</option>
+            <option value="high" data-i18n="is.sevHigh">Yüksek</option><option value="medium" data-i18n="is.sevMedium">Orta</option><option value="low" data-i18n="is.sevLow">Düşük</option><option value="info" data-i18n="is.sevInfo">Bilgi</option>
           </select>
-          <select id="is-host"></select>
-          <label class="inline"><input type="checkbox" id="is-fp" /> <span data-i18n="is.showFp">yanlış pozitifleri göster</span></label>
-          <button id="is-rescan" class="mini" data-i18n="is.rescan">temizle + yeniden tara</button>
-          <span id="is-progress" class="hint"></span>
-        </div>
-        <details class="ss-sec" id="sc-sec">
-          <summary data-i18n="sc.title">Aktif tarayıcı</summary>
-          <div class="ss-row">
-            <span class="hint" data-i18n="sc.checks">kontroller:</span>
+    <select id="is-host" data-i18n-aria="is.hostAria" aria-label="Site"></select>
+    <label class="inline"><input type="checkbox" id="is-passive" /> <span data-i18n="is.passive">Pasif tarama</span></label>
+    <label class="inline"><input type="checkbox" id="is-fp" /> <span data-i18n="is.showFp">Yanlış pozitifleri göster</span></label>
+    <button id="is-rescan" class="danger" data-i18n="is.rescan">Temizle + yeniden tara</button>
+  </div>
+  <div class="scroll is-list-wrap">
+    <table class="ss-table is-table"><thead><tr><th data-i18n="is.sev">Önem</th><th data-i18n="is.name">Bulgu</th><th data-i18n="th.host">Host</th><th data-i18n="th.path">Yol</th><th data-i18n="is.conf">Güven</th><th class="num" data-i18n="is.times">Adet</th></tr></thead>
+      <tbody id="is-list"></tbody></table>
+  </div>
+  <div class="tf"><span id="is-shown"></span><span id="is-progress" class="hint"></span></div>
+</section>
+          <section class="card sheet is-detail" id="is-detail" data-i18n-aria="is.detail" aria-label="Ayrıntı" hidden>
+            <div class="sh"><div><h2 class="is-title" id="is-d-title"></h2><div class="hint" id="is-d-meta"></div></div><button class="icb" id="is-close" data-i18n-title="ui.close" title="Kapat" data-i18n-aria="ui.close" aria-label="Kapat"><i class="i i-x" aria-hidden="true"></i></button></div>
+<div class="pair"><div><span class="lb" data-i18n="is.sevQ">Önem: açık ne kadar zararlı</span><span id="is-d-sev"></span></div><div><span class="lb" data-i18n="is.confQ">Güven: ne kadar kesin</span><span id="is-d-conf"></span></div></div>
+            <div class="rep-row">
+              <button id="is-open" class="mini" data-i18n="is.openFlow">İsteği aç</button>
+              <button id="is-repeater" class="mini" data-i18n="is.toRepeater">Repeater'da dene</button>
+              <button id="is-fp-toggle" class="mini"></button>
+              <button id="is-h1" class="mini" data-i18n="h1.btn">Rapor taslağı</button>
+            </div>
+            <h3 class="lbl" data-i18n="is.desc">Açıklama</h3>
+            <p id="is-d-desc"></p>
+            <h3 class="lbl" data-i18n="is.detail">Ayrıntı</h3>
+            <p id="is-d-detail" class="mono"></p>
+            <h3 class="lbl" data-i18n="is.evidence">Kanıt</h3>
+<pre id="is-d-evidence" class="raw"></pre>
+            <h3 class="lbl" data-i18n="is.fix">Çözüm</h3>
+            <p id="is-d-fix"></p>
+            <div id="h1-box" hidden>
+              <label class="lbl" data-i18n="h1.title">HackerOne rapor taslağı</label>
+              <div class="ss-row">
+                <select data-i18n-aria="top.lang" aria-label="Dil" id="h1-lang"><option value="en">EN</option><option value="tr">TR</option></select>
+                <label class="inline"><input type="checkbox" id="h1-redact" checked /> <span data-i18n="h1.redact">Kimlik bilgilerini gizle</span></label>
+                <button id="h1-copy" class="mini" data-i18n="h1.copy">Gövdeyi kopyala</button>
+                <button id="h1-download" class="mini" data-i18n="h1.download">.md indir</button>
+                <span id="h1-state" class="hint"></span>
+              </div>
+              <div class="tw"><table class="ss-table"><tbody id="h1-fields"></tbody></table></div>
+              <textarea data-i18n-aria="h1.title" aria-label="HackerOne rapor taslağı" id="h1-md" rows="16" spellcheck="false"></textarea>
+              <p class="hint" data-i18n="h1.hint">Taslaktır: adımları sına, programa özgü gerçek etkiyi yaz, ekran görüntüsü ve PoC ekle.</p>
+            </div>
+          </section>
+</div>
+</section>
+
+<section class="pane" id="pane-scanner">
+<div class="ph"><div><h1 data-i18n="nav.scanner">Tarama</h1><p data-i18n="d.scanner">Seçtiğin isteklere saldırı denemeleri gönderir ve açık arar. Yalnız kapsamdaki adreslerde çalışır.</p></div><div class="acts"><button id="sc-start" class="pri bi i-scanner" data-i18n="sc.start">Taramayı başlat</button></div></div>
+
+<div id="sc-scope-note" class="note card" hidden><i class="i i-warn" aria-hidden="true"></i><span data-i18n="sc.needScopeShort">Kapsam ayarlı değil. Tarama yalnız kapsamdaki adreslerde çalışır.</span><button data-go="scope" data-i18n="sc.goScope">Kapsama git</button></div>
+<section class="card "><div class="ch"><h2 data-i18n="sc.pick">Neyi tarayalım</h2></div><div class="cb">
+<div class="pick"><div class="tx"><h3 data-i18n="sc.selReq">Geçmişte seçili istek</h3><p id="sc-sel" class="mono"></p></div><button id="sc-sel-go" class="bi i-scanner"></button></div>
+<div class="pick"><div class="tx"><h3 data-i18n="sc.part">Sitenin bir bölümü</h3><div class="ss-row"><label class="f"><span data-i18n="sc.site">Site</span><select id="sc-host"></select></label><label class="f grow"><span data-i18n="sc.path">Yol</span><input id="sc-prefix" type="text" value="/" spellcheck="false" /></label></div><p class="hint" data-i18n="sc.siteHint">Sitenin, bu yolla başlayan yakalanmış istekleri taranır.</p></div></div>
+<p class="hint" data-i18n="sc.hint">Tarama buradan, Geçmiş'te seçili istekten ya da Site haritasındaki bir yoldan başlar. Kör enjeksiyon ve SSRF için önce OAST ekranından bir oturum aç.</p>
+<p id="sc-no-oast" class="hint" data-i18n="sc.noOast" hidden>OAST oturumu yok: kör (bant dışı) kontroller atlanacak.</p>
+</div></section>
+<section class="card "><div class="ch"><h2 data-i18n="sc.jobs">Taramalar</h2></div><div class="cb">
+<div class="tw"><table class="ss-table"><thead><tr><th>#</th><th data-i18n="sc.state">Durum</th><th data-i18n="sc.progress">İlerleme</th><th data-i18n="sc.found">Bulunan</th><th data-i18n="sc.now">Şu an</th><th></th></tr></thead><tbody id="sc-jobs"></tbody></table></div><pre id="sc-log" class="raw" hidden></pre>
+</div></section>
+        <details class="ss-sec card" id="sc-sec" open>
+<summary data-i18n="sc.settings">Tarama ayarları</summary><div class="cb">
+          <div class="ss-row checks">
+            <h3 class="lbl full" data-i18n="sc.checks">Kontroller</h3>
             <label class="inline"><input type="checkbox" class="sc-chk" value="sqli" checked />SQLi</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="xss" checked />XSS</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="bxss" checked />blind XSS (OAST)</label>
@@ -246,7 +343,7 @@
             <label class="inline"><input type="checkbox" class="sc-chk" value="nosqli" checked />NoSQLi</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="sspp" />server-side prototype pollution</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="csti" checked />AngularJS CSTI</label>
-            <label class="inline"><input type="checkbox" class="sc-chk" value="cmdi" checked /><span data-i18n="sc.cmdi">komut</span></label>
+            <label class="inline"><input type="checkbox" class="sc-chk" value="cmdi" checked /><span data-i18n="sc.cmdi">Komut enjeksiyonu</span></label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="traversal" checked />path traversal</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="xxe" checked />XXE/XInclude</label>
             <label class="inline"><input type="checkbox" class="sc-chk" value="ssrf" checked />SSRF (OAST)</label>
@@ -254,451 +351,411 @@
             <label class="inline"><input type="checkbox" class="sc-chk" value="crlf" checked />CRLF</label>
           </div>
           <div class="ss-row">
-            <span class="hint" data-i18n="sc.points">noktalar:</span>
+            <h3 class="lbl full" data-i18n="sc.where">Denenecek yerler</h3>
             <label class="inline"><input type="checkbox" class="sc-ip" value="query" checked />query</label>
             <label class="inline"><input type="checkbox" class="sc-ip" value="body" checked />body</label>
             <label class="inline"><input type="checkbox" class="sc-ip" value="cookie" checked />cookie</label>
             <label class="inline"><input type="checkbox" class="sc-ip" value="header" checked />Referer/User-Agent</label>
-            <span class="hint" data-i18n="sc.extraHeaders">ek header'lar</span><input id="sc-headers" type="text" placeholder="X-Forwarded-For, Origin" data-i18n-title="sc.extraHeadersTitle" title="Payload konacak ek header adları, virgülle ayrılır. Host, Content-Length, Cookie gibi isteği yönlendiren header'lar kabul edilmez." />
-            <label class="inline"><input type="checkbox" class="sc-ip" value="path" checked />path</label>
-            <label class="inline" data-i18n-title="sc.nestedTitle" title="Parametre ve cookie değerlerinin içindeki veri: URL kodlu, base64, JSON, ':' ya da '|' ile ayrılmış parçalar"><input type="checkbox" class="sc-ip" value="nested" checked /><span data-i18n="sc.nested">iç içe veri</span></label>
-            <span class="hint" data-i18n="intr.conc">eşzamanlılık</span><input id="sc-conc" class="ss-narrow" type="text" value="4" />
-            <span class="hint" data-i18n="intr.delay">gecikme ms</span><input id="sc-delay" class="ss-narrow" type="text" value="0" />
-            <label class="inline"><input type="checkbox" id="sc-time" checked /> <span data-i18n="sc.time">zaman tabanlı (sn)</span></label><input id="sc-sleep" class="ss-narrow" type="text" value="5" />
-            <span class="hint" data-i18n="sc.oastWait">OAST bekleme sn</span><input id="sc-oast" class="ss-narrow" type="text" value="20" />
-          </div>
-          <p class="hint" data-i18n="sc.hint">Tarama History'den (İstek sekmesi → "aktif tara") ya da Target'ta bir yoldan başlatılır. Aktif tarama yalnız Scope sekmesinde tanımlı hostlara gider; kapsam boşsa başlamaz. Kör enjeksiyon ve SSRF için önce OAST sekmesinden bir oturum açın.</p>
-          <p id="sc-no-oast" class="hint" data-i18n="sc.noOast" hidden>OAST oturumu yok: kör (bant dışı) kontroller atlanacak.</p>
-          <table class="ss-table"><thead><tr><th>#</th><th data-i18n="sc.state">durum</th><th data-i18n="sc.progress">ilerleme</th><th data-i18n="sc.found">bulunan</th><th data-i18n="sc.now">şu an</th><th></th></tr></thead><tbody id="sc-jobs"></tbody></table>
-          <pre id="sc-log" class="raw" hidden></pre>
-        </details>
-        <div class="is-layout">
-          <div class="is-list-wrap">
-            <table class="ss-table is-table"><thead><tr><th data-i18n="is.sev">önem</th><th data-i18n="is.name">bulgu</th><th>host</th><th>path</th><th data-i18n="is.conf">güven</th><th>#</th></tr></thead>
-              <tbody id="is-list"></tbody></table>
-          </div>
-          <div class="is-detail" id="is-detail" hidden>
-            <div class="is-title" id="is-d-title"></div>
-            <div class="hint" id="is-d-meta"></div>
-            <div class="rep-row">
-              <button id="is-open" class="mini" data-i18n="is.openFlow">isteği aç</button>
-              <button id="is-repeater" class="mini" data-i18n="is.toRepeater">→ Repeater</button>
-              <button id="is-fp-toggle" class="mini"></button>
-              <button id="is-h1" class="mini" data-i18n="h1.btn">rapor taslağı</button>
-            </div>
-            <label class="lbl" data-i18n="is.desc">Açıklama</label>
-            <p id="is-d-desc"></p>
-            <label class="lbl" data-i18n="is.detail">Ayrıntı</label>
-            <p id="is-d-detail" class="mono"></p>
-            <label class="lbl" data-i18n="is.evidence">Kanıt</label>
-            <pre id="is-d-evidence" class="raw"></pre>
-            <label class="lbl" data-i18n="is.fix">Çözüm</label>
-            <p id="is-d-fix"></p>
-            <div id="h1-box" hidden>
-              <label class="lbl" data-i18n="h1.title">HackerOne rapor taslağı</label>
-              <div class="ss-row">
-                <select id="h1-lang"><option value="en">EN</option><option value="tr">TR</option></select>
-                <label class="inline"><input type="checkbox" id="h1-redact" checked /> <span data-i18n="h1.redact">kimlik bilgilerini gizle</span></label>
-                <button id="h1-copy" class="mini" data-i18n="h1.copy">gövdeyi kopyala</button>
-                <button id="h1-download" class="mini" data-i18n="h1.download">.md indir</button>
-                <span id="h1-state" class="hint"></span>
-              </div>
-              <table class="ss-table"><tbody id="h1-fields"></tbody></table>
-              <textarea id="h1-md" rows="16" spellcheck="false"></textarea>
-              <p class="hint" data-i18n="h1.hint">Taslaktır: adımları sınayın, programa özgü gerçek etkiyi yazın, ekran görüntüsü ve PoC ekleyin.</p>
-            </div>
-          </div>
-        </div>
-      </div>
 
-      <!-- Project: files, export/import, report, network -->
-      <div class="pane" id="pane-project">
-        <details class="ss-sec" open>
-          <summary data-i18n="pj.files">Proje dosyaları</summary>
-          <p class="hint"><span data-i18n="pj.hint">Proje; History, bulgular, site map, cookie jar, makrolar, DOM olayları ve tüm ayarları tek dosyada tutar. Klasör:</span> <code id="pj-dir"></code></p>
+            <label class="inline"><input type="checkbox" class="sc-ip" value="path" checked />path</label>
+            <label class="inline" data-i18n-title="sc.nestedTitle" title="Parametre ve cookie değerlerinin içindeki veri: URL kodlu, base64, JSON, &#x27;:&#x27; ya da &#x27;|&#x27; ile ayrılmış parçalar"><input type="checkbox" class="sc-ip" value="nested" checked /><span data-i18n="sc.nested">İç içe veri</span></label>
+            </div>
+<div class="ss-row"><label class="f grow"><span data-i18n="sc.extraHeaders">Ek başlıklar</span><input id="sc-headers" type="text" placeholder="X-Forwarded-For, Origin" data-i18n-title="sc.extraHeadersTitle" title="Payload konacak ek header adları, virgülle ayrılır. Host, Content-Length, Cookie gibi isteği yönlendiren header&#x27;lar kabul edilmez." /></label>
+<label class="f"><span data-i18n="intr.conc">Eşzamanlılık</span><input id="sc-conc" class="ss-narrow" type="text" value="4" /></label>
+            <label class="f"><span data-i18n="intr.delay">Gecikme (ms)</span><input id="sc-delay" class="ss-narrow" type="text" value="0" /></label>
+            <div class="f2"><label class="inline"><input type="checkbox" id="sc-time" checked /> <span data-i18n="sc.time">Zaman tabanlı (sn)</span></label><input data-i18n-aria="sc.time" aria-label="Zaman tabanlı (sn)" id="sc-sleep" class="ss-narrow" type="text" value="5" /></div>
+            <label class="f"><span data-i18n="sc.oastWait">OAST bekleme (sn)</span><input id="sc-oast" class="ss-narrow" type="text" value="20" /></label>
+          </div>
+
+
+
+
+        </div></details>
+</section>
+<!-- Project: files, export/import, network -->
+<section class="pane" id="pane-project">
+<div class="ph"><div><h1 data-i18n="nav.project">Proje</h1><p data-i18n="d.project">Proje dosyaları, dışa ve içe aktarma, ağ ayarları.</p></div></div>
+        <details class="ss-sec card" open>
+<summary data-i18n="pj.files">Proje dosyaları</summary><div class="cb">
+          <p class="hint"><span data-i18n="pj.hint">Proje; Geçmiş, bulgular, site haritası, cookie jar, makrolar, DOM olayları ve tüm ayarları tek dosyada tutar. Klasör:</span> <code id="pj-dir"></code></p>
           <div class="ss-row">
-            <input id="pj-name" type="text" data-i18n-ph="pj.namePh" placeholder="proje adı" />
+            <input id="pj-name" type="text" data-i18n-ph="pj.namePh" placeholder="Proje adı" />
             <button id="pj-save" data-i18n="pj.save">Kaydet</button>
             <button id="pj-new" class="danger" data-i18n="pj.new">Yeni proje</button>
-            <label class="inline"><input type="checkbox" id="pj-keep" checked /> <span data-i18n="pj.keep">proje ayarlarını koru</span></label>
+            <label class="inline"><input type="checkbox" id="pj-keep" checked /> <span data-i18n="pj.keep">Proje ayarlarını koru</span></label>
             <label class="inline file-btn"><span data-i18n="pj.upload">.bwproj yükle</span><input id="pj-upload" type="file" accept=".bwproj" hidden /></label>
             <span id="pj-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th data-i18n="ss.name">ad</th><th data-i18n="th.size">boyut</th><th data-i18n="pj.modified">değişti</th><th></th></tr></thead><tbody id="pj-list"></tbody></table>
-        </details>
+          <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ss.name">Ad</th><th data-i18n="th.size">Boyut</th><th data-i18n="pj.modified">Değişti</th><th></th></tr></thead><tbody id="pj-list"></tbody></table></div>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="pj.export">Dışa / içe aktar</summary>
+        <details class="ss-sec card" open>
+<summary data-i18n="pj.export">Dışa / içe aktar</summary><div class="cb">
           <div class="ss-row">
-            <span class="hint">History:</span>
+            <span class="hint" data-i18n="nav.history">Geçmiş</span>
             <a id="ex-har" class="btn-link" href="/api/export/history?fmt=har">HAR</a>
             <a id="ex-json" class="btn-link" href="/api/export/history?fmt=json">JSON</a>
             <button class="mini ex-save" data-kind="har" data-i18n="pj.toDiskHar">HAR'ı diske kaydet</button>
-            <span class="hint" data-i18n="pj.issues">bulgular:</span>
+            <span class="hint" data-i18n="pj.issues">Bulgular:</span>
             <a class="btn-link" href="/api/export/issues">JSON</a>
-            <button class="mini ex-save" data-kind="issues" data-i18n="pj.toDisk">diske kaydet</button>
+            <button class="mini ex-save" data-kind="issues" data-i18n="pj.toDisk">Diske kaydet</button>
             <label class="inline file-btn"><span data-i18n="pj.importHar">HAR içe aktar</span><input id="ex-har-in" type="file" accept=".har,.json" hidden /></label>
             <span id="ex-state" class="hint"></span>
           </div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="pj.report">HTML rapor</summary>
-          <div class="ss-row">
-            <span class="hint" data-i18n="pj.minSev">en düşük önem</span>
-            <select id="rp-sev"><option value="info">info</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select>
-            <select id="rp-host"></select>
-            <input id="rp-title" type="text" data-i18n-ph="pj.titlePh" placeholder="rapor başlığı" />
-            <label class="inline"><input type="checkbox" id="rp-req" checked /> <span data-i18n="pj.withReq">istek/yanıtları ekle</span></label>
-            <button id="rp-view" data-i18n="pj.view">Görüntüle</button>
-            <a id="rp-download" class="btn-link" href="#" data-i18n="pj.download">İndir</a>
-            <button id="rp-save" class="mini" data-i18n="pj.toDisk">diske kaydet</button>
-            <span id="rp-state" class="hint"></span>
-          </div>
-        </details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="pj.network">Ağ ayarları</summary>
+
+        <details class="ss-sec card" open>
+<summary data-i18n="pj.network">Ağ ayarları</summary><div class="cb">
           <div class="ss-row">
-            <span class="hint" data-i18n="nw.upstream">upstream proxy</span><input id="nw-up" type="text" placeholder="http://127.0.0.1:3128" />
-            <span class="hint" data-i18n="nw.auth">kimlik</span><input id="nw-auth" type="password" placeholder="user:password" autocomplete="off" />
-            <label class="inline"><input type="checkbox" id="nw-verify" /> <span data-i18n="nw.verify">hedef TLS sertifikasını doğrula</span></label>
+            <label class="f grow"><span data-i18n="nw.upstream">Upstream proxy</span><input id="nw-up" type="text" placeholder="http://127.0.0.1:3128" /></label>
+            <label class="f grow"><span data-i18n="nw.auth">Kimlik</span><input id="nw-auth" type="password" placeholder="user:password" autocomplete="off" /></label>
+            <label class="inline"><input type="checkbox" id="nw-verify" /> <span data-i18n="nw.verify">Hedef TLS sertifikasını doğrula</span></label>
           </div>
           <div class="ss-row">
-            <span class="hint" data-i18n="nw.cert">istemci sertifikası (PEM)</span><input id="nw-cert" type="text" placeholder="~/certs/client.pem" />
+            <label class="f grow"><span data-i18n="nw.cert">İstemci sertifikası (PEM)</span><input id="nw-cert" type="text" placeholder="~/certs/client.pem" /></label>
           </div>
-          <label class="lbl" data-i18n="nw.reverse">Reverse dinleyiciler (proxy ayarlanamayan istemciler için; her satır hedef@port)</label>
-          <textarea id="nw-reverse" rows="2" spellcheck="false" placeholder="https://api.target.com@8081"></textarea>
-          <label class="lbl" data-i18n="nw.pass">TLS pass-through (sertifika sabitleme; bu host'ların TLS'i açılmaz)</label>
-          <textarea id="nw-pass" rows="2" spellcheck="false" placeholder="*.googleapis.com&#10;pinned.example.com"></textarea>
+          <label class="lbl" for="nw-reverse" data-i18n="nw.reverse">Reverse dinleyiciler (proxy ayarlanamayan istemciler için; her satır hedef@port)</label>
+<textarea id="nw-reverse" rows="2" spellcheck="false" placeholder="https://api.target.com@8081"></textarea>
+          <label class="lbl" for="nw-pass" data-i18n="nw.pass">TLS pass-through (sertifika sabitleme; bu host'ların TLS'i açılmaz)</label>
+<textarea id="nw-pass" rows="2" spellcheck="false" placeholder="*.googleapis.com&#10;pinned.example.com"></textarea>
           <div class="rep-row"><button id="nw-save" data-i18n="ss.save">Kaydet</button><span id="nw-state" class="hint"></span></div>
           <pre id="nw-status" class="raw"></pre>
-        </details>
-      </div>
+        </div></details>
+</section>
 
-      <!-- Plugins -->
-      <div class="pane" id="pane-plugins">
-        <p class="hint"><span data-i18n="pl.hint">Eklentiler Python dosyalarıdır ve sizin yetkilerinizle çalışır; yalnız güvendiğiniz dosyaları klasöre koyun. Açılana kadar kodları çalıştırılmaz. Klasör:</span> <code id="pl-dir"></code></p>
+<section class="pane" id="pane-report">
+<div class="ph"><div><h1 data-i18n="nav.report">Rapor</h1><p data-i18n="d.report">Bulguları tek bir HTML dosyasında toplar.</p></div><div class="acts"><button id="rp-save"  data-i18n="pj.toDisk">Diske kaydet</button><a id="rp-download" class="btn" href="#" data-i18n="pj.download">İndir</a><button id="rp-view" class="pri bi i-report" data-i18n="pj.view">Görüntüle</button></div></div>
+<section class="card"><div class="ch"><h2 data-i18n="pj.report">HTML rapor</h2></div><div class="cb">
+          <div class="ss-row">
+            <label class="f"><span data-i18n="pj.minSev">En düşük önem</span><select id="rp-sev"><option value="info" data-i18n="is.sevInfo">Bilgi</option><option value="low" data-i18n="is.sevLow">Düşük</option><option value="medium" data-i18n="is.sevMedium">Orta</option><option value="high" data-i18n="is.sevHigh">Yüksek</option></select></label>
+            <label class="f"><span data-i18n="sc.site">Site</span><select id="rp-host"></select></label>
+            <label class="f grow"><span data-i18n="pj.titlePh">Rapor başlığı</span><input id="rp-title" type="text" /></label>
+            <label class="inline"><input type="checkbox" id="rp-req" checked /> <span data-i18n="pj.withReq">İstek/yanıtları ekle</span></label>
+          </div>
+          <p id="rp-state" class="hint" role="status"></p>
+        </div></section>
+</section>
+<!-- Plugins -->
+<section class="pane" id="pane-plugins">
+<div class="ph"><div><h1 data-i18n="nav.plugins">Eklentiler</h1><p data-i18n="d.plugins">Kendi yazdığın Python eklentilerini aç, kapat ve çalıştır.</p></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="pl.cFiles">Eklenti dosyaları</h2></div><div class="cb">
+<p class="hint"><span data-i18n="pl.hint">Eklentiler Python dosyalarıdır ve senin yetkilerinle çalışır; yalnız güvendiğin dosyaları klasöre koy. Açılana kadar kodları çalıştırılmaz. Klasör:</span> <code id="pl-dir"></code></p>
         <div class="rep-row">
-          <button id="pl-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
-          <button id="pl-examples" class="mini" data-i18n="pl.examples">örnek eklentileri kopyala</button>
+          <button id="pl-refresh" class="mini" data-i18n="ss.refresh">Yenile</button>
+          <button id="pl-examples" class="mini" data-i18n="pl.examples">Örnek eklentileri kopyala</button>
           <span id="pl-state" class="hint"></span>
         </div>
-        <table class="ss-table"><thead><tr><th data-i18n="pl.on">açık</th><th data-i18n="pl.file">dosya</th><th data-i18n="ss.name">ad</th><th data-i18n="pl.hooks">kancalar</th><th data-i18n="pl.status">durum</th></tr></thead><tbody id="pl-files"></tbody></table>
+        <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="pl.on">Açık</th><th data-i18n="pl.file">Dosya</th><th data-i18n="ss.name">Ad</th><th data-i18n="pl.hooks">Kancalar</th><th data-i18n="pl.status">Durum</th></tr></thead><tbody id="pl-files"></tbody></table></div>
+</div></section>        
         <div id="pl-forms"></div>
-        <details class="ss-sec" open>
-          <summary data-i18n="pl.log">Eklenti günlüğü</summary>
-          <div class="rep-row"><button id="pl-log-clear" class="mini danger" data-i18n="ss.clear">temizle</button></div>
+        <details class="ss-sec card" open>
+<summary data-i18n="pl.log">Eklenti günlüğü</summary><div class="cb">
+          <div class="rep-row"><button id="pl-log-clear" class="mini danger" data-i18n="ss.clear">Temizle</button></div>
           <pre id="pl-log" class="raw"></pre>
-        </details>
-      </div>
-
-      <!-- Intercept -->
-      <div class="pane" id="pane-intercept">
-        <div class="rep-row">
-          <button id="ic-toggle-req" class="ic-toggle" data-i18n-title="ic.toggleReq.title" title="Proxy'den geçen istekleri yolda durdur">İstek: KAPALI</button>
+        </div></details>
+</section>
+<!-- Intercept -->
+<section class="pane" id="pane-intercept">
+<div class="ph"><div><h1 data-i18n="nav.intercept">Durdur ve düzenle</h1><p data-i18n="d.intercept">İstek ya da yanıt yolda durur; okur, değiştirir, iletir ya da düşürürsün.</p></div><div class="acts">
+          <button id="ic-toggle-req" class="ic-toggle" data-i18n-title="ic.toggleReq.title" title="Proxy&#x27;den geçen istekleri yolda durdur">İstek: KAPALI</button>
           <button id="ic-toggle-resp" class="ic-toggle" data-i18n-title="ic.toggleResp.title" title="Sunucudan dönen yanıtları yolda durdur">Yanıt: KAPALI</button>
           <button id="ic-forward-all" data-i18n="ic.forwardAll">Tümünü ilet</button>
           <span id="ic-state" class="hint"></span>
-        </div>
+        </div></div>
+
         <div class="ws-layout">
-          <div class="ws-conns">
-            <div class="lbl"><span data-i18n="ic.queue">Bekleyenler</span> <span id="ic-count" class="hint"></span></div>
+          <section class="card ws-conns">
+            <div class="ch"><h2 data-i18n="ic.queue">Bekleyenler</h2> <span id="ic-count" class="hint"></span></div>
             <ul id="ic-list"></ul>
-          </div>
-          <div class="ws-main">
-            <div id="ic-head" class="insp-head" data-i18n="ic.headEmpty">Yakalanan mesaj yok. Intercept'i açıp tarayıcıda gezinin.</div>
-            <textarea id="ic-editor" class="raw-ta ic-editor" spellcheck="false" disabled></textarea>
+          </section>
+          <section class="card ws-main"><div class="ch"><h2 data-i18n="ic.cHeld">Duran mesaj</h2></div><div class="cb">
+            <div id="ic-head" class="insp-head off" data-i18n="ic.headEmpty">Duran mesaj yok. İstek düğmesini aç, sonra tarayıcıda gez.</div>
+            <textarea data-i18n-aria="ic.cHeld" aria-label="Duran mesaj" id="ic-editor" class="raw-ta ic-editor" spellcheck="false" disabled></textarea>
             <div class="rep-row">
-              <button id="ic-forward" disabled data-i18n="ic.forward" data-i18n-title="ic.forward.title" title="Düzenlenmiş haliyle ilet (Ctrl+Enter)">İlet</button>
+              <button id="ic-forward" class="pri" disabled data-i18n="ic.forward" data-i18n-title="ic.forward.title" title="Düzenlenmiş haliyle ilet (Ctrl+Enter)">İlet</button>
               <button id="ic-drop" class="danger" disabled data-i18n="ic.drop">Düşür</button>
-              <label class="inline"><input id="ic-catch-resp" type="checkbox" /> <span data-i18n="ic.catchResp">bu isteğin yanıtını da yakala</span></label>
+              <label class="inline"><input id="ic-catch-resp" type="checkbox" /> <span data-i18n="ic.catchResp">Bu isteğin yanıtını da yakala</span></label>
               <button id="ic-to-repeater" disabled data-i18n="ic.toRepeater">→ Repeater</button>
-              <button id="ic-revert" disabled data-i18n="ic.revert">geri al</button>
+              <button id="ic-revert" disabled data-i18n="ic.revert">Geri al</button>
               <span id="ic-msg" class="hint"></span>
             </div>
-          </div>
-        </div>
-        <details class="ic-rules">
-          <summary data-i18n="ic.rules">Yakalama kuralları</summary>
-          <label class="lbl" data-i18n="ic.hosts">Host'lar (boş = hepsi; her satır bir host, *.domain wildcard)</label>
-          <textarea id="ic-hosts" rows="3" spellcheck="false" placeholder="*.web-security-academy.net"></textarea>
-          <label class="lbl" data-i18n="ic.methods">Metotlar (boş = hepsi; örn. POST PUT)</label>
-          <input id="ic-methods" type="text" placeholder="POST PUT DELETE" />
-          <label class="lbl" data-i18n="ic.skipExt">Atlanacak uzantılar (statik dosyalar yakalanmaz)</label>
-          <input id="ic-skip" type="text" />
+          </div></section>
+</div>
+<details class="ic-rules card">
+          <summary data-i18n="ic.rules">Yakalama kuralları</summary><div class="cb">
+          <label class="lbl" for="ic-hosts" data-i18n="ic.hosts">Host'lar (boş = hepsi; her satır bir host, *.domain wildcard)</label>
+<textarea id="ic-hosts" rows="3" spellcheck="false" placeholder="*.web-security-academy.net"></textarea>
+          <label class="lbl" for="ic-methods" data-i18n="ic.methods">Metotlar (boş = hepsi; örn. POST PUT)</label>
+<input id="ic-methods" type="text" placeholder="POST PUT DELETE" />
+          <label class="lbl" for="ic-skip" data-i18n="ic.skipExt">Atlanacak uzantılar (statik dosyalar yakalanmaz)</label>
+<input id="ic-skip" type="text" />
           <div class="rep-row"><button id="ic-rules-save" data-i18n="ic.rulesSave">Kuralları kaydet</button><span id="ic-rules-state" class="hint"></span></div>
-        </details>
-      </div>
+        </div></details>
+</section>
 
-      <div class="pane" id="pane-repeater">
-        <div class="rep-tabs" id="rep-tabs"></div>
-        <div class="rep-row">
-          <input id="rep-target" type="text" data-i18n-ph="rep.targetPh" placeholder="https://hedef.com[:port]" data-i18n-title="rep.targetTitle" title="Bağlanılacak hedef. Boşsa Host başlığı ve https kullanılır." />
-          <button id="rep-send" data-i18n="rep.send">Gönder</button>
-          <button id="rep-oob" class="mini" data-i18n="rep.oob" data-i18n-title="rep.oobTitle" title="OOB payload üret ve imlece ekle">OOB payload</button>
-          <label class="mini btn-file" data-i18n-title="rep.fileTitle" title="Dosyayı imlecin olduğu yere {{b64:…}} olarak ekle; gönderirken baytlara çevrilir (ör. multipart içinde görsel)"><input id="rep-file" type="file" hidden /><span data-i18n="rep.file">Dosya ekle</span></label>
-        </div>
-        <span id="rep-oob-state" class="hint"></span>
-        <span id="rep-save-state" class="hint"></span>
-        <div class="rep-opts">
+<section class="pane fill" id="pane-repeater">
+<div class="ph"><div><h1 data-i18n="nav.repeater">Repeater</h1><p data-i18n="d.repeater">Bir isteği elle değiştir, yeniden gönder ve yanıtı oku.</p></div></div>
+
+<div class="reqrow"><div class="rep-tabs" id="rep-tabs"></div><button id="rep-send" class="pri" title="Ctrl+Enter" data-i18n="rep.send">Gönder</button></div>
+<div class="rep-row rep-top"><label class="field"><span data-i18n="rep.target">Hedef</span><input id="rep-target" type="text" data-i18n-ph="rep.targetPh" placeholder="https://example.com[:port]" data-i18n-title="rep.targetTitle" title="Bağlanılacak hedef. Boşsa Host başlığı ve https kullanılır." /></label><button id="rep-oob"  data-i18n="rep.oob" data-i18n-title="rep.oobTitle" title="OOB payload üret ve imlece ekle (OAST oturumu başlatılmış olmalı)">OOB payload</button><label class="mini btn-file" data-i18n-title="rep.fileTitle" title="Dosyayı imlecin olduğu yere {{b64:…}} olarak ekle; gönderirken baytlara çevrilir (ör. multipart içinde görsel)"><input id="rep-file" type="file" hidden /><span data-i18n="rep.file">Dosya ekle</span></label><span id="rep-oob-state" class="hint"></span><span id="rep-save-state" class="hint"></span></div>
+<div class="rep">
+<section class="card"><div class="pt"><h2 data-i18n="rep.reqCard">İstek</h2><span class="hint"><span data-i18n="rep.reqHint">Yazdığın gibi gider</span></span><button class="icb s" data-copy="#rep-raw" data-i18n-title="ui.copy" title="Kopyala" data-i18n-aria="ui.copy" aria-label="Kopyala"><i class="i i-copy" aria-hidden="true"></i></button></div>
+<div class="ed" id="rep-ed"><pre id="rep-hl" class="http" aria-hidden="true"></pre><textarea id="rep-raw" spellcheck="false" autocomplete="off" rows="16" data-i18n-aria="rep.request" aria-label="İstek (istek satırı, başlıklar, boş satır, gövde; yazdığın gibi gider; Content-Length otomatik)"></textarea></div>
+<div class="meta"><div class="rep-opts">
           <label><input id="rep-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
-          <label><input id="rep-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
+          <label><input id="rep-follow" type="checkbox" /> <span data-i18n="rep.follow">Yönlendirme izle</span></label>
           <label><input id="rep-h2" type="checkbox" /> <span lang="en">HTTP/2</span></label>
           <label data-i18n-title="rep.updateClTitle" title="Kapalıysa Content-Length yazdığın gibi gider (smuggling). Çift Host, mutlak URL, Transfer-Encoding ya da bozuk header satırı olan istekler bayt bayt gönderilir."><input id="rep-updcl" type="checkbox" checked /> <span data-i18n="rep.updateCl">Content-Length güncelle</span></label>
-          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="rep-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
-        </div>
-        <label class="lbl" data-i18n="rep.request">İstek (istek satırı, başlıklar, boş satır, gövde — yazdığın gibi gider; Content-Length otomatik)</label>
-        <textarea id="rep-raw" spellcheck="false" rows="16"></textarea>
-        <label class="lbl" data-i18n="rep.resp">Yanıt</label>
-        <pre id="rep-resp" class="raw"></pre>
-        <details class="rep-sent">
+          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="rep-jar" type="checkbox" /> <span data-i18n="rep.jar">Cookie jar uygula</span></label>
+        </div><span class="keys"><kbd>Ctrl Enter</kbd> <span data-i18n="rep.sends">gönderir</span></span></div></section>
+<section class="card"><div class="pt"><h2 data-i18n="rep.resp">Yanıt</h2><div class="seg" id="rep-view" role="group" data-i18n-aria="his.view" aria-label="Görünüm"><button data-v="all" aria-pressed="true" data-i18n="rep.all">Tümü</button><button data-v="head" aria-pressed="false" data-i18n="rep.head">Başlıklar</button><button data-v="body" aria-pressed="false" data-i18n="rep.bodyV">Gövde</button></div><button class="icb s" data-copy="#rep-resp" data-i18n-title="ui.copy" title="Kopyala" data-i18n-aria="ui.copy" aria-label="Kopyala"><i class="i i-copy" aria-hidden="true"></i></button></div>
+<pre id="rep-resp" class="raw http" tabindex="0" role="region" data-i18n-aria="rep.resp" aria-label="Yanıt"></pre>
+<div class="meta" id="rep-meta"></div></section>
+</div>
+<details class="rep-sent card">
           <summary data-i18n="rep.sent">Gerçekte gönderilen istek</summary>
           <pre id="rep-sent" class="raw"></pre>
         </details>
-      </div>
+</section>
+<!-- Intruder -->
+<section class="pane" id="pane-intruder">
+<div class="ph"><div><h1 data-i18n="nav.intruder">Intruder</h1><p data-i18n="d.intruder">Bir isteğin işaretlediğin yerlerinde sırayla farklı değerler dener.</p></div><div class="acts">
 
-      <!-- Inspector -->
-      <div class="pane" id="pane-inspector">
-        <div id="insp-empty" class="muted-note" data-i18n="insp.empty">History ya da Repeater'dan bir istek seçin.</div>
-        <div id="insp-content" hidden>
-          <div class="insp-head" id="insp-line"></div>
-          <h4 data-i18n="insp.query">Query parametreleri</h4>
-          <table class="kv" id="insp-query"><tbody></tbody></table>
-          <h4 data-i18n="insp.cookies">Cookie'ler</h4>
-          <table class="kv" id="insp-cookies"><tbody></tbody></table>
-          <h4 data-i18n="insp.headers">İstek başlıkları</h4>
-          <table class="kv" id="insp-headers"><tbody></tbody></table>
-        </div>
-      </div>
 
-      <!-- Intruder -->
-      <div class="pane" id="pane-intruder">
-        <div class="rep-row">
+          <span id="intr-progress" class="hint"></span>
+        <button id="intr-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button><button id="intr-start" class="pri" data-i18n="intr.start">Saldırıyı başlat</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="intr.cReq">İstek ve işaretler</h2></div><div class="cb">
+<div class="rep-row">
           <button id="intr-load" data-i18n="intr.load">⟵ Seçili isteği yükle</button>
-          <label class="inline"><span data-i18n="intr.target">hedef</span> <input id="intr-target" type="text" data-i18n-ph="intr.targetPh" placeholder="https://host:port (yüklenince otomatik)" style="width:260px" /></label>
-          <span class="hint"><span data-i18n-html="intr.markHint">Payload konumlarını <code>§...§</code> ile işaretleyin ·</span> <button id="intr-mark" class="mini" data-i18n="intr.mark">seçimi işaretle</button></span>
+          <label class="f grow"><span data-i18n="intr.target">Hedef</span><input id="intr-target" type="text" data-i18n-ph="intr.targetPh" placeholder="https://host:port (yüklenince otomatik)" /></label>
+          <span class="hint"><span data-i18n-html="intr.markHint">Payload konumlarını <code>§...§</code> ile işaretle.</span> <button id="intr-mark" class="mini" data-i18n="intr.mark">Seçimi işaretle</button></span>
         </div>
-        <label class="lbl" data-i18n="intr.rawReq">Ham istek</label>
-        <textarea id="intr-req" rows="9" spellcheck="false" placeholder="GET /search?q=§test§ HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
+        <label class="lbl" for="intr-req" data-i18n="intr.rawReq">Ham istek</label>
+<textarea id="intr-req" rows="9" spellcheck="false" placeholder="GET /search?q=§test§ HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
 
-        <div class="rep-row">
-          <label class="inline"><span data-i18n="intr.attack">Saldırı:</span>
-            <select id="intr-attack">
-              <option value="sniper" data-i18n="intr.attack.sniper">sniper (tek liste, her konuma sırayla)</option>
-              <option value="battering" data-i18n="intr.attack.battering">battering ram (tek liste, tüm konumlara aynı)</option>
-              <option value="pitchfork" data-i18n="intr.attack.pitchfork">pitchfork (konum başına liste, eşli)</option>
-              <option value="cluster" data-i18n="intr.attack.cluster">cluster bomb (tüm kombinasyonlar)</option>
-            </select>
-          </label>
-          <label class="inline"><span data-i18n="intr.conc">eşzamanlılık</span> <input id="intr-conc" type="number" value="10" min="1" max="100" /></label>
-          <label class="inline"><span data-i18n="intr.timeout">timeout(s)</span> <input id="intr-timeout" type="number" value="15" min="1" /></label>
-          <label class="inline" data-i18n-title="intr.delay.title" title="İstek başlangıçları arası en az bekleme (hız sınırı)"><span data-i18n="intr.delay">gecikme ms</span> <input id="intr-delay" type="number" value="0" min="0" /></label>
-          <label class="inline"><span data-i18n="intr.jitter">+rastgele ms</span> <input id="intr-jitter" type="number" value="0" min="0" /></label>
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="intr.cAttack">Saldırı ayarları</h2></div><div class="cb">
+<div class="rep-row">
+          <label class="f"><span data-i18n="intr.attack">Saldırı:</span><select id="intr-attack">
+              <option value="sniper" data-i18n="intr.attack.sniper">Sniper (tek liste, her konuma sırayla)</option>
+              <option value="battering" data-i18n="intr.attack.battering">Battering ram (tek liste, tüm konumlara aynı)</option>
+              <option value="pitchfork" data-i18n="intr.attack.pitchfork">Pitchfork (konum başına liste, eşli)</option>
+              <option value="cluster" data-i18n="intr.attack.cluster">Cluster bomb (tüm kombinasyonlar)</option>
+            </select></label>
+          <label class="f"><span data-i18n="intr.conc">Eşzamanlılık</span><input id="intr-conc" type="number" value="10" min="1" max="100" /></label>
+          <label class="f"><span data-i18n="intr.timeout">Zaman aşımı (sn)</span><input id="intr-timeout" type="number" value="15" min="1" /></label>
+          <label data-i18n-title="intr.delay.title" title="İstek başlangıçları arası en az bekleme (hız sınırı)" class="f"><span data-i18n="intr.delay">Gecikme (ms)</span><input id="intr-delay" type="number" value="0" min="0" /></label>
+          <label class="f"><span data-i18n="intr.jitter">Rastgele ek (ms)</span><input id="intr-jitter" type="number" value="0" min="0" /></label>
         </div>
         <div class="rep-opts">
           <label><input id="intr-verify" type="checkbox" /> <span data-i18n="rep.verify">TLS doğrula</span></label>
-          <label><input id="intr-follow" type="checkbox" /> <span data-i18n="rep.follow">yönlendirme izle</span></label>
+          <label><input id="intr-follow" type="checkbox" /> <span data-i18n="rep.follow">Yönlendirme izle</span></label>
           <label><input id="intr-h2" type="checkbox" /> <span lang="en">HTTP/2</span></label>
-          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="intr-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
-          <label data-i18n-title="intr.histTitle" title="Her isteği History'ye 'intruder' kaynağıyla yazar (toplu yazım). Çok büyük saldırılarda kapatabilirsin."><input id="intr-hist" type="checkbox" checked /> <span data-i18n="intr.hist">History'ye kaydet</span></label>
-          <span class="hint"><span data-i18n="intr.posCount">Konum sayısı:</span> <b id="intr-poscount">0</b> · <span data-i18n="intr.estimate">tahmini istek:</span> <b id="intr-estimate">0</b></span>
+          <label data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="intr-jar" type="checkbox" /> <span data-i18n="rep.jar">Cookie jar uygula</span></label>
+          <label data-i18n-title="intr.histTitle" title="Her isteği Geçmiş&#x27;e &#x27;intruder&#x27; kaynağıyla yazar (toplu yazım). Çok büyük saldırılarda kapatabilirsin."><input id="intr-hist" type="checkbox" checked /> <span data-i18n="intr.hist">Geçmiş'e kaydet</span></label>
+          <span class="hint"><span data-i18n="intr.posCount">Konum sayısı:</span> <b id="intr-poscount">0</b> · <span data-i18n="intr.estimate">Tahmini istek:</span> <b id="intr-estimate">0</b></span>
         </div>
 
-        <label class="lbl" data-i18n="intr.payloadLists">Payload listeleri</label>
-        <div id="intr-payloads"></div>
 
-        <label class="lbl"><span data-i18n="intr.grep">grep-match</span> <span class="hint" data-i18n="intr.grepHint">(yanıt gövdesinde aranacak metinler — her satır bir sütun)</span></label>
-        <textarea id="intr-grep" rows="3" spellcheck="false" data-i18n-ph="intr.grepPh" placeholder="ör. Welcome&#10;Invalid password&#10;error"></textarea>
-        <label class="lbl"><span data-i18n="intr.extract">grep-extract</span> <span class="hint" data-i18n="intr.extractHint">(yanıttan regex ile çekilecek değer, grup 1 — her satır bir sütun)</span></label>
-        <textarea id="intr-extract" rows="2" spellcheck="false" placeholder="&lt;title&gt;(.*?)&lt;/title&gt;&#10;Set-Cookie: session=(\w+)"></textarea>
+</div></section><section class="card "><div class="ch"><h2 data-i18n="intr.payloadLists">Payload listeleri</h2></div><div class="cb">
+<div id="intr-payloads"></div>
 
-        <div class="rep-row">
-          <button id="intr-start" data-i18n="intr.start">Saldırıyı başlat</button>
-          <button id="intr-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
-          <span id="intr-progress" class="hint"></span>
-        </div>
 
-        <div class="intr-filters">
-          <input id="intr-f-status" data-i18n-ph="intr.fStatusPh" placeholder="status filtre (ör. 200 veya 2,3)" />
-          <input id="intr-f-min" type="number" data-i18n-ph="intr.fMinPh" placeholder="min uzunluk" />
-          <input id="intr-f-max" type="number" data-i18n-ph="intr.fMaxPh" placeholder="max uzunluk" />
-          <label class="inline"><input id="intr-f-err" type="checkbox" /> <span data-i18n="intr.fErr">sadece hatalılar</span></label>
+</div></section><section class="card "><div class="ch"><h2 data-i18n="intr.cFind">Yanıtta ara</h2></div><div class="cb">
+<label class="lbl" for="intr-grep"><span data-i18n="intr.grep">Grep-match</span> <span class="hint" data-i18n="intr.grepHint">(yanıt gövdesinde aranacak metinler: her satır bir sütun)</span></label>
+<textarea id="intr-grep" rows="3" spellcheck="false" data-i18n-ph="intr.grepPh" placeholder="Ör. Welcome&#10;Invalid password&#10;error"></textarea>
+        <label class="lbl" for="intr-extract"><span data-i18n="intr.extract">Grep-extract</span> <span class="hint" data-i18n="intr.extractHint">(yanıttan regex ile çekilecek değer, grup 1: her satır bir sütun)</span></label>
+<textarea id="intr-extract" rows="2" spellcheck="false" placeholder="&lt;title&gt;(.*?)&lt;/title&gt;&#10;Set-Cookie: session=(\w+)"></textarea>
+
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="intr.cRes">Sonuçlar</h2></div><div class="cb">
+<div class="intr-filters">
+          <label class="f"><span data-i18n="intr.fStatus">Durum</span><input id="intr-f-status" data-i18n-ph="intr.fStatusPh" placeholder="200 ya da 2,3" /></label>
+          <label class="f"><span data-i18n="intr.fMin">En az uzunluk</span><input id="intr-f-min" type="number" data-i18n-ph="intr.fMinPh" placeholder="ör. 100" /></label>
+          <label class="f"><span data-i18n="intr.fMax">En çok uzunluk</span><input id="intr-f-max" type="number" data-i18n-ph="intr.fMaxPh" placeholder="ör. 5000" /></label>
+          <label class="inline"><input id="intr-f-err" type="checkbox" /> <span data-i18n="intr.fErr">Sadece hatalılar</span></label>
           <span id="intr-grep-filters"></span>
         </div>
         <div class="intr-table-wrap">
           <table id="intr-table">
             <thead><tr>
               <th data-sort="index">#</th>
-              <th data-sort="payloads" data-i18n="intr.th.payloads">payload(lar)</th>
-              <th data-sort="status">status</th>
-              <th data-sort="length" data-i18n="intr.th.length">uzunluk</th>
-              <th data-sort="duration_ms">ms</th>
-              <th data-sort="error" data-i18n="intr.th.error">hata</th>
+              <th data-sort="payloads" data-i18n="intr.th.payloads">Payload'lar</th>
+              <th data-sort="status" data-i18n="th.status">Durum</th>
+              <th class="num" data-sort="length" data-i18n="intr.th.length">Uzunluk (B)</th>
+              <th class="num" data-sort="duration_ms" data-i18n="th.ms">Süre (ms)</th>
+              <th data-sort="error" data-i18n="intr.th.error">Hata</th>
             </tr></thead>
             <tbody id="intr-tbody"></tbody>
           </table>
         </div>
-        <label class="lbl"><span data-i18n="intr.fullResp">Tam yanıt</span> <span id="intr-detail-idx" class="hint"></span>
-          <button id="intr-cmp-a" class="mini" data-i18n="cmp.toA">→ Comparer A</button><button id="intr-cmp-b" class="mini" data-i18n="cmp.toB">→ Comparer B</button></label>
-        <pre id="intr-detail" class="raw"></pre>
-      </div>
+        <div class="det"><div class="lbl"><span data-i18n="intr.fullResp">Tam yanıt</span> <span id="intr-detail-idx" class="hint"></span>
+          <button id="intr-cmp-a" class="mini" data-i18n="cmp.toA">→ Comparer A</button><button id="intr-cmp-b" class="mini" data-i18n="cmp.toB">→ Comparer B</button></div>
+<pre id="intr-detail" class="raw"></pre></div>
+</div></section>
+</section>
+<!-- Raw -->
+<section class="pane" id="pane-raw">
+<div class="ph"><div><h1 data-i18n="nav.raw">Ham istek</h1><p data-i18n="d.raw">Baytlarına kadar senin yazdığın, düzeltilmeden giden istek.</p></div><div class="acts">
 
-      <!-- Raw -->
-      <div class="pane" id="pane-raw">
+
+
+          <span id="raw-state" class="hint"></span>
+        <button id="raw-cancel" data-i18n="raw.cancel" hidden>İptal</button><button id="raw-send" class="pri bi i-send" data-i18n="raw.send">Gönder</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="raw.cConn">Bağlantı</h2></div><div class="cb">
         <div class="rep-row">
-          <label class="inline"><span data-i18n="raw.host">host</span> <input id="raw-host" type="text" data-i18n-ph="raw.hostPh" placeholder="example.com veya IP" /></label>
-          <label class="inline"><span data-i18n="raw.port">port</span> <input id="raw-port" type="number" value="80" min="1" max="65535" /></label>
+          <label class="f grow"><span data-i18n="raw.host">Host</span><input id="raw-host" type="text" data-i18n-ph="raw.hostPh" placeholder="example.com veya IP" /></label>
+          <label class="f"><span data-i18n="raw.port">Port</span><input id="raw-port" type="number" value="80" min="1" max="65535" /></label>
           <label class="inline"><input id="raw-tls" type="checkbox" /> TLS</label>
-          <label class="inline"><span data-i18n="raw.sni">SNI</span> <input id="raw-sni" type="text" data-i18n-ph="raw.sniPh" placeholder="(host)" /></label>
-          <label class="inline"><span data-i18n="raw.httpver">HTTP sürümü</span>
-            <select id="raw-httpver">
-              <option value="1.1" data-i18n="raw.ver11">1.1 (ham socket)</option>
+          <label class="f grow"><span data-i18n="raw.sni">SNI</span><input id="raw-sni" type="text" data-i18n-ph="raw.sniPh" placeholder="(host)" /></label>
+          <label class="f"><span data-i18n="raw.httpver">HTTP sürümü</span><select id="raw-httpver">
+              <option value="1.1" data-i18n="raw.ver11">1.1 (ham soket)</option>
               <option value="2" data-i18n="raw.ver2">2 (h2)</option>
-            </select>
-          </label>
-          <label class="inline" id="raw-malformed-wrap" style="display:none"><input id="raw-malformed" type="checkbox" /> <span data-i18n="raw.malformed">malformed (h2 smuggling)</span></label>
-          <label class="inline" id="raw-smuggle-wrap" style="display:none"><input id="raw-smuggle" type="checkbox" /> <span data-i18n="raw.smuggle">smuggle + takip isteği</span></label>
-          <label class="inline" id="raw-rounds-wrap" style="display:none"><span data-i18n="raw.rounds">tur</span> <input id="raw-rounds" type="number" value="5" min="1" max="100" style="width:60px" /></label>
+            </select></label>
+          <label class="inline" id="raw-malformed-wrap" style="display:none"><input id="raw-malformed" type="checkbox" /> <span data-i18n="raw.malformed">Bozuk istek (h2 smuggling)</span></label>
+          <label class="inline" id="raw-smuggle-wrap" style="display:none"><input id="raw-smuggle" type="checkbox" /> <span data-i18n="raw.smuggle">Smuggle + takip isteği</span></label>
+          <label id="raw-rounds-wrap" style="display:none" class="f"><span data-i18n="raw.rounds">Tur</span><input id="raw-rounds" type="number" value="5" min="1" max="100" /></label>
         </div>
-        <div class="rep-row">
-          <label class="inline"><span data-i18n="raw.mode">satır sonu</span>
-            <select id="raw-mode">
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="raw.cReqs">Gönderilecek istekler</h2></div><div class="cb">
+<label class="lbl" for="raw-req1" data-i18n="raw.req1">İstek 1</label>
+<textarea id="raw-req1" class="raw-ta" rows="8" spellcheck="false" placeholder="GET / HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
+        <label class="lbl" for="raw-req2"><span data-i18n="raw.req2">İstek 2</span> <span class="hint" data-i18n="raw.req2Hint">(isteğe bağlı: aynı bağlantıda sırayla gönderilir)</span></label>
+<textarea id="raw-req2" class="raw-ta" rows="6" spellcheck="false" data-i18n-ph="raw.req2Ph" placeholder="(boşsa tek istek gönderilir)"></textarea>
+
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="raw.cTiming">Zamanlama ve satır sonu</h2></div><div class="cb">
+<div class="rep-row">
+          <label class="f"><span data-i18n="raw.mode">Satır sonu</span><select id="raw-mode">
               <option value="crlf" data-i18n="raw.mode.crlf">CRLF (satır sonlarını \r\n yap)</option>
               <option value="lf" data-i18n="raw.mode.lf">LF (yazıldığı gibi)</option>
-              <option value="escape" data-i18n="raw.mode.escape">escape (\r \n \t \0 \xHH)</option>
-            </select>
-          </label>
-          <label class="inline"><span data-i18n="raw.timeout">timeout(s)</span> <input id="raw-timeout" type="number" value="10" min="1" step="0.5" /></label>
-          <label class="inline" data-i18n-title="raw.idleTip" title="Yalnız ilk byte geldikten sonra sayılır; hiç yanıt gelmezse timeout süresince beklenir"><span data-i18n="raw.idle">read-idle(s)</span> <input id="raw-idle" type="number" value="1" min="0.1" step="0.1" /></label>
-          <label class="inline"><span data-i18n="raw.delay">2. istekten önce gecikme(ms)</span> <input id="raw-delay" type="number" value="0" min="0" /></label>
+              <option value="escape" data-i18n="raw.mode.escape">Escape (\r \n \t \0 \xHH)</option>
+            </select></label>
+          <label class="f"><span data-i18n="raw.timeout">Zaman aşımı (sn)</span><input id="raw-timeout" type="number" value="10" min="1" step="0.5" /></label>
+          <label data-i18n-title="raw.idleTip" title="Yanıt başladıktan sonra bu kadar süre veri gelmezse okuma biter; hiç yanıt gelmezse zaman aşımı beklenir" class="f"><span data-i18n="raw.idle">Sessizlik sınırı (sn)</span><input id="raw-idle" type="number" value="1" min="0.1" step="0.1" /></label>
+          <label class="f"><span data-i18n="raw.delay">2. istekten önce gecikme (ms)</span><input id="raw-delay" type="number" value="0" min="0" /></label>
         </div>
         <div class="rep-row" id="raw-h1-opts">
-          <label class="inline" data-i18n-title="raw.seqTitle" title="İstek 2, İstek 1'in yanıtı okunduktan sonra aynı bağlantıdan gider (connection-state, pause-based)."><input id="raw-seq" type="checkbox" /> <span data-i18n="raw.seq">sıralı (yanıtı bekle)</span></label>
-          <label class="inline" data-i18n-title="raw.pauseTitle" title="İstek 1 işaretten sonra bu kadar bekletilir, kalanı sonra gönderilir (pause-based desync)."><span data-i18n="raw.pause">İstek 1'de bekle (ms)</span> <input id="raw-pause" type="number" value="0" min="0" step="1000" /></label>
-          <label class="inline"><span data-i18n="raw.pauseMarker">şundan sonra</span> <input id="raw-pause-marker" type="text" placeholder="\r\n\r\n" data-i18n-ph="raw.pauseMarkerPh" /></label>
-        </div>
-        <div id="raw-repeat-opts">
-          <div class="rep-row">
-            <label class="inline" data-i18n-title="raw.repeatTitle" title="Her tur yeni bağlantı açar. 1'den büyükse arka plan işi olarak çalışır."><span data-i18n="raw.repeat">tekrarla</span> <input id="raw-repeat" type="number" value="1" min="1" max="500" style="width:70px" /></label>
-            <label class="inline"><span data-i18n="raw.repeatDelay">turlar arası (ms)</span> <input id="raw-repeat-delay" type="number" value="0" min="0" style="width:80px" /></label>
-            <label class="inline"><span data-i18n="raw.maxSeconds">toplam süre (s)</span> <input id="raw-max-seconds" type="number" value="0" min="0" style="width:70px" /></label>
-            <label class="inline"><span data-i18n="raw.stopRegex">durma regex</span> <input id="raw-stop-regex" type="text" placeholder="Content-Type: application/javascript" /></label>
-            <label class="inline"><span data-i18n="raw.stopOn">hedef yanıt</span>
-              <select id="raw-stop-on">
-                <option value="last" data-i18n="raw.stopOn.last">son yanıt</option>
-                <option value="response1" data-i18n="raw.stopOn.r1">yanıt 1</option>
-                <option value="response2" data-i18n="raw.stopOn.r2">yanıt 2</option>
-                <option value="any" data-i18n="raw.stopOn.any">herhangi</option>
-              </select>
-            </label>
-            <label class="inline"><input id="raw-stop-icase" type="checkbox" /> <span data-i18n="raw.stopIcase">büyük/küçük duyarsız</span></label>
-            <label class="inline"><input id="raw-stop-negate" type="checkbox" /> <span data-i18n="raw.stopNegate">eşleşmezse dur</span></label>
-          </div>
-          <div class="rep-row">
-            <label class="inline" data-i18n-title="raw.afterWaitTitle" title="Eşleşince bu süre hiçbir şey gönderilmez (ör. kurbanın kaçırılan öneki alması için)."><span data-i18n="raw.afterWait">eşleşince bekle (ms)</span> <input id="raw-after-wait" type="number" value="0" min="0" step="1000" style="width:80px" /></label>
-            <label class="inline"><input id="raw-continue" type="checkbox" /> <span data-i18n="raw.continue">eşleşmeden sonra devam et</span></label>
-            <label class="inline"><span data-i18n="raw.checkUrl">kontrol URL</span> <input id="raw-check-url" type="text" placeholder="https://lab.example/" /></label>
-            <label class="inline"><span data-i18n="raw.checkRegex">kontrol regex</span> <input id="raw-check-regex" type="text" placeholder="is-solved" /></label>
-          </div>
+          <label class="inline" data-i18n-title="raw.seqTitle" title="İstek 2, İstek 1&#x27;in yanıtı okunduktan sonra aynı bağlantıdan gider (connection-state, pause-based)."><input id="raw-seq" type="checkbox" /> <span data-i18n="raw.seq">Sıralı (yanıtı bekle)</span></label>
+          <label data-i18n-title="raw.pauseTitle" title="İstek 1 işaretten sonra bu kadar bekletilir, kalanı sonra gönderilir (pause-based desync)." class="f"><span data-i18n="raw.pause">İstek 1'de bekle (ms)</span><input id="raw-pause" type="number" value="0" min="0" step="1000" /></label>
+          <label class="f grow"><span data-i18n="raw.pauseMarker">Şundan sonra</span><input id="raw-pause-marker" type="text" placeholder="\r\n\r\n (başlıkların sonu)" data-i18n-ph="raw.pauseMarkerPh" /></label>
         </div>
         <span class="hint" id="raw-mode-hint"></span>
 
-        <label class="lbl" data-i18n="raw.req1">İstek 1</label>
-        <textarea id="raw-req1" class="raw-ta" rows="8" spellcheck="false" placeholder="GET / HTTP/1.1&#10;Host: example.com&#10;&#10;"></textarea>
-        <label class="lbl"><span data-i18n="raw.req2">İstek 2</span> <span class="hint" data-i18n="raw.req2Hint">(opsiyonel — aynı socket'te sıralı gönderilir)</span></label>
-        <textarea id="raw-req2" class="raw-ta" rows="6" spellcheck="false" data-i18n-ph="raw.req2Ph" placeholder="(boşsa tek istek gönderilir)"></textarea>
 
-        <div class="rep-row">
-          <button id="raw-send" data-i18n="raw.send">Gönder</button>
-          <button id="raw-cancel" data-i18n="raw.cancel" hidden>İptal</button>
-          <label class="inline"><input id="raw-hex" type="checkbox" /> <span data-i18n="raw.hex">hex dump</span></label>
-          <span id="raw-state" class="hint"></span>
+</div></section><details class="ss-sec card" id="raw-repeat-card"><summary data-i18n="raw.cRepeat">Tekrar ve durma koşulu</summary><div class="cb"><div id="raw-repeat-opts">
+          <div class="rep-row">
+            <label data-i18n-title="raw.repeatTitle" title="Her tur yeni bağlantı açar. 1&#x27;den büyükse arka plan işi olarak çalışır." class="f"><span data-i18n="raw.repeat">Tekrarla</span><input id="raw-repeat" type="number" value="1" min="1" max="500" /></label>
+            <label class="f"><span data-i18n="raw.repeatDelay">Turlar arası (ms)</span><input id="raw-repeat-delay" type="number" value="0" min="0" /></label>
+            <label class="f"><span data-i18n="raw.maxSeconds">Toplam süre (sn)</span><input id="raw-max-seconds" type="number" value="0" min="0" /></label>
+            <label class="f grow"><span data-i18n="raw.stopRegex">Durma regex</span><input id="raw-stop-regex" type="text" placeholder="Content-Type: application/javascript" /></label>
+            <label class="f"><span data-i18n="raw.stopOn">Hedef yanıt</span><select id="raw-stop-on">
+                <option value="last" data-i18n="raw.stopOn.last">Son yanıt</option>
+                <option value="response1" data-i18n="raw.stopOn.r1">Yanıt 1</option>
+                <option value="response2" data-i18n="raw.stopOn.r2">Yanıt 2</option>
+                <option value="any" data-i18n="raw.stopOn.any">Herhangi</option>
+              </select></label>
+            <label class="inline"><input id="raw-stop-icase" type="checkbox" /> <span data-i18n="raw.stopIcase">Büyük/küçük duyarsız</span></label>
+            <label class="inline"><input id="raw-stop-negate" type="checkbox" /> <span data-i18n="raw.stopNegate">Eşleşmezse dur</span></label>
+          </div>
+          <div class="rep-row">
+            <label data-i18n-title="raw.afterWaitTitle" title="Eşleşince bu süre hiçbir şey gönderilmez (ör. kurbanın kaçırılan öneki alması için)." class="f"><span data-i18n="raw.afterWait">Eşleşince bekle (ms)</span><input id="raw-after-wait" type="number" value="0" min="0" step="1000" /></label>
+            <label class="inline"><input id="raw-continue" type="checkbox" /> <span data-i18n="raw.continue">Eşleşmeden sonra devam et</span></label>
+            <label class="f grow"><span data-i18n="raw.checkUrl">Kontrol URL</span><input id="raw-check-url" type="text" placeholder="https://lab.example/" /></label>
+            <label class="f grow"><span data-i18n="raw.checkRegex">Kontrol regex</span><input id="raw-check-regex" type="text" placeholder="is-solved" /></label>
+          </div>
         </div>
-        <div id="raw-results"></div>
-      </div>
+        </div></details><section class="card "><div class="ch"><h2 data-i18n="raw.cRes">Yanıtlar</h2><label class="inline"><input id="raw-hex" type="checkbox" /> <span data-i18n="raw.hex">Hex dökümü</span></label></div><div class="cb">
+<div id="raw-results"></div>
+</div></section>
+</section>
+<!-- Race -->
+<section class="pane" id="pane-race">
+<div class="ph"><div><h1 data-i18n="nav.race">Yarış</h1><p data-i18n="d.race">Aynı anda ulaşan isteklerle yarış durumu dener.</p></div><div class="acts">
 
-      <!-- Race -->
-      <div class="pane" id="pane-race">
+
+          <span id="race-state" class="hint"></span>
+        <button id="race-run" class="pri bi i-send" data-i18n="race.run">Saldır (N kez)</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="raw.cConn">Bağlantı</h2></div><div class="cb">
         <div class="rep-row">
           <button id="race-load" data-i18n="intr.load">⟵ Seçili isteği yükle</button>
           <button id="race-add" data-i18n="race.add" data-i18n-title="race.addTitle" title="Seçili isteği gruba ekle (--- ile ayrılır)">+ Gruba ekle</button>
-          <label class="inline"><span data-i18n="race.host">host</span> <input id="race-host" type="text" data-i18n-ph="race.hostPh" placeholder="(yüklenince otomatik)" /></label>
-          <label class="inline"><span data-i18n="race.port">port</span> <input id="race-port" type="number" value="443" min="1" max="65535" /></label>
+          <label class="f grow"><span data-i18n="race.host">Host</span><input id="race-host" type="text" data-i18n-ph="race.hostPh" placeholder="(yüklenince otomatik)" /></label>
+          <label class="f"><span data-i18n="race.port">Port</span><input id="race-port" type="number" value="443" min="1" max="65535" /></label>
           <label class="inline"><input id="race-tls" type="checkbox" checked /> TLS</label>
-          <label class="inline" data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="race-jar" type="checkbox" /> <span data-i18n="rep.jar">cookie jar uygula</span></label>
-          <label class="inline"><span data-i18n="race.sni">SNI</span> <input id="race-sni" type="text" data-i18n-ph="race.sniPh" placeholder="(host)" /></label>
+          <label class="inline" data-i18n-title="rep.jarTitle" title="Bu sekmede cookie jar eksik çerezleri ekler (yazdığın çerezi ezmez). Kapalıyken jar hiçbir çerez eklemez; makro oturum kuralları ayrıdır."><input id="race-jar" type="checkbox" /> <span data-i18n="rep.jar">Cookie jar uygula</span></label>
+          <label class="f grow"><span data-i18n="race.sni">SNI</span><input id="race-sni" type="text" data-i18n-ph="race.sniPh" placeholder="(host)" /></label>
         </div>
         <div class="rep-row">
-          <label class="inline"><span data-i18n="race.sync">sync modu</span>
-            <select id="race-sync">
-              <option value="last-byte" data-i18n="race.sync.lastByte">last-byte (HTTP/1.1)</option>
-              <option value="single-packet" data-i18n="race.sync.singlePacket">single-packet (HTTP/2)</option>
-            </select>
-          </label>
-          <label class="inline"><span data-i18n="race.count">N (bağlantı)</span> <input id="race-count" type="number" value="20" min="1" max="255" /></label>
-          <label class="inline"><span data-i18n="race.prefix">prefix gecikme(ms)</span> <input id="race-prefix" type="number" value="100" min="0" /></label>
-          <label class="inline"><span data-i18n="race.timeout">timeout(s)</span> <input id="race-timeout" type="number" value="10" min="1" step="0.5" /></label>
-          <label class="inline" data-i18n-title="race.idleTip" title="Yalnız ilk byte geldikten sonra sayılır; hiç yanıt gelmezse timeout süresince beklenir"><span data-i18n="race.idle">read-idle(s)</span> <input id="race-idle" type="number" value="1" min="0.1" step="0.1" /></label>
+          <label class="f"><span data-i18n="race.sync">Eşzamanlama yöntemi</span><select id="race-sync">
+              <option value="last-byte" data-i18n="race.sync.lastByte">Last-byte (HTTP/1.1)</option>
+              <option value="single-packet" data-i18n="race.sync.singlePacket">Single-packet (HTTP/2)</option>
+            </select></label>
+          <label class="f"><span data-i18n="race.count">N (bağlantı)</span><input id="race-count" type="number" value="20" min="1" max="255" /></label>
+          <label class="f"><span data-i18n="race.prefix">Ön ek gecikmesi (ms)</span><input id="race-prefix" type="number" value="100" min="0" /></label>
+          <label class="f"><span data-i18n="race.timeout">Zaman aşımı (sn)</span><input id="race-timeout" type="number" value="10" min="1" step="0.5" /></label>
+          <label data-i18n-title="race.idleTip" title="Yanıt başladıktan sonra bu kadar süre veri gelmezse okuma biter; hiç yanıt gelmezse zaman aşımı beklenir" class="f"><span data-i18n="race.idle">Sessizlik sınırı (sn)</span><input id="race-idle" type="number" value="1" min="0.1" step="0.1" /></label>
         </div>
-        <span class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek canonical HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; header/body birebir korunur.</span>
-        <label class="lbl" data-i18n="race.rawReq">Ham istek</label>
+        <p class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek canonical HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; header/body birebir korunur.</p>
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="race.cReq">İstekler</h2></div><div class="cb">
+<label class="lbl" for="race-req" data-i18n="race.rawReq">Ham istek</label>
         <span class="hint" data-i18n="race.groupHint">Grup: farklı istekleri yalnız "---" olan bir satırla ayır; her biri bir kez, hepsi aynı anda gider (N yok sayılır). Payload listesi: tek isteğe §işaret§ koy, her payload için bir istek üretilir.</span>
-        <textarea id="race-req" class="raw-ta" rows="8" spellcheck="false" data-i18n-ph="race.reqPh" placeholder="'Seçili isteği yükle' ile History'den bir isteği alın (tüm header'lar + body korunur)"></textarea>
-        <div class="rep-row"><label class="lbl" data-i18n="race.payloads">Payload listesi (her satır bir istek; boşsa kullanılmaz)</label>
-          <select id="race-builtin"><option value="" data-i18n="pt.builtin">+ hazır liste…</option></select></div>
+        <textarea id="race-req" class="raw-ta" rows="8" spellcheck="false" data-i18n-ph="race.reqPh" placeholder="&#x27;Seçili isteği yükle&#x27; ile Geçmiş&#x27;ten bir istek al (tüm header&#x27;lar + body korunur)"></textarea>
+        <div class="rep-row"><label class="lbl" for="race-payloads" data-i18n="race.payloads">Payload listesi (her satır bir istek; boşsa kullanılmaz)</label>
+          <select data-i18n-aria="pt.builtin" aria-label="+ hazır liste…" id="race-builtin"><option value="" data-i18n="pt.builtin">+ hazır liste…</option></select></div>
         <textarea id="race-payloads" class="raw-ta" rows="3" spellcheck="false"></textarea>
-        <div class="rep-row">
-          <button id="race-run" data-i18n="race.run">Saldır (N kez)</button>
-          <label class="inline"><input id="race-hex" type="checkbox" /> <span data-i18n="race.hex">gönderilen isteği hex göster</span></label>
-          <span id="race-state" class="hint"></span>
-        </div>
-        <div class="intr-table-wrap">
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="race.cRes">Sonuçlar</h2><label class="inline"><input id="race-hex" type="checkbox" /> <span data-i18n="race.hex">Gönderilen isteği hex göster</span></label></div><div class="cb">
+<div class="intr-table-wrap">
           <table id="race-table">
             <thead><tr>
-              <th>#</th><th data-i18n="race.th.request">istek</th><th>status</th><th data-i18n="race.th.length">uzunluk</th><th data-i18n="race.th.lastByte">son bayt @ms</th><th data-i18n="race.th.arrival">varış @ms</th><th data-i18n="race.th.signature">imza</th><th data-i18n="race.th.error">hata</th>
+              <th>#</th><th data-i18n="race.th.request">İstek</th><th data-i18n="th.status">Durum</th><th class="num" data-i18n="race.th.length">Uzunluk (B)</th><th class="num" data-i18n="race.th.lastByte">Son bayt (ms)</th><th class="num" data-i18n="race.th.arrival">Varış (ms)</th><th data-i18n="race.th.signature">İmza</th><th data-i18n="race.th.error">Hata</th>
             </tr></thead>
             <tbody id="race-tbody"></tbody>
           </table>
         </div>
-        <label class="lbl"><span data-i18n="race.fullResp">Tam yanıt</span> <span id="race-detail-idx" class="hint"></span></label>
-        <pre id="race-detail" class="raw"></pre>
-      </div>
-
-      <!-- WebSocket -->
-      <div class="pane" id="pane-websocket">
+        <div class="det"><div class="lbl"><span data-i18n="race.fullResp">Tam yanıt</span> <span id="race-detail-idx" class="hint"></span></div>
+<pre id="race-detail" class="raw"></pre></div>
+</div></section>
+</section>
+<!-- WebSocket -->
+<section class="pane" id="pane-websocket">
+<div class="ph"><div><h1 data-i18n="nav.ws">WebSocket</h1><p data-i18n="d.ws">Açık WebSocket bağlantıları, mesajları ve elle gönderim.</p></div></div>
         <div class="ws-layout">
-          <div class="ws-conns">
-            <div class="lbl"><span data-i18n="ws.conns">Bağlantılar</span> <button id="ws-refresh" class="mini" data-i18n="ws.refresh">yenile</button></div>
+          <section class="card ws-conns">
+            <div class="ch"><h2 data-i18n="ws.conns">Bağlantılar</h2> <button id="ws-refresh" class="mini" data-i18n="ws.refresh">Yenile</button></div>
             <ul id="ws-conn-list"></ul>
-          </div>
-          <div class="ws-main">
-            <div id="ws-msg-head" class="insp-head" data-i18n="ws.headEmpty">Bir WebSocket bağlantısı seçin.</div>
+          </section>
+          <section class="card ws-main"><div class="ch"><h2 data-i18n="ws.cMsgs">Mesajlar</h2></div><div class="cb">
+            <div id="ws-msg-head" class="insp-head off" data-i18n="ws.headEmpty">Bir WebSocket bağlantısı seç.</div>
             <div class="ws-msg-wrap"><div id="ws-messages"></div></div>
             <div class="ws-inject">
               <div class="rep-row">
-                <select id="ws-dir">
+                <select data-i18n-aria="ws.dirAria" aria-label="Yön" id="ws-dir">
                   <option value="c2s">▲ client → server</option>
                   <option value="s2c">▼ server → client</option>
                 </select>
-                <select id="ws-type"><option value="text">text</option><option value="binary">binary (base64)</option></select>
+                <select data-i18n-aria="ws.typeAria" aria-label="Mesaj türü" id="ws-type"><option value="text">text</option><option value="binary">binary (base64)</option></select>
                 <button id="ws-send" disabled data-i18n="ws.send">Enjekte et</button>
                 <span id="ws-inject-state" class="hint"></span>
               </div>
-              <textarea id="ws-inject-body" rows="3" spellcheck="false" data-i18n-ph="ws.injectPh" placeholder="gönderilecek mesaj"></textarea>
+              <textarea id="ws-inject-body" rows="3" spellcheck="false" data-i18n-ph="ws.injectPh" placeholder="Gönderilecek mesaj"></textarea>
             </div>
-          </div>
-        </div>
-        <details class="ss-sec" id="wsr-sec" open>
-          <summary lang="en">WebSocket Repeater</summary>
+          </div></section>
+</div>
+<details class="ss-sec card" id="wsr-sec" open>
+<summary lang="en">WebSocket Repeater</summary><div class="cb">
           <p class="hint" data-i18n="wsr.hint">Düzenlediğin el sıkışmayla YENİ bir bağlantı aç (ör. X-Forwarded-For ile IP yasağını aş, Origin/Cookie değiştir) ve elle mesaj gönder. Yukarıdaki enjeksiyon canlı proxy bağlantısına gider; bu ayrı bir bağlantıdır.</p>
           <div class="rep-row">
-            <input id="wsr-url" type="text" placeholder="wss://hedef/chat" />
-            <button id="wsr-from-history" class="mini" data-i18n="wsr.fromHistory">History'de seçili el sıkışmadan al</button>
-            <button id="wsr-from-conn" class="mini" data-i18n="wsr.fromConn">seçili bağlantının URL'si</button>
+            <input id="wsr-url" type="text" placeholder="wss://example.com/chat" />
+            <button id="wsr-from-history" class="mini" data-i18n="wsr.fromHistory">Geçmiş'te seçili el sıkışmadan al</button>
+            <button id="wsr-from-conn" class="mini" data-i18n="wsr.fromConn">Seçili bağlantının URL'si</button>
           </div>
-          <label class="lbl" data-i18n="wsr.headers">El sıkışma header'ları (her satır İsim: değer; Upgrade/Sec-WebSocket-* otomatik)</label>
-          <textarea id="wsr-headers" rows="4" spellcheck="false"></textarea>
+          <label class="lbl" for="wsr-headers" data-i18n="wsr.headers">El sıkışma header'ları (her satır İsim: değer; Upgrade/Sec-WebSocket-* otomatik)</label>
+<textarea id="wsr-headers" rows="4" spellcheck="false"></textarea>
           <div class="rep-row">
             <button id="wsr-open" data-i18n="wsr.open">Bağlan</button>
             <button id="wsr-close" class="danger" disabled data-i18n="wsr.close">Kapat</button>
@@ -706,148 +763,145 @@
           </div>
           <div class="ws-msg-wrap"><div id="wsr-messages"></div></div>
           <div class="rep-row">
-            <select id="wsr-type"><option value="text">text</option><option value="binary">binary (base64)</option></select>
+            <select data-i18n-aria="ws.typeAria" aria-label="Mesaj türü" id="wsr-type"><option value="text">text</option><option value="binary">binary (base64)</option></select>
             <button id="wsr-send" disabled data-i18n="wsr.send">Gönder</button>
           </div>
-          <textarea id="wsr-body" rows="3" spellcheck="false"></textarea>
-        </details>
-      </div>
-
-      <!-- OAST -->
-      <div class="pane" id="pane-oast">
+          <textarea data-i18n-aria="ws.injectPh" aria-label="Gönderilecek mesaj" id="wsr-body" rows="3" spellcheck="false"></textarea>
+        </div></details>
+</section>
+<!-- OAST -->
+<section class="pane" id="pane-oast">
+<div class="ph"><div><h1 data-i18n="nav.oast">OAST</h1><p data-i18n="d.oast">Hedefin dışarıya yaptığı DNS ve HTTP çağrılarını yakalar.</p></div><div class="acts"><button id="oast-stop" class="danger" disabled data-i18n="oast.stop">Durdur</button><button id="oast-start" class="pri" data-i18n="oast.start">Başlat</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="oast.cSess">Dinleme oturumu</h2></div><div class="cb">
         <div class="rep-row">
-          <label class="inline"><span data-i18n="oast.backend">mod</span>
-            <select id="oast-backend">
+          <label class="f"><span data-i18n="oast.backend">Mod</span><select id="oast-backend">
               <option value="interactsh">interactsh</option>
               <option value="collaborator">Collaborator (oastify.com)</option>
-            </select>
-          </label>
-          <label class="inline"><span data-i18n="oast.server">sunucu</span> <input id="oast-server" type="text" value="oast.pro" /></label>
-          <label class="inline"><span data-i18n="oast.token">token</span> <input id="oast-token" type="text" data-i18n-ph="oast.tokenPh" placeholder="(public sunucuda boş)" /></label>
-          <button id="oast-start" data-i18n="oast.start">Başlat</button>
-          <button id="oast-stop" class="danger" disabled data-i18n="oast.stop">Durdur</button>
+            </select></label>
+          <label class="f grow"><span data-i18n="oast.server">Sunucu</span><input id="oast-server" type="text" value="oast.pro" /></label>
+          <label class="f grow"><span data-i18n="oast.token">Token</span><input id="oast-token" type="text" data-i18n-ph="oast.tokenPh" placeholder="(herkese açık sunucuda boş)" /></label>
+
+
         </div>
         <div class="rep-row">
-          <button id="oast-gen" disabled data-i18n="oast.gen">Yeni subdomain üret</button>
-          <button id="oast-pause" disabled data-i18n="oast.pause">Poll'u duraklat</button>
+          <button id="oast-gen" disabled data-i18n="oast.gen">Yeni alt alan adı üret</button>
+          <button id="oast-pause" disabled data-i18n="oast.pause">Sorgulamayı duraklat</button>
           <span id="oast-state" class="hint">—</span>
         </div>
-        <label class="lbl"><span data-i18n="oast.generated">Üretilen subdomainler</span> <span class="hint" data-i18n="oast.generatedHint">(tıkla → kopyala)</span></label>
-        <ul id="oast-urls" class="oast-urls"></ul>
 
-        <label class="lbl"><span data-i18n="oast.interactions">Etkileşimler</span> (<span id="oast-count">0</span>)</label>
+</div></section><section class="card "><div class="ch"><h2 data-i18n="oast.generated">Üretilen alt alan adları</h2><span class="hint" data-i18n="oast.generatedHint">(tıkla → kopyala)</span></div><div class="cb">
+<ul id="oast-urls" class="oast-urls"></ul>
+</div></section><section class="card "><div class="ch"><h2 data-i18n="oast.interactions">Etkileşimler</h2><span class="bdg" id="oast-count">0</span></div><div class="cb">
+
         <div class="intr-table-wrap">
           <table id="oast-table">
             <thead><tr>
-              <th>#</th><th data-i18n="oast.th.protocol">protokol</th><th data-i18n="oast.th.type">tip</th><th data-i18n="oast.th.srcip">kaynak IP</th><th data-i18n="oast.th.time">zaman</th><th data-i18n="oast.th.token">token</th><th data-i18n="oast.th.note">istek</th>
+              <th>#</th><th data-i18n="oast.th.protocol">Protokol</th><th data-i18n="oast.th.type">Tip</th><th data-i18n="oast.th.srcip">Kaynak IP</th><th data-i18n="oast.th.time">Zaman</th><th data-i18n="oast.th.token">Token</th><th data-i18n="oast.th.note">İstek</th>
             </tr></thead>
             <tbody id="oast-tbody"></tbody>
           </table>
         </div>
-        <label class="lbl"><span data-i18n="oast.detail">Detay</span> <span id="oast-detail-idx" class="hint"></span></label>
-        <pre id="oast-detail" class="raw"></pre>
-      </div>
-
-      <!-- Decoder -->
-
-      <!-- Comparer -->
-      <div class="pane" id="pane-comparer">
+        <div class="det"><div class="lbl"><span data-i18n="oast.detail">Detay</span> <span id="oast-detail-idx" class="hint"></span></div>
+<pre id="oast-detail" class="raw"></pre></div>
+</div></section>
+</section>
+<!-- Comparer -->
+<section class="pane" id="pane-comparer">
+<div class="ph"><div><h1 data-i18n="nav.comparer">Comparer</h1><p data-i18n="d.comparer">İki istek ya da yanıtı yan yana karşılaştırır.</p></div><div class="acts"><button id="cmp-run" class="pri bi i-comparer" data-i18n="cmp.run">Karşılaştır</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="cmp.cIn">Karşılaştırılacak metinler</h2></div><div class="cb">
         <div class="rep-row">
-          <label class="inline"><span data-i18n="cmp.mode">karşılaştır:</span>
-            <select id="cmp-mode">
-              <option value="words" data-i18n="cmp.words">kelime</option>
-              <option value="bytes" data-i18n="cmp.bytes">karakter</option>
-              <option value="lines" data-i18n="cmp.lines">satır</option>
+          <label class="f"><span data-i18n="cmp.mode">Karşılaştır:</span><select id="cmp-mode">
+              <option value="words" data-i18n="cmp.words">Kelime</option>
+              <option value="bytes" data-i18n="cmp.bytes">Karakter</option>
+              <option value="lines" data-i18n="cmp.lines">Satır</option>
             </select></label>
-          <button id="cmp-run" data-i18n="cmp.run">Karşılaştır</button>
+
           <button id="cmp-swap" class="mini" data-i18n="cmp.swap">A ⇄ B</button>
-          <button id="cmp-clear" class="mini danger" data-i18n="cmp.clear">temizle</button>
+          <button id="cmp-clear" class="mini danger" data-i18n="cmp.clear">Temizle</button>
           <span id="cmp-state" class="hint"></span>
         </div>
         <div class="cmp-cols">
-          <div class="cmp-col"><label class="lbl">A</label><textarea id="cmp-a" class="raw-ta" spellcheck="false"></textarea></div>
-          <div class="cmp-col"><label class="lbl">B</label><textarea id="cmp-b" class="raw-ta" spellcheck="false"></textarea></div>
+          <div class="cmp-col"><label class="lbl" for="cmp-a">A</label>
+<textarea id="cmp-a" class="raw-ta" spellcheck="false"></textarea></div>
+          <div class="cmp-col"><label class="lbl" for="cmp-b">B</label>
+<textarea id="cmp-b" class="raw-ta" spellcheck="false"></textarea></div>
         </div>
-        <div class="cmp-cols" id="cmp-result" hidden>
+
+</div></section><div class="cmp-cols" id="cmp-result" hidden>
           <pre id="cmp-out-a" class="cmp-out"></pre>
           <pre id="cmp-out-b" class="cmp-out"></pre>
         </div>
-      </div>
+</section>
+<!-- Tools: Param Miner, authorization tester, DOM monitor -->
+<section class="pane" id="pane-tools">
+<div class="ph"><div><h1 data-i18n="nav.tools">Diğer araçlar</h1><p data-i18n="d.tools">Daha seyrek kullanılan araçlar. Açmak için adına tıkla.</p></div></div>
+        <p class="hint lead" data-i18n="tl.hint">Param Miner ve yetki testi Geçmiş'te seçili isteği kullanır (yetki testi Site haritası'nda seçili yolu da kullanabilir).</p>
 
-      <!-- Tools: Param Miner, authorization tester, DOM monitor -->
-      <div class="pane" id="pane-tools">
-        <p class="hint" data-i18n="tl.hint">Param Miner ve yetki testi History'de seçili isteği kullanır (yetki testi Target'ta seçili yolu da kullanabilir).</p>
-
-        <details class="ss-sec" open>
-          <summary lang="en">MCP</summary>
-          <p class="hint" data-i18n="mcp.hint">MCP sunucusunu doğrudan keşfet: initialize, tools/list, resources/list, resources/templates/list, prompts/list. Her biri History'ye düşer; her araç, kaynak ve prompt hazır bir Repeater isteği olur.</p>
+        <details class="ss-sec card">
+<summary lang="en">MCP</summary><div class="cb">
+          <p class="hint" data-i18n="mcp.hint">MCP sunucusunu doğrudan keşfet: initialize, tools/list, resources/list, resources/templates/list, prompts/list. Her biri Geçmiş'e düşer; her araç, kaynak ve prompt hazır bir Repeater isteği olur.</p>
           <div class="ss-row">
-            <input id="mcp-endpoint" type="text" placeholder="https://hedef/mcp" />
+            <input id="mcp-endpoint" type="text" placeholder="https://example.com/mcp" />
             <button id="mcp-discover" data-i18n="mcp.discover">Keşfet</button>
             <button id="mcp-init" class="mini" data-i18n="mcp.toRepeater">initialize → Repeater</button>
             <span id="mcp-state" class="hint"></span>
           </div>
-          <label class="lbl" data-i18n="mcp.headers">Ek header'lar (her satır İsim: değer — ör. Authorization: Bearer …)</label>
-          <textarea id="mcp-headers" rows="2" spellcheck="false"></textarea>
+          <label class="lbl" for="mcp-headers" data-i18n="mcp.headers">Ek başlıklar (her satır İsim: değer, ör. Authorization: Bearer …)</label>
+<textarea id="mcp-headers" rows="2" spellcheck="false"></textarea>
           <div id="mcp-result" hidden>
             <div class="hint" id="mcp-server"></div>
             <pre id="mcp-instructions" class="raw" hidden></pre>
             <div id="mcp-errors" class="hint"></div>
             <div id="mcp-lists"></div>
           </div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary lang="en">CSRF PoC</summary>
-          <p class="hint" data-i18n="csrf.hint">History'de seçili istekten kurbanın tarayıcısına aynı isteği attıran sayfa. Alanlar her satırda ad=değer; token satırını silebilir, değeri değiştirebilirsin. JSON gövde text/plain hilesiyle gider.</p>
+        <details class="ss-sec card">
+<summary lang="en">CSRF PoC</summary><div class="cb">
+          <p class="hint" data-i18n="csrf.hint">Geçmiş'te seçili istekten kurbanın tarayıcısına aynı isteği attıran sayfa. Alanlar her satırda ad=değer; token satırını silebilir, değeri değiştirebilirsin. JSON gövde text/plain hilesiyle gider.</p>
           <div class="ss-row">
             <button id="csrf-gen" data-i18n="csrf.fromSel">Seçili istekten üret</button>
-            <span class="hint" data-i18n="csrf.method">metot</span>
-            <select id="csrf-method"><option value="auto">auto</option><option>POST</option><option>GET</option></select>
-            <span class="hint" data-i18n="csrf.encoding">kodlama</span>
-            <select id="csrf-encoding"><option value="auto">auto</option><option value="urlencoded">urlencoded</option><option value="multipart">multipart</option><option value="text/plain">text/plain</option></select>
-            <span class="hint" data-i18n="csrf.delivery">gönderim</span>
-            <select id="csrf-delivery"><option value="form" data-i18n="csrf.form">form</option><option value="navigate" data-i18n="csrf.navigate">sayfa yönlendirmesi (GET)</option></select>
-            <span class="hint">Referer</span>
-            <select id="csrf-referrer"><option value="" data-i18n="csrf.refDefault">varsayılan</option><option value="no-referrer" data-i18n="csrf.refNone">gönderme</option><option value="unsafe-url" data-i18n="csrf.refFull">tam URL</option></select>
-            <label class="inline"><input type="checkbox" id="csrf-auto" checked /> <span data-i18n="csrf.auto">kendiliğinden gönder</span></label>
+            <label class="f"><span data-i18n="csrf.method">Metot</span><select id="csrf-method"><option value="auto">auto</option><option>POST</option><option>GET</option></select></label>
+            <label class="f"><span data-i18n="csrf.encoding">Kodlama</span><select id="csrf-encoding"><option value="auto">auto</option><option value="urlencoded">urlencoded</option><option value="multipart">multipart</option><option value="text/plain">text/plain</option></select></label>
+            <label class="f"><span data-i18n="csrf.delivery">Gönderim</span><select id="csrf-delivery"><option value="form" data-i18n="csrf.form">form</option><option value="navigate" data-i18n="csrf.navigate">Sayfa yönlendirmesi (GET)</option></select></label>
+            <label class="f"><span>Referer</span><select id="csrf-referrer"><option value="" data-i18n="csrf.refDefault">Varsayılan</option><option value="no-referrer" data-i18n="csrf.refNone">Gönderme</option><option value="unsafe-url" data-i18n="csrf.refFull">Tam URL</option></select></label>
+            <label class="inline"><input type="checkbox" id="csrf-auto" checked /> <span data-i18n="csrf.auto">Kendiliğinden gönder</span></label>
             <span id="csrf-state" class="hint"></span>
           </div>
           <div class="ss-row">
-            <input id="csrf-action" type="text" data-i18n-ph="csrf.actionPh" placeholder="hedef URL (boşsa isteğin URL'i)" />
-            <input id="csrf-prestep" type="text" data-i18n-ph="csrf.prestepPh" placeholder="ön adım URL'i (img ile yüklenir, ör. cookie basan istek)" />
-            <input id="csrf-refq" type="text" class="ss-narrow-wide" data-i18n-ph="csrf.refqPh" placeholder="Referer'a eklenecek sorgu" />
+            <label class="f grow"><span data-i18n="csrf.action">Hedef URL</span><input id="csrf-action" type="text" data-i18n-ph="csrf.actionPh" placeholder="boşsa isteğin URL&#x27;i" /></label>
+            <label class="f grow"><span data-i18n="csrf.prestep">Ön adım URL'i (img ile yüklenir)</span><input id="csrf-prestep" type="text" data-i18n-ph="csrf.prestepPh" placeholder="ör. cookie basan istek" /></label>
+            <label class="f"><span data-i18n="csrf.refq">Referer sorgusu</span><input id="csrf-refq" type="text" class="ss-narrow-wide" data-i18n-ph="csrf.refqPh" placeholder="ör. a=1" /></label>
           </div>
-          <label class="lbl" data-i18n="csrf.fields">Alanlar (ad=değer)</label>
-          <textarea id="csrf-fields" rows="3" spellcheck="false"></textarea>
+          <label class="lbl" for="csrf-fields" data-i18n="csrf.fields">Alanlar (ad=değer)</label>
+<textarea id="csrf-fields" rows="3" spellcheck="false"></textarea>
           <div class="rep-row"><button id="csrf-regen" data-i18n="csrf.regen">Alanlarla yeniden üret</button></div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary lang="en">Clickjacking</summary>
+        <details class="ss-sec card">
+<summary lang="en">Clickjacking</summary><div class="cb">
           <p class="hint" data-i18n="cj.hint">Hedef sayfa şeffaf iframe'de, altında "tıkla" yemleri. Önce 0.1 opaklıkla yemleri düğmenin üstüne hizala, sonra ~0.0001 ile gönder. Çok adımlı saldırıda her adım bir yem satırı.</p>
           <div class="ss-row">
-            <input id="cj-url" type="text" placeholder="https://hedef/my-account?email=…" />
-            <button id="cj-from-sel" class="mini" data-i18n="cj.fromSel">seçili isteğin URL'i</button>
+            <input id="cj-url" type="text" placeholder="https://example.com/my-account?email=…" />
+            <button id="cj-from-sel" class="mini" data-i18n="cj.fromSel">Seçili isteğin URL'i</button>
           </div>
           <div class="ss-row">
-            <span class="hint" data-i18n="cj.size">genişlik × yükseklik</span>
-            <input id="cj-w" class="ss-narrow" type="text" value="1000" /><input id="cj-h" class="ss-narrow" type="text" value="700" />
-            <span class="hint" data-i18n="cj.opacity">opaklık</span><input id="cj-op" class="ss-narrow" type="text" value="0.1" />
-            <label class="inline" data-i18n-title="cj.sandboxTitle" title="Frame buster script'i çalışmasın diye sandbox=&quot;allow-forms&quot;"><input type="checkbox" id="cj-sandbox" /> <span data-i18n="cj.sandbox">frame buster'ı sustur</span></label>
+            <label class="f"><span data-i18n="cj.size">Genişlik × yükseklik</span><input id="cj-w" class="ss-narrow" type="text" value="1000" /></label><input data-i18n-aria="cj.hAria" aria-label="Yükseklik" id="cj-h" class="ss-narrow" type="text" value="700" />
+            <label class="f"><span data-i18n="cj.opacity">Opaklık</span><input id="cj-op" class="ss-narrow" type="text" value="0.1" /></label>
+            <label class="inline" data-i18n-title="cj.sandboxTitle" title="Frame buster script&#x27;i çalışmasın diye sandbox=&quot;allow-forms&quot;"><input type="checkbox" id="cj-sandbox" /> <span data-i18n="cj.sandbox">Frame buster'ı sustur</span></label>
             <button id="cj-gen" data-i18n="cj.gen">Üret</button>
             <span id="cj-state" class="hint"></span>
           </div>
-          <label class="lbl" data-i18n="cj.decoys">Yemler (her satır üst,sol,yazı — piksel)</label>
-          <textarea id="cj-decoys" rows="2" spellcheck="false">300,60,Click me</textarea>
-        </details>
+          <label class="lbl" for="cj-decoys" data-i18n="cj.decoys">Yemler (her satır üst,sol,yazı; piksel)</label>
+<textarea id="cj-decoys" rows="2" spellcheck="false">300,60,Click me</textarea>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary lang="en">Exploit server</summary>
-          <p class="hint" data-i18n="ex.hint">Üretilen sayfa burada; düzenleyip exploit server'a tek tıkla koy. İstek History'ye "exploit" kaynağıyla düşer; sunucu kapsamda olmalı (kapsam açıksa).</p>
+        <details class="ss-sec card">
+<summary lang="en">Exploit server</summary><div class="cb">
+          <p class="hint" data-i18n="ex.hint">Üretilen sayfa burada; düzenleyip exploit server'a tek tıkla koy. İstek Geçmiş'e "exploit" kaynağıyla düşer; sunucu kapsamda olmalı (kapsam açıksa).</p>
           <div class="ss-row">
             <input id="ex-server" type="text" placeholder="https://exploit-….exploit-server.net" />
-            <input id="ex-path" class="ss-narrow" type="text" value="/exploit" />
+            <input data-i18n-aria="ex.pathAria" aria-label="Sunucudaki yol" id="ex-path" class="ss-narrow" type="text" value="/exploit" />
             <button id="ex-store" data-i18n="ex.store">Kaydet</button>
             <button id="ex-view" class="mini" data-i18n="ex.view">Görüntüle</button>
             <button id="ex-deliver" data-i18n="ex.deliver">Kurbana gönder</button>
@@ -855,56 +909,56 @@
             <button id="ex-copy" class="mini" data-i18n="ex.copy">HTML'i kopyala</button>
             <span id="exs-state" class="hint"></span>
           </div>
-          <label class="lbl" data-i18n="ex.head">Yanıt başlığı</label>
-          <textarea id="ex-head" rows="2" spellcheck="false">HTTP/1.1 200 OK
+          <label class="lbl" for="ex-head" data-i18n="ex.head">Yanıt başlığı</label>
+<textarea id="ex-head" rows="2" spellcheck="false">HTTP/1.1 200 OK
 Content-Type: text/html; charset=utf-8</textarea>
-          <label class="lbl" data-i18n="ex.body">Gövde (HTML)</label>
-          <textarea id="ex-html" rows="10" spellcheck="false"></textarea>
-          <pre id="ex-log" class="mono" hidden style="max-height:240px;overflow:auto;white-space:pre-wrap"></pre>
+          <label class="lbl" for="ex-html" data-i18n="ex.body">Gövde (HTML)</label>
+<textarea id="ex-html" rows="10" spellcheck="false"></textarea>
+          <pre id="ex-log" class="raw" hidden></pre>
           <div id="ex-notes" class="hint"></div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary>Param Miner</summary>
+        <details class="ss-sec card">
+<summary>Param Miner</summary><div class="cb">
           <div class="ss-row">
-            <label class="inline"><input type="checkbox" id="pm-params" checked /> <span data-i18n="pm.params">parametreler</span></label>
-            <label class="inline"><input type="checkbox" id="pm-headers" checked /> <span data-i18n="pm.headers">header'lar</span></label>
-            <span class="hint" data-i18n="pm.batch">grup</span><input id="pm-batch" class="ss-narrow" type="text" value="30" />
-            <input id="pm-extra" type="text" data-i18n-ph="pm.extraPh" placeholder="ek parametre adları (boşlukla)" />
+            <label class="inline"><input type="checkbox" id="pm-params" checked /> <span data-i18n="pm.params">Parametreler</span></label>
+            <label class="inline"><input type="checkbox" id="pm-headers" checked /> <span data-i18n="pm.headers">Başlıklar</span></label>
+            <label class="f"><span data-i18n="pm.batch">Grup</span><input id="pm-batch" class="ss-narrow" type="text" value="30" /></label>
+            <input id="pm-extra" type="text" data-i18n-ph="pm.extraPh" placeholder="Ek parametre adları (boşlukla)" />
             <button id="pm-start" data-i18n="pm.start">Seçili istekte ara</button>
             <button id="pm-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
             <span id="pm-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th data-i18n="is.name">bulgu</th><th data-i18n="sc.points">nokta</th><th data-i18n="is.evidence">kanıt</th></tr></thead><tbody id="pm-found"></tbody></table>
-        </details>
+          <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="is.name">Bulgu</th><th data-i18n="sc.points">Nokta</th><th data-i18n="is.evidence">Kanıt</th></tr></thead><tbody id="pm-found"></tbody></table></div>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="az.title">Yetki testi (Autorize benzeri)</summary>
+        <details class="ss-sec card">
+<summary data-i18n="az.title">Yetki testi (Autorize benzeri)</summary><div class="cb">
           <p class="hint" data-i18n="az.hint">Yetkili kullanıcıyla yapılmış istekler, düşük yetkili kullanıcının header'larıyla ve kimlik bilgisi olmadan tekrarlanır; yanıtlar karşılaştırılır.</p>
-          <textarea id="az-low" rows="2" spellcheck="false" data-i18n-ph="az.lowPh" placeholder="düşük yetkili kullanıcı header'ları, örn. Cookie: session=..."></textarea>
+          <textarea id="az-low" rows="2" spellcheck="false" data-i18n-ph="az.lowPh" placeholder="Düşük yetkili kullanıcının başlıkları, örn. Cookie: session=..."></textarea>
           <div class="ss-row">
-            <span class="hint" data-i18n="az.lowFlow">oturumu şu akıştan al (#)</span><input id="az-lowflow" type="number" min="1" style="width:90px" />
-            <label class="inline"><input type="checkbox" id="az-swap" /> <span data-i18n="az.swap">yetkili oturum + değişen ID'ler de dene (IDOR)</span></label>
+            <label class="f"><span data-i18n="az.lowFlow">Oturumu şu akıştan al (#)</span><input id="az-lowflow" type="number" min="1" /></label>
+            <label class="inline"><input type="checkbox" id="az-swap" /> <span data-i18n="az.swap">Yetkili oturum + değişen ID'ler de dene (IDOR)</span></label>
           </div>
           <textarea id="az-repl" rows="2" spellcheck="false" data-i18n-ph="az.replPh" placeholder="ID değişimi, satır başına: eski => yeni (yol, sorgu ve gövdede)"></textarea>
           <div class="ss-row">
-            <label class="inline"><input type="checkbox" id="az-unauth" checked /> <span data-i18n="az.unauth">kimliksiz de dene</span></label>
-            <span class="hint" data-i18n="az.enforce">engellendi regex'i</span><input id="az-rx" type="text" placeholder="(?i)unauthori[sz]ed|access denied|please log in" />
-            <select id="az-target">
-              <option value="flow" data-i18n="az.tFlow">History'de seçili istek</option>
-              <option value="path" data-i18n="az.tPath">Target'ta seçili host/yol</option>
+            <label class="inline"><input type="checkbox" id="az-unauth" checked /> <span data-i18n="az.unauth">Kimliksiz de dene</span></label>
+            <label class="f grow"><span data-i18n="az.enforce">Engellendi regex'i</span><input id="az-rx" type="text" placeholder="(?i)unauthori[sz]ed|access denied|please log in" /></label>
+            <select data-i18n-aria="az.targetAria" aria-label="Neyi test edelim" id="az-target">
+              <option value="flow" data-i18n="az.tFlow">Geçmiş'te seçili istek</option>
+              <option value="path" data-i18n="az.tPath">Site haritası'nda seçili host/yol</option>
             </select>
             <button id="az-start" data-i18n="az.start">Test et</button>
             <button id="az-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
             <span id="az-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th>#</th><th>url</th><th data-i18n="az.orig">orijinal</th><th data-i18n="az.low">düşük yetki</th><th data-i18n="az.none">kimliksiz</th><th data-i18n="az.swapCol">ID değişimi</th></tr></thead><tbody id="az-rows"></tbody></table>
-        </details>
+          <div class="tw"><table class="ss-table"><thead><tr><th>#</th><th>URL</th><th data-i18n="az.orig">Orijinal</th><th data-i18n="az.low">Düşük yetki</th><th data-i18n="az.none">Kimliksiz</th><th data-i18n="az.swapCol">ID değişimi</th></tr></thead><tbody id="az-rows"></tbody></table></div>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="ds.title">DOM tarayıcı (DOM Invader benzeri)</summary>
-          <p class="hint" data-i18n="ds.hint">Başsız Chromium sayfayı proxy üzerinden açar; URL parametrelerine, hash'e, window.name'e, postMessage'a ve prototype pollution kaynaklarına kanarya koyar, kanaryanın ulaştığı sink'i gerçek bir payload'la doğrular. Yalnız Scope'taki hostlar.</p>
-          <textarea id="ds-urls" rows="2" spellcheck="false" data-i18n-ph="ds.urlsPh" placeholder="URL'ler, her satır bir (boşsa History'de seçili istek)"></textarea>
+        <details class="ss-sec card">
+<summary data-i18n="ds.title">DOM tarayıcı (DOM Invader benzeri)</summary><div class="cb">
+          <p class="hint" data-i18n="ds.hint">Başsız Chromium sayfayı proxy üzerinden açar; URL parametrelerine, hash'e, window.name'e, postMessage'a ve prototype pollution kaynaklarına kanarya koyar, kanaryanın ulaştığı sink'i gerçek bir payload'la doğrular. Yalnız Kapsam'daki host'lar.</p>
+          <textarea id="ds-urls" rows="2" spellcheck="false" data-i18n-ph="ds.urlsPh" placeholder="URL&#x27;ler, her satır bir (boşsa Geçmiş&#x27;te seçili istek)"></textarea>
           <div class="ss-row">
             <label class="inline"><input type="checkbox" class="ds-chk" value="url" checked /> <span data-i18n="ds.url">URL / hash / window.name</span></label>
             <label class="inline"><input type="checkbox" class="ds-chk" value="messages" checked /> postMessage</label>
@@ -914,34 +968,35 @@ Content-Type: text/html; charset=utf-8</textarea>
             <button id="dsc-cancel" class="danger" disabled data-i18n="intr.cancel">İptal</button>
             <span id="dsc-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th data-i18n="is.name">bulgu</th><th data-i18n="dm.source">kaynak</th><th>sink</th><th data-i18n="is.conf">güven</th><th data-i18n="dm.page">sayfa</th></tr></thead><tbody id="ds-found"></tbody></table>
+          <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="is.name">Bulgu</th><th data-i18n="dm.source">Kaynak</th><th>Sink</th><th data-i18n="is.conf">Güven</th><th data-i18n="dm.page">Sayfa</th></tr></thead><tbody id="ds-found"></tbody></table></div>
           <pre id="ds-detail" class="raw" hidden></pre>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="dm.title">DOM XSS izleyici</summary>
-          <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle açın (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir.</p>
+        <details class="ss-sec card">
+<summary data-i18n="dm.title">DOM XSS izleyici</summary><div class="cb">
+          <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle aç (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir.</p>
           <div class="ss-row">
-            <label class="inline"><input type="checkbox" id="dm-enabled" /> <span data-i18n="dm.enabled">açık</span></label>
-            <input id="dm-hosts" type="text" data-i18n-ph="dm.hostsPh" placeholder="host'lar (boş = hepsi)" />
-            <span class="hint" data-i18n="dm.canary">kanarya</span><input id="dm-canary" class="ss-narrow" type="text" />
+            <label class="inline"><input type="checkbox" id="dm-enabled" /> <span data-i18n="dm.enabled">Açık</span></label>
+            <input id="dm-hosts" type="text" data-i18n-ph="dm.hostsPh" placeholder="Host&#x27;lar (boş = hepsi)" />
+            <label class="f"><span data-i18n="dm.canary">Kanarya</span><input id="dm-canary" class="ss-narrow" type="text" /></label>
             <label class="inline"><input type="checkbox" id="dm-csp" /> <span data-i18n="dm.csp">CSP'yi kaldır</span></label>
             <label class="inline"><input type="checkbox" id="dm-pm" /> postMessage</label>
             <button id="dm-save" class="mini" data-i18n="ss.save">Kaydet</button>
-            <button id="dm-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
-            <button id="dm-clear" class="mini danger" data-i18n="ss.clear">temizle</button>
+            <button id="dm-refresh" class="mini" data-i18n="ss.refresh">Yenile</button>
+            <button id="dm-clear" class="mini danger" data-i18n="ss.clear">Temizle</button>
             <span id="dm-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th>sink</th><th data-i18n="dm.source">kaynak</th><th data-i18n="ss.value">değer</th><th data-i18n="dm.page">sayfa</th></tr></thead><tbody id="dm-events"></tbody></table>
+          <div class="tw"><table class="ss-table"><thead><tr><th>Sink</th><th data-i18n="dm.source">Kaynak</th><th data-i18n="ss.value">Değer</th><th data-i18n="dm.page">Sayfa</th></tr></thead><tbody id="dm-events"></tbody></table></div>
           <pre id="dm-detail" class="raw" hidden></pre>
-        </details>
-      </div>
+        </div></details>
+</section>
 
-      <div class="pane" id="pane-decoder">
-        <label class="lbl" data-i18n="dec.input">Girdi</label>
-        <textarea id="dec-input" rows="4" spellcheck="false"></textarea>
+<section class="pane" id="pane-decoder">
+<div class="ph"><div><h1 data-i18n="nav.decoder">Decoder</h1><p data-i18n="d.decoder">Kodlamaları art arda uygular ya da çözer.</p></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="dec.input">Girdi</h2></div><div class="cb">
+<textarea data-i18n-aria="dec.input" aria-label="Girdi" id="dec-input" rows="4" spellcheck="false"></textarea>
         <div class="dec-add">
-          <select id="dec-op">
+          <select data-i18n-aria="dec.opAria" aria-label="İşlem" id="dec-op">
             <optgroup label="Base64">
               <option value="base64-encode">base64 encode</option>
               <option value="base64-decode">base64 decode</option>
@@ -978,174 +1033,168 @@ Content-Type: text/html; charset=utf-8</textarea>
             </optgroup>
           </select>
           <button id="dec-add" data-i18n="dec.add">+ katman ekle</button>
-          <button id="dec-clear" class="danger" data-i18n="dec.clear">katmanları temizle</button>
+          <button id="dec-clear" class="danger" data-i18n="dec.clear">Katmanları temizle</button>
         </div>
         <ol id="dec-pipeline" class="pipeline"></ol>
-        <label class="lbl"><span data-i18n="dec.result">Sonuç</span> <button id="dec-copy" class="mini" data-i18n="dec.copy">kopyala</button></label>
-        <pre id="dec-result" class="raw"></pre>
-      </div>
 
-      <!-- JWT -->
-      <div class="pane" id="pane-jwt">
-        <details class="jwt-sec" open>
-          <summary data-i18n="jwt.secDecode">Decode & imzala (HS256 / none)</summary>
-          <div class="jwt-sec-body">
-            <label class="lbl">Token</label>
-            <textarea id="jwt-token" rows="3" spellcheck="false" placeholder="xxxxx.yyyyy.zzzzz"></textarea>
+</div></section><section class="card "><div class="ch"><h2 data-i18n="dec.result">Sonuç</h2><button id="dec-copy" class="mini" data-i18n="dec.copy">Kopyala</button></div><div class="cb">
+<pre id="dec-result" class="raw"></pre>
+</div></section>
+</section>
+<!-- JWT -->
+<section class="pane" id="pane-jwt">
+<div class="ph"><div><h1 data-i18n="nav.jwt">JWT</h1><p data-i18n="d.jwt">Token'ı çöz, değiştir, imzala ve zayıf anahtarı dene.</p></div></div>
+        <details class="jwt-sec card" open>
+          <summary data-i18n="jwt.secDecode">Çöz ve imzala (HS256 / none)</summary>
+          <div class="jwt-sec-body cb">
+            <label class="lbl" for="jwt-token">Token</label>
+<textarea id="jwt-token" rows="3" spellcheck="false" placeholder="xxxxx.yyyyy.zzzzz"></textarea>
             <div class="rep-row">
               <button id="jwt-decode" data-i18n="jwt.decode">Çöz</button>
             </div>
-            <label class="lbl">Header</label>
-            <textarea id="jwt-header" rows="4" spellcheck="false">{"alg":"HS256","typ":"JWT"}</textarea>
-            <label class="lbl">Payload</label>
-            <textarea id="jwt-payload" rows="6" spellcheck="false">{}</textarea>
-            <label class="lbl" data-i18n="jwt.secret">HS256 secret / algorithm confusion key</label>
-            <textarea id="jwt-secret" rows="2" spellcheck="false" data-i18n-ph="jwt.secretPh" placeholder="HS256 secret (algorithm confusion: PEM'i newline dahil yapıştır)"></textarea>
+            <label class="lbl" for="jwt-header">Header</label>
+<textarea id="jwt-header" rows="4" spellcheck="false">{"alg":"HS256","typ":"JWT"}</textarea>
+            <label class="lbl" for="jwt-payload">Payload</label>
+<textarea id="jwt-payload" rows="6" spellcheck="false">{}</textarea>
+            <label class="lbl" for="jwt-secret" data-i18n="jwt.secret">HS256 / algorithm confusion anahtarı</label>
+<textarea id="jwt-secret" rows="2" spellcheck="false" data-i18n-ph="jwt.secretPh" placeholder="HS256 anahtarı (algorithm confusion: PEM&#x27;i sondaki satır sonuyla birlikte yapıştır)"></textarea>
             <div class="rep-row jwt-sign">
               <button id="jwt-none" data-i18n="jwt.none">alg:none olarak üret</button>
               <button id="jwt-hs256" data-i18n="jwt.hs256">HS256 imzala</button>
             </div>
-            <label class="lbl"><span data-i18n="jwt.out">Çıkan token</span> <button id="jwt-copy" class="mini" data-i18n="jwt.copy">kopyala</button></label>
-            <pre id="jwt-out" class="raw"></pre>
+            <div class="lbl"><span data-i18n="jwt.out">Çıkan token</span> <button id="jwt-copy" class="mini" data-i18n="jwt.copy">Kopyala</button></div>
+<pre id="jwt-out" class="raw"></pre>
           </div>
         </details>
 
-        <details class="jwt-sec">
+        <details class="jwt-sec card">
           <summary data-i18n="jwt.secCrack">Zayıf HMAC anahtarı kır (HS256 / HS384 / HS512)</summary>
-          <div class="jwt-sec-body">
+          <div class="jwt-sec-body cb">
             <p class="hint" data-i18n="jwt.crackHint">Yukarıdaki token'ın imzası, yerleşik zayıf anahtar listesine ve verdiğin kelimelere karşı çevrimdışı denenir. Bulunan anahtar imzalama kutusuna yazılır.</p>
-            <label class="lbl" data-i18n="jwt.crackWords">Ek kelimeler (her satır bir; boş bırakılabilir)</label>
-            <textarea id="jwt-crack-words" rows="3" spellcheck="false"></textarea>
+            <label class="lbl" for="jwt-crack-words" data-i18n="jwt.crackWords">Ek kelimeler (her satır bir; boş bırakılabilir)</label>
+<textarea id="jwt-crack-words" rows="3" spellcheck="false"></textarea>
             <div class="rep-row">
-              <input type="file" id="jwt-crack-file" accept=".txt,.lst,text/plain" />
-              <label class="inline"><input type="checkbox" id="jwt-crack-builtin" checked /> <span data-i18n="jwt.crackBuiltin">yerleşik listeyi de dene</span></label>
+              <input type="file" data-i18n-aria="jwt.fileAria" aria-label="Kelime dosyası" id="jwt-crack-file" accept=".txt,.lst,text/plain" />
+              <label class="inline"><input type="checkbox" id="jwt-crack-builtin" checked /> <span data-i18n="jwt.crackBuiltin">Yerleşik listeyi de dene</span></label>
               <button id="jwt-crack" data-i18n="jwt.crack">Kır</button>
               <span id="jwt-crack-state" class="hint"></span>
             </div>
           </div>
         </details>
 
-        <details class="jwt-sec">
-          <summary data-i18n="jwt.secRs">RS256 — JWK / JKU header injection</summary>
-          <div class="jwt-sec-body">
+        <details class="jwt-sec card">
+          <summary data-i18n="jwt.secRs">RS256: JWK / JKU header injection</summary>
+          <div class="jwt-sec-body cb">
             <div class="rep-row jwt-sign">
-              <button id="jwt-rs256" data-i18n="jwt.rs256" data-i18n-title="jwt.rs256Title" title="RSA-2048 üret, imzala ve public key'i header'a jwk olarak göm">RS256 + jwk inject</button>
+              <button id="jwt-rs256" data-i18n="jwt.rs256" data-i18n-title="jwt.rs256Title" title="RSA-2048 üret, imzala ve public key&#x27;i header&#x27;a jwk olarak göm (jwk header injection)">RS256 + jwk inject</button>
             </div>
             <div class="rep-row jwt-sign">
-              <input id="jwt-jku" type="text" data-i18n-ph="jwt.jkuPh" placeholder="https://exploit-...net/.well-known/jwks.json" style="flex:1;min-width:260px" />
-              <button id="jwt-rs256-jku" data-i18n="jwt.rs256jku" data-i18n-title="jwt.rs256jkuTitle" title="Header'a kid+alg+jku koy (jwk GÖMME); public key'i JWK Set olarak ver">RS256 + JKU</button>
+              <input id="jwt-jku" type="text" data-i18n-ph="jwt.jkuPh" placeholder="https://exploit-...net/.well-known/jwks.json" />
+              <button id="jwt-rs256-jku" data-i18n="jwt.rs256jku" data-i18n-title="jwt.rs256jkuTitle" title="Header&#x27;a kid+alg+jku koy (jwk GÖMMEDEN); public key&#x27;i JWK Set olarak ver (jku header injection)">RS256 + JKU</button>
             </div>
             <p class="jwt-hint" data-i18n="jwt.rsHint">İmzalanan token yukarıdaki “Çıkan token” kutusunda görünür.</p>
-            <label class="lbl"><span data-i18n="jwt.jwks">JWK Set (jku için exploit server'a yapıştır)</span> <button id="jwt-jwks-copy" class="mini" data-i18n="jwt.copy">kopyala</button></label>
-            <textarea id="jwt-jwks" rows="5" spellcheck="false" placeholder='{"keys":[ … ]}'></textarea>
-            <label class="lbl"><span data-i18n="jwt.privkey">RSA private key (RS256 — üretilen; tekrar imzalamak için yapıştırabilirsin)</span> <button id="jwt-privkey-copy" class="mini" data-i18n="jwt.copy">kopyala</button></label>
-            <textarea id="jwt-privkey" rows="6" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- …"></textarea>
+            <div class="lbl"><span data-i18n="jwt.jwks">JWK Set (jku için exploit server'a yapıştır)</span> <button id="jwt-jwks-copy" class="mini" data-i18n="jwt.copy">Kopyala</button></div>
+<textarea id="jwt-jwks" rows="5" spellcheck="false" placeholder='{"keys":[ … ]}'></textarea>
+            <div class="lbl"><span data-i18n="jwt.privkey">RSA private key (RS256, üretilen; tekrar imzalamak için yapıştırabilirsin)</span> <button id="jwt-privkey-copy" class="mini" data-i18n="jwt.copy">Kopyala</button></div>
+<textarea id="jwt-privkey" rows="6" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY----- …"></textarea>
           </div>
         </details>
 
-        <details class="jwt-sec">
+        <details class="jwt-sec card">
           <summary data-i18n="jwt.secConf">Algorithm confusion (JWK → PEM)</summary>
-          <div class="jwt-sec-body">
-            <label class="lbl" data-i18n="jwt.jwkin">jwks.json → PEM (algorithm confusion)</label>
-            <textarea id="jwt-jwk-in" rows="5" spellcheck="false" placeholder='{"keys":[{"kty":"RSA","e":"AQAB","n":"…"}]}'></textarea>
+          <div class="jwt-sec-body cb">
+            <label class="lbl" for="jwt-jwk-in" data-i18n="jwt.jwkin">jwks.json → PEM (algorithm confusion)</label>
+<textarea id="jwt-jwk-in" rows="5" spellcheck="false" placeholder='{"keys":[{"kty":"RSA","e":"AQAB","n":"…"}]}'></textarea>
             <div class="rep-row">
               <button id="jwt-jwk2pem" data-i18n="jwt.jwk2pem">→ PEM</button>
             </div>
-            <label class="lbl"><span data-i18n="jwt.pem">PUBLIC KEY (PEM)</span> <button id="jwt-pem-copy" class="mini" data-i18n="jwt.copy">kopyala</button></label>
-            <textarea id="jwt-pem" rows="6" spellcheck="false" readonly placeholder="-----BEGIN PUBLIC KEY----- …"></textarea>
-            <p class="jwt-hint" data-i18n="jwt.confHint">Çıkan PEM'i yukarıdaki “HS256 secret” kutusuna yapıştır, sonra HS256 imzala.</p>
+            <div class="lbl"><span data-i18n="jwt.pem">PUBLIC KEY (PEM)</span> <button id="jwt-pem-copy" class="mini" data-i18n="jwt.copy">Kopyala</button></div>
+<textarea id="jwt-pem" rows="6" spellcheck="false" readonly placeholder="-----BEGIN PUBLIC KEY----- …"></textarea>
+            <p class="jwt-hint" data-i18n="jwt.confHint">Çıkan PEM'i yukarıdaki “HS256 / algorithm confusion anahtarı” kutusuna yapıştır, sonra HS256 imzala.</p>
           </div>
         </details>
 
-        <details class="jwt-sec">
-          <summary data-i18n="jwt.secMr">Modulus recovery — sig2n (açık key yok)</summary>
-          <div class="jwt-sec-body">
-            <label class="lbl" data-i18n="jwt.mr">Modulus recovery — açık key yok (aynı sunucudan 2 JWT → public key)</label>
-            <textarea id="jwt-mr-1" rows="3" spellcheck="false" data-i18n-ph="jwt.mr1Ph" placeholder="1. JWT (aynı sunucudan)"></textarea>
+        <details class="jwt-sec card">
+          <summary data-i18n="jwt.secMr">Modulus recovery: sig2n (açık anahtar yok)</summary>
+          <div class="jwt-sec-body cb">
+            <label class="lbl" for="jwt-mr-1" data-i18n="jwt.mr">Modulus recovery: açık anahtar elde yok (aynı sunucudan 2 JWT → açık anahtar)</label>
+<textarea id="jwt-mr-1" rows="3" spellcheck="false" data-i18n-ph="jwt.mr1Ph" placeholder="1. JWT (aynı sunucudan)"></textarea>
             <textarea id="jwt-mr-2" rows="3" spellcheck="false" data-i18n-ph="jwt.mr2Ph" placeholder="2. JWT (farklı, aynı sunucudan)"></textarea>
             <div class="rep-row">
-              <button id="jwt-mr-go" data-i18n="jwt.mrGo">PUBLIC KEY TÜRET</button>
+              <button id="jwt-mr-go" data-i18n="jwt.mrGo">Açık anahtarı türet</button>
               <span id="jwt-mr-state" class="hint"></span>
             </div>
             <div id="jwt-mr-results"></div>
           </div>
         </details>
-      </div>
+</section>
+<!-- Agent policy: budget, approvals, audit -->
+<section class="pane" id="pane-agent">
+<div class="ph"><div><h1 data-i18n="nav.agent">Ajan ve onaylar</h1><p data-i18n="d.agent">Ajan kapsam içinde kendi başına test eder. Riskli bir istekte durur ve sana sorar.</p></div></div>
 
-      <!-- Agent policy: budget, approvals, audit -->
-      <div class="pane" id="pane-agent">
-        <p class="hint" data-i18n-html="ag.intro">Bir AI ajanı (MCP) kendi itaatine bırakılmaz, motor tarafından sınırlanır: çağrıları ajan token'ını taşır, aşağıdaki bütçeden düşer ve politika <code>ask</code> diyorsa onayını bekler. Ajan bu sekmeyi değiştiremez. UI token'ıyla (bu sayfa) yapılan çağrılar hiç sınırlanmaz.</p>
-
-        <p class="hint" id="ag-scope-note" data-i18n-html="ag.scopeNote"><b>Bu limitlerin kapsadığı:</b> yalnız MCP araç çağrıları (motor API'si). Ajan tarayıcısı ve kafesteki ajanın proxy üzerinden gönderdiği trafik scope'a tabidir ve History'ye yazılır, ancak bütçeden <b>düşmez</b>, onay istemez ve audit satırı yazmaz. Tek istisna <b>DELETE / PUT / PATCH = deny</b>: bu, method-override header'ları dahil ajan proxy dinleyicisinde (ajan tarayıcısı, kafesteki ajan) de uygulanır. <b>ask</b> ve bütçe sert bir sınır değildir.</p>
-        <label class="lbl" data-i18n="ag.budget">Ajan çalıştırması başına bütçe (0 = sınırsız)</label>
+<span id="ag-pend-count" class="sr"></span>
+<div class="ag">
+<div class="stack">
+<div class="stack" id="ag-pending"></div>
+<div id="ag-state" class="state" role="status"></div>
+<section class="card flush"><div class="ch"><h2 data-i18n="ag.decisions">Verilen kararlar</h2></div><div class="cb">
+<div class="tw"><table class="ss-table"><thead><tr><th>ID</th><th data-i18n="ag.th.run">Çalıştırma</th><th data-i18n="ag.th.what">Ne</th><th data-i18n="ag.th.why">Neden</th><th data-i18n="ag.th.status">Durum</th></tr></thead><tbody id="ag-approvals"></tbody></table></div>
+</div></section>
+</div>
+<section class="card"><div class="ch"><h2 data-i18n="ag.limits">Ajanın sınırları</h2></div><div class="rows" id="ag-limits"></div></section>
+</div>
+<section class="card "><div class="ch"><h2 id="ag-findings-h" data-i18n="ag.findings">Bulgular</h2><span id="ag-find-count" class="hint"></span></div><div class="cb">
+<p class="hint" data-i18n-html="ag.findingsHint">Ajanın bulgusu, motor kanıtını yeniden üretene kadar bir <b>adaydır</b> (tekrarlar Geçmiş'te, kaynak <code>proof</code>); yalnız <b>kanıtlanmış</b> bulgular sayılır. Yanlış olanı <b>yanlış pozitif</b> işaretle.</p><div class="tw"><table class="ss-table ag-find-table"><thead><tr><th data-i18n="ag.th.status">Durum</th><th data-i18n="ag.th.title">Başlık</th><th data-i18n="th.host">Host</th><th data-i18n="ag.th.run">Çalıştırma</th><th data-i18n="ag.th.proof">Kanıt</th><th data-i18n="ag.th.replays">Tekrarlar</th><th data-i18n="ag.th.retest">Tekrar test</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table></div>
+</div></section>
+<section class="card flush"><div class="ch"><h2 data-i18n="ag.runs">Çalıştırmalar</h2></div><div class="cb">
+<div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ag.th.run">Çalıştırma</th><th class="num" data-i18n="ag.th.requests">İstek</th><th class="num" data-i18n="ag.th.seconds">Saniye</th><th class="num" data-i18n="ag.th.jobs">İş</th><th class="num" data-i18n="ag.th.blocked">Bloklanan</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table></div>
+</div></section>
+<details class="ss-sec card" id="ag-policy" open><summary data-i18n="ag.policy">Politika</summary><div class="cb">
+<label class="lbl" data-i18n="ag.budget">Ajan çalıştırması başına bütçe (0 = sınırsız)</label>
         <div class="ss-row">
-          <span class="hint" data-i18n="ag.maxReq">hedef istekleri</span><input id="ag-max-requests" class="ss-narrow" type="text" />
-          <span class="hint" data-i18n="ag.seconds">saniye</span><input id="ag-max-duration" class="ss-narrow" type="text" />
-          <span class="hint" data-i18n="ag.maxJobs">eşzamanlı iş</span><input id="ag-max-jobs" class="ss-narrow" type="text" />
+          <label class="f"><span data-i18n="ag.maxReq">Hedef istekleri</span><input id="ag-max-requests" class="ss-narrow" type="text" /></label>
+          <label class="f"><span data-i18n="ag.seconds">Saniye</span><input id="ag-max-duration" class="ss-narrow" type="text" /></label>
+          <label class="f"><span data-i18n="ag.maxJobs">Eşzamanlı iş</span><input id="ag-max-jobs" class="ss-narrow" type="text" /></label>
         </div>
-        <label class="lbl" data-i18n="ag.approval">Onay (allow = çalıştır ve kaydet, ask = insan karar verir, deny = reddet)</label>
+        <label class="lbl" data-i18n="ag.approval">Onay: izin ver çalıştırır ve kaydeder, sor kararı sana bırakır, reddet çalıştırmaz</label>
         <div class="ss-row">
-          <span class="hint" data-i18n="ag.largeJob">büyük iş eşiği</span><input id="ag-thr" class="ss-narrow" type="text" /><span class="hint" data-i18n="ag.requests">istek</span>
-          <select id="ag-large_job"></select>
-        </div>
-        <div class="ss-row">
-          <span class="hint">DELETE / PUT / PATCH</span><select id="ag-unsafe_methods"></select>
-          <span class="hint" data-i18n="ag.race">race / turbo</span><select id="ag-race"></select>
-          <span class="hint" data-i18n="ag.exploitWrite">exploit server yazımı</span><select id="ag-exploit_write"></select>
-          <span class="hint" data-i18n="ag.foreignHost">kapsam dışı Host (allow_foreign_host)</span><select id="ag-foreign_host"></select>
+          <label class="f"><span data-i18n="ag.largeJob">Büyük iş eşiği (istek)</span><input id="ag-thr" class="ss-narrow" type="text" /></label>
+          <label class="f"><span data-i18n="ag.largeMode">Büyük iş</span><select id="ag-large_job"></select></label>
+          <label class="f"><span>DELETE / PUT / PATCH</span><select id="ag-unsafe_methods"></select></label>
+          <label class="f"><span data-i18n="ag.race">Yarış (race / turbo)</span><select id="ag-race"></select></label>
+          <label class="f"><span data-i18n="ag.exploitWrite">Exploit server yazımı</span><select id="ag-exploit_write"></select></label>
+          <label class="f"><span data-i18n="ag.foreignHost">Kapsam dışı Host (allow_foreign_host)</span><select id="ag-foreign_host"></select></label>
         </div>
         <div class="rep-row">
           <button id="ag-save" data-i18n="ag.save">Politikayı kaydet</button>
-          <span id="ag-state" class="hint"></span>
+
         </div>
 
-        <label class="lbl"><span data-i18n="ag.pending">Bekleyen onaylar</span> <span id="ag-pend-count" class="hint"></span></label>
-        <table class="ss-table"><thead><tr><th>id</th><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.what">ne</th><th data-i18n="ag.th.why">neden</th><th data-i18n="ag.th.status">durum</th><th></th></tr></thead><tbody id="ag-approvals"></tbody></table>
 
-        <label class="lbl"><span data-i18n="ag.findings">Bulgular</span> <span id="ag-find-count" class="hint"></span></label>
-        <p class="hint" data-i18n-html="ag.findingsHint">Ajanın bulgusu, motor kanıtını yeniden üretene kadar bir <b>adaydır</b> (tekrarlar History'de, kaynak <code>proof</code>); yalnız <b>kanıtlanmış</b> bulgular sayılır. Yanlış olanı <b>yanlış pozitif</b> işaretle.</p>
-        <table class="ss-table ag-find-table"><thead><tr><th data-i18n="ag.th.status">durum</th><th data-i18n="ag.th.title">başlık</th><th>host</th><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.proof">kanıt</th><th data-i18n="ag.th.replays">tekrarlar</th><th data-i18n="ag.th.retest">tekrar test</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table>
+<details class="about"><summary data-i18n="ag.about">Sınırlar neyi kapsar</summary><p class="hint" data-i18n-html="ag.intro">Bir AI ajanı (MCP) kendi itaatine bırakılmaz, motor tarafından sınırlanır: çağrıları ajan token'ını taşır, aşağıdaki bütçeden düşer ve politika <code>ask</code> diyorsa onayını bekler. Ajan bu sekmeyi değiştiremez. UI token'ıyla (bu sayfa) yapılan çağrılar hiç sınırlanmaz.</p><p class="hint" id="ag-scope-note" data-i18n-html="ag.scopeNote"><b>Bu limitlerin kapsadığı:</b> yalnız MCP araç çağrıları (motor API'si). Ajan tarayıcısı ve kafesteki ajanın proxy üzerinden gönderdiği trafik kapsama tabidir ve Geçmiş'e yazılır, ancak bütçeden <b>düşmez</b>, onay istemez ve audit satırı yazmaz. Tek istisna <b>DELETE / PUT / PATCH = deny</b> ya da <b>ask</b>: ikisi de, method-override header'ları dahil ajan proxy dinleyicisinde (ajan tarayıcısı, kafesteki ajan) ret olarak uygulanır; <b>ask</b> onayı yalnız <code>send_request</code> yolunda sorulur. Bütçe bu yolda sert bir sınır değildir.</p></details>
+</div></details>
+<section class="card flush"><div class="ch"><h2 data-i18n="ag.audit">Audit kaydı</h2><button id="ag-refresh" class="mini" data-i18n="ag.refresh">Yenile</button><a id="ag-export" class="btn mini" href="/api/agent/audit?format=jsonl&limit=10000" download data-i18n="ag.export">JSONL dışa aktar</a></div><div class="cb">
+<div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ag.th.time">Zaman</th><th data-i18n="ag.th.run">Çalıştırma</th><th data-i18n="ag.th.tool">Araç</th><th data-i18n="ag.th.summary">Özet</th><th data-i18n="ag.th.decision">Karar</th><th class="num" data-i18n="ag.th.req">İstek</th></tr></thead><tbody id="ag-audit"></tbody></table></div>
+</div></section>
+</section>
+<!-- Scope & global headers -->
+<section class="pane" id="pane-scope">
+<div class="ph"><div><h1 data-i18n="nav.scope">Kapsam</h1><p data-i18n="d.scope">Test etmene izin verilen adresler, hız sınırı ve her isteğe eklenen başlıklar.</p></div><div class="acts"><span id="scope-state" class="hint"></span><button id="scope-save" class="pri" data-i18n="scope.save">Kaydet</button></div></div>
+<section class="card "><div class="ch"><h2 data-i18n="scope.cHosts">Adresler</h2></div><div class="cb">
+        <p class="jwt-hint" data-i18n="scope.intro">Bug bounty güvenliği: listede olmayan host'lar proxy'de engellenir (Geçmiş'te BLOCKED). Global header'lar her giden isteğe eklenir (proxy/Repeater/Intruder/Raw).</p>
 
-        <label class="lbl" data-i18n="ag.runs">Çalıştırmalar</label>
-        <table class="ss-table"><thead><tr><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.requests">istek</th><th data-i18n="ag.th.seconds">saniye</th><th data-i18n="ag.th.jobs">iş</th><th data-i18n="ag.th.blocked">bloklanan</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table>
+        <label class="inline big"><input type="checkbox" id="scope-enabled" /> <span data-i18n="scope.enabled">Kapsam açık: listede olmayan host'ları engelle</span></label>
+        <label class="lbl" for="scope-hosts" data-i18n="scope.hosts">İzinli host'lar (her satır bir host; *.domain = subdomain + apex wildcard)</label>
+<textarea id="scope-hosts" rows="5" spellcheck="false" placeholder="*.example.com&#10;0a12.web-security-academy.net"></textarea>
+        <label class="lbl" for="scope-excluded" data-i18n="scope.excluded">Kapsam dışı (izinli listeye uysa da bloklanır; aynı söz dizimi, IP ağı da olur)</label>
+<textarea id="scope-excluded" rows="3" spellcheck="false" placeholder="admin.example.com&#10;*.corp.example.com"></textarea>
 
-        <label class="lbl" data-i18n="ag.audit">Audit kaydı</label>
-        <div class="rep-row">
-          <button id="ag-refresh" class="mini" data-i18n="ag.refresh">yenile</button>
-          <a id="ag-export" class="mini" href="/api/agent/audit?format=jsonl&limit=10000" download data-i18n="ag.export">JSONL dışa aktar</a>
-        </div>
-        <table class="ss-table"><thead><tr><th data-i18n="ag.th.time">zaman</th><th data-i18n="ag.th.run">çalıştırma</th><th data-i18n="ag.th.tool">araç</th><th data-i18n="ag.th.summary">özet</th><th data-i18n="ag.th.decision">karar</th><th data-i18n="ag.th.req">istek</th></tr></thead><tbody id="ag-audit"></tbody></table>
-      </div>
 
-      <!-- Scope & global headers -->
-      <div class="pane" id="pane-scope">
-        <p class="jwt-hint" data-i18n="scope.intro">Bug bounty güvenliği: allow-list dışı host'lar proxy'de bloklanır (history'de BLOCKED). Global header'lar her giden isteğe eklenir (proxy/Repeater/Intruder/Raw).</p>
-
-        <label class="lbl"><input type="checkbox" id="scope-enabled" /> <span data-i18n="scope.enabled">Scope aktif — allow-list dışı host'ları blokla</span></label>
-        <label class="lbl" data-i18n="scope.hosts">İzinli host'lar (her satır bir host; *.domain = subdomain + apex wildcard)</label>
-        <textarea id="scope-hosts" rows="5" spellcheck="false" placeholder="*.example.com&#10;0a12.web-security-academy.net"></textarea>
-        <label class="lbl" data-i18n="scope.excluded">Kapsam dışı (izinli listeye uysa da bloklanır; aynı söz dizimi, IP ağı da olur)</label>
-        <textarea id="scope-excluded" rows="3" spellcheck="false" placeholder="admin.example.com&#10;*.corp.example.com"></textarea>
-
-        <label class="lbl" data-i18n="rl.title">Hız sınırı (host başına, otomatik araçların toplamı)</label>
-        <p class="hint" data-i18n="rl.hint">Intruder, tarayıcılar, crawler, keşif, Param Miner ve yetki testi aynı host'a toplamda bu hızı aşmaz. Repeater, Race, exploit server ve kendi gezinmen sınırlanmaz.</p>
-        <div class="ss-row">
-          <label class="inline"><input type="checkbox" id="rl-enabled" /> <span data-i18n="rl.enabled">açık</span></label>
-          <input id="rl-rps" class="ss-narrow" type="text" /> <span class="hint" data-i18n="rl.rps">istek/sn</span>
-          <span id="rl-suggest" class="hint"></span>
-        </div>
-        <div class="ss-row">
-          <div style="flex:1"><label class="lbl" data-i18n="rl.exempt">Sınırsız host'lar</label>
-            <textarea id="rl-exempt" rows="2" spellcheck="false"></textarea></div>
-          <div style="flex:1"><label class="lbl" data-i18n="rl.perHost">Host'a özel (her satır host hız)</label>
-            <textarea id="rl-perhost" rows="2" spellcheck="false" placeholder="api.example.com 2"></textarea></div>
-        </div>
-
-        <details class="ss-sec">
-          <summary data-i18n="scope.import">Program scope'unu içe al</summary>
+</div></section><details class="ss-sec card">
+<summary data-i18n="scope.import">Programın kapsamını içe al</summary><div class="cb">
           <p class="hint" data-i18n="scope.importHint">HackerOne'da programın Scope sayfasındaki CSV'yi, API JSON'unu ya da düz listeyi (her satır bir varlık; - ya da ! ile başlayan satır kapsam dışı) yapıştır. Gönderime uygun olmayan varlıklar kapsam dışına gider; mobil uygulama, kaynak kod gibi web dışı varlıklar atlanır.</p>
           <div class="rep-row">
-            <input type="file" id="scope-import-file" accept=".csv,.json,.txt" />
+            <input type="file" data-i18n-aria="scope.fileAria" aria-label="Kapsam dosyası" id="scope-import-file" accept=".csv,.json,.txt" />
           </div>
           <textarea id="scope-import-text" rows="5" spellcheck="false" placeholder="identifier,asset_type,instruction,eligible_for_bounty,eligible_for_submission,…"></textarea>
           <div class="rep-row">
@@ -1155,27 +1204,35 @@ Content-Type: text/html; charset=utf-8</textarea>
             <span id="scope-import-state" class="hint"></span>
           </div>
           <pre id="scope-import-out" class="raw" hidden></pre>
-        </details>
-
-        <label class="lbl" data-i18n="scope.headers">Global istek header'ları (aktif olanlar her giden isteğe eklenir, aynı isim üzerine yazılır)</label>
-        <div id="scope-headers"></div>
-        <div class="rep-row">
-          <button id="scope-header-add" class="mini" data-i18n="scope.addHeader">+ header</button>
+        </div></details><section class="card "><div class="ch"><h2 data-i18n="rl.title">Hız sınırı (host başına, otomatik araçların toplamı)</h2></div><div class="cb">
+<p class="hint" data-i18n="rl.hint">Intruder, tarayıcılar, crawler, keşif, Param Miner ve yetki testi aynı host'a toplamda bu hızı aşmaz. Repeater, Race, exploit server ve kendi gezinmen sınırlanmaz.</p>
+        <div class="ss-row">
+          <label class="inline"><input type="checkbox" id="rl-enabled" /> <span data-i18n="rl.enabled">Açık</span></label>
+          <input data-i18n-aria="rl.rps" aria-label="İstek/sn" id="rl-rps" class="ss-narrow" type="text" /> <span class="hint" data-i18n="rl.rps">İstek/sn</span>
+          <span id="rl-suggest" class="hint"></span>
+        </div>
+        <div class="ss-row">
+          <div><label class="lbl" for="rl-exempt" data-i18n="rl.exempt">Sınırsız host'lar</label>
+<textarea id="rl-exempt" rows="2" spellcheck="false"></textarea></div>
+          <div><label class="lbl" for="rl-perhost" data-i18n="rl.perHost">Host'a özel (her satır host hız)</label>
+<textarea id="rl-perhost" rows="2" spellcheck="false" placeholder="api.example.com 2"></textarea></div>
         </div>
 
+
+</div></section><section class="card "><div class="ch"><h2 data-i18n="scope.cHeaders">Her isteğe eklenen başlıklar</h2></div><div class="cb">
+<p class="hint" data-i18n="scope.headers">Global istek header'ları (aktif olanlar her giden isteğe eklenir, aynı isim üzerine yazılır)</p><div id="scope-headers"></div>
         <div class="rep-row">
-          <button id="scope-save" data-i18n="scope.save">Kaydet</button>
-          <span id="scope-state" class="hint"></span>
+          <button id="scope-header-add" class="mini" data-i18n="scope.addHeader">+ başlık</button>
         </div>
 
-        <label class="lbl" data-i18n="scope.active">Aktif config (canlı)</label>
-        <pre id="scope-active" class="raw"></pre>
-      </div>
 
-      <!-- Session: Match & Replace, cookie jar, macros, session rules -->
-      <div class="pane" id="pane-session">
-        <details class="ss-sec" open>
-          <summary data-i18n="ss.mr">Match &amp; Replace (proxy trafiği)</summary>
+</div></section><details class="ss-sec card"><summary data-i18n="scope.cActive">Kayıtlı ayarın tamamı</summary><div class="cb"><p class="hint" data-i18n="scope.active">Etkin ayar (canlı)</p><pre id="scope-active" class="raw"></pre></div></details>
+</section>
+<!-- Session: Match & Replace, cookie jar, macros, session rules -->
+<section class="pane" id="pane-session">
+<div class="ph"><div><h1 data-i18n="nav.session">Oturum</h1><p data-i18n="d.session">Trafikte otomatik değişiklikler, çerezler, giriş makroları ve oturum kuralları.</p></div></div>
+        <details class="ss-sec card" open>
+<summary data-i18n="ss.mr">Match &amp; Replace (proxy trafiği)</summary><div class="cb">
           <p class="hint" data-i18n="ss.mrHint">Proxy'den geçen istek/yanıtları otomatik değiştirir. Header'da boş eşleşme = yeni header ekle; boşla değiştirilen header silinir. Regex'te $1 / \1 kullanılabilir.</p>
           <div id="mr-rows" class="ss-rows"></div>
           <div class="rep-row">
@@ -1183,46 +1240,46 @@ Content-Type: text/html; charset=utf-8</textarea>
             <button id="mr-save" data-i18n="ss.save">Kaydet</button>
             <span id="mr-state" class="hint"></span>
           </div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="ss.jar">Cookie jar</summary>
+        <details class="ss-sec card" open>
+<summary data-i18n="ss.jar">Cookie jar</summary><div class="cb">
           <div class="rep-row ss-flags">
-            <label class="inline"><input type="checkbox" id="jar-enabled" /> <span data-i18n="ss.jarEnabled">cookie'leri kaydet</span></label>
-            <label class="inline"><input type="checkbox" id="jar-proxy" /> <span data-i18n="ss.jarProxy">proxy trafiğinden</span></label>
-            <span class="hint" data-i18n="ss.jarUse">gönderirken ekle:</span>
+            <label class="inline"><input type="checkbox" id="jar-enabled" /> <span data-i18n="ss.jarEnabled">Cookie'leri kaydet</span></label>
+            <label class="inline"><input type="checkbox" id="jar-proxy" /> <span data-i18n="ss.jarProxy">Proxy trafiğinden</span></label>
+            <span class="hint" data-i18n="ss.jarUse">Gönderirken ekle:</span>
             <label class="inline"><input type="checkbox" id="jar-repeater" /> Repeater</label>
             <label class="inline"><input type="checkbox" id="jar-intruder" /> Intruder</label>
             <label class="inline"><input type="checkbox" id="jar-race" /> Race</label>
             <button id="jar-save" class="mini" data-i18n="ss.save">Kaydet</button>
-            <button id="jar-refresh" class="mini" data-i18n="ss.refresh">yenile</button>
-            <button id="jar-clear" class="mini danger" data-i18n="ss.clear">temizle</button>
+            <button id="jar-refresh" class="mini" data-i18n="ss.refresh">Yenile</button>
+            <button id="jar-clear" class="mini danger" data-i18n="ss.clear">Temizle</button>
             <span id="jar-state" class="hint"></span>
           </div>
-          <table class="ss-table"><thead><tr><th>domain</th><th>path</th><th data-i18n="ss.name">ad</th><th data-i18n="ss.value">değer</th><th></th></tr></thead><tbody id="jar-body"></tbody></table>
+          <div class="tw"><table class="ss-table"><thead><tr><th>Domain</th><th data-i18n="th.path">Yol</th><th data-i18n="ss.name">Ad</th><th data-i18n="ss.value">Değer</th><th></th></tr></thead><tbody id="jar-body"></tbody></table></div>
           <div class="rep-row">
             <input id="jar-new-domain" type="text" placeholder="domain" />
-            <input id="jar-new-name" type="text" data-i18n-ph="ss.name" placeholder="ad" />
-            <input id="jar-new-value" type="text" data-i18n-ph="ss.value" placeholder="değer" />
+            <input id="jar-new-name" type="text" data-i18n-ph="ss.name" placeholder="Ad" />
+            <input id="jar-new-value" type="text" data-i18n-ph="ss.value" placeholder="Değer" />
             <button id="jar-add" class="mini" data-i18n="ss.addCookie">+ cookie</button>
           </div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="ss.macros">Makrolar</summary>
-          <p class="hint" data-i18n-html="ss.macroHint">Sıralı istekler (örn. giriş). Her adım yanıtından regex ile değer çıkarır (grup 1); sonraki adımlarda <code>{{ad}}</code> olarak kullanılır. Cookie'ler domain, path ve Secure izin verdiği yerde sonraki adımlara taşınır.</p>
+        <details class="ss-sec card" open>
+<summary data-i18n="ss.macros">Makrolar</summary><div class="cb">
+          <p class="hint" data-i18n-html="ss.macroHint">Sıralı istekler (örn. giriş). Her adım yanıtından regex ile değer çıkarır (grup 1); sonraki adımlarda <code>{{ad}}</code> olarak kullanılır. Cookie'ler domain, path ve Secure izin verdiği yerde sonraki adımlara taşınır. Adımın host alanına ya da Host header'ına <code>{{host}}</code> yazarsan makro, onu tetikleyen isteğin host'unda çalışır (her yeni lab adresi gibi); test ederken host'u Test et'in yanındaki kutuya yaz.</p>
           <div class="rep-row">
-            <select id="macro-select"></select>
+            <select data-i18n-aria="ss.macros" aria-label="Makrolar" id="macro-select"></select>
             <button id="macro-new" class="mini" data-i18n="ss.newMacro">+ yeni makro</button>
-            <button id="macro-delete" class="mini danger" data-i18n="ss.delete">sil</button>
+            <button id="macro-delete" class="mini danger" data-i18n="ss.delete">Sil</button>
           </div>
           <div id="macro-editor" hidden>
-            <label class="lbl" data-i18n="ss.macroName">Makro adı</label>
-            <input id="macro-name" type="text" />
+            <label class="lbl" for="macro-name" data-i18n="ss.macroName">Makro adı</label>
+<input id="macro-name" type="text" />
             <div id="macro-steps"></div>
             <div class="rep-row">
               <button id="macro-add-step" class="mini" data-i18n="ss.addStep">+ boş adım</button>
-              <button id="macro-add-flow" class="mini" data-i18n="ss.addFlowStep">+ History'de seçili akıştan adım</button>
+              <button id="macro-add-flow" class="mini" data-i18n="ss.addFlowStep">+ Geçmiş'te seçili akıştan adım</button>
               <button id="macro-save" data-i18n="ss.save">Kaydet</button>
               <input id="macro-target" type="text" class="ss-narrow-wide" data-i18n-ph="ss.macroTargetPh" placeholder="{{host}} için host" />
               <button id="macro-run" data-i18n="ss.runMacro">Test et</button>
@@ -1230,10 +1287,10 @@ Content-Type: text/html; charset=utf-8</textarea>
             </div>
             <pre id="macro-result" class="raw" hidden></pre>
           </div>
-        </details>
+        </div></details>
 
-        <details class="ss-sec" open>
-          <summary data-i18n="ss.rules">Oturum kuralları (Repeater / Intruder)</summary>
+        <details class="ss-sec card" open>
+<summary data-i18n="ss.rules">Oturum kuralları (Repeater / Intruder)</summary><div class="cb">
           <p class="hint" data-i18n="ss.rulesHint">Her istekten önce makroyu çalıştırır ("her zaman", örn. taze CSRF token) ya da yanıt oturum düştü derse makroyu çalıştırıp bir kez yeniden dener ("geçersizse"). Çıkarılan değerler istekteki aynı adlı parametrelere yazılır, makro cookie'leri isteğe eklenir.</p>
           <div id="sr-rows" class="ss-rows"></div>
           <div class="rep-row">
@@ -1241,12 +1298,17 @@ Content-Type: text/html; charset=utf-8</textarea>
             <button id="sr-save" data-i18n="ss.save">Kaydet</button>
             <span id="sr-state" class="hint"></span>
           </div>
-        </details>
-      </div>
-    </section>
-  </main>
+        </div></details>
+</section>
+
+    </main>
+  </div>
+  </div>
+  <dialog id="pal"></dialog>
+  <div id="live" class="sr" role="status"></div>
 
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/ui.js"></script>
 </body>
 </html>

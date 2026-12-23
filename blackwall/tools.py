@@ -16,6 +16,8 @@ import urllib.parse
 import uuid
 from typing import Any, Optional
 
+from blackwall.htmlread import unescape
+
 # ---------------------------------------------------------------------------
 # Decoder — each op takes text and returns text, so layers can be chained.
 # ---------------------------------------------------------------------------
@@ -107,7 +109,7 @@ def _apply_text(op: str, text: str) -> str:
     if op == "js-unescape":
         return _js_unescape(text)
     if op == "html-decode":
-        return html.unescape(text)
+        return unescape(text)
     if op == "ascii-encode":
         return " ".join(str(ord(c)) for c in text)
     if op == "ascii-decode":
@@ -615,6 +617,12 @@ def parse_request(text: str) -> tuple[str, str, list[tuple[str, str]], bytes]:
         k, v = ln.split(":", 1)
         headers.append((k.strip(HTTP_WS), v.strip(HTTP_WS)))
     return method, path, headers, body.encode("utf-8")
+
+
+def decode_base64(text: str) -> bytes:
+    """Base64 whose bytes will be sent. Spaces and line breaks (a pasted, wrapped text) are fine; any other foreign
+    character is a ValueError, where ``b64decode`` alone drops it and decodes something else."""
+    return base64.b64decode(re.sub(r"[ \t\r\n]+", "", text), validate=True)
 
 
 def clean_host(host: str, port: Optional[int] = None) -> tuple[str, Optional[int]]:
