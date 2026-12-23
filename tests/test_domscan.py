@@ -114,6 +114,7 @@ def _found(results, path, kind=None):
     ("/docwrite-select", "query:storeId", "document.write"),     # needs the </select> breakout
     ("/product", "query:storeId", "document.write"),             # page 400s without its own productId
     ("/hash-jq", "location.hash (hashchange)", "jQuery()"),
+    ("/slow/hash", "location.hash (hashchange)", "innerHTML"),   # the payload runs only after its slow image failed
     ("/webmsg", "postMessage (string)", "innerHTML"),
     ("/webmsg-js", "postMessage (string)", "navigation"),        # javascript: URL with "https:" in it
     ("/webmsg-json", "postMessage (JSON) .link", "iframe.src"),  # message built from the listener

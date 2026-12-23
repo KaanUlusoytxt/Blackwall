@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -49,6 +50,12 @@ document.write("<option>London</option></select>");
     "/hash-jq": FAKE_JQUERY + """<h2>First post</h2><script>
 addEventListener("hashchange", function () {
   $("h2:contains(" + decodeURIComponent(location.hash.slice(1)) + ")");
+});
+</script>""",
+    # the payload's image (src=x, so /slow/x) fails only after SLOW_IMAGE seconds: like a busy machine or a slow target
+    "/slow/hash": """<div id="out"></div><script>
+addEventListener("hashchange", function () {
+  document.getElementById("out").innerHTML = decodeURIComponent(location.hash.slice(1));
 });
 </script>""",
     "/webmsg": """<div id="ads"></div><script>
@@ -122,6 +129,7 @@ document.write("<option>London</option></select>");
 # Same gadget page behind a server that refuses long URLs (PortSwigger "browser APIs" lab:
 # a 45-name gadget batch in the query string came back 400 and nothing ran).
 PAGES["/pp-api-short"] = PAGES["/pp-api"]
+SLOW_IMAGE = 0.8
 MAX_QUERY = 1500
 
 # Query strings the scan starts from (the page's own parameters).
@@ -136,6 +144,8 @@ class _H(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         path = u.path
         body = PAGES.get(path)
+        if path == "/slow/x":
+            time.sleep(SLOW_IMAGE)
         if path == "/product" and "productId=1" not in u.query.split("&"):
             body, status = '"Invalid product ID"', 400
             data = body.encode()

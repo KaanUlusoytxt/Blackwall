@@ -30,6 +30,8 @@ Scanners
 - Nothing queued goes out after a cancel (scans, attacks, crawls, content discovery, Param Miner, the authorization tester, login macro steps), except the reset of the prototype pollution check.
 - Authorization tester: 429, 5xx and other unclear errors are `unknown`, and an original that failed or was sent to a login page reports nothing. A camelCase path segment or an API version (`/rest/api/3/myself`) is not taken for an object id.
 - Passive scanner: every secret, a .NET stack trace inside a JSON answer and an `alg:none` JWT behind a signed one are reported, and a credentialed null-origin CORS answer after an uncredentialed one; no false clickjacking or reflected-XSS issue for a second CSP header or a double-encoded value. A project change no longer mixes the issues of two projects, and a faulty plugin cannot stop the scan.
+- The DOM scan waits until the page has done its work (at most 1.5 s more per step) instead of a fixed time only: on a busy machine or a slow target it missed a real DOM XSS.
+- WebSocket Repeater lists a sent message before its answer, and a screenshot of a tab behind another one is asked again when the browser does not answer.
 - A hostile page can no longer end a DOM scan, a crawl or a hunt, or hold the engine for seconds; a form whose action is not a URL no longer ends a browser-powered crawl. Content discovery takes a "not found" baseline per extension and drops words of the soft-404 page.
 - The host probe reaches IPv6 hosts and reports an invalid port on its own row; OAST pause and resume keep one poll loop.
 

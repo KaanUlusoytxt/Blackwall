@@ -401,6 +401,12 @@ def _text(v, limit: int) -> str:
     return ("" if v is None else str(v))[:limit].encode("utf-8", "replace").decode("utf-8")
 
 
+# Resolves when the tasks queued so far (a hashchange, a message, an onerror) have run.
+TASKS_JS = "new Promise((r) => setTimeout(() => setTimeout(() => r(1), 0), 0))"
+QUIET_MAX = 1.5             # s to wait at most for a busy page, on top of the fixed waits
+QUIET_TYPES = ("Document", "Image", "Script", "Stylesheet")      # what payloads load; not a page's own polling
+
+
 # -- one observation ---------------------------------------------------------------------
 class Obs:
     def __init__(self) -> None:
@@ -459,6 +465,32 @@ class DomScanner:
                 if canary_host(u) and u not in obs.navs:
                     obs.navs.append(u)
 
+    def _loading(self, mark: int) -> bool:
+        """Is a request that a payload can wait for (an image whose onerror runs it) still open?"""
+        open_: set[str] = set()
+        for e in self.b.events_since(mark, self.s)[0]:
+            p = e.get("params", {})
+            if e.get("method") == "Network.requestWillBeSent" and p.get("type") in QUIET_TYPES:
+                open_.add(p.get("requestId", ""))
+            elif e.get("method") in ("Network.loadingFinished", "Network.loadingFailed"):
+                open_.discard(p.get("requestId", ""))
+        return bool(open_)
+
+    def quiet(self, mark: int) -> None:
+        """Wait until the page has done what was set off since ``mark``, at most ``QUIET_MAX``. The fixed waits
+        alone are too short on a busy machine: the sink or the payload then ran after the look at the page. What
+        the page reported before the answer to the evaluation is received before it."""
+        end = time.monotonic() + QUIET_MAX
+        while (left := end - time.monotonic()) > 0:
+            loading = self._loading(mark)
+            try:
+                self.page.eval(TASKS_JS, await_promise=True, timeout=max(left, 0.1))
+            except cdp.CDPError:            # navigating away, or busy for too long
+                loading = True
+            if not loading and not self._loading(mark):
+                return
+            time.sleep(0.03)
+
     def blank(self) -> None:
         """Leave the page (so the next load is a full one, even for a fragment change)."""
         m = self.b.mark()
@@ -487,21 +519,25 @@ class DomScanner:
         else:
             self.page.goto(url, self.timeout)
         time.sleep(wait)
+        self.quiet(mark)
         if click is not None:
             try:
                 self.page.eval(f"({CLICK_JS.strip()})({click})")
             except cdp.CDPError:
                 pass
             time.sleep(0.4)
+            self.quiet(mark)
         for a in actions or []:
             try:
                 self.page.eval(a)
             except cdp.CDPError:
                 pass
             time.sleep(0.2)
+            self.quiet(mark)
         try:
             if self.page.eval(CLICK_PAYLOAD_LINKS_JS):
                 time.sleep(0.3)
+                self.quiet(mark)
         except cdp.CDPError:
             pass
         self._collect(mark, obs)
@@ -640,6 +676,7 @@ class DomScanner:
                     sent += 1
                     time.sleep(0.15)
                 time.sleep(0.4)
+                self.quiet(mark)
                 self._collect(mark, obs)
                 note(obs, tokens)
                 pending = pending[max(1, sent):]
