@@ -64,9 +64,11 @@ def test_ask_refuses_method_override_on_the_agent_listener(agent_listener):
     assert f.response is not None and f.response.status_code == 403 and "send_request" in f.response.text
 
 
-def test_allow_default_and_human_listener_unchanged(agent_listener):
+def test_ask_default_allow_and_human_listener_unchanged(agent_listener):
     assert _addon_request("DELETE", True, "allow").response is None
-    assert _addon_request("DELETE", True, None).response is None        # no agent_policy: default allow
+    f = _addon_request("DELETE", True, None)                             # no agent_policy: default ask, refused here
+    assert f.response.status_code == 403 and "send_request" in f.response.text
+    assert _addon_request("DELETE", False, None).response is None
     assert _addon_request("DELETE", False, "ask").response is None      # the human's own listener
     assert _addon_request("DELETE", False, "deny").response is None
     assert _addon_request("GET", True, "ask").response is None

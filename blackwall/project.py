@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 from urllib.parse import parse_qsl, urlsplit
 
-from blackwall import config, db, passive
+from blackwall import config, db, passive, paths
 
 PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 # Persistent data that belongs to a project (transient queues are left out).
@@ -59,8 +59,41 @@ def _path(name: str) -> Path:
     return PROJECT_DIR / f"{name}.bwproj"
 
 
+_DB_MAGIC = (b"SQLite format 3\x00", b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7")      # a database, its rollback journal
+
+
+def _is_database(p: Path) -> bool:
+    try:
+        with open(p, "rb") as f:
+            return f.read(16).startswith(_DB_MAGIC)
+    except OSError:
+        return False
+
+
+def make_files_private() -> None:
+    """At start: what an older version left readable for other users. Settings, saved projects (and the whole copy of
+    the database that a save cut short leaves), exports, the example signing plugin's secret, the browser's log (it
+    holds URLs). Only Blackwall's own files, never a directory or what a link leads to: with ``--db ~/x.db`` the
+    ``projects`` and ``exports`` next to it may be the user's own."""
+    from blackwall import plugins
+    home = config.CONFIG_PATH.parent
+    paths.make_private(config.CONFIG_PATH)
+    found = [home / (config.CONFIG_PATH.name + ".damaged"), plugins.PLUGIN_DIR / "request_signer.json"]
+    try:
+        found += PROJECT_DIR.glob("*.bwproj")
+        found += [p for ext in ("tmp", "upload", "tmp-journal") for p in PROJECT_DIR.glob(f"*.{ext}")
+                  if p.is_file() and _is_database(p)]
+        found += [p for kind in ("report", "history", "issues") for p in (home / "exports").glob(f"blackwall-{kind}-*")]
+        found += paths.data_dir().glob("browser.log*")
+    except OSError:
+        pass                    # a directory that cannot be listed
+    for p in found:
+        if p.is_file() and not p.is_symlink():
+            paths.make_private(p)
+
+
 def list_projects() -> list[dict]:
-    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     out = []
     for p in sorted(PROJECT_DIR.glob("*.bwproj"), key=lambda x: -x.stat().st_mtime):
         out.append({"name": p.stem, "size": p.stat().st_size, "modified": p.stat().st_mtime})
@@ -72,10 +105,11 @@ def save(name: str) -> dict:
     path = _path(name)
     if config.is_placeholder(config.load()):    # it would replace the scope an older save of this project holds
         raise ValueError("the config file could not be read: repair it or save the scope again, then save the project")
-    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_suffix(".tmp")
     if tmp.exists():
         tmp.unlink()
+    paths.create_private(tmp)           # VACUUM INTO accepts an empty file and keeps its mode
     conn = db.connect()
     try:
         _ensure_tables(conn)
@@ -234,9 +268,9 @@ def new_project(keep_config: bool = True) -> None:
 
 def import_file(name: str, data: bytes) -> dict:
     path = _path(name)
-    PROJECT_DIR.mkdir(parents=True, exist_ok=True)
+    PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_suffix(".upload")
-    tmp.write_bytes(data)
+    paths.write_private(tmp, data)
     try:
         _check_project_file(tmp)
     except Exception:

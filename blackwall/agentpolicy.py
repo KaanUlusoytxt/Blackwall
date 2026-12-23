@@ -69,7 +69,7 @@ APPROVAL_TTL = 30 * 60        # an approval (pending or granted) is good for thi
 # category -> (policy key, human description)
 CATEGORIES = {
     "large_job": ("large_job", "large Intruder / probe / authz job"),
-    "unsafe_method": ("unsafe_methods", "state-changing method (DELETE/PUT/PATCH)"),
+    "unsafe_method": ("unsafe_methods", "request that changes data (DELETE/PUT/PATCH) or can carry more than it shows"),
     "race": ("race", "race / turbo attack"),
     "exploit_write": ("exploit_write", "exploit server write"),
     "foreign_host": ("foreign_host", "Host header / request line / SNI naming a host outside the scope "
@@ -79,7 +79,7 @@ UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
 
 DEFAULT_POLICY: dict = {
     "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
-    "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "allow",
+    "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "ask",
                  "race": "ask", "exploit_write": "allow", "foreign_host": "allow"},
 }
 
@@ -815,13 +815,18 @@ def _full_url(connect: str, target: str) -> str:
     return connect + target if target.startswith("/") else target
 
 
+def _connect(scheme: str, host: str, port) -> str:
+    """The real connect target as text; an IPv6 address in brackets, so that the port can be told from it."""
+    return f"{scheme}://[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{scheme}://{host}:{port}"
+
+
 def _url_target(url: str) -> str:
     import httpx
     try:
         u = httpx.URL(url or "")
         if not u.host:
             return "?"
-        return f"{u.scheme}://{u.host}:{u.port or (443 if u.scheme == 'https' else 80)}"
+        return _connect(u.scheme, u.host, u.port or (443 if u.scheme == 'https' else 80))
     except Exception:  # noqa: BLE001
         return "?"
 
@@ -1017,7 +1022,7 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         loose = eng._raw_loose_headers(rq.raw)
         try:
             scheme, host, port = eng._repeater_target(rq.target, loose)
-            connect = f"{scheme}://{host}:{port}"
+            connect = _connect(scheme, host, port)
         except ValueError as exc:
             raise BadArgs(str(exc))
         parts = line.split()
@@ -1137,7 +1142,7 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
         raise BadArgs(str(exc))
     host, port = tools.clean_host(m.host, m.port)
     scheme = "https" if (m.tls or m.sync_mode == "single-packet") else "http"
-    connect = f"{scheme}://{host or '?'}:{port or (443 if scheme == 'https' else 80)}"
+    connect = _connect(scheme, host or "?", port or (443 if scheme == "https" else 80))
     facts = [_fact_from_text(t, connect) for t in texts]
     cost = len(texts) * copies
     if copies > 1:                                      # the single request is sent ``copies`` times
@@ -1723,6 +1728,22 @@ def _short(text: str, n: int = 1200) -> str:
     return text if len(text) <= n else text[:n] + " ... (full text in the Agent tab)"
 
 
+def _out_of_scope(facts) -> Optional[str]:
+    """The scope refusal for a call none of whose requests goes to a host in the agent's strict scope; None when one
+    does or no target is known (the send paths check every request again)."""
+    hosts = set()
+    for connect in {f["connect"] for f in facts}:
+        try:
+            hosts.add(urlsplit(connect).hostname or "")
+        except ValueError:
+            return None
+    if not hosts or hosts & {"", "?"} or any(config.host_in_strict_scope(h) for h in hosts):
+        return None
+    host = clean_text(sorted(hosts)[0], 200)
+    return (f"{config.BLOCKED_REASON}: {host}{config.out_of_scope_note(host)}"
+            + ("" if config.scope_defined() else " (agent calls need a defined scope containing the host)"))
+
+
 def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[str], Optional[str]]:
     """(decision, refusal response or None, reason, approval id). Charges the budget when allowed."""
     pol = policy()
@@ -1771,6 +1792,11 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             _sweep()
             existing = _approval_for(run.id, fp)       # run.id is the token's budget key
             cats = [c for c, m in modes.items() if m == "ask"]
+            # (probe_hosts shows only its first hosts, and the engine skips the ones out of scope one by one)
+            out = _out_of_scope(d.get("shown") or ()) if tool != "probe_hosts" else None
+            if out:                     # the engine would refuse it anyway: do not have a human approve it first
+                run.blocked += 1
+                return "blocked-scope", _refuse(403, out), out, None
             if existing and existing["status"] == "approved" and not set(cats) <= set(existing.get("categories", ())):
                 # granted for a call that needed fewer approvals (e.g. host-mode authz, History has since gained
                 # DELETE flows): it does not cover this one

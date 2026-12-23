@@ -17,6 +17,9 @@ blackwall_config.json
 blackwall_config.json.damaged
 blackwall_ui.json
 blackwall_token
+blackwall_token.lock
+blackwall_agent_token
+cage-workdirs.jsonl
 *.pem
 .mitmproxy
 /projects

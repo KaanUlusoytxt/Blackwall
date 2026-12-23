@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from blackwall import (
-    __version__, agentbrowser, agentpolicy, browser, config, db, netcfg, netguard, passive, plugins, proof, security,
+    __version__, agentbrowser, agentpolicy, browser, config, db, netcfg, netguard, passive, plugins, project, proof, security,
     target, uiprefs,
 )
 from blackwall.web import (
@@ -102,6 +102,7 @@ _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split("
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
+    project.make_files_private()
     security.init_token()   # write blackwall_token now, so local clients (MCP) can authenticate
     security.init_agent_token()   # ... and blackwall_agent_token: what the MCP server (an agent) uses
     proof.fail_stale_verifying()  # a proof "verifying" in a previous process has no thread any more

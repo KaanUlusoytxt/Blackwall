@@ -222,7 +222,31 @@ def _normalize(data: dict) -> dict:
         "plugins": plugins.normalize_settings(data.get("plugins")),
         "rate_limit": ratelimit.normalize(data.get("rate_limit")),
         "agent_policy": agentpolicy.normalize(data.get("agent_policy")),
+        "agent_policy_rev": AGENT_POLICY_REV,
     }
+
+
+# Every save writes the whole policy, so a file from before revision 2 says ``unsafe_methods: allow`` whether the user
+# chose it or not (it was the default). Such a file is read as ``ask``; an ``allow`` saved from now on stays.
+AGENT_POLICY_REV = 2
+_upgrade_told = False
+
+
+def _upgrade(raw: dict) -> dict:
+    """A config file's content with settings of older versions brought up to date (before ``_normalize``)."""
+    rev, policy = raw.get("agent_policy_rev"), raw.get("agent_policy")
+    if isinstance(rev, int) and rev >= AGENT_POLICY_REV:
+        return raw
+    approval = policy.get("approval") if isinstance(policy, dict) else None
+    if isinstance(approval, dict) and str(approval.get("unsafe_methods")).lower() == "allow":
+        raw = dict(raw, agent_policy=dict(policy, approval=dict(approval, unsafe_methods="ask")))
+        global _upgrade_told
+        if not _upgrade_told:
+            _upgrade_told = True
+            _log.warning("%s is from an older version, where agents could send DELETE / PUT / PATCH without asking by "
+                         "default: they ask now. To allow them, choose Allow on the Agent and approvals screen (in a "
+                         "file you write yourself, add \"agent_policy_rev\": %d)", CONFIG_PATH, AGENT_POLICY_REV)
+    return raw
 
 
 def _seed() -> dict:
@@ -319,7 +343,7 @@ def load() -> dict:
         raw = json.loads(CONFIG_PATH.read_text("utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("not a JSON object")
-        data = _normalize(raw)
+        data = _normalize(_upgrade(raw))
     except Exception as exc:  # noqa: BLE001 - whatever is wrong with it, it must not open the scope
         return _unreadable(exc)
 
@@ -391,9 +415,9 @@ def _write(text: str) -> tuple:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
     try:
         try:
-            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), "w", encoding="utf-8") as f:
-                if path.exists():
-                    mode = stat.S_IMODE(path.stat().st_mode)
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+                if path.exists():                    # it can hold tokens and a proxy password: the owner's only
+                    mode = stat.S_IMODE(path.stat().st_mode) & 0o700
                     os.chmod(tmp, mode if mode & stat.S_IRUSR else 0o600)      # never a file its owner cannot read
                 f.write(text)
                 f.flush()
@@ -408,6 +432,7 @@ def _write(text: str) -> tuple:
         if exc.errno not in (errno.EBUSY, errno.EACCES, errno.EPERM, errno.EROFS):
             raise
     path.write_text(text, "utf-8")
+    paths.make_private(path)
     return _stamp(path.stat())
 
 

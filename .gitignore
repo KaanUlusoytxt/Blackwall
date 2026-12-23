@@ -39,6 +39,7 @@ venv/
 
 # Per-launch local API token
 blackwall_token
+blackwall_token.lock
 
 # Saved Blackwall projects
 /projects/

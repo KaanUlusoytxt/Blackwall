@@ -21,7 +21,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from blackwall import browser
+from blackwall import browser, paths
 
 
 MAX_EVENTS = 5000             # kept events; marks are absolute sequence numbers, so trimming is safe
@@ -134,6 +134,7 @@ class Browser:
         self.persistent = profile_dir is not None
         if profile_dir:
             os.makedirs(profile_dir, exist_ok=True)
+            paths.make_private(profile_dir)            # logins, cookies, Chromium's log
             self.profile = str(profile_dir)
         else:
             self.profile = tempfile.mkdtemp(prefix="blackwall-crawl-")

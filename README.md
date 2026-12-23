@@ -19,7 +19,7 @@ your approval. A finding counts as proven only after the engine has reproduced i
 <p align="center">
   <img src="docs/images/agent-approval.png" alt="The Agent and approvals screen: the agent wants to send a DELETE request and waits for Allow once or Deny" width="900" />
 </p>
-<p align="center"><sub>The agent wants to delete an order. With <code>DELETE</code> set to <b>Ask</b>, nothing is sent until you decide. (Screenshots use a made-up shop.)</sub></p>
+<p align="center"><sub>The agent wants to delete an order. Nothing is sent until you decide. (Screenshots use a made-up shop.)</sub></p>
 
 > ⚠️ Use Blackwall **only** on systems you own or have explicit permission to test. It sends raw and sometimes malformed
 > requests on purpose. See [Legal](#legal--responsible-use).
@@ -30,7 +30,7 @@ your approval. A finding counts as proven only after the engine has reproduced i
 |---|---|
 | **Scope** | An agent reaches only the hosts you list. With no scope set, it sends nothing. Every redirect is checked too. |
 | **Budget** | Requests, time and parallel jobs are capped for each agent (5,000 requests and 2 hours by default). |
-| **Approval** | Jobs over 1,000 requests and race attacks wait for your yes. `DELETE`, `PUT` and `PATCH` are allowed and logged by default; set them to **Ask** to approve each one. The agent's own tools cannot approve anything. |
+| **Approval** | Jobs over 1,000 requests, race attacks, `DELETE`, `PUT` or `PATCH` requests and requests of an unusual form (they can carry another one) wait for your yes. A plain `POST` does not. The agent's own tools cannot approve anything. |
 | **Evidence** | The engine replays the agent's requests and checks the result. Without that proof, a finding stays a candidate. |
 
 These limits hold for Blackwall's tools. An agent with its own shell can go around them: it can send requests without

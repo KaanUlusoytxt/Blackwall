@@ -8,11 +8,13 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
 import uuid
 import zlib
+from pathlib import Path
 from itertools import islice
 from typing import Iterator, Optional
 
@@ -151,6 +153,7 @@ CREATE TABLE IF NOT EXISTS macros (
 def connect(any_thread: bool = False) -> sqlite3.Connection:
     """Open a connection in WAL mode. Each caller manages its own connection. ``any_thread``: it may move from
     thread to thread (a streamed answer runs each step in some worker thread), never two at a time."""
+    paths.create_private(DB_PATH)          # (SQLite gives its -wal and -shm files the mode of the database)
     conn = sqlite3.connect(str(DB_PATH), timeout=15, isolation_level=None, check_same_thread=not any_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -160,6 +163,8 @@ def connect(any_thread: bool = False) -> sqlite3.Connection:
 
 
 def init_db() -> None:
+    for suffix in ("", "-wal", "-shm"):         # a database from before 0600 was the rule
+        paths.make_private(Path(os.path.realpath(DB_PATH) + suffix))        # SQLite keeps them next to the real file
     conn = connect()
     try:
         conn.executescript(SCHEMA)

@@ -32,6 +32,20 @@ import pytest  # noqa: E402
 TOKEN = "test-token"
 
 
+@pytest.fixture(scope="module")
+def changes_allowed():
+    """For modules about what comes after the approval (scope, cost, proofs): state-changing requests do not ask unless
+    a test says so. That they ask by default is tested in test_ask_and_private_files.py and test_agent_policy.py."""
+    from blackwall import agentpolicy, config
+    mp = pytest.MonkeyPatch()
+    mp.setitem(agentpolicy.DEFAULT_POLICY["approval"], "unsafe_methods", "allow")
+    mp.setattr(config, "_cache", {"mtime": None, "data": None})
+    config.CONFIG_PATH.unlink(missing_ok=True)
+    yield
+    mp.undo()
+    config.CONFIG_PATH.unlink(missing_ok=True)
+
+
 class WireServer:
     """HTTP/1.1 server on 127.0.0.1 that records each raw request.
 

@@ -16,6 +16,8 @@ import pytest
 
 from blackwall import config, netguard
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 FW = "ａdmin.localhost"          # full-width "a": resolves to admin.localhost
 
 

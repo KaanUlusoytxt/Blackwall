@@ -31,6 +31,8 @@ from blackwall import agentpolicy, cage, config, db, launch, netguard, paths, se
 from test_agentbrowser import FakeBrowser, fake  # noqa: F401  (fixture re-use)
 from test_cage import GET, Target, _free_port, _lan_ips, env, history, result, set_scope  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 ROOT = str(paths.SOURCE_ROOT)
 SECRET = b"OUT-OF-SCOPE-SECRET"
 MARK = "internal-address"          # the guard's error text: "...may not reach internal addresses..."

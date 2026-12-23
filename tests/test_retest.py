@@ -22,6 +22,8 @@ import pytest
 
 from blackwall import config, db, project, proof
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 SECRET = "bobs-secret-7731"
 LOGIN = "<html><body>Please log in to continue. <form>user / password</form></body></html>"
 MARK = "role: administrator"

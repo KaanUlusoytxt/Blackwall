@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response as _RawResponse, StreamingResponse
 from pydantic import BaseModel
 
-from blackwall import config, db, netcfg, passive, project
+from blackwall import config, db, netcfg, passive, paths, project
 from blackwall.web.common import _csv, req_lang
 
 router = APIRouter()
@@ -246,7 +246,7 @@ def api_export_save(request: Request, body: ExportSave):
     """Write an export to <data dir>/exports/ (works in the desktop window, where
     browser downloads may not)."""
     out_dir = config.CONFIG_PATH.parent / "exports"
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if body.kind == "report":
         resp = api_report(request, body.min_sev, body.host, body.title, body.requests)
@@ -255,6 +255,7 @@ def api_export_save(request: Request, body: ExportSave):
         path = out_dir / f"blackwall-history-{stamp}.{body.kind}"
         part = path.with_suffix(".part")        # a failed export leaves no file that looks complete
         try:
+            paths.create_private(part)
             with open(part, "wb") as f, closing(_export_history(body.kind, host=body.host)) as parts:
                 f.writelines(parts)
             part.replace(path)
@@ -266,5 +267,5 @@ def api_export_save(request: Request, body: ExportSave):
         path = out_dir / f"blackwall-issues-{stamp}.json"
     else:
         raise HTTPException(400, "kind report | har | json | issues olmalı")
-    path.write_bytes(resp.body)
+    paths.write_private(path, resp.body)
     return {"path": str(path), "size": path.stat().st_size}

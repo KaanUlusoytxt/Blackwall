@@ -18,6 +18,8 @@ from blackwall import agentpolicy, config, db, hostguard, netguard, proof
 from test_agent_containment import (  # noqa: F401  (fixtures re-used)
     Srv, _allow_race, _audit, _clean_history, _intruder, _wait_job, lab)
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 FOREIGN = "foreign.test"
 VHOST = "vhost.test"
 

@@ -17,6 +17,8 @@ from blackwall import active, agentpolicy, authz, config, db, project, proof, se
 from blackwall.web import agent_routes
 from test_agent_policy_r2 import _minted_client
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 PNG = b"\x89PNG\r\n\x1a\n\xff\xfe\x00"
 
 

@@ -89,5 +89,7 @@ browser could forge:
 
 - **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
 - **CSRF check:** state-changing calls from another origin are refused.
+- **Private files:** the database (captured traffic holds sessions and passwords), settings, saved projects and exports are
+  created with mode 0600, and older ones are set to it when Blackwall starts. They are not encrypted.
 - **Per-launch API token:** every `/api` call needs it. A plain `GET /` never hands it out. The launcher gets a **one-time login URL** (`/login?launch=<secret>`): the desktop window loads it by itself, `blackwall --headless` / `run.sh` / Docker print it as `Login  : http://127.0.0.1:8000/login?launch=...` (open it in your browser, like Jupyter's token URL). The secret is exchanged once for an HttpOnly, SameSite=Strict cookie and is then dead; a logged-in session can mint another with `POST /api/auth/launch-url`. Without the cookie `GET /` shows a hint (HTTP 401). Local clients read it from `blackwall_token` next to the DB (mode 0600) or from `BLACKWALL_API_TOKEN`; the MCP server uses the separate agent token instead (see [Agent policy](agent-safety.md#agent-policy)).
 - **Strict CSP** on the UI (`script-src 'self'`) and all captured data is HTML-escaped.

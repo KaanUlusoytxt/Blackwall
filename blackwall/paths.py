@@ -18,6 +18,7 @@ editable install inside a checkout (``pip install -e .``) behaves like the check
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -52,3 +53,37 @@ def default_db() -> Path:
     if env:
         return Path(env)
     return data_dir() / "blackwall.db"
+
+
+# -- private files -----------------------------------------------------------
+# What Blackwall stores (captured traffic, projects, exports, settings) holds sessions and passwords: only the user who
+# runs it may read it, whatever the umask is.
+def create_private(path: Path) -> None:
+    """Create ``path`` empty with mode 0600 when it does not exist. An existing file is not even opened: closing a
+    second descriptor of a database would drop the locks SQLite holds on it in this process."""
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        if os.path.islink(path) and not os.path.exists(path):      # a link to a file that is not there yet
+            real = Path(os.path.realpath(path))
+            if not os.path.islink(real):           # (a link that leads to itself)
+                create_private(real)
+    except OSError:
+        pass            # no such directory, read-only, ...: whoever opens the file next gets the error and reports it
+
+
+def make_private(path: Path) -> None:
+    """Take the rights of group and others away from a file or directory an older version left readable. Best effort: a file of
+    another user, or a file system without modes, stays as it is."""
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if mode & 0o077:
+            os.chmod(path, mode & 0o700)
+    except OSError:
+        pass
+
+
+def write_private(path: Path, data: bytes) -> None:
+    create_private(path)
+    make_private(path)
+    path.write_bytes(data)

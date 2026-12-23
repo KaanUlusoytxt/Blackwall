@@ -21,6 +21,8 @@ import threading
 import time
 from pathlib import Path
 
+from blackwall import paths
+
 # Browser binaries to look for (Chromium-based). The first one found is used.
 _CANDIDATES = [
     "chromium",
@@ -132,7 +134,6 @@ def _rotate_log(path: Path, limit: int = LOG_MAX_BYTES) -> None:
 
 
 def log_path() -> Path:
-    from blackwall import paths
     d = paths.data_dir()
     d.mkdir(parents=True, exist_ok=True)
     return d / "browser.log"
@@ -190,6 +191,8 @@ def _stop(proc) -> None:
 def _launch(args: list[str], logf: Path):
     """Start Chromium with its output appended to ``logf``; returns (proc, log offset)."""
     _rotate_log(logf)
+    paths.create_private(logf)             # the command line below holds the URL that is opened
+    paths.make_private(logf)
     with open(logf, "ab") as out:
         out.write(f"\n--- {time.strftime('%F %T')} launching {' '.join(args)}\n".encode())
         out.flush()

@@ -85,7 +85,7 @@ def test_a_proof_approval_is_bound_to_the_content_of_its_flows(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
 
     def charge(body: bytes):
-        fact = agentpolicy._fact("PUT", "PUT /x HTTP/1.1", "http://t.test:80", len(body), [], raw=("http://t.test/x", [], body))
+        fact = agentpolicy._fact("PUT", "PUT /x HTTP/1.1", "http://127.0.0.1:80", len(body), [], raw=("http://127.0.0.1/x", [], body))
         return agentpolicy.charge_verification("k-proof", "", 1, {"kind": "marker"}, [7], 1, [fact])
     aid = charge(b"a=1")[2]
     agentpolicy.decide(aid, True)

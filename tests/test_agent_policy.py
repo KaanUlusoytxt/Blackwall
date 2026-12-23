@@ -173,8 +173,13 @@ def test_denied_stays_denied(agent_api, scope):
     assert _audit(agent_api)[0]["decision"] == "denied"
 
 
-def test_deny_mode_and_default_methods_allowed_and_logged(agent_api, scope):
-    assert _send(agent_api, scope, "PATCH", "/p").status_code == 200       # default: allow, logged
+def test_methods_ask_by_default_allow_is_logged_deny_refuses(agent_api, scope):
+    for m in ("DELETE", "PUT", "PATCH"):
+        assert _send(agent_api, scope, m, "/p").status_code == 428          # default: ask, nothing sent
+    assert scope.requests == []
+    assert _send(agent_api, scope, "POST", "/p").status_code == 200
+    _set_policy(agent_api, approval={"unsafe_methods": "allow"})
+    assert _send(agent_api, scope, "PATCH", "/other").status_code == 200    # allow: sent and logged
     row = _audit(agent_api)[0]
     assert row["decision"] == "allowed" and "unsafe_method" in row["summary"]["categories"]
     _set_policy(agent_api, approval={"unsafe_methods": "deny"})

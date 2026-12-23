@@ -73,7 +73,7 @@ def configure_env(args: argparse.Namespace) -> None:
     elif not os.environ.get("BLACKWALL_DB"):
         from blackwall import paths
         d = paths.data_dir()
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.environ["BLACKWALL_DB"] = str(d / "blackwall.db")
     os.environ["PROXY_PORT"] = str(args.proxy_port)   # "Open Browser" uses it
     from blackwall import config

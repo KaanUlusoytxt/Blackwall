@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -196,6 +197,18 @@ def _warn_login_expiry(minutes: float) -> None:
               "run (the renewed login is picked up), or shorten --max-minutes.", file=sys.stderr)
 
 
+def _note_approvals(engine: str, token: str) -> None:
+    """Nobody may be there to approve: say before the run what will wait. (A note only: no answer, no note.)"""
+    try:
+        mode = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]["unsafe_methods"]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return
+    if mode == "ask":
+        print("blackwall hunt: note: requests that change data (DELETE / PUT / PATCH, state-change proofs) or have an "
+              "unusual form (Transfer-Encoding, two Host lines, a hand-set Content-Length) wait for your approval on the Agent and approvals screen. For a run without you, set DELETE / PUT / PATCH "
+              "to Allow there first.", file=sys.stderr)
+
+
 def _git_commit() -> str | None:
     git = cage.system_tool("git")       # (not one that an earlier command left in a directory of PATH)
     if not git:
@@ -355,6 +368,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     engine = args.engine or os.environ.get("BLACKWALL_URL") or cage.DEFAULT_ENGINE
     scope = cage.engine_scope(engine, security.read_token_file())
     host = check_target(args.url, scope)
+    _note_approvals(engine, security.read_token_file())
 
     run_dir = make_run_dir(args.out, host)
     work_dir = run_dir / "work"

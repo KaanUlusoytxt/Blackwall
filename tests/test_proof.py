@@ -23,6 +23,8 @@ from fastapi.testclient import TestClient
 from blackwall import agentpolicy, config, db, proof
 from blackwall.web import agent_routes
 
+pytestmark = pytest.mark.usefixtures("changes_allowed")
+
 
 class _H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"

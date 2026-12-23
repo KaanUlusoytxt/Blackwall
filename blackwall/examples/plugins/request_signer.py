@@ -10,6 +10,7 @@ import json
 import time
 from pathlib import Path
 
+from blackwall import paths
 from blackwall.plugin_api import Field, Plugin
 
 SETTINGS = Path(__file__).with_suffix(".json")
@@ -37,7 +38,7 @@ class RequestSigner(Plugin):
         if not cfg["host"] or not cfg["secret"]:
             return "host and secret are required"
         cfg["header"] = cfg["header"] or "X-Signature"
-        SETTINGS.write_text(json.dumps(cfg), "utf-8")
+        paths.write_private(SETTINGS, json.dumps(cfg).encode("utf-8"))      # it holds the secret: mode 0600
         return f"signing requests to {cfg['host']} in {cfg['header']}"
 
     def on_request(self, req, ctx):
