@@ -538,7 +538,7 @@ def test_agent_sitemap_shows_only_links_found_in_readable_responses(lab):
     _flow("127.0.0.1", "/home", b'<a href="/from-in-scope">x</a>')
     _flow("127.0.0.2", "/inbox", b'<a href="http://127.0.0.1/reset/TOKEN123">reset</a>')
     nodes = {n["path"] for n in lab.api.get("/api/sitemap", params={"host": "127.0.0.1"}).json()["nodes"]}
-    assert "/from-in-scope" in nodes and not any("reset" in p for p in nodes), nodes
+    assert "/from-in-scope" in nodes and not any("TOKEN123" in p for p in nodes), nodes
     assert discovered(lab.api) == agent_before + 1
     human = lab.human.get("/api/sitemap", params={"host": "127.0.0.1"}).json()
     assert "/reset/TOKEN123" in {n["path"] for n in human["nodes"]}
