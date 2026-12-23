@@ -681,7 +681,7 @@ class Gate:
             self._count("failed")
         req.reason = answer.message
         try:
-            if not req.begun:
+            if not req.begun and not self._closed:      # close() cuts the API first, then the client: no answer between
                 self._error(client, req, answer)
                 self._linger(client)
         finally:

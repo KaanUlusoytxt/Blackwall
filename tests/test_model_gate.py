@@ -725,6 +725,35 @@ def test_close_cuts_running_requests_and_frees_the_path(api, gate, how):
     g.close()
 
 
+def test_close_does_not_answer_a_request_it_cuts(api, gate, monkeypatch):
+    """The connection to the API is cut first and the client's a moment later: in between, the request must not be
+    answered with a 502 that asks for a retry."""
+    asked = threading.Event()
+
+    def answer(h, body):
+        asked.set()
+        h.connection.settimeout(5)
+        h.connection.recv(1)
+    api.answer = answer
+    g, kill = gate(), mg._kill
+
+    class ClientLast(set):
+        def __iter__(self):
+            return iter(sorted(super().__iter__(), key=lambda s: s.family == socket.AF_UNIX))
+
+    def slow_for_the_client(sock):
+        if sock.family == socket.AF_UNIX:
+            time.sleep(0.3)
+        kill(sock)
+    with dial(g) as s:
+        s.sendall(GOOD)
+        assert asked.wait(5)
+        g._open = ClientLast(g._open)
+        monkeypatch.setattr(mg, "_kill", slow_for_the_client)
+        g.close()
+        assert s.recv(100) == b""
+
+
 @pytest.mark.filterwarnings("ignore:This process:DeprecationWarning")
 def test_a_forked_child_does_not_keep_the_gate_open(api, gate):
     """The launcher forks while requests run: a child holds copies of every socket until it execs."""
