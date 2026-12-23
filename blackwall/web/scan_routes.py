@@ -141,8 +141,8 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
         if r["source"] in _SCAN_SKIP_SOURCES or db._ext(r["path"]) in db.STATIC_EXT:
             return True
         headers = json.loads(r["req_headers"]) if r["req_headers"] else []
-        b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers],
-                        body=r["req_body"] or b"")
+        headers, sent = db.resend_decoded(r["source"], headers, r["req_body"])
+        b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=sent)
         key = active.request_key(b.method, b.url, b.body, b.ctype)
         if key not in seen:
             seen.add(key)

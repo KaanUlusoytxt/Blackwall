@@ -705,6 +705,49 @@ def get_flow(conn: sqlite3.Connection, flow_id: int) -> Optional[dict]:
     return flow_detail(row)
 
 
+# Flows whose body is stored as it was written, a hand-written chunked one included (a proof replays such a flow).
+AS_WRITTEN_SOURCES = ("repeater", "proof")
+
+
+def resend_headers(source: Optional[str], headers: list) -> list:
+    """The stored request headers that fit the stored body, for whatever sends a flow again. The proxy stores a chunked
+    body decoded, so its Transfer-Encoding is left out: the sender states the length. (``editorHeaders`` in app.js.)"""
+    if source in AS_WRITTEN_SOURCES:
+        return list(headers)
+    return [h for h in headers if str(h[0]).strip().lower() != "transfer-encoding"]
+
+
+_CHUNK_SIZE = re.compile(rb"0*([0-9A-Fa-f]{1,8})[ \t]*(?:;[^\r\n]*)?\r\n")
+
+
+def _unchunk(body: bytes) -> Optional[bytes]:
+    """The data of a well-formed chunked body without trailers that ends where ``body`` ends; None for anything else (a
+    smuggling payload, say)."""
+    out, pos = [], 0
+    while m := _CHUNK_SIZE.match(body, pos):
+        size, pos = int(m[1], 16), m.end()
+        end = pos + size
+        if body[end:end + 2] != b"\r\n":
+            return None
+        if not size:
+            return b"".join(out) if end + 2 == len(body) else None
+        out.append(body[pos:end])
+        pos = end + 2
+    return None
+
+
+def resend_decoded(source: Optional[str], headers: list, body: Optional[bytes]) -> tuple[list, bytes]:
+    """(headers, body) of a stored flow for a sender that frames the body itself (httpx, curl): ``resend_headers``, and a
+    body chunked by hand decoded, or it would be chunked twice. A body that is not well-formed stays as written."""
+    headers, body = resend_headers(source, headers), body or b""
+    te = [str(h[1]).strip().lower() for h in headers if str(h[0]).strip().lower() == "transfer-encoding"]
+    data = _unchunk(body) if te == ["chunked"] else None
+    if data is None:
+        return headers, body
+    return [(h[0], str(len(data))) if str(h[0]).strip().lower() == "content-length" else h for h in headers
+            if str(h[0]).strip().lower() != "transfer-encoding"], data
+
+
 def get_flow_raw(conn: sqlite3.Connection, flow_id: int) -> Optional[sqlite3.Row]:
     return conn.execute("SELECT * FROM flows WHERE id = ?", (flow_id,)).fetchone()
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from blackwall import db
 from blackwall.mcp_tools import engine
 from blackwall.mcp_tools.app import _RefusedValue, mcp
 from blackwall.mcp_tools.render import (
@@ -167,6 +168,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     with U+FFFD for undecodable bytes) and "body_decoding" names the encoding and whether the text is
     lossy; a multipart/form-data body shows part headers and fields, file parts as size + first bytes.
     Real binary content (images, archives) is shown as "[binary N bytes]".
+    A chunked request body the proxy captured is shown decoded, without its Transfer-Encoding header.
 
     Args:
         flow_id: the flow id from get_history.
@@ -209,7 +211,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     f["path"], path_masked = _mask_url_fields(f.get("path"))
     url_masked = sorted(set(url_masked) | set(path_masked))
     # and in the headers whose value is a URL (Referer, Location): the same password as in the URL
-    f["req_headers"], req_hdr_masked = _mask_header_urls(f.get("req_headers"))
+    # the headers that fit the body shown: an agent sends them again as they are
+    f["req_headers"], req_hdr_masked = _mask_header_urls(db.resend_headers(f.get("source"), f.get("req_headers") or []))
     f["resp_headers"], resp_hdr_masked = _mask_header_urls(f.get("resp_headers"))
     # and the cookie values the target set (a refreshed session / token): only in this output
     f["resp_headers"], cookie_masked = _mask_set_cookies(f.get("resp_headers"), reveal_set_cookie)

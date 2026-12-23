@@ -51,7 +51,8 @@ Repeater, Intruder, Raw and Race
 - What arrived before a reset, GOAWAY or protocol error is shown, and a response cut inside its headers is marked as truncated; a bad chunk size no longer hangs the engine; read-idle counts only after the first byte. Raw HTTP/2 follows the line-ending mode, so H2.TE / H2.CL payloads arrive intact.
 - WebSocket Repeater: subprotocols, late rejection bodies, big messages and more than 2000 messages work.
 - A session rule on status, `Location` or 'any' also sees the redirects that were followed.
-- A captured request with a chunked body loads into Repeater, Intruder and Race without its `Transfer-Encoding` header: the stored body is already decoded, and Intruder refused the header.
+- A captured request with a chunked body loads into Repeater, Intruder and Race without its `Transfer-Encoding` header: the stored body is already decoded, and Intruder refused the header. The same goes for a proof (its replay got a 400, so a real finding stayed unproven), the authorization tester, the scanner, Param Miner and macro steps (they stated two lengths, which strict servers refuse), `get_flow` and the reports.
+- A body chunked by hand is no longer chunked a second time by the authorization tester, the scanner, Param Miner, a macro step or the report's curl line, nor by Repeater when it holds binary bytes (a body that is not well-formed, or has trailers, stays as written). A structured request that is sent byte for byte keeps its path as written (`/a/../b`).
 
 Agent browser, UI and start-up
 - `browser_click` works on pages with smooth scrolling and on a tab behind another tab, `browser_key` with punctuation, `browser_screenshot` with another tab in front, and half an emoji breaks nothing. `browser_close` ends a running action, and a click that opens a tab with an `alert()` no longer waits for a timeout. A session hand-over removes older cookies of the same name (`cookies_replaced`).

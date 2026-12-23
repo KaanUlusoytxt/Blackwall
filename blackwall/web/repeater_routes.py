@@ -142,16 +142,16 @@ def _repeater_from_raw(raw: str, target: Optional[str]) -> tuple[str, str, list,
 
 
 def _structured_as_raw(method: str, url: str, headers: list, body: Optional[bytes]) -> Optional[str]:
-    """Editor text for a structured Repeater call (None: not representable, e.g. binary body
-    or an unusable URL), so rawrequest.raw_reasons can judge it like a hand-typed request."""
+    """Editor text for a structured Repeater call (None: an unusable URL), so rawrequest.raw_reasons can judge it like
+    a hand-typed request. Bytes that are not UTF-8 are U+FFFD here: the call's own body bytes are what is sent."""
     try:
         u = httpx.URL(url)
-        text = (body or b"").decode("utf-8")
+        text = (body or b"").decode("utf-8", "replace")
     except Exception:  # noqa: BLE001
         return None
     if u.scheme not in ("http", "https") or not u.host:
         return None
-    target = u.raw_path.decode("ascii") or "/"
+    target = httpsend.raw_target(url).decode("ascii")      # as written, like the httpx path
     lines = [f"{method.upper()} {target} HTTP/1.1"]
     if not any(k.lower() == "host" for k, _ in headers):
         lines.append(f"Host: {u.netloc.decode('ascii')}")

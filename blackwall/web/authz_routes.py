@@ -69,10 +69,10 @@ def _resp_of_row(r) -> Optional[active.Resp]:
 def _same_body(base: active.Base, r, csrf_rx) -> bool:
     """Record ``r`` sent the same body as ``base``, apart from its own CSRF token: on one RPC / GraphQL URL the body
     says which object is asked for."""
-    theirs = r["req_body"] or b""
+    headers, theirs = db.resend_decoded(r["source"], json.loads(r["req_headers"] or "[]"), r["req_body"])   # as ``base``
     if (base.body or b"") == theirs:
         return True
-    fields = authz.body_csrf_fields(theirs, json.loads(r["req_headers"] or "[]"), csrf_rx)
+    fields = authz.body_csrf_fields(theirs, headers, csrf_rx)
     return bool(fields) and authz.swap_body_csrf(base, fields)[0].body == theirs
 
 

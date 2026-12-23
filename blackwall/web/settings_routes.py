@@ -236,8 +236,10 @@ def api_flow_as_step(flow_id: int):
         conn.close()
     if f is None:
         raise HTTPException(404, "Akış bulunamadı")
-    lines = [f"{f['method']} {f['path']} HTTP/1.1"] + [f"{k}: {v}" for k, v in f["req_headers"]]
-    body = (f.get("req_body") or {}).get("text") or ""
+    headers, sent = db.resend_decoded(f["source"], f["req_headers"],
+                                      ((f.get("req_body") or {}).get("text") or "").encode("utf-8", "surrogatepass"))
+    lines = [f"{f['method']} {f['path']} HTTP/1.1"] + [f"{k}: {v}" for k, v in headers]
+    body = sent.decode("utf-8", "surrogatepass")
     return {"scheme": f["scheme"], "host": f["host"], "port": f["port"],
             "request_text": "\r\n".join(lines) + "\r\n\r\n" + body,
             "follow_redirects": False, "extracts": []}

@@ -33,7 +33,8 @@ def _flow_base(conn, flow_id: int) -> tuple[int, "active.Base"]:
     if r is None:
         raise HTTPException(404, "Akış bulunamadı")
     headers = json.loads(r["req_headers"]) if r["req_headers"] else []
-    b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=r["req_body"] or b"")
+    headers, sent = db.resend_decoded(r["source"], headers, r["req_body"])
+    b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=sent)
     _require_scope(httpx.URL(b.url).host)
     return r["id"], b
 

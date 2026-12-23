@@ -1034,7 +1034,7 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
-_REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+\S+[ \t]+HTTP/\d(?:\.\d)?[ \t]*$", re.M)
+_REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+[^ \t\r\n]+[ \t]+HTTP/\d(?:\.\d)?[ \t]*$", re.M)
 _BODY_START = re.compile(r"\r?\n\r?\n")      # the blank line that ends the headers
 
 

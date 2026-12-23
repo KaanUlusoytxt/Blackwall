@@ -224,7 +224,8 @@ def test_structured_and_raw_share_decision():
     from blackwall import rawrequest
     text = webapp._structured_as_raw("GET", "http://h.test/p?q=1", [("Host", "a"), ("Host", "b")], None)
     assert rawrequest.raw_reasons(text) == ["more than one Host header"]
-    assert webapp._structured_as_raw("GET", "http://h.test/", [], b"\xff\xfe") is None
+    # a binary body does not hide the headers: they decide the path, the body goes out as its own bytes
+    assert webapp._structured_as_raw("GET", "http://h.test/", [], b"\xff\xfe").endswith("\n\n\ufffd\ufffd")
 
 
 # -- 6. raw h2: host separate from :authority ------------------------------------------------

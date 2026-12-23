@@ -396,14 +396,16 @@ def _har_row(e: dict) -> dict:
     except (ValueError, OverflowError):
         ts = time.time()
     took = e.get("time")
+    # a HAR body is decoded; Blackwall's own export of a body chunked by hand (Repeater) is not
+    req_headers, req_body = db.resend_decoded("repeater", _har_headers(req), _har_body(req.get("postData") or {}))
     path = sp.path or "/"
     if sp.query:
         path += "?" + sp.query
     return dict(
         source="import", method=str(req.get("method") or "GET"), scheme=sp.scheme or "http", host=sp.hostname,
         port=sp.port or (443 if sp.scheme == "https" else 80), path=path, url=url,
-        http_version=_har_text(req.get("httpVersion")), req_headers=_har_headers(req),
-        req_body=_har_body(req.get("postData") or {}), status_code=_har_status(resp.get("status")),
+        http_version=_har_text(req.get("httpVersion")), req_headers=req_headers,
+        req_body=req_body or None, status_code=_har_status(resp.get("status")),
         reason=_har_text(resp.get("statusText")),
         resp_headers=[h for h in _har_headers(resp) if still_encoded or h[0].lower() != "content-encoding"],
         resp_body=_har_body(content), duration_ms=float(took) if isinstance(took, (int, float)) else None,
@@ -439,7 +441,7 @@ def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str,
     if not f:
         return "", ""
     req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n" + \
-          "\n".join(f"{k}: {v}" for k, v in f["req_headers"]) + "\n\n" + ((f["req_body"] or {}).get("text") or "")
+          "\n".join(f"{k}: {v}" for k, v in db.resend_headers(f["source"], f["req_headers"])) + "\n\n" + ((f["req_body"] or {}).get("text") or "")
     resp = ""
     if f.get("status_code") is not None:
         resp = f"{f.get('http_version') or 'HTTP/1.1'} {f['status_code']} {f.get('reason') or ''}\n" + \

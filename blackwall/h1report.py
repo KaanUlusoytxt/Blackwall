@@ -12,6 +12,7 @@ the program and attaches the proof (screenshots, PoC page) before sending.
 """
 from __future__ import annotations
 
+import base64
 import re
 import shlex
 from typing import Optional
@@ -223,14 +224,17 @@ def curl_command(flow: dict, redact: bool = True) -> str:
     """One curl line that sends the same request (headers as sent, body verbatim)."""
     # the method is quoted too: it is stored as sent, and a page / agent can send any token as a method
     parts = ["curl", "-i", "-s", "-k", "-X", shlex.quote(flow["method"]), shlex.quote(flow["url"])]
-    for k, v in _headers(flow["req_headers"], redact):
+    stored = flow.get("req_body") or {}
+    body = stored.get("text")
+    headers, sent = db.resend_decoded(flow.get("source"), flow["req_headers"], base64.b64decode(stored["base64"])
+                                      if stored.get("base64") else (body or "").encode("utf-8", "surrogatepass"))
+    for k, v in _headers(headers, redact):
         if k.lower() in _SKIP_CURL or k.startswith(":"):
             continue
         parts += ["-H", shlex.quote(f"{k}: {v}")]
-    body = (flow.get("req_body") or {}).get("text")
     if body:
-        parts += ["--data-binary", shlex.quote(body)]
-    elif (flow.get("req_body") or {}).get("base64"):
+        parts += ["--data-binary", shlex.quote(sent.decode("utf-8", "surrogatepass"))]
+    elif stored.get("base64"):         # body.bin: the body without its chunk lines
         parts += ["--data-binary", "@body.bin"]
     return " \\\n  ".join(_group(parts))
 
@@ -248,7 +252,7 @@ def _raw(flow: dict, redact: bool, limit: int) -> tuple[str, str]:
     def cut(s: str) -> str:
         return s if len(s) <= limit else s[:limit] + f"\n… [{len(s) - limit} more characters]"
     req = f"{flow['method']} {flow['path']} {flow.get('http_version') or 'HTTP/1.1'}\n" + \
-        "\n".join(f"{k}: {v}" for k, v in _headers(flow["req_headers"], redact)) + "\n\n" + \
+        "\n".join(f"{k}: {v}" for k, v in _headers(db.resend_headers(flow.get("source"), flow["req_headers"]), redact)) + "\n\n" + \
         ((flow["req_body"] or {}).get("text") or "")
     resp = ""
     if flow.get("status_code") is not None:

@@ -66,10 +66,12 @@ _DERIVED_HEADERS = frozenset({"content-length"})
 
 
 def _headers_of(row) -> list[tuple[str, str]]:
+    """The headers a replay of ``row`` carries (``db.resend_headers``): what is compared is what is sent."""
     try:
-        return [(str(k), str(v)) for k, v in (json.loads(row["req_headers"]) if row["req_headers"] else [])]
+        hs = [(str(k), str(v)) for k, v in (json.loads(row["req_headers"]) if row["req_headers"] else [])]
     except (ValueError, TypeError):
         return []
+    return db.resend_headers(row["source"], hs) if "source" in row.keys() else hs
 
 
 def _json_keys(v: Any, prefix: str = "") -> list[str]:
