@@ -462,8 +462,9 @@ def _import_sdk():
         import claude_agent_sdk as sdk
     except ImportError as exc:
         raise HuntAgentError(
-            "claude-agent-sdk is not installed; install it with: pip install 'blackwall[hunt]' "
-            "(or pip install claude-agent-sdk)") from exc
+            "claude-agent-sdk is not installed; install it with: pipx install --force "
+            "'blackwall[hunt] @ git+https://github.com/KaanUlusoytxt/Blackwall.git' "
+            "(in a checkout: pip install -e '.[hunt]')") from exc
     return sdk
 
 

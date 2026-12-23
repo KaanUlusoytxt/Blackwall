@@ -1,6 +1,6 @@
 """Desktop window (pywebview + Qt). Needs the ``desktop`` extra:
 
-    pipx install 'blackwall[desktop]'     # or: pip install 'blackwall[desktop]'
+    pipx install 'blackwall[desktop] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'
 
 Without it, ``blackwall`` falls back to headless mode and tells you where to open the UI.
 """
@@ -69,7 +69,7 @@ def run(args: argparse.Namespace) -> int:
         import webview  # noqa: F401
     except ImportError:
         print("The desktop window needs the 'desktop' extra (pywebview + Qt), which is not installed.\n"
-              "  Install it:  pipx install 'blackwall[desktop]'   (or: pip install 'blackwall[desktop]')\n"
+              "  Install it:  pipx install --force 'blackwall[desktop] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'\n"
               f"  Or use your browser: starting headless mode; open http://127.0.0.1:{args.web_port}\n",
               file=sys.stderr)
         return cli.run_headless(args)

@@ -1,0 +1,102 @@
+# MCP server: use Blackwall from Claude and other AI agents
+
+Set up an agent, then see what each tool does. What an agent may do is in [Agent safety](agent-safety.md); Claude Desktop, the HTTP transport and troubleshooting are in [MCP_README.md](../MCP_README.md).
+
+## Connect an AI agent (Claude Code)
+
+The MCP server (`blackwall-mcp`, or `mcp_server.py` in a checkout) is a thin client of the **running** engine, so start Blackwall first and define a scope that holds your target. Then register the server with Claude Code, for example in the project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "blackwall": {
+      "command": "blackwall-mcp",
+      "env": { "BLACKWALL_ALLOWED_HOSTS": "@scope" }
+    }
+  }
+}
+```
+
+or with `claude mcp add blackwall --env BLACKWALL_ALLOWED_HOSTS=@scope -- blackwall-mcp`. From a checkout, use the venv's Python and the file instead: `"command": "/ABSOLUTE/PATH/TO/Blackwall/.venv/bin/python", "args": ["/ABSOLUTE/PATH/TO/Blackwall/mcp_server.py"]`.
+
+`BLACKWALL_ALLOWED_HOSTS` is the MCP server's own allow-list: unset or empty, every tool that sends to a target refuses; `@scope` follows the engine's scope at every call; a list such as `"*.web-security-academy.net"` pins it. The engine's strict scope applies on top. The server authenticates with the engine's agent token from the data directory (set the same `BLACKWALL_DB` / `BLACKWALL_HOME` as the engine if you moved it) and sends a run id, so every call goes through the [agent policy](agent-safety.md#agent-policy). Set `BLACKWALL_URL` when the engine's UI is not on `http://127.0.0.1:8000`. Claude Desktop, the HTTP transport and troubleshooting are in **[MCP_README.md](../MCP_README.md)**; to run the agent with no network of its own, see [Agent cage](agent-safety.md#agent-cage).
+
+## Tools
+
+Blackwall is also an [MCP](https://modelcontextprotocol.io/) (Model Context
+Protocol) server (`blackwall-mcp`, or [`mcp_server.py`](../mcp_server.py) from a checkout), so an AI assistant — **Claude
+Code**, **Claude Desktop**, or any MCP client — can drive Blackwall's tools as
+first-class tool calls and help you work a target end to end:
+
+| Tool | What it does |
+|------|--------------|
+| `get_agent_status` | Your run's budget usage, approvals and policy, as enforced by the engine (see [Agent policy](agent-safety.md#agent-policy)). |
+| `get_history` | Compact rows of captured HTTP traffic, newest first, filtered by text, host, method, source, `after_id` or `exclude`. |
+| `get_flow` | The full request and response of one History entry, or only the `parts` you ask for. Set-Cookie values are shown as `«N chars»` unless `reveal_set_cookie=True`. |
+| `get_ws_messages` | Captured WebSocket connections, or the messages of one connection (read-only, no injection). |
+| `get_coverage` | Endpoints seen in History and the kinds of test requests sent to each; it says what was *sent*, not that an endpoint is free of a bug class. |
+| `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
+| `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers; `response_headers` = `"all"` (default) / `"none"` / a list of names (case-insensitive) trims the returned headers and says how many were left out (`headers_omitted`); Set-Cookie values are shown as `«N chars»` unless `reveal_set_cookie=True`. |
+| `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
+| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. A host-wide run (`host` / `path_prefix`, no `flow_ids`) does **not** replay state-changing requests (anything but GET/HEAD/OPTIONS) by default: they are listed as skipped (`summary.skipped_writes`); name them with `flow_ids` or pass `replay_writes=True`. A state-changing replay that gets a non-refusal 2xx as another identity is flagged (`state_changed_as_low`, `summary.low_writes_2xx`, a one-line `warning` on top): it may have changed the target. The UI's Authz screen replays as before and marks such rows with ⚠ and the note. |
+| `get_authz_job` | The current result of a `run_authz` job. |
+| `crawl` | Plain HTTP crawler (no browser): breadth-first over same-host GET links, within limits the engine enforces for agents. |
+| `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
+| `get_target_job` | The current result of a `crawl` / `discover_content` job (sends nothing). |
+| `cancel_target_job` | Stop a running `crawl` / `discover_content` job that your token started. |
+| `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. Only a domain the scope names (a host entry, or the root of a `*.domain` entry). |
+| `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location, through scope, rate limit and History. |
+| `get_probe_job` | The current result of a `probe_hosts` job (sends nothing; use it instead of calling `probe_hosts` again). |
+| `exploit_server` | Drive a PortSwigger-style exploit server: `STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM` or `ACCESS_LOG`. |
+| `decode` | Run text through a multi-layer encode / decode / hash pipeline (Decoder). |
+| `jwt_decode` | Decode a JWT without verifying its signature. |
+| `jwt_sign` | Create a JWT: `alg:none`, HS256 with a secret, or RS256 with an embedded JWK (or your own key and `jku`). |
+| `check_oast` | Status of the running OAST session and the out-of-band interactions it captured (a human starts the session). |
+| `record_finding` | Record a finding with a proof; the engine replays it and marks it `proven` only if the proof holds (see [Proven findings](agent-safety.md#proven-findings)). |
+| `list_findings` | Your findings with their status and proof result. |
+| `verify_finding` | Re-run the stored proof of one of your findings. |
+| `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable`, `fixed` or `inconclusive`, with the reason. |
+| `browser_open` | Open (or reuse) a visible Chromium window on the agent proxy listener; `session_from_flow_id` hands over a History flow's cookies. |
+| `browser_nav` | Navigate the session's current tab to an in-scope URL and wait for the load. |
+| `browser_eval` | Evaluate a JavaScript expression in the page (or in one iframe) and return its JSON value. |
+| `browser_click` | Click with real mouse events, by CSS selector (the first visible, enabled match: hidden / zero-size / disabled matches skipped, `matches` and `match_index` say which; none fits = error), visible text or viewport x,y. |
+| `browser_type` | Type text into the focused element or the first visible, editable match of a selector (hidden / disabled / readonly fields skipped; none fits = error); reads back `value_length` (never the value) and warns when it is off (the user types passwords and codes, not the agent). |
+| `browser_key` | Press one key (Enter, Tab, Escape, arrows, ... or one character). |
+| `browser_screenshot` | A PNG screenshot of the page, optionally of the full page. |
+| `browser_text` | The visible text of the page, a selector or one iframe. |
+| `browser_list` | The open agent browser sessions with their URL and title. |
+| `browser_close` | Close a session's window; its profile and logins are kept. |
+| `browser_forget` | Close a session and delete its persistent profile (logins, cookies, history). |
+
+The MCP server is a thin client over the running Blackwall HTTP API; it runs over
+**stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).
+
+**Security:** the tools that send to a target check its host against the `BLACKWALL_ALLOWED_HOSTS`
+allow-list: `send_request`, `run_intruder`, `run_authz`, `exploit_server`, `probe_hosts`, `crawl`,
+`discover_content`, `record_finding` (its URL), `verify_finding` and `retest_finding` (the finding's host), `browser_open` and `browser_nav`; the other browser tools
+that act on a page refuse while the list is empty. If it is unset or empty, every target is refused — this
+prevents accidentally attacking the wrong host. Read-only and offline tools, and `browser_list` /
+`browser_close` / `browser_forget`, are not gated; the engine's strict scope still applies to everything an
+agent sends. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that value) follows the running engine's scope: at each call the Scope screen is read and a host is allowed only if scope is on, non-empty and the host is in scope (exclusions win); engine unreachable or scope off/empty means refuse. Useful when the MCP server is registered globally and programs differ. Redirects are followed hop by hop and each hop must be in the
+allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
+that response content is untrusted data. The agent sees captured traffic as stored, except that password
+values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
+are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
+match that masked text, not the stored value. The URL rule covers every URL an agent is handed from History or from the
+target: flow URLs, the URL-valued headers `Referer`, `Location`, `Content-Location` and `Refresh`, `send_request`'s
+response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits.
+The cookie VALUES a target sets (`Set-Cookie` / `Set-Cookie2` in `send_request` and `get_flow` output) are shown as
+`«N chars»` (N = the value's length; name and attributes such as `Path`, `Domain`, `Max-Age`, `Expires`, `HttpOnly`,
+`Secure`, `SameSite` kept; an empty value, a cookie being deleted, stays empty) and named `set-cookie:<name>` in
+`masked_fields`; `reveal_set_cookie=True` shows them, for when the value itself is under test (`jwt_decode`, tampering).
+This is done by the MCP server, in its output only: the engine API, the cookie jar, `session_from_flow_id` and
+`low_from_flow_id` use the real values.
+History, Repeater and the UI keep the real value, and response bodies, other headers, the request's own `Cookie` /
+`Authorization` and other tokens are not masked. In HTTP/SSE mode the server refuses foreign
+`Host`/`Origin` headers, refuses to bind a non-loopback address unless
+`BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
+`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly
+authorized to test.**
+
+Claude Code setup is in [Connect an AI agent](#connect-an-ai-agent-claude-code); Claude Desktop, the HTTP
+transport options and troubleshooting are in **[MCP_README.md](../MCP_README.md)**.

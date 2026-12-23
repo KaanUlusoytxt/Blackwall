@@ -1,6 +1,6 @@
 # Plan: `blackwall hunt` (roadmap step 4)
 
-> Historical design document; the README is the reference for current behaviour.
+> Historical design document; [Agent safety](../agent-safety.md#hunt) is the reference for current behaviour.
 
 Goal: an unattended agent mode that tests ONE in-scope web target and writes findings (candidates until the engine proves them, see `proof.md`),
 running entirely inside the controls of step 3 (cage, agent policy, audit). The difference from

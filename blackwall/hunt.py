@@ -156,7 +156,7 @@ def resolve_auth(choice: str, environ: Any = None) -> str:
     have_key = bool(environ.get("ANTHROPIC_API_KEY"))
     dev_sub = environ.get(DEV_SUBSCRIPTION_ENV) == "1"
     need_key = ("an ANTHROPIC_API_KEY is required: hunt runs on your own API key. To use a Claude subscription "
-                "agent instead, see the README: run your own agent in the cage with `blackwall cage -- claude` "
+                "agent instead, see docs/agent-safety.md: run your own agent in the cage with `blackwall cage -- claude` "
                 "and the Blackwall MCP tools.")
     if choice == "subscription" and not dev_sub:
         raise cage.CageError(need_key)

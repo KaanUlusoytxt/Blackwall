@@ -35,7 +35,7 @@ gated by an allow-list, to prevent accidentally attacking the wrong host:
 - Special value **`@scope`** (exactly that, opt-in): follow the *running engine's*
   scope instead of a fixed list — handy when the server is registered globally
   (user level) and every program has a different scope. At each call Blackwall's
-  Scope tab is read (`GET /api/scope`); a host is allowed only if scope is enabled,
+  Scope screen is read (`GET /api/scope`); a host is allowed only if scope is enabled,
   its allow-list is non-empty and the host is in scope by the engine's rules
   (`excluded_hosts` win). Engine unreachable, or scope off/empty: everything is
   refused.
@@ -51,13 +51,13 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 
 ## Tools
 
-The full list (37 tools, one line each) is the MCP table in the [README](README.md#mcp-server-use-blackwall-from-claude--ai-agents);
+The full list (37 tools, one line each) is the table in [docs/mcp.md](docs/mcp.md#tools);
 each tool's description, as the model sees it, is its docstring in `blackwall/mcp_tools/`. The Raw sender and
 Race are not exposed as MCP tools.
 
 ## Connect Claude Code
 
-See [Connect an AI agent (Claude Code)](README.md#connect-an-ai-agent-claude-code) in the README: a `.mcp.json`
+See [Connect an AI agent (Claude Code)](docs/mcp.md#connect-an-ai-agent-claude-code): a `.mcp.json`
 entry (or `claude mcp add`) that runs `blackwall-mcp` with `BLACKWALL_ALLOWED_HOSTS` set.
 
 ## Connect Claude Desktop
@@ -172,7 +172,7 @@ npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 - **"Blackwall is not running"** — start Blackwall first; check `BLACKWALL_URL`.
 - **"No allowed hosts configured"** — set `BLACKWALL_ALLOWED_HOSTS`.
 - **"Host not in the allow-list"** — add the target host to `BLACKWALL_ALLOWED_HOSTS` (or use `@scope` and define the scope in Blackwall).
-- **Captcha / SSO does not load in the agent browser** — add those hosts (e.g. `www.google.com`, `www.gstatic.com`, `www.recaptcha.net`) to Blackwall's Network → TLS pass-through; they are tunnelled untouched for the agent browser too.
+- **Captcha / SSO does not load in the agent browser** — add those hosts (e.g. `www.google.com`, `www.gstatic.com`, `www.recaptcha.net`) to Blackwall's Project → Network → TLS pass-through; they are tunnelled untouched for the agent browser too.
 
 
 ## Agent policy (budget, approvals, audit)
@@ -180,8 +180,8 @@ npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 The MCP server authenticates to the engine with the **agent token** (`blackwall_agent_token`, or
 `BLACKWALL_AGENT_TOKEN`) and a run id (`BLACKWALL_AGENT_RUN`, default random per process). The
 engine then enforces the budget, the approval policy and the audit log for the run; see
-"Agent policy" in the README. `get_agent_status` shows used/limit and approvals. A tool that
-answers "pending approval <id>" sent nothing: ask the user to approve it in Blackwall's Agent tab,
+[Agent policy](docs/agent-safety.md#agent-policy). `get_agent_status` shows used/limit and approvals. A tool that
+answers "pending approval <id>" sent nothing: ask the user to approve it on Blackwall's Agent and approvals screen,
 then repeat the same call. A session rule's login macro that runs for an agent's call or job counts
 every request it sends against the same budget; when the budget is spent the macro step and the
 request behind it are not sent (that request's charge is given back), and the tool reports "Agent budget

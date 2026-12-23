@@ -522,6 +522,6 @@ def test_h2_the_ui_and_readme_say_what_the_limits_cover():
     i18n = (root / "blackwall/web/static/i18n.js").read_text()
     note = i18n.split("\n  en: {", 1)[1].split('"ag.scopeNote": ', 1)[1].split("\n", 1)[0]
     assert "MCP tool calls" in note and "not</b> counted" in note
-    readme = (root / "README.md").read_text()
-    agent = readme.split("### Agent policy", 1)[1].split("### HTTPS capture", 1)[0]
+    readme = (root / "docs/agent-safety.md").read_text()
+    agent = readme.split("\n## Agent policy\n", 1)[1].split("\n## Agent cage\n", 1)[0]
     assert "limits apply to MCP tool calls only" in agent and "unsafe_methods = deny" in agent

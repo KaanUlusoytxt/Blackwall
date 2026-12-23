@@ -1,5 +1,5 @@
 """mitmproxy's CA page (http://mitm.it) is answered inside the proxy by its onboarding addon, which runs
-before Blackwall's; the scope check must not replace that local answer with a 403 (README "First use")."""
+before Blackwall's; the scope check must not replace that local answer with a 403 (docs/install.md)."""
 import asyncio
 
 import pytest

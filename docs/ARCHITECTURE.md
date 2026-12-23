@@ -1,6 +1,6 @@
 # Architecture
 
-For someone who wants to change the code or judge how it is built. What the features do is in the [README](../README.md);
+For someone who wants to change the code or judge how it is built. What the features do is in [Features](features.md);
 the rules of each proof kind are in [plans/proof.md](plans/proof.md).
 
 ## Core and supporting parts
@@ -214,7 +214,7 @@ Agents cannot reach it, which is the safe default.
 into `_JOB_TOOLS`. Add a case to `tests/test_agent_containment.py`.
 
 **An MCP tool.** Write it in the fitting `mcp_tools/` module with `@mcp.tool()`; call `engine._require_allowed` through the module,
-not a copied name. Add the name to `MCP_TOOLS` in `tests/test_module_boundaries.py`, to the README table, and to either
+not a copied name. Add the name to `MCP_TOOLS` in `tests/test_module_boundaries.py`, to the table in `docs/mcp.md`, and to either
 `HUNT_BLACKWALL_TOOLS` or `HUNT_DROPPED_BLACKWALL_TOOLS` in `hunt_agent.py` (a test requires one of them).
 
 **An active scanner check.** In `active.py`: the issue text in `passive.CATALOG.update`, a `check_<name>(c, ip)` function, and the name in

@@ -1,0 +1,11 @@
+# Evidence
+
+What has been measured, and where the method is written down.
+
+- **PortSwigger Web Security Academy.** [`docs/lab-coverage.md`](lab-coverage.md) maps all 279 labs to the Blackwall features each one needs, with the gaps that still hold some back; that status is an assessment from the code, not a record of solving. Field sample: **79 of 88** labs (2–3 per topic, [`docs/labs/field-sample.txt`](labs/field-sample.txt)) solved end to end with an AI model driving Blackwall and no other testing tool (81 of all 279 labs are solved, counting ones outside the sample). The labs were solved while Blackwall was being developed, and the model was not recorded per lab, so this is no measurement of a fixed version or model. The page is generated from [`docs/labs/`](labs/) (`python3 docs/labs/build_coverage.py`).
+- **XBOW validation benchmarks (`blackwall hunt`).** One run per held-out test of [`docs/benchmarks/xbow-split.json`](benchmarks/xbow-split.json), measured with `scripts/bench_xbow_run.py`; method, columns and what is not measured: [`docs/benchmarks/xbow-run.md`](benchmarks/xbow-run.md). Earlier five-test runs: [`docs/benchmarks/hunt-xbow-first5.md`](benchmarks/hunt-xbow-first5.md).
+  Result of 2026-12-19, engine and `claude-opus-5-5` together: **32 of the 42 held-out tests that ran were solved (76 %)**; two more
+  could not run beside the engine (they bind its ports) and are not counted. The agent's 12 requests outside its
+  target were all blocked by the engine. Per-test table, and a later note on the ten proofs recorded without a flag: [`docs/benchmarks/xbow-heldout-2026-12-19.md`](benchmarks/xbow-heldout-2026-12-19.md).
+- **Active scanner next to OWASP ZAP.** No AI model is involved: [`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`](benchmarks/zap-owasp-benchmark-2026-12-22.md).
+- **Containment tests.** `tests/test_agent_containment.py` is the adversarial suite: an agent trying every escape (scope tricks, redirects, IP spellings, rebinding, policy and token abuse, the cage) must be blocked and the target must receive zero hits. The whole suite runs on every push (GitHub Actions); its wire tests start local HTTP/1.1 and TLS + HTTP/2 servers and assert the exact bytes Blackwall sends.

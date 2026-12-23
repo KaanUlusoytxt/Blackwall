@@ -1,0 +1,316 @@
+# Agent safety
+
+What the engine enforces on an AI agent, in full: the policy, the cage, unattended hunts and how a finding becomes proven.
+
+## What the engine enforces
+
+Four checks are code in the engine (the web app), not instructions to a model. The details are in the sections below.
+
+- **Scope.** Your allow-list (hosts, `*.domain` wildcards, IP networks) and the out-of-scope list, which wins over it, are checked, once the scope is on, on every send path (proxy, Repeater, Intruder, Raw, Race, WebSocket injection) and on every redirect hop; blocked requests show as `BLOCKED (out of scope)` in History. The active and DOM scanners do not start without a scope. For an agent the scope is **strict**: scope off or empty means nothing goes out; the address actually dialled is checked at connect time, so loopback, private, link-local and cloud-metadata addresses are refused unless listed explicitly (`blackwall/netguard.py`); and `blackwall cage` takes the network away from a shell agent so the proxy is its only way out.
+- **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the agent browser and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
+- **Approval.** Large jobs, `DELETE` / `PUT` / `PATCH`, race attacks and exploit-server writes are `allow`, `ask` or `deny` per category. With `ask` the engine sends nothing until a human approves the exact call on the Agent and approvals screen; there is no MCP tool to approve, and the agent token cannot change scope, policy or approvals. Every agent action is written to an audit log.
+- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof/`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
+
+## Agent policy
+
+When an AI agent drives Blackwall through MCP, its limits are enforced by the **engine** (the
+web app), not by the MCP process or the model's obedience. The MCP server authenticates with a
+separate per-launch **agent token** (`blackwall_agent_token` next to the DB, mode 0600, or
+`BLACKWALL_AGENT_TOKEN`) and sends a run id (`X-Blackwall-Agent-Run`, random per MCP process,
+override with `BLACKWALL_AGENT_RUN`). Every call made with the agent token (or carrying the run
+header) goes through the policy; the agent token can only reach the endpoints an agent needs and
+can **not** change scope, the policy or approvals. Configure it on the **Agent and approvals** screen
+(config key `agent_policy` in `blackwall_config.json`; the agent can never modify it):
+
+- **Budget per agent token** (`0` = unlimited): the budget and the approvals belong to the *token*, not to the run id: the `X-Blackwall-Agent-Run` header is only a label in the audit log (shown as `main:<id>`, so it can never pass for a minted token's `run-xxxxxxxx`), so rotating it gains nothing. Target requests (default 5000; counts Repeater, every Intruder payload, every Race request and copy, authz replays, probe hosts, exploit-server calls and agent-browser navigations), wall-clock seconds (default 7200) and concurrent jobs (default 4). **The cost is taken from the concrete requests the engine will send**, not re-derived: the policy validates the body with the engine's own request model, then builds the same Intruder case list (payload generation included), the same Race request list and copies, the same Repeater plan, and charges that. Redirects are charged too: with `follow_redirects` a send costs 1 + 5 and the agent's HTTP clients are limited to 5 hops (`netguard.AGENT_MAX_REDIRECTS`); an exploit-server `DELIVER_TO_VICTIM` / `VIEW_EXPLOIT` costs 5. Requests are charged when a call is admitted, as a conservative upper bound (authz: 5 per selected flow, 6 with `replace`; calls rejected before sending are refunded). At most 25 approvals may be pending per token. To give a run its own budget, a human mints an extra token (below). Over the limit the engine answers `429` naming the limit and how to raise it, and records it. A wrong argument type is `400` and an audit row, never a `500`. `get_agent_status` (MCP) shows used/limit.
+- **Approval** per category, `allow` / `ask` / `deny`: large Intruder / probe / authz job above N requests (default `ask`, N = 1000), `DELETE`/`PUT`/`PATCH` (default `allow`, logged), race attacks (default `ask`), exploit-server writes (`STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM`; default `allow`). With `ask` the engine creates a pending approval and sends nothing; the tool answers "pending approval <id>". A human approves or denies on the Agent and approvals screen or via `POST /api/agent/approvals/<id>/approve|deny`; the agent then repeats the same call and it runs once. An approval of `run_authz` lists the state-changing flows it will replay and covers exactly those: one recorded later asks again. An approval covers exactly that call (identified by the validated request, so adding an unknown key or an explicit default changes nothing; a denied call stays denied for that token), only for the categories it was granted for, and **expires after 30 minutes**. The approval text is built from the concrete requests the engine will send: state-changing or non-standard requests **first and never cut** (identical ones folded into `[Nx]`), then the others; each line shows the request line, the real connect target (`resolve_url`, so an absolute-form request line is shown where it really goes), body size and the framing headers; control and bidi characters are removed. For the human only, a pending row of `GET /api/agent/approvals` also carries `request_details`: method, URL, header values and body of up to 20 distinct requests (secrets masked; what is masked or cut is marked), in memory until the decision. The method is read with the same parser the engine sends with (tabs and other whitespace, an Intruder position on the method, every race group, authz replays of recorded `DELETE`/`PUT`/`PATCH` flows). For agent calls any request that goes down Repeater's **verbatim** path (it could carry a second, pipelined request), carries `Transfer-Encoding`, or whose `Content-Length` is left as written counts as state-changing and is marked as such. There is no MCP tool to approve.
+- **Audit log**: every agent action (tool, argument summary without header/cookie/body values and query values, decision `allowed` / `blocked-scope` / `blocked-budget` / `pending` / `denied`, request count, time, run id) goes to the `agent_audit` table. `GET /api/agent/audit` (JSON) or `?format=jsonl` (export), also shown on the Agent and approvals screen. Status polling is not logged unless blocked.
+
+- **Internal-address guard** (`blackwall/netguard.py`): scope is decided by host *name*, so for agent traffic only (agent token / run header through the engine, and the agent proxy listener) the address actually dialled is checked at connect time. Loopback, link-local, private (RFC 1918, ULA, CGNAT), unspecified, multicast, reserved and the cloud metadata addresses are refused, in any spelling (`2130706433`, `0x7f.1`, `0177.0.0.1`, `::ffff:127.0.0.1`, NAT64/6to4 forms), including a scoped name that resolves to one (DNS rebinding). The name is resolved once, checked, and that IP is the one connected to. **Exception:** an IP or network listed explicitly in the scope (`172.17.0.1`, `10.10.0.0/16`) is allowed, so local labs still work; a glob such as `10.*` or `*` is not an explicit entry, and exclusions still win. Covers Repeater, Intruder, authz, probe, Race and raw sockets in the engine, and the listener's resolver. Human UI traffic is unchanged. With an upstream proxy configured, the hop to the proxy is exempt (the proxy resolves the target; only the name is scope-checked). `find_subdomains` / `probe_hosts` with a `domain` need that domain in a defined scope. The agent token gets no UI cookie and `GET /api/scope` hides the upstream proxy credentials.
+
+- **Strict scope for agent calls:** an agent call through the engine needs a *defined* scope that contains the host (scope off or empty means nothing is in scope for an agent; the human UI is unchanged). It is checked on every send path at connect time too, so redirect hops and jobs are covered. Agent calls can never connect to Blackwall itself: the engine's own listen address + port and both proxy listener ports are refused (address *and* port), even with `127.0.0.1` in the scope. An agent cannot keep Intruder traffic out of History (`save_history` is forced on).
+- **Host header, request line, `:authority` and SNI on the agent listener:** the agent proxy listener (agent browser, a caged agent's `HTTP_PROXY`) judges every name a request *addresses*, not only the host it dials: each `Host` header, an absolute-form request line inside a `CONNECT` tunnel (`GET http://other/`), the HTTP/2 `:authority` and the client's TLS SNI must pass the same rules as the dialled host (strict scope, out-of-scope list, loopback / Blackwall's own UI, internal IP literals). Otherwise the answer is `403`, nothing goes upstream and History gets a `blocked` row. Two different in-scope names are allowed (virtual-host testing; History keeps the dialled `host` and the addressed name in `url`); an empty or malformed `Host` is refused. An agent reads a History / WebSocket row only when both its `host` and its URL's host are in its strict scope. The human listener is unchanged.
+- **Host header on the engine's agent send paths:** every request an AGENT makes the engine send (`send_request` / Repeater, structured and verbatim; `run_intruder`, per request, so a payload in the `Host` header is judged each time; race; `run_authz` replays; evidence replays of `record_finding` / `verify_finding` / `retest_finding`; session-rule macros; crawl, content discovery, probe and exploit-server requests) has the names it *addresses* judged, not only the host it dials: each `Host` header, an absolute-form request line (`GET http://other/`) or `CONNECT` target, the HTTP/2 `:authority` and a race's TLS SNI. The check runs right before the bytes go out (in httpcore's connection pool for every httpx client, and on the raw socket paths), so a `Host` added by a global header, a Match & Replace rule or a plugin is judged too; the endpoints check first, so a refusal is a `403` with nothing sent. Every name is judged in its canonical spelling (IDNA / full-width forms, case, trailing dot). **(a)** A name that is excluded (`excluded_hosts`), `localhost` / a loopback address, one of Blackwall's own UI names or listener ports, or an internal IP literal (private, link-local, cloud metadata; unless that IP is listed in the scope, as for the dialled address) is **always refused**: nothing goes upstream and no parameter opens it. **(b)** A name **outside the scope** is refused unless the call passes **`allow_foreign_host=True`** (send_request, run_intruder, race): then the request goes to the in-scope address, the agent audit log gets a `host_header` row (`summary.foreign_host`, `connect`), and the result says `foreign_host` with a `host_note`. Use it to test the target's own handling of `Host` (reflection, password-reset poisoning, routing); on a shared front end (CDN, reverse proxy with virtual hosts) the answer may come from another site. The agent policy has an approval category for it, **`foreign_host`** (default `allow`: the parameter is enough, every use is audited; `ask` makes each call with the parameter wait for a human, `deny` refuses it). **(c)** Another name **in** the scope goes (virtual-host testing); the result names it in `virtual_host`. **(d)** A value is **well-formed** only when it is strictly `host[:port]`: ASCII, `[IPv6]` or a name of dot-separated `[a-z0-9_-]` labels (none empty), then optionally `:` and 1–5 digits. Anything else (`Host: a, b`, `a@b`, `a/b`, `a:1:b`, `a;b`, `%61dmin`, whitespace, a Unicode name, an empty value) is **malformed**. Repeated and malformed values are test techniques (request smuggling, Host header attacks) and are not refused as such, but a front end can read a host out of them in many ways (up to the first or last `:`, the first or last comma piece, after `@`, percent-decoded, NFKC / IDNA-mapped, leading dots dropped, separators deleted …): **every such reading must pass (a)**, and a malformed value counts as outside the scope for (b) (`allow_foreign_host`, audited with the name-like pieces it contains, the agent policy's `foreign_host` applies), since which reading the server routes by is unknown. A digit-only piece of 1–5 digits (not `0`) is a port, not an IP literal (`2130706433`, `127.1`, `0x7f.1` are still IPs). The agent listener refuses a malformed value outright (it has no `allow_foreign_host`). **The whole bytes are judged:** every `Host` line (any case, `\r\n`, `\n` or a lone `\r` line end, folded continuations) and every absolute-form / `CONNECT` request line ANYWHERE in what an agent sends — a pipelined second request after `Content-Length: 0`, a chunked body ending early (TE.CL), an HTTP/2 body (downgrade smuggling), plain body text — is judged as above, as sent and after chunk and gzip / deflate decoding (verbatim Repeater, Raw, race last-byte and single-packet, and the body of every httpx send). Body text that merely looks like a header (`host: other` in a form) therefore needs `allow_foreign_host` when the name is outside the scope; the refusal says why. A foreign value's key (report, audit, replay permission) is the whole value, or a prefix plus a SHA-256 of the whole value for a long one. A third-party lookup the engine itself makes for an agent (`find_subdomains`' crt.sh / HackerTarget) addresses only the host it dials, and only that one name is exempt from (b). Limits: a name only DNS maps to an internal address is judged as a name; other body encodings (brotli, zstd, application-level base64) are searched as sent only, and a decoded body only in its first 8 MiB. A missing `Host` is fine. **Replays of stored flows** (authz, evidence): a recorded `Host` naming a host outside the scope is re-sent only when the same agent sent that flow with `allow_foreign_host` (History keeps that mark) and the policy still says `allow`; a human's flow, another agent's, or one recorded before this rule is refused; (a) names never. The human paths (UI Repeater / Intruder / Raw, the human token) are unchanged.
+- **Agent jobs:** an agent token can cancel only the jobs it started itself; revoking (or the expiry of) a minted token cancels its running jobs.
+- **Per-run agent tokens (human only):** `POST /api/agent/tokens` with the human token and `{"label": "cage-1"}` returns `{"id": "run-ab12cd34", "run_id": "run-ab12cd34", "label": "cage-1", "token": "<secret, shown once>", "created": ...}`. Use the token as `X-Blackwall-Token`; it is an agent token with its own budget and approvals (status: `GET /api/agent/status`, human view `?run=<id>`). `GET /api/agent/tokens` lists them without secrets, `DELETE /api/agent/tokens/<id>` revokes one (and cancels its running jobs); at most 32 live, in memory only. A minted token **expires** after 2 hours without use (every call renews it) and after 24 hours at the latest (`security.MINT_IDLE_TTL` / `MINT_MAX_AGE`); an expired token answers `401` and frees its slot, so a killed launcher cannot leave one behind for long. The agent token itself cannot mint, list or revoke.
+
+**What the policy does not cover (H2) — limits apply to MCP tool calls only:** budget, approvals and the audit log apply to calls to the **engine API** (MCP tools, or `curl` against `/api`). They do **not** apply to the agent browser or to proxy traffic from a caged agent (`HTTP_PROXY`, or `browser_eval` running `fetch()` in a loop): that traffic is held to the **scope** by the addon and is recorded in History, but it is not counted against the budget, never asks for approval and writes no audit row. **One rule is enforced there too:** with `unsafe_methods = deny` **or `ask`**, a `DELETE` / `PUT` / `PATCH` (or a method-override header asking for one; every value of the header is checked, form-field overrides such as `_method=DELETE` are **not** covered) on the agent proxy listener is refused by the addon. The listener cannot hold a request for a human's decision, so `ask` is enforced there as a refusal; the refusal tells the agent to send the request with the `send_request` tool, where the approval is asked. The request budget needs engine state and is *not* enforced on that path. Do not describe the budget or the method rules as a hard limit on what an agent can send; the scope, the cage and the internal-address guard are the hard boundaries. With a wildcard listen address (`0.0.0.0`) every address of the machine reaches Blackwall, so for agents "Blackwall itself" means any address the machine can bind, on the engine and proxy ports.
+
+**Limitation:** the policy binds whoever uses the agent token or sends the run header. A local client that holds the human token (`blackwall_token`) and omits the header is a human UI call and is not limited. Keeping the agent away from that token and from the engine except through the restricted path is the job of the sandbox around the agent; `agentpolicy.classify()` is the single place deciding agent vs human. Budgets and approvals live in memory and reset when the engine restarts; agent-browser sub-resource traffic is not counted (only navigations).
+
+## Agent cage
+
+An AI agent with a shell can ignore any proxy setting (`curl --noproxy '*'`, a raw socket).
+`blackwall cage` takes the network away instead (Linux, no root):
+
+```bash
+blackwall --headless &                       # engine + strict scope defined
+blackwall cage -- claude                     # or any command; exit code = the command's
+# options: --engine URL  --proxy-port N  --agent-proxy-port N  --db PATH
+#          --workdir DIR  --home-from DIR  --ro PATH  --env-keep NAME  --clean-env  --tty
+```
+
+The command runs in new user + network + mount + pid + IPC + UTS + cgroup namespaces: only loopback exists, no
+route, no DNS. Two endpoints (three with the model gate) are relayed in over UNIX sockets: Blackwall's **agent proxy
+listener** (strict scope, loopback and the UI always refused; `HTTP(S)_PROXY`, `ALL_PROXY` and
+the CA variables point at it) and the **engine API** (so the MCP server works). Out-of-scope
+requests get Blackwall's blocked response and show as BLOCKED in History.
+
+**The model gate.** The Anthropic API is reached through a small gate that runs **outside** the cage, in the launcher
+(`blackwall/model_gate.py`), not through a tunnel. When the command is given an Anthropic API key or Claude login (your
+environment, `--env-keep`, or the files of `--home-from`), it gets a random placeholder instead and `ANTHROPIC_BASE_URL`
+points at the gate, which puts the real credential on the requests it lets through:
+
+- Only `POST /v1/messages` and `/v1/messages/count_tokens`, only with this cage's placeholder, and only request fields,
+  content blocks and beta values on an **allow-list**. Provider-run tools (web search, web fetch, code execution), remote MCP
+  servers, image or document URLs, the Files and Batches APIs and anybody else's API key are refused.
+- The agent listener opens **no tunnel** to the Anthropic API (`anthropic.com`, `claude.com`, `claude.ai` and Anthropic's published
+  addresses, in any spelling), also when `cage_allow_hosts` or TLS pass-through lists it or an older version saved it there.
+  The proxy for your own browser is unchanged.
+- A Claude login keeps working: `blackwall cage --home-from ~ -- claude`. The access token is read from your login file for
+  each request, so a login that Claude Code renews *outside* the cage is picked up; the gate itself never renews it. If the
+  token runs out (`401`), run `claude` once outside.
+- At start the cage says in one line whether the gate is **on or off**. It is off when the command has no Anthropic
+  credential (`cage -- bash`, Bedrock, Vertex), and when `ANTHROPIC_BASE_URL` names another service. Then that service's
+  credentials are passed as they are, and its host has to be in the scope or in `cage_allow_hosts`.
+- Each request that is sent is one line in `model-gate.log` in Blackwall's data directory (time, model, status, sizes; no
+  content). So is each refusal, with its reason; after 200 that were not sent, only every 100th of those is logged.
+- The real files are hidden in the cage wherever they lie: your home directory (without a usable `$HOME`, the one of your
+  account), `CLAUDE_CONFIG_DIR`, the `--home-from` directory and the targets of links. If `$HOME` names another directory, the
+  `.claude` of your account's own home is hidden, and all of that home when a key lies in its `.claude.json`. Under `--ro`,
+  Claude's own directory (`~/.claude`, `CLAUDE_CONFIG_DIR`) is searched: files with a credential are masked (empty, not
+  writable, named at start), its `backups/` (copies of `.claude.json`) is empty. Links in that directory are followed the same
+  way. Behind such a link (a skill in a repo of its own) only a credential the cage was given or one that can be a real key
+  counts, not `sk-ant-api03-your-key-here` in a README; if that repo is the work dir and holds a real one, or a file or
+  directory of yours that cannot be read, the cage does not start. (A command that is given nothing of Claude's, no key,
+  `CLAUDE_CONFIG_DIR` or `--home-from`, runs there as in any other project, and can read what that repo holds.)
+- See also "What an earlier cage left" below: Claude's directory may not lie in a work dir.
+- A `CLAUDE_CONFIG_DIR` outside `$HOME` or under `--ro` is replaced by a cleaned
+  copy in the private home, `~/.claude-config-dir`, and the variable points there: settings and a login in it work without
+  `--home-from`, what is written there is lost at exit, and a setting that names a script by its full path in the old place
+  does not find it. Over 100 MB only the settings and the login are copied.
+- Claude Code's first-run screens look for hosts the cage does not reach and would end the session, so they are marked as done in
+  the private home. Without `--home-from` it still asks whether to use the API key it found (the placeholder): answer yes.
+
+What to expect: Claude Code's WebSearch does not work in the cage. Its WebFetch asks Anthropic about each host first, on an
+address the gate does not serve, and then says "Unable to verify if domain ... is safe to fetch", also for a host in the scope.
+To use it, turn that check off for the cage: `claude --settings '{"skipWebFetchPreflight": true}'` (or in the `settings.json`
+that `--home-from` copies); the scope still decides which hosts it reaches. New request fields of a later Claude Code version are
+refused until the gate knows them, and a tool that ignores `ANTHROPIC_BASE_URL` cannot reach the API. `apiKeyHelper` is not
+run for the cage (export `ANTHROPIC_API_KEY`). With both `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` set, Claude Code sends
+both and the gate answers `401`: unset one.
+
+What stays open: what the agent sends to the model reaches Anthropic and is kept under *your* account's terms; code in the
+cage can use the gate, and so spend on your account (`blackwall cage` sets no limit on requests or input size, `hunt` does;
+set a spend limit in the Console); the gate judges the request's form,
+not its text. **If the Anthropic API itself is in your scope**, it is a target like any other: the command can reach it through
+the proxy, recorded in History, past the gate; the cage warns about it.
+
+**What an earlier cage left.** A command can leave files, links and permissions in its work dir that are meant for the next
+cage, or for you. Blackwall therefore keeps a list of the work dirs that cages had (`cage-workdirs.jsonl` in its data
+directory, at most 1000, not visible in the cage), and nothing from the current one or those decides what the next cage gets. When in doubt the cage does not start and says which path is meant and what to do:
+
+- With a key or login, or with `CLAUDE_CONFIG_DIR` set: Claude's directory, or a settings or login file it links to, may not lie
+  in such a directory, nor the work dir in Claude's directory. (A repo that a skill in `~/.claude` links to is fine as a work dir.)
+- `--home-from` may not lie there. A link there that leads out of it is not followed for `--ro`, `--workdir` (or the current
+  directory, if you changed to it through such a link), `--home-from` entries, the command or `hunt --out` (which may not lie there at all). Links to what the cage shows anyway are fine (`node_modules/.bin`, a venv on `/usr/bin/python3`);
+  for a venv on an interpreter in your home, name the directory of all its versions: `--ro ~/.local/share/uv/python` (uv links
+  one version to another there), `--ro ~/.pyenv/versions`.
+- The launcher takes `unshare` and `git` from the system's directories, not from your `PATH` (an activated venv is first in it).
+- `SSL_CERT_FILE`: only the certificates in that file reach the cage. With the model gate on, `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+  `NODE_EXTRA_CA_CERTS` may not lie in such a directory: the gate would trust them with your real key.
+- Once you have checked an old work dir you can take its line out of the list (one directory a line). A damaged list is a refusal: repair or delete it.
+
+Limits: work dirs of cages before this version, of an instance with another data directory, and directories that were moved since are not known.
+That you came to the current directory through a link is known from `$PWD` only, which your shell sets: if a program started the cage
+without it or in another directory, or the link was changed after your `cd`, the directory you are really in is used. Name it with `--workdir` there.
+A file you redirect to or from the command (`< prompt.txt`, `>> notes.log`) can be read and rewritten by it as a whole; to
+prevent that put a pipe between: `cat prompt.txt | blackwall cage ...`, `... | tee -a notes.log`.
+The cage does not search your project's own files: a key in the work dir's `.env` is what you give the command. What you run
+yourself in a work dir afterwards (`make`, a git hook, `python -m ...`, which loads modules from the current directory) is not in a cage: start
+the cage there with `blackwall cage`, not `python -m blackwall cage`, and with no `PYTHONPATH`, `LD_LIBRARY_PATH`, `LD_PRELOAD` or `OPENSSL_CONF`
+that leads into a work dir: Python loads code from there before Blackwall can look. While another cage still runs in a directory *inside*
+`~/.claude`, do not start one with `--home-from ~`.
+
+`cage_allow_hosts` (config, default empty; `host`, `host:port` or `*.domain`, port 443 unless given) opens a plain CONNECT
+tunnel for other hosts, for example another model provider: not intercepted, not in History, and **not** added to the scope
+(MCP tools, Repeater and the scanner still refuse it). Whatever such a host can do with data is then open to the cage, which
+warns about it at start. Everything else on that listener stays strict-scope.
+
+The same tunnel exists for Project → Network → TLS pass-through hosts (captcha / SSO / CDN; named hosts only, TLS with a matching SNI): the caged agent (`blackwall cage`, `hunt`) can reach them too, uninspected and not in History, so they are a data channel out of the cage. List only hosts you consent to.
+
+A cage's MCP token is minted per cage and ends after 24 hours at the latest (`MINT_MAX_AGE`), heartbeat or not: a
+cage that runs longer loses its MCP token (calls answer `401`) and has to be restarted. `SIGTERM` / `SIGINT` sent
+to the launcher alone are forwarded and, after a few seconds, the cage is killed.
+
+Hardening inside:
+
+- **Filesystem, inverted** (the bubblewrap model, built from `unshare` + mounts; `bwrap` is not needed):
+  the whole tree is read-only with exactly **one writable directory**, `--workdir` (default: the
+  current directory), plus private tmpfs mounts on `/tmp`, `/var/tmp`, `/run`, `/dev/shm` and `$HOME`
+  that vanish at exit. Nothing outside the work dir persists, and no parent of Blackwall's
+  data/config/plugin/CA/DB dirs can be renamed or replaced. The cage **refuses to start** when the
+  work dir is, **contains or is inside** one of those dirs, the Blackwall code or the Python install
+  (venv), or is `/` or `$HOME` or a parent of it; inside a dot-directory of `$HOME` (`~/.ssh`...) it warns. Host `/tmp`, `/run` and `$HOME` are not visible at all: X11, tmux, ssh-agent, dbus and
+  docker sockets simply do not exist inside (abstract sockets die with the network namespace).
+- **Tools under `$HOME`**: the Blackwall package and its venv, the directory of the command you run
+  (and its symlink target) are bound read-only at their real paths; add more with `--ro PATH`. A command that
+  lives directly in `/tmp` (or `/var/tmp`, `/dev/shm`, `/run`) is bound as that one file: files next to it are not
+  visible, pass a subdirectory with `--ro` for them. Those directories themselves are refused as `--ro` and `--workdir`.
+- **Agent CLI config**: `--home-from ~` copies `.claude`, `.claude.json`, `.gitconfig` (override
+  with `--home-keep NAME`; caches, transcripts and history are skipped, 200 MB cap; linked entries are followed) into the private
+  home. It is a *copy*: anything the CLI writes there (settings, hooks, MCP config) is lost at exit, so nothing planted
+  runs outside later. The Claude login and Anthropic keys in these files are **replaced by placeholders** before they enter
+  the cage (no refresh token, no logins of remote MCP servers). Other secrets in them, for example a token in an MCP
+  server's settings, are copied as they are. A file or directory that cannot be read is left out, with a warning. A real login file under a `--ro` path is refused.
+- **Private `/dev`**: a tmpfs with only `null`, `zero`, `full`, `random`, `urandom`, `tty`, a **new**
+  devpts instance (`/dev/ptmx` -> `pts/ptmx`), a private `/dev/shm` and the `fd`/`stdin`/`stdout`/`stderr`
+  links. The host's `uinput`, sound, `kvm`, `dri`, `fuse` and input nodes and your other terminals' ptys are
+  not there. Stdio you pass in keeps working; `ttyname()` on it fails, as the pty is not in the cage's devpts.
+  **IPC, UTS and cgroup namespaces** are fresh (no host SysV shared memory) and the command gets a new,
+  empty **session keyring** (the host's keyring secrets are not linked in).
+- The human API token file, the launch's `blackwall_agent_token`, the config file and the SQLite DB are
+  masked (`/dev/null`); `BLACKWALL_API_TOKEN` and `BLACKWALL_AGENT_TOKEN` are scrubbed. The cage's token is
+  **minted per cage** through `POST /api/agent/tokens` (label `cage-<pid>`) with its own budget and
+  approvals, written to the cage's private socket dir and **revoked when the cage exits**. The tokens are
+  in memory in the engine (at most 32 live; they also have a lifetime there). `--share-token` leaves the
+  human token readable, which lets the agent rewrite its own scope: unsafe.
+- **Environment**: by default the command inherits **your whole environment** (minus the Blackwall tokens,
+  `SSH_AUTH_SOCK`, `DBUS_*`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `TMUX*`, GPG variables),
+  with placeholders for Anthropic credentials (a variable that holds a copy of one is dropped, and named). That still
+  hands it any `GH_TOKEN`, cloud key or similar in your shell, which it can put into its requests. To pass only what it
+  needs, use an allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
+  `PATH`, `HOME`, `LANG`/`LC_*`, `TERM`, `TZ`, `USER`, the proxy/CA/token variables it sets itself, and
+  the names given.
+- **Budget and approvals cover MCP/engine tool calls only (H2)**: they do not apply to the agent's browser
+  or to proxy traffic from the cage. That traffic is held to the strict **scope**, is recorded in History,
+  and `unsafe_methods: deny` / `ask` is enforced on the agent listener by the addon as a refusal of
+  `DELETE` / `PUT` / `PATCH` (the agent uses `send_request` to get an approval), but it is not counted
+  against the budget and never asks for approval itself. See [Agent policy](#agent-policy).
+- **Dies with the launcher**: the cage is killed if `blackwall cage` is (even by SIGKILL; PR_SET_PDEATHSIG).
+  Socket dirs left by a hard-killed launcher (`/tmp/bw-cage-<pid>-*`) are removed at the next start.
+- **Command in `$HOME`**: when the command's own directory is `$HOME` or a parent of it, only the
+  executable file (and its resolved target) is bound, not the directory; the real home stays hidden. Add
+  what else it needs with `--ro PATH`.
+- The command runs in its **own session** (no controlling terminal), so a caged process cannot
+  inject keystrokes (TIOCSTI) into your shell; `--tty` keeps the terminal (needed for some raw-mode
+  TUIs; weaker). A fresh `/proc`; your uid, no capabilities, `no_new_privs`.
+- **Remote engine**: `--engine` must be a loopback URL. A remote engine cannot see the cage's
+  `127.0.0.2` source address, so a leaked human token would work from inside; `--unsafe-remote-engine`
+  overrides that.
+- Defence in depth: the engine and the proxy pin the identity (device + inode) of their config and
+  plugin directories when they start; a read or write that finds a different directory is refused
+  (logged once) and the last good config / loaded plugins stay.
+
+It refuses to start (exit 125, nothing runs) when user namespaces are unavailable, the engine or
+agent listener is down, or no strict scope is defined.
+
+The engine relays the cage's connections from the source address `127.0.0.2` (`security.CAGE_SOURCE_IP`)
+and treats such a peer as caged: only the agent token works (the human token and the UI cookie are
+refused), even if the human token leaked into the cage. The agent listener refuses connections to
+internal addresses (see [Agent policy](#agent-policy), internal-address guard) at the resolver, so a
+scoped name that resolves to a private / link-local / metadata address is refused unless that IP is
+listed in the scope.
+
+Blackwall's own data, config, plugin, CA and DB directories (and a checkout holding them) are hidden by an empty tmpfs when
+they lie outside `$HOME` and `/tmp`; only the code, the venv and the MCP shim come back, read-only.
+Known limits: other files readable by your uid outside `$HOME` (the rest of the read-only tree) can be read, and
+UNIX sockets on disk outside `/tmp`, `/var/tmp`, `/run`, `$HOME` and the work dir stay reachable
+(connecting needs no write access); what the command writes in the work dir persists (that is its job:
+review it before running it yourself); the `cage_allow_hosts` hosts are a data channel to those hosts by nature (an IP literal listed there is
+trusted as written; names there still go through the internal-address guard).
+
+## Hunt
+
+`blackwall hunt URL` lets a model agent test **one** in-scope target unattended, inside the cage:
+
+```bash
+export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
+blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
+              [--max-minutes 60] [--max-usd 5] [--out DIR] [--engine URL]
+              [--proxy-port N] [--db PATH]
+```
+
+- It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
+  engine's strict scope. Hunt never widens scope.
+- **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
+  `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
+  `run_intruder`, `run_authz`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
+  host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
+  strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
+  `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
+  links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
+  The discovery and coverage tools (`get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
+  `get_coverage`) and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
+  and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
+  `get_history` / `get_flow` can still show the model captured flows of other hosts.
+- Run directory (default `~/blackwall-hunts/<time>-<host>-<id>/`, fresh each time; `--out` must not exist or be
+  empty): `run.json` lives in the directory itself (mode 0700, never visible read-write to the agent); the agent
+  works in `work/` below it, the cage's only writable place. Its only network is the agent proxy plus the
+  [model gate](#agent-cage), which holds your API key and takes only the run's model (when `--model` is a full name), the one Claude Code goes on with when the API declines a
+  request for safety reasons (then `run.json` has `fallback_requests` and the run says so), and at
+  most 4 model requests per turn plus 100, 4 GiB of input in all; `model-gate.log` in the run directory lists them. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
+- The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
+  `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
+  unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",
+  "max_concurrent_jobs"}}` (human only; `blackwall cage` takes `--max-requests`, `--max-minutes`, `--max-jobs`, `--label`).
+  The token is revoked at exit, also on Ctrl+C.
+- Output: `run.json` (target, model, limits, versions, stop reason, engine request count, usage, cost, duration) in the
+  run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. `findings.json` and `report.md` list **proven** findings first and mark the
+  rest as unverified candidates; see [Proven findings](#proven-findings). A proven finding shows what the engine reproduced, not
+  that the bug is real or reportable: read its evidence and flow ids before you report it.
+- Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
+
+## Proven findings
+
+An agent (a hunt, or Claude Code through the MCP server) records a finding with `record_finding`. The finding starts as a **candidate**; it becomes
+**proven** only when the engine itself, not the model, replays the stored requests and the proof holds. Stored statuses: `proven`,
+`candidate` (with `proof_result.reason` saying why) and `false_positive` (set by a human). A slow proof that is still running is stored as a
+`candidate` with `proof_result.state: "verifying"`; `status: "verifying"` is only what `record_finding`/`verify_finding` return meanwhile.
+A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
+
+**Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button on the Agent and approvals screen) replays the same proof
+and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
+(same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
+exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
+differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
+control, or for `state_change` the control action and the first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
+expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
+`fixed` needs `session_from_flow_id` (on the Agent and approvals screen: the number of a History flow in the retest's *flow #* box), a fresh GET of a page only a logged-in user sees, by the same user on the same origin, whose Cookie / Authorization / CSRF headers
+replace the finding's session and which is replayed as the witness, with and without its session: the two answers must differ (names are returned, never values; the session of the control
+or of the data owner is refused). An access proof whose exploit carries no session uses its control, or without one the owner's own
+view, as the witness. A request that still carries a CSRF / session token of the old session is `inconclusive` too: the target may have refused it for that token. Anything else is `inconclusive` with the reason; a real fix that answers 403 / 404 / 400 lands there too. The finding stays
+proven; retests that sent requests are appended to its history (`list_findings` shows the newest as `last_retest`). `fixed` means only
+that this proof no longer passes, not that the vulnerability class is closed.
+
+Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](plans/proof.md)):
+
+| Kind | Proves |
+|---|---|
+| `replay_marker` | Access control / IDOR: identity A sees identity B's data. The marker is in the response of A's exploit request, not in a control request that differs only in identity, and in B's own view of its data (`owner_flow_id`, B's session) but not in that same view asked with A's session (there A sees its own data). A page that shows every caller their own data is therefore refused. The control is a third logged-in account, and the engine checks both sessions are real (the owner's view sent with the control's and with A's session must differ from it sent with no session: a junk cookie is no account); the owner's view is a plain GET; the marker was never sent to the host by the agent (nor through the agent's browser / proxy listener) and contains no value it sent there (4+ characters anywhere, a shorter written value or a word of a value as a whole word: a padded echo of text the tester wrote is no owner data). Access without a session is replayed but stays a candidate (a human confirms it: the engine cannot tell private data from a public page). With `reflection`, an XSS payload comes back unencoded in an HTML response, not in the control, and breaks out of the context it lands in (a quote counts only inside a value or JS string opened with the same quote, `<` only where a tag can start: a lone `'` in a text node or `<b>` inside `<textarea>` stays a candidate). |
+| `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
+| `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them, the second by at least *d*/2 more than the first (a fixed delay for any odd value is not proof); the same status throughout. One query / body parameter or one cookie's value changes. |
+| `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter (query, body or one cookie's value; `timing` too) give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders), three rounds with fresh literals each: the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
+| `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action. |
+
+No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
+
+Limits:
+
+- Every proof flow must be one the agent's own token sent in this run; the flows of a proof must be the same request apart from what the kind allows.
+- An agent gets at most 3 replaying verifications per finding, one at a time per token, and at most 100 findings per token. Replays are charged to
+  the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
+- A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
+  candidate with `proof_result.state: "verifying"` until it finishes.
+- A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
+  data is shown to another identity as its own and not to the exploit identity on its own view; it still cannot tell users apart (two accounts
+  of one person look like two identities) or tell whether the data is private, and whether the behaviour is a vulnerability is for a human to
+  judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
+
+## What it does not do
+
+- **It does not get past bot checks covertly.** Bot-check cookies (`cf_clearance`, `__cf_bm`, `datadome`, `_px*`, `_abck`, ...) are never handed to the agent browser or to `send_request`, and nothing hides the agent window's automation. If a site challenges the agent, the agent stops there; a human logs in in the normal browser window and the agent continues from that session.
+- **It does not solve captchas.** Passwords, captchas and mail codes are typed by the user in the visible agent window. Out-of-scope captcha and SSO hosts are blocked for the agent unless you add them to Project → Network → TLS pass-through.
+- **It is not a load or denial-of-service tester.** Automated tools (Intruder, scanners, crawler, content discovery, Param Miner, the authorization tester) share a per-host rate limit (default 10 requests/s), and an agent's engine calls are charged to its request budget. Repeater, Race and your own browsing are not rate-limited: they send exactly what you ask for.
+- **It does not leave the scope for an agent.** An agent without a defined scope sends nothing; out-of-scope hosts, Blackwall itself and internal addresses are refused, and `blackwall hunt` never widens the scope. For your own traffic in the UI the scope applies once you turn it on (with scope off, the proxy and the manual tools send where you point them; the scanners need a scope).
+- **It does not decide that a finding is real.** `proven` means the engine reproduced the proof; `fixed` after a retest means only that this proof no longer passes. Impact, ownership of the data and whether to report are for a human.

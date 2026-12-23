@@ -232,7 +232,8 @@ def test_hunt_subscription_is_not_in_the_public_surface(capsys):
         hunt.build_parser().parse_args(["--help"])
     out = capsys.readouterr().out
     assert "subscription" not in out.lower() and "{auto,api-key}" in out
-    readme = (__import__("blackwall").paths.SOURCE_ROOT / "README.md").read_text()
+    root = __import__("blackwall").paths.SOURCE_ROOT
+    readme = "".join(p.read_text() for p in [root / "README.md", root / "MCP_README.md", *root.glob("docs/*.md")])
     assert "BLACKWALL_HUNT_DEV_SUBSCRIPTION" not in readme and "--auth subscription" not in readme
 
 
@@ -693,9 +694,9 @@ def test_L6_refuse_protected_path_also_checks_the_ca_dir(tmp_path, monkeypatch):
 
 
 def test_L6_readme_sentence_is_fixed():
-    readme = (__import__("blackwall").paths.SOURCE_ROOT / "README.md").read_text()
+    readme = (__import__("blackwall").paths.SOURCE_ROOT / "docs/agent-safety.md").read_text()
     assert "there are no `ANTHROPIC_API_KEY` is set" not in readme
-    assert "browser" in readme.lower().split("### hunt", 1)[1].split("###", 1)[0]
+    assert "browser" in readme.lower().split("\n## hunt\n", 1)[1].split("\n## ", 1)[0]
 
 
 

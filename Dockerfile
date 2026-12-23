@@ -23,7 +23,7 @@ RUN useradd --uid 1000 --create-home --home-dir /data blackwall \
     && chown blackwall /data
 USER blackwall
 # BLACKWALL_CHROME_NO_SANDBOX=1: Docker's default seccomp profile refuses the user namespaces Chromium's sandbox
-# needs. See README ("Docker"): a seccomp profile that allows them plus -e BLACKWALL_CHROME_NO_SANDBOX=0 keeps it.
+# needs. See docs/install.md: a seccomp profile that allows them plus -e BLACKWALL_CHROME_NO_SANDBOX=0 keeps it.
 ENV HOME=/data \
     BLACKWALL_HOME=/data \
     BLACKWALL_LISTEN_HOST=0.0.0.0 \

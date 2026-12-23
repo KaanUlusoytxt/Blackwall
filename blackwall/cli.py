@@ -152,7 +152,7 @@ def _serve(args: argparse.Namespace, proxy, done: threading.Event) -> int:
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
     if host not in ("127.0.0.1", "localhost"):
         print(f"Warning: listening on {host} — anyone who can reach these ports can use the "
-              "proxy; publish them on 127.0.0.1 only (see README).", file=sys.stderr)
+              "proxy; publish them on 127.0.0.1 only (see docs/install.md).", file=sys.stderr)
     sys.stdout.flush()
     # Wake up regularly: also notice a proxy that died on its own.
     while not done.wait(1.0):
