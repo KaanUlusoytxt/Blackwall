@@ -383,8 +383,8 @@ def test_20000_flows_fast():
         db.insert_flows(conn, rows)
     finally:
         conn.close()
-    t0 = time.perf_counter()
+    t0 = time.process_time()                    # not the clock: a busy CI machine is not a slow coverage
     out = _cov()
-    took = time.perf_counter() - t0
+    took = time.process_time() - t0
     assert took < 3.0, took
     assert out["summary"]["endpoints"] >= 997

@@ -23,9 +23,9 @@ EVIL_TEXT = "a" * 40 + "!"
 
 
 def _timed(fn, *a):
-    t = time.perf_counter()
+    t = time.process_time()
     out = fn(*a)
-    return out, time.perf_counter() - t
+    return out, time.process_time() - t
 
 
 def _flow(body: str, scheme: str = "http", url: str = "http://t.example/x", status: int = 200) -> dict:

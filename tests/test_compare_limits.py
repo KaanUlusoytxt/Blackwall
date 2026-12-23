@@ -16,9 +16,9 @@ def _pair(n_words: int) -> tuple[str, str]:
 def test_large_words_compare_falls_back_to_lines_quickly():
     a, b = _pair(40_000)                        # ~120 KB: words mode took over a minute before
     assert len(a) > compare.LIMITS["words"]
-    t0 = time.monotonic()
+    t0 = time.process_time()
     r = compare.diff(a, b, "words")
-    assert time.monotonic() - t0 < 5
+    assert time.process_time() - t0 < 5
     assert r["mode"] == "lines" and r["fallback_from"] == "words" and r["fallback_limit"] == compare.LIMITS["words"]
     assert not r["identical"] and r["changes"] >= 1
 

@@ -143,9 +143,9 @@ def test_an_odd_charset_does_not_end_the_crawl(api, serve, charset):
 
 def test_parse_robots_is_linear_and_bounded():
     lines = "\n".join(f"Allow: /p{i}" for i in range(200_000))
-    t = time.monotonic()
+    t = time.process_time()
     got = target.parse_robots("Disallow: /b\nAllow: /a\nDisallow: /b\n" + lines)
-    assert time.monotonic() - t < 1
+    assert time.process_time() - t < 1
     assert got[:3] == ["/b", "/a", "/p0"] and len(got) == target.MAX_ROBOTS_PATHS
     # cut inside a line: that path is dropped, not shortened
     pad = "#" * (target.MAX_ROBOTS_CHARS - 20)

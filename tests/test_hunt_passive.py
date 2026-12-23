@@ -28,12 +28,12 @@ def _found(f, *types):
 
 
 def test_stack_trace_pattern_is_linear():
-    t = time.perf_counter()
+    t = time.process_time()
     assert not passive.STACK.search("System." * 71_000)
     assert not passive.STACK.search("System.A " * 55_000)
     assert not passive.STACK.search("\\nSystem." * 55_000)
     assert not passive.STACK.search("\\tSystem.a" * 55_000)
-    assert time.perf_counter() - t < 1.0
+    assert time.process_time() - t < 1.0
     for text in ("System.NullReferenceException: x", "[System.Data.SqlClient.SqlException]", "x: System.IO.IOException"):
         assert passive.STACK.search(text), text
     for br in ("\n", "\r\n", "\t"):                   # an escaped line break of a JSON string
@@ -324,10 +324,10 @@ def test_monitor_goes_after_the_doctype(start):
 
 
 def test_doctype_search_is_linear():
-    t = time.perf_counter()
+    t = time.process_time()
     for text in (" " * 5000, "<!---->" * 700, "<!--" * 1200, "<!-- " + "--" * 2400):
         assert not dommon._DOCTYPE.match(text)
-    assert time.perf_counter() - t < 0.5
+    assert time.process_time() - t < 0.5
 
 
 # -- DOM scan ----------------------------------------------------------------------------

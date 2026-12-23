@@ -530,9 +530,9 @@ def test_a_host_with_half_a_character_is_a_plain_refusal(api, scope):
                          ids=["dots", "schemes", "long", "letters"])
 def test_masking_a_long_value_is_linear(text):
     # 100 KB of "a.a.a." froze the whole process for 13 s (a scheme scan started again after every dot)
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     approvalview._mask_line(text)
-    assert time.perf_counter() - t0 < 3
+    assert time.process_time() - t0 < 3
 
 
 @pytest.mark.parametrize("text", ["http://bob:pw@h/", "-https://bob:pw@h/", "x" * 50 + "http://bob:pw@h/", "http://bob:p@pw@h/"])
