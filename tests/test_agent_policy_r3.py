@@ -51,7 +51,8 @@ def test_n1_send_time_check_refuses_an_unsafe_method_the_plan_did_not_show(lab, 
     def blind(m):                                   # a plan that missed it (the round-3 bug)
         cost, facts, summ = real(m)
         return cost, [dict(f, unsafe=False) for f in facts], summ
-    monkeypatch.setattr(agentpolicy, "_plan_intruder", blind)
+    monkeypatch.setattr(agentpolicy.describing, "_plan_intruder", blind)
+    monkeypatch.setattr(agentpolicy, "_plan_intruder", blind)            # the attack itself asks again, by this name
     _set_policy(lab.api, approval={"unsafe_methods": "deny"})
     r = lab.api.post("/api/intruder/start", json=_n1_body(lab))
     assert r.status_code == 200, r.text

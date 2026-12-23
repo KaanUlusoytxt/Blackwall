@@ -191,7 +191,8 @@ def test_the_notes_of_the_engine_have_a_turkish_text():
     assert "3 istekten" in out[0][3] and out[0][4].endswith("birden çok Host başlığı; Content-Length yazıldığı gibi kalır")
     assert out[2].endswith(": other; birden çok Host başlığı")
     root = STATIC.parent.parent
-    src = "".join((root / f).read_text(encoding="utf-8") for f in ("agentpolicy.py", "proof/planning.py", "rawrequest.py"))
+    src = "".join((root / f).read_text(encoding="utf-8") for f in (
+        "agentpolicy/facts.py", "agentpolicy/send_plan.py", "agentpolicy/describing.py", "proof/planning.py", "rawrequest.py"))
     for part in ("History flow {", "; its OAST label is replaced by a fresh one when sent", "recursive grep: later payloads come from the response", "requests is known; the target's answers decide ",
                  "sent byte for byte (verbatim path): ", "Transfer-Encoding header (the body can carry another request)", "method override header (", "unparseable request (the engine refuses it)",
                  "exploit server write (", "then up to 3 redirects on the same host are followed (GET)", "the page is delivered to the victim: GET ", "state_change proof: this replay changes state on the target",

@@ -1,0 +1,162 @@
+"""``describe``: what a call would do (cost, categories, approval text), whatever the tool."""
+from __future__ import annotations
+
+from typing import Optional
+
+from blackwall.agentpolicy.authz_plan import _plan_authz
+from blackwall.agentpolicy.base import BadArgs, clean_text, policy
+from blackwall.agentpolicy.discovery import _plan_target
+from blackwall.agentpolicy.facts import _fact, _hops, _read_model, _render, _url_target
+from blackwall.agentpolicy.masking import _url_summary, redact
+from blackwall.agentpolicy.routes import _JOB_TOOLS
+from blackwall.agentpolicy.send_plan import _plan_intruder, _plan_race, _plan_send_request
+
+
+def _check_exploit(b: dict, action: str) -> None:
+    """What the engine refuses about an exploit-server call before it sends anything, as BadArgs: a 400 it answers
+    after this check may come after the POST (``_nothing_sent``)."""
+    import httpx
+    from blackwall import pocgen
+    path = str(b.get("path") or "")
+    try:
+        u = httpx.URL(str(b.get("server") or "").strip())
+        if action == "VIEW_EXPLOIT" and not str(b.get("html") or "").strip():       # else the path is only a form field
+            u.copy_with(path=path if path.startswith("/") else "/" + path)
+    except (httpx.InvalidURL, ValueError, TypeError) as exc:
+        raise BadArgs(f"exploit server URL / path: {exc}")
+    if u.scheme not in ("http", "https") or not u.host:
+        raise BadArgs("exploit server must be an http(s) URL")
+    if action not in pocgen.ACTIONS:
+        raise BadArgs(f"unknown action: {clean_text(action, 40)}")
+    if action in ("STORE", "DELIVER_TO_VICTIM") and not str(b.get("html") or "").strip():
+        raise BadArgs(f"{action} needs a non-empty html body")
+
+
+def _exploit_fact(m, action: str) -> dict:
+    """The first request ``pocgen.send_to_exploit_server`` makes for a call that writes: the form POST, or the GET of
+    the stored page (VIEW_EXPLOIT without html)."""
+    import httpx
+    from blackwall import pocgen
+    u = httpx.URL(m.server.strip())
+    path = m.path if m.path.startswith("/") else "/" + m.path
+    if action == "VIEW_EXPLOIT" and not m.html.strip():
+        method, url, headers, body = "GET", str(u.copy_with(path=path, query=None, fragment=None)), [], b""
+    else:
+        method, url = "POST", str(u.copy_with(path="/", query=None, fragment=None))
+        headers = [("Content-Type", "application/x-www-form-urlencoded")]
+        body = pocgen.exploit_form(path, m.head, m.html, action, u.scheme == "https")
+    why = []
+    if method == "POST":
+        why.append(f"exploit server write ({action})")
+        if action != "STORE":
+            why.append("then up to 3 redirects on the same host are followed (GET)")
+        if action in pocgen._ACTION_PATH:
+            why.append(f"the page is delivered to the victim: GET {pocgen._ACTION_PATH[action]}")
+    return _fact(method, "", _url_target(url), len(body), headers, why, (url, headers, body))
+
+
+def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
+    m, b = (None, {}) if method == "GET" else _read_model(tool, body)
+    cost, cats, summ, facts = 0, [], {}, None
+    shown: Optional[list[dict]] = None          # concrete requests of a call without ``facts``, for the human's view
+    detail: list[str] = []
+    judged: Optional[tuple[frozenset, int]] = None
+    if tool == "send_request":
+        cost, facts, summ = _plan_send_request(m)
+    elif tool == "run_intruder":
+        cost, facts, summ = _plan_intruder(m)
+    elif tool == "race_run":
+        cost, facts, summ = _plan_race(m)
+        cats.append("race")
+    elif tool == "run_authz":
+        cost, detail, summ, unsafe, writes, shown = _plan_authz(b)
+        if unsafe:
+            cats.append("unsafe_method")        # replays of state-changing flows (low / no / privileged session)
+        judged = (writes, summ["flows"])
+        b = {**b, "state_changing_flows": sorted(writes)}       # part of the fingerprint: another selection asks again
+    elif tool == "probe_hosts":
+        from blackwall import recon
+        max_hosts = max(1, min(int(b["max_hosts"]), recon.MAX_HOSTS))
+        try:
+            f = recon.new_probe_fields(b["hosts"], b["schemes"] or ["https", "http"], bool(b["follow_redirects"]),
+                                       max_hosts, recon.DEFAULT_RPS, 10, 10.0, allow_empty=True)
+        except (TypeError, ValueError, AttributeError):
+            raise BadArgs("'hosts' / 'schemes' must be lists of strings")
+        hosts = len(f["entries"]) or max_hosts
+        cost = hosts * len(f["schemes"]) * _hops(bool(b["follow_redirects"]))   # a redirect hop is a request too
+        summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
+        shown = [_fact("GET", "", _url_target(u), 0, (), raw=(u, [], b""))
+                 for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
+    elif tool in ("crawl", "discover_content"):
+        cost, summ = _plan_target(tool, m, b)
+    elif tool == "exploit_server":
+        action = str(b.get("action", "STORE"))
+        _check_exploit(b, action)
+        # STORE / ACCESS_LOG: one request. VIEW_EXPLOIT / DELIVER_TO_VICTIM: the POST, up to 3 redirect hops
+        # (pocgen.send_to_exploit_server) and the action's own GET.
+        cost = 5 if action in ("DELIVER_TO_VICTIM", "VIEW_EXPLOIT") else 1
+        summ = {"server": _url_summary(b.get("server") or ""), "action": action, "path": b.get("path"),
+                "html_bytes": len(b.get("html") or "")}
+        if action in ("STORE", "DELIVER_TO_VICTIM", "VIEW_EXPLOIT"):     # VIEW_EXPLOIT posts the form too
+            cats.append("exploit_write")
+            shown = [_exploit_fact(m, action)]
+    elif tool in ("browser_open", "browser_nav"):
+        cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
+        summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
+        if b.get("session_from_flow_id") is not None:     # the flow id only, never its cookies
+            summ["session_from_flow_id"] = b["session_from_flow_id"]
+    elif tool.startswith("browser_"):
+        summ = {"session": b.get("name")}
+        if tool == "browser_eval":
+            summ["expression_chars"] = len(b.get("expression") or "")
+        elif tool == "browser_type":
+            summ["text_chars"] = len(b.get("text") or "")   # never the text (may be a password)
+    elif tool in ("decode", "jwt_decode", "jwt_sign"):
+        summ = {"chars": len(body or b"")}
+    elif tool == "find_subdomains":
+        summ = {"domain": b.get("domain")}          # third-party lookups only: not target requests
+    elif tool == "record_finding":
+        pr = b.get("proof") if isinstance(b.get("proof"), dict) else {}
+        summ = {"title": clean_text(b.get("title"), 100), "vuln_class": clean_text(b.get("vuln_class"), 40),
+                "url": _url_summary(b.get("url") or ""), "proof_kind": clean_text(pr.get("kind") or "none", 20)}
+    elif tool in ("get_history", "get_flow", "get_ws_messages", "check_oast", "job_status", "scope_read", "get_agent_status",
+                  "list_findings", "verify_finding"):
+        summ = {"query": redact(query, 120)} if query else {}
+    elif tool == "retest_finding":
+        summ = {"session_from_flow_id": b.get("session_from_flow_id")} if b.get("session_from_flow_id") else {}
+    elif tool in ("get_coverage", "get_sitemap", "target_job", "target_wordlists"):   # reads: nothing charged
+        summ = {"query": redact(query, 120)} if query else {}
+    else:
+        summ = {}
+    if facts is not None:
+        detail, counts = _render(facts)
+        lines_ = list(dict.fromkeys(f"{f['line']} -> {f['connect']}" for f in sorted(facts, key=lambda f: not f["unsafe"])))
+        summ = {**summ, **counts, "request_lines": lines_[:5]}
+        if counts["unsafe_requests"]:
+            cats.append("unsafe_method")
+    if tool in ("send_request", "run_intruder", "race_run") and isinstance(b, dict) and b.get("allow_foreign_host"):
+        # the call asks to address names outside the scope (Host header injection test): its own category
+        cats.append("foreign_host")
+        summ = {**summ, "allow_foreign_host": True}
+    thr = policy()["approval"]["large_job_threshold"]
+    if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
+        cats.append("large_job")
+    if tool in ("crawl", "discover_content") and cost > thr:
+        cats.append("large_job")
+    return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
+            "canon": b if m is not None else None, "authz_judged": judged,
+            "shown": facts if facts is not None else shown or [],
+            "count": len(facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}
+
+
+def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
+    """What the call would do: {"cost": target requests, "categories": [...], "summary": {...}, "job": bool,
+    "detail": approval text lines}. The summary is safe to store (no header/cookie/body values). The cost and the
+    text come from the concrete requests the engine will build. Raises BadArgs for anything unreadable (never
+    another exception: the caller answers HTTP 400)."""
+    try:
+        return _describe(tool, method, path, query, body)
+    except BadArgs:
+        raise
+    except Exception as exc:  # noqa: BLE001 — a malformed argument must be a 400 + audit row, never a 500
+        raise BadArgs(f"the arguments could not be read ({type(exc).__name__}: {clean_text(exc, 120)})")

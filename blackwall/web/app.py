@@ -410,7 +410,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 # ---------------------------------------------------------------------------
-# What the agent policy reads (blackwall/agentpolicy.py): the request model of every agent-callable
+# What the agent policy reads (blackwall/agentpolicy/): the request model of every agent-callable
 # endpoint (it validates the body with the SAME model FastAPI will, so a wrong type is a 400 + audit row
 # and the cost / approval text / fingerprint come from what the engine will really see), and a token that
 # ends (revoked / expired) takes its jobs and budget with it.

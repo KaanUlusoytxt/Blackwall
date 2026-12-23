@@ -201,7 +201,7 @@ def test_the_probes_appear_in_the_approval_text(agent_api, tgt, monkeypatch):
     def spy(run, tool, d, fp):
         seen.append(d)
         return real(run, tool, d, fp)
-    monkeypatch.setattr(agentpolicy, "_decide", spy)
+    monkeypatch.setattr(agentpolicy.charging, "_decide", spy)
     r, ids = _record(agent_api, tgt, "/item", "id", ["1", "1 AND 1=1", "1 AND 2=2", "1 AND 1=2", "1 AND 2=3"])
     assert r.json()["status"] == "proven", r.text
     d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))

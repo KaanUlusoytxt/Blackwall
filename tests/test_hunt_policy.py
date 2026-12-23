@@ -208,9 +208,9 @@ def test_26_a_host_wide_run_is_charged_for_the_flows_it_selects(agent_api, lab, 
         for i in range(3):
             _flow(lab, "GET", f"/later/{i}")
         return real(*a, **kw)
-    monkeypatch.setattr(agentpolicy, "_decide", decide)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", decide)
     r = _authz(agent_api, **body)
-    monkeypatch.setattr(agentpolicy, "_decide", real)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", real)
     assert len(_rows(agent_api, r)["rows"]) == 1 and r.json()["not_tested"] == 3 and _used(agent_api) == 12
     for i in range(170):
         _flow(lab, "GET", f"/p/{i}")
@@ -279,9 +279,9 @@ def test_27_a_delete_recorded_between_the_policy_and_the_engine_is_not_replayed(
     def decide(*a, **kw):
         _flow(lab, "DELETE", "/accounts/7")
         return real(*a, **kw)
-    monkeypatch.setattr(agentpolicy, "_decide", decide)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", decide)
     r = _authz(agent_api, host="127.0.0.1")
-    monkeypatch.setattr(agentpolicy, "_decide", real)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", real)
     job = _rows(agent_api, r)
     assert _H.hits and all(m == "GET" for m, _p, _h in _H.hits)
     assert r.json()["not_tested"] == 1 and len(job["rows"]) == 1
@@ -424,7 +424,7 @@ def test_29_a_token_revoked_during_planning_starts_nothing(agent_api, lab, monke
         d = real(*a)
         assert security.revoke_minted(t["id"])
         return d
-    monkeypatch.setattr(agentpolicy, "describe", describe)
+    monkeypatch.setattr(agentpolicy.gate, "describe", describe)
     r = c.post("/api/intruder/start", json=_intruder(lab))
     assert r.status_code == 401 and "ended" in r.json()["detail"]
     time.sleep(0.3)
@@ -440,7 +440,7 @@ def test_29_a_job_that_starts_while_its_token_ends_is_cancelled(agent_api, lab, 
         if b"job_id" in (data or b"") and t["id"] not in agentpolicy._ended:
             security.revoke_minted(t["id"])
         return real(data)
-    monkeypatch.setattr(agentpolicy, "_json", after_the_start)
+    monkeypatch.setattr(agentpolicy.gate, "_json", after_the_start)
     jid = c.post("/api/intruder/start", json=_intruder(lab)).json()["job_id"]
     assert INTRUDER_JOBS[jid]["state"] == "cancelled"
 
@@ -468,10 +468,10 @@ def test_30_a_failed_audit_row_costs_nothing_and_keeps_the_approval(agent_api, l
 
     def broken(*a):
         raise sqlite3.OperationalError("database or disk is full")
-    monkeypatch.setattr(agentpolicy, "_insert_row", broken)
+    monkeypatch.setattr(agentpolicy.audit, "_insert_row", broken)
     with pytest.raises(sqlite3.OperationalError):
         agent_api.post("/api/intruder/start", json=body)
-    monkeypatch.setattr(agentpolicy, "_insert_row", real)
+    monkeypatch.setattr(agentpolicy.audit, "_insert_row", real)
     assert _H.hits == [] and _used(agent_api) == 0
     assert agent_api.post("/api/intruder/start", json=body).status_code == 200
 
@@ -546,10 +546,10 @@ def test_32_a_reset_during_a_refused_call_gives_nothing_extra(agent_api, lab, mo
         agentpolicy.reset_run(run.id)
         run.requests = 3                                                      # charged by other calls since the reset
         return out
-    monkeypatch.setattr(agentpolicy, "_decide", decide)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", decide)
     r = agent_api.post("/api/repeater/send", json={"method": "GET", "url": "http://not-in-scope.example/",
                                                    "follow_redirects": True})
-    monkeypatch.setattr(agentpolicy, "_decide", real)
+    monkeypatch.setattr(agentpolicy.gate, "_decide", real)
     assert r.status_code == 403 and _used(agent_api) == 3
     agentpolicy.refund("agent-token", 100)
     assert _used(agent_api) == 0

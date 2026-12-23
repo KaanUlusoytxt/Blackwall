@@ -1,4 +1,4 @@
-"""HTTP API of the agent policy (see blackwall/agentpolicy.py).
+"""HTTP API of the agent policy (see blackwall/agentpolicy/).
 
 Human only: the agent token is refused on everything here except ``GET /api/agent/status``
 (the gate in agentpolicy.route() lists what an agent may call). Approving or denying, editing

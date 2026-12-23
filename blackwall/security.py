@@ -16,7 +16,7 @@ The token is regenerated at every launch and written next to the DB in
 
 A second, per-launch AGENT token (``blackwall_agent_token``, 0600; ``BLACKWALL_AGENT_TOKEN``
 overrides) is what the MCP server uses. Calls made with it are always subject to the agent
-policy (blackwall/agentpolicy.py) and may only reach the endpoints an agent needs: it can
+policy (blackwall/agentpolicy/) and may only reach the endpoints an agent needs: it can
 neither change scope/policy nor approve anything. It is accepted in the header only, never as
 the UI cookie. A human can mint further agent tokens (``mint_agent_token``), each with its own
 budget: the budget key is the token's identity (``agent_identity``), never a client-chosen run id.

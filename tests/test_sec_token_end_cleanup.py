@@ -17,8 +17,8 @@ def test_one_failing_cancel_does_not_leave_the_other_jobs_running(monkeypatch, c
             raise RuntimeError("boom")
         jobs[jid] = "cancelled"
 
-    monkeypatch.setattr(agentpolicy, "_job_state", lambda kind, jid: jobs.get(jid))
-    monkeypatch.setattr(agentpolicy, "_job_cancel", cancel)
+    monkeypatch.setattr(agentpolicy.runs, "_job_state", lambda kind, jid: jobs.get(jid))
+    monkeypatch.setattr(agentpolicy.runs, "_job_cancel", cancel)
     t = security.mint_agent_token("cleanup-test")
     run = agentpolicy.get_run(t["id"], "cleanup-test")
     run.owned.update({"j1": "intruder", "j2": "target", "j3": "tool"})

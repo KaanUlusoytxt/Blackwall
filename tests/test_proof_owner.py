@@ -364,7 +364,7 @@ def test_the_built_request_is_labelled_and_listed_on_its_own_line(agent_api, tgt
     def spy(run, tool, d, fp):
         seen.append(d)
         return real(run, tool, d, fp)
-    monkeypatch.setattr(agentpolicy, "_decide", spy)
+    monkeypatch.setattr(agentpolicy.charging, "_decide", spy)
     fid = _proven_idor(agent_api, tgt)
     d = next(x for x in seen if any("will send these" in ln for ln in x.get("detail") or ()))
     # the owner's own view x2, as the exploit identity x2, as the control identity x1, without a session x1

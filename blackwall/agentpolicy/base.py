@@ -1,0 +1,77 @@
+"""What the agent policy consists of: its categories, defaults and the ``agent_policy`` config key. Imports no other
+module of the package."""
+from __future__ import annotations
+
+import unicodedata
+from typing import Any
+
+from blackwall import config
+
+RUN_HEADER = "x-blackwall-agent-run"
+DEFAULT_RUN = "default"
+MODES = ("allow", "ask", "deny")
+MAX_RUNS = 64                 # budget states kept (one per token: bounded by the token count anyway)
+MAX_PENDING_PER_TOKEN = 25    # open approvals one token may leave for the human
+MAX_APPROVALS = 500           # approvals kept in memory (finished ones are dropped first; denied stay sticky)
+APPROVAL_TTL = 30 * 60        # an approval (pending or granted) is good for this long, then it must be asked again
+
+# category -> (policy key, human description)
+CATEGORIES = {
+    "large_job": ("large_job", "large Intruder / probe / authz job"),
+    "unsafe_method": ("unsafe_methods", "request that changes data (DELETE/PUT/PATCH) or can carry more than it shows"),
+    "race": ("race", "race / turbo attack"),
+    "exploit_write": ("exploit_write", "exploit server write"),
+    "foreign_host": ("foreign_host", "Host header / request line / SNI naming a host outside the scope "
+                                     "(allow_foreign_host)"),
+}
+UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
+
+DEFAULT_POLICY: dict = {
+    "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
+    "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "ask",
+                 "race": "ask", "exploit_write": "allow", "foreign_host": "allow"},
+}
+
+
+def _nonneg(v: Any, default: int) -> int:
+    try:
+        return max(0, int(float(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize(value: Any) -> dict:
+    """The ``agent_policy`` config key: defaults filled in, bad values replaced."""
+    value = value if isinstance(value, dict) else {}
+    b = value.get("budget") if isinstance(value.get("budget"), dict) else {}
+    a = value.get("approval") if isinstance(value.get("approval"), dict) else {}
+    d = DEFAULT_POLICY
+    out = {"budget": {k: _nonneg(b.get(k, d["budget"][k]), d["budget"][k]) for k in d["budget"]},
+           "approval": {}}
+    for k, default in d["approval"].items():
+        if k == "large_job_threshold":
+            out["approval"][k] = max(1, _nonneg(a.get(k, default), default))
+        else:
+            mode = str(a.get(k, default)).lower()
+            out["approval"][k] = mode if mode in MODES else default
+    return out
+
+
+def policy() -> dict:
+    return config.load().get("agent_policy") or normalize(None)
+
+
+# The policy does NOT re-derive what a call will send. Every cost and every line of the approval text
+# comes from the same objects the engine builds from the same validated request model: the Repeater plan,
+# Intruder's case list (payload generation included), Race's request list and copies, ``resolve_url`` for
+# the connect target. So a charge can only drift from the wire if the engine itself changes.
+class BadArgs(ValueError):
+    """An argument that cannot be read (wrong type, bad number, a request the engine refuses): HTTP 400, audited."""
+_BAD_CHARS = ("Cc", "Cf", "Zl", "Zp", "Cs")      # Cs: a lone surrogate, which no JSON answer can carry
+
+
+def clean_text(s: Any, limit: int = 0) -> str:
+    """Text for a human to read in an approval: control characters, bidi overrides / isolates and other
+    format characters removed (they could reorder or hide what is shown), lone surrogates too; optionally clipped."""
+    out = "".join(c for c in str(s if s is not None else "") if unicodedata.category(c) not in _BAD_CHARS)
+    return out if not limit or len(out) <= limit else out[:limit] + "..."

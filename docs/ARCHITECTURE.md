@@ -11,7 +11,7 @@ code in the engine, not by the model:
 | Decision | Where |
 |---|---|
 | Scope: which host may be contacted | `config.py`, `netguard.py`, `hostguard.py` |
-| Budget and approval: how much, and what a human must agree to | `agentpolicy.py` |
+| Budget and approval: how much, and what a human must agree to | `agentpolicy/` |
 | Cage: no network except through Blackwall, for an agent with a shell | `cage.py` |
 | Proof: whether a reported finding counts as proven | `proof/` |
 
@@ -94,12 +94,27 @@ Paths are under `blackwall/`.
 | `netguard.py` | Agent traffic: the address dialled at connect time; Blackwall itself is never a target |
 | `hostguard.py` | Agent traffic: `Host`, request line, `:authority` and SNI |
 | `security.py` | Local API: Host / Origin checks, human and agent tokens, login secret |
-| `agentpolicy.py` | Which endpoints an agent may call; cost, budget, approval, audit, password masking |
+| `agentpolicy/` | Which endpoints an agent may call; cost, budget, approval, audit, password masking (its modules are listed below) |
 | `approvalview.py` | The requests of a pending approval as the human sees them (header values, body), secrets masked |
 | `cage.py` | Namespaces, read-only file system and the relays of `blackwall cage` |
 | `cage_model.py` | Takes the Anthropic credentials out of what the caged command gets (environment, home files) |
 | `model_gate.py` | The caged command's only way to the model API: runs in the launcher, checks each request, adds the real key |
 | `hunt.py`, `hunt_agent.py` | Launcher outside the cage; agent runner, tool list and prompt inside it |
+
+**Agent policy (`agentpolicy/`)**: every `/api` call of an agent goes through `gate.handle`
+
+| Module | What it holds |
+|---|---|
+| `base.py` | Categories, defaults, the `agent_policy` config key |
+| `routes.py` | The endpoints an agent may call; anything else is refused |
+| `runs.py` | Who is calling; the budget and the jobs of each agent token |
+| `facts.py` | One concrete request as the human reads it, and whether it counts as state-changing |
+| `send_plan.py`, `authz_plan.py`, `discovery.py` | Cost and approval text per tool, from the requests the engine will send |
+| `describing.py` | `describe`: what a call would do, whatever the tool |
+| `gate.py` | `_decide` (allowed, pending, denied, over the budget) and `handle` |
+| `approvals.py`, `audit.py` | Pending approvals and the human's decision; the audit log |
+| `charging.py` | Proof replays and the extra requests of a call |
+| `masking.py` | Secrets kept out of the audit log and out of what an agent reads |
 
 **Proof (`proof/`)**
 
@@ -161,13 +176,13 @@ mcp_tools ──HTTP──▶ web/app.py ─▶ web/*_routes.py ─▶ web/commo
 Between processes the only link is HTTP, the database or the config file. `mcp_tools` does import some library modules
 (host matching, masking, limits), never the web app.
 
-**Where the direction is broken, on purpose or by history:** `agentpolicy.py`, four modules of `proof/` and
+**Where the direction is broken, on purpose or by history:** `agentpolicy/`, four modules of `proof/` and
 `web/agent_routes.py` need the engine's own request plan and send function, so they import `web.app` inside functions.
-`config.py`, `netguard.py`, `hostguard.py` and `agentpolicy.py` also refer to each other, partly through such late imports.
+`config.py`, `netguard.py`, `hostguard.py` and `agentpolicy/` also refer to each other, partly through such late imports.
 These cycles work, but a module here cannot be understood or tested entirely alone.
 
-**Facades.** `blackwall.proof`, `blackwall.web.app` and `blackwall.mcp_server` keep the names they had as single files. A name
-replaced on a facade changes nothing in the module that uses it, so a test must patch that module.
+**Facades.** `blackwall.agentpolicy`, `blackwall.proof`, `blackwall.web.app` and `blackwall.mcp_server` keep the names they had as
+single files. A name replaced on a facade changes nothing in the module that uses it, so a test must patch that module.
 
 `tests/test_module_boundaries.py` guards what would otherwise break without an error:
 
@@ -177,7 +192,7 @@ replaced on a facade changes nothing in the module that uses it, so a test must 
 - No route module imports `web.app` at import time; no MCP module imports `mcp_server`.
 - The app and its route modules share the same job tables, so revoking a token reaches running jobs.
 - The MCP tools have fixed names in a fixed order.
-- No test patches a facade.
+- No test patches a facade, except the few names of `agentpolicy` that other code reads there when it runs.
 
 It does not check the whole direction above: nothing stops a new import from a low module to a high one.
 
@@ -228,21 +243,20 @@ control: write down which harmless page would pass before writing the check, and
 
 ## Large modules and functions
 
-Counted after the bug hunt of 2026-12-22. Splitting `proof.py`, `web/app.py` and `mcp_server.py` moved code; it did not shorten
+Counted on 2026-12-24. Splitting `proof.py`, `web/app.py`, `mcp_server.py` and `agentpolicy.py` moved code; it did not shorten
 functions, and it left these as they were:
 
 | Module | Lines | | Function | Lines |
 |---|---|---|---|---|
-| `web/static/app.js` | 4284 | | `mcp_tools/send.py` `send_request` | 224 |
-| `active.py` | 1949 | | `mcp_tools/authz.py` `run_authz` | 195 |
-| `agentpolicy.py` | 1817 | | `domscan.py` `scan` | 188 |
-| `raw.py` | 1327 | | `web/intruder_routes.py` `_attack` | 186 |
-| `cage.py` | 1281 | | `mcp_tools/findings.py` `record_finding` | 170 |
-| `agentbrowser.py` | 1149 | | `authz.py` `test_request` | 169 |
-| `db.py` | 1048 | | `passive.py` `check_flow` | 167 |
-| `addon.py` | 1006 | | `mcp_tools/intruder.py` `run_intruder` | 163 |
-| `authz.py` | 992 | | `raw.py` `race_single_packet` | 151 |
+| `web/static/app.js` | 4843 | | `mcp_tools/send.py` `send_request` | 229 |
+| `active.py` | 2180 | | `mcp_tools/authz.py` `run_authz` | 195 |
+| `cage.py` | 1641 | | `web/intruder_routes.py` `_attack` | 190 |
+| `raw.py` | 1339 | | `domscan.py` `scan` | 189 |
+| `agentbrowser.py` | 1189 | | `cage_model.py` `prepare` | 183 |
+| `db.py` | 1123 | | `passive.py` `check_flow` | 171 |
+| `addon.py` | 1036 | | `mcp_tools/findings.py` `record_finding` | 170 |
+| `authz.py` | 1000 | | `authz.py` `test_request` | 169 |
+| `model_gate.py` | 973 | | `mcp_tools/intruder.py` `run_intruder` | 163 |
 
-The lengths include docstrings; in `mcp_tools/` much of a function is the tool description the model reads. `agentpolicy.py` is the
-one that matters most: it holds masking, cost planning, approvals and audit together, and every agent call passes through it.
+The lengths include docstrings; in `mcp_tools/` much of a function is the tool description the model reads.
 The UI is one plain JavaScript file without a build step; few of its functions are run by a test (`tests/test_ui_*.py`).

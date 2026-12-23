@@ -3,7 +3,7 @@
 * Every endpoint an agent can call with a body has its request model in ``web.app.AGENT_MODELS``. A missing entry
   is silent otherwise: ``agentpolicy._read_model`` then takes the unvalidated body.
 * The MCP tools are registered under fixed names, in a fixed order.
-* Tests do not patch a facade. ``blackwall.proof``, ``blackwall.web.app`` and
+* Tests do not patch a facade. ``blackwall.agentpolicy``, ``blackwall.proof``, ``blackwall.web.app`` and
   ``blackwall.mcp_server`` only re-export names that live in other modules; replacing such a name on the facade
   changes nothing in the code under test, and the test stays green while it tests nothing. Patch the module that
   uses the name instead.
@@ -162,14 +162,23 @@ class Rule(NamedTuple):
     """What tests may do to a facade.
 
     ``rebind``: names that may be replaced on the facade: it defines and uses them itself.
+    ``through``: names that code outside the package reads on the facade when it runs (``agentpolicy.charge_extra()``):
+    replacing one there reaches those callers, and only them.
     ``mutate``: containers that may be changed in place (the facade exports the very object the parts use).
     ``gone``: names the facade must not export, so that an old patch or read fails with AttributeError."""
     rebind: frozenset[str] = frozenset()
     mutate: frozenset[str] = frozenset()
     gone: frozenset[str] = frozenset()
+    through: frozenset[str] = frozenset()
 
 
 FACADES = {
+    "blackwall.agentpolicy": Rule(
+        mutate=frozenset({"_approvals", "DEFAULT_POLICY"}),
+        gone=frozenset({"_job_state", "_job_cancel"}),
+        # _plan_intruder has a reader inside as well (describing): a test that means both replaces both
+        through=frozenset({"charge_extra", "refund_unsent", "audit_extra", "audit_host", "charge_verification",
+                           "_plan_intruder"})),
     "blackwall.proof": Rule(
         mutate=frozenset({"_RUN"}),                                                 # it defines nothing itself: no rebind
         gone=frozenset({"_rng", "_engine_send", "_engine_slots"})),
@@ -453,7 +462,7 @@ def facade_patches(source: str) -> list[Site]:
 
 
 def _refused(site: Site, rule: Rule) -> bool:
-    return site.lenient or site.name not in (rule.rebind if site.kind == "rebind" else rule.mutate)
+    return site.lenient or site.name not in (rule.rebind | rule.through if site.kind == "rebind" else rule.mutate)
 
 
 def test_no_test_patches_a_facade():
@@ -475,9 +484,16 @@ def test_facades_do_not_export_the_patched_names():
 def test_facade_rules_are_consistent():
     for facade, rule in FACADES.items():
         module = importlib.import_module(facade)
-        assert not (rule.rebind | rule.mutate) & rule.gone, facade
-        assert [n for n in sorted(rule.rebind | rule.mutate) if not hasattr(module, n)] == [], facade
+        assert not (rule.rebind | rule.mutate | rule.through) & rule.gone, facade
+        assert [n for n in sorted(rule.rebind | rule.mutate | rule.through) if not hasattr(module, n)] == [], facade
         assert [n for n in sorted(rule.rebind) if getattr(module, n).__module__ != facade] == [], "moved to another module"
+        if rule.through:
+            package = Path(module.__file__).parent
+            read = {n.attr for p in package.parent.rglob("*.py") if package not in p.parents
+                    for n in ast.walk(ast.parse(p.read_text(encoding="utf-8")))
+                    if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                    and n.value.id == facade.rpartition(".")[2]}
+            assert rule.through <= read, f"nobody outside {facade} reads these: {sorted(rule.through - read)}"
 
 
 # Each sample patches a facade; the expected value is "facade's last part.name", with "[]" for a change in place.
@@ -536,10 +552,15 @@ BAD = {
     "imported container": ("from blackwall.web.app import AGENT_MODELS\ndel AGENT_MODELS['x']", "app.AGENT_MODELS[]"),
     "allowed name, raising=False": ("from blackwall.web import app\nmp.setattr(app, '_plain_batch', 1, raising=False)",
                                     "app._plain_batch"),
+    "moved into a module": ("from blackwall import agentpolicy as ap\nmp.setattr(ap, '_decide', 1)", "agentpolicy._decide"),
+    "a replaced hook": ("from blackwall import agentpolicy\nmp.setattr(agentpolicy, '_job_state', 1, raising=False)",
+                        "agentpolicy._job_state"),
     "re-exported name": ("from blackwall import proof\nmp.setattr(proof, 'run', 1)", "proof.run"),
 }
 GOOD = {
     "allowed name": "from blackwall.web import app\nmp.setattr(app, '_plain_batch', 1)",
+    "read through the facade": "from blackwall import agentpolicy\nmp.setattr(agentpolicy, 'charge_extra', 1)",
+    "the module that uses it": "from blackwall import agentpolicy\nmp.setattr(agentpolicy.gate, '_decide', 1)",
     "allowed container": "from blackwall import proof\nmp.setitem(proof._RUN, 'oast', 1)",
     "containers of the app": "from blackwall.web import app as w\nw.OAST_STATE['urls'] = []\ndel w.TOOL_JOBS['x']",
     "reads": "from blackwall import proof\nx = proof._rng\ngetattr(proof, '_rng')\nproof._busy_tokens.clear()",
