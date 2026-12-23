@@ -32,13 +32,9 @@ document.addEventListener('DOMContentLoaded', function () {
 
 def _mongo_match(v, expected: str) -> bool:
     if isinstance(v, dict):
-        if "$ne" in v:
-            return v["$ne"] != expected
-        if "$regex" in v:
-            return re.search(v["$regex"], expected) is not None
-        if "$eq" in v:
-            return v["$eq"] == expected
-        return False
+        ops = {"$ne": lambda a: a != expected, "$eq": lambda a: a == expected,
+               "$regex": lambda a: re.search(a, expected) is not None}
+        return bool(v) and all(op in ops and ops[op](a) for op, a in v.items())      # as MongoDB: all must hold
     return v == expected
 
 

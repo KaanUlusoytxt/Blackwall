@@ -23,7 +23,12 @@ Checks (each stops at the first confirmed finding for that insertion point):
   * NoSQL injection (MongoDB) — Mongo error signatures after ``' " \\ { $``, boolean JS
     (``' && '1'=='1`` vs ``'1'=='2``, reflection-clean like SQLi), operator injection
     (``{"$ne": x}`` / ``p[$ne]=x`` must succeed where the original failed, while a
-    ``$eq`` control must not), time-based ``sleep()`` (serial, noise-gated).
+    ``$eq`` control must not, twelve more controls that must fail show that the page does not change by
+    itself nor by the operator's name, at most two operators that can match are sent), time-based ``sleep()`` (serial, noise-gated).
+  * LDAP injection — filter syntax errors of LDAP libraries after ``(`` and ``\\``, boolean conditions in
+    filter syntax. XPath injection — XPath library errors after a quote, boolean conditions with XPath
+    functions that SQL cannot parse. A hit is repeated like SQLi. They run before the
+    other checks, so that SQLi does not add its "quote parity" candidate to a point that is one of them.
   * Server-side prototype pollution (JSON bodies only) — ``json spaces`` indentation and the
     ``status`` of a deliberately broken JSON body, via ``__proto__`` and
     ``constructor.prototype``. Runs serially after the other checks and always sends a
@@ -93,6 +98,16 @@ passive.CATALOG.update({
                  "The parameter can change a NoSQL (MongoDB) query: operator ($ne, $regex) or JavaScript ($where) injection; authentication bypass and data theft are possible."),
         "fix": ("Girdiyi sorguya nesne olarak geçirmeyin; tip doğrulayın (string), operatör anahtarlarını ($...) reddedin, $where/JS kullanmayın.",
                 "Never pass raw input into a query object; enforce types (string), reject operator keys ($...) and avoid $where / server-side JS.")},
+    "ldapi": {"sev": "high", "name": ("LDAP enjeksiyonu", "LDAP injection"),
+        "desc": ("Parametre bir LDAP arama filtresine kaçışsız giriyor; filtre değiştirilebilir: dizindeki kayıtlar okunabilir, filtreyle yapılan giriş atlatılabilir.",
+                 "The parameter reaches an LDAP search filter unescaped; the filter can be changed: directory entries can be read and a login that relies on the filter bypassed."),
+        "fix": ("Değeri filtreye koymadan önce RFC 4515'e göre kaçışlayın (\\ * ( ) ve NUL → \\5c \\2a \\28 \\29 \\00; ör. ldap_escape, escape_filter_chars) ve girdiyi izin listesiyle doğrulayın.",
+                "Escape the value for the filter (RFC 4515: \\ * ( ) and NUL → \\5c \\2a \\28 \\29 \\00; e.g. ldap_escape, escape_filter_chars) and validate input against an allow-list.")},
+    "xpathi": {"sev": "high", "name": ("XPath enjeksiyonu", "XPath injection"),
+        "desc": ("Parametre bir XPath ifadesine kaçışsız giriyor; ifade değiştirilebilir: XML belgesinin tamamı okunabilir, ifadeyle yapılan giriş atlatılabilir.",
+                 "The parameter reaches an XPath expression unescaped; the expression can be changed: the whole XML document can be read and a login that relies on it bypassed."),
+        "fix": ("Değeri ifadeye birleştirmeyin; XPath değişkeni olarak bağlayın ($ad) ya da girdiyi izin listesiyle doğrulayın.",
+                "Do not concatenate the value into the expression; bind it as an XPath variable ($name) or validate input against an allow-list.")},
     "sspp": {"sev": "high", "name": ("Sunucu taraflı prototype pollution", "Server-side prototype pollution"),
         "desc": ("JSON gövdesindeki __proto__ / constructor.prototype anahtarları sunucu sürecinin Object.prototype nesnesini değiştirdi. DİKKAT: tarama sunucu durumunu değiştirdi (geri alma denendi; kalıcıysa uygulamayı yeniden başlatın).",
                  "__proto__ / constructor.prototype keys in a JSON body changed Object.prototype in the server process. WARNING: the scan modified server state (a reset was attempted; restart the application if the change persists)."),
@@ -143,7 +158,8 @@ passive.CATALOG.update({
         "fix": ("Header değerlerinden CR/LF karakterlerini temizleyin.", "Strip CR/LF from header values.")},
 })
 
-CHECKS = ("sqli", "xss", "bxss", "ssti", "nosqli", "sspp", "csti", "cmdi", "traversal", "xxe", "ssrf", "redirect", "crlf")
+CHECKS = ("sqli", "xss", "bxss", "ssti", "nosqli", "ldapi", "xpathi", "sspp", "csti", "cmdi", "traversal", "xxe", "ssrf",
+          "redirect", "crlf")
 IP_KINDS = ("query", "body", "cookie", "header", "path", "nested")
 URLISH_NAMES = re.compile(r"(?i)(url|uri|link|href|src|dest|redirect|redir|next|return|goto|target|feed|host|"
                           r"site|domain|callback|webhook|image|img|path|file|stockapi|api)")
@@ -765,9 +781,18 @@ def _fresh_values(digits: bool) -> tuple[str, str]:
     return a, a[::-1]
 
 
-async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bool, same,
+def _echoes(ip: "InsertionPoint", *values: str) -> list[str]:
+    """What to take out of a page before comparing it, when ``values`` were sent in place of ``ip.value``: what was
+    added, or the values and then the old one."""
+    if ip.value and all(v.startswith(ip.value) for v in values):
+        return [v[len(ip.value):] for v in values]
+    return [*values, ip.value]
+
+
+async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str | Callable[[bool], str], base_side: bool, same,
                         other: tuple[str, Resp]) -> Optional[str]:
-    """Does a boolean hit hold when it is sent again? ``form`` holds ``{a}`` and ``{b}`` (true when equal);
+    """Does a boolean hit hold when it is sent again? ``form`` holds ``{a}`` and ``{b}`` (true when equal) and is
+    added to the value, or gives the whole value for a condition (``other`` then has a whole value too);
     ``base_side`` is the condition that answers like the baseline; ``other`` is (payload, answer) of the other one.
     The confidence, or None: the difference was the page's own noise.
 
@@ -777,12 +802,17 @@ async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bo
     gets about half of them wrong. Fewer misfits, or too few answers that count, make it tentative."""
     right, wrong = {True: 0, False: 0}, 0
     for cond in _REPEAT_ORDER:
-        a, b = _fresh_values("'" not in form)
-        payload = form.format(a=a, b=a if cond else b)
-        r = await c.attack(ip, ip.value + payload)
+        if callable(form):
+            value = form(cond)
+            echoes, all_echoes = _echoes(ip, value), _echoes(ip, value, other[0])
+        else:
+            a, b = _fresh_values("'" not in form)
+            payload = form.format(a=a, b=a if cond else b)
+            value, echoes, all_echoes = ip.value + payload, [payload], [payload, other[0]]
+        r = await c.attack(ip, value)
         if r.error:
             continue
-        like_base, like_other = same(r, c.baseline, [payload]), same(r, other[1], [payload, other[0]])
+        like_base, like_other = same(r, c.baseline, echoes), same(r, other[1], all_echoes)
         if like_base == like_other:
             continue
         if like_base == (cond == base_side):
@@ -794,8 +824,8 @@ async def _bool_repeats(c: "Ctx", ip: "InsertionPoint", form: str, base_side: bo
     return "firm" if not wrong and min(right.values()) >= _REPEAT_MIN else "tentative"
 
 
-def _repeat_note(confidence: str) -> str:
-    return ("; repeated with fresh values" if confidence == "firm"
+def _repeat_note(confidence: str, how: str = "with fresh values") -> str:
+    return (f"; repeated {how}" if confidence == "firm"
             else "; candidate, confirm manually: some repeats gave an unclear or a contrary answer")
 
 
@@ -815,6 +845,7 @@ class Ctx:
     # Renders a URL in headless Chromium and returns the page text (None: no browser).
     render: Optional[Callable[[str], Awaitable[Optional[str]]]] = None
     log: Callable[[str], None] = lambda _line: None
+    found: set[tuple[str, str]] = field(default_factory=set)      # (insertion point label, issue type) reported so far
 
     async def attack(self, ip: InsertionPoint, value: str, raw: bool = False) -> Resp:
         url, headers, body = build(self.base, ip, value, raw)
@@ -835,6 +866,28 @@ def _snippet(text: str, needle: str, pad: int = 80) -> str:
 
 
 # -- checks -------------------------------------------------------------------------------
+# Syntax errors of LDAP / XPath libraries. Only texts that name the library or its own error class: "unbalanced
+# parenthesis" is a regex error too, "Bad search filter" and "search filter is invalid" are what any search page may
+# say (so they need the library's words around them), and "XPATH syntax error" is MySQL's (EXTRACTVALUE).
+LDAP_ERRORS = re.compile(
+    r"InvalidSearchFilterException|LDAPInvalidFilterError|FilterSyntaxInvalidError|\bldap\.FILTER_ERROR\b|"
+    r"\bldap_\w+(?:\(\))?: [^<>\n]{0,40}Bad search filter|-7\b[^<>\n]{0,30}Bad search filter|"
+    r"\bBad search filter \(-7\)|\bLDAP Result Code 201\b|"
+    r"\bThe \([^<>\n]{1,300} search filter is invalid|\bLdapException: [^<>\n]{0,40}search filter is invalid")
+XPATH_ERRORS = re.compile(
+    r"XPath(?:Expression|Eval|Syntax|Parser)?(?:Exception|Error)\b|\bXPath::SyntaxError\b|\bXPST0003\b|"
+    r"\bxmlXPath(?:Comp|Eval)\w*:|SimpleXMLElement::xpath\(\)|DOMXPath::(?:query|evaluate)\(\)|"
+    r"SyntaxError: invalid predicate|\bTransformerException: (?:misquoted literal|Extra illegal tokens)")
+_XPATH_NAMED = re.compile(r"XPath\b|\bxpath\(")      # no proof, but enough not to call it SQL
+
+
+def _other_language(c: "Ctx", text: str) -> bool:
+    """An LDAP or XPath library complains here: not SQL, not MongoDB. Words the page always shows (a menu with "XPath
+    tutorial") say nothing."""
+    usual = "\n".join(b.text for b in (c.baseline, c.baseline2) if b is not None)
+    return any(m.group() not in usual for rx in (XPATH_ERRORS, LDAP_ERRORS, _XPATH_NAMED) for m in rx.finditer(text))
+
+
 def _is_5xx(r: Optional[Resp]) -> bool:
     return r is not None and not r.error and r.status is not None and 500 <= r.status <= 599
 
@@ -845,6 +898,8 @@ async def _sqli_quote_parity(c: Ctx, ip: InsertionPoint, r_quote: Optional[Resp]
     bs = c.baseline.status
     if bs is None or c.baseline.error or 500 <= bs <= 599 or not _is_5xx(r_quote):
         return False
+    if (ip.label, "xpathi") in c.found or (ip.label, "ldapi") in c.found or _other_language(c, r_quote.text):
+        return False                       # the quote breaks an XPath expression, not SQL
     one, two = ip.value + "'", ip.value + "''"
     r2 = await c.attack(ip, two)
     if r2.error or r2.status != bs:
@@ -1201,22 +1256,26 @@ NOSQLI_AND = (("' && '1'=='1", "' && '1'=='2"), ("' && 'bw'=='bw", "' && 'bw'=='
 NOSQLI_OR = (("'||'1'=='1", "'||'1'=='2"), ("'||'bw'=='bw", "'||'bw'=='wb"))              # (true, false)
 
 
-def _op_request(base: Base, ip: InsertionPoint, op: str, val: str) -> Optional[tuple[str, list, bytes]]:
+def _op_request(base: Base, ip: InsertionPoint, op: str, val: str | list[str],
+                **more: str) -> Optional[tuple[str, list, bytes]]:
     """The base request with ``ip`` replaced by the operator ``{op: val}`` — a JSON object
-    in a JSON body, ``name[op]=val`` in a query string / urlencoded body."""
+    in a JSON body, ``name[op]=val`` in a query string / urlencoded body (``name[op][]=val`` for a list of one).
+    ``more``: further operators beside it."""
+    ops = {op: val, **more}
     if ip.layers:
         return None
     url, headers, body = base.url, list(base.headers), base.body
     if ip.kind == "json":
         obj = json.loads(body)
         if ip.path:
-            _json_set(obj, ip.path, {op: val})
+            _json_set(obj, ip.path, ops)
         else:
-            obj[ip.name] = {op: val}
+            obj[ip.name] = ops
         return url, headers, json.dumps(obj).encode("utf-8")
     if ip.kind in ("query", "body"):
         src = urlsplit(url).query if ip.kind == "query" else body.decode("utf-8", "replace")
-        new = _replace_part(src, ip.index, lambda p: f"{p.split('=', 1)[0]}[{op}]={_enc(val)}")
+        pairs = [(f"[{o}][]", v[0]) if isinstance(v, list) else (f"[{o}]", v) for o, v in ops.items()]
+        new = _replace_part(src, ip.index, lambda p: "&".join(f"{p.split('=', 1)[0]}{k}={_enc(v)}" for k, v in pairs))
         if new is None:
             return None
         if ip.kind == "query":
@@ -1243,42 +1302,87 @@ def _success_like(c: Ctx, r: Resp, payloads: list[str]) -> bool:
     return c.stable and not similar(r, b, payloads)
 
 
-async def _nosqli_operator(c: Ctx, ip: InsertionPoint) -> None:
+_OP_CONTROLS = 12              # more controls after a hit: the page must keep failing
+_OP_CONTROLS_MIN = 6           # controls that must have failed like the baseline for a "firm" finding
+_OP_REFUSED = (400, 403, 406, 422)     # the request was turned down before anything was looked up
+
+
+async def _nosqli_operator(c: Ctx, ip: InsertionPoint, seen: list[Resp]) -> None:
+    """``$ne`` succeeds where the original value failed, ``$eq`` with an unknown value does not.
+
+    A page that changes by itself does the same by chance, so the hit is checked again. A second ``$ne`` would be one
+    more successful login on the target; instead controls that must FAIL are repeated with fresh values. Half of them
+    hold ``$ne`` too (``{"$ne": x, "$eq": y}`` finds nothing), so a filter that answers the operator's name with a page
+    of its own shows. A control that looks like a success drops the hit; so does one of ``seen`` (answers to the value
+    with a stray quote or bracket, already there) that is the page ``$ne`` got.
+
+    At most two requests can succeed: ``$ne`` and ``$regex``, or ``$nin`` when ``$regex`` clearly did not (it failed
+    like the baseline or was refused). ``$regex`` goes out before the controls: they may use up a rate limit. An answer
+    that says nothing (429, 5xx, lost) may hide a login, so nothing more is tried and the hit is a candidate. When both
+    clearly fail, the answer to ``$ne`` was a single event that nothing repeats, and is not reported."""
     if ip.kind not in ("json", "query", "body") or ip.layers:
         return
-    rv, cv = "bw" + _rand(8), "bw" + _rand(8)
-    pl = [rv, cv, "$ne", "$eq", "$regex"]
+    rv = "bw" + _rand(8)
+    pl = [rv, "$ne", "$eq", "$regex", "$nin"]
 
-    async def go(op: str, val: str) -> Resp:
-        return await c.send(*_op_request(c.base, ip, op, val))
+    async def go(op: str, val: str | list[str], **more: str) -> Resp:
+        return await c.send(*_op_request(c.base, ip, op, val, **more))
+
+    async def control(with_ne: bool) -> tuple[Resp, list[str]]:
+        v = "bw" + _rand(8)
+        # $eq last: a parser that keeps one operator per field keeps the last one, which must fail too
+        return await (go("$ne", rv, **{"$eq": v}) if with_ne else go("$eq", v)), [*pl, v]
 
     r_ne = await go("$ne", rv)
     if not _success_like(c, r_ne, pl):
         return
-    # control: the same shape with an operator that must NOT match leaves the answer as it was
-    r_eq = await go("$eq", cv)
-    if not _same_as_baseline(c, r_eq, pl) or similar(r_ne, r_eq, pl):
+    r_eq, pe = await control(True)
+    if not _same_as_baseline(c, r_eq, pe) or similar(r_ne, r_eq, pe):
         return
-    r_re = await go("$regex", ".*")
-    both = _success_like(c, r_re, pl) and not similar(r_re, r_eq, pl)
+    if any(similar(r_ne, r, pl) and r.header("location") == r_ne.header("location") for r in seen):
+        return
+    second = None                        # (operator, answer) of the one that agrees with $ne
+    for op, val in (("$regex", ".*"), ("$nin", [rv])):
+        r2 = await go(op, val)
+        if r2.error == CANCELLED:
+            return
+        if _success_like(c, r2, pl) and not similar(r2, r_eq, pe):
+            second = op, r2
+            break
+        if not _same_as_baseline(c, r2, pl) and r2.status not in _OP_REFUSED:
+            break
+    else:
+        return
+    failed = 0
+    for i in range(_OP_CONTROLS):
+        r, pe = await control(i % 2 == 1)
+        if _success_like(c, r, pe):
+            return
+        failed += _same_as_baseline(c, r, pe)      # a block or an error says nothing
+    sure = second is not None and failed >= _OP_CONTROLS_MIN and r2.status == r_ne.status
     shape = (f'{{"$ne": "{rv}"}}' if ip.kind == "json" else f"{ip.name}[$ne]={rv}")
     c.report("nosqli", ip, shape,
              f"operator injection: $ne → {r_ne.status}, {len(r_ne.text)} B (baseline {c.baseline.status}, "
-             f"{len(c.baseline.text)} B); $eq control → baseline-like; "
-             + ("$regex .* → also differs from the control" if both else "$regex .* did not confirm"),
-             r_ne, "firm" if both else "tentative")
+             f"{len(c.baseline.text)} B); $eq control → baseline-like, {failed} of {_OP_CONTROLS} more controls too; "
+             + (f"{op} → {r2.status}, also differs from the control" if second
+                else f"{op} → {r2.error or r2.status}, no clear answer")
+             + ("" if sure else "; candidate, confirm manually: the controls or the second operator were not clear"),
+             r_ne, "firm" if sure else "tentative")
 
 
 async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
+    seen: list[Resp] = []
     if not MONGO_ERRORS.search(c.baseline.text):
         for q in ("'", '"', "\\", "{", "$", "';"):
             r = await c.attack(ip, ip.value + q)
+            seen.append(r)
             m = MONGO_ERRORS.search(r.text)
             if m:
                 c.report("nosqli", ip, ip.value + q, f"error-based: {_snippet(r.text, m.group(0))}", r, "firm")
                 return
             w = MONGO_WEAK.search(r.text)
-            if w and not _NOT_MONGO_SYNTAX.search(r.text) and not MONGO_WEAK.search(c.baseline.text):
+            if (w and not _NOT_MONGO_SYNTAX.search(r.text) and not _other_language(c, r.text)
+                    and not MONGO_WEAK.search(c.baseline.text)):
                 c.report("nosqli", ip, ip.value + q,
                          f"generic syntax error (no Mongo-specific signature): {_snippet(r.text, w.group(0))}",
                          r, "tentative")
@@ -1313,8 +1417,247 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
                          f"{len(rf.text)} B; baseline {c.baseline.status}, {len(c.baseline.text)} B{_repeat_note(sure)}",
                          rt if mode == "||" else rf, sure)
                 return
-    await _nosqli_operator(c, ip)
+    await _nosqli_operator(c, ip, seen)
     # (time-based $where sleep: check_nosqli_time, run later on its own)
+
+
+# -- LDAP and XPath injection ----------------------------------------------------------------
+async def _syntax_error(c: Ctx, ip: InsertionPoint, itype: str, probes: tuple[str, ...], errors: re.Pattern) -> bool:
+    """Error-based: a character that breaks the syntax brings the library's error text, harmless letters do not, four
+    times in turns (a page that shows such a text now and then is no finding). +7 requests, only after a first hit."""
+    if any(errors.search(b.text) for b in (c.baseline, c.baseline2) if b is not None):
+        return False
+
+    async def hit(suffix: str) -> tuple[Resp, Optional[re.Match]]:
+        r = await c.attack(ip, ip.value + suffix)
+        return r, None if passive.SQL_ERRORS.search(r.text) else errors.search(r.text)
+
+    for q in probes:
+        for _ in range(4):
+            r, m = await hit(q)
+            if not m or (await hit(_consonants(3)))[1]:
+                break
+        else:
+            c.report(itype, ip, ip.value + q, f"error-based: {_snippet(r.text, m.group(0))}", r, "firm")
+            return True
+    return False
+
+
+def _consonants(n: int) -> str:
+    return "".join(random.sample("bcdfghjkmnpqrstvwxz", n))
+
+
+async def _condition(c: Ctx, ip: InsertionPoint, itype: str, same, form: Callable[[bool, int], str], base_side: bool,
+                     what: str, controls: tuple[tuple[str, Optional[bool]], ...] = (), how: str = "with fresh values",
+                     variants: int = 2) -> tuple[bool, bool]:
+    """Boolean-based: ``form(condition, variant)`` is the whole value to send; ``base_side`` is the condition that must
+    answer like the baseline. The first two variants must hold, then the repeats with any (``_bool_repeats``). The other side is sent
+    first: on a page that ignores the value a form costs one request. ``controls``: whole values whose answer is known if
+    the payload is read as assumed (True: like the baseline, False: like the other side, None: only not like the
+    baseline), sent once after a first hit. An answer like neither side (a stray 502) is asked for again, once; if it is
+    lost again, for one control at most, the hit is a candidate.
+    The two sides should be alike in length and in the number of special characters: a limit on either is no condition.
+    (reported, the first answer of the other side differs from the baseline)."""
+    last: Optional[tuple[str, Resp]] = None
+    for variant in (0, 1):
+        vo = form(not base_side, variant)
+        ro = await c.attack(ip, vo)
+        if ro.error or same(ro, c.baseline, _echoes(ip, vo)):
+            return False, last is not None
+        vk = form(base_side, variant)
+        rk = await c.attack(ip, vk)
+        if (rk.error or not same(rk, c.baseline, _echoes(ip, vk)) or same(ro, rk, _echoes(ip, vo, vk))
+                or last and not same(ro, last[1], _echoes(ip, vo, last[0]))):
+            return False, True
+        last = vo, ro
+    lost = 0
+    for value, like_base in controls:
+        for retry in (False, True):
+            r = await c.attack(ip, value)
+            base = not r.error and same(r, c.baseline, _echoes(ip, value))
+            other = not r.error and same(r, ro, _echoes(ip, value, vo))
+            if base if like_base else not base and (other or like_base is None and not r.error):
+                break
+            if base or other:            # the answer of the wrong side
+                return False, True
+            if retry:                    # neither side twice: only a lost answer is no answer, and only one of them
+                lost += 1
+                if lost > 1 or not r.error and r.status not in _LOST:
+                    return False, True
+
+    def fresh(cond: bool) -> str:
+        return form(cond, random.randrange(variants))
+    sure = await _bool_repeats(c, ip, fresh, base_side, same, (vo, ro))
+    if sure == "tentative":              # some answers did not fit: chance has to get through a second round too
+        sure = await _bool_repeats(c, ip, fresh, base_side, same, (vo, ro)) and "tentative"
+    if not sure:
+        return False, True
+    if lost:
+        sure = "tentative"
+    (vt, rt), (vf, rf) = ((vk, rk), (vo, ro)) if base_side else ((vo, ro), (vk, rk))
+    c.report(itype, ip, vo, f"boolean-based ({what}): true '{vt}' → {rt.status}, {len(rt.text)} B; false '{vf}' → "
+             f"{rf.status}, {len(rf.text)} B; baseline {c.baseline.status}, {len(c.baseline.text)} B, same as "
+             f"{'true' if base_side else 'false'}{_repeat_note(sure, how)}", ro, sure)
+    return True, True
+
+
+_LOST = (429, 502, 503, 504)   # says nothing about the value; a 500 may be the page's own answer to it
+_FRESH_CONTROLS = 8            # for a condition with few spellings: values never sent before, whose answer is known
+
+
+def _hex(s: str) -> str:
+    return "".join(f"\\{b:02x}" for b in s.encode("utf-8", "surrogateescape"))       # RFC 4515: \61 is "a"
+
+
+def _spellings(v: str) -> list[tuple[str, str, str]]:
+    """(true, false, the false one in plain letters) in the filter's own spelling: ``v`` as hex escapes with a
+    wildcard, and the same with two neighbouring letters swapped. Fewer than two pairs: ``v`` is too short or too uniform for this test.
+
+    Both sides hold the same escapes, so nothing that looks for words or numbers, or counts characters, can tell them
+    apart: to an OR search ``\\61\\6c`` is "61" and "6c". The letters beside the wildcard stay (``6c*`` is a prefix
+    search), and every pair swaps at another place: a search that reads only the first or last words sees a swap only
+    where it cuts it in two, which is one place. The wildcard is inside the value when that gives enough pairs.
+
+    The pairs depend only on ``v``: a page that stores what it gets then knows both sides after a first scan, or
+    neither. With random ones only the true side would be known, and answer like the (known) original."""
+    try:
+        v.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:           # half an emoji, "\\ud83d" in JSON: it has no bytes to write as escapes
+        return []
+    n, pairs = len(v), []
+    for i in range(n - 1):
+        places = [p for p in range(n + 1) if p < i or p > i + 2]
+        if places and v[i].lower() != v[i + 1].lower():
+            at = min(places, key=lambda p: (p in (0, n), abs(2 * p - n)))
+            swapped = v[:i] + v[i + 1] + v[i] + v[i + 2:]
+            pairs.append((at in (0, n), *(f"{_hex(t[:at])}*{_hex(t[at:])}" for t in (v, swapped)), swapped))
+    inside = [p for p in pairs if not p[0]]
+    return [p[1:] for p in (inside if len(inside) > 1 else pairs)]
+
+
+def _one_letter_off(v: str, first: bool) -> str:
+    """As long as the ``_spellings`` of ``v``, but the escape of its first or last letter is that many plain letters."""
+    if first:
+        return f"{_consonants(len(_hex(v[0])))}*{_hex(v[1:])}"
+    return f"{_hex(v[0])}*{_hex(v[1:-1])}{_consonants(len(_hex(v[-1])))}"
+
+
+def _ldap_condition(true: bool, variant: int) -> str:
+    """A filter that is always true or always false. The two sides differ only in ``|`` and ``&``, and the variants
+    swap them: a block on one of the characters does not look like a condition. Variant 2 is
+    variant 0 the other way round: a search with operators of its own that skips the parentheses reads one of the two
+    orders in another way (``& unknown *`` as "or anything")."""
+    r = "bw" + _consonants(6)
+    if variant == 1:
+        return f"(&(objectClass=*)(!(cn={r})))" if true else f"(|(cn={r})(!(objectClass=*)))"
+    return f"({'|' if true else '&'}{f'(cn={r})(objectClass=*)' if variant else f'(objectClass=*)(cn={r})'})"
+
+
+async def check_ldapi(c: Ctx, ip: InsertionPoint) -> None:
+    """The value is taken to be in ``(attribute=VALUE)``, alone or in an ``&`` / ``|`` list. 6 requests on a page that
+    ignores the value, at most 11 without a hit.
+
+    Not found when the library's error is hidden and the filter is a lone ``(attribute=VALUE)`` where the value finds
+    something but has no two pairs of ``_spellings`` (one or two characters, "aaa"), or on an integer attribute
+    (``uidNumber`` has no wildcard match), or the value finds nothing there and in that attribute
+    no entry has an "e", none an "a", or one has "45" or "65" (phone numbers)."""
+    v = ip.value
+    if await _syntax_error(c, ip, "ldapi", ("(", "\\"), LDAP_ERRORS) or not c.stable:
+        return
+    same = await _bool_same(c)
+    matches = bool(v)                    # the value may find something: a condition can take that away
+    pairs = _spellings(v) if len(v) <= 100 else []
+    if len(pairs) > 1:
+        # Only an LDAP filter that takes both the escapes and the wildcard still finds the value; with two letters
+        # swapped it finds nothing, just as unknown words and the plain swapped value do. A page that always shows the
+        # nearest match, or some match, answers those in another way. The value with its first or last letter replaced
+        # finds nothing either, but a search for any few characters in a row still finds what it found. These are new in
+        # every request: the pairs are few, and a page that picks its text per URL (a cache) repeats its answers to them.
+        # They are as long as the pairs, for a page with a length limit. The one that keeps all letters is longer, so it
+        # may be refused, but not find what the value finds.
+        nothing = ("bw" + _consonants(6), _consonants(6), pairs[0][2], pairs[1][2],
+                   *(_one_letter_off(v, i % 2 == 1) for i in range(_FRESH_CONTROLS)))
+        controls = (*((x, False) for x in nothing), (f"{_hex(v[0])}*{_hex(v[1:] + _consonants(4))}", None))
+        hit, matches = await _condition(c, ip, "ldapi", same, lambda t, n: pairs[n][not t], True,
+                                        "hex escapes and a wildcard", controls,
+                                        "in mixed order", len(pairs))
+        if hit:
+            return
+    elif v:
+        unknown = "bw" + _consonants(6)
+        r = await c.attack(ip, unknown)
+        matches = not r.error and not same(r, c.baseline, _echoes(ip, unknown))
+
+    async def inject(start: str, end: Callable[[], str], base_side: bool, what: str) -> bool:
+        def form(cond: bool, variant: int) -> str:
+            return f"{start}){_ldap_condition(cond, variant)}({end()}"
+        return (await _condition(c, ip, "ldapi", same, form, base_side, what,
+                                 tuple((form(t, 2), t == base_side) for t in (True, False)), variants=3))[0]
+
+    if matches and await inject(v, lambda: "objectClass=*", True, "&"):
+        return
+    if await inject(v, lambda: f"cn=bw{_consonants(6)}", False, "|") or matches:
+        return
+    # The value finds nothing (a failed login, an empty search): a wildcard in its place does.
+    if await inject("*", lambda: "objectClass=*", False, "wildcard, &"):
+        return
+    # A lone filter: every value with an "e" (\65, \45). False are other letters, new in every request. The controls:
+    # *45* and *65* are what is left where a backslash is dropped (LIKE, fnmatch), "%" is what \45 means as an octal
+    # escape (a JS or PCRE regex), and an "a" finds something too: there are only two ways to write the "e", and a page
+    # that picks its text per URL (a cache) repeats its answers to them.
+    def other() -> str:
+        return f"*{_hex(_consonants(4))}*"
+    await _condition(c, ip, "ldapi", same, lambda t, n: ("*\\45*" if n else "*\\65*") if t else other(), False,
+                     "wildcard and hex escape",
+                     (("*%*", True), ("*45*", True), ("*65*", True), ("*\\61*", None), ("*\\41*", None),
+                      *((other(), True) for _ in range(_FRESH_CONTROLS))), "in mixed order")
+
+
+def _xpath_condition(true: bool, variant: int) -> str:
+    """Always true or always false, with functions XPath has and SQL cannot parse (``string-length(`` is
+    "string minus length(" there), so an SQL injection answers both sides with the same error."""
+    w = _consonants(random.randint(3, 6))
+    if variant:
+        return f"starts-with('{w}','{w[:2] if true else w[1::-1]}')"
+    return f"string-length('{w}')={len(w) if true else len(w) + random.choice((-1, 1))}"
+
+
+# The value in a string literal, alone or as the last argument of a function / inside parentheses, per quote.
+_XPATH_AND = ("' and {} and 'a'='a", "') and {} and contains('a','a", '" and {} and "a"="a', '") and {} and contains("a","a')
+_XPATH_OR = ("' or {} or 'a'='b", "') or {} or contains('a','b", '" or {} or "a"="b', '") or {} or contains("a","b')
+
+
+async def check_xpathi(c: Ctx, ip: InsertionPoint) -> None:
+    """The value is taken to be in a string literal (also in parentheses or as the last argument of a function) or, for
+    digits, a bare number. 7 requests on a page that ignores the value (8 for a number), at most 14 (16) without a
+    hit."""
+    v = ip.value
+    if await _syntax_error(c, ip, "xpathi", ("'", '"'), XPATH_ERRORS) or not c.stable:
+        return
+    same = await _bool_same(c)
+    number = v.isdigit()
+
+    async def holds(start: str, form: str, base_side: bool) -> tuple[bool, bool]:
+        return await _condition(c, ip, "xpathi", same, lambda t, n: start + form.format(_xpath_condition(t, n)),
+                                base_side, form.format("…"))
+
+    hit, moved = await holds(v, _XPATH_AND[0], True)
+    if hit:
+        return
+    # "and" takes away what the value finds; "or" adds something when the page shows no match. The value alone may still
+    # match then, as the user name of a failed login does, and "or" would let it in on both sides: an unknown value goes
+    # in front of it.
+    unknown = str(random.randrange(10**8, 10**9)) if number else "bw" + _consonants(6)
+    if moved:                            # a match is gone, or only the syntax is broken: the unknown value tells
+        r = await c.attack(ip, unknown)
+        if not r.error and not same(r, c.baseline, _echoes(ip, unknown)):
+            for form in _XPATH_AND[1:] + ((" and {}",) if number else ()):
+                if (await holds(v, form, True))[0]:
+                    return
+            return
+    for form in _XPATH_OR + ((" or {}",) if number else ()):
+        if (await holds(unknown, form, False))[0]:
+            return
 
 
 # -- server-side prototype pollution -------------------------------------------------------
@@ -1641,7 +1984,7 @@ async def check_crlf(c: Ctx, ip: InsertionPoint) -> None:
 
 CHECK_FUNCS = {
     "sqli": check_sqli, "xss": check_xss, "ssti": check_ssti, "cmdi": check_cmdi,
-    "nosqli": check_nosqli, "csti": check_csti,   # "sspp" runs serially, see scan_request
+    "nosqli": check_nosqli, "ldapi": check_ldapi, "xpathi": check_xpathi, "csti": check_csti,   # "sspp" runs serially, see scan_request
     "traversal": check_traversal, "ssrf": check_ssrf, "bxss": check_bxss, "redirect": check_redirect, "crlf": check_crlf,
 }
 
@@ -1677,7 +2020,7 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
 
     ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
-              render=_make_renderer(job), log=job["log"].append)
+              render=_make_renderer(job), log=job["log"].append, found=found)
     if not ctx.stable:
         job["log"].append(f"unstable response (boolean checks skipped): {base.url}")
     points = insertion_points(base, tuple(job["insertion_points"]), job.get("headers") or ())
@@ -1693,6 +2036,7 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
         if not points:
             job["log"].append(f"none of the selected insertion points exist in {base.url}")
     job["points_total"] += len(points)
+    checks = sorted(job["checks"], key=lambda n: n not in ("ldapi", "xpathi"))       # first: see _sqli_quote_parity
     sem = asyncio.Semaphore(job["concurrency"])
 
     async def one(ip: InsertionPoint) -> None:
@@ -1705,7 +2049,7 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
                     if "xxe" in job["checks"]:
                         await _guarded(job, f"{ip.label} (xxe)", check_xml, ctx, ip)
                 else:
-                    for name in job["checks"]:
+                    for name in checks:
                         if job["state"] != "running":
                             return
                         if name == "xxe":

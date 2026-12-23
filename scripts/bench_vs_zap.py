@@ -9,7 +9,8 @@ Rules, fixed before the first measurement:
   default and would cost it every header test). Everything else is the tool's default.
 - A test counts as reported when the tool raises, on that test's own URL, an issue of the test's class (CWE).
 - Scored: the classes visible from outside (CWE below). crypto, hash, weakrand and trustbound are left out for both:
-  a black-box scanner cannot see them. ldapi and xpathi stay in although Blackwall has no such check.
+  a black-box scanner cannot see them. ldapi and xpathi stayed in although Blackwall had no such check
+  then (it has both since).
 - securecookie is left out for both: scanners merge one cookie's finding per site, so it cannot be counted per test.
 - ZAP's browser-driven DOM XSS rule (40026) is off: Blackwall's DOM scanner is a separate tool and does not run here
   either. The Benchmark's XSS tests are server-side reflections.
@@ -40,7 +41,7 @@ import httpx
 
 CWE = {"cmdi": 78, "ldapi": 90, "pathtraver": 22, "sqli": 89, "xpathi": 643, "xss": 79}
 BLACKWALL_TYPES = {"cmdi": {"cmdi"}, "pathtraver": {"path-traversal"}, "sqli": {"sqli"}, "xss": {"xss"},
-                   "ldapi": set(), "xpathi": set()}
+                   "ldapi": {"ldapi"}, "xpathi": {"xpathi"}}
 ROOT = Path(__file__).resolve().parent.parent
 
 

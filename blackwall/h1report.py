@@ -57,6 +57,8 @@ CWE = {
     "ssti": (1336, "Server-Side Template Injection"),
     "csti": (1336, "Improper Neutralization of Special Elements Used in a Template Engine (Client-Side Template Injection)"),
     "nosqli": (943, "Improper Neutralization of Special Elements in Data Query Logic (NoSQL Injection)"),
+    "ldapi": (90, "LDAP Injection"),
+    "xpathi": (643, "XPath Injection"),
     "sspp": (1321, "Improperly Controlled Modification of Object Prototype Attributes ('Prototype Pollution')"),
     "cmdi": (78, "OS Command Injection"),
     "path-traversal": (22, "Path Traversal"),
@@ -92,6 +94,10 @@ IMPACT = {
              "The template engine evaluates the attacker's expression; with most engines this leads to code execution on the server."),
     "nosqli": ("Saldırgan NoSQL sorgusunu değiştirir: kimlik doğrulamayı atlatabilir, yetkisi olmayan kayıtları okuyabilir; $where ile sunucuda JavaScript çalıştırabilir.",
                "An attacker alters the NoSQL query: they can bypass authentication, read records they should not reach and, through $where, run JavaScript on the database server."),
+    "ldapi": ("Saldırgan LDAP filtresini değiştirir: dizindeki yetkisi olmayan kayıtları okuyabilir ya da filtreyle yapılan kimlik doğrulamayı atlatabilir.",
+              "An attacker alters the LDAP filter: they can read directory entries they should not reach, or bypass authentication that relies on the filter."),
+    "xpathi": ("Saldırgan XPath ifadesini değiştirir: XML belgesinin tamamını okuyabilir ya da ifadeyle yapılan kimlik doğrulamayı atlatabilir.",
+               "An attacker alters the XPath expression: they can read the whole XML document, or bypass authentication that relies on it."),
     "sspp": ("Saldırgan sunucu sürecinin Object.prototype nesnesine özellik ekler; uygun bir gadget ile yetki atlatma, hizmet reddi ya da uzaktan kod çalıştırmaya varır.",
              "An attacker adds properties to Object.prototype in the server process; with a suitable gadget this leads to privilege escalation, denial of service or remote code execution."),
     "csti": ("Saldırgan AngularJS ifadesi enjekte eder; sandbox kaçışlarıyla kurbanın tarayıcısında JavaScript çalıştırır (XSS).",
@@ -127,7 +133,7 @@ IMPACT = {
 }
 _IMPACT_KEY = {
     "reflected-input": "xss", "reflected-xss": "xss", "xss": "xss", "xss-blind": "xss", "dom-xss": "xss", "dom-flow": "xss",
-    "dom-clobbering": "xss", "sqli": "sqli", "ssti": "ssti", "nosqli": "nosqli", "sspp": "sspp", "csti": "csti", "cmdi": "cmdi", "path-traversal": "path-traversal",
+    "dom-clobbering": "xss", "sqli": "sqli", "ssti": "ssti", "nosqli": "nosqli", "ldapi": "ldapi", "xpathi": "xpathi", "sspp": "sspp", "csti": "csti", "cmdi": "cmdi", "path-traversal": "path-traversal",
     "xxe": "xxe", "xinclude": "xxe", "ssrf": "ssrf", "oob-interaction": "ssrf", "open-redirect": "open-redirect",
     "open-redirect-active": "open-redirect", "dom-open-redirect": "open-redirect", "cors-reflect": "cors",
     "cors-null": "cors", "crlf": "crlf", "clickjacking": "clickjacking", "proto-pollution": "proto-pollution",
