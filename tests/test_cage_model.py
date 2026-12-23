@@ -583,8 +583,11 @@ def test_git_does_not_see_the_files_of_the_cage():
     assert got.stdout.split() == names
 
 
-def test_no_work_dir_is_lost_when_cages_start_together(tmp_path, listed):
-    want = {f"/p/{i}" for i in range(24)}
+def test_no_work_dir_is_lost_when_cages_start_together(tmp_path, listed, monkeypatch):
+    want, close = {f"/p/{i}" for i in range(24)}, os.close
+    # (what is cleaned up after the lock is released would meet the file that the next one is writing)
+    monkeypatch.setattr(cage.os, "close", lambda fd: (close(fd), time.sleep(0.005))[0])
+    monkeypatch.setattr(cage.os, "fsync", lambda fd: time.sleep(0.002))
     ts = [threading.Thread(target=cage._remember_workdir, args=(d,)) for d in want]
     [t.start() for t in ts]
     [t.join() for t in ts]

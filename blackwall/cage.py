@@ -466,8 +466,10 @@ def _remember_workdir(workdir: str) -> str:
                     os.fsync(f.fileno())
                 os.replace(tmp, p)
         finally:
-            os.close(lock)
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)     # (still under the lock: another start in this process has the same name for it)
+            finally:
+                os.close(lock)
     except OSError as exc:
         raise CageError(f"cannot note the work dir in {p}: {exc.strerror or exc}") from exc
     return os.path.realpath(p)
