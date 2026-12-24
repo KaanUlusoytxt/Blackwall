@@ -24,9 +24,17 @@ from test_lab_gaps import _job
 
 # -- 20, 22, 23: the config file that could not be read ---------------------------------------------------------
 @pytest.fixture
-def broken(conf):  # noqa: F811
-    conf.write_text('{"allowed_hosts": ["keep.test"],}')
-    return conf
+def broken(tmp_path, monkeypatch):
+    """The damaged file is there before the config points at it: the background loop of ``api`` reads the config too, and
+    in a directory still without a file it would write a good one and keep that as the last good settings."""
+    path = tmp_path / "cfg" / "blackwall_config.json"
+    path.parent.mkdir()
+    path.write_text('{"allowed_hosts": ["keep.test"],}')
+    monkeypatch.delenv("BLACKWALL_ALLOWED_HOSTS", raising=False)
+    with config._lock:
+        monkeypatch.setattr(config, "CONFIG_PATH", path)
+        monkeypatch.setattr(config, "_cache", dict.fromkeys(config._cache))
+    return path
 
 
 def test_an_unrelated_setting_never_replaces_a_config_that_could_not_be_read(broken, monkeypatch):
