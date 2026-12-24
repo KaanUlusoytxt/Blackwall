@@ -386,3 +386,18 @@ def test_a_decided_request_names_the_server_it_went_to():
     out = _page("""const w = %s; agDrawDone($("#ag-approvals"), [{ id: "a", run_id: "r", tool: "send_request", what: w, status: "used" }]); const r = agRequestLine(w); done([r.to, r.line, $("#ag-approvals").querySelector(".mono").textContent]);""" % json.dumps(what))
     assert out[0] == "http://127.0.0.1:20336" and "->" not in out[1] and "-\\u003e" in out[1]
     assert out[2].endswith("→ http://127.0.0.1:20336")
+
+
+# -- Issues: a click on a finding does not draw the list again
+
+def test_a_click_on_a_finding_marks_it_and_keeps_every_row():
+    out = _page("""const it = (id, x) => ({ id, name: "n" + id, severity: "low", confidence: "firm", status: "open", count: 1, host: "h", path: "/", url: "u", ...x });
+      const rows = () => [...$("#is-list").children], sel = () => rows().map((r) => r.classList.contains("sel"));
+      iss.sel = null; iss.items = [it(1), it(2), it(3)]; issRender(); const first = rows(), res = [sel()];
+      first[0].onclick(); res.push(sel()); first[2].onclick(); res.push(sel(), $("#is-d-title").textContent, rows().every((r, i) => r === first[i]));
+      iss.items = [it(1), it(2, { count: 5 }), it(3)]; issRender(); res.push(rows().map((r, i) => r === first[i]), sel());
+      iss.items = [it(1), it(3, { count: 9 })]; issRender(); res.push(rows().length, sel());
+      $("#is-close").onclick(); res.push(sel()); iss.items = []; issRender(); res.push(rows().length); done(res);""")
+    assert out[:4] == [[False] * 3, [True, False, False], [False, False, True], "n3"] and out[4] is True
+    assert out[5] == [True, False, True] and out[6] == [False, False, True]      # only the changed row is new
+    assert out[7:] == [2, [False, True], [False, False], 1]

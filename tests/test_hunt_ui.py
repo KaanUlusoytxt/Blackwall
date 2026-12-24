@@ -42,6 +42,7 @@ class El {
   insertCell() { return this.appendChild(new El("td")); }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); }
   setAttribute(k, v) { this.attrs[k] = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
   getAttribute(k) { return this.attrs[k] ?? null; }
   addEventListener(k, f) { (this.listeners[k] = this.listeners[k] || []).push(f); }
   insertAdjacentHTML() {} focus() {} getContext() { return null; }

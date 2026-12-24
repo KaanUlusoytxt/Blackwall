@@ -5,6 +5,8 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
+- Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
+
 ## v1.1.0 — 2026-12-24
 A new look with a light theme, your approval before an agent changes or deletes anything over `DELETE`, `PUT` or `PATCH`, an agent cage that keeps your Claude API key outside, LDAP and XPath injection checks, and two bug hunts over the whole code base.
 

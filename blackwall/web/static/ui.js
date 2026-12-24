@@ -737,5 +737,5 @@ window.bwUi = (() => {
   if (window.ResizeObserver) new ResizeObserver(repTabs).observe(tabs);
   $(".skip").onclick = (e) => { e.preventDefault(); focusOn(heading()); };
   setTimeout(() => { lang(); for (const n of $$("tbody, ul", $("#page"))) rove(n); isSync(); refresh(); loadScope(); loadFlows(); agLoadApprovals(); }, 0);      // answers that came before this file loaded
-  return { notice, serverState, tell, place, flows, flowShown, flowPicked, repShown, repTabs, projectChanged, paneShown, browserOpened() { home.opened = true; soon(); }, scope, badges: soon, issues: soon, approvals, agentLimits(p) { policy = p; limits(); }, lang, reveal };
+  return { notice, serverState, tell, place, rove, flows, flowShown, flowPicked, repShown, repTabs, projectChanged, paneShown, browserOpened() { home.opened = true; soon(); }, scope, badges: soon, issues: soon, approvals, agentLimits(p) { policy = p; limits(); }, lang, reveal };
 })();

@@ -3829,23 +3829,38 @@ function issRender() {
     && (!q || `${i.name} ${i.host} ${i.path}`.toLowerCase().includes(q)));
   $("#is-shown").textContent = many("is.shown", rows.length);
   if (window.bwUi) window.bwUi.issues(iss);
-  const sig = getLang() + iss.sel + "/" + iss.items.length + JSON.stringify(rows);
-  if (sig === iss.sig) return;      // polled every 4 s: an unchanged list is left alone
-  iss.sig = sig;
-  keepFocus(tb, () => {
-    tb.innerHTML = "";
-    for (const it of rows) {
-      const tr = el("tr", { "data-key": "issue:" + it.id, "aria-label": `${it.name}, ${sevLabel(it.severity)}, ${vis(it.host + it.path)}` },
-        el("td", { class: "sev-" + it.severity }, sevBadge(it.severity)), el("td", { class: "nm", text: it.name }),
-        el("td", { text: vis(it.host) }), el("td", { class: "mono", text: vis(it.path), title: vis(it.url) }),
-        el("td", {}, confBadge(it.confidence)), el("td", { class: "num", text: String(it.count) }));
-      if (it.status === "false_positive") tr.classList.add("is-fp");
-      if (iss.sel === it.id) markRow(tr, true);
-      tr.onclick = () => { iss.sel = it.id; issRender(); issShow(it); };
-      tb.appendChild(tr);
+  const lang = getLang(), sig = lang + iss.items.length + JSON.stringify(rows);
+  if (sig !== iss.sig) {      // polled every 4 s: an unchanged list is left alone
+    iss.sig = sig;
+    const had = iss.trs, trs = iss.trs = new Map();
+    for (const it of rows) {      // a row that says the same keeps its node
+      const was = had && had.get(it.id), s = lang + JSON.stringify(it);
+      trs.set(it.id, was && was.s === s ? was : { s, tr: issRow(it) });
     }
-    if (!rows.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t(iss.items.length ? "is.noneF" : "home.noIss") })));
-  }, () => tb.querySelector("tr"));
+    const nodes = rows.map((it) => trs.get(it.id).tr);
+    if (!nodes.length) nodes.push(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t(iss.items.length ? "is.noneF" : "home.noIss") })));
+    keepFocus(tb, () => { if (window.bwUi) window.bwUi.place(tb, nodes); else { tb.innerHTML = ""; for (const n of nodes) tb.appendChild(n); } }, () => tb.querySelector("tr"));
+  }
+  issMark();
+}
+// A click changes the marked row only: drawing a list of thousands again made every click slow.
+function issMark() {
+  const row = iss.trs.get(iss.sel), tr = row ? row.tr : null;
+  if (iss.selTr !== tr) {
+    if (iss.selTr) markRow(iss.selTr, false);
+    if (tr) markRow(tr, true);
+    iss.selTr = tr;
+    if (window.bwUi) window.bwUi.rove($("#is-list"));
+  }
+}
+function issRow(it) {
+  const tr = el("tr", { "data-key": "issue:" + it.id, "aria-label": `${it.name}, ${sevLabel(it.severity)}, ${vis(it.host + it.path)}` },
+    el("td", { class: "sev-" + it.severity }, sevBadge(it.severity)), el("td", { class: "nm", text: it.name }),
+    el("td", { text: vis(it.host) }), el("td", { class: "mono", text: vis(it.path), title: vis(it.url) }),
+    el("td", {}, confBadge(it.confidence)), el("td", { class: "num", text: String(it.count) }));
+  if (it.status === "false_positive") tr.classList.add("is-fp");
+  tr.onclick = () => { iss.sel = it.id; issMark(); issShow(it); };
+  return tr;
 }
 
 // Language switch: the open finding again, from the list read in the new language.
