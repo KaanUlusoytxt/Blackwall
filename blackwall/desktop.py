@@ -118,17 +118,17 @@ def run(args: argparse.Namespace) -> int:
         proxy = launch.start_proxy(args.proxy_port, args.listen_host, args.agent_proxy_port)
         web = launch.WebServer(args.listen_host, args.web_port)
         web.start()
-        return _show_window(args, webview, web_host, cleanup)
+        return _show_window(args, webview, web_host, cleanup, web)
     finally:
         cleanup()
         clean.wait(30)      # the closed window's event runs it in a thread of its own, and the process ends after this
 
 
-def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> int:
+def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup, web=None) -> int:
     """Wait for the engine, then run the window until it is closed. Returns the exit status."""
     from blackwall import cli
 
-    if not launch.wait_port(web_host, args.web_port):
+    if not launch.wait_web(web_host, args.web_port, web):
         print("Failed to start the web server.", file=sys.stderr)
         return 1
 

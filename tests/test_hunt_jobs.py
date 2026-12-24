@@ -143,7 +143,12 @@ def test_a_stalled_or_vanished_history_download_does_not_hold_the_database(api, 
 
     async def stalls_then_goes(n):
         if n == 1:
-            busy.append(await asyncio.to_thread(_checkpoint_busy))
+            # the passive scan may read for a moment as well; a download that held the database would do so to its end
+            for _ in range(50):
+                busy[:] = [await asyncio.to_thread(_checkpoint_busy)]
+                if busy == [0]:
+                    break
+                await asyncio.sleep(0.1)
             raise OSError("client went away")
     try:
         _get_export(stalls_then_goes)

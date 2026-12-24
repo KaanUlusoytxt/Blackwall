@@ -124,7 +124,7 @@ def run_headless(args: argparse.Namespace) -> int:
     try:
         web = launch.WebServer(host, args.web_port)
         web.start()
-        return _serve(args, proxy, done)
+        return _serve(args, proxy, done, web)
     finally:
         launch.close_browsers()
         launch.stop_proxy(proxy)
@@ -132,13 +132,13 @@ def run_headless(args: argparse.Namespace) -> int:
             web.stop()
 
 
-def _serve(args: argparse.Namespace, proxy, done: threading.Event) -> int:
+def _serve(args: argparse.Namespace, proxy, done: threading.Event, web=None) -> int:
     """Wait for the listeners, print where they are, then run until ``done`` is set or the proxy dies."""
     from blackwall import launch
 
     host = args.listen_host
     dial = launch.connect_host(host)
-    web_up = launch.wait_port(dial, args.web_port, stop=done)
+    web_up = launch.wait_web(dial, args.web_port, web, stop=done)
     if done.is_set():
         return 0
     if not web_up:

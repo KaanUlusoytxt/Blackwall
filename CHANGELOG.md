@@ -41,6 +41,7 @@ Interface
 - Late answers no longer replace a newer History search, Decoder result or Intercept edit, and a failed search or Clear History is reported. A History note over 2000 characters is refused instead of cut.
 - Refused values name the field and the limit instead of `[object Object]`, and status lines and tool results follow a language switch.
 - Closing Blackwall while a target did not answer left an invisible process that kept attacking and locked the data folder. Jobs are ended first now and the process ends within seconds; a project that is being opened is finished first (at most 30 s).
+- On a slow machine the start no longer gives up after 20 seconds while the web server is still starting.
 - Headless mode exits with status 1 when the proxy process has crashed. Open Browser says when the proxy is not listening (409), and a specific `--listen-host` works for all built-in browsers.
 
 Proxy and Intercept

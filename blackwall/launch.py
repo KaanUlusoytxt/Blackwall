@@ -55,6 +55,22 @@ def wait_port(host: str, port: int, timeout: float = 20.0, stop: threading.Event
     return False
 
 
+def wait_web(host: str, port: int, web=None, stop: threading.Event | None = None, timeout: float = 90.0) -> bool:
+    """``wait_port`` for the web server ``web``: a slow machine gets its time as long as the server's thread is still
+    starting, and a server that gave up (its port was taken) is noticed at once."""
+    thread = getattr(web, "thread", None)
+    if thread is None:
+        return wait_port(host, port, stop=stop)
+    deadline = time.time() + timeout
+    while time.time() < deadline and not (stop and stop.is_set()):
+        alive = thread.is_alive()
+        if wait_port(host, port, timeout=0.5, stop=stop):
+            return True
+        if not alive:
+            return False
+    return False
+
+
 def connect_host(listen_host: str) -> str:
     """Address to dial for a listening host (0.0.0.0 / :: cannot be dialled)."""
     return "127.0.0.1" if listen_host in ("0.0.0.0", "::", "") else listen_host

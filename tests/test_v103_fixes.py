@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -28,13 +29,49 @@ def _engine(folder: Path, web: int, proxy: int, agent: int) -> subprocess.Popen:
                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+def _wait_up(engine: subprocess.Popen, web: int) -> None:
+    """The engine gives a slow machine 90 s; one that has ended says why."""
+    deadline = time.time() + 100
+    while not launch.wait_port("127.0.0.1", web, 0.5):
+        assert engine.poll() is None, engine.communicate()[0]
+        assert time.time() < deadline, "the engine runs, but its web port does not open"
+
+
+class _SlowWeb:
+    def __init__(self, seconds: float, port: int, opens: bool) -> None:
+        self.thread = threading.Thread(target=self._run, args=(seconds, port, opens), daemon=True)
+        self.end = threading.Event()
+        self.thread.start()
+
+    def _run(self, seconds: float, port: int, opens: bool) -> None:
+        time.sleep(seconds)
+        if opens:
+            with socket.create_server(("127.0.0.1", port)):
+                self.end.wait(20)
+
+
+def test_a_web_server_still_starting_is_waited_for_and_a_dead_one_is_not():
+    """The engine gave up after 20 s although its web server was still starting (a busy CI machine)."""
+    port = _free_port()
+    slow = _SlowWeb(1.5, port, True)
+    assert launch.wait_web("127.0.0.1", port, slow)
+    slow.end.set()
+    t0 = time.monotonic()
+    assert not launch.wait_web("127.0.0.1", _free_port(), _SlowWeb(0.1, 0, False)) and time.monotonic() - t0 < 10
+    never = _SlowWeb(5, 0, False)
+    assert not launch.wait_web("127.0.0.1", _free_port(), never, timeout=0.6)
+    stop = threading.Event()
+    stop.set()
+    assert not launch.wait_web("127.0.0.1", _free_port(), never, stop=stop)
+
+
 def test_a_second_start_does_not_break_the_running_engine(tmp_path):
     """The second start used to publish new tokens and only then fail on the busy port: the running engine
     answered 401 to every MCP call from then on."""
     web, proxy, agent = _free_port(), _free_port(), _free_port()
     first = _engine(tmp_path, web, proxy, agent)
     try:
-        assert launch.wait_port("127.0.0.1", web, 40)
+        _wait_up(first, web)
         token = tmp_path / "blackwall_agent_token"
         before = token.read_text()
 
@@ -59,7 +96,7 @@ def test_a_second_start_does_not_break_the_running_engine(tmp_path):
         first.communicate(timeout=20)
     again = _engine(tmp_path, web, proxy, agent)      # a clean stop leaves nothing that blocks the next start
     try:
-        assert launch.wait_port("127.0.0.1", web, 40)
+        _wait_up(again, web)
     finally:
         again.terminate()
         again.communicate(timeout=20)

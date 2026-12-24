@@ -132,7 +132,9 @@ def test_probe_extracts_fields_and_stores_history(api, wire, probe_scope):
     assert row["length"] == len(b"<html><head><TITLE>\n  Admin &amp; Co \n</TITLE></head></html>")
     assert row["error"] == "" and row["time_ms"] is not None and row["ips"] == ["127.0.0.1"]
     # global researcher header on the wire; request stored in History tagged `probe`
-    assert b"x-researcher: bw-test" in wire.requests[-1].lower()
+    # (the TLS try on the plain port is recorded too, sometimes after the request)
+    sent = [r for r in wire.requests if r.startswith(b"GET / ")]
+    assert len(sent) == 1 and b"x-researcher: bw-test" in sent[0].lower()
     flows = _history(api)
     assert len(flows) > before
     assert any(f["status_code"] == 200 and f["source"] == "probe" for f in flows)
