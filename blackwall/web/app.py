@@ -349,8 +349,8 @@ agentpolicy.set_job_canceller(_agent_job_cancel)
 # Statik UI
 # ---------------------------------------------------------------------------
 _LOGIN_PAGE = """<!doctype html><html lang="{lang}"><meta charset="utf-8"><title>Blackwall</title>
-<body style="background:#080103;color:#c9b8bd;font:15px/1.5 monospace;padding:3em">
-<h1 style="color:#ff2b4a">Blackwall</h1>
+<body style="background:#0a0a0b;color:#ececee;font:15px/1.6 system-ui,sans-serif;padding:3em">
+<h1 style="font-size:22px;border-left:3px solid #ee2b3f;padding-left:12px">Blackwall</h1>
 {text}</body></html>"""
 _LOGIN_TEXT = {"en": """<p>This page needs the one-time login URL that Blackwall printed when it started
 (<code>http://127.0.0.1:PORT/login?launch=...</code>). The desktop window opens it by itself.</p>

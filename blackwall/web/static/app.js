@@ -127,8 +127,6 @@ function flowRow(f) {
 }
 function renderFlows(flows) {
   const top = flows.reduce((m, f) => Math.max(m, f.id), 0);
-  const fresh = bwLastFlowId == null ? 0 : flows.filter((f) => f.id > bwLastFlowId).length;
-  if (fresh && window.bwHorizon) window.bwHorizon.pulse(fresh);
   const rows = new Map();
   for (const f of flows) {
     const sig = getLang() + JSON.stringify(f);
@@ -1926,6 +1924,8 @@ function renderRawJob(j) {
       const cells = [row.round, r ? r.index : "", r ? r.status_line : (row.error || ""), r ? r.content_type : "",
         r ? r.size : "", r ? r.duration_ms : "", row.matched ? "✓" : ""];
       for (const c of cells) { const td = tr.insertCell(); td.textContent = String(c); }
+      const code = r && /^HTTP\/[\d.]+ (\d{3})\b/.exec(r.status_line);
+      if (code) tr.cells[2].className = statusClass(code[1]);
       if (row.matched) tr.className = "hit";
     }
   }
@@ -3178,8 +3178,8 @@ async function tgShowNode(tn) {
   if (!ok) return;
   for (const f of data.flows) {
     const tr = el("tr", {},
-      el("td", { text: String(f.id) }), el("td", { text: vis(f.method) }), el("td", { text: vis(f.path) }),
-      el("td", { text: f.error ? "ERR" : String(f.status_code ?? "—") }), el("td", { class: "num", text: String(f.resp_size ?? "—") }),
+      el("td", { text: String(f.id) }), el("td", { class: "m-" + f.method, text: vis(f.method) }), el("td", { text: vis(f.path) }),
+      el("td", { class: f.error ? "s-err" : statusClass(f.status_code), text: f.error ? "ERR" : String(f.status_code ?? "—") }), el("td", { class: "num", text: String(f.resp_size ?? "—") }),
       el("td", { text: f.source }));
     tr.onclick = () => tgOpenFlow(f.id);
     tb.appendChild(tr);
@@ -3246,7 +3246,7 @@ async function tgPoll() {
       else keepFocus(tb, () => {
         tb.innerHTML = "";
         for (const h of data.hits) {
-          const tr = el("tr", { "data-key": "hit:" + h.url }, el("td", { text: vis(h.url) }), el("td", { text: String(h.status) }),
+          const tr = el("tr", { "data-key": "hit:" + h.url }, el("td", { text: vis(h.url) }), el("td", { class: statusClass(h.status), text: String(h.status) }),
             el("td", { class: "num", text: String(h.length) }), el("td", { text: vis(h.location) }));
           tr.onclick = () => tgOpenFlow(h.flow_id);
           tb.appendChild(tr);
@@ -3314,7 +3314,7 @@ function rcRender() {
   const rows = rc.rows.filter((r) => !$("#rc-live").checked || r.status != null);
   for (const r of rows) {
     const err = r.skipped ? t("rc.skipped") : r.error;
-    tb.appendChild(el("tr", {}, el("td", { text: r.host }), el("td", { text: r.status == null ? "" : String(r.status) }),
+    tb.appendChild(el("tr", {}, el("td", { text: r.host }), el("td", { class: r.status == null ? "" : statusClass(r.status), text: r.status == null ? "" : String(r.status) }),
       el("td", { text: r.server || "" }), el("td", { text: r.title || "" }), el("td", { text: r.location || "" }),
       el("td", { text: err || "" })));
   }
@@ -3434,7 +3434,8 @@ async function issLoad() {
   issCounts();
   const badge = $("#is-badge");
   const urgent = (data.counts.high || 0) + (data.counts.medium || 0);
-  badge.hidden = !urgent;
+  const total = SEVS.reduce((n, s) => n + (data.counts[s] || 0), 0);      // the number the screen itself adds up to
+  badge.hidden = !total;
   // A new high/medium finding tears the Issues tab once (~150 ms).
   if (iss.urgent != null && urgent > iss.urgent) {
     const tab = document.querySelector('.tab[data-pane="issues"]');
@@ -3442,7 +3443,8 @@ async function issLoad() {
       setTimeout(() => tab.classList.remove("bw-tear"), 200); }
   }
   iss.urgent = urgent;
-  badge.textContent = urgent;
+  badge.textContent = total > 999 ? "999+" : total;
+  badge.title = t("home.cIssD", { h: data.counts.high || 0, m: data.counts.medium || 0 });
   $("#is-progress").textContent = data.scanned_upto < data.last_flow
     ? t("is.scanning", { a: data.scanned_upto, b: data.last_flow }) : t("is.upToDate", { n: data.last_flow });
   const hs = $("#is-host");
@@ -3723,11 +3725,11 @@ function azCell(x) {
 // one result row; a state-changing request whose replay as another identity got a (non-refusal) 2xx is marked:
 // it may have changed the target (the engine's state_changed_as_low / state_change_note)
 function azRow(r) {
-  const url = el("td", { text: `${r.method} ${r.url}` });
+  const url = el("td", {}, el("span", { class: "m-" + r.method, text: r.method }), ` ${r.url}`);
   if (r.state_changed_as_low)
     url.appendChild(el("div", { class: "az-write", title: r.state_change_note || "", text: "⚠ " + t("az.stateChanged") }));
   return el("tr", {}, el("td", { text: String(r.flow_id) }), url,
-    el("td", { text: r.skipped ? t("az.skipped") : `${r.orig_status ?? "ERR"} · ${r.orig_len} B` }), azCell(r.low), azCell(r.unauth), azCell(r.swap));
+    r.skipped ? el("td", { text: t("az.skipped") }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low), azCell(r.unauth), azCell(r.swap));
 }
 $("#az-start").onclick = async () => {
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
@@ -4469,7 +4471,7 @@ function agDrawPending(pending, list) {
   let held = null, moved = false;      // held: the control of a card that is drawn again (language switch); moved: the card with the focus goes
   for (const [id, c] of agCards) {
     if (open.has(id) && c.lang === lang && c.sig === JSON.stringify(open.get(id))) continue;
-    if (c.watch) c.watch.disconnect();
+    if (c.unwatch) c.unwatch();
     if (open.has(id)) { if (c.box.contains(document.activeElement)) held = document.activeElement.dataset.key; agCards.delete(id); continue; }
     if (!c.done) agSettle(c, (agList[1].find((a) => a.id === id) || {}).status || "expired");
     if (hover) continue;
@@ -4527,8 +4529,8 @@ function agCard(a, lang) {
   const time = (s) => (s ? fmtTime(s) : "—"), r = agRequestLine(a.what), d = a.request_details || {}, reqs = d.requests || [];
   const kept = agSeen.get(a.id) || { seen: false, open: new Set() };      // what was looked at, also after a language switch
   agSeen.set(a.id, kept);
-  Object.assign(c, { kept, closed: new Set(), left: el("div", { class: "ask-l" }), allow: btn("ag.allowOnce", "", "approve") });
-  c.foot = el("div", { class: "ask-f" }, c.left, c.allow, btn("ag.denyBtn", "strong", "deny"));
+  Object.assign(c, { kept, closed: new Set(), left: el("div", { class: "ask-l" }), allow: btn("ag.allowOnce", "strong", "approve") });
+  c.foot = el("div", { class: "ask-f" }, c.left, c.allow, btn("ag.denyBtn", "danger", "deny"));
   c.id = a.id; c.icon = el("i", { class: "i i-warn", "aria-hidden": "true" }); c.name = el("span", { class: "ask-k", text: t("ag.waiting") });
   c.end = el("div", { class: "ask-end" });
   const shown = reqs.reduce((n, q) => n + (q.times || 1), 0), total = Math.max(d.requests_total || 0, shown), one = reqs.length === 1 && total === 1;
@@ -4550,7 +4552,16 @@ function agCard(a, lang) {
   // The buttons stay in view, so a long request could be allowed unread: "allow" waits until its end was on the screen.
   if (!window.IntersectionObserver) kept.seen = true;
   if (!kept.seen) {
-    c.watch = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) { kept.seen = true; c.watch.disconnect(); agFoot(c); } }, { rootMargin: "0px 0px -64px 0px" });
+    // It has to stay there: while the screen is being built (the map above grows) the end can flash by.
+    let timer = 0, stayed = 0;
+    c.unwatch = () => { clearInterval(timer); c.watch.disconnect(); };      // a card that is drawn again must not go on counting for the new one
+    const look = () => {
+      if (document.hidden || agCards.get(a.id) !== c) { stayed = 0; return; }
+      const e = c.end.getBoundingClientRect ? c.end.getBoundingClientRect() : null, f = e && c.foot.getBoundingClientRect();
+      stayed = window.bwMapDrawn !== false && (!e || e.bottom <= f.top + 1) ? stayed + 1 : 0;
+      if (stayed >= 4) { c.unwatch(); kept.seen = true; agFoot(c); }
+    };
+    c.watch = new IntersectionObserver((es) => { clearInterval(timer); stayed = 0; if (es[es.length - 1].isIntersecting) timer = setInterval(look, 150); }, { rootMargin: "0px 0px -64px 0px" });
     c.watch.observe(c.end);
   }
   agFoot(c);
@@ -4669,7 +4680,7 @@ function agSettle(c, status) {
   const had = c.box.contains(document.activeElement);
   if (c.box.offsetHeight) c.box.style.minHeight = c.box.offsetHeight + "px";
   c.done = true;
-  if (c.watch) c.watch.disconnect();
+  if (c.unwatch) c.unwatch();
   c.box.classList.add("done");
   const result = t("ag.res." + status, null, t("ag.ap." + status, null, status)), yes = status === "approved" || status === "used";
   c.name.textContent = result;
@@ -4706,7 +4717,7 @@ function agDrawFindings(tb, list) {
   for (const f of list.slice(0, 200)) {
     const tr = document.createElement("tr");
     tr.dataset.key = "found:" + f.id;
-    agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "" : f.status === "candidate" ? "bad" : "hint");
+    agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "bad" : "hint");
     agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
     agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id);
     const pr = f.proof_result || {};
@@ -4760,7 +4771,7 @@ function agDrawFindings(tb, list) {
     tr.appendChild(rt);
     const td = document.createElement("td");
     if (f.status === "false_positive") td.appendChild(agBtn(t("ag.reopen"), "", () => agSetFinding(f.id, "open")));
-    else td.appendChild(agBtn(t("ag.fp"), "danger", () => agSetFinding(f.id, "false_positive")));
+    else td.appendChild(agBtn(t("ag.fp"), "", () => agSetFinding(f.id, "false_positive")));
     tr.appendChild(td);
     tb.appendChild(tr);
   }
@@ -4799,7 +4810,7 @@ async function agLoadTables() {
       agCell(tr, fmtTime(a.ts));
       agCell(tr, a.run_id); agCell(tr, a.tool);
       agCell(tr, JSON.stringify(a.summary) + (a.reason ? " - " + a.reason : ""));
-      agCell(tr, a.decision, a.decision === "allowed" ? "" : "bad");
+      agCell(tr, a.decision, a.decision === "allowed" ? "" : a.decision === "pending" ? "sev-medium" : "bad");
       agCell(tr, a.requests, "num");
       tb.appendChild(tr);
     }

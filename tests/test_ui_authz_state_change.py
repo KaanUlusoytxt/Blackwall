@@ -42,7 +42,7 @@ def _render(rows: list, lang: str) -> list:
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     i18n = (STATIC / "i18n.js").read_text(encoding="utf-8")
     i18n = i18n[:i18n.index("\nfunction applyStaticI18n")]       # the dictionaries, LANG and t()
-    script = (f"const LANG_WANTED = {json.dumps(lang)};\n{_DOM}\n{i18n}\n{_fn(app, 'el')}\n{_fn(app, 'azCell')}\n"
+    script = (f"const LANG_WANTED = {json.dumps(lang)};\n{_DOM}\n{i18n}\n{_fn(app, 'el')}\n{_fn(app, 'statusClass')}\n{_fn(app, 'azCell')}\n"
               f"{_fn(app, 'azRow')}\n"
               "const dump = (n) => ({ tag: n.tag, cls: n.className, title: n.attrs.title, text: n.textContent,\n"
               "  kids: n.children.map(dump) });\n"
@@ -63,11 +63,11 @@ PLAIN = {"flow_id": 8, "method": "GET", "url": "http://127.0.0.1/leaky/1", "orig
 def test_marked_row_shows_the_sign_and_the_note(lang, word):
     marked, plain = _render([ROW, PLAIN], lang)
     url = marked["kids"][1]
-    (mark,) = url["kids"]
+    (mark,) = [k for k in url["kids"] if k["tag"] == "div"]
     assert mark["cls"] == "az-write" and mark["text"].startswith("⚠ ") and word in mark["text"]
     assert mark["title"] == NOTE                                    # the engine's note, word for word
     assert marked["kids"][3]["text"].endswith(" · ⚠")             # the low replay cell that changed state
-    assert plain["kids"][1]["kids"] == [] and "⚠" not in json.dumps(plain)
+    assert not any(k["tag"] == "div" for k in plain["kids"][1]["kids"]) and "⚠" not in json.dumps(plain)
     assert [k["text"] for k in plain["kids"][:3]] == ["8", "GET http://127.0.0.1/leaky/1", "200 · 10 B"]
 
 

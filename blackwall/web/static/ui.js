@@ -1,5 +1,5 @@
 "use strict";
-// The shell: menu, command palette, start screen, message bar, signal, and the reading aids of the request views.
+// The shell: menu, command palette, start screen, message bar, and the reading aids of the request views.
 // Loads after app.js, which calls window.bwUi where the page changes and works the same without it.
 // Traffic, findings and agent data come from the tested site: they reach the page through textContent only.
 window.bwUi = (() => {
@@ -137,16 +137,43 @@ window.bwUi = (() => {
 
   // ---- request and response views -------------------------------------------
   const HTTP = /^(?:# .*\n)*\n?(?:HTTP\/[\d.]+ |\S+ .*HTTP\/[\d.]+\r?(?:\n|$))/;
+  // One line of JSON in colours: names, texts, numbers and constants. A text never runs over a line break, and an open
+  // one ends with its line, so the pattern reads every character once.
+  const JSON_BIT = /"(?:[^"\\]|\\.?)*"?|-?\d[\d.eE+-]*|\b(?:true|false|null)\b/g;
+  const JSON_BITS = 4000;      // colours for so many bits, the rest stays plain: the editor paints on every key
+  let bits = 0;
+  function json(s, line) {
+    let at = 0;
+    if (bits < JSON_BITS) for (const m of line.matchAll(JSON_BIT)) {
+      if (++bits > JSON_BITS) break;
+      const end = m.index + m[0].length;
+      if (m.index > at) s.append(line.slice(at, m.index));
+      s.append(el("span", { class: m[0][0] !== '"' ? "jn" : /^\s*:/.test(line.slice(end, end + 20)) ? "jk" : "js", text: m[0] }));
+      at = end;
+    }
+    s.append(line.slice(at));
+  }
+  // The first line: the method of a request, the status of an answer; the version steps back.
+  function first(s, line) {
+    const a = /^(HTTP\/[\d.]+)( )(\d{3}\b.*)$/.exec(line), q = a ? null : /^([A-Z]{1,20})( .*?)( HTTP\/[\d.]+\s*)$/.exec(line);
+    if (a) s.append(el("span", { class: "ver", text: a[1] }), a[2], el("span", { class: statusClass(a[3]), text: a[3] }));
+    else if (q) s.append(el("span", { class: "m-" + q[1], text: q[1] }), q[2], el("span", { class: "ver", text: q[3] }));
+    else s.textContent = line;
+  }
   // Fill `box` with the text line by line; textContent stays exactly the text (copy and save read it).
   function lines(box, text) {
     box.textContent = "";
     const all = text.split("\n"), start = all.findIndex((l) => /HTTP\/[\d.]+/.test(l));
     let blank = all.findIndex((l, i) => i > start && !l.trim());
     if (blank < 0) blank = all.length;
-    const head = el("span", { class: "hd" }), rest = el("span", { class: "bd" });
+    const head = el("span", { class: "hd" }), rest = el("span", { class: "bd" }), body = all.slice(blank + 1).join("\n");
+    const isJson = body.length < 40000 && /^\s*(?:\{\s*["}]|\[\s*(?:[[{"\]\d-]|(?:true|false|null)\b))/.test(body);
+    bits = 0;
     all.forEach((line, i) => {
       const s = el("span", { class: "l" + (i === start ? " f1" : "") }), c = line.indexOf(":");
       if (i > start && i < blank && c > 0) s.append(el("span", { class: "k", text: line.slice(0, c) }), line.slice(c));
+      else if (i === start) first(s, line);
+      else if (isJson && i > blank) json(s, line);
       else s.textContent = line;
       (i <= blank ? head : rest).append(s, i < all.length - 1 ? "\n" : "");
     });
@@ -206,7 +233,7 @@ window.bwUi = (() => {
     $("#req-view").dataset.empty = t("req.empty");
     const st = $("#his-status"), meta = $("#his-meta");
     st.hidden = !f;
-    $("#his-line").textContent = f ? vis(`${f.method} ${f.path}`) : "";
+    $("#his-line").replaceChildren(...(f ? [el("span", { class: "m-" + f.method, text: vis(f.method) }), " " + vis(f.path)] : []));
     $("#his-line").title = f ? vis(f.url) : "";
     $("#his-note-dot").hidden = !(f && (f.note || f.highlight));
     for (const id of ["#req-to-repeater", "#req-scan"]) $(id).classList.toggle("dimmed", !f);
@@ -238,7 +265,6 @@ window.bwUi = (() => {
       b.textContent = t(filtered ? "his.clearAll" : "topbar.openBrowser");
       b.onclick = () => { if (filtered) { $("#search").value = ""; $("#hf-reset").click(); } else $("#open-browser").click(); };
     }
-    if (!filtered) signal.feed(list);
     const last = list.reduce((m, f) => Math.max(m, f.id), 0);
     if (active("scanner") && last !== scanLast) { scanLast = last; scanHosts(); }      // a site that was just visited can be picked
   }
@@ -334,7 +360,6 @@ window.bwUi = (() => {
     if (main === "scanner") scanHosts();
     if (main === "repeater") repTabs();
     if (main === "agent") agRelease();
-    signal.measure();
   }
   document.addEventListener("click", (e) => {
     const g = e.target.closest("[data-go]");
@@ -538,7 +563,7 @@ window.bwUi = (() => {
       const n = rec.filter(is).length;
       if (!n) continue;
       const fill = el("b"); fill.style.width = Math.max(1.5, (n / rec.length) * 100) + "%";
-      bars.append(el("div", { class: "barl" }, el("span", { text: t(k) }), el("span", { class: "num", text: num(n) }), el("i", {}, fill)));
+      bars.append(el("div", { class: "barl " + ({ "home.st4": "s4", "home.st5": "s5", "home.stE": "s5" }[k] || "") }, el("span", { text: t(k) }), el("span", { class: "num", text: num(n) }), el("i", {}, fill)));
     }
     return [
       el("div", { class: "stats" },
@@ -579,7 +604,6 @@ window.bwUi = (() => {
         : el("button", { class: "pri bi i-browser", text: t("home.open"), onclick: () => $("#open-browser").click() }));
       box.append(...(first ? steps() : overview()).filter(Boolean));
     });
-    signal.measure();
   }
   let timer = 0;
   function soon() { clearTimeout(timer); timer = setTimeout(draw, 60); }
@@ -663,88 +687,6 @@ window.bwUi = (() => {
     else if (isBox.contains(document.activeElement)) $("#is-close").click();
   });
 
-  // ---- signal ------------------------------------------------------------------------------
-  // One peak per recent request, the newest on the right: taller = a larger response, brighter = an error.
-  // It stands behind everything and leaves the title, the buttons and the search box free.
-  const signal = (() => {
-    const cv = $("#bw-horizon"), ctx = cv.getContext("2d");
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const BASE = 52, UP = 38, DOWN = 60, STEP = 5;
-    let w = 0, peaks = [], h = [], hot = [], level = 0, raf = 0, last = 0, upA = 0, upB = 0, downA = 0, downB = 0;
-    function measure() {
-      const r = cv.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
-      w = r.width;
-      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(r.height * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(r.height * dpr); }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const x = (n, side) => n.getBoundingClientRect()[side] - r.left;
-      upA = x($("#pal-open"), "right"); upB = x($(".lang"), "left");
-      const ph = $("#page > .pane.active > .ph");
-      downA = 0; downB = w;
-      if (ph) {
-        const range = document.createRange();
-        for (const n of $$("h1, p", ph)) { range.selectNodeContents(n); downA = Math.max(downA, range.getBoundingClientRect().right - r.left); }
-        const acts = ph.querySelector(".acts");
-        if (acts && acts.children.length) downB = x(acts, "left");
-        if (!$("#bw-notice").hidden || !$("#bw-ended").hidden) downB = 0;
-      }
-      wake();
-    }
-    // 0 outside a..b, 1 inside, soft over 50 px
-    const gate = (x, a, b) => Math.max(0, Math.min(1, (x - a - 12) / 50, (b - 12 - x) / 50));
-    function goal(x, now) {
-      let y = 0, e = 0;
-      const grain = 0.3 + 0.7 * Math.abs(Math.sin(x * 12.9898) * 43758.5453 % 1);      // neighbouring bars differ, as in a sound wave
-      for (const p of peaks) {
-        const d = (x - p.x * w) / p.s;
-        if (d > 3 || d < -3) continue;
-        const v = p.a * Math.exp(-d * d);
-        y = Math.max(y, v); if (p.hot) e = Math.max(e, v);
-      }
-      return [Math.min(1, y * grain * (1 + level * 0.5) + 0.03 + 0.02 * Math.sin(now / 900 + x / 38)), e];
-    }
-    function draw(now) {
-      raf = 0;
-      if (document.hidden) return;
-      if (!still.matches) { raf = requestAnimationFrame(draw); if (now - last < 33) return; }
-      last = now;
-      level *= 0.95;
-      const scroll = Math.max(0, 1 - $("#page").scrollTop / 30), ease = still.matches ? 1 : 0.12;
-      ctx.clearRect(0, 0, w, 200);
-      for (let i = 0, x = 2; x < w; i++, x += STEP) {
-        const [y, e] = goal(x, still.matches ? 0 : now);
-        h[i] = (h[i] || 0) + (y - (h[i] || 0)) * ease; hot[i] = (hot[i] || 0) + (e - (hot[i] || 0)) * ease;
-        const up = gate(x, upA, upB), down = gate(x, downA, downB) * scroll, a = 0.22 + h[i] * 0.5 + level * 0.15;
-        ctx.fillStyle = hot[i] > 0.12 ? `rgba(255,120,152,${Math.min(1, a + 0.25)})` : `rgba(179,20,63,${Math.min(1, a)})`;
-        if (up > 0) { ctx.globalAlpha = up; ctx.fillRect(x, BASE - h[i] * UP, 3.5, h[i] * UP); }
-        if (down > 0) { ctx.globalAlpha = down * 0.8; ctx.fillRect(x, BASE, 3.5, h[i] * DOWN); }
-      }
-      ctx.globalAlpha = 1;
-      const g = ctx.createLinearGradient(0, 0, w, 0);
-      for (const [s, c] of [[0, "rgba(255,88,128,0)"], [.25, "rgba(255,88,128,.7)"], [.62, "rgba(255,227,234,.95)"], [.85, "rgba(255,88,128,.7)"], [1, "rgba(255,88,128,0)"]]) g.addColorStop(s, c);
-      ctx.fillStyle = g; ctx.shadowColor = "rgba(255,88,128,.8)"; ctx.shadowBlur = 6 + level * 12;
-      ctx.fillRect(0, BASE - 0.5, w, 1);
-      ctx.shadowBlur = 0;
-    }
-    function wake() { if (!raf && !document.hidden) raf = requestAnimationFrame(draw); }
-    function feed(list) {
-      const f = list.slice(0, 40);
-      peaks = f.map((r, i) => ({ x: 0.96 - (i / 40) * 0.92, s: 7 + (r.id % 4) * 5, hot: !!r.error || (r.status_code || 0) >= 500,
-        a: Math.min(1, 0.25 + Math.log10(1 + (r.resp_size || 0)) / 5) * (0.55 + 0.45 * Math.abs(Math.sin(r.id * 7.3))) }));
-      wake();
-    }
-    window.addEventListener("resize", () => setTimeout(measure, 0));
-    document.addEventListener("visibilitychange", wake);
-    $("#page").addEventListener("scroll", () => { if (still.matches) wake(); });
-    for (const n of $$("#bw-notice, #bw-ended")) new MutationObserver(measure).observe(n, { attributes: true, attributeFilter: ["hidden"] });
-    if (window.ResizeObserver) {      // a status text beside the buttons makes them wider
-      const ro = new ResizeObserver(measure);
-      for (const n of [cv, ...$$("#page > .pane > .ph > *")]) ro.observe(n);
-    }
-    if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
-    window.bwHorizon = { pulse(n) { level = Math.min(1, level + 0.3 + Math.min(n, 20) * 0.04); wake(); } };
-    return { feed, measure };
-  })();
-
   function lang() {
     for (const [s, k] of [["#raw-results", "raw.none"], ["#intr-payloads", "intr.noPos"], ["#ic-list", "ic.empty"], ["#oast-urls", "oast.noUrls"], ["#tg-nodes", "tg.noNodes"], ["#dec-result", "dec.none"], ["#jwt-out", "jwt.noOut"], ["#ws-messages", "ws.noMsgs"], ["#wsr-messages", "ws.noMsgs"]]) $(s).dataset.empty = t(k);
     for (const r of $$("tr.none")) r.firstChild.textContent = t(r.dataset.why);
@@ -752,7 +694,7 @@ window.bwUi = (() => {
     if (!$("#bw-ended").hidden) serverState("ended");
     if (cfg) scope(cfg);
     flowShown(current); repShown(repActive()); scanHosts(); limits();
-    home.sig = ""; draw(); signal.measure();
+    home.sig = ""; draw();
   }
   // Result tables: before the first run they say what to do.
   const NO_ROWS = {

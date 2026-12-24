@@ -464,8 +464,8 @@ def import_har(conn, har: dict, skipped: Optional[list] = None) -> int:
 
 
 # -- HTML report -------------------------------------------------------------------
-# Light variant of the Blackwall palette (printable): one red family + greys.
-SEV_COLORS = {"high": "#9b082f", "medium": "#cc3b5e", "low": "#3e0611", "info": "#4a4a4a"}
+# The light side of the interface (printable): neutral greys, red for high, amber for medium.
+SEV_COLORS = {"high": "#b3192b", "medium": "#8f5a0a", "low": "#4d4d55", "info": "#6b6b74"}
 
 
 def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str, str]:
@@ -499,22 +499,22 @@ def report_html(conn, lang: str = "tr", min_sev: str = "info", host: Optional[st
     parts = [f"""<!doctype html><html lang="{'tr' if tr else 'en'}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)}</title>
 <style>
-body {{ font: 15px/1.6 'Hanken Grotesk', system-ui, sans-serif; color: #1a0309; background: #f6efef; max-width: 980px; margin: 48px auto; padding: 0 28px; }}
-h1 {{ font: 500 34px/1.15 'Source Serif 4', Georgia, serif; letter-spacing: -.01em; margin: 0 0 6px; }}
-h2 {{ font: 500 23px/1.25 'Source Serif 4', Georgia, serif; letter-spacing: -.01em; margin: 44px 0 6px; padding-top: 16px;
-      background: linear-gradient(90deg, #9b082f 0 56px, #e3cfd3 56px 100%) top left / 100% 1px no-repeat; }}
-h3 {{ font: 600 12px/1.4 'Hanken Grotesk', system-ui, sans-serif; letter-spacing: .04em; color: #7f182e; margin: 18px 0 4px; }}
+body {{ font: 15px/1.6 'Hanken Grotesk', system-ui, sans-serif; color: #18181b; background: #f7f7f8; max-width: 980px; margin: 48px auto; padding: 0 28px; }}
+h1 {{ font: 600 28px/1.2 'Hanken Grotesk', system-ui, sans-serif; letter-spacing: -.01em; margin: 0 0 6px; }}
+h2 {{ font: 600 19px/1.3 'Hanken Grotesk', system-ui, sans-serif; letter-spacing: -.01em; margin: 44px 0 6px; padding-top: 16px;
+      background: linear-gradient(90deg, #c81e32 0 56px, #dcdce0 56px 100%) top left / 100% 1px no-repeat; }}
+h3 {{ font: 600 12px/1.4 'Hanken Grotesk', system-ui, sans-serif; letter-spacing: .04em; color: #3f3f46; margin: 18px 0 4px; }}
 p {{ margin: 4px 0 10px; }}
-.meta {{ color: #6b5a5e; font-size: 13px; }}
+.meta {{ color: #5c5c65; font-size: 13px; }}
 .sev {{ font: 600 12px 'JetBrains Mono', ui-monospace, monospace; letter-spacing: .06em; }}
 table.sum {{ border-collapse: collapse; margin: 18px 0; font: 14px 'JetBrains Mono', ui-monospace, monospace; }}
 table.sum td {{ padding: 2px 22px 2px 0; }}
 table.idx {{ border-collapse: collapse; width: 100%; font-size: 13.5px; }}
-table.idx th {{ text-align: left; font-weight: 600; color: #6b5a5e; padding: 4px 10px 6px 0; border-bottom: 1px solid #3e0611; }}
-table.idx td {{ padding: 5px 10px 5px 0; border-bottom: 1px solid #e3cfd3; vertical-align: top; }}
+table.idx th {{ text-align: left; font-weight: 600; color: #5c5c65; padding: 4px 10px 6px 0; border-bottom: 1px solid #3f3f46; }}
+table.idx td {{ padding: 5px 10px 5px 0; border-bottom: 1px solid #dcdce0; vertical-align: top; }}
 pre {{ font: 12px/1.5 'JetBrains Mono', ui-monospace, monospace; white-space: pre-wrap; word-break: break-all; margin: 4px 0;
-       padding: 10px 12px; background: linear-gradient(90deg, #ead9dc 0%, rgba(234, 217, 220, .5) 50%, transparent 88%); }}
-a {{ color: #9b082f; }}
+       padding: 10px 12px; background: #ececef; }}
+a {{ color: #b3192b; }}
 @media print {{ body {{ background: #fff; margin: 0 auto; }} h2 {{ break-before: page; }} }}
 </style></head><body>
 <h1>{esc(title)}</h1>

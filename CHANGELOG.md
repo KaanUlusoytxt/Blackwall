@@ -28,6 +28,12 @@ Security
 - The human's approval list (`GET /api/agent/approvals`) shows what exactly will be sent: header values and body, with secrets masked and every cut marked. Where later requests depend on the target's answers (recursive grep), or the engine picks a value when it sends (its own proof probes), the list says so. Agents, the audit log and the disk do not get it. An approval of a proof's replays is bound to the content of the requests, not only to their flow numbers.
 - Binary bodies and WebSocket messages given as base64 with a foreign character are refused (400) instead of being sent as something else.
 
+Interface
+- New look: a neutral dark ground. Red is kept for what deletes, what waits for you and what is proven; request methods, answer codes, headers and JSON have their own quiet colours. The wave in the header is gone, and the app icon, the exported report and the login page follow the new look.
+- **The agent's path**, on the Agent screen: a map drawn from the audit log shows which requests crossed Blackwall, which wait for your decision, which were blocked, and which findings are proven.
+- *Allow once* is enabled only after the end of the request has stayed on the screen for a moment, not when it only flashed by.
+- The number beside *Findings* counts all findings, not only the high and medium ones.
+
 Desktop window
 - A copy button no longer ends the whole app: the UI's CSP kept pywebview from loading the native copy function, and the web clipboard used instead crashed the window.
 

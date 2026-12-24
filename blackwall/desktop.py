@@ -140,7 +140,7 @@ def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> i
         width=1400,
         height=900,
         min_size=(900, 600),
-        background_color="#080103",  # avoid a white flash while loading
+        background_color="#0a0a0b",  # avoid a white flash while loading
     )
 
     window.events.closed += cleanup

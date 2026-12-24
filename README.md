@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="docs/blackwall-wordmark.svg" width="460" alt="Blackwall" />
+  <img src="docs/images/wordmark.png" width="460" alt="Blackwall" />
 
   **Web security testing for you and your AI agent. The engine sets the limits, not the model.**
 
@@ -17,7 +17,7 @@ When an agent works, the engine (Blackwall itself, not the model) decides what i
 your approval. A finding counts as proven only after the engine has reproduced it.
 
 <p align="center">
-  <img src="docs/images/agent-approval.png" alt="The Agent and approvals screen: the agent wants to send a DELETE request and waits for Allow once or Deny" width="900" />
+  <img src="docs/images/agent-approval.png" alt="The Agent and approvals screen: the agent wants to send a DELETE request and waits for Allow once or Deny; above it, a map shows what the agent reached and what Blackwall stopped" width="900" />
 </p>
 <p align="center"><sub>The agent wants to delete an order. Nothing is sent until you decide. (Screenshots use a made-up shop.)</sub></p>
 
@@ -94,7 +94,7 @@ The interface follows your browser's language, Turkish or English. You can switc
 
 <p align="center">
   <img src="docs/images/history.png" alt="History: the list of requests, with the selected request and its response below" width="49%" />
-  <img src="docs/images/findings.png" alt="Findings: issues sorted by severity, with host, path and confidence" width="49%" />
+  <img src="docs/images/findings.png" alt="Findings: issues sorted by severity, with path and confidence; the selected issue is open on the right with its evidence and fix" width="49%" />
 </p>
 
 ## Connect an AI agent

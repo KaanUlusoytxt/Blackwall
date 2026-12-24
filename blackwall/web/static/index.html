@@ -14,7 +14,7 @@
 
   <div class="app" id="app">
   <aside class="side" id="side">
-    <div class="brand"><img src="/static/blackwall.svg" alt="" width="40" height="40"><span class="tx">Blackwall</span></div>
+    <div class="brand"><span class="tx">Blackwall</span></div>
     <nav class="nav" data-i18n-aria="nav.main" aria-label="Ana menü">
 <div class="grp"><div class="its"><button class="tab item active" data-pane="home" data-i18n-title="nav.home" title="Başlangıç" aria-current="page"><i class="i i-home" aria-hidden="true"></i><span class="tx" data-i18n="nav.home">Başlangıç</span></button>
 <button class="tab item" data-pane="agent" data-i18n-title="nav.agent" title="Ajan ve onaylar"><i class="i i-agent" aria-hidden="true"></i><span class="tx" data-i18n="nav.agent">Ajan ve onaylar</span><span id="ag-badge" class="ic-badge" hidden></span></button>
@@ -49,7 +49,6 @@
   </aside>
   <div class="scrim" id="scrim"></div>
   <div class="main">
-    <canvas id="bw-horizon" aria-hidden="true"></canvas>
     <header class="topbar">
       <button class="icb" id="nav-toggle" data-i18n-title="nav.toggle" title="Menüyü aç ya da daralt" data-i18n-aria="nav.toggle" aria-label="Menüyü aç ya da daralt" aria-controls="side"><i class="i i-panel" aria-hidden="true"></i></button>
       <button class="find" id="pal-open" data-i18n-aria="top.find" aria-label="Ekran ya da eylem ara"><i class="i i-search" aria-hidden="true"></i><span data-i18n="top.find">Ekran ya da eylem ara</span><kbd>Ctrl K</kbd></button>
@@ -115,8 +114,8 @@
       <button id="req-scan" class="bi i-scanner" data-i18n="sc.scanThis" data-i18n-title="sc.scanThis" title="Bu isteği tara" data-i18n-aria="sc.scanThis" aria-label="Bu isteği tara">Bu isteği tara</button>
       <details class="pop"><summary class="btn icb" data-i18n-title="his.note" title="Not" data-i18n-aria="his.note" aria-label="Not"><i class="i i-note" aria-hidden="true"></i><span class="note-dot" id="his-note-dot" hidden></span></summary><div class="pop-b">
         <label class="f"><span data-i18n="his.color">Vurgu rengi</span><select id="ann-hl" data-i18n-title="ann.hl" title="vurgu rengi">
-            <option value="">—</option><option value="red" data-i18n="hl.red">Kırmızı</option><option value="orange" data-i18n="hl.orange">Bordo</option>
-            <option value="yellow" data-i18n="hl.yellow">Gül</option><option value="green" data-i18n="hl.green">Beyaz</option><option value="blue" data-i18n="hl.blue">Gri</option><option value="purple" data-i18n="hl.purple">Karanlık</option>
+            <option value="">—</option><option value="red" data-i18n="hl.red">Kırmızı</option><option value="orange" data-i18n="hl.orange">Turuncu</option>
+            <option value="yellow" data-i18n="hl.yellow">Sarı</option><option value="green" data-i18n="hl.green">Yeşil</option><option value="blue" data-i18n="hl.blue">Mavi</option><option value="purple" data-i18n="hl.purple">Mor</option>
           </select></label>
         <label class="f"><span data-i18n="his.note">Not</span><input id="ann-note" type="text" /></label>
         <button id="ann-save" data-i18n="ann.save">Notu kaydet</button></div></details>
@@ -1134,6 +1133,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 <section class="pane" id="pane-agent">
 <div class="ph"><div><h1 data-i18n="nav.agent">Ajan ve onaylar</h1><p data-i18n="d.agent">Ajan kapsam içinde kendi başına test eder. Riskli bir istekte durur ve sana sorar.</p></div></div>
 
+<section class="card flush gm"><div class="ch"><h2 data-i18n="gm.title">Ajanın yolu</h2><div class="gm-k"><span><i></i><b id="gm-n-ok">0</b><span data-i18n="gm.kOk">adrese geçti</span></span><span class="w"><i></i><b id="gm-n-w">0</b><span data-i18n="gm.kWait">seni bekliyor</span></span><span class="x"><i></i><b id="gm-n-x">0</b><span data-i18n="gm.kNo">engellendi</span></span><span class="p"><i></i><b id="gm-n-p">0</b><span data-i18n="gm.kProven">kanıtlı açık</span></span></div><span id="gm-cut" class="hint" data-i18n="gm.cut" hidden>Yalnız son 2000 kayıt</span><select id="gm-run" data-i18n-aria="ag.th.run" aria-label="Çalıştırma" hidden></select></div><div class="gm-s"><div class="gm-b" id="gm-body"></div></div></section>
 <span id="ag-pend-count" class="sr"></span>
 <div class="ag">
 <div class="stack">
@@ -1145,7 +1145,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 </div>
 <section class="card"><div class="ch"><h2 data-i18n="ag.limits">Ajanın sınırları</h2></div><div class="rows" id="ag-limits"></div></section>
 </div>
-<section class="card "><div class="ch"><h2 id="ag-findings-h" data-i18n="ag.findings">Bulgular</h2><span id="ag-find-count" class="hint"></span></div><div class="cb">
+<section class="card" id="ag-find-card"><div class="ch"><h2 id="ag-findings-h" data-i18n="ag.findings">Bulgular</h2><span id="ag-find-count" class="hint"></span></div><div class="cb">
 <p class="hint" data-i18n-html="ag.findingsHint">Ajanın bulgusu, motor kanıtını yeniden üretene kadar bir <b>adaydır</b> (tekrarlar Geçmiş'te, kaynak <code>proof</code>); yalnız <b>kanıtlanmış</b> bulgular sayılır. Yanlış olanı <b>yanlış pozitif</b> işaretle.</p><div class="tw"><table class="ss-table ag-find-table"><thead><tr><th data-i18n="ag.th.status">Durum</th><th data-i18n="ag.th.title">Başlık</th><th data-i18n="th.host">Host</th><th data-i18n="ag.th.run">Çalıştırma</th><th data-i18n="ag.th.proof">Kanıt</th><th data-i18n="ag.th.replays">Tekrarlar</th><th data-i18n="ag.th.retest">Tekrar test</th><th></th></tr></thead><tbody id="ag-findings"></tbody></table></div>
 </div></section>
 <section class="card flush"><div class="ch"><h2 data-i18n="ag.runs">Çalıştırmalar</h2></div><div class="cb">
@@ -1175,7 +1175,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 
 <details class="about"><summary data-i18n="ag.about">Sınırlar neyi kapsar</summary><p class="hint" data-i18n-html="ag.intro">Bir AI ajanı (MCP) kendi itaatine bırakılmaz, motor tarafından sınırlanır: çağrıları ajan token'ını taşır, aşağıdaki bütçeden düşer ve politika <code>ask</code> diyorsa onayını bekler. Ajan bu sekmeyi değiştiremez. UI token'ıyla (bu sayfa) yapılan çağrılar hiç sınırlanmaz.</p><p class="hint" id="ag-scope-note" data-i18n-html="ag.scopeNote"><b>Bu limitlerin kapsadığı:</b> yalnız MCP araç çağrıları (motor API'si). Ajan tarayıcısı ve kafesteki ajanın proxy üzerinden gönderdiği trafik kapsama tabidir ve Geçmiş'e yazılır, ancak bütçeden <b>düşmez</b>, onay istemez ve audit satırı yazmaz. Tek istisna <b>DELETE / PUT / PATCH = deny</b> ya da <b>ask</b>: ikisi de, method-override header'ları dahil ajan proxy dinleyicisinde (ajan tarayıcısı, kafesteki ajan) ret olarak uygulanır; <b>ask</b> onayı yalnız <code>send_request</code> yolunda sorulur. Bütçe bu yolda sert bir sınır değildir.</p></details>
 </div></details>
-<section class="card flush"><div class="ch"><h2 data-i18n="ag.audit">Audit kaydı</h2><button id="ag-refresh" class="mini" data-i18n="ag.refresh">Yenile</button><a id="ag-export" class="btn mini" href="/api/agent/audit?format=jsonl&limit=10000" download data-i18n="ag.export">JSONL dışa aktar</a></div><div class="cb">
+<section class="card flush" id="ag-audit-card"><div class="ch"><h2 data-i18n="ag.audit">Audit kaydı</h2><button id="ag-refresh" class="mini" data-i18n="ag.refresh">Yenile</button><a id="ag-export" class="btn mini" href="/api/agent/audit?format=jsonl&limit=10000" download data-i18n="ag.export">JSONL dışa aktar</a></div><div class="cb">
 <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ag.th.time">Zaman</th><th data-i18n="ag.th.run">Çalıştırma</th><th data-i18n="ag.th.tool">Araç</th><th data-i18n="ag.th.summary">Özet</th><th data-i18n="ag.th.decision">Karar</th><th class="num" data-i18n="ag.th.req">İstek</th></tr></thead><tbody id="ag-audit"></tbody></table></div>
 </div></section>
 </section>
@@ -1312,5 +1312,6 @@ Content-Type: text/html; charset=utf-8</textarea>
   <script src="/static/i18n.js"></script>
   <script src="/static/app.js"></script>
   <script src="/static/ui.js"></script>
+  <script src="/static/graph.js"></script>
 </body>
 </html>

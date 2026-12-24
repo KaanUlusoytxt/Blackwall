@@ -163,13 +163,37 @@ def test_a_long_body_says_how_much_is_left():
 
 
 def test_allow_waits_until_the_end_of_the_request_was_on_the_screen():
-    out = _page(_ASK + """let seen; window.IntersectionObserver = class { constructor(f) { seen = f; } observe() {} disconnect() {} };
+    out = _page(_ASK + """let seen; globalThis.setInterval = (f, ms) => { const id = { on: true }; (async () => { for (;;) { await sleep(ms); if (!id.on) return; f(); } })(); return id; }; globalThis.clearInterval = (id) => { if (id) id.on = false; };
+      window.IntersectionObserver = class { constructor(f) { seen = f; } observe() {} disconnect() {} };
       const c = card("a1", [req()]), [rest, allow, deny] = c.querySelectorAll("button"), posts = () => calls.filter((x) => x.method === "POST").map((x) => x.url.split("/").pop());
       calls.length = 0; allow.onclick({ detail: 1 }); allow.onclick({ detail: 0 }); await sleep(); const early = [posts(), allow.attrs["aria-disabled"], rest.textContent === t("ag.seeRest")];
-      seen([{ isIntersecting: false }]); allow.onclick({ detail: 1 }); await sleep(); early.push(posts()); seen([{ isIntersecting: true }]);
+      seen([{ isIntersecting: false }]); allow.onclick({ detail: 1 }); await sleep(); early.push(posts());
+      seen([{ isIntersecting: true }]); await sleep(200); seen([{ isIntersecting: false }]); await sleep(700); early.push(allow.attrs["aria-disabled"]);      // it only flashed by
+      window.bwMapDrawn = false; seen([{ isIntersecting: true }]); await sleep(800); early.push(allow.attrs["aria-disabled"]); window.bwMapDrawn = true; await sleep(800);
       const after = "aria-disabled" in allow.attrs; allow.onclick({ detail: 1 }); await sleep(20); const allowed = posts();
       agDrawPending([], []); calls.length = 0; const d = card("a2", [req()]).querySelectorAll("button"); d[2].onclick({ detail: 1 }); await sleep(); done([early, after, allowed, posts()]);""")
-    assert out == [[[], "true", True, []], False, ["approve"], ["deny"]]      # a refusal never waits
+    assert out == [[[], "true", True, [], "true", "true"], False, ["approve"], ["deny"]]      # a refusal never waits
+
+
+_LOCK = _ASK + """globalThis.setInterval = (f, ms) => { const id = { on: true }; (async () => { for (;;) { await sleep(ms); if (!id.on) return; f(); } })(); return id; }; globalThis.clearInterval = (id) => { if (id) id.on = false; };
+  let seen, end = 0; window.IntersectionObserver = class { constructor(f) { seen = f; } observe() {} disconnect() {} };
+  El.prototype.getBoundingClientRect = function () { return this.classList.contains("ask-end") ? { top: end, bottom: end } : { top: 500, bottom: 560 }; };
+  const a = ask("a1", det([req()])), locked = () => "aria-disabled" in box.children[0].querySelectorAll("button").find((b) => b.dataset.key === "approve:a1").attrs;
+  const press = async () => { calls.length = 0; box.children[0].querySelectorAll("button").find((b) => b.dataset.key === "approve:a1").onclick({ detail: 0 }); await sleep(20); return calls.filter((c) => c.method === "POST").length; };
+"""
+
+
+def test_allow_stays_locked_while_the_end_is_behind_the_buttons():
+    out = _page(_LOCK + """end = 507; agDrawPending([a], []); seen([{ isIntersecting: true }]); await sleep(900); const behind = [locked(), await press()];
+      end = 480; await sleep(900); done([behind, locked()]);""")
+    assert out == [[True, 0], False]
+
+
+def test_a_card_that_is_drawn_again_does_not_go_on_counting():
+    """The old card has left the page: its positions are all 0, which must not pass for "the end is above the buttons"."""
+    out = _page(_LOCK + """engine = (m, u) => u === "/api/agent/approvals" ? { approvals: [a] } : undefined; end = 507; agDrawPending([a], []); seen([{ isIntersecting: true }]); await sleep(200); setLang("tr"); agDrawPending([a], []); end = 0; await sleep(900);
+      const again = [locked(), await press()]; seen([{ isIntersecting: true }]); doc.hidden = true; await sleep(900); const hidden = locked(); doc.hidden = false; await sleep(900); done([again, hidden, locked()]);""")
+    assert out == [[True, 0], True, False]
 
 
 def test_an_unchanged_approval_is_not_drawn_again():
