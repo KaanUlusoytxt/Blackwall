@@ -76,12 +76,14 @@ def until(f, text: str, seconds: float = 30) -> str:
 
 
 # A program that goes on after Ctrl+C, like a REPL, and echoes what it is told.
+# (os.write, here and below: a signal in the middle of a print, whose handler prints, is a RuntimeError)
 REPL = """
-import signal, sys
-signal.signal(signal.SIGINT, lambda *a: print("INT", flush=True))
-print("ready", flush=True)
+import os, signal, sys
+say = lambda text: os.write(1, (text + chr(10)).encode())
+signal.signal(signal.SIGINT, lambda *a: say("INT"))
+say("ready")
 for line in sys.stdin:
-    print("echo " + line.strip(), flush=True)
+    say("echo " + line.strip())
 """
 
 
@@ -117,19 +119,20 @@ def test_ctrl_c_three_times_ends_the_cage_and_says_so(cage_proc):
 COUNTS = """
 import os, signal, sys
 got = []
+say = lambda text: os.write(1, (text + chr(10)).encode())
 def press(*a):
     got.append(1)
-    print("INT", len(got), flush=True)
+    say(f"INT {len(got)}")
     if len(got) == 2 and sys.argv[1:] != ["3"]:
         os._exit(5)
 def term(*a):
-    print("TERM", flush=True)
+    say("TERM")
     os._exit(6)
 signal.signal(signal.SIGINT, press)
 signal.signal(signal.SIGTERM, term)
-print("ready", flush=True)
+say("ready")
 for line in sys.stdin:
-    print("echo", line.strip(), len(got), flush=True)
+    say(f"echo {line.strip()} {len(got)}")
 """
 
 
@@ -143,6 +146,50 @@ def test_a_quick_second_ctrl_c_reaches_the_command(cage_proc):
     p.send_signal(signal.SIGINT)
     until(p.stdout, "INT 2")
     assert p.wait(30) == 5
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_a_ctrl_c_while_the_command_starts_reaches_it(when):
+    """The command ran before the helper had its handlers: a press in between ended the helper, and with it the cage."""
+    code = textwrap.dedent("""
+        import os, signal, subprocess, sys
+        from blackwall import cage
+        real, when = subprocess.Popen, sys.argv[1]
+        def press():
+            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), cage.INT_RELAY)
+        def popen(*a, **k):
+            if when == "before":
+                press()
+            p = real(*a, stdout=subprocess.PIPE, **k)
+            p.stdout.readline()          # it is ready
+            if when == "after":
+                press()
+            return p
+        subprocess.Popen = popen
+        command = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(7)); print(1, flush=True); time.sleep(20)"
+        print(cage._run_as_init([sys.executable, "-c", command], dict(os.environ), "/", True, False))
+    """)
+    out = subprocess.run([sys.executable, "-c", code, when], env={**os.environ, "PYTHONPATH": ROOT}, capture_output=True, text=True, timeout=60)
+    assert out.stdout == "7\n", out.stderr
+
+
+def test_a_ctrl_c_that_another_thread_gets_reaches_the_command():
+    """The helper slept in waitpid: a signal the kernel gave to one of its other threads waited for the next one."""
+    code = textwrap.dedent("""
+        import os, signal, sys, threading, time
+        from blackwall import cage
+        def press():
+            time.sleep(1.5)
+            signal.pthread_kill(threading.get_ident(), cage.INT_RELAY)
+            time.sleep(60)
+        threading.Thread(target=press, daemon=True).start()
+        command = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(7)); time.sleep(20)"
+        print(cage._run_as_init([sys.executable, "-c", command], dict(os.environ), "/", True, False), flush=True)
+        os._exit(0)
+    """)
+    out = subprocess.run([sys.executable, "-c", code], env={**os.environ, "PYTHONPATH": ROOT}, capture_output=True, text=True, timeout=60)
+    assert out.stdout == "7\n", out.stderr
 
 
 @needs_cage
@@ -196,9 +243,9 @@ def test_nohup_holds_for_the_cage_too(cage_proc):
 @needs_cage
 def test_a_command_with_its_own_grace_ends_at_the_first_ctrl_c(cage_proc):
     """hunt-1: the launcher's 5 s were over before the agent could write its report."""
-    slow = ('import signal, sys, time\n'
-            'def bye(*a): time.sleep(0.3); print("report", flush=True); sys.exit(4)\n'
-            'signal.signal(signal.SIGINT, bye); print("ready", flush=True)\n'
+    slow = ('import os, signal, sys, time\n'
+            'def bye(*a): time.sleep(0.3); os.write(1, b"report"); os._exit(4)\n'
+            'signal.signal(signal.SIGINT, bye); os.write(1, b"ready")\n'
             'while True: time.sleep(0.05)')
     p = cage_proc(sys.executable, "-c", slow, patch="cage.KILL_GRACE_S = 0.01", args="a.kill_grace_s = 60")
     until(p.stdout, "ready")

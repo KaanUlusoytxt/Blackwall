@@ -48,6 +48,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -1721,6 +1722,57 @@ def _new_session_keyring() -> None:
             raise OSError(err, f"cannot start a new session keyring: {os.strerror(err)}")
 
 
+def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: bool) -> int:
+    """Run the command and pass the launcher's signals on to it, as pid 1 of the cage; returns its exit code. The handlers
+    are there before the command is: a signal that comes while it starts is kept for it, and never ends this process
+    (and with it the cage). As functions, not ``SIG_IGN``, they are back to the default in the command."""
+    child: subprocess.Popen | None = None
+    early: list[int] = []
+    last: dict[int, float] = {}
+
+    def forward(signum, frame):   # noqa: ANN001
+        if child is None:
+            early.append(signum)
+            return
+        now = time.monotonic()
+        if signum == INT_RELAY:
+            signum = signal.SIGINT          # every press counts: a program may end on the second one
+        elif now - last.get(signum, -10.0) < 1.0:
+            return                          # the launcher and the terminal can both deliver one signal
+        last[signum] = now
+        if child.returncode is None:        # (not ``send_signal``: it polls, and could take the status from the loop below)
+            with contextlib.suppress(OSError):
+                os.kill(child.pid, signum)
+    # The terminal sends a Ctrl+C to the launcher and to this process: only the launcher's word is passed on, so one press
+    # is one signal, however close the next one is.
+    for s in (INT_RELAY, signal.SIGTERM, *(() if nohup else (signal.SIGHUP,))):
+        signal.signal(s, forward)
+    for s in (signal.SIGINT, signal.SIGCHLD):
+        signal.signal(s, lambda signum, frame: None)
+    # The kernel may hand a signal to any thread here, and then a ``waitpid`` in this one sleeps on and the handler never
+    # runs. So each signal also writes a byte to a pipe, and this thread waits for that.
+    wake, wake_w = os.pipe()
+    os.set_blocking(wake, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    # New session = no controlling terminal (TIOCSTI on the caller's tty is refused) unless --tty.
+    child = subprocess.Popen(cmd, env=env, cwd=cwd, start_new_session=new_session)
+    while early:
+        forward(early.pop(0), None)
+    # As pid 1 this process inherits every orphan of the cage: without a wait for them all, a daemon that was stopped
+    # would look alive (a zombie) until the cage ends.
+    while child.returncode is None:
+        pid, status = os.waitpid(-1, os.WNOHANG)
+        if pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+        elif not pid:
+            select.select([wake], [], [])
+            with contextlib.suppress(BlockingIOError):
+                os.read(wake, 4096)
+    rc = child.returncode
+    return 128 - rc if rc < 0 else rc
+
+
 def inner_main() -> int:
     spec_file = os.environ.pop(SPEC_ENV)
     try:
@@ -1749,39 +1801,10 @@ def inner_main() -> int:
         env = dict(spec["env"], HOME=spec["home"])
         if "PWD" in env:
             env["PWD"] = spec["cwd"]    # where the command starts, not where the caller was
-        if not spec["nohup"]:           # (ignored since the launcher's exec; the command would inherit that)
-            signal.signal(signal.SIGHUP, signal.SIG_DFL)
-        # New session = no controlling terminal (TIOCSTI on the caller's tty is refused) unless --tty.
-        child = subprocess.Popen(cmd, env=env, cwd=spec["cwd"], start_new_session=not spec.get("tty"))
+        return _run_as_init(cmd, env, spec["cwd"], new_session=not spec.get("tty"), nohup=spec["nohup"])
     except OSError as exc:
         print(f"blackwall cage: cannot run {spec['cmd'][0]!r}: {exc}", file=sys.stderr)
         return 127
-
-    last: dict[int, float] = {}
-
-    def forward(signum, frame):   # noqa: ANN001
-        now = time.monotonic()
-        if signum == INT_RELAY:
-            signum = signal.SIGINT          # every press counts: a program may end on the second one
-        elif now - last.get(signum, -10.0) < 1.0:
-            return                          # the launcher and the terminal can both deliver one signal
-        last[signum] = now
-        if child.returncode is None:        # (not ``send_signal``: it polls, and could take the status from the loop below)
-            with contextlib.suppress(OSError):
-                os.kill(child.pid, signum)
-    # The terminal sends a Ctrl+C to the launcher and to this process: only the launcher's word is passed on, so one press
-    # is one signal, however close the next one is.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    for s in (INT_RELAY, signal.SIGTERM, *(() if spec["nohup"] else (signal.SIGHUP,))):
-        signal.signal(s, forward)
-    # As pid 1 this process inherits every orphan of the cage: without a wait for them all, a daemon that was stopped
-    # would look alive (a zombie) until the cage ends.
-    while child.returncode is None:
-        pid, status = os.waitpid(-1, 0)
-        if pid == child.pid:
-            child.returncode = os.waitstatus_to_exitcode(status)
-    rc = child.returncode
-    return 128 - rc if rc < 0 else rc
 
 
 if __name__ == "__main__":
