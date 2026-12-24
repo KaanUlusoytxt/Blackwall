@@ -635,6 +635,7 @@ window.bwUi = (() => {
       ...(current ? [act("pal.selRep", "repeater", () => $("#req-to-repeater").click()), act("pal.selScan", "scanner", () => $("#req-scan").click())] : []),
       act("pal.refresh", "history", () => { go("history"); loadFlows(); }),
       act("pal.report", "report", () => { go("report"); $("#rp-view").click(); }),
+      act(getTheme() === "light" ? "top.toDark" : "top.toLight", getTheme() === "light" ? "moon" : "sun", switchTheme),
       act("pal.lang", "globe", () => setLang(getLang() === "tr" ? "en" : "tr")),
     ];
   }

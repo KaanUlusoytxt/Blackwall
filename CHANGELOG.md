@@ -30,6 +30,7 @@ Security
 
 Interface
 - New look: a neutral dark ground. Red is kept for what deletes, what waits for you and what is proven; request methods, answer codes, headers and JSON have their own quiet colours. The wave in the header is gone, and the app icon, the exported report and the login page follow the new look.
+- A light theme. The sun or moon at the top right switches it (also in the Ctrl K search), and the choice is kept.
 - **The agent's path**, on the Agent screen: a map drawn from the audit log shows which requests crossed Blackwall, which wait for your decision, which were blocked, and which findings are proven.
 - *Allow once* is enabled only after the end of the request has stayed on the screen for a moment, not when it only flashed by.
 - The number beside *Findings* counts all findings, not only the high and medium ones.

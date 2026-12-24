@@ -134,13 +134,14 @@ def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> i
     print(f"Web UI : http://{web_host}:{args.web_port}")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
 
+    from blackwall import uiprefs      # after the data directory is known
     window = webview.create_window(
         "Blackwall",
         url=launch.login_url(args.listen_host, args.web_port),   # one-time secret -> UI cookie, then redirects to /
         width=1400,
         height=900,
         min_size=(900, 600),
-        background_color="#0a0a0b",  # avoid a white flash while loading
+        background_color="#f4f4f6" if uiprefs.theme() == "light" else "#0a0a0b",  # no flash while loading
     )
 
     window.events.closed += cleanup

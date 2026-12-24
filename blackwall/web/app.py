@@ -349,9 +349,10 @@ agentpolicy.set_job_canceller(_agent_job_cancel)
 # Statik UI
 # ---------------------------------------------------------------------------
 _LOGIN_PAGE = """<!doctype html><html lang="{lang}"><meta charset="utf-8"><title>Blackwall</title>
-<body style="background:#0a0a0b;color:#ececee;font:15px/1.6 system-ui,sans-serif;padding:3em">
+<body style="{ground};font:15px/1.6 system-ui,sans-serif;padding:3em">
 <h1 style="font-size:22px;border-left:3px solid #ee2b3f;padding-left:12px">Blackwall</h1>
 {text}</body></html>"""
+_GROUND = {"dark": "background:#0a0a0b;color:#ececee", "light": "background:#f4f4f6;color:#18181b"}
 _LOGIN_TEXT = {"en": """<p>This page needs the one-time login URL that Blackwall printed when it started
 (<code>http://127.0.0.1:PORT/login?launch=...</code>). The desktop window opens it by itself.</p>
 <p>Lost it? Restart Blackwall, or ask a logged-in session for a new one
@@ -363,7 +364,7 @@ _LOGIN_TEXT = {"en": """<p>This page needs the one-time login URL that Blackwall
 
 def _login_hint(request: Request) -> HTMLResponse:
     lang = req_lang(request, "en")
-    return HTMLResponse(_LOGIN_PAGE.format(lang=lang, text=_LOGIN_TEXT[lang]), status_code=401,
+    return HTMLResponse(_LOGIN_PAGE.format(lang=lang, ground=_GROUND[uiprefs.theme()], text=_LOGIN_TEXT[lang]), status_code=401,
                         headers={"cache-control": "no-store", "vary": "Cookie, Accept-Language"})
 
 
@@ -379,7 +380,11 @@ def index(request: Request):
     one-time launch secret (a browser that already has the cookie gets the page; anyone else a hint)."""
     if not _is_human_browser(request) or not security.cookie_token_ok(request.cookies.get(security.TOKEN_COOKIE, "")):
         return _login_hint(request)
-    resp = FileResponse(STATIC_DIR / "index.html")
+    if uiprefs.theme() == "light":      # in the page itself: a script would repaint a dark page
+        page = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        resp = HTMLResponse(page.replace("<html ", '<html data-theme="light" ', 1))
+    else:
+        resp = FileResponse(STATIC_DIR / "index.html")
     resp.headers["cache-control"] = "no-store"
     return resp
 

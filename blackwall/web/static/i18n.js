@@ -949,6 +949,8 @@ const I18N = {
     "nav.scopeMore": "+{n} adres",
     "top.find": "Ekran ya da eylem ara",
     "top.lang": "Dil",
+    "top.toLight": "Açık temaya geç",
+    "top.toDark": "Koyu temaya geç",
     "ui.close": "Kapat",
     "ui.copy": "Kopyala",
     "ui.copied": "Kopyalandı",
@@ -2223,6 +2225,8 @@ const I18N = {
     "nav.scopeMore": "+{n} more",
     "top.find": "Search screens and actions",
     "top.lang": "Language",
+    "top.toLight": "Switch to the light theme",
+    "top.toDark": "Switch to the dark theme",
     "ui.close": "Close",
     "ui.copy": "Copy",
     "ui.copied": "Copied",
@@ -2570,7 +2574,7 @@ const I18N = {
 // window starts with an empty localStorage every time. What is missing here is filled from the copy; without an answer
 // localStorage alone does the work. "bw-lang" is plain text there, every other value JSON.
 const bwPrefs = (() => {
-  const OWN = ["bw-target", "bw-home-skip"];      // these belong to the open project: never sent, never filled
+  const OWN = ["bw-target", "bw-home-skip", "bw-theme"];      // never sent from here, never filled: the first two belong to the open project, the theme comes with the page
   const ours = (k) => /^bw-[a-z0-9-]{1,40}$/.test(k) && !OWN.includes(k);
   const applied = [];      // [key, what shows it on the page]
   let copy = {}, due = {}, timer = 0, line = Promise.resolve();
@@ -2610,7 +2614,7 @@ const bwPrefs = (() => {
   }
   if (typeof window !== "undefined" && window.addEventListener) window.addEventListener("pagehide", send);
   Promise.resolve().then(load).catch(() => {});
-  return { get, set, onFill(k, show) { applied.push([k, show]); } };
+  return { get, set, now(k, v) { due[k] = v; send(); }, onFill(k, show) { applied.push([k, show]); } };
 })();
 
 // No choice in localStorage: the cookie (the login puts the saved language there), then the browser's language (Turkish,
@@ -2679,3 +2683,19 @@ bwPrefs.onFill("bw-lang", () => { if (bwPrefs.get("bw-lang") !== LANG) setLang(b
   const sel = document.getElementById("lang-select");
   if (sel) { sel.value = LANG; sel.onchange = () => setLang(sel.value); }
 })();
+
+// The theme: the page comes with the saved one (web/app.py). The engine keeps it, no browser has a copy of its own.
+function getTheme() { return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark"; }
+function showTheme(theme) {
+  const light = theme === "light", b = document.getElementById("theme-toggle"), key = light ? "top.toDark" : "top.toLight";
+  document.documentElement.setAttribute("data-theme", light ? "light" : "dark");
+  if (!b) return;
+  b.setAttribute("data-i18n-title", key); b.setAttribute("title", t(key));
+  b.setAttribute("data-i18n-aria", key); b.setAttribute("aria-label", t(key));
+  const i = b.querySelector(".i"); if (i) i.className = "i " + (light ? "i-moon" : "i-sun");
+  b.onclick = switchTheme;
+}
+function switchTheme() { const next = getTheme() === "light" ? "dark" : "light"; bwPrefs.now("bw-theme", next); showTheme(next); }
+if (document.documentElement.getAttribute) showTheme(getTheme());
+window.switchTheme = switchTheme;
+window.getTheme = getTheme;

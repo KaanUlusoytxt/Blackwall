@@ -3,7 +3,7 @@
 The desktop window runs in private mode, so its localStorage is empty at every start. A persistent browser profile
 would put the UI's token cookie (QtWebEngine writes session cookies too) and captured traffic (the HTTP cache of
 ``/api`` answers) on disk; these few display settings are kept here instead. No secrets, no engine settings: nothing in the engine reads them but the
-login, which sets the language cookie. Not in a project file: they belong to the person, not to the project.
+login (it sets the language cookie) and the start page and window (the theme, so nothing flashes in the other one). Not in a project file: they belong to the person, not to the project.
 """
 from __future__ import annotations
 
@@ -73,3 +73,7 @@ def update(changes: dict) -> dict:
 def lang() -> str | None:
     v = load().get("bw-lang")
     return v if v in ("tr", "en") else None
+
+
+def theme() -> str:
+    return "light" if load().get("bw-theme") == "light" else "dark"
