@@ -688,3 +688,22 @@ def test_a_frame_header_counts_only_when_it_works(headers, framed):
 def test_hsts_counts_only_when_it_is_on(value, on):
     [i] = _found(_flow("<html>", headers=[("Strict-Transport-Security", value)]), "hsts-missing") or [None]
     assert (i is None) == on and (on or value in i["evidence"])
+
+
+def test_clear_deletes_the_findings_and_does_not_scan_again():
+    out = _page("""let sure = false; const asked = []; global.confirm = (m) => { asked.push(m); return sure; };
+      const sent = () => calls.filter((c) => c.method === "DELETE").map((c) => c.url);
+      await $("#is-clear").onclick(); const no = sent(); sure = true; iss.sel = 1; $("#is-detail").hidden = false;
+      await $("#is-clear").onclick(); done([no, sent(), iss.sel, $("#is-detail").hidden, asked[0]]);""")
+    assert out[:4] == [[], ["/api/issues"], None, True] and "not scanned again" in out[4]
+
+
+def test_cleared_findings_stay_away_until_new_traffic(api, conn, monkeypatch):
+    real = passive.scan_new
+    monkeypatch.setattr(passive, "scan_new", lambda *a, **k: 0)
+    _add(conn, "/a")
+    assert real(conn) == 1 and api.get("/api/issues").json()["issues"]
+    assert api.delete("/api/issues").status_code == 200
+    assert real(conn) == 0 and api.get("/api/issues?include_fp=true").json()["issues"] == []
+    _add(conn, "/b")
+    assert real(conn) == 1 and {i["count"] for i in api.get("/api/issues").json()["issues"]} == {1}      # counted from here

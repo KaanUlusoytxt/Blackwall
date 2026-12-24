@@ -5,6 +5,7 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
+- Issues: a "Clear" button that deletes the findings without scanning History again.
 - Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
 
 ## v1.1.0 — 2026-12-24

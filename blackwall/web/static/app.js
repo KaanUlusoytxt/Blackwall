@@ -3909,14 +3909,16 @@ $("#is-to-report").onclick = () => document.querySelector('.tab[data-pane="repor
 $("#is-host").onchange = issRender;
 $("#is-fp").onchange = issLoad;
 $("#is-passive").onchange = async () => { await ssJson("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
-$("#is-rescan").onclick = async () => {
-  if (!confirm(t("is.rescanConfirm"))) return;
-  const { ok, data } = await ssJson("/api/issues?rescan=true", "DELETE");
+async function issClear(ask, url) {
+  if (!confirm(t(ask))) return;
+  const { ok, data } = await ssJson(url, "DELETE");
   if (!ok) { say(agDetail(data)); return; }
   iss.sel = null;
   $("#is-detail").hidden = true;
-  issLoad();
-};
+  await issLoad();
+}
+$("#is-clear").onclick = () => issClear("is.clearConfirm", "/api/issues");
+$("#is-rescan").onclick = () => issClear("is.rescanConfirm", "/api/issues?rescan=true");
 // Keep the badge fresh; refresh the list only while the tab is visible.
 setInterval(() => { if (!document.hidden) issLoad(); }, 4000);
 issLoad();
