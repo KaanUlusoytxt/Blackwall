@@ -690,6 +690,41 @@ def test_too_many_connections(api, gate, monkeypatch):
     assert ask(g, GOOD)[0] == 200
 
 
+def _conn_start(monkeypatch, before):
+    """``before()`` runs each time the gate is about to start the thread of a connection."""
+    real = threading.Thread.start
+
+    def start(self):
+        if self.name == "model-gate-conn":
+            before()
+        real(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+
+def test_close_while_a_connection_is_being_started(gate, monkeypatch):
+    starting = threading.Event()
+    _conn_start(monkeypatch, lambda: (starting.set(), time.sleep(0.2)))
+    g = gate()
+    with dial(g) as s:
+        assert starting.wait(5)
+        g.close()
+        assert s.recv(10) == b"" and gate_threads() in ([], ["model-gate"])
+
+
+def test_a_connection_whose_thread_cannot_start_is_dropped(gate, monkeypatch):
+    fail = [True]
+
+    def before():
+        if fail:
+            fail.clear()
+            raise RuntimeError("can't start new thread")
+    _conn_start(monkeypatch, before)
+    g = gate()
+    with dial(g) as s:
+        assert s.recv(10) == b""
+    assert ask(g, GOOD)[0] == 200 and g.stats["connections"] == 1
+
+
 def test_nothing_is_left_open(api, gate):
     g = gate()
     ask(g, GOOD)

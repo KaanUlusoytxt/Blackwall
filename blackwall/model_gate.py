@@ -622,23 +622,19 @@ class Gate:
                 time.sleep(0.05)            # out of descriptors, an aborted connection: go on
                 continue
             t = threading.Thread(target=self._connection, args=(client,), name="model-gate-conn", daemon=True)
-            with self._lock:
-                full = self._closed or len(self._threads) >= MAX_CONNECTIONS
-                if not full:
-                    self._threads.add(t)
-                    self._open.add(client)
-                    self._stats["connections"] += 1
             try:
+                with self._lock:
+                    full = self._closed or len(self._threads) >= MAX_CONNECTIONS
+                    if not full:
+                        t.start()               # under the lock: ``close`` joins what is listed, so only started ones
+                        self._threads.add(t)
+                        self._open.add(client)
+                        self._stats["connections"] += 1
                 if full:
                     client.settimeout(0.2)
                     self._error(client, _Request(), Refused(503, "overloaded_error", "too many connections", True))
                     _drop(client)
-                else:
-                    t.start()
             except (OSError, RuntimeError):     # the peer is gone, or out of threads
-                with self._lock:
-                    self._threads.discard(t)
-                    self._open.discard(client)
                 _drop(client)
         self.close()
 
