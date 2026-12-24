@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
 from typing import Optional
 from urllib.parse import quote
@@ -27,9 +28,12 @@ _B_NUM = r"-?\d{1,9}(?:\.\d{1,6})?"
 _B_ARITH = rf"{_B_NUM}(?:\s*[-+*]\s*{_B_NUM}){{0,3}}"
 _B_STR = r"'[^'\n]{0,32}'|\"[^\"\n]{0,32}\""
 # x' OR 'a'='a : the application's own quote closes the last one (at the end of the value, or of an XML text node)
-_B_OPEN = r"'[^'\n<]{0,32}(?=$|<)|\"[^\"\n<]{0,32}(?=$|<)"
+# (or of a multipart field: before the line break and the boundary)
+_B_OPEN = r"'[^'\r\n<]{0,32}(?=$|<|\r?\n--)|\"[^\"\r\n<]{0,32}(?=$|<|\r?\n--)"
+# what may stand before the left literal: no word character; a quoted one also right behind a keyword (q'AND'a'='a)
+_B_BEFORE = (r"(?:(?<![\w.'\"\\])|(?i:(?<=\bAND)|(?<=\bOR)|(?<=\bXOR)|(?<=\bNOT)|(?<=\bWHERE)|(?<=\bHAVING))(?=['\"]))")
 _B_GAP = r"(?:\s|/\*[^*]{0,20}\*/)*"               # whitespace or short SQL comments around the operator
-_B_CMP = re.compile(rf"(?<![\w.'\"\\])(?P<l>{_B_ARITH}|{_B_STR}){_B_GAP}"
+_B_CMP = re.compile(rf"{_B_BEFORE}(?P<l>{_B_ARITH}|{_B_STR}){_B_GAP}"
                     rf"(?P<op>===|!==|==|!=|<>|<=|>=|=|<|>){_B_GAP}(?P<r>{_B_ARITH}|{_B_STR}|{_B_OPEN})(?![\w.])")
 # constant conditions: LDAP absolute true / false filters (RFC 4526), XPath true() / false()
 _B_CONST = re.compile(r"\(&\)|\(\|\)|(?<![\w.])(?:true|false)\(\)", re.I)
@@ -171,6 +175,14 @@ def _added_to_one(rows: dict, pname: str, oid: int, ids: tuple) -> bool:
     return len(where) == 1
 
 
+def _added_to_body(orig: str, vals: list[str]) -> bool:
+    """Every value is the opaque body ``orig`` (XML, multipart, text) with one piece added at the same place in all: a
+    closing tag or a boundary follows the field, so the whole body cannot start with the original one."""
+    p = min(len(os.path.commonprefix([orig, v])) for v in vals)
+    s = min(len(os.path.commonprefix([orig[::-1], v[::-1]])) for v in vals)
+    return p + s >= len(orig) and all(len(v) > len(orig) for v in vals)
+
+
 def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
     """The static rule of a differential (above). -> {pname, true, k}: the true flow the engine builds its own probe
     from and the index of its comparison that flips. Raises ProofError."""
@@ -249,7 +261,12 @@ def _check_boolean(proof: dict, rows: dict, pname: str) -> dict:
                              f"after it: {BOOLEAN_HOWTO}")
         # ... and the four values are that original with the condition ADDED: an unrelated original (<script>, a
         # word a filter blocks) says nothing about how the page answers the payload
-        if ov and not _added_to_one(rows, pname, oid, (*trues, *falses)) and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
+        if pname == "body" and ov and not _added_to_body(ov, list(vals.values())):
+            raise ProofError(f"the four bodies are not the original body with ONE piece added at the same place: each "
+                             f"must be the original with the condition added after the field's value "
+                             f"(<id>1</id> / <id>1 AND 1=1</id>), every other byte the same (a multipart boundary too): "
+                             f"{BOOLEAN_HOWTO}")
+        if ov and pname != "body" and not _added_to_one(rows, pname, oid, (*trues, *falses)) and (bad := [i for i in (*trues, *falses) if not vals[i].startswith(ov)]):
             raise ProofError(f"the {'true' if bad[0] in trues else 'false'} value of {name} ({q(bad[0])}) does not start "
                              f"with the original value ({qo}): each of the four values must be the "
                              f"original with the condition added to it (1 / 1 AND 1=1, bob / bob' AND 'a'='a): "
@@ -349,8 +366,14 @@ def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]])
             isb = isinstance(hay, (bytes, bytearray))
             hay = bytes(hay) if isb else str(hay)
             needle, repl = (fo.encode(), fn.encode()) if isb else (fo, fn)
+            if field == "url" and fo == old and re.search("[<>]", new) and not re.search("[<>]", hay):
+                repl = quote(new, safe="")          # no raw < where the agent sent none: strict servers answer 400
             pos, tries = hay.find(needle), 0
             while pos >= 0 and tries < 500 and hit is None:
+                if isb and pname == "body" and "<" in new and not alnum.fullmatch(new) \
+                        and (repl != b"<") != _in_markup(row, hay, pos) and repl in (b"<", b"&lt;"):
+                    pos, tries = hay.find(needle, pos + 1), tries + 1
+                    continue
                 cand = dict(cur, **{field: hay[:pos] + repl + hay[pos + len(needle):]})
                 if _plain_value(cand, pname) == want and \
                         {k: v for k, v in _params_of(cand).items() if k != pname} == others:
@@ -360,6 +383,22 @@ def _with_value(row, pname: str, plain: str, pieces: list[tuple[int, int, str]])
             return None
         cur, text = hit, want
     return cur
+
+
+def _in_markup(row, body: bytes, pos: int) -> bool:
+    """Whether the target reads entities at ``pos`` of an opaque body: in XML / HTML text (the body's, or that of the
+    multipart field ``pos`` is in), not in plain text and not in a CDATA section."""
+    ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
+    if (m := re.search(r"multipart/.*?boundary=\"?([^\";]+)", ctype, re.I)):
+        start = max(body.rfind(b"--" + m[1].strip().encode("utf-8", "replace"), 0, pos), 0)
+        head = re.compile(rb"\r?\n\r?\n").search(body, start)
+        start = head.end() if head and head.end() <= pos else pos
+        markup = False
+    else:
+        start, markup = 0, bool(re.search(r"[/+](?:xml|html)\b", ctype, re.I))
+    if not markup and not body[start:pos].removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<"):
+        return False
+    return body.rfind(b"<![CDATA[", start, pos) <= body.rfind(b"]]>", start, pos)
 
 
 def _in_cookie(cur, pname: str, forms: list[tuple[str, str]], want: str, others: dict) -> Optional[dict]:

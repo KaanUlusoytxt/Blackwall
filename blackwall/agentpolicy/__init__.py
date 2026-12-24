@@ -49,7 +49,7 @@ from __future__ import annotations
 # fastapi is imported inside functions only: config loads this package in the proxy too.
 from blackwall.agentpolicy.base import (
     RUN_HEADER, DEFAULT_RUN, MODES, MAX_RUNS, MAX_PENDING_PER_TOKEN, MAX_APPROVALS, APPROVAL_TTL, CATEGORIES,
-    UNSAFE_METHODS, DEFAULT_POLICY, _nonneg, normalize, policy, BadArgs, _BAD_CHARS, clean_text,
+    UNSAFE_METHODS, DEFAULT_POLICY, _nonneg, whole, normalize, policy, BadArgs, RuleRefused, _BAD_CHARS, clean_text,
 )
 from blackwall.agentpolicy.masking import (
     _SECRET_HEADERS, _SECRET_LINE, _SECRET_QS, _BEARER, redact, MASK, PASSWORD_FIELDS, _JSON_PAIR_RE,
@@ -68,7 +68,7 @@ from blackwall.agentpolicy.runs import (
 )
 from blackwall.agentpolicy.facts import (
     _engine, _json, _int, _read_model, _METHOD_TOKEN, method_is_unsafe, _FRAMING, OVERRIDE_HEADERS,
-    override_unsafe, _fact, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,
+    override_unsafe, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,
     _MAX_UNSAFE_GROUPS, _render, _hops,
 )
 from blackwall.agentpolicy.authz_plan import (
@@ -76,7 +76,7 @@ from blackwall.agentpolicy.authz_plan import (
 )
 from blackwall.agentpolicy.send_plan import (
     _FOLDED, _reason, _plan_send_request, _REQUEST_LINE, _BODY_START, AGENT_MAX_RANGE, _plan_intruder,
-    _plan_race, AGENT_MAX_DELAY_MS,
+    _plan_race, AGENT_MAX_DELAY_MS, _Extras, name_refusal,
 )
 from blackwall.agentpolicy.discovery import (
     AGENT_MAX_CRAWL_PAGES, AGENT_MAX_DISCOVERY, AGENT_MAX_EXTRA_WORDS, AGENT_MAX_WORD_LEN,
@@ -94,7 +94,7 @@ from blackwall.agentpolicy.audit import (
     _insert_row, _audit_update, audit_rows,
 )
 from blackwall.agentpolicy.gate import (
-    _refuse, _short, _out_of_scope, _decide, _nothing_sent, handle,
+    _refuse, _short, _out_of_scope, _more_budget, stop_overdue, _decide, _nothing_sent, handle,
 )
 from blackwall.agentpolicy.charging import (
     charge_verification, BudgetExceeded, charge_extra, refund_unsent,

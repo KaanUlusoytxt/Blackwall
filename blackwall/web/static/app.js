@@ -36,6 +36,74 @@ function keepFocus(box, draw, lost) {
 // A status line written by a script: kept as a function, so a language switch can say it again.
 const stateLines = {};
 function stateLine(sel, say) { stateLines[sel] = say; $(sel).textContent = say(); }
+// A status poll that failed says nothing about the job: Cancel stays usable and the poll goes on. Two answers end it: 404
+// (the engine does not know the job) and 401 (the engine was started again, and its jobs ended with it).
+const POLL_RETRY_MS = 3000;
+const jobOver = (status) => status === 404 || status === 401;
+const jobGone = (status, d) => "⚠ " + ((status === 404 && agDetail(d)) || t("js.jobGone"));      // 401: the bar on top says why
+const jobRetry = (d) => "⚠ " + (agDetail(d) ? agDetail(d) + " · " : "") + t("js.jobRetry");
+// A number field as typed: digits, with `dec` also a decimal point or comma. null for anything else: "2h" or "5.000" is
+// refused, never cut to the digits before the sign.
+function numText(v, dec) {
+  const s = String(v).trim();
+  return (dec ? /^\d+([.,]\d+)?$/ : /^\d+$/).test(s) ? Number(s.replace(",", ".")) : null;
+}
+// The first of these fields that holds something else gets the focus, and what to say about it is returned (a function,
+// for stateLine); null when all can be read. An empty field means its default.
+function badNum(ids, dec) {
+  for (const id of ids) {
+    const v = String($(id).value).trim();
+    if (v === "" || numText(v, dec) != null) continue;
+    $(id).focus();
+    return () => "⚠ " + t(dec ? "js.badDec" : "js.badInt", { v: vis(v) });
+  }
+  return null;
+}
+// A text with a number in it; "<key>1" is the text for exactly one.
+function many(k, n, shown) { return t(n === 1 ? k + "1" : k, { n: shown ?? n }); }
+// Forms filled from the engine. formBase[name]: what the fields held when they were last filled or saved (selector -> text,
+// or on/off for a checkbox); missing: nothing was read yet, so nothing may be saved from the form. Filling it again leaves
+// the fields the user has changed; a changed list of hosts (`lists`) takes over what was added or removed elsewhere.
+const formBase = {};
+function fieldGet(sel, like) {
+  if (sel === "#scope-headers") return JSON.stringify(scopeHeaderList());
+  return typeof like === "boolean" ? $(sel).checked : $(sel).value;
+}
+function fieldSet(sel, v) {
+  if (sel === "#scope-headers") renderScopeHeaders(JSON.parse(v));
+  else if (typeof v === "boolean") $(sel).checked = v;
+  else $(sel).value = v;
+}
+function formNow(name) { return Object.fromEntries(Object.entries(formBase[name]).map(([sel, v]) => [sel, fieldGet(sel, v)])); }
+function formFill(name, next, lists) {
+  const old = formBase[name], base = {}, words = (s) => s.split(/[\s,]+/).filter(Boolean);
+  for (const [sel, v] of Object.entries(next)) {
+    const now = fieldGet(sel, v);
+    if (!old || now === old[sel]) {
+      if (!old || now !== v) fieldSet(sel, v);
+      base[sel] = fieldGet(sel, v);
+      continue;
+    }
+    base[sel] = typeof v === "string" ? v.replace(/\r\n?/g, "\n") : v;
+    if (!(lists || []).includes(sel)) continue;
+    const was = words(old[sel]), is = words(v), typed = words(now);
+    const kept = typed.filter((x) => is.includes(x) || !was.includes(x)), added = is.filter((x) => !was.includes(x) && !typed.includes(x));
+    if (added.length || kept.length < typed.length) fieldSet(sel, [...kept, ...added].join("\n"));
+  }
+  formBase[name] = base;
+}
+// A note that a language switch says again, but only while it still stands there: other messages use the same line.
+const stateNotes = {};
+function noteLine(state, say) { $(state).textContent = say(); stateNotes[state] = { say, text: $(state).textContent }; }
+function notesAgain() { for (const [state, n] of Object.entries(stateNotes)) if ($(state).textContent === n.text) noteLine(state, n.say); }
+const unreadNote = () => "⚠ " + t("js.unread");
+// Say in `state` that the form holds unsaved edits, or that its settings could not be read; take it back when neither is so.
+function formNote(name, state) {
+  const base = formBase[name];
+  if (!base) noteLine(state, unreadNote);
+  else if (JSON.stringify(base) !== JSON.stringify(formNow(name))) noteLine(state, () => t("js.unsaved"));
+  else if (stateNotes[state] && $(state).textContent === stateNotes[state].text) $(state).textContent = "";
+}
 // The line that names what is open; "off": nothing is, and the line says what to do.
 function headLine(sel, text, off) { $(sel).textContent = text; $(sel).classList.toggle("off", !!off); }
 // The selected row: a colour, and the same said to a screen reader.
@@ -51,9 +119,12 @@ function noRows(sel, cols, key) {
 // Characters of the target that cannot be seen or that turn the reading direction are written out (\u202e) where a value
 // stands on one line of the page: they could make it read as another address. Copied and sent text is never changed.
 const UNSEEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
-function vis(s) { return String(s ?? "").replace(UNSEEN, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")); }
+// Combining marks after the fourth on one character, too: a stack of them is drawn over the lines above (approvalview.MAX_MARKS).
+const STACKED = /([\p{Mn}\p{Me}]{4})([\p{Mn}\p{Me}]+)/gu;
+const hexed = (c) => { const n = c.codePointAt(0).toString(16); return n.length > 4 ? "\\U" + n.padStart(8, "0") : "\\u" + n.padStart(4, "0"); };
+function vis(s) { return String(s ?? "").replace(UNSEEN, hexed).replace(STACKED, (m, a, b) => a + [...b].map(hexed).join("")); }
 // The same for a text of several lines: its line ends and tabs stay.
-function visText(s) { return String(s ?? "").replace(/\r\n/g, "\n").replace(UNSEEN, (c) => (c === "\n" || c === "\t" ? c : vis(c))); }
+function visText(s) { return String(s ?? "").replace(/\r\n/g, "\n").split(/([\n\t])/).map((x) => (x === "\n" || x === "\t" ? x : vis(x))).join(""); }
 
 // Every request of the page passes here: a server that cannot be reached, and a session that ended (the API token is new
 // at every start), are said once. The page is not reloaded by itself: what the user typed would be lost.
@@ -76,15 +147,31 @@ function visText(s) { return String(s ?? "").replace(/\r\n/g, "\n").replace(UNSE
 const body = $("#flows-body");
 let selectedId = null;
 let current = null; // detail of the selected flow
+// The project this window shows: the engine's id for it (null: not known yet), and a count that tells an answer asked for
+// before a change from one after it.
+const project = { id: null, gen: 0 };
 
 // ---- History ----------------------------------------------------------
 const HIST_LIMIT = 300;
+let flowSeq = 0, flowBusy = false, flowErr = "";      // flowErr: the list that could not be read (said once)
 async function loadFlows() {
   const q = $("#search").value.trim();
   const url = `/api/flows?limit=${HIST_LIMIT}` + (q ? "&q=" + encodeURIComponent(q) : "") + histFilterQuery();
-  const res = await fetch(url);
-  if (!res.ok) return;
-  const data = await res.json();
+  const n = ++flowSeq, { gen } = project;
+  flowBusy = true;
+  let res, data;
+  try {
+    res = await fetch(url);
+    data = await res.json().catch(() => ({}));
+  } finally { if (n === flowSeq) flowBusy = false; }
+  if (n !== flowSeq || gen !== project.gen) return;      // a newer search was started, or the project changed, meanwhile
+  if (!res.ok) {
+    if (res.status !== 401 && flowErr !== url) say(t("js.listFailed") + (agDetail(data) || t("ag.error", { n: res.status })));
+    flowErr = url;
+    return;
+  }
+  flowErr = "";
+  if (!projectSame(data.project)) return;      // the rows of the project that was open before
   renderFlows(data.flows || []);
   $("#flows-cap").hidden = (data.flows || []).length < HIST_LIMIT;   // older rows exist but are not listed
 }
@@ -202,11 +289,11 @@ function renderDetail(f) {
   $("#req-view").textContent =
     reqLine + "\n" + headersToText(f.req_headers) + "\n\n" + bodyToText(f.req_body);
 
-  if (f.error) {
+  if (f.error && f.status_code == null) {
     $("#resp-view").textContent = t("js.errPrefix") + f.error;
   } else {
     const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
-    $("#resp-view").textContent =
+    $("#resp-view").textContent = (f.error ? "# " + f.error + "\n\n" : "") +
       statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
   }
 }
@@ -224,7 +311,10 @@ function jarGlobalSet(tools) {
 fetch("/api/session").then((r) => (r.ok ? r.json() : null)).then((d) => { if (d) jarGlobalSet(d.cookie_jar.tools); }).catch(() => {});
 
 // ---- Repeater (tabbed) -------------------------------------------------
-const rep = { tabs: [], activeId: null, seq: 0, switching: false };
+// project, rev: what the stored tabs were read with; base: key -> content of each tab as last read or saved (repMerge);
+// loaded: they were read, so they may be written; loads: counts the reads, an older one is dropped.
+const rep = { tabs: [], activeId: null, seq: 0, switching: false, project: null, rev: 0, base: new Map(), loaded: false, loads: 0,
+              retry: null, saving: false, again: false, sending: null };
 
 // Tabs are kept in the DB, and so in .bwproj project files (like Burp);
 // saved shortly after any change.
@@ -236,42 +326,132 @@ function repPersistCopy(tab) {
   const c = { ...tab };
   for (const k of ["resp", "sent"]) {
     if (typeof c[k] === "string" && c[k].length > REP_PERSIST_BODY_MAX)
-      c[k] = c[k].slice(0, REP_PERSIST_BODY_MAX) + "\n" + t("js.repTruncated", { n: c[k].length });
+      // (not half of an emoji: the engine cannot store it)
+      c[k] = c[k].slice(0, REP_PERSIST_BODY_MAX).replace(/[\ud800-\udbff]$/, "") + "\n" + t("js.repTruncated", { n: c[k].length });
   }
   return c;
 }
-const repPersist = debounce(async () => {
-  if (rep.switching) return;      // these tabs belong to the project being closed
-  repSaveActive();
+const repPersist = debounce(repSave, 500);
+async function repSave() {
+  if (rep.saving) { rep.again = true; return; }      // one at a time: the next needs the revision this one gets
+  // while switching the tabs belong to the project being closed; tabs never read must not be replaced
+  if (rep.switching || !rep.loaded) return;
+  rep.saving = true;
   let msg = "";
-  try {
+  do {
+    rep.again = false;
+    try { msg = await repSaveNow(); } catch (e) { msg = "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : ""); }
+  } while (rep.again && !rep.switching && rep.loaded);
+  rep.saving = false;
+  if (rep.loaded) $("#rep-save-state").textContent = msg;
+}
+// Returns the message to show, "" when all is well. The engine refuses (409) tabs of another project, and a list another
+// window has saved since: that one is merged and saved again.
+async function repSaveNow() {
+  for (let n = 0; n < 5; n++) {
+    repSaveActive();
+    const { loads } = rep, base = repContents(rep.tabs);
     const res = await fetch("/api/repeater/tabs", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tabs: rep.tabs.map(repPersistCopy), active_id: rep.activeId, seq: rep.seq }),
+      body: JSON.stringify({ tabs: rep.tabs.map(repPersistCopy), active_id: rep.activeId, seq: rep.seq, project: rep.project, rev: rep.rev }),
     });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      msg = "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
-    }
-  } catch (e) {
-    msg = "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : "");
+    const data = await res.json().catch(() => ({}));
+    if (loads !== rep.loads) return "";      // other tabs were loaded meanwhile
+    if (res.ok) { rep.rev = data.rev ?? rep.rev; rep.base = base; return ""; }
+    if (res.status !== 409) return "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    const st = await repRead();
+    if (loads !== rep.loads || rep.switching) return "";
+    if (!st) return "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    if (st.project !== rep.project) { projectElsewhere(st.project); return ""; }
+    repMerge(st);
   }
-  $("#rep-save-state").textContent = msg;
-}, 500);
+  return "⚠ " + t("js.repSaveFail") + " " + t("js.repSaveBusy");
+}
 
-async function repLoadTabs() {
-  let st = null;
+// What a tab holds, to tell whether it changed. Not its number, nor a name the page gave it: each window has its own.
+function repContent(tab) {
+  const s = (v) => String(v || "").replace(/\r\n?/g, "\n"), long = (v) => s(String(v || "").slice(0, REP_PERSIST_BODY_MAX - 2));
+  return JSON.stringify([tab.auto ? "" : s(tab.name), s(tab.target), s(tab.raw), !!tab.verify, !!tab.follow, !!tab.http2, tab.updateCl !== false,
+    typeof tab.useJar === "boolean" ? tab.useJar : null, long(tab.resp), long(tab.sent)]);
+}
+function repContents(tabs) { return new Map(tabs.map((x) => [x.key, repContent(x)])); }
+function repBlank(tab) { return !!tab.auto && !tab.target && !tab.raw && !tab.resp && !tab.sent; }
+// The number of a tab is counted by each window, so it does not tell which tab of another window it is: the key does.
+function repKey() { return [0, 0].map(() => Math.random().toString(36).slice(2)).join("-"); }
+
+// The stored tabs, or null when they could not be read.
+async function repRead() {
   try {
     const r = await fetch("/api/repeater/tabs");
-    if (r.ok) st = await r.json();
-  } catch {}
+    if (!r.ok) return null;
+    const st = await r.json(), seen = new Set();
+    st.tabs = (Array.isArray(st.tabs) ? st.tabs : []).filter((x) => x && Number.isInteger(x.id));
+    for (const x of st.tabs) {
+      if (typeof x.key !== "string" || seen.has(x.key)) x.key = "id" + x.id;      // stored by an older version
+      seen.add(x.key);
+    }
+    return st;
+  } catch { return null; }
+}
+
+// Another window saved the list since this one read it. Nobody's work is dropped: a tab changed on one side only is taken
+// from there, one changed on both sides is kept twice.
+function repMerge(st) {
+  repSaveActive();
+  const { base } = rep, stored = new Map(st.tabs.map((x) => [x.key, x])), now = repContents(st.tabs), was = rep.activeId;
+  const add = (x, key) => rep.tabs.push({ ...x, id: ++rep.seq, key });
+  let shown = false;
+  for (const tab of [...rep.tabs]) {
+    const mine = repContent(tab) !== base.get(tab.key), other = stored.get(tab.key);
+    stored.delete(tab.key);
+    if (!other) {                 // closed there; or new here, or an answer is on its way to it
+      if (!mine && tab !== rep.sending) rep.tabs.splice(rep.tabs.indexOf(tab), 1);
+    } else if (now.get(tab.key) !== base.get(tab.key) && now.get(tab.key) !== repContent(tab)) {
+      if (mine) { if (!repBlank(other)) add(other, repKey()); continue; }
+      Object.assign(tab, other, { id: tab.id });      // the same object: an answer may be on its way to it
+      shown = shown || tab.id === was;
+    }
+  }
+  for (const [key, x] of stored) {      // new there; or closed here, and then only what was changed there comes back
+    if (now.get(key) !== base.get(key) && !repBlank(x)) add(x, key);
+  }
+  rep.base = now; rep.rev = st.rev;
+  if (!rep.tabs.length) { repNewTab(null); return; }
+  if (!repActive()) { rep.activeId = rep.tabs[0].id; shown = true; }
+  if (shown) repFieldsToDom(repActive());
+  renderRepTabs();
+}
+
+async function repLoadTabs() {
+  const load = ++rep.loads;
+  clearTimeout(rep.retry);
+  rep.loaded = false;
+  const st = await repRead();
+  if (load !== rep.loads) return;
   rep.tabs = []; rep.activeId = null; rep.seq = 0;
-  const tabs = st && Array.isArray(st.tabs) ? st.tabs.filter((x) => x && Number.isInteger(x.id)) : [];
-  if (!tabs.length) { repNewTab(null); return; }
-  rep.tabs = tabs;
-  rep.seq = Math.max(st.seq || 0, ...tabs.map((x) => x.id));
-  rep.activeId = tabs.some((x) => x.id === st.active_id) ? st.active_id : tabs[0].id;
+  if (st) { repShowStored(st); return; }
+  // Not "no tabs": nothing is saved until they were read, or one empty tab would replace them all.
+  repNewTab(null);
+  $("#rep-save-state").textContent = "⚠ " + t("js.repLoadFail");
+  rep.retry = setTimeout(() => repReadAgain(load), 2000);
+}
+async function repReadAgain(load) {
+  const st = await repRead();
+  if (load !== rep.loads) return;
+  if (st) repShowStored(st);
+  else rep.retry = setTimeout(() => repReadAgain(load), 2000);
+}
+// The stored tabs, and after them what was written here before they could be read.
+function repShowStored(st) {
+  repSaveActive();
+  const own = rep.tabs.filter((x) => !repBlank(x)), shown = own.includes(repActive()) ? repActive() : null;
+  Object.assign(rep, { project: st.project, rev: st.rev, base: repContents(st.tabs), loaded: true, tabs: st.tabs, activeId: null });
+  $("#rep-save-state").textContent = "";
+  rep.seq = Math.max(st.seq || 0, 0, ...st.tabs.map((x) => x.id));
+  for (const x of own) { x.id = ++rep.seq; rep.tabs.push(x); }
+  if (!rep.tabs.length) { repNewTab(null); return; }
+  rep.activeId = shown ? shown.id : rep.tabs.some((x) => x.id === st.active_id) ? st.active_id : rep.tabs[0].id;
   repFieldsToDom(repActive());
   renderRepTabs();
 }
@@ -343,7 +523,7 @@ function repNewTab(init, name) {
   repSaveActive();
   const id = ++rep.seq;
   const tab = Object.assign(
-    { id, name: name || t("js.tabName", { id }), auto: !(name || (init && init.name)), target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
+    { id, key: repKey(), name: name || t("js.tabName", { id }), auto: !(name || (init && init.name)), target: "", raw: "", verify: false, follow: false, http2: false, resp: "", sent: "" },
     init || {},
   );
   rep.tabs.push(tab);
@@ -413,11 +593,13 @@ function repDrawTabs(bar) {
 // Binary request bodies in the text editor: readable runs stay text, binary runs
 // become {{hex:...}} markers that the server turns back into bytes when sending.
 // A textarea turns CRLF into LF. The server repairs that in a multipart body only, so in any other body a CRLF
-// is a marker, and so is a line break at the very end.
-function bytesToEditorText(bytes, multipart) {
+// is a marker (in text: bodyForEditor), and so is a line break at the very end of a binary one.
+// `verbatim`: a request sent byte for byte, where every line break of the editor becomes CRLF: only a lone CR or LF is a marker.
+function bytesToEditorText(bytes, multipart, verbatim) {
   const printable = (i) => {
     const b = bytes[i];
-    if (b === 0x0d) return multipart && bytes[i + 1] === 0x0a;
+    if (b === 0x0d) return (multipart || verbatim) && bytes[i + 1] === 0x0a;
+    if (b === 0x0a && verbatim) return bytes[i - 1] === 0x0d;
     if (b === 0x0a) return multipart || (bytes[i - 1] !== 0x0d && i < bytes.length - 1);
     return (b >= 0x20 && b < 0x7f) || b === 0x09;
   };
@@ -445,12 +627,15 @@ function bytesToEditorText(bytes, multipart) {
   return out;
 }
 
-function bodyForEditor(b, headers) {
+function bodyForEditor(b, headers, verbatim) {
   if (!b || b.size === 0) return "";
-  if (b.text != null) return b.text;
-  if (!b.base64) return "";
   const type = (headers || []).find(([k]) => k.toLowerCase() === "content-type");
-  return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)), !!type && /multipart\//i.test(type[1]));
+  const multipart = !!type && /multipart\//i.test(type[1]);
+  // A whole CRLF is one marker: a CR marker before a real line break would become CR CR LF in a byte-for-byte send.
+  if (b.text != null && verbatim) return b.text.replace(/\r\n|\r|\n/g, (m) => ({ "\r": "{{hex:0d}}", "\n": "{{hex:0a}}" }[m] || m));
+  if (b.text != null) return b.text.replace(multipart ? /\r(?!\n)/g : /\r\n?/g, (m) => (m === "\r" ? "{{hex:0d}}" : "{{hex:0d0a}}"));
+  if (!b.base64) return "";
+  return bytesToEditorText(Uint8Array.from(atob(b.base64), (c) => c.charCodeAt(0)), multipart, verbatim);
 }
 
 // The proxy stores a chunked request body decoded: its Transfer-Encoding no longer fits (Content-Length is computed).
@@ -463,10 +648,15 @@ function editorHeaders(f) {
 function repInitFromFlow(f) {
   let name = t("js.requestWord");
   try { name = f.method + " " + new URL(f.url).pathname.slice(0, 18); } catch { name = f.method + " " + (f.path || "").slice(0, 18); }
+  const headers = editorHeaders(f);
+  // With this header Repeater sends byte for byte (rawrequest.raw_reasons). Intruder and Race never do.
+  const verbatim = headers.some(([k]) => k.toLowerCase() === "transfer-encoding");
   return {
     name,
-    target: repSplitUrl(f.url).origin,
-    raw: repRawRequest(f.method, f.url, headersToText(editorHeaders(f)), bodyForEditor(f.req_body, f.req_headers)),
+    // The server that was contacted; the URL carries the name of the Host header, which stays in the text ("OPTIONS *" is
+    // stored with the URL "*": it names no origin).
+    target: f.host && f.port ? flowTargetUrl(f) : repSplitUrl(f.url).origin,
+    raw: repRawRequest(f.method, f.url, headersToText(headers), bodyForEditor(f.req_body, f.req_headers, verbatim)),
     http2: /^HTTP\/2/i.test(f.http_version || ""),
   };
 }
@@ -479,7 +669,7 @@ async function sendRepeater() {
   repSaveActive();
   // Compared as an object too: tab ids start again in every project.
   const tabId = rep.activeId;
-  const from = repActive();
+  const from = rep.sending = repActive();
   let resp = null, sent = null, meta = null;
   try {
     const payload = {
@@ -498,12 +688,14 @@ async function sendRepeater() {
     });
     const f = await res.json().catch(() => ({ detail: "HTTP " + res.status }));
     if (!res.ok) {
-      resp = t("js.requestFailed") + JSON.stringify(f);
+      resp = t("js.requestFailed") + (agDetail(f) || JSON.stringify(f));
+      sent = "";                 // nothing was sent: the box must not keep the request before
       return;
     }
     sent = f.sent_raw || "";
-    if (!f.error) meta = { status: f.status_code, reason: f.reason || "", ms: f.duration_ms, size: f.resp_body ? f.resp_body.size : null };
-    if (f.error) {
+    const failed = f.error && f.status_code == null;     // else: part of the response came, session_notes says why
+    if (!failed) meta = { status: f.status_code, reason: f.reason || "", ms: f.duration_ms, size: f.resp_body ? f.resp_body.size : null };
+    if (failed) {
       resp = t("js.errPrefix") + f.error;
     } else {
       const statusLine = `${f.http_version || "HTTP/1.1"} ${f.status_code ?? ""} ${f.reason ?? ""}`;
@@ -514,7 +706,9 @@ async function sendRepeater() {
     loadFlows();
   } catch (e) {
     resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
+    sent = sent || "";
   } finally {
+    rep.sending = null;
     const tab = rep.tabs.find((x) => x.id === tabId);
     if (tab && tab === from && resp != null) {
       tab.resp = resp;
@@ -576,7 +770,11 @@ $("#search").oninput = debounce(loadFlows, 250);
 $("#rep-send").onclick = sendRepeater;
 $("#clear").onclick = async () => {
   if (!confirm(t("js.confirmClear"))) return;
-  await fetch("/api/flows", { method: "DELETE" });
+  const res = await fetch("/api/flows", { method: "DELETE" }).catch(() => null);
+  if (!res || !res.ok) {
+    say(t("js.clearFailed") + (res ? agDetail(await res.json().catch(() => ({}))) || t("ag.error", { n: res.status }) : t("js.down")));
+    return;
+  }
   selectedId = null;
   clearDetail("");
   loadFlows();
@@ -628,7 +826,7 @@ function kvRows(tbodySel, pairs) {
   }
   for (const [k, v] of pairs) {
     const tr = document.createElement("tr");
-    tr.innerHTML = `<td class="k">${escapeHtml(k)}</td><td>${escapeHtml(v)}</td>`;
+    tr.innerHTML = `<td class="k">${escapeHtml(vis(k))}</td><td>${escapeHtml(vis(v))}</td>`;
     tbody.appendChild(tr);
   }
 }
@@ -686,13 +884,16 @@ function renderPipeline(steps) {
 
 function truncate(s, n) { s = String(s ?? ""); return s.length > n ? s.slice(0, n) + "…" : s; }
 
+let decSeq = 0;
 async function runDecoder() {
+  const seq = ++decSeq;
   const res = await fetch("/api/decoder/run", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ input: $("#dec-input").value, ops: decPipeline }),
   }).catch(() => null);
   const data = res ? await res.json().catch(() => ({})) : {};
+  if (seq !== decSeq) return;      // the input or the layers changed meanwhile: a newer request shows its own result
   if (!res || !res.ok || !Array.isArray(data.steps)) {
     $("#dec-result").textContent = t("js.errPrefix") + (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
                                                                    : res ? "HTTP " + res.status : t("js.errorWord"));
@@ -710,19 +911,25 @@ $("#dec-input").oninput = debounce(runDecoder, 200);
 $("#dec-copy").onclick = () => copyText($("#dec-result").textContent);
 
 // ---- JWT ---------------------------------------------------------------
+const jwtShown = {};      // what the last decode wrote into the boxes
 async function jwtDecode() {
-  const token = $("#jwt-token").value.trim();
+  const token = $("#jwt-token").value.replace(/\s+/g, "");      // copied from a terminal or a mail it holds line breaks
   if (!token) return;
+  $("#jwt-out").textContent = "";
+  // The claims of the token before must not stay under this one when it cannot be decoded; text the user wrote stays.
+  for (const id of ["#jwt-header", "#jwt-payload"]) if ($(id).value === jwtShown[id]) $(id).value = "";
   const res = await fetch("/api/jwt/decode", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
-  });
-  const data = await res.json();
-  if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (token !== $("#jwt-token").value.replace(/\s+/g, "")) return;      // another token was entered meanwhile
+  if (!res || !res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || (res ? "HTTP " + res.status : t("js.errorWord"))); return; }
   // Shown from the token's own text: a number above 2^53 changes when JavaScript parses it.
   const [h, p] = token.split(".");
   $("#jwt-header").value = jwtSegmentText(h) ?? pretty(data.header);
   $("#jwt-payload").value = jwtSegmentText(p) ?? pretty(data.payload);
+  for (const id of ["#jwt-header", "#jwt-payload"]) jwtShown[id] = $(id).value;
   $("#jwt-out").textContent = t("js.jwtOut", {
     alg: data.alg,
     parts: data.parts,
@@ -751,6 +958,12 @@ function jsonIndent(text) {
   return out;
 }
 
+// JSON text without the white space between its parts; everything else as written (repeated keys, 1e999, escapes).
+function jsonMinify(text) {
+  JSON.parse(text);
+  return text.match(/"(?:[^"\\]|\\.)*"|[{}[\],:]|[^\s{}[\],:"]+/g).join("");
+}
+
 // The text of a token segment: indented when it is JSON, else null.
 function jwtSegmentText(seg) {
   try {
@@ -767,8 +980,9 @@ function jsonField(sel, label, empty) {
   catch (e) { throw new Error(t("js.invalidJson", { label, msg: e.message })); }
 }
 
-// A request body whose payload and header are the JSON texts as typed.
+// A request body whose payload and header are the JSON texts as typed. payload_text is what the engine signs.
 function jwtBody(fields, payload, header) {
+  fields = { ...fields, payload_text: jsonMinify(payload) };
   return JSON.stringify(fields).slice(0, -1) + `,"payload":${payload},"header":${header}}`;
 }
 
@@ -917,16 +1131,27 @@ function renderScopeHeaders(list) {
     .forEach((h) => box.appendChild(scopeHeaderRow(h)));
 }
 
+// The header rows as they stand, a half-written one included.
+function scopeHeaderList() {
+  return [...$("#scope-headers").querySelectorAll(".scope-hrow")].map((row) => ({
+    name: row.querySelector(".scope-h-name").value,
+    value: row.querySelector(".scope-h-val").value,
+    enabled: row.querySelector(".scope-h-en").checked,
+  })).filter((h) => h.name || h.value);
+}
+
 function applyScope(cfg) {
-  $("#scope-enabled").checked = !!cfg.scope_enabled;
-  $("#scope-hosts").value = (cfg.allowed_hosts || []).join("\n");
-  $("#scope-excluded").value = (cfg.excluded_hosts || []).join("\n");
   const rl = cfg.rate_limit || {};
-  $("#rl-enabled").checked = !!rl.enabled;
-  $("#rl-rps").value = rl.rps ?? "";
-  $("#rl-exempt").value = (rl.exempt_hosts || []).join("\n");
-  $("#rl-perhost").value = Object.entries(rl.per_host || {}).map(([h, r]) => `${h} ${r}`).join("\n");
-  renderScopeHeaders(cfg.global_headers || []);
+  formFill("scope", {
+    "#scope-enabled": !!cfg.scope_enabled,
+    "#scope-hosts": (cfg.allowed_hosts || []).join("\n"),
+    "#scope-excluded": (cfg.excluded_hosts || []).join("\n"),
+    "#rl-enabled": !!rl.enabled,
+    "#rl-rps": String(rl.rps ?? ""),
+    "#rl-exempt": (rl.exempt_hosts || []).join("\n"),
+    "#rl-perhost": Object.entries(rl.per_host || {}).map(([h, r]) => `${h} ${r}`).join("\n"),
+    "#scope-headers": JSON.stringify((cfg.global_headers || []).map((h) => ({ name: h.name || "", value: h.value || "", enabled: h.enabled !== false }))),
+  }, ["#scope-hosts", "#scope-excluded", "#rl-exempt"]);
   $("#scope-active").textContent = JSON.stringify(cfg, null, 2);
   if (window.bwUi) window.bwUi.scope(cfg);
 }
@@ -934,36 +1159,56 @@ function applyScope(cfg) {
 async function loadScope() {
   const res = await fetch("/api/scope");
   if (res.ok) applyScope(await res.json());
+  formNote("scope", "#scope-state");
 }
 
 function collectScope() {
   const hosts = $("#scope-hosts").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-  const headers = [...$("#scope-headers").querySelectorAll(".scope-hrow")].map((row) => ({
-    name: row.querySelector(".scope-h-name").value.trim(),
-    value: row.querySelector(".scope-h-val").value,
-    enabled: row.querySelector(".scope-h-en").checked,
-  })).filter((h) => h.name);
+  const headers = scopeHeaderList().map((h) => ({ ...h, name: h.name.trim() })).filter((h) => h.name);
   const excluded = $("#scope-excluded").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
   const perHost = {};
   for (const line of $("#rl-perhost").value.split("\n")) {
     const [h, r] = line.trim().split(/\s+/);
-    if (h && r && !Number.isNaN(parseFloat(r))) perHost[h] = parseFloat(r);
+    if (h) perHost[h] = numText(r, true);      // rateProblem let it pass
   }
-  const rps = parseFloat($("#rl-rps").value);
+  const rps = numText($("#rl-rps").value, true);
   const rate_limit = { enabled: $("#rl-enabled").checked, exempt_hosts: $("#rl-exempt").value.split(/[\s,]+/).filter(Boolean),
     per_host: perHost };
-  if (!Number.isNaN(rps)) rate_limit.rps = rps;
+  if (rps != null) rate_limit.rps = rps;
   return { scope_enabled: $("#scope-enabled").checked, allowed_hosts: hosts, excluded_hosts: excluded,
     global_headers: headers, rate_limit };
 }
 
+// What in the rate limit cannot be read, in words: a line left out or cut would let a host run at another rate than typed.
+// An empty general rate stays as it is saved.
+function rateProblem() {
+  const rps = $("#rl-rps").value.trim();
+  const outside = (v) => numText(v, true) < 0.1 || numText(v, true) > 1000;      // ratelimit.MIN_RPS, MAX_RPS: the engine would change it
+  if (rps && numText(rps, true) == null) { $("#rl-rps").focus(); return t("rl.badRps", { v: vis(rps) }); }
+  if (rps && outside(rps)) { $("#rl-rps").focus(); return t("rl.badRange", { v: vis(rps) }); }
+  for (const line of $("#rl-perhost").value.split("\n").map((x) => x.trim()).filter(Boolean)) {
+    const [h, r, more] = line.split(/\s+/);
+    const noHost = /[/:]/.test(h) && !ipBits(h.split("/")[0]);      // a scheme, port or path; an IP network is fine
+    if (noHost || more !== undefined || numText(r ?? "", true) == null) { $("#rl-perhost").focus(); return t("rl.badLine", { line: vis(line) }); }
+    if (outside(r)) { $("#rl-perhost").focus(); return t("rl.badRange", { v: vis(line) }); }
+  }
+  return "";
+}
+
+// True when it was saved.
 async function saveScope() {
+  if (!formBase.scope) { formNote("scope", "#scope-state"); return false; }
+  const bad = rateProblem();
+  if (bad) { $("#scope-state").textContent = "⚠ " + bad; return false; }
+  const sent = formNow("scope");
   $("#scope-state").textContent = t("js.scopeSaving");
   const { ok, data } = await ssJson("/api/scope", "POST", collectScope());
-  if (!ok) { ssMsg("#scope-state", ok, data); return; }
+  if (!ok) { ssMsg("#scope-state", ok, data); return false; }
+  formBase.scope = sent;      // what was typed while it was saved stays, as an unsaved edit
   applyScope(data);
   $("#scope-state").textContent = t("js.scopeSaved");
-  setTimeout(() => { $("#scope-state").textContent = ""; }, 2500);
+  setTimeout(() => { $("#scope-state").textContent = ""; formNote("scope", "#scope-state"); }, 2500);
+  return true;
 }
 
 $("#scope-header-add").onclick = () => $("#scope-headers").appendChild(scopeHeaderRow());
@@ -980,6 +1225,9 @@ async function scopeImport(apply, replace) {
   if (!ok) { $("#scope-import-state").textContent = "⚠ " + (data.detail || ""); return; }
   const lines = [`format: ${data.format}`, "", `${t("scope.inScope")} (${data.allowed.length})`, ...data.allowed.map((h) => "  " + h),
     "", `${t("scope.outScope")} (${data.excluded.length})`, ...data.excluded.map((h) => "  " + h)];
+  if ((data.conflicts || []).length) lines.push("", `${t("scope.conflicts")} (${data.conflicts.length})`,
+    ...data.conflicts.map((c) => `  ${c.host} — ${c.rule}`));
+  if ((data.paths || []).length) lines.push("", t("scope.paths"), ...data.paths.map((p) => `  ${p.identifier} → ${p.host}`));
   if (data.skipped.length) lines.push("", `${t("scope.skipped")} (${data.skipped.length})`,
     ...data.skipped.map((x) => `  ${x.identifier}${x.type ? " [" + x.type + "]" : ""} — ${x.reason}`));
   if (data.instructions.length) lines.push("", t("scope.instructions"),
@@ -987,7 +1235,7 @@ async function scopeImport(apply, replace) {
   $("#rl-suggest").textContent = "";
   if (data.suggested_rps) {
     const use = el("button", { class: "mini", text: t("rl.use", { n: data.suggested_rps }) });
-    use.onclick = async () => { $("#rl-rps").value = data.suggested_rps; $("#rl-enabled").checked = true; await saveScope(); $("#rl-suggest").textContent = ""; };
+    use.onclick = async () => { $("#rl-rps").value = data.suggested_rps; $("#rl-enabled").checked = true; if (await saveScope()) $("#rl-suggest").textContent = ""; };
     $("#rl-suggest").append(t("rl.programSays", { n: data.suggested_rps }) + " ", use);
   }
   $("#scope-import-out").hidden = false;
@@ -1016,26 +1264,30 @@ function rawFromFlow(f) {
   return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
 }
 
+// A host as a URL writes it: an IPv6 literal in brackets.
+function urlHost(h) { return h.includes(":") && !h.startsWith("[") ? `[${h}]` : h; }
+
 // Derive the target from the flow's structural fields (same logic as Repeater:
 // based on the flow's scheme/host/port, not the Host header).
 function flowTargetUrl(f) {
   const defPort = (f.scheme === "https" && f.port === 443) || (f.scheme === "http" && f.port === 80);
-  const netloc = defPort ? f.host : `${f.host}:${f.port}`;
+  const netloc = urlHost(f.host) + (defPort ? "" : ":" + f.port);
   return `${f.scheme}://${netloc}`;
 }
 
-// Parse the target text into {scheme, host, port}; tolerates scheme/path/whitespace.
+// Parse the target text into {scheme, host, port}; tolerates scheme/path/whitespace. Without a scheme it is https, as in
+// Repeater. An IPv6 host comes back without its brackets, as the engine and the scope write it.
 function parseTarget(t) {
   t = (t || "").trim();
   try {
-    const u = new URL(t.includes("://") ? t : "http://" + t);
+    const u = new URL(t.includes("://") ? t : "https://" + t);
     return {
-      scheme: u.protocol.replace(":", "") || "http",
-      host: u.hostname,
+      scheme: u.protocol.replace(":", "") || "https",
+      host: u.hostname.replace(/^\[(.*)\]$/, "$1"),
       port: u.port ? parseInt(u.port, 10) : 0,
     };
   } catch {
-    return { scheme: "http", host: t.split("/")[0], port: 0 };
+    return { scheme: "https", host: t.split("/")[0], port: 0 };
   }
 }
 
@@ -1385,8 +1637,13 @@ async function intruderStart() {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
-  if (!res.ok) { say(t("js.startFailedPrefix") + (data.detail || JSON.stringify(data))); return; }
-  intr.jobId = data.job_id;
+  if (!res.ok) { say(t("js.startFailedPrefix") + (agDetail(data) || JSON.stringify(data))); return; }
+  intrFollow(data.job_id);
+}
+
+function intrFollow(id) {
+  clearTimeout(intr.poll);      // also of a cancelled attack whose last answers were still awaited
+  intr.jobId = id;
   intr.results = [];
   intr.selIdx = null;
   $("#intr-detail").textContent = "";
@@ -1396,12 +1653,19 @@ async function intruderStart() {
 }
 
 async function pollIntruder() {
-  if (!intr.jobId) return;
-  const res = await fetch("/api/intruder/status/" + intr.jobId).catch(() => null);
-  const data = res && res.ok ? await res.json().catch(() => null) : null;
-  if (!data) {      // the job cannot be read any more: free the buttons instead of leaving them locked
-    const d = res ? await res.json().catch(() => ({})) : {};
-    stateLine("#intr-progress", () => "⚠ " + (d.detail || t("js.jobGone")));
+  const id = intr.jobId;
+  if (!id) return;
+  const res = await fetch("/api/intruder/status/" + id).catch(() => null);
+  const got = res ? await res.json().catch(() => null) : null;
+  if (intr.jobId !== id) return;      // another attack was started meanwhile
+  const data = res && res.ok ? got : null;
+  if (!data && !(res && jobOver(res.status))) {
+    stateLine("#intr-progress", () => jobRetry(got));
+    intr.poll = setTimeout(pollIntruder, POLL_RETRY_MS);
+    return;
+  }
+  if (!data) {      // the engine does not know the job any more: free the buttons instead of leaving them locked
+    stateLine("#intr-progress", () => jobGone(res.status, got));
     $("#intr-start").disabled = false;
     $("#intr-cancel").disabled = true;
     return;
@@ -1411,16 +1675,17 @@ async function pollIntruder() {
   ensureExtractUI(data.extract || []);
   intrProgress(data);
   renderIntrTable();
-  if (data.state === "running") {
-    intr.poll = setTimeout(pollIntruder, 500);
-  } else {
+  // a cancel stops new requests; the answers of those already sent still come
+  if (data.state === "running" || data.finished === false) intr.poll = setTimeout(pollIntruder, 500);
+  if (data.state !== "running") {
     $("#intr-start").disabled = false;
     $("#intr-cancel").disabled = true;
   }
 }
 
 function intrProgress(d) {
-  stateLine("#intr-progress", () => `${t("istate." + d.state, null, d.state)} · ${d.done}/${d.total}` + (d.stopped ? " · " + d.stopped : ""));
+  stateLine("#intr-progress", () => `${t("istate." + d.state, null, d.state)} · ${d.done}/${d.total}` +
+    (d.state !== "running" && d.in_flight ? " · " + t("js.intrInFlight", { n: d.in_flight }) : "") + (d.stopped ? " · " + d.stopped : ""));
 }
 
 $("#intr-start").onclick = intruderStart;
@@ -1440,7 +1705,10 @@ for (const th of document.querySelectorAll("#intr-table th")) {
 ["#intr-f-status", "#intr-f-min", "#intr-f-max"].forEach((s) => $(s).oninput = debounce(renderIntrTable, 150));
 $("#intr-f-err").onchange = renderIntrTable;
 
-function grepLabel(t2) { return t2.length > 12 ? t2.slice(0, 12) + "…" : t2; }
+function grepLabel(t2) {      // spaces at the ends count in a search: show them
+  const s = t2.replace(/^\s+|\s+$/g, (m) => "␣".repeat(m.length));
+  return s.length > 12 ? s.slice(0, 12) + "…" : s;
+}
 
 // Build dynamic column headers + filter dropdowns from the grep terms.
 function ensureGrepUI(terms) {
@@ -1694,7 +1962,7 @@ $("#oast-start").onclick = async () => {
     body: JSON.stringify({ backend: $("#oast-backend").value, server: $("#oast-server").value.trim(), token: $("#oast-token").value.trim() }),
   });
   const data = await res.json();
-  if (!res.ok) { $("#oast-state").textContent = "⚠ " + (data.detail || t("js.startFailed")); $("#oast-start").disabled = false; return; }
+  if (!res.ok) { $("#oast-state").textContent = "⚠ " + (agDetail(data) || t("js.startFailed")); $("#oast-start").disabled = false; return; }
   oast.selIdx = null; $("#oast-detail").textContent = "";
   applyOastStatus(data);
   startOastPolling();
@@ -1702,8 +1970,11 @@ $("#oast-start").onclick = async () => {
 
 $("#oast-stop").onclick = async () => {
   stopOastPolling();
-  await fetch("/api/oast/stop", { method: "POST" });
-  oastStatus();
+  $("#oast-stop").disabled = true;
+  $("#oast-state").textContent = t("js.oastStopping");
+  const { data } = await ssJson("/api/oast/stop", "POST");
+  await oastStatus();
+  if (data.last_poll === false) $("#oast-state").textContent = t("js.oastClosed") + " · ⚠ " + t("js.oastLastPollFailed");
 };
 
 $("#oast-gen").onclick = async () => {
@@ -1863,7 +2134,7 @@ async function rawSend() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
+    if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (agDetail(data) || t("js.errorWord"))); return; }
     if (data.job_id) { await rawFollowJob(data.job_id); return; }
     renderRawResult(data);
     stateLine("#raw-state", () => data.error ? "⚠ " + data.error
@@ -1881,9 +2152,15 @@ async function rawFollowJob(jobId) {
   let j = null;
   try {
     for (;;) {
-      const res = await fetch("/api/raw/jobs/" + encodeURIComponent(jobId));
-      j = await res.json();
-      if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (j.detail || t("js.errorWord"))); return; }
+      const res = await fetch("/api/raw/jobs/" + encodeURIComponent(jobId)).catch(() => null);
+      const got = res ? await res.json().catch(() => null) : null;
+      if (res && jobOver(res.status)) { stateLine("#raw-state", () => jobGone(res.status, got)); return; }
+      if (!res || !res.ok || !got) {
+        stateLine("#raw-state", () => jobRetry(got));
+        await new Promise((r) => setTimeout(r, POLL_RETRY_MS));
+        continue;
+      }
+      j = got;
       stateLine("#raw-state", () => t("js.rawRunning", {
         round: j.round, repeat: j.repeat, matches: j.matches, sec: Math.round(j.elapsed),
         wait: j.waiting ? t("js.rawWaiting") : "" }));
@@ -1937,7 +2214,8 @@ function renderRawJob(j) {
     div.appendChild(h);
     m.responses_base64.forEach((b64, i) => {
       const pre = document.createElement("pre");
-      pre.textContent = "# " + (i + 1) + "\n" + renderBytes(b64);
+      const part = (m.responses_part || [])[i];
+      pre.textContent = "# " + (i + 1) + (part ? " · " + t("js.respPart", { from: part[0], to: part[1], all: part[2] }) : "") + "\n" + renderBytes(b64);
       div.appendChild(pre);
     });
     box.appendChild(div);
@@ -1947,7 +2225,8 @@ function renderRawJob(j) {
 $("#raw-cancel").onclick = async () => {
   if (!rawJobId) return;
   $("#raw-cancel").disabled = true;
-  try { await fetch("/api/raw/jobs/" + encodeURIComponent(rawJobId) + "/cancel", { method: "POST" }); } catch (e) { /* ignore */ }
+  const res = await fetch("/api/raw/jobs/" + encodeURIComponent(rawJobId) + "/cancel", { method: "POST" }).catch(() => null);
+  if (!res || !res.ok) $("#raw-cancel").disabled = false;      // it still runs: it can be pressed again
 };
 
 function renderRawResult(data) {
@@ -1965,6 +2244,7 @@ function renderRawResult(data) {
     const title = r.label ? escapeHtml(r.label) : escapeHtml(t("js.requestHash", { n: r.index + 1 }));
     let head = `<span>${title}</span><span>${escapeHtml(t("js.sentLabel"))}${escapeHtml(r.sent_size)} B</span>` +
       `<span>${escapeHtml(t("js.respLabel"))}${escapeHtml(r.response_size)} B</span><span>${Math.round(r.duration_ms)} ms</span>`;
+    if (r.response_truncated) head += `<span class="err">${escapeHtml(t("js.respPart", { from: 0, to: b64ToBytes(r.response_base64).length, all: r.response_size }))}</span>`;
     if (r.send_error) head += `<span class="err">${escapeHtml(t("js.sendErr"))}${escapeHtml(r.send_error)}</span>`;
     if (r.recv_error) head += `<span class="err">${escapeHtml(t("js.recvErr"))}${escapeHtml(r.recv_error)}</span>`;
     const pre = document.createElement("pre");
@@ -2013,10 +2293,13 @@ const raceSel = { idx: null };
 
 // Load the selected History/Repeater request: all headers + body verbatim,
 // request line HTTP/1.1; target host/port/scheme from the flow (do not trust the Host line).
+// In the body, a "---" line (it separates requests) and § (it marks a payload position) are written as byte markers.
 function raceRawFromFlow(f) {
   const line = `${f.method} ${f.path} HTTP/1.1`;
   const hdr = editorHeaders(f).map(([k, v]) => `${k}: ${v}`).join("\n");
-  return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
+  const body = bodyForEditor(f.req_body, f.req_headers)      // binary parts as {{hex:...}}
+    .replace(/§/g, "{{hex:c2a7}}").replace(/^---(?=[ \t]*\r?$)/gm, "{{hex:2d}}--");
+  return line + "\n" + hdr + "\n\n" + body;
 }
 
 builtinListsFill($("#race-builtin"), (items) => {
@@ -2069,7 +2352,7 @@ async function raceRun() {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
-    if (!res.ok) { stateLine("#race-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
+    if (!res.ok) { stateLine("#race-state", () => "⚠ " + (agDetail(data) || t("js.errorWord"))); return; }
     lastRaceData = data;
     raceSel.idx = null;      // the open row belongs to the run before
     $("#race-detail").textContent = $("#race-detail-idx").textContent = "";
@@ -2107,14 +2390,15 @@ function renderRaceTable(data) {
 }
 
 // What this row sent. A group or a payload list comes back as one text, its requests separated by a line; a text that does
-// not split into exactly one part per request is shown whole and named so.
+// not split into exactly one part per request is shown whole and named so. The text has one character per byte.
+const wireText = (s) => { try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(s, (c) => c.charCodeAt(0))); } catch { return s; } };
 function raceSentOf(data, index, hex) {
   const n = data.group_size || 1, all = data.sent_request || "";
-  if (n < 2) return [t(hex ? "js.raceSentHex" : "js.raceSent"), hex ? data.sent_request_hex || "" : all];
+  if (n < 2) return [t(hex ? "js.raceSentHex" : "js.raceSent"), hex ? data.sent_request_hex || "" : wireText(all)];
   const parts = all.split("\r\n\r\n--- next request ---\r\n\r\n");
-  if (parts.length !== n || !(index < n)) return [t("js.raceSentAll"), hex ? data.sent_request_hex || "" : all];
+  if (parts.length !== n || !(index < n)) return [t("js.raceSentAll"), hex ? data.sent_request_hex || "" : wireText(all)];
   const own = parts[index];
-  return [t("js.raceSentOwn"), hex ? bytesToHex(Uint8Array.from(own, (c) => (c.charCodeAt(0) > 255 ? 63 : c.charCodeAt(0)))) : own];
+  return [t("js.raceSentOwn"), hex ? bytesToHex(Uint8Array.from(own, (c) => (c.charCodeAt(0) > 255 ? 63 : c.charCodeAt(0)))) : wireText(own)];
 }
 
 function showRaceDetail(index) {
@@ -2128,7 +2412,8 @@ function showRaceDetail(index) {
     : (r.error ? t("js.errPrefix") + r.error : t("js.noResponse"));
   const [label, sent] = raceSentOf(lastRaceData, index, $("#race-hex").checked);
   $("#race-detail").textContent =
-    "=== " + label + " ===\n" + sent + "\n\n=== " + t("js.respSection") + " ===\n" + resp;
+    "=== " + label + " ===\n" + sent + "\n\n=== " + t("js.respSection") +
+    (r.response_truncated ? " · " + t("js.respPart", { from: 0, to: b64ToBytes(r.response_base64).length, all: r.response_size }) : "") + " ===\n" + resp;
   for (const tr of $("#race-tbody").querySelectorAll("tr")) {
     markRow(tr, !!tr.firstElementChild && tr.firstElementChild.textContent === String(index));
   }
@@ -2173,7 +2458,7 @@ function wsDrawFlows(ul, data) {
       <div class="host">${escapeHtml(vis(f.host))}:${escapeHtml(f.port)}${escapeHtml(vis(f.path))}</div>
       <div class="meta">
         <span class="ws-state-${escapeHtml(f.state)}">●</span> ${escapeHtml(f.state)} ·
-        ${escapeHtml(t("js.wsMsgCount", { n: f.msg_count }))} · ${when}
+        ${escapeHtml(many("js.wsMsgCount", f.msg_count))} · ${when}
       </div>`;
     li.onclick = () => { ws.url = f.url; wsSelect(f.flow_id, f.state); };
     ul.appendChild(li);
@@ -2248,7 +2533,7 @@ $("#ws-send").onclick = async () => {
     body: JSON.stringify(payload),
   }).catch(() => null);
   const data = res ? await res.json().catch(() => ({})) : {};
-  if (!res || !res.ok) { $("#ws-inject-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  if (!res || !res.ok) { $("#ws-inject-state").textContent = "⚠ " + (agDetail(data) || t("js.errorWord")); return; }
   // enjeksiyon durumunu yokla
   const id = data.inject_id;
   let tries = 0;
@@ -2304,6 +2589,11 @@ window.onLangChange = () => {
   intrDetail();
   if (oast.last) applyOastStatus(oast.last);
   if (rawRedraw) rawRedraw();
+  const lines = { ...stateLines };      // drawing a job again must not bring its status back over a newer message
+  for (const again of Object.values(tl.last)) if (again) again();
+  Object.assign(stateLines, lines);
+  if (rc.rows.length) rcRender();
+  if ($("#pane-project").classList.contains("active")) { pjLoad(); nwLoad(); }
   for (const [sel, say] of Object.entries(stateLines)) $(sel).textContent = say();
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   loadFlows();
@@ -2314,12 +2604,14 @@ window.onLangChange = () => {
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) wsShowState();
   ssRedraw();
+  notesAgain();
   scPoll();
   if (window.bwUi) window.bwUi.lang();
 };
 
 // Auto refresh
-setInterval(() => { if ($("#autorefresh").checked) loadFlows(); }, 2000);
+// (not while an answer is on its way: a list that takes longer than one round would never be shown)
+setInterval(() => { if ($("#autorefresh").checked && !flowBusy) loadFlows(); }, 2000);
 loadFlows();
 
 // On load, if there is an active OAST session, load it and resume polling
@@ -2458,6 +2750,7 @@ async function icRefresh() {
 async function icSetSettings(patch) {
   const { ok, data } = await icPost("/api/intercept/settings", patch);
   if (!ok) { $("#ic-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return null; }
+  $("#ic-state").textContent = "";
   ic.settings = data;
   icRenderToggles();
   return data;
@@ -2475,7 +2768,13 @@ async function icDecide(action) {
     };
   }
   const { ok, data } = await icPost(`/api/intercept/${it.id}/${action}`, body);
-  if (!ok) { $("#ic-msg").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  const moved = ic.selId !== it.id;      // a slow answer: another message is open by now, its editor is left alone
+  if (!ok) {
+    const why = "⚠ " + (data.detail || t("js.errorWord"));
+    if (moved) say(`#${it.id}: ${why}`); else $("#ic-msg").textContent = why;
+    return;
+  }
+  if (moved) { icRefresh(); return; }
   // Move to the next held message straight away.
   const idx = ic.pending.findIndex((x) => x.id === it.id);
   ic.pending.splice(idx, 1);
@@ -2513,12 +2812,14 @@ $("#ic-forward-all").onclick = async () => {
   icRefresh();
 };
 $("#ic-rules-save").onclick = async () => {
+  $("#ic-rules-state").textContent = "";
   const s = await icSetSettings({
     hosts: $("#ic-hosts").value,
     methods: $("#ic-methods").value,
     skip_ext: $("#ic-skip").value,
   });
   if (s) { icRenderRules(); $("#ic-rules-state").textContent = t("ic.rulesSaved"); }
+  else $("#ic-rules-state").textContent = $("#ic-state").textContent;       // next to the button: the top may be out of view
 };
 $("#ic-editor").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); icDecide("forward"); }
@@ -2555,6 +2856,7 @@ async function ssJson(url, method, body) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
+  if (!res.ok && data && Array.isArray(data.detail)) data.detail = agDetail(data);      // a value the engine refused (422): a list
   return { ok: res.ok, status: res.status, data };
 }
 function ssMsg(id, ok, data, okText) {
@@ -2601,6 +2903,7 @@ async function mrLoad() {
 }
 $("#mr-add").onclick = () => $("#mr-rows").appendChild(mrRow());
 $("#mr-save").onclick = async () => {
+  if (ssSaved.mr == null) { noteLine("#mr-state", unreadNote); return; }
   const rules = mrRules();
   const { ok, data } = await ssJson("/api/match-replace", "POST", { rules });
   ssMsg("#mr-state", ok, data);
@@ -2628,6 +2931,7 @@ async function ssLoadSettings() {
   if (!ssDirty("sr", srRules())) { ssSettings = data; srRender(); }
 }
 $("#jar-save").onclick = async () => {
+  if (ssSaved.jar == null) { noteLine("#jar-state", unreadNote); return; }
   const jar = jarForm();
   const { ok, data } = await ssJson("/api/session", "POST", { cookie_jar: jar });
   ssMsg("#jar-state", ok, data);
@@ -2640,10 +2944,10 @@ async function jarLoad() {
   tb.innerHTML = "";
   for (const c of data.cookies) {
     tb.appendChild(el("tr", {},
-      el("td", { text: (c.host_only ? "" : ".") + c.domain }),
-      el("td", { text: c.path }),
-      el("td", { text: c.name }),
-      el("td", { text: c.value, title: c.value }),
+      el("td", { text: (c.host_only ? "" : ".") + vis(c.domain) }),
+      el("td", { text: vis(c.path) }),
+      el("td", { text: vis(c.name) }),
+      el("td", { text: vis(c.value), title: vis(c.value) }),
       el("td", {}, el("button", { class: "mini", text: "✕",
         onclick: async () => { await ssJson("/api/cookies?cookie_id=" + c.id, "DELETE"); jarLoad(); } }))));
   }
@@ -2804,6 +3108,8 @@ function srRow(r) {
     el("input", { type: "text", class: "sr-regex", value: r.invalid_regex, placeholder: t("ss.invalidRegexPh") }),
     el("label", { class: "inline" }, el("input", { type: "checkbox", class: "sr-upd", checked: !!r.update_params }), " " + t("ss.updateParams")),
     el("button", { class: "mini", text: "✕", onclick: () => row.remove() }));
+  // tools without a box here (set through the API): kept as they are
+  row.dataset.tools = r.tools.filter((x) => x !== "repeater" && x !== "intruder").join(" ");
   return row;
 }
 function srMacroOpts() {
@@ -2841,6 +3147,7 @@ function srRules() {
     const tools = [];
     if (row.querySelector(".sr-rep").checked) tools.push("repeater");
     if (row.querySelector(".sr-intr").checked) tools.push("intruder");
+    tools.push(...(row.dataset.tools || "").split(" ").filter(Boolean));
     return {
       enabled: row.querySelector(".sr-en").checked,
       name: row.querySelector(".sr-name").value,
@@ -2855,6 +3162,7 @@ function srRules() {
   });
 }
 $("#sr-save").onclick = async () => {
+  if (ssSaved.sr == null) { noteLine("#sr-state", unreadNote); return; }
   const rules = srRules();
   const { ok, data } = await ssJson("/api/session", "POST", { rules });
   ssMsg("#sr-state", ok, data);
@@ -2984,8 +3292,8 @@ bwPrefs.onFill(HF_KEY, () => { histFilterLoad(); loadFlows(); });
 $("#ann-save").onclick = async () => {
   if (!current) { say(t("js.selectFlowFirst")); return; }
   const { ok, data } = await ssJson(`/api/flows/${current.id}/annotate`, "POST",
-    { highlight: $("#ann-hl").value || null, note: $("#ann-note").value });
-  if (!ok) { say(data.detail || t("js.errorWord")); return; }
+    { highlight: $("#ann-hl").value || null, note: $("#ann-note").value, project: project.id });
+  if (!ok) { say(data.detail || t("js.errorWord")); loadFlows(); return; }
   current.highlight = $("#ann-hl").value || null;
   current.note = $("#ann-note").value;
   loadFlows();
@@ -3013,6 +3321,7 @@ function ipBits(s) {      // [bits as a string, 32 | 128], or null for a name
 function scopeMatch(host, entry, excluding) {
   const p = String(entry).toLowerCase();
   if (p === host) return true;
+  if (p.includes(":") && host.includes(":")) { const a = ipBits(host), b = ipBits(p); if (a && b) return a[0] === b[0]; }   // two spellings of one IPv6 address
   if ((p.startsWith("*.") ? p.slice(2) : p).includes("*")) {
     // the host is known here in its xn-- spelling only: a Unicode exclusion that may mean it counts as a match
     if (/[^\x00-\x7f]/.test(p)) return !!excluding && host.includes("xn--");
@@ -3039,9 +3348,16 @@ function scopeCovers(host, cfg) {
 // ---- Target: site map, crawler, discovery, engagement tools -------------
 const tg = { host: null, nodes: [], sel: null, collapsed: new Set(), crawlJob: null, discJob: null, poll: null };
 
+// Responses whose links are not in the map yet (a big import).
+function tgUnread(n) {
+  tg.unread = n || 0;
+  $("#tg-unread").hidden = !tg.unread;
+  $("#tg-unread").textContent = tg.unread ? t("tg.unread", { n: tg.unread }) : "";
+}
 async function tgLoadHosts() {
   const { ok, data } = await ssJson("/api/sitemap");
   if (!ok) return;
+  tgUnread(data.unanalyzed);
   const sel = $("#tg-host");
   const prev = tg.host || sel.value;
   sel.innerHTML = "";
@@ -3054,10 +3370,12 @@ async function tgLoadHosts() {
 }
 // Without a host these have nothing to work on.
 function tgButtons() {
-  for (const id of ["#tg-scope-add", "#tg-use-crawl", "#tg-use-disc", "#tg-scan"]) $(id).disabled = !tg.host;
+  for (const id of ["#tg-scope-add", "#tg-scan"]) $(id).disabled = !tg.host;
+  for (const id of ["#tg-use-crawl", "#tg-use-disc"]) $(id).disabled = !tg.host || !tg.nodes.length;      // the scheme and port are the nodes'
 }
 // Language switch: what the site map wrote itself.
 function tgLang() {
+  tgUnread(tg.unread);
   if (tg.host) tgRenderTree();
   if (tg.node) tgHead(); else headLine("#tg-node-head", t("tg.pickNode"), true);
   const h = $("#tg-host").options, w = $("#ds-wordlist").options;
@@ -3066,12 +3384,26 @@ function tgLang() {
 }
 
 async function tgLoadHost(host) {
+  const other = tg.host !== (host || null);
   tg.host = host || null;
+  if (other) {      // the old site's tree must not stand under the new name, not even while it loads
+    Object.assign(tg, { nodes: [], sel: null, node: null });
+    $("#tg-nodes").innerHTML = $("#tg-flows").innerHTML = "";
+    headLine("#tg-node-head", t(host ? "tg.loading" : "tg.pickNode"), true);
+  }
   tgButtons();
   if (!host) { $("#tg-nodes").innerHTML = ""; return; }
-  const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host));
-  if (!ok || tg.host !== host) return;      // another host was chosen meanwhile
+  const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host)).catch(() => ({ ok: false, data: { detail: t("js.down") } }));
+  if (tg.host !== host) return;      // another host was chosen meanwhile
+  if (!ok) {
+    const why = "⚠ " + t("tg.loadFailed", { host: vis(host) }) + (agDetail(data) || t("js.errorWord"));
+    if (tg.node) $("#tg-state").textContent = why; else headLine("#tg-node-head", why, true);
+    return;
+  }
   tg.nodes = data.nodes || [];
+  tgUnread(data.unanalyzed);
+  if (!tg.node) headLine("#tg-node-head", t("tg.pickNode"), true);
+  tgButtons();
   tgRenderTree();
 }
 
@@ -3105,11 +3437,12 @@ function tgMergeNode(a, b) {
 function tgOrigin(n) {
   const scheme = (n && n.scheme) || "https";
   const port = n && n.port && !((scheme === "https" && n.port === 443) || (scheme === "http" && n.port === 80)) ? ":" + n.port : "";
-  return `${scheme}://${tg.host}${port}`;
+  return `${scheme}://${urlHost(tg.host)}${port}`;
 }
 
 function tgRenderTree() {
   const ul = $("#tg-nodes");
+  if (!tg.nodes.length) { ul.innerHTML = ""; return; }      // not read yet
   keepFocus(ul, () => tgDrawTree(ul), () => ul.querySelector("li"));
 }
 function tgDrawTree(ul) {
@@ -3168,14 +3501,14 @@ function tgHead() {
 async function tgShowNode(tn) {
   tg.node = tn;
   tgHead();
-  const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_prefix=${encodeURIComponent(tn.path === "/" ? "/" : tn.path)}`;
+  const q = `/api/flows?limit=200&host=${encodeURIComponent(tg.host)}&path_segment=true&path_prefix=${encodeURIComponent(tn.path)}`;
   const tb = $("#tg-flows");
   tb.innerHTML = "";
   const { host, sel } = tg;
-  const { ok, data } = await ssJson(q);
+  const { ok, status, data } = await ssJson(q);
   if (tg.host !== host || tg.sel !== sel) return;      // another node or host was chosen meanwhile
   tb.innerHTML = "";
-  if (!ok) return;
+  if (!ok) { tb.appendChild(el("tr", { class: "none" }, el("td", { colspan: "6", class: "empty", text: "⚠ " + (data.detail || `HTTP ${status}`) }))); return; }
   for (const f of data.flows) {
     const tr = el("tr", {},
       el("td", { text: String(f.id) }), el("td", { class: "m-" + f.method, text: vis(f.method) }), el("td", { text: vis(f.path) }),
@@ -3218,29 +3551,37 @@ $("#tg-use-disc").onclick = () => {
 
 function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
 
+function tgGone(p, status, data) {
+  $(p + "-start").disabled = false; $(p + "-cancel").disabled = true;
+  stateLine(p + "-state", () => jobGone(status, data));
+}
 async function tgPoll() {
   clearTimeout(tg.poll);
-  let running = false;
+  let running = false, failed = false;
   const { crawlJob, discJob } = tg;
   const stale = () => tg.crawlJob !== crawlJob || tg.discJob !== discJob;      // a new job polls by itself
   if (crawlJob) {
-    const { ok, data } = await ssJson("/api/target/job/" + crawlJob);
+    const { ok, status, data } = await ssJson("/api/target/job/" + crawlJob).catch(() => ({ ok: false }));
     if (stale()) return;
+    if (!ok && !jobOver(status)) { running = failed = true; stateLine("#cr-state", () => jobRetry(data)); }
+    else if (!ok) tgGone("#cr", status, data);
     if (ok) {
-      $("#cr-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.max_pages} · ${t("tg.queued")}: ${data.queued}` +
+      stateLine("#cr-state", () => `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.max_pages} · ${t("tg.queued")}: ${data.queued}` +
         (data.skipped ? ` · ${t("tg.skipped")}: ${data.skipped}` : "") + (data.error ? " · ⚠ " + data.error : "") +
-        (data.log && data.log.length ? " · " + data.log[data.log.length - 1] : "");
+        (data.log && data.log.length ? " · " + data.log[data.log.length - 1] : ""));
       running = running || data.state === "running";
       $("#cr-start").disabled = data.state === "running";
       $("#cr-cancel").disabled = data.state !== "running";
     }
   }
   if (discJob) {
-    const { ok, data } = await ssJson("/api/target/job/" + discJob);
+    const { ok, status, data } = await ssJson("/api/target/job/" + discJob).catch(() => ({ ok: false }));
     if (stale()) return;
+    if (!ok && !jobOver(status)) { running = failed = true; stateLine("#ds-state", () => jobRetry(data)); }
+    else if (!ok) tgGone("#ds", status, data);
     if (ok) {
-      $("#ds-state").textContent = `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
-        (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : "");
+      stateLine("#ds-state", () => `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
+        (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : ""));
       const tb = $("#ds-hits");
       if (!data.hits.length) noRows("#ds-hits", 4, data.state === "running" ? "tg.looking" : "is.none");
       else keepFocus(tb, () => {
@@ -3257,11 +3598,13 @@ async function tgPoll() {
       $("#ds-cancel").disabled = data.state !== "running";
     }
   }
-  if (running) tg.poll = setTimeout(tgPoll, 700);
+  if (running) tg.poll = setTimeout(tgPoll, failed ? POLL_RETRY_MS : 700);
   else tgLoadHosts();
 }
 
 $("#cr-start").onclick = async () => {
+  const bad = badNum(["#cr-max", "#cr-depth", "#cr-conc", "#cr-delay"]);
+  if (bad) { stateLine("#cr-state", bad); return; }
   const { ok, data } = await ssJson("/api/target/crawl", "POST", {
     start_url: $("#cr-url").value.trim(), max_pages: tgNum("#cr-max", 200), max_depth: tgNum("#cr-depth", 5),
     concurrency: tgNum("#cr-conc", 4), delay_ms: tgNum("#cr-delay", 0), exclude: $("#cr-exclude").value,
@@ -3269,17 +3612,19 @@ $("#cr-start").onclick = async () => {
     js: $("#cr-js").checked, click: $("#cr-click").checked, submit_post_forms: $("#cr-post").checked,
     login_url: $("#cr-login-url").value.trim() || null, username: $("#cr-user").value, password: $("#cr-pass").value,
   });
-  if (!ok) { $("#cr-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  if (!ok) { stateLine("#cr-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   tg.crawlJob = data.job_id;
   tgPoll();
 };
 $("#ds-start").onclick = async () => {
+  const bad = badNum(["#ds-rec", "#ds-conc", "#ds-delay"]);
+  if (bad) { stateLine("#ds-state", bad); return; }
   const { ok, data } = await ssJson("/api/target/discover", "POST", {
     base_url: $("#ds-url").value.trim(), wordlist: $("#ds-wordlist").value || null,
     words: linesOf($("#ds-words").value), extensions: $("#ds-ext").value.split(/[\s,]+/).filter(Boolean),
     recursion: tgNum("#ds-rec", 0), concurrency: tgNum("#ds-conc", 10), delay_ms: tgNum("#ds-delay", 0),
   });
-  if (!ok) { $("#ds-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  if (!ok) { stateLine("#ds-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   tg.discJob = data.job_id;
   tgPoll();
 };
@@ -3292,12 +3637,12 @@ crJsToggle();
 $("#ds-cancel").onclick = () => tg.discJob && ssJson(`/api/target/job/${tg.discJob}/cancel`, "POST", {});
 
 $("#fd-run").onclick = async () => {
-  if (!tg.host) { $("#fd-state").textContent = t("tg.pickHost"); return; }
+  if (!tg.host) { stateLine("#fd-state", () => t("tg.pickHost")); return; }
   const { ok, data } = await ssJson(`/api/target/find?host=${encodeURIComponent(tg.host)}&kind=${$("#fd-kind").value}`);
   const tb = $("#fd-items");
   tb.innerHTML = "";
-  if (!ok) { $("#fd-state").textContent = "⚠ " + (data.detail || ""); return; }
-  $("#fd-state").textContent = t("tg.found", { n: data.items.length });
+  if (!ok) { stateLine("#fd-state", () => "⚠ " + (data.detail || "")); return; }
+  stateLine("#fd-state", () => many("tg.found", data.items.length));
   for (const it of data.items) {
     const tr = el("tr", {}, el("td", { text: vis(it.value) }), el("td", { text: vis(it.url) }));
     tr.onclick = () => tgOpenFlow(it.flow_id);
@@ -3333,47 +3678,65 @@ function rcCsv() {
   document.body.appendChild(a); a.click(); a.remove();
 }
 async function rcPollFind(id) {
-  const { ok, data } = await ssJson("/api/recon/subdomains/" + id);
-  if (!ok) return;
+  const { ok, status, data } = await ssJson("/api/recon/subdomains/" + id).catch(() => ({ ok: false }));
+  if (!ok) {
+    const gone = jobOver(status);
+    stateLine("#rc-find-state", () => gone ? jobGone(status, data) : jobRetry(data));
+    if (gone) $("#rc-find").disabled = false; else setTimeout(() => rcPollFind(id), POLL_RETRY_MS);
+    return;
+  }
   if (data.state === "running") { setTimeout(() => rcPollFind(id), 800); return; }
   $("#rc-find").disabled = false;
-  if (data.state === "error") { $("#rc-find-state").textContent = "⚠ " + (data.log.slice(-1)[0] || t("js.errorWord")); return; }
+  if (data.state === "error") { stateLine("#rc-find-state", () => "⚠ " + (data.log.slice(-1)[0] || t("js.errorWord"))); return; }
   $("#rc-hosts").value = data.hosts.join("\n");
-  $("#rc-find-state").textContent = t("rc.found", { n: data.hosts.length });
+  stateLine("#rc-find-state", () => many("rc.found", data.hosts.length));
 }
 async function rcPollProbe() {
   if (!rc.job) return;
-  const { ok, data } = await ssJson("/api/recon/probe/" + rc.job);
-  if (!ok) return;
+  const id = rc.job;
+  const { ok, status, data } = await ssJson("/api/recon/probe/" + id).catch(() => ({ ok: false }));
+  if (rc.job !== id) return;
+  if (!ok) {
+    const gone = jobOver(status);
+    stateLine("#rc-state", () => gone ? jobGone(status, data) : jobRetry(data));
+    if (gone) { $("#rc-probe").disabled = false; $("#rc-cancel").disabled = true; }
+    else rc.poll = setTimeout(rcPollProbe, POLL_RETRY_MS);
+    return;
+  }
   rc.rows = data.rows;
-  $("#rc-state").textContent = `${t("istate." + data.state, null, data.state)} — ` +
+  stateLine("#rc-state", () => `${t("istate." + data.state, null, data.state)} — ` +
     t("rc.progress", { done: data.done, total: data.total, live: data.rows.filter((r) => r.status != null).length, skipped: data.skipped.length }) +
-    (data.truncated ? " " + t("rc.truncated", { n: data.truncated }) : "") + (data.state === "error" ? " ⚠ " + (data.log.slice(-1)[0] || "") : "");
+    (data.truncated ? " " + t("rc.truncated", { n: data.truncated }) : "") + (data.state === "error" ? " ⚠ " + (data.log.slice(-1)[0] || "") : ""));
   rcRender();
   if (data.state === "running") rc.poll = setTimeout(rcPollProbe, 700);
   else { $("#rc-probe").disabled = false; $("#rc-cancel").disabled = true; tgLoadHosts(); }
 }
 $("#rc-find").onclick = async () => {
   const { ok, data } = await ssJson("/api/recon/subdomains", "POST", { domain: $("#rc-domain").value.trim() });
-  if (!ok) { $("#rc-find-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
-  $("#rc-find").disabled = true; $("#rc-find-state").textContent = t("rc.running");
+  if (!ok) { stateLine("#rc-find-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
+  $("#rc-find").disabled = true; stateLine("#rc-find-state", () => t("rc.running"));
   rcPollFind(data.job_id);
 };
 $("#rc-probe").onclick = async () => {
   const hosts = linesOf($("#rc-hosts").value).map((x) => x.trim()).filter(Boolean);
   const domain = $("#rc-domain").value.trim();
-  if (!hosts.length && !domain) { $("#rc-state").textContent = t("rc.noHosts"); return; }
+  if (!hosts.length && !domain) { stateLine("#rc-state", () => t("rc.noHosts")); return; }
+  const bad = badNum(["#rc-max"]) || badNum(["#rc-rps"], true);
+  if (bad) { stateLine("#rc-state", bad); return; }
   const schemes = [$("#rc-https").checked && "https", $("#rc-http").checked && "http"].filter(Boolean);
   const { ok, data } = await ssJson("/api/recon/probe", "POST", {
     hosts, domain: hosts.length ? null : domain, schemes, follow_redirects: $("#rc-follow").checked,
-    max_hosts: tgNum("#rc-max", 500), rps: parseFloat($("#rc-rps").value) || 0,
+    max_hosts: tgNum("#rc-max", 500), rps: numText($("#rc-rps").value, true) || 0,
   });
-  if (!ok) { $("#rc-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
-  rc.job = data.job_id; rc.rows = [];
+  if (!ok) { stateLine("#rc-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
+  rcFollow(data.job_id);
+};
+function rcFollow(id) {
+  rc.job = id; rc.rows = [];
   $("#rc-probe").disabled = true; $("#rc-cancel").disabled = false;
   clearTimeout(rc.poll);
   rcPollProbe();
-};
+}
 $("#rc-cancel").onclick = () => rc.job && ssJson(`/api/recon/probe/${rc.job}/cancel`, "POST", {});
 $("#rc-csv").onclick = rcCsv;
 $("#rc-live").onchange = rcRender;
@@ -3445,7 +3808,8 @@ async function issLoad() {
   iss.urgent = urgent;
   badge.textContent = total > 999 ? "999+" : total;
   badge.title = t("home.cIssD", { h: data.counts.high || 0, m: data.counts.medium || 0 });
-  $("#is-progress").textContent = data.scanned_upto < data.last_flow
+  $("#is-progress").textContent = !data.passive && data.scanned_upto < data.last_flow
+    ? t("is.off", { a: data.scanned_upto, b: data.last_flow }) : data.scanned_upto < data.last_flow
     ? t("is.scanning", { a: data.scanned_upto, b: data.last_flow }) : t("is.upToDate", { n: data.last_flow });
   const hs = $("#is-host");
   const cur = hs.value;
@@ -3463,7 +3827,7 @@ function issRender() {
   const tb = $("#is-list");
   const rows = iss.items.filter((i) => (!sev || i.severity === sev) && (!host || i.host === host)
     && (!q || `${i.name} ${i.host} ${i.path}`.toLowerCase().includes(q)));
-  $("#is-shown").textContent = t("is.shown", { n: rows.length });
+  $("#is-shown").textContent = many("is.shown", rows.length);
   if (window.bwUi) window.bwUi.issues(iss);
   const sig = getLang() + iss.sel + "/" + iss.items.length + JSON.stringify(rows);
   if (sig === iss.sig) return;      // polled every 4 s: an unchanged list is left alone
@@ -3497,9 +3861,9 @@ function issShow(it, again) {
   $("#is-d-sev").textContent = ""; $("#is-d-sev").appendChild(sevBadge(it.severity));
   $("#is-d-conf").textContent = ""; $("#is-d-conf").appendChild(confBadge(it.confidence));
   const org = { active: "is.orgActive", passive: "is.orgPassive" }[it.origin];
-  $("#is-d-meta").textContent = `${vis(it.url)} · ${org ? t(org) : it.origin} · ${t("is.seen", { n: it.count })}`;
+  $("#is-d-meta").textContent = `${vis(it.url)} · ${org ? t(org) : it.origin} · ${many("is.seen", it.count)}`;
   $("#is-d-desc").textContent = it.description;
-  $("#is-d-detail").textContent = it.detail || "—";
+  $("#is-d-detail").textContent = visText(it.detail) || "—";
   $("#is-d-evidence").textContent = it.evidence || "—";
   $("#is-d-fix").textContent = it.remediation;
   $("#is-fp-toggle").textContent = t(it.status === "false_positive" ? "is.reopen" : "is.markFp");
@@ -3532,7 +3896,8 @@ $("#is-fp").onchange = issLoad;
 $("#is-passive").onchange = async () => { await ssJson("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
 $("#is-rescan").onclick = async () => {
   if (!confirm(t("is.rescanConfirm"))) return;
-  await ssJson("/api/issues?rescan=true", "DELETE");
+  const { ok, data } = await ssJson("/api/issues?rescan=true", "DELETE");
+  if (!ok) { say(agDetail(data)); return; }
   iss.sel = null;
   $("#is-detail").hidden = true;
   issLoad();
@@ -3544,7 +3909,7 @@ issLoad();
 // ---- Active scanner -----------------------------------------------------
 const SC_KEY = "bw-scan-settings";
 const SC_OAST_CHECKS = ["ssrf", "bxss", "sqli", "cmdi", "xxe"];      // checks with an out-of-band part (active.py)
-const sc = { poll: null };
+const sc = { poll: null, running: false, starting: false };      // running: a job was, at the last answer
 
 function scSettings() {
   const num = (sel, d) => { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; };
@@ -3581,6 +3946,11 @@ bwPrefs.onFill(SC_KEY, scLoad);
 document.querySelectorAll("#sc-sec input").forEach((x) => x.addEventListener("change", scSave));
 
 async function scStart(target) {
+  if (sc.starting) return;      // a double click is one scan
+  sc.starting = true;
+  try { await scRequest(target); } finally { sc.starting = false; }
+}
+async function scRequest(target) {
   const settings = scSettings();
   delete settings.ip_kinds;   // UI bookkeeping only
   const { ok, status, data } = await ssJson("/api/scan", "POST", Object.assign(settings, target)).catch(() => ({ status: 0, data: {} }));
@@ -3597,15 +3967,30 @@ async function scStart(target) {
   if (tab) tab.click();
   // in its own place, until the next start: the issue list refresh rewrites #is-progress at once
   $("#sc-no-oast").hidden = !!data.oast || !settings.checks.some((c) => SC_OAST_CHECKS.includes(c));
+  sc.running = true;
   scPoll();
+}
+
+// Requests that say nothing about the target: a scan of a dead or blocking one must not read as a clean result.
+function scLost(j) {
+  return (j.no_answer ? ` · ${j.no_answer} ${t("sc.noAnswer")}` : "") + (j.limited ? ` · ${j.limited} ${t("sc.limited")}` : "")
+    + (j.not_fully_tested ? ` · ⚠ ${t("sc.notFully", { n: j.not_fully_tested })}` : "");
 }
 
 async function scPoll() {
   clearTimeout(sc.poll);
-  const { ok, data } = await ssJson("/api/scan");
-  if (!ok) return;
+  const { ok, status, data } = await ssJson("/api/scan").catch(() => ({ ok: false, data: {} }));
+  clearTimeout(sc.poll);      // set by a call beside this one: one chain of polls, not two
+  $("#sc-state").hidden = ok || !sc.running;
+  if (!ok) {
+    const over = jobOver(status);
+    stateLine("#sc-state", () => over ? jobGone(status, data) : jobRetry(data));
+    if (over) sc.running = false;
+    if (sc.running) sc.poll = setTimeout(scPoll, POLL_RETRY_MS);
+    return;
+  }
   const tb = $("#sc-jobs");
-  const running = data.jobs.some((j) => j.state === "running");
+  const running = sc.running = data.jobs.some((j) => j.state === "running");
   keepFocus(tb, () => {
     tb.innerHTML = "";
     for (const j of data.jobs) {
@@ -3613,7 +3998,7 @@ async function scPoll() {
       const tr = el("tr", { "data-key": "job:" + j.id },
         el("td", { text: j.id }),
         el("td", { text: t("istate." + j.state, null, j.state) }),
-        el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}` })),
+        el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}${scLost(j)}` })),
         el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
         el("td", { text: j.current || "" }),
         el("td", {}, j.state === "running"
@@ -3636,82 +4021,95 @@ $("#req-scan").onclick = () => {
 };
 $("#tg-scan").onclick = () => {
   if (!tg.host) return;
-  scStart({ host: tg.host, path_prefix: tg.sel || "/" });
+  scStart({ host: tg.host, path_prefix: tg.sel || "/", path_segment: true });
 };
 document.querySelector('.tab[data-pane="issues"]').addEventListener("click", scPoll);
 document.querySelector('.tab[data-pane="scanner"]').addEventListener("click", scPoll);
 
 // ---- Tools: Param Miner, authorization tester, DOM monitor ----
-const tl = { pmJob: null, azJob: null, poll: {} };
+const tl = { pmJob: null, azJob: null, poll: {}, last: {} };      // last: draws a job's newest answer again (language switch)
 
 function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
 
-// Start / cancel / status of each tool job: freed when the job cannot be read any more (404 after
-// the engine forgot it, engine down) instead of staying locked for good.
+// Start / cancel / status of each tool job: freed when the engine does not know the job any more (jobOver). After any
+// other failure the job may still run, so Cancel stays and the poll goes on.
 const TL_CTRL = { pm: "#pm", ds: "#dsc", az: "#az" };
 async function tlPollJob(kind, id, render) {
   clearTimeout(tl.poll[kind]);
-  const { ok, data } = await ssJson("/api/tools/job/" + id).catch(() => ({ ok: false, data: {} }));
+  tl.last[kind] = null;
+  const { ok, status, data } = await ssJson("/api/tools/job/" + id).catch(() => ({ ok: false, data: {} }));
   if (tl[kind + "Job"] !== id) return;      // another job was started, or the project changed, meanwhile
   if (!ok) {
     const p = TL_CTRL[kind];
-    if (p) {
+    if (!jobOver(status)) {
+      stateLine(p + "-state", () => jobRetry(data));
+      tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), POLL_RETRY_MS);
+    } else {
       $(p + "-start").disabled = false; $(p + "-cancel").disabled = true;
-      $(p + "-state").textContent = "⚠ " + (data.detail || t("js.jobGone"));
+      stateLine(p + "-state", () => jobGone(status, data));
     }
     return;
   }
   render(data);
+  tl.last[kind] = () => render(data, true);
   if (data.state === "running") tl.poll[kind] = setTimeout(() => tlPollJob(kind, id, render), 800);
+}
+function tlFollow(kind, id) {
+  const p = TL_CTRL[kind];
+  tl[kind + "Job"] = id;
+  $(p + "-start").disabled = true; $(p + "-cancel").disabled = false;
+  tlPollJob(kind, id, { pm: pmShow, ds: dsShow, az: azShow }[kind]);
 }
 
 // Param Miner
 $("#pm-start").onclick = async () => {
-  if (selectedId == null) { $("#pm-state").textContent = t("js.selectFlowFirst"); return; }
+  if (selectedId == null) { stateLine("#pm-state", () => t("js.selectFlowFirst")); return; }
+  const bad = badNum(["#pm-batch"]);
+  if (bad) { stateLine("#pm-state", bad); return; }
   const { ok, data } = await ssJson("/api/paramminer", "POST", {
     flow_id: selectedId, params: $("#pm-params").checked, headers: $("#pm-headers").checked,
     batch: tlNum("#pm-batch", 30), extra_params: $("#pm-extra").value.split(/[\s,]+/).filter(Boolean) });
-  if (!ok) { $("#pm-state").textContent = "⚠ " + (data.detail || ""); return; }
-  tl.pmJob = data.job_id;
-  $("#pm-start").disabled = true; $("#pm-cancel").disabled = false;
-  tlPollJob("pm", data.job_id, (j) => {
-    $("#pm-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.requests} ${t("sc.sent")}` +
-      (j.log.length ? " · " + j.log[j.log.length - 1] : "");
-    const tb = $("#pm-found");
-    tb.innerHTML = "";
-    for (const f of j.found) tb.appendChild(el("tr", {}, el("td", { text: f.name }), el("td", { text: f.point }), el("td", { text: f.evidence })));
-    if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "3", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
-    if (j.state !== "running") { $("#pm-start").disabled = false; $("#pm-cancel").disabled = true; issLoad(); }
-  });
+  if (!ok) { stateLine("#pm-state", () => "⚠ " + (data.detail || "")); return; }
+  tlFollow("pm", data.job_id);
 };
+function pmShow(j, again) {
+  stateLine("#pm-state", () => `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.requests} ${t("sc.sent")}` +
+    (j.log.length ? " · " + j.log[j.log.length - 1] : ""));
+  const tb = $("#pm-found");
+  tb.innerHTML = "";
+  for (const f of j.found) tb.appendChild(el("tr", {}, el("td", { text: f.name }), el("td", { text: f.point }), el("td", { text: f.evidence })));
+  if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "3", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+  if (!again && j.state !== "running") { $("#pm-start").disabled = false; $("#pm-cancel").disabled = true; issLoad(); }
+}
 $("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
 
 // DOM scanner
 $("#dsc-start").onclick = async () => {
   let urls = $("#ds-urls").value.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!urls.length && current && current.url) urls = [current.url];
-  if (!urls.length) { $("#dsc-state").textContent = t("js.selectFlowFirst"); return; }
+  if (!urls.length) { stateLine("#dsc-state", () => t("js.selectFlowFirst")); return; }
   const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value);
   const { ok, data } = await ssJson("/api/tools/domscan", "POST", { urls, checks });
-  if (!ok) { $("#dsc-state").textContent = "⚠ " + (data.detail || ""); return; }
-  tl.dsJob = data.job_id;
-  $("#dsc-start").disabled = true; $("#dsc-cancel").disabled = false; $("#ds-detail").hidden = true;
-  tlPollJob("ds", data.job_id, (j) => {
-    $("#dsc-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
-      (j.current ? " · " + j.current : "") + (j.error ? " · ⚠ " + j.error : "");
-    const tb = $("#ds-found");
-    tb.innerHTML = "";
-    for (const f of j.found) {
-      const tr = el("tr", { class: f.type === "dom-xss" ? "sev-high" : "" },
-        el("td", { text: f.name }), el("td", { text: f.source }), el("td", { text: f.sink }),
-        el("td", { text: f.confidence }), el("td", { text: f.url }));
-      tr.onclick = () => { $("#ds-detail").hidden = false; $("#ds-detail").textContent = (f.payload ? "payload: " + f.payload + "\n" : "") + f.evidence; };
-      tb.appendChild(tr);
-    }
-    if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
-    if (j.state !== "running") { $("#dsc-start").disabled = false; $("#dsc-cancel").disabled = true; issLoad(); }
-  });
+  if (!ok) { stateLine("#dsc-state", () => "⚠ " + (data.detail || "")); return; }
+  $("#ds-detail").hidden = true;
+  tlFollow("ds", data.job_id);
 };
+function dsShow(j, again) {
+  stateLine("#dsc-state", () => `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total} · ${j.loads || 0} ${t("ds.loads")}` +
+    (j.current ? " · " + j.current : "") + (j.error ? " · ⚠ " + j.error : "") +
+    (j.log && j.log.length ? " · ⚠ " + j.log[j.log.length - 1] + (j.log.length > 1 ? ` (+${j.log.length - 1})` : "") : ""));
+  const tb = $("#ds-found");
+  tb.innerHTML = "";
+  for (const f of j.found) {
+    const tr = el("tr", { class: f.type === "dom-xss" ? "sev-high" : "" },
+      el("td", { text: f.name }), el("td", { text: f.source }), el("td", { text: f.sink }),
+      el("td", { text: f.confidence }), el("td", { text: f.url }));
+    tr.onclick = () => { $("#ds-detail").hidden = false; $("#ds-detail").textContent = (f.payload ? "payload: " + f.payload + "\n" : "") + f.evidence; };
+    tb.appendChild(tr);
+  }
+  if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+  if (!again && j.state !== "running") { $("#dsc-start").disabled = false; $("#dsc-cancel").disabled = true; issLoad(); }
+}
 $("#dsc-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
 
 // Authorization tester
@@ -3722,6 +4120,15 @@ function azCell(x) {
       ? `— · ${t("az.v." + x.verdict, null, x.verdict)}`
       : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` + (x.state_changed ? " · ⚠" : "") });
 }
+// why a request was not tested (the engine's skip_code); an unknown code shows the engine's own text
+const AZ_SKIP = { no_session: "az.skipped", no_response: "az.skipNoResponse", own_request: "az.skipOwn" };
+// what a run left out and why it stopped: "done 200/200" alone reads as full coverage
+function azLeftOut(j) {
+  const parts = [["not_tested", "az.notTested"], ["merged_duplicates", "az.merged"], ["rows_not_examined", "az.notExamined"]]
+    .filter(([k]) => j[k]).map(([k, key]) => t(key, { n: j[k] }));
+  if (j.state === "error" && j.log && j.log.length) parts.push("⚠ " + j.log[j.log.length - 1]);
+  return parts.map((p) => " · " + p).join("");
+}
 // one result row; a state-changing request whose replay as another identity got a (non-refusal) 2xx is marked:
 // it may have changed the target (the engine's state_changed_as_low / state_change_note)
 function azRow(r) {
@@ -3729,7 +4136,8 @@ function azRow(r) {
   if (r.state_changed_as_low)
     url.appendChild(el("div", { class: "az-write", title: r.state_change_note || "", text: "⚠ " + t("az.stateChanged") }));
   return el("tr", {}, el("td", { text: String(r.flow_id) }), url,
-    r.skipped ? el("td", { text: t("az.skipped") }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low), azCell(r.unauth), azCell(r.swap));
+    r.skipped ? el("td", { title: r.skipped, text: AZ_SKIP[r.skip_code] ? t(AZ_SKIP[r.skip_code]) : r.skipped })
+      : r.error ? el("td", { title: r.error, text: `${t("az.v.error")}: ${r.error}` }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low), azCell(r.unauth), azCell(r.swap));
 }
 $("#az-start").onclick = async () => {
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
@@ -3737,42 +4145,76 @@ $("#az-start").onclick = async () => {
     replace: $("#az-repl").value.split("\n").map((l) => l.split("=>")).filter((p) => p.length >= 2 && p[0].trim())
       .map((p) => ({ from: p[0].trim(), to: p.slice(1).join("=>").trim() })) };
   const lf = $("#az-lowflow").value.trim();
-  if (lf) { body.low_from_flow_id = parseInt(lf, 10); if (!(body.low_from_flow_id > 0)) { $("#az-state").textContent = t("az.needFlow"); return; } }
+  if (lf) { body.low_from_flow_id = parseInt(lf, 10); if (!(body.low_from_flow_id > 0)) { stateLine("#az-state", () => t("az.needFlow")); return; } }
   if ($("#az-target").value === "flow") {
-    if (selectedId == null) { $("#az-state").textContent = t("js.selectFlowFirst"); return; }
+    if (selectedId == null) { stateLine("#az-state", () => t("js.selectFlowFirst")); return; }
     body.flow_ids = [selectedId];
   } else {
-    if (!tg.host) { $("#az-state").textContent = t("tg.pickHost"); return; }
-    body.host = tg.host; body.path_prefix = tg.sel || "/";
+    if (!tg.host) { stateLine("#az-state", () => t("tg.pickHost")); return; }
+    body.host = tg.host; body.path_prefix = tg.sel || "/"; body.path_segment = true;
   }
   const { ok, data } = await ssJson("/api/authz", "POST", body);
-  if (!ok) { $("#az-state").textContent = "⚠ " + (data.detail || ""); return; }
-  tl.azJob = data.job_id;
-  $("#az-start").disabled = true; $("#az-cancel").disabled = false;
-  tlPollJob("az", data.job_id, (j) => {
-    const writes = j.rows.filter((r) => r.state_changed_as_low).length;
-    $("#az-state").textContent = `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total}` + (j.found.length ? ` · ★ ${j.found.length}` : "") +
-      (writes ? ` · ⚠ ${t("az.stateChangedN", { n: writes })}` : "");
-    const tb = $("#az-rows");
-    tb.innerHTML = "";
-    for (const r of j.rows) {
-      const tr = azRow(r);
-      tr.onclick = () => tgOpenFlow(r.flow_id);
-      tb.appendChild(tr);
-    }
-    if (!j.rows.length) noRows("#az-rows", 6, j.state === "running" ? "tg.looking" : "is.none");
-    if (j.state !== "running") { $("#az-start").disabled = false; $("#az-cancel").disabled = true; issLoad(); }
-  });
+  if (!ok) { stateLine("#az-state", () => "⚠ " + (data.detail || "")); return; }
+  tlFollow("az", data.job_id);
 };
+function azShow(j, again) {
+  const writes = j.rows.filter((r) => r.state_changed_as_low).length;
+  stateLine("#az-state", () => `${t("istate." + j.state, null, j.state)} — ${j.done}/${j.total}` + (j.found.length ? ` · ★ ${j.found.length}` : "") +
+    (writes ? ` · ⚠ ${t("az.stateChangedN", { n: writes })}` : "") + azLeftOut(j));
+  const tb = $("#az-rows");
+  tb.innerHTML = "";
+  for (const r of j.rows) {
+    const tr = azRow(r);
+    tr.onclick = () => tgOpenFlow(r.flow_id);
+    tb.appendChild(tr);
+  }
+  if (!j.rows.length) noRows("#az-rows", 6, j.state === "running" ? "tg.looking" : j.state === "error" ? "az.failed" : "is.none");
+  if (!again && j.state !== "running") { $("#az-start").disabled = false; $("#az-cancel").disabled = true; issLoad(); }
+}
 $("#az-cancel").onclick = () => tl.azJob && ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {});
+
+// A start button does nothing while its own request is under way: a double click is one job.
+for (const s of ["#intr-start", "#pm-start", "#dsc-start", "#az-start", "#cr-start", "#ds-start", "#rc-probe"]) {
+  const run = $(s).onclick;
+  let busy = false;
+  $(s).onclick = async () => {
+    if (busy) return;
+    busy = true;
+    try { await run(); } finally { busy = false; }
+  };
+}
+
+// The user's jobs that run while this page is loaded (a reload, a window that was closed): each screen follows its job
+// again and can cancel it. The scanner lists its own jobs.
+async function resumeJobs() {
+  const { ok, status, data } = await ssJson("/api/jobs/running").catch(() => ({ ok: false }));
+  if (!ok) { if (!jobOver(status)) setTimeout(resumeJobs, POLL_RETRY_MS); return; }
+  const newest = {};
+  for (const j of data.jobs) newest[j.kind] = newest[j.kind] || j.id;
+  if (newest.intruder && !intr.jobId) intrFollow(newest.intruder);
+  if (newest.raw && !rawJobId && !$("#raw-send").disabled) {
+    $("#raw-send").disabled = true;
+    rawFollowJob(newest.raw).finally(() => { $("#raw-send").disabled = false; });
+  }
+  for (const [kind, name] of [["pm", "paramminer"], ["ds", "domscan"], ["az", "authz"]]) {
+    if (newest[name] && !tl[kind + "Job"]) tlFollow(kind, newest[name]);
+  }
+  if (newest.probe && !rc.job) rcFollow(newest.probe);
+  if ((newest.crawl && !tg.crawlJob) || (newest.discover && !tg.discJob)) {
+    tg.crawlJob = tg.crawlJob || newest.crawl; tg.discJob = tg.discJob || newest.discover;
+    tgPoll();
+  }
+}
+resumeJobs();
 
 // DOM monitor
 async function dmLoad() {
   const s = await ssJson("/api/dom/settings");
   if (s.ok) {
-    $("#dm-enabled").checked = s.data.enabled; $("#dm-hosts").value = s.data.hosts.join(" ");
-    $("#dm-canary").value = s.data.canary; $("#dm-csp").checked = s.data.strip_csp; $("#dm-pm").checked = s.data.postmessage;
+    formFill("dm", { "#dm-enabled": !!s.data.enabled, "#dm-hosts": (s.data.hosts || []).join(" "), "#dm-canary": String(s.data.canary ?? ""),
+      "#dm-csp": !!s.data.strip_csp, "#dm-pm": !!s.data.postmessage });
   }
+  formNote("dm", "#dm-state");
   const { ok, data } = await ssJson("/api/dom/events");
   if (!ok) return;
   const tb = $("#dm-events");
@@ -3786,9 +4228,12 @@ async function dmLoad() {
   if (!data.events.length) tb.appendChild(el("tr", {}, el("td", { colspan: "4", class: "empty", text: t("dm.none") })));
 }
 $("#dm-save").onclick = async () => {
+  if (!formBase.dm) { formNote("dm", "#dm-state"); return; }
+  const sent = formNow("dm");
   const { ok, data } = await ssJson("/api/dom/settings", "POST", { enabled: $("#dm-enabled").checked, hosts: $("#dm-hosts").value,
     canary: $("#dm-canary").value, strip_csp: $("#dm-csp").checked, postmessage: $("#dm-pm").checked });
   ssMsg("#dm-state", ok, data);
+  if (ok) formBase.dm = sent;
 };
 $("#dm-refresh").onclick = dmLoad;
 $("#dm-clear").onclick = async () => { await ssJson("/api/dom/events", "DELETE"); dmLoad(); };
@@ -3803,7 +4248,8 @@ async function projectChanged() {
   selectedId = null;
   clearDetail("");
   bwLastFlowId = null;
-  iss.sel = null; iss.urgent = null; h1.id = null;
+  iss.sel = null; iss.urgent = null;
+  Object.assign(h1, { id: null, loaded: null, seq: h1.seq + 1, title: "", text: $("#h1-md").value = "" });      // the draft goes too
   $("#is-detail").hidden = true;
   poc.flow = null;
   $("#csrf-state").textContent = "";
@@ -3811,13 +4257,19 @@ async function projectChanged() {
   // its rows name requests of the old project: they go, and so does a job nobody could see or stop any more
   if (tl.azJob && !$("#az-cancel").disabled) ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {}).catch(() => {});
   clearTimeout(tl.poll.az);
-  tl.azJob = null;
-  $("#az-start").disabled = false; $("#az-cancel").disabled = true; $("#az-state").textContent = "";
+  tl.azJob = tl.last.az = null;
+  $("#az-start").disabled = false; $("#az-cancel").disabled = true; stateLine("#az-state", () => "");
   // crawl and content discovery: the same
   for (const [id, p] of [[tg.crawlJob, "#cr"], [tg.discJob, "#ds"]]) {
     if (id) ssJson(`/api/target/job/${id}/cancel`, "POST", {}).catch(() => {});
-    $(p + "-start").disabled = false; $(p + "-cancel").disabled = true; $(p + "-state").textContent = "";
+    $(p + "-start").disabled = false; $(p + "-cancel").disabled = true; stateLine(p + "-state", () => "");
   }
+  clearTimeout(intr.poll);
+  Object.assign(intr, { jobId: null, results: [], selIdx: null, detail: null });
+  renderIntrTable();
+  $("#intr-detail").textContent = $("#intr-detail-idx").textContent = "";
+  stateLine("#intr-progress", () => "");
+  $("#intr-start").disabled = false; $("#intr-cancel").disabled = true;
   clearTimeout(tg.poll);
   Object.assign(tg, { host: null, nodes: [], sel: null, node: null, crawlJob: null, discJob: null });
   tg.collapsed.clear();
@@ -3832,10 +4284,27 @@ async function projectChanged() {
   headLine("#ws-msg-head", t("ws.headEmpty"), true);
   macroShow(null);
   Object.assign(ssSaved, { mr: null, jar: null, sr: null });      // edits of the old project go too
+  for (const k of ["scope", "dm"]) delete formBase[k];
   ssLoadAll();
   icRefresh().then(icRenderRules);
-  loadFlows(); issLoad(); loadScope(); rpHosts();
+  loadFlows(); issLoad(); loadScope(); dmLoad(); rpHosts();
   await repLoadTabs();
+}
+
+// Is this the project the window shows? If not, another window opened one: this window follows.
+function projectSame(id) {
+  if (!id || id === project.id) return true;
+  if (project.id === null) { project.id = id; return true; }
+  projectElsewhere(id);
+  return false;
+}
+async function projectElsewhere(id) {
+  if (rep.switching) return;      // this window is changing the project itself
+  rep.switching = true;
+  project.id = id; project.gen++;
+  $("#pj-name").value = "";
+  try { await projectChanged(); } finally { rep.switching = false; }
+  say(t("pj.elsewhere"), null, { stay: true });
 }
 
 async function projectSwitch(url, body) {
@@ -3843,11 +4312,14 @@ async function projectSwitch(url, body) {
   const r = await ssJson(url, "POST", body).catch(() => ({ ok: false, data: {} }));
   // 4xx: refused, nothing changed. After a 5xx the data may be the new project's already.
   const changed = r.ok || r.status >= 500;
-  if (changed) await projectChanged();
+  if (changed) { project.id = null; project.gen++; await projectChanged(); }
   rep.switching = false;
   if (!changed) repPersist();
   return r;
 }
+
+// The question before another project: it also says that an edited report draft goes.
+const pjAsk = (text) => confirm($("#h1-md").value !== h1.text ? text + "\n\n" + t("h1.discard") : text);
 
 async function pjLoad() {
   const { ok, data } = await ssJson("/api/project");
@@ -3858,9 +4330,9 @@ async function pjLoad() {
   for (const p of data.projects) {
     const actions = el("td", {},
       el("button", { class: "mini", text: t("pj.open"), onclick: async () => {
-        if (!confirm(t("pj.openConfirm", { name: p.name }))) return;
+        if (!pjAsk(t("pj.openConfirm", { name: p.name }))) return;
         const r = await projectSwitch("/api/project/open", { name: p.name });
-        $("#pj-state").textContent = r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || t("js.errorWord"));
+        stateLine("#pj-state", () => r.ok ? t("pj.opened", { name: p.name, n: r.data.rows.flows || 0 }) : "⚠ " + (r.data.detail || t("js.errorWord")));
         if (r.ok) $("#pj-name").value = p.name;
       } }),
       el("a", { class: "btn-link", href: `/api/project/${encodeURIComponent(p.name)}/download`, text: t("pj.download") }),
@@ -3875,24 +4347,34 @@ async function pjLoad() {
 }
 $("#pj-save").onclick = async () => {
   const name = $("#pj-name").value.trim();
-  if (!name) { $("#pj-state").textContent = t("pj.needName"); return; }
-  const { ok, data } = await ssJson("/api/project/save", "POST", { name });
-  $("#pj-state").textContent = ok ? t("pj.saved", { name: data.name, size: fmtSize(data.size) }) : "⚠ " + (data.detail || "");
+  if (!name) { stateLine("#pj-state", () => t("pj.needName")); return; }
+  const btn = $("#pj-save"), save = (overwrite) => ssJson("/api/project/save", "POST", { name, overwrite });
+  btn.disabled = true;
+  stateLine("#pj-state", () => t("pj.saving"));
+  try {
+    let r = await save(false);
+    if (r.status === 409 && confirm(t("pj.overwriteConfirm", { name }))) r = await save(true);
+    stateLine("#pj-state", () => r.ok ? t("pj.saved", { name: r.data.name, size: fmtSize(r.data.size) }) : "⚠ " + (r.data.detail || t("js.errorWord")));
+  } catch { stateLine("#pj-state", () => "⚠ " + t("js.down")); }
+  finally { btn.disabled = false; }
   pjLoad();
 };
 $("#pj-new").onclick = async () => {
   const keep = $("#pj-keep").checked;
-  if (!confirm(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
+  if (!pjAsk(t(keep ? "pj.newConfirm" : "pj.newConfirmReset"))) return;
   const r = await projectSwitch("/api/project/new", { keep_config: keep });
-  $("#pj-state").textContent = r.ok ? t("pj.cleared") : "⚠ " + (r.data.detail || t("js.errorWord"));
+  if (r.ok) $("#pj-name").value = "";      // it names the project that was open before
+  stateLine("#pj-state", () => r.ok ? t("pj.cleared") : "⚠ " + (r.data.detail || t("js.errorWord")));
 };
 $("#pj-upload").onchange = async (e) => {
   const f = e.target.files[0];
   if (!f) return;
   const name = f.name.replace(/\.bwproj$/i, "");
-  const res = await fetch("/api/project/upload?name=" + encodeURIComponent(name), { method: "POST", body: f });
+  const send = (more) => fetch("/api/project/upload?name=" + encodeURIComponent(name) + more, { method: "POST", body: f });
+  let res = await send("");
+  if (res.status === 409 && confirm(t("pj.overwriteConfirm", { name }))) res = await send("&overwrite=true");
   const data = await res.json().catch(() => ({}));
-  $("#pj-state").textContent = res.ok ? t("pj.uploaded", { name }) : "⚠ " + (data.detail || "");
+  stateLine("#pj-state", () => res.ok ? t("pj.uploaded", { name }) : "⚠ " + (data.detail || t("js.errorWord")));
   e.target.value = "";
   pjLoad();
 };
@@ -3930,35 +4412,45 @@ async function rpHosts() {
   const cur = sel.value;
   sel.innerHTML = "";
   sel.appendChild(el("option", { value: "", text: t("is.allHosts") }));
-  for (const h of [...new Set(data.issues.map((i) => i.host))].sort()) sel.appendChild(el("option", { value: h, text: h }));
+  for (const h of [...new Set(data.issues.map((i) => i.host))].sort()) sel.appendChild(el("option", { value: h, text: vis(h) }));
   sel.value = cur;
 }
 async function nwLoad() {
   const { ok, data } = await ssJson("/api/network");
-  if (!ok) return;
+  if (!ok) { if (!formBase.nw) formNote("nw", "#nw-state"); return; }
   const s = data.settings;
-  $("#nw-up").value = s.upstream; $("#nw-auth").value = s.upstream_auth; $("#nw-verify").checked = s.verify_upstream_tls;
-  $("#nw-cert").value = s.client_cert; $("#nw-reverse").value = s.reverse.join("\n"); $("#nw-pass").value = s.passthrough.join("\n");
+  formFill("nw", { "#nw-up": String(s.upstream ?? ""), "#nw-auth": String(s.upstream_auth ?? ""), "#nw-verify": !!s.verify_upstream_tls,
+    "#nw-cert": String(s.client_cert ?? ""), "#nw-reverse": s.reverse.join("\n"), "#nw-pass": s.passthrough.join("\n") });
+  formNote("nw", "#nw-state");
   const st = data.status;
   $("#nw-status").textContent = st
     ? (st.error ? "⚠ " + st.error + "\n" : "✓ " + t("nw.applied") + "\n") + `listen: ${st.listen}\n` + JSON.stringify(st.options, null, 1)
     : t("nw.noProxy");
 }
 $("#nw-save").onclick = async () => {
+  if (!formBase.nw) { formNote("nw", "#nw-state"); return; }
+  const sent = formNow("nw");
   const { ok, data } = await ssJson("/api/network", "POST", {
     upstream: $("#nw-up").value.trim(), upstream_auth: $("#nw-auth").value.trim(), verify_upstream_tls: $("#nw-verify").checked,
     client_cert: $("#nw-cert").value.trim(), reverse: linesOf($("#nw-reverse").value), passthrough: linesOf($("#nw-pass").value) });
   $("#nw-state").textContent = ok ? t("ic.rulesSaved") : "⚠ " + (data.detail || "");
-  setTimeout(nwLoad, 1600);
+  if (!ok) return;
+  formBase.nw = sent;
+  setTimeout(nwLoad, 1600);      // by then the proxy has said whether it took them
 };
 document.querySelector('.tab[data-pane="project"]').addEventListener("click", () => { pjLoad(); rpHosts(); nwLoad(); });
 
 // ---- Plugins -------------------------------------------------------------
 async function plLoad() {
   const { ok, data } = await ssJson("/api/plugins");
-  if (!ok) return;
-  $("#pl-dir").textContent = data.dir;
   const tb = $("#pl-files");
+  if (!ok) {
+    tb.innerHTML = "";
+    tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "pl-err", text: "⚠ " + t("pl.loadFailed") + (data.detail ? " " + data.detail : "") })));
+    plLog();
+    return;
+  }
+  $("#pl-dir").textContent = data.dir;
   tb.innerHTML = "";
   for (const f of data.files) {
     const names = f.plugins.map((p) => p.name).join(", ") || "—";
@@ -4153,16 +4645,16 @@ $("#jwt-crack").onclick = async () => {
   const token = $("#jwt-token").value.trim();
   const words = $("#jwt-crack-words").value.split("\n").filter((w) => w !== "");
   $("#jwt-crack").disabled = true;
-  $("#jwt-crack-state").textContent = t("jwt.cracking");
+  stateLine("#jwt-crack-state", () => t("jwt.cracking"));
   try {
     const { ok, data } = await ssJson("/api/jwt/crack", "POST",
       { token, wordlist: words, builtin: $("#jwt-crack-builtin").checked });
-    if (!ok) { $("#jwt-crack-state").textContent = "⚠ " + (data.detail || ""); return; }
+    if (!ok) { stateLine("#jwt-crack-state", () => "⚠ " + (data.detail || "")); return; }
     if (data.secret !== null) {
       $("#jwt-secret").value = data.secret;
-      $("#jwt-crack-state").textContent = t("jwt.cracked", { alg: data.alg, secret: data.secret === "" ? "(empty)" : data.secret, tried: data.tried });
+      stateLine("#jwt-crack-state", () => t("jwt.cracked", { alg: data.alg, secret: data.secret === "" ? "(empty)" : data.secret, tried: data.tried }));
     } else {
-      $("#jwt-crack-state").textContent = t("jwt.notCracked", { alg: data.alg, tried: data.tried });
+      stateLine("#jwt-crack-state", () => t("jwt.notCracked", { alg: data.alg, tried: data.tried }));
     }
   } finally {
     $("#jwt-crack").disabled = false;
@@ -4229,7 +4721,7 @@ $("#wsr-from-history").onclick = () => {
   if (!current) { say(t("js.selectFlowFirst")); return; }
   const scheme = current.scheme === "https" ? "wss" : "ws";
   const def = (current.scheme === "https" && current.port === 443) || (current.scheme === "http" && current.port === 80);
-  $("#wsr-url").value = `${scheme}://${current.host}${def ? "" : ":" + current.port}${current.path}`;
+  $("#wsr-url").value = `${scheme}://${urlHost(current.host)}${def ? "" : ":" + current.port}${current.path}`;
   $("#wsr-headers").value = (current.req_headers || [])
     .filter(([k]) => !WSR_SKIP.test(k)).map(([k, v]) => `${k}: ${v}`).join("\n");
 };
@@ -4274,10 +4766,13 @@ function pocShow(out) {
   $("#ex-head").value = out.head;
   $("#ex-notes").textContent = (out.notes || []).map((n) => "· " + n).join("  ");
 }
+// One field per line: a line break in it is written \n (or \r), a backslash \\ and a "=" in the name \=.
+const csrfEsc = (s) => s.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
+const csrfUnesc = (s) => s.replace(/\\([\\nr=])/g, (_, c) => ({ n: "\n", r: "\r" })[c] || c);
 function csrfFieldLines() {
   return $("#csrf-fields").value.split("\n").filter((l) => l !== "").map((l) => {
-    const i = l.indexOf("=");
-    return i < 0 ? [l, ""] : [l.slice(0, i), l.slice(i + 1)];
+    const name = /^(?:[^\\=]|\\.|\\$)*/.exec(l)[0];
+    return [csrfUnesc(name), csrfUnesc(l.slice(name.length + 1))];
   });
 }
 async function csrfGenerate(fields) {
@@ -4288,7 +4783,7 @@ async function csrfGenerate(fields) {
     action: $("#csrf-action").value.trim(), prestep_url: $("#csrf-prestep").value.trim(),
     referrer: $("#csrf-referrer").value, referrer_query: $("#csrf-refq").value.trim() });
   if (!ok) { $("#csrf-state").textContent = "⚠ " + (data.detail || ""); return; }
-  $("#csrf-fields").value = data.fields.map(([n, v]) => n + "=" + v).join("\n");
+  $("#csrf-fields").value = data.fields.map(([n, v]) => csrfEsc(n).replace(/=/g, "\\=") + "=" + csrfEsc(v)).join("\n");
   $("#csrf-state").textContent = `#${poc.flow} · ${data.method} · ${data.encoding}`;
   pocShow(data);
 }
@@ -4309,10 +4804,12 @@ $("#cj-gen").onclick = async () => {
     const [top, left, ...text] = l.split(",");
     return { top: parseInt(top, 10) || 0, left: parseInt(left, 10) || 0, text: text.join(",").trim() || "Click me" };
   });
-  const op = parseFloat($("#cj-op").value);
+  const bad = badNum(["#cj-w", "#cj-h"]) || badNum(["#cj-op"], true);
+  if (bad) { $("#cj-state").textContent = bad(); return; }
+  const op = numText($("#cj-op").value, true);
   const { ok, data } = await ssJson("/api/poc/clickjacking", "POST", {
     url: $("#cj-url").value.trim(), decoys, width: tlNum("#cj-w", 1000), height: tlNum("#cj-h", 700),
-    opacity: Number.isNaN(op) ? 0.1 : op, sandbox: $("#cj-sandbox").checked });
+    opacity: op ?? 0.1, sandbox: $("#cj-sandbox").checked });
   $("#cj-state").textContent = ok ? t("cj.done", { n: decoys.length }) : "⚠ " + (data.detail || "");
   if (ok) pocShow(data);
 };
@@ -4341,15 +4838,28 @@ $("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
 $("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#exs-state").textContent = t("ex.copied"); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------
-const h1 = { id: null, url: "" };
+// text: the draft as loaded, to notice edits; loaded (issue), title, lang, redact: what it was loaded with.
+const h1 = { id: null, seq: 0, text: "", loaded: null, title: "", lang: "en", redact: true };
 async function h1Load(id) {
+  if ($("#h1-md").value !== h1.text) {
+    // back from another issue: the edited draft is only hidden
+    const back = h1.id == null && id === h1.loaded && $("#h1-lang").value === h1.lang && $("#h1-redact").checked === h1.redact;
+    if (back || !confirm(t("h1.discard"))) {
+      $("#h1-lang").value = h1.lang; $("#h1-redact").checked = h1.redact;
+      if (id === h1.loaded) { h1.id = id; $("#h1-box").hidden = false; }
+      return;
+    }
+  }
   h1.id = id;
+  const seq = ++h1.seq;
   const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked });
-  const url = h1.url = `/api/issues/${id}/h1-report?${q}`;
-  const { ok, data } = await ssJson(url);
-  if (h1.id !== id || h1.url !== url) return;      // another issue, language or redaction was chosen meanwhile
+  const { ok, data } = await ssJson(`/api/issues/${id}/h1-report?${q}`);
+  if (h1.id !== id || h1.seq !== seq) return;      // another issue, language, redaction or project was chosen meanwhile
   $("#h1-box").hidden = false;
-  if (!ok) { $("#h1-state").textContent = "⚠ " + (data.detail || ""); return; }
+  if (!ok) {
+    $("#h1-md").value = h1.text = "";      // not the draft of the issue before
+    $("#h1-state").textContent = "⚠ " + (data.detail || ""); return;
+  }
   $("#h1-state").textContent = "";
   const tb = $("#h1-fields");
   tb.innerHTML = "";
@@ -4362,14 +4872,18 @@ async function h1Load(id) {
     tb.appendChild(tr);
   }
   $("#h1-md").value = data.markdown;
+  Object.assign(h1, { text: $("#h1-md").value, loaded: id, title: data.title, lang: q.get("lang"), redact: q.get("redact") === "true" });
 }
 $("#h1-lang").onchange = () => h1.id != null && h1Load(h1.id);
 $("#h1-redact").onchange = () => h1.id != null && h1Load(h1.id);
 $("#h1-copy").onclick = async () => { await copyText($("#h1-md").value); $("#h1-state").textContent = t("ex.copied"); };
 $("#h1-download").onclick = () => {
   if (h1.id == null) return;
-  const q = new URLSearchParams({ lang: $("#h1-lang").value, redact: $("#h1-redact").checked, download: true });
-  window.open(`/api/issues/${h1.id}/h1-report?${q}`, "_blank");
+  const text = `# ${h1.title}\n\n` + $("#h1-md").value;      // the box, with the user's edits
+  // The desktop window has no downloads: the file goes to exports/ there.
+  if (window.pywebview || /QtWebEngine/.test(navigator.userAgent)) return exSave({ kind: "draft", text }, "#h1-state");
+  const a = el("a", { href: URL.createObjectURL(new Blob([text], { type: "text/markdown" })), download: `report-${h1.id}.md` });
+  document.body.appendChild(a); a.click(); a.remove();
 };
 
 
@@ -4395,11 +4909,16 @@ function agBtn(label, cls, fn) {
   return b;
 }
 
+// One validation error with the field it is about ("replace.0.to: String should ...").
+function agWrong(e) {
+  const at = (e.loc || []).slice(1).join(".");
+  return e.msg ? (at ? at + ": " : "") + e.msg : JSON.stringify(e);
+}
 // An HTTP error's `detail`: a string, or FastAPI's list of validation errors.
 function agDetail(d) {
   const x = d && d.detail;
   if (!x) return "";
-  return typeof x === "string" ? x : Array.isArray(x) ? x.map((e) => e.msg || JSON.stringify(e)).join("; ") : JSON.stringify(x);
+  return typeof x === "string" ? x : Array.isArray(x) ? x.map(agWrong).join("; ") : JSON.stringify(x);
 }
 
 async function agDecide(id, verb) {
@@ -4657,9 +5176,17 @@ const AG_NOTES = [
   [/^recursive grep: later payloads come from the response$/, "ag.n.grepFrom"],
   [/^recursive grep: only the first of (\d+) requests is known; the target's answers decide what the others carry at the marked position$/, "ag.n.grep"],
   [/^sent byte for byte \(verbatim path\): ([^]*)$/, "ag.n.verbatim"], [/^Transfer-Encoding header \(the body can carry another request\)$/, "ag.n.te"],
+  [/^line break inside a header \(a server can read more headers or another request\)$/, "ag.n.break"],
   [/^method override header \(([^]*)\)$/, "ag.n.override"], [/^unparseable request \(the engine refuses it\)$/, "ag.n.bad"],
   [/^exploit server write \(([^]*)\)$/, "ag.n.exploit"], [/^then up to 3 redirects on the same host are followed \(GET\)$/, "ag.n.redirects"],
   [/^the page is delivered to the victim: GET ([^]*)$/, "ag.n.victim"], [/^state_change proof: this replay changes state on the target$/, "ag.n.state"],
+  [/^request line as sent: ([^]*)$/, "ag.n.line"], [/^request line as sent \(cut\): ([^]*)$/, "ag.n.lineCut"],
+  [/^cookies of the cookie jar are added when it is sent$/, "ag.n.jar"], [/^cookies of the cookie jar are added when it is sent, now: none$/, "ag.n.jarNone"],
+  [/^cookies of the cookie jar are added when it is sent, now: ([^]*)$/, "ag.n.jarNow"],
+  [/^session rule '([^]*)': macro '([^]*)' \((\d+) requests\) runs first; its values and cookies go into this request$/, "ag.n.ruleFirst"],
+  [/^session rule '([^]*)': if the answer looks logged out, macro '([^]*)' \((\d+) requests\) runs and this request is sent again$/, "ag.n.ruleAgain"],
+  [/^plugins may change it before it is sent: ([^]*)$/, "ag.n.plugins"], [/^TLS SNI: ([^]*)$/, "ag.n.sni"],
+  [/^up to (\d+) redirects are followed, to addresses in the scope that the target names$/, "ag.n.follow"],
   [/^engine probe:? ?([^]*) \(shown as ([^]*): picked at random when sent\)$/, "ag.n.probe"],
 ];
 const AG_REASONS = [
@@ -4718,12 +5245,12 @@ function agDrawFindings(tb, list) {
     const tr = document.createElement("tr");
     tr.dataset.key = "found:" + f.id;
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "bad" : "hint");
-    agCell(tr, `${f.title} [${f.vuln_class}, ${f.confidence}]`, "ag-what");
-    agCell(tr, f.host, "ag-host"); agCell(tr, f.run_label || f.token_id);
+    agCell(tr, vis(`${f.title} [${f.vuln_class}, ${f.confidence}]`), "ag-what");
+    agCell(tr, vis(f.host), "ag-host"); agCell(tr, f.run_label || f.token_id);
     const pr = f.proof_result || {};
     // the proof's reason can be several hundred characters: shortened in the row (full text in the
     // tooltip, a click opens / closes it) so a narrow panel does not stack it one word per line
-    const proofText = `${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`;
+    const proofText = vis(`${f.proof ? f.proof.kind : t("ag.noProof")}: ${pr.reason || ""}`);
     const proofShort = proofText.length > 80 ? proofText.slice(0, 77) + "…" : proofText;
     const pc = agCell(tr, proofShort, "ag-proof");
     pc.title = proofText;
@@ -4779,16 +5306,16 @@ function agDrawFindings(tb, list) {
 }
 
 async function agLoad() {
-  const pr = await fetch("/api/agent/policy");
-  if (pr.ok) {
-    const p = await pr.json();
-    $("#ag-max-requests").value = p.budget.max_requests;
-    $("#ag-max-duration").value = p.budget.max_duration_s;
-    $("#ag-max-jobs").value = p.budget.max_concurrent_jobs;
-    $("#ag-thr").value = p.approval.large_job_threshold;
-    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) $("#ag-" + k).value = p.approval[k];
+  const pr = await fetch("/api/agent/policy").catch(() => null), p = pr && pr.ok ? await pr.json().catch(() => null) : null;
+  if (p) {
+    const form = { "#ag-max-requests": p.budget.max_requests, "#ag-max-duration": p.budget.max_duration_s,
+      "#ag-max-jobs": p.budget.max_concurrent_jobs, "#ag-thr": p.approval.large_job_threshold };
+    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) form["#ag-" + k] = p.approval[k];
+    formFill("ag", Object.fromEntries(Object.entries(form).map(([sel, v]) => [sel, String(v ?? "")])));
     if (window.bwUi) window.bwUi.agentLimits(p);
   }
+  $("#ag-save").disabled = !formBase.ag;
+  if (p || !formBase.ag) formNote("ag", "#ag-state");
   await agLoadTables();
 }
 
@@ -4836,8 +5363,17 @@ function agDrawRuns(tb, runs) {
   if (!tb.children.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("ag.noRuns") })));
 }
 
+$("#ag-save").disabled = true;      // until the policy was read: the lists start on "Allow", the budget fields empty
 $("#ag-save").onclick = async () => {
-  const num = (id) => Math.max(0, parseInt($(id).value, 10) || 0);
+  if (!formBase.ag) { formNote("ag", "#ag-state"); return; }
+  // 0 is "unlimited", so only a typed 0 may become one
+  for (const [id, name] of [["#ag-max-requests", "ag.maxReq"], ["#ag-max-duration", "ag.seconds"], ["#ag-max-jobs", "ag.maxJobs"], ["#ag-thr", "ag.largeJob"]]) {
+    if (numText($(id).value) != null) continue;
+    $("#ag-state").textContent = "⚠ " + t("ag.badNum", { name: t(name) });
+    $(id).focus();
+    return;
+  }
+  const num = (id) => numText($(id).value), sent = formNow("ag");
   const body = {
     budget: { max_requests: num("#ag-max-requests"), max_duration_s: num("#ag-max-duration"),
               max_concurrent_jobs: num("#ag-max-jobs") },
@@ -4845,8 +5381,13 @@ $("#ag-save").onclick = async () => {
   };
   for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) body.approval[k] = $("#ag-" + k).value;
   const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
-                                                  body: JSON.stringify(body) });
-  $("#ag-state").textContent = res.ok ? t("ag.saved") : t("ag.error", { n: res.status });
+                                                  body: JSON.stringify(body) }).catch(() => null);
+  if (!res || !res.ok) {
+    $("#ag-state").textContent = "⚠ " + (res ? agDetail(await res.json().catch(() => ({}))) || t("ag.error", { n: res.status }) : t("js.down"));
+    return;
+  }
+  formBase.ag = sent;
+  $("#ag-state").textContent = t("ag.saved");
   agLoad();
 };
 $("#ag-refresh").onclick = agLoad;

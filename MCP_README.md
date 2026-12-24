@@ -25,7 +25,8 @@ python3 -m venv .venv
 ## Security — read this first
 
 The tools that send traffic to a target — `send_request`, `run_intruder`, `run_authz`, `exploit_server`,
-`probe_hosts`, `crawl`, `discover_content`, `record_finding` (its URL), `browser_open` and `browser_nav` — are
+`probe_hosts`, `crawl`, `discover_content`, `record_finding` (its URL),
+`verify_finding` and `retest_finding` (the finding's host), `browser_open` and `browser_nav` — are
 gated by an allow-list, to prevent accidentally attacking the wrong host:
 
 - Set **`BLACKWALL_ALLOWED_HOSTS`** to a comma/space-separated list of allowed
@@ -136,6 +137,13 @@ Installed with pipx, `blackwall-mcp http ...` takes the same arguments.
 `http` is shorthand for the modern **streamable-http** transport; `sse` selects the
 older Server-Sent-Events transport (same tools, same security).
 
+**From another machine.** A non-loopback address needs `BLACKWALL_MCP_ALLOW_REMOTE=1` and
+`BLACKWALL_MCP_TOKEN` (clients send `Authorization: Bearer <token>`). The server also checks the `Host`
+header and answers `421 Invalid Host header` to a name it does not know. Bind to the address clients
+use (`--host 192.168.1.20`), or, with `--host 0.0.0.0`, list the names and addresses they use in
+`BLACKWALL_MCP_EXTRA_HOSTS` (comma-separated, no port, an IPv6 address in brackets), for example
+`BLACKWALL_MCP_EXTRA_HOSTS=192.168.1.20,lab-pc`.
+
 **Connect in Claude Desktop:**
 
 1. Start Blackwall (`blackwall --headless`, `python app.py` or `./run.sh`).
@@ -179,7 +187,8 @@ npx @modelcontextprotocol/inspector .venv/bin/python mcp_server.py
 
 The MCP server authenticates to the engine with the **agent token** (`blackwall_agent_token`, or
 `BLACKWALL_AGENT_TOKEN`) and a run id (`BLACKWALL_AGENT_RUN`, default random per process). The
-engine then enforces the budget, the approval policy and the audit log for the run; see
+engine then enforces the budget, the approval policy and the audit log; the budget and the approvals
+belong to the token, the run id is a label. See
 [Agent policy](docs/agent-safety.md#agent-policy). `get_agent_status` shows used/limit and approvals. A tool that
 answers "pending approval <id>" sent nothing: ask the user to approve it on Blackwall's Agent and approvals screen,
 then repeat the same call. A session rule's login macro that runs for an agent's call or job counts

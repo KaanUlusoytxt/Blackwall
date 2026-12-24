@@ -77,7 +77,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlsplit, urlunsplit
 import httpx
 
 from blackwall import agentpolicy, httpsend, passive
-from blackwall.htmlread import XssCtx, contexts, unescape
+from blackwall.htmlread import XssCtx, contexts, loads_script, unescape
 
 # -- issue catalog (merged into the shared Issues catalog) --------------------------
 passive.CATALOG.update({
@@ -347,6 +347,25 @@ def _json_leaves(node: Any, path: tuple, depth: int, out: list[tuple[tuple, Any]
             out.append((path + (k,), v))
 
 
+def _json_nested_total(body: bytes) -> int:
+    """How many scalar values stand below the top level of a JSON body: what ``_json_leaves`` would give without its
+    limits."""
+    try:
+        doc = json.loads(body)
+    except (ValueError, RecursionError):
+        return 0
+    n, todo = 0, [doc] if isinstance(doc, list) else list(doc.values()) if isinstance(doc, dict) else []
+    todo = [v for v in todo if isinstance(v, (dict, list))]
+    while todo:
+        node = todo.pop()
+        for v in node.values() if isinstance(node, dict) else node:
+            if isinstance(v, (dict, list)):
+                todo.append(v)
+            else:
+                n += 1
+    return n
+
+
 def _json_set(obj: Any, path: tuple, value: Any) -> None:
     for step in path[:-1]:
         obj = obj[step]
@@ -396,6 +415,19 @@ def _multipart_parts(body: bytes) -> list[tuple[str, bool, int, int]]:
 _XML_BODY = re.compile(rb"(?:\xef\xbb\xbf)?\s*<[?!A-Za-z_]")
 
 
+def _json_body(ctype: str, body: bytes) -> bool:
+    """A JSON body: its type says so, or it reads as a JSON object / list under another type. ``fetch()`` with a string
+    sends text/plain and ``curl -d`` a form type. Never a multipart or XML type."""
+    if "json" in ctype:
+        return True
+    if "multipart/" in ctype or "xml" in ctype or body.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] not in (b"{", b"["):
+        return False
+    try:
+        return isinstance(json.loads(body), (dict, list))
+    except (ValueError, RecursionError):
+        return False
+
+
 def normalize_header_names(names: list[str]) -> list[str]:
     """Validated, de-duplicated header names; ValueError names the first bad one."""
     out: list[str] = []
@@ -419,7 +451,7 @@ def insertion_points(base: Base, kinds: tuple[str, ...] = IP_KINDS,
             out.append(InsertionPoint("query", k, v, i))
     if "body" in kinds and base.body:
         ct = base.ctype
-        if "json" in ct:
+        if _json_body(ct, base.body):
             try:
                 obj = json.loads(base.body)
                 if isinstance(obj, dict):
@@ -1068,7 +1100,10 @@ def xss_context(text: str, pos: int) -> XssCtx:
     return contexts(text, [pos])[0]
 
 
-def _starts(text: str, needle: str, limit: int = 10) -> list[int]:
+_MAX_ECHOES = 1000             # occurrences of a probe in one page that are looked at
+
+
+def _starts(text: str, needle: str, limit: int = _MAX_ECHOES) -> list[int]:
     return [m.start() for m in islice(re.finditer(re.escape(needle), text), limit)]
 
 
@@ -1103,15 +1138,18 @@ def xss_breakout_hint(c: XssCtx) -> str:
 _BREAK_CHARS = "<>\"'`{/\n\r"
 
 
-def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool, list[XssCtx]]:
+def reflection_breaks_out(text: str, marker: str, limit: int = 10, runs: bool = False) -> tuple[bool, list[XssCtx]]:
     """Whether a verbatim occurrence of ``marker`` in ``text`` changes how the page is parsed: the context
     (kind, open quote, raw-text element) at some point inside the marker differs from the context where it
     starts. A quote in a text node or in a value quoted with the other quote, a < inside <textarea>/<title>/
     <style> or a JS string, an escaped quote in a JS string: no change, so the echo proves nothing. Moving
-    only into an HTML or JS comment does not count either. Returns (breaks, contexts the marker starts in)."""
+    only into an HTML or JS comment does not count either. Returns (breaks, contexts the marker starts in).
+    ``runs`` (the reflection proof): a marker that starts in page text must also bring something that runs script
+    (``_brings_script``): a sanitizer may let <b> through on purpose."""
     n = len(marker)
     ks = [0, *sorted({n} | {j + d for j, ch in enumerate(marker) if ch in _BREAK_CHARS for d in (1, 2) if j + d <= n})]
-    at = contexts(text, [i + k for i in _starts(text, marker, limit) for k in ks])
+    starts = _starts(text, marker, limit)
+    at = contexts(text, [i + k for i in starts for k in ks])
     seen: list[XssCtx] = []
     for i in range(0, len(at), len(ks)):
         c0 = at[i]
@@ -1124,8 +1162,28 @@ def reflection_breaks_out(text: str, marker: str, limit: int = 10) -> tuple[bool
                 continue
             if c.kind == "comment" or (c.kind == "script" and c.quote in ("//", "/*")):
                 continue
+            if runs and _place(c0)[0] == "html" and not _brings_script(text, starts[i // len(ks)], marker):
+                break
             return True, seen
     return False, seen
+
+
+_EVENT_ATTR = re.compile(r"on[a-z]{3,}")
+_SCRIPT_SRC = re.compile(r"<script[\s/][^>]*?\bsrc\s*=\s*[\"']?[^\s\"'>]", re.I)
+
+
+def _brings_script(text: str, start: int, marker: str) -> bool:
+    """The occurrence of ``marker`` at ``start`` holds a <script> that is run, or a tag with a filled event handler."""
+    at = contexts(text, range(start, start + len(marker) + 1))
+    for k, c in enumerate(at):
+        if c.doubt:
+            continue
+        if c.kind == "script" and not c.js_doubt:
+            return True
+        if c.kind == "attr" and _EVENT_ATTR.fullmatch(c.attr) and marker[k:k + 1].isalnum():
+            return True
+    return any(at[m.start()].kind == "html" and not at[m.start() + 1].doubt and loads_script(text, start + m.start() + 1)
+               for m in _SCRIPT_SRC.finditer(marker))
 
 
 def _place(c: XssCtx) -> tuple[str, str, str]:
@@ -1136,8 +1194,8 @@ def _place(c: XssCtx) -> tuple[str, str, str]:
     return c.kind, c.quote, "" if c.kind == "script" else c.tag
 
 
-def _xss_contexts(text: str, canary: str, limit: int = 3) -> list[XssCtx]:
-    return list(dict.fromkeys(contexts(text, _starts(text, canary))))[:limit]
+def _xss_contexts(text: str, canary: str) -> list[XssCtx]:
+    return list(dict.fromkeys(contexts(text, _starts(text, canary))))
 
 
 def _xss_probes(c: XssCtx, mark: str) -> list[tuple[str, str, bool]]:
@@ -1188,14 +1246,52 @@ def _tentative(c: XssCtx) -> Optional[str]:
     return None
 
 
+# The elements on which a browser runs a javascript: URL in this attribute (tried in Chromium 2026-12-24). Not <object>
+# and <embed>: Chromium loads nothing there. Any other place stays a candidate.
+_URL_RUNS = {"href": {"a", "area"}, "xlink:href": {"a"}, "action": {"form"}, "formaction": {"button", "input"},
+             "src": {"iframe", "frame"}}
+_START_TAG = re.compile(r"<([A-Za-z][^\s/>]*)")
+
+
+def _runs_as_url(text: str, url: str, attr: str) -> bool:
+    """Whether ``url`` (a javascript: URL) is somewhere in the page the whole value of ``attr``, not a part of its path
+    or query (href="/x?q=..."), on an element that runs it. The page is read three times, however often it echoes."""
+    starts = _starts(text, url)
+    found = []                                     # where the "=" of such an attribute stands
+    for i, at in zip(starts, contexts(text, starts)):
+        if at.kind == "attr" and at.attr == attr and not at.doubt:
+            low = max(0, i - 100)
+            if m := re.search(rf"=\s*{at.quote}\s*\Z", text[low:i]):
+                found.append(low + m.start())
+    # in an unquoted value the "=" may be one of the value itself: href=/x?q=...
+    found = [eq for eq, at in zip(found, contexts(text, found)) if not at.attr]
+    # the element: the nearest <name before it that is a tag, not a part of another attribute's value
+    near = {eq: [t.start() + 1 for t in _START_TAG.finditer(text, max(0, eq - 4000), eq)][-20:] for eq in found}
+    places = sorted({p for ps in near.values() for p in ps})
+    tags = {p for p, at in zip(places, contexts(text, places)) if at.tag == "<"}
+    for eq, ps in near.items():
+        p = next((p for p in reversed(ps) if p in tags), None)
+        name = _START_TAG.match(text, p - 1)[1].lower() if p else ""
+        if name in _URL_RUNS.get(attr, ()):
+            return True
+    return False
+
+
 async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
     canary = "bw" + _rand(8)
     r = await c.attack(ip, ip.value + canary)
     if canary not in r.text or _not_markup(r):
         return
+    if r.text.count(canary) > _MAX_ECHOES:
+        c.log(f"{ip.label} (xss): the value is echoed more than {_MAX_ECHOES} times, only the first {_MAX_ECHOES} "
+              f"places are tested: {c.base.url}")
     tentative: Optional[tuple[str, Resp]] = None
+    probed: set[tuple[str, str, str]] = set()        # places that take the same probes: one round for all of them
     for ctx in _xss_contexts(r.text, canary):
-        for suffix, literal, same_quote in _xss_probes(ctx, "bwx" + _rand(5)):
+        place = ctx.kind, ctx.tag, ctx.quote
+        probes = [] if place in probed else _xss_probes(ctx, "bwx" + _rand(5))
+        probed.add(place)
+        for suffix, literal, same_quote in probes:
             payload = ip.value + canary + suffix
             rr = await c.attack(ip, payload)
             # canary + literal contiguous: an escape inserted between them (\' in a JS
@@ -1213,13 +1309,10 @@ async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
             # The value may *be* the URL: try a javascript: URL as the whole value.
             js = f"javascript:bwx{_rand(5)}(1)"
             rr = await c.attack(ip, js)
-            starts = _starts(rr.text, js)
-            for i, at in zip(starts, contexts(rr.text, starts)):
-                if at.kind == "attr" and at.attr == ctx.attr and not at.doubt \
-                        and rr.text[max(0, i - 100):i].rstrip()[-1:] in ("=", '"', "'"):
-                    c.report("xss", ip, js, f"context: {ctx.attr} attribute value is the injected javascript: URL: "
-                             f"{_snippet(rr.text, js, 60)}", rr, "firm")
-                    return
+            if _runs_as_url(rr.text, js, ctx.attr):
+                c.report("xss", ip, js, f"context: {ctx.attr} attribute value is the injected javascript: URL: "
+                         f"{_snippet(rr.text, js, 60)}", rr, "firm")
+                return
         why = _tentative(ctx)
         if why and tentative is None:
             tentative = (why, r)
@@ -1228,26 +1321,40 @@ async def check_xss(c: Ctx, ip: InsertionPoint) -> None:
                  f"{_snippet(tentative[1].text, canary, 60)}", tentative[1], "tentative")
 
 
+def _number_regex(n: int) -> re.Pattern:
+    """``n`` as a template may print it: plain, or with one separator between groups of three digits (FreeMarker's
+    default for ``${...}``)."""
+    first, *rest = f"{n:,}".split(",")
+    return re.compile(first + "(?P<sep>[,. '\u2019\u00a0\u202f]?)" + "(?P=sep)".join(rest))
+
+
 async def check_ssti(c: Ctx, ip: InsertionPoint) -> None:
     a, b = random.randint(1000, 9999), random.randint(1000, 9999)
-    prod = str(a * b)
-    if prod in c.baseline.text:
+    prod = _number_regex(a * b)
+    if prod.search(c.baseline.text):
         return
     for tpl in ("{{%d*%d}}", "${%d*%d}", "<%%= %d*%d %%>", "#{%d*%d}", "*{%d*%d}", "${{%d*%d}}",
                 "}}{{%d*%d}}", "{%%print(%d*%d)%%}", "@(%d*%d)"):
         p = tpl % (a, b)
         for val in (ip.value + p, p):
             r = await c.attack(ip, val)
-            if prod in r.text:
-                c.report("ssti", ip, val, f"'{p}' evaluated to {prod}: {_snippet(r.text, prod, 60)}", r, "firm")
+            if m := prod.search(r.text):
+                c.report("ssti", ip, val, f"'{p}' evaluated to {m[0]}: {_snippet(r.text, m[0], 60)}", r, "firm")
                 return
 
 
 # -- NoSQL injection (MongoDB) -------------------------------------------------------------
 MONGO_ERRORS = re.compile(
     r"(?i)MongoError|MongoServerError|MongoParseError|MongoDB|BSONError|\bBSON\b|"
-    r"\$where\b|\$regex requires|unknown (?:top level )?operator|CastError: Cast to|E11000 duplicate key|"
+    r"\$where\b|\$regex requires|unknown (?:top level )?operator|"
     r"can't canonicalize query|JSInterpreterFailure|\bBadValue\b")
+# The value was refused by the schema or as an ObjectId (the drivers of Node, Python, Java, Go, Ruby, C# and PHP) before
+# a query was made, or stored and refused by an index: it stayed data
+MONGO_DATA_ERRORS = re.compile(
+    r"(?i)CastError: Cast to|E11000 duplicate key|input must be a 24 character hex string|"
+    r"Argument passed in must be a (?:single )?string of 12 bytes|is not a valid ObjectId|"
+    r"invalid hexadecimal representation of an ObjectId|the provided hex string is not a valid ObjectID|"
+    r"is not a valid object id\b|is not a valid 24 digit hex string|Error parsing ObjectId string")
 # Generic JS/Python syntax errors: only a weak hint (any JSON parser or template can say this).
 MONGO_WEAK = re.compile(r"(?i)SyntaxError: (?:unterminated string|missing|invalid|unexpected)|unterminated string literal")
 # ... and never a hint when the message comes from a JSON parser or Python itself.
@@ -1294,7 +1401,7 @@ def _same_as_baseline(c: Ctx, r: Resp, payloads: list[str]) -> bool:
 def _success_like(c: Ctx, r: Resp, payloads: list[str]) -> bool:
     """An answer that is no error and differs from the (failed) baseline: another status
     (401 → 200 / 302), a new session cookie, or - on a stable page - another body."""
-    if r.error or r.status is None or r.status >= 400 or MONGO_ERRORS.search(r.text):
+    if r.error or r.status is None or r.status >= 400 or MONGO_ERRORS.search(r.text) or MONGO_DATA_ERRORS.search(r.text):
         return False
     b = c.baseline
     if r.status != b.status or (r.header("set-cookie") and not b.header("set-cookie")):
@@ -1376,7 +1483,7 @@ async def check_nosqli(c: Ctx, ip: InsertionPoint) -> None:
         for q in ("'", '"', "\\", "{", "$", "';"):
             r = await c.attack(ip, ip.value + q)
             seen.append(r)
-            m = MONGO_ERRORS.search(r.text)
+            m = None if MONGO_DATA_ERRORS.search(r.text) else MONGO_ERRORS.search(r.text)
             if m:
                 c.report("nosqli", ip, ip.value + q, f"error-based: {_snippet(r.text, m.group(0))}", r, "firm")
                 return
@@ -1701,16 +1808,20 @@ async def check_sspp(c: Ctx, ip: InsertionPoint) -> None:
         """Pollute, send ``probe``, reset, send ``probe`` again: (answer while polluted, answer after the reset, the
         reset is verified). A polluting request without an answer may still have worked, so it is reset too (the first
         answer is then None). None: the polluting request was never sent."""
-        r1 = await c.send_body(poisoned(wrap, props))
-        if r1.error in (CANCELLED, config.BLOCKED_REASON):
-            return None
-        seen = None
+        not_sent = (CANCELLED, config.BLOCKED_REASON)
+        r1 = seen = None
         try:
+            r1 = await c.send_body(poisoned(wrap, props))
+            if r1.error in not_sent:
+                return None
             if not r1.error:
                 seen = await c.send_body(probe)
         finally:
-            await c.send_body(poisoned(wrap, dict.fromkeys(props, "")), cleanup=True)
-            after = await c.send_body(probe, cleanup=True)
+            # r1 is None when the engine stops while the polluting request waits for its answer: it may have arrived
+            if r1 is None or r1.error not in not_sent:
+                await c.send_body(poisoned(wrap, dict.fromkeys(props, "")), cleanup=True)
+            if r1 is not None and r1.error not in not_sent:
+                after = await c.send_body(probe, cleanup=True)
         return seen, after, not after.error and clean(after)
 
     def unverified(label: str, after: Resp) -> None:
@@ -1773,7 +1884,7 @@ _RENDER_JS = ("(function(){var c=document.body?document.body.cloneNode(true):nul
 def render_text(url: str, proxy: str, timeout: float = 15.0) -> str:
     """Text of ``url`` after headless Chromium (through Blackwall's proxy) has run its scripts."""
     from blackwall import cdp
-    with cdp.Browser(proxy, timeout=timeout + 10) as b:
+    with cdp.Browser(proxy, timeout=timeout + 10, dismiss_dialogs=True) as b:
         s = b.new_page()
         mark = b.mark()
         b.call("Page.navigate", {"url": url}, s)
@@ -1789,7 +1900,7 @@ _LOGIN_PAGE = re.compile(r"(?i)\b(?:log\s?in|sign\s?in|password|giriş|şifre)\b
 
 def _make_renderer(job: dict) -> Callable[[str], Awaitable[Optional[str]]]:
     async def render(url: str) -> Optional[str]:
-        from blackwall import browser, config
+        from blackwall import browser, config, launch
         if job.get("delay_ms"):
             return SLOW_SCAN       # the user asked for a slow scan: Chromium's own requests would ignore the pace
         if job.get("state", "running") != "running":
@@ -1798,9 +1909,9 @@ def _make_renderer(job: dict) -> Callable[[str], Awaitable[Optional[str]]]:
             port = int(os.environ.get("PROXY_PORT", "8080"))
             if not browser.find_browser() or not config.host_in_strict_scope(urlsplit(url).hostname or "", job["scope"]):
                 return None
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
+            with socket.create_connection((launch.proxy_host(), port), timeout=1):
                 pass
-            return await asyncio.to_thread(render_text, url, f"http://127.0.0.1:{port}")
+            return await asyncio.to_thread(render_text, url, f"http://{launch.proxy_host()}:{port}")
         except Exception:  # noqa: BLE001 — no browser / proxy / render: the finding stays tentative
             return None
     return render
@@ -1903,16 +2014,45 @@ async def check_traversal(c: Ctx, ip: InsertionPoint) -> None:
             return
 
 
+_XML_MISC = re.compile(r"\s+|<!--.*?-->|<\?.*?\?>", re.S)
+_DTD_TOKEN = re.compile(r"<!--.*?-->|<\?.*?\?>|\"[^\"]*\"|'[^']*'|[\[\]>]", re.S)
+_DTD_MAX = 20_000              # characters of a body in which its DOCTYPE is looked for
+
+
+def _doctype(xml: str) -> tuple[int, bool, int]:
+    """The DOCTYPE at the start of ``xml`` (behind the declaration): (where an entity declaration goes, whether that is
+    inside an internal subset, the end of the DOCTYPE). (0, False, 0) if there is none: a document may have only one."""
+    pos = 0
+    while m := _XML_MISC.match(xml, pos, _DTD_MAX):
+        pos = m.end()
+    if not xml.startswith("<!DOCTYPE", pos):
+        return 0, False, 0
+    subset, closed = 0, False
+    for m in _DTD_TOKEN.finditer(xml, pos + 9, _DTD_MAX):
+        if m[0] == "[" and not subset:
+            subset = m.end()
+        elif m[0] == "]":
+            closed = True
+        elif m[0] == ">" and (closed or not subset):
+            return subset or m.start(), bool(subset), m.end()
+    return 0, False, 0
+
+
 async def check_xml(c: Ctx, ip: InsertionPoint) -> None:
     """XXE on XML bodies (ip.kind == 'xml')."""
     body = c.base.body.decode("utf-8", "replace")
-    decl = re.match(r"\s*<\?xml[^>]*\?>", body)
-    prolog, rest = (decl.group(0), body[decl.end():]) if decl else ("", body)
-    nodes = list(re.finditer(r">([^<>\s][^<>]*)<", rest))[:6]
+    decl = re.match(r"\ufeff?\s*(?:<\?xml[^>]*\?>)?", body)       # a byte order mark stays in front of everything
+    prolog, rest = body[:decl.end()], body[decl.end():]
+    at, subset, end = _doctype(rest)
+    nodes = list(re.compile(r">([^<>\s][^<>]*)<").finditer(rest, end))[:6]
+    if not nodes:
+        c.log(f"no element with text in the XML body, it is not tested for XXE: {c.base.url}")
     dom = c.oast_new("xxe (body)")
     for m in nodes:
         for system, kind in (("file:///etc/passwd", "file"),) + (((f"http://{dom}/", "oast"),) if dom else ()):
-            doc = prolog + f'<!DOCTYPE bw [<!ENTITY bwx SYSTEM "{system}">]>' + rest[:m.start(1)] + "&bwx;" + rest[m.end(1):]
+            entity = f'<!ENTITY bwx SYSTEM "{system}">'
+            entity = entity if subset else f" [{entity}]" if end else f"<!DOCTYPE bw [{entity}]>"
+            doc = prolog + rest[:at] + entity + rest[at:m.start(1)] + "&bwx;" + rest[m.end(1):]
             r = await c.attack(ip, doc, raw=True)
             if kind == "file":
                 hit = _file_hit(r.text, PASSWD)
@@ -2004,19 +2144,72 @@ async def _guarded(job: dict, what: str, check, *args) -> None:
         job["log"].append(f"{what}: {type(exc).__name__}: {exc}")
 
 
+_LIMITED = (429, 503)          # the target's rate limit or an overload: the payload was not judged
+
+
+def count_lost(send, job: dict, tally: Counter, normal: Callable[[], Optional[int]]):
+    """``send`` that counts the requests which say nothing about their payload, in ``tally`` and ``job``: ``no_answer``
+    and ``limited`` (429 / 503, unless ``normal()``, the status of the baseline, is the same)."""
+    from blackwall import config
+
+    async def counted(*args, **kwargs) -> Resp:
+        r = await send(*args, **kwargs)
+        if r.error in (CANCELLED, config.BLOCKED_REASON):
+            return r
+        tally["sent"] += 1
+        lost = "no_answer" if r.error else "limited" if r.status in _LIMITED and r.status != normal() else ""
+        if lost:
+            tally[lost] += 1
+            job[lost] = job.get(lost, 0) + 1
+        return r
+    return counted
+
+
+def lost_text(tally: Counter) -> str:
+    """The log text for what ``count_lost`` counted ("" if nothing was lost)."""
+    parts = [f"{tally[k]} {text}" for k, text in (("no_answer", "got no answer"), ("limited", "were answered 429 / 503"))
+             if tally[k]]
+    return f"of {tally['sent']} requests {' and '.join(parts)}: what they tested is not known" if parts else ""
+
+
+async def _still_answers(job: dict, base: Base, send, tally: Counter, normal: Optional[int]) -> None:
+    """Say it when requests were lost, and whether the target still answers: a scan of a dead or blocking target must
+    not look like a clean one. Costs one request, only after a loss."""
+    if text := lost_text(tally):
+        job["log"].append(f"{text}: {base.url}")
+        if job["state"] == "running" and normal not in _LIMITED:       # else it was said at the start
+            r = await send(base.url, base.headers, base.body)
+            if r.error != CANCELLED and (r.error or r.status in _LIMITED):
+                _not_fully_tested(job, base, f"at the end the unchanged request got {r.error or r.status}")
+
+
+def _not_fully_tested(job: dict, base: Base, why: str) -> None:
+    job["not_fully_tested"] = job.get("not_fully_tested", 0) + 1
+    job["log"].append(f"NOT FULLY TESTED: {base.url}: {why}")
+
+
 async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
     """Scan one base request: baseline, every insertion point through the checks in
     parallel, then the time-based checks one request at a time."""
+    plain_send, tally = send, Counter()
     b1 = await send(base.url, base.headers, base.body)
     if b1.error:
         job["log"].append(f"baseline failed for {base.url}: {b1.error}")
+        if b1.error != CANCELLED:
+            job["not_fully_tested"] = job.get("not_fully_tested", 0) + 1
         return
+    if b1.status in _LIMITED:
+        _not_fully_tested(job, base, f"the unchanged request is answered {b1.status} (rate limit or overload)")
+    send = count_lost(plain_send, job, tally, lambda: b1.status)
     b2 = await send(base.url, base.headers, base.body)
     found: set[tuple[str, str]] = set()
+    proven: set[tuple[str, str]] = set()           # without the candidates: those still need the time-based check
 
-    def report_hit(itype, ip, *args, **kwargs):
+    def report_hit(itype, ip, payload, evidence, r, confidence="firm"):
         found.add((ip.label, itype))
-        report(itype, ip, *args, **kwargs)
+        if confidence != "tentative":
+            proven.add((ip.label, itype))
+        report(itype, ip, payload, evidence, r, confidence)
 
     ctx = Ctx(base=base, send=send, report=report_hit, oast_new=oast_new, baseline=b1, baseline2=b2,
               stable=similar(b1, b2), sleep_s=job["sleep_s"], time_checks=job["time_checks"],
@@ -2028,6 +2221,11 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
             p.kind in ("body", "json", "multipart", "xml") for p in points):
         job["log"].append(f"no field found in the request body ({base.ctype or 'no Content-Type'}), it is not tested: "
                           f"{base.url}")
+    nested = sum(1 for p in points if p.kind == "json" and p.path and not p.layers)
+    if "body" in job["insertion_points"] and not job.get("points") and _json_body(base.ctype, base.body) \
+            and (total := _json_nested_total(base.body)) > nested:
+        job["log"].append(f"only {nested} of {total} nested JSON values are tested (at most {JSON_MAX_POINTS} per request, "
+                          f"{JSON_MAX_DEPTH} levels deep): {base.url}")
     if job.get("points"):
         # Burp "Scan selected insertion point": only the chosen points (by label). Probing
         # neighbouring points too can overwrite a stored value before it is rendered.
@@ -2035,6 +2233,10 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
         points = [p for p in points if p.label in wanted]
         if not points:
             job["log"].append(f"none of the selected insertion points exist in {base.url}")
+    if any(p.kind == "xml" for p in points) and set(job["checks"]) - {"xxe", "sspp"}:
+        job["log"].append(("XML body: the built-in checks test it for XXE only" if "xxe" in job["checks"] else
+                           "XML body: not tested by the built-in checks (they test it for XXE only, and that is not "
+                           "selected)") + f": {base.url}")
     job["points_total"] += len(points)
     checks = sorted(job["checks"], key=lambda n: n not in ("ldapi", "xpathi"))       # first: see _sqli_quote_parity
     sem = asyncio.Semaphore(job["concurrency"])
@@ -2068,7 +2270,8 @@ async def scan_request(job: dict, base: Base, send, report, oast_new) -> None:
         if isinstance(res, BaseException):
             raise res
     await _scan_sspp(job, ctx, points)
-    await _scan_timing(job, ctx, [ip for ip in points if ip.kind != "xml"], found)
+    await _scan_timing(job, ctx, [ip for ip in points if ip.kind != "xml"], proven)
+    await _still_answers(job, base, plain_send, tally, b1.status)
 
 
 async def _scan_sspp(job: dict, ctx: Ctx, points: list[InsertionPoint]) -> None:
@@ -2080,8 +2283,8 @@ async def _scan_sspp(job: dict, ctx: Ctx, points: list[InsertionPoint]) -> None:
     await _guarded(job, "sspp", check_sspp, ctx, ip)
 
 
-async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], found: set) -> None:
-    """Time-based checks, serially, with nothing else of this scan on the wire."""
+async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], proven: set) -> None:
+    """Time-based checks, serially, with nothing else of this scan on the wire. Not for what is ``proven`` already."""
     names = [n for n in TIME_CHECK_FUNCS if n in job["checks"]]
     if not (ctx.time_checks and names and points) or job["state"] != "running":
         return
@@ -2105,7 +2308,7 @@ async def _scan_timing(job: dict, ctx: Ctx, points: list[InsertionPoint], found:
         for name in names:
             if job["state"] != "running":
                 return
-            if (ip.label, name) in found:
+            if (ip.label, name) in proven:
                 continue
             job["current"] = f"{base.method} {urlsplit(base.url).path} · {ip.label} · {name} timing"
             await _guarded(job, f"{ip.label} ({name} timing)", TIME_CHECK_FUNCS[name], ctx, ip)
@@ -2138,7 +2341,7 @@ async def _run_plugins(job: dict, ctx: "Ctx", ip: InsertionPoint, report) -> Non
             await p.active_check(_PluginPoint(ctx, ip, p, report))
         except _STOP:
             raise
-        except Exception as exc:  # noqa: BLE001 — a plugin must not stop the scan
+        except plugins.ERRORS as exc:       # a plugin must not stop the scan
             plugins._fail(p, "active_check", exc)
         plugins._flush_logs(p)
 
@@ -2165,7 +2368,7 @@ def request_key(method: str, url: str, body: bytes, ctype: str) -> str:
     sp = urlsplit(url)
     names = sorted(k for k, _ in parse_qsl(sp.query, keep_blank_values=True))
     fields: list[str] = []
-    if body and "json" in ctype:
+    if body and _json_body(ctype, body):
         found: set[str] = set()
         try:
             _json_names(json.loads(body), "", 0, found)

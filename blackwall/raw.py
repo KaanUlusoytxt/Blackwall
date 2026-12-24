@@ -30,7 +30,13 @@ from blackwall import netguard
 
 MAX_RACE = 255          # max number of concurrent connections
 RACE_BODY_CAP = 65536   # max stored response body (bytes)
+H2_SMUGGLE_KEEP = 8 * 1024 * 1024   # stored follow-up responses of one h2 smuggle run, all rounds together
 NO_RESPONSE = "no response received"
+
+
+def _stored(resp: bytes, cap: int = RACE_BODY_CAP) -> dict:
+    """The stored form of a response, at most ``cap`` bytes; ``response_truncated`` says that it is not all."""
+    return {"response_base64": base64.b64encode(resp[:cap]).decode("ascii"), "response_truncated": len(resp) > cap}
 
 
 def _decode_escapes(text: str) -> bytes:
@@ -101,9 +107,12 @@ def _unbracket(host: str) -> str:
 def _dial(host: str, port: int, timeout: float) -> socket.socket:
     """TCP connect; for agent traffic only to checked, non-internal addresses (netguard)."""
     host = _canon_or_refuse(_unbracket(host))
-    if netguard.agent_ctx.get():
-        return netguard.connect_sync(host, port, timeout)
-    return socket.create_connection((host, port), timeout=timeout)
+    try:
+        if netguard.agent_ctx.get():
+            return netguard.connect_sync(host, port, timeout)
+        return socket.create_connection((host, port), timeout=timeout)
+    except UnicodeError as exc:        # an empty or too long label ("a..b"): not an OSError, which callers report
+        raise OSError(f"invalid host name {host!r}: {exc}") from exc
 
 
 def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
@@ -144,17 +153,24 @@ def _tls_connect(host: str, port: int, timeout: float, alpn: list[str],
             raise first
 
 
+class ConnectTimeout(TimeoutError):
+    """No connection (TCP or TLS) in time: nothing of the request was sent. Named as httpx names it, so History
+    (``coverage``) tells it from a timeout while sending or reading."""
+
+
 def open_connection(
     host: str, port: int, use_tls: bool, timeout: float, sni: Optional[str] = None
 ) -> tuple[socket.socket, Optional[str]]:
     """Open a raw TCP (optionally TLS) connection. Errors raise as OSError/SSLError."""
     tls_version: Optional[str] = None
-    if use_tls:
+    try:
         # Same TLS as Repeater (httpx): ALPN is http/1.1 only (do not negotiate h2).
-        sock = _tls_connect(host, port, timeout, ["http/1.1"], sni)
+        sock = _tls_connect(host, port, timeout, ["http/1.1"], sni) if use_tls else _dial(host, port, timeout)
+    except TimeoutError as exc:
+        raise ConnectTimeout(*exc.args) from exc
+    if use_tls:
         tls_version = sock.version()
     else:
-        sock = _dial(host, port, timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock, tls_version
 
@@ -511,10 +527,17 @@ def race_last_byte(
             entry["arrival_ms"] = (got.last_at - t0) * 1000.0
         entry["response_size"] = len(got.data)
         entry["status"] = _parse_status(got.data)
-        entry["response_base64"] = base64.b64encode(got.data[:RACE_BODY_CAP]).decode("ascii")
+        entry.update(_stored(got.data))
         error = got.error
-        if error and rawrequest._response_complete(got.data, group[idx].startswith(b"HEAD ")):
+        framing = rawrequest._Framing(group[idx].startswith(b"HEAD "))
+        complete = framing.complete(got.data)
+        if error and complete:
             entry["note"], error = f"connection failed after the complete response: {error}", None
+        elif not error and not complete and (framing.mode in ("length", "chunked") or
+                                             framing.mode is None and got.data.startswith(b"HTTP/")):
+            # its own framing says that more was to come: its size is no difference to the others (no "distinct")
+            error = (f"response truncated: the connection closed or was silent for {read_idle:g} s before the end "
+                     f"of the response (a longer read idle waits for it)")
         entry["error"] = entry["error"] or error or (None if got.data else NO_RESPONSE)
 
     def worker(idx: int) -> None:
@@ -946,7 +969,7 @@ def race_single_packet(
                 "sent_offset_ms": 0.0,                  # single packet -> all at once
                 "arrival_ms": a["arrival"],
                 "error": got.problem(sid),
-                "response_base64": base64.b64encode(full[:RACE_BODY_CAP]).decode("ascii"),
+                **_stored(full),
             })
         return _finalize_race(results, error=salvo_error or got.error)
     except Exception as exc:
@@ -1166,7 +1189,7 @@ def h2_send(
                 "index": m["index"],
                 "sent_size": len(m["sent"]),
                 "sent_base64": base64.b64encode(m["sent"]).decode("ascii"),
-                "response_base64": base64.b64encode(full[:RACE_BODY_CAP]).decode("ascii"),
+                "response_base64": base64.b64encode(full).decode("ascii"),
                 "response_size": len(full),
                 "duration_ms": elapsed,
                 "send_error": m["send_error"],
@@ -1183,12 +1206,12 @@ def h2_send(
             pass
 
 
-def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, sni) -> dict:
+def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, sni, keep=RACE_BODY_CAP) -> dict:
     """One h2 connection: the smuggle stream first, then the follow-up stream.
 
     Because it is the same connection, the smuggled prefix left on the back-end can
     stick in front of the follow-up request. The follow-up stream's response is
-    collected and returned.
+    collected and returned, at most ``keep`` bytes of it.
     """
     import h2.config
     import h2.connection
@@ -1260,7 +1283,7 @@ def _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, 
         out["followup"] = {
             "sent_size": len(f_sent),
             "sent_base64": base64.b64encode(f_sent).decode("ascii"),
-            "response_base64": base64.b64encode(full[:RACE_BODY_CAP]).decode("ascii"),
+            **_stored(full, keep),
             "response_size": len(full),
             "duration_ms": (time.time() - started) * 1000.0,
             "send_error": None,
@@ -1319,7 +1342,8 @@ def h2_smuggle_followup(
 
     idx = 1
     for rnd in range(rounds):
-        rr = _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, sni)
+        rr = _h2_smuggle_round(host, port, smuggle, followup, delay, timeout, read_idle, sni,
+                               max(RACE_BODY_CAP, H2_SMUGGLE_KEEP // rounds))
         if rr.get("tls_version") and not result.get("tls_version"):
             result["tls_version"] = rr["tls_version"]
         if rr.get("conn_error"):

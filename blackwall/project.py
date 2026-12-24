@@ -14,10 +14,13 @@ and the evidence request/response).
 from __future__ import annotations
 
 import base64
+import functools
 import html
 import json
+import math
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -92,6 +95,59 @@ def make_files_private() -> None:
             paths.make_private(p)
 
 
+class NameTaken(Exception):
+    """A file of this name exists that the open project did not come from; it is only replaced with ``overwrite``."""
+
+
+class Damaged(ValueError):
+    """The project file cannot be read to its end. The text is SQLite's own."""
+
+
+class NotOpened(ValueError):
+    """Opening failed for a reason outside the project file (full disk, locked database); nothing was changed."""
+
+
+_NOT_THE_FILE = {sqlite3.SQLITE_FULL, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_NOMEM,
+                 sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_PERM, sqlite3.SQLITE_INTERRUPT}
+
+
+def _open_error(exc: sqlite3.Error) -> ValueError:
+    code = getattr(exc, "sqlite_errorcode", None) or 0      # an error of the sqlite3 module itself (text not UTF-8) has none
+    return (NotOpened if code & 0xff in _NOT_THE_FILE else Damaged)(str(exc))
+
+
+_files = threading.RLock()
+
+
+def _alone(fn):
+    """Saving, opening, uploading and New project one after the other: they share the live data and, for one name, the
+    temporary file. Not to be called on the event loop: it may wait for a long save."""
+    @functools.wraps(fn)
+    def call(*args, **kwargs):
+        with _files:
+            return fn(*args, **kwargs)
+    return call
+
+
+def _file_mark(path: Path) -> list:
+    st = path.stat()
+    return [path.name, st.st_mtime_ns, st.st_size]
+
+
+def _is_open_file(path: Path) -> bool:
+    """Is this the file, unchanged since, that the live project was opened from or last saved to?"""
+    conn = db.connect()
+    try:
+        return db.get_ui_state(conn, "project_file") == _file_mark(path)
+    finally:
+        conn.close()
+
+
+def _drop_temp(tmp: Path) -> None:
+    for p in (tmp, tmp.with_name(tmp.name + "-journal")):
+        p.unlink(missing_ok=True)
+
+
 def list_projects() -> list[dict]:
     PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     out = []
@@ -100,15 +156,36 @@ def list_projects() -> list[dict]:
     return out
 
 
-def save(name: str) -> dict:
-    """Write the live project (tables + config) to projects/<name>.bwproj."""
+@_alone
+def save(name: str, overwrite: bool = False) -> dict:
+    """Write the live project (tables + config) to projects/<name>.bwproj. ``NameTaken`` when that file is not the one
+    this project was opened from or last saved to, unless ``overwrite``."""
     path = _path(name)
     if config.is_placeholder(config.load()):    # it would replace the scope an older save of this project holds
         raise ValueError("the config file could not be read: repair it or save the scope again, then save the project")
     PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not overwrite and path.exists() and not _is_open_file(path):
+        raise NameTaken(path.stem)
     tmp = path.with_suffix(".tmp")
-    if tmp.exists():
-        tmp.unlink()
+    _drop_temp(tmp)
+    try:
+        _write_copy(tmp)
+        tmp.replace(path)
+    except BaseException:
+        _drop_temp(tmp)                 # a partial copy would keep a full disk full
+        raise
+    try:
+        conn = db.connect()
+        try:
+            db.set_ui_state(conn, "project_file", _file_mark(path))
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass                            # saved all the same: the next save under this name asks
+    return {"name": path.stem, "size": path.stat().st_size}
+
+
+def _write_copy(tmp: Path) -> None:
     paths.create_private(tmp)           # VACUUM INTO accepts an empty file and keeps its mode
     conn = db.connect()
     try:
@@ -134,8 +211,6 @@ def save(name: str) -> dict:
         out.execute("VACUUM")
     finally:
         out.close()
-    tmp.replace(path)
-    return {"name": path.stem, "size": path.stat().st_size}
 
 
 def _check_project_file(path: Path) -> None:
@@ -145,6 +220,8 @@ def _check_project_file(path: Path) -> None:
     c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     try:
         names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    except sqlite3.DatabaseError as exc:
+        raise _open_error(exc) from None
     finally:
         c.close()
     if "flows" not in names or "project_meta" not in names:
@@ -169,6 +246,25 @@ def generation() -> int:
     return _switches
 
 
+_switch_lock = threading.Lock()
+
+
+def _whole(fn):
+    """One project switch at a time, and ``settle`` can wait for it."""
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        with _switch_lock:
+            return fn(*args, **kwargs)
+    return run
+
+
+def settle(timeout: float) -> None:
+    """Before the process is ended: wait until no project is being opened or created (its rows and its settings are
+    written one after the other)."""
+    if _switch_lock.acquire(timeout=timeout):
+        _switch_lock.release()
+
+
 def _switch() -> None:
     global _switches
     _switches += 1
@@ -183,13 +279,50 @@ def check_openable(name: str) -> Path:
     return path
 
 
+_MAX_ID = 2 ** 53           # an id from a file above this is made up: near 2**63 no row could be added any more
+
+
+def _keep_ids(conn, src_tables: set) -> None:
+    """New rows get ids above every id the project has used. Its issues, findings and scan bookmarks name flows by id,
+    also flows that are gone (History cleared): a new flow under such an id would be shown as their evidence, and one
+    below the bookmark is never scanned."""
+    used: dict[str, list] = {}
+    if "sqlite_sequence" in src_tables:
+        for t, seq in conn.execute("SELECT name, seq FROM p.sqlite_sequence").fetchall():
+            if t in TABLES:
+                used.setdefault(t, []).append(seq)
+    # a file saved after an earlier version had lost the counter
+    flows = used.setdefault("flows", [])
+    flows += [r[0] for r in conn.execute("SELECT flow_id FROM main.issues")]
+
+    def named(pairs):           # flow_id, control_flow_id, true_flow_ids, replay_flow_ids, ...
+        for k, v in pairs:
+            if k.endswith(("flow_id", "flow_ids")):
+                flows.extend(v if isinstance(v, list) else [v])
+    for ids, *texts in conn.execute("SELECT flow_ids, proof, proof_result, retests FROM main.agent_findings").fetchall():
+        for text in ('{"flow_ids": %s}' % (ids or "[]"), *texts):
+            try:
+                json.loads(text or "{}", object_pairs_hook=named)
+            except (TypeError, ValueError, RecursionError):
+                pass
+    for (value,) in conn.execute("SELECT value FROM main.scan_meta WHERE key IN ('passive_upto', 'plain_upto')"):
+        flows.append(int(value) if str(value).isdecimal() else None)
+    for t, ids in used.items():
+        top = max((i for i in ids if type(i) is int and 0 < i <= _MAX_ID), default=0)
+        if top and not conn.execute("UPDATE main.sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?", (top, t)).rowcount:
+            conn.execute("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)", (t, top))
+
+
+@_alone
+@_whole
 def open_project(name: str) -> dict:
     """Replace the live data with the project's rows and restore its config (except ``MACHINE_KEYS``)."""
     from blackwall import proof
     path = check_openable(name)
+    mark = _file_mark(path)
     _switch()
     conn = db.connect()
-    counts = {}
+    counts, committed = {}, False
     try:
         _ensure_tables(conn)
         conn.execute("ATTACH DATABASE ? AS p", (str(path),))
@@ -213,6 +346,10 @@ def open_project(name: str) -> dict:
                     db.jar_flag_legacy_defaults(conn, "main")   # project saved before path_default existed
                 counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
             proof.fail_stale_verifying(conn)    # saved during a verification: nothing runs for these rows
+            db.ws_close_saved(conn)
+            _keep_ids(conn, src_tables)
+            conn.execute("DELETE FROM ui_state WHERE key = 'project_load'")     # a new one is made on first use
+            db.set_ui_state(conn, "project_file", mark)
             old_cfg = config.load()
             if new_cfg is not None:
                 config.save(new_cfg)        # before COMMIT: a failed write rolls the tables back too
@@ -226,7 +363,12 @@ def open_project(name: str) -> dict:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+        committed = True
         conn.execute("DETACH DATABASE p")
+    except sqlite3.DatabaseError as exc:
+        if committed:
+            raise
+        raise _open_error(exc) from exc         # a damaged page is only met when it is read; nothing was changed
     finally:
         conn.close()
     return {"name": path.stem, "rows": counts}
@@ -248,6 +390,8 @@ def _project_config(meta: dict, live: dict) -> dict:
         raise ValueError(f"project config is invalid ({type(exc).__name__}: {str(exc)[:120]})") from None
 
 
+@_alone
+@_whole
 def new_project(keep_config: bool = True) -> None:
     """Clear every project row. ``keep_config=False`` also resets the project's settings to the defaults; this
     machine's settings (``MACHINE_KEYS``: agent policy, rate limit, network / upstream proxy, agent cage, plugins)
@@ -266,17 +410,21 @@ def new_project(keep_config: bool = True) -> None:
         config.save({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})
 
 
-def import_file(name: str, data: bytes) -> dict:
+@_alone
+def import_file(name: str, data: bytes, overwrite: bool = False) -> dict:
+    """Store an uploaded project file. ``NameTaken`` when there is one of that name, unless ``overwrite``."""
     path = _path(name)
     PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_suffix(".upload")
-    paths.write_private(tmp, data)
     try:
+        paths.write_private(tmp, data)
         _check_project_file(tmp)
-    except Exception:
+        if not overwrite and path.exists():
+            raise NameTaken(path.stem)
+        tmp.replace(path)
+    except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    tmp.replace(path)
     return {"name": path.stem, "size": path.stat().st_size}
 
 
@@ -335,9 +483,10 @@ def har_entry(r) -> dict:
             "content": _har_content(r["resp_body"], rsh),
             "redirectURL": next((v for k, v in rsh if str(k).lower() == "location"), ""),
             "headersSize": -1, "bodySize": len(r["resp_body"] or b"")}
-    return {"startedDateTime": _iso(r["created_at"]), "time": r["duration_ms"] or 0,
+    took = db._finite(r["duration_ms"]) or 0
+    return {"startedDateTime": _iso(db._finite(r["created_at"])), "time": took,
             "request": req, "response": resp, "cache": {},
-            "timings": {"send": 0, "wait": r["duration_ms"] or 0, "receive": 0},
+            "timings": {"send": 0, "wait": took, "receive": 0},
             "comment": " ".join(x for x in (r["source"], r["note"] or "", r["error"] or "") if x)}
 
 
@@ -406,8 +555,22 @@ def _har_body(part: dict) -> Optional[bytes]:
 
 
 def _har_headers(part: dict) -> list[tuple[str, str]]:
+    """Without the pseudo-headers (``:path``) browsers list for HTTP/2: they are no header lines, and a request with one
+    cannot be sent again."""
+    return [(k, v) for k, v in _har_pairs(part) if not k.startswith(":")]
+
+
+def _har_pairs(part: dict) -> list[tuple[str, str]]:
     return [(str(h.get("name", "")), str(h.get("value", ""))) for h in part.get("headers") or []
             if isinstance(h, dict)]
+
+
+def _har_request_headers(req: dict) -> list[tuple[str, str]]:
+    headers = _har_headers(req)
+    authority = next((v for k, v in _har_pairs(req) if k.lower() == ":authority"), "")
+    if authority and not any(k.lower() == "host" for k, _ in headers):
+        headers.insert(0, ("Host", authority))
+    return headers
 
 
 def _har_text(v) -> Optional[str]:
@@ -431,7 +594,7 @@ def _har_row(e: dict) -> dict:
         ts = time.time()
     took = e.get("time")
     # a HAR body is decoded; Blackwall's own export of a body chunked by hand (Repeater) is not
-    req_headers, req_body = db.resend_decoded("repeater", _har_headers(req), _har_body(req.get("postData") or {}))
+    req_headers, req_body = db.resend_decoded("repeater", _har_request_headers(req), _har_body(req.get("postData") or {}))
     path = sp.path or "/"
     if sp.query:
         path += "?" + sp.query
@@ -442,7 +605,7 @@ def _har_row(e: dict) -> dict:
         req_body=req_body or None, status_code=_har_status(resp.get("status")),
         reason=_har_text(resp.get("statusText")),
         resp_headers=[h for h in _har_headers(resp) if still_encoded or h[0].lower() != "content-encoding"],
-        resp_body=_har_body(content), duration_ms=float(took) if isinstance(took, (int, float)) else None,
+        resp_body=_har_body(content), duration_ms=float(took) if isinstance(took, (int, float)) and math.isfinite(took) else None,
         created_at=ts)
 
 
@@ -466,6 +629,20 @@ def import_har(conn, har: dict, skipped: Optional[list] = None) -> int:
 # -- HTML report -------------------------------------------------------------------
 # The light side of the interface (printable): neutral greys, red for high, amber for medium.
 SEV_COLORS = {"high": "#b3192b", "medium": "#8f5a0a", "low": "#4d4d55", "info": "#6b6b74"}
+
+
+# Characters that cannot be seen or that turn the reading direction, the same as in the interface (UNSEEN in app.js).
+_UNSEEN = re.compile("[\x00-\x1f\x7f-\x9f\xad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]")
+
+
+def _one_line(text) -> str:
+    """HTML of a value of the target that stands on one line: those characters written out (``\\u202e``)."""
+    return html.escape(_UNSEEN.sub(lambda m: f"\\u{ord(m.group()):04x}", str(text)))
+
+
+def _lines(text) -> str:
+    """The same for a text of several lines: its line ends and tabs stay."""
+    return re.sub(r"[^\n\t]+", lambda m: _one_line(m.group()), str(text).replace("\r\n", "\n"))
 
 
 def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str, str]:
@@ -518,7 +695,7 @@ a {{ color: #b3192b; }}
 @media print {{ body {{ background: #fff; margin: 0 auto; }} h2 {{ break-before: page; }} }}
 </style></head><body>
 <h1>{esc(title)}</h1>
-<div class="meta">{esc(L('Oluşturulma', 'Generated'))}: {esc(now)} · Blackwall {esc(_version())} · {esc(L('Hedefler', 'Targets'))}: {esc(', '.join(hosts) or '—')}</div>
+<div class="meta">{esc(L('Oluşturulma', 'Generated'))}: {esc(now)} · Blackwall {esc(_version())} · {esc(L('Hedefler', 'Targets'))}: {_one_line(', '.join(hosts) or '—')}</div>
 <table class="sum">""" + "".join(
         f'<tr><td class="sev" style="color:{SEV_COLORS[s]}">{s.upper()}</td><td>{counts[s]}</td></tr>' for s in order) + "</table>"]
     if not issues:
@@ -528,13 +705,13 @@ a {{ color: #b3192b; }}
                      f"<th>{esc(L('Yer', 'Location'))}</th></tr>")
         for n, i in enumerate(issues, 1):
             parts.append(f"<tr><td><a href='#i{n}'>{n}</a></td><td class='sev' style='color:{SEV_COLORS[i['severity']]}'>"
-                         f"{esc(i['severity'].upper())}</td><td>{esc(i['name'])}</td><td>{esc(i['host'] + i['path'])}</td></tr>")
+                         f"{esc(i['severity'].upper())}</td><td>{_one_line(i['name'])}</td><td>{_one_line(i['host'] + i['path'])}</td></tr>")
         parts.append("</table>")
         for n, i in enumerate(issues, 1):
-            parts.append(f"<h2 id='i{n}'>{n}. {esc(i['name'])}</h2>"
+            parts.append(f"<h2 id='i{n}'>{n}. {_one_line(i['name'])}</h2>"
                          f"<div class='meta'><span class='sev' style='color:{SEV_COLORS[i['severity']]}'>{esc(i['severity'].upper())}</span>"
                          f" · {esc(L('güven', 'confidence'))}: {esc(i['confidence'])} · {esc(i['origin'])} · "
-                         f"{esc(i['url'])}{(' · ' + esc(i['detail'])) if i['detail'] else ''}</div>")
+                         f"{_one_line(i['url'])}{(' · ' + _lines(i['detail'])) if i['detail'] else ''}</div>")
             parts.append(f"<h3>{esc(L('AÇIKLAMA', 'DESCRIPTION'))}</h3><p>{esc(i['description'])}</p>")
             if i["evidence"]:
                 parts.append(f"<h3>{esc(L('KANIT', 'EVIDENCE'))}</h3><pre>{esc(i['evidence'])}</pre>")

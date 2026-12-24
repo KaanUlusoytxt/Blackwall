@@ -7,9 +7,13 @@ import sqlite3
 import threading
 import time
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from blackwall import active, db
 from blackwall.proof.base import MAX_BODY, REQUEST_TIMEOUT_S, Stop, TOTAL_CAP_S
+from blackwall.proof.flows import (
+    _params_of, _plain_values, _scrub, _session_identity, one_param_variant, state_param_diff, wire_path,
+)
 from blackwall.proof.planning import request_of
 
 
@@ -17,13 +21,73 @@ class _CapReached(Stop):
     """The time cap ended a replay that was already sent."""
 
 
+class Rewritten(Stop):
+    """A session rule or a global header changed the part of a replayed request the proof stands on."""
+
+
+REWRITTEN = ("a session rule or a global header changed the replayed request of flow {fid} ({what}), so the target did not "
+             "get the proof's own request and nothing can be concluded. A human can switch that session rule off for "
+             "Repeater (or that global header) and run this again")
+
+
+def _other_target(row, sent) -> Optional[str]:
+    """The path or the parameter of a replayed request that went out with another value; a CSRF-like token may."""
+    from blackwall.proof.retesting import _fields, _is_token
+    if wire_path(urlsplit(str(row["url"])).path) != wire_path(urlsplit(str(sent["url"])).path):
+        return "its path"
+    a, b = _fields(row), _fields(sent)
+    diff = [k for k in sorted(a.keys() | b.keys()) if a.get(k) != b.get(k)]
+    named = [k for k in diff if k != "body"]            # "body" is the whole of a multipart body: its fields say more
+    k = next((k for k in named or diff if not _is_token(k.partition(":")[2], a.get(k, ()))), None)
+    return k and f"the value of {_scrub(k)}"
+
+
+def _guard(proof: Optional[dict], rows: dict) -> Callable:
+    """(replayed row, request really sent) -> what a session rule or a global header changed in it that the proof stands
+    on, else None: the parameter with the payload; in access mode who asks and for what; in a state_change what is
+    changed and what is read. A refreshed session next to a payload, a new CSRF token or an extra header is no such
+    change. (The other kinds replay an original or a control with the same other parameters: a page that a rule changed
+    shows there.)"""
+    kind = (proof or {}).get("kind")
+    if kind == "replay_marker" and not proof.get("reflection"):
+        ids = [_session_identity(rows[proof[k]]) for k in ("flow_id", "control_flow_id", "owner_flow_id") if proof.get(k)]
+
+        def who(row, sent) -> Optional[str]:
+            a, b = _session_identity(row), _session_identity(sent)
+            for h in sorted(a.keys() | b.keys()):
+                # the same in every stored flow (a global gateway key): it tells no identity from another
+                if (a.get(h) or None) != (b.get(h) or None) and not (h not in a and all(i.get(h) == b[h] for i in ids)):
+                    return f"its {h.title()} header"
+            return _other_target(row, sent)
+        return who
+    param, read = None, _plain_values
+    if kind == "state_change":
+        ch, _ = state_param_diff(rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]])
+        param, read = ch, lambda row, name: _params_of(row).get(name)
+        ids = {proof["action_flow_id"], proof["control_action_flow_id"]}
+    elif kind in ("differential", "timing", "replay_marker"):
+        a, b = {"differential": lambda: (proof["original_flow_id"], proof["true_flow_ids"][0]),
+                "timing": lambda: (proof["baseline_flow_id"], proof["flow_id"]),
+                "replay_marker": lambda: (proof["flow_id"], proof["control_flow_id"])}[kind]()
+        param, _ = one_param_variant(rows[a], rows[b], cookies=kind != "replay_marker") if b else (None, "")
+
+    def payload(row, sent) -> Optional[str]:
+        if param and (kind != "state_change" or abs(int(row["id"])) in ids) \
+                and read(row, param[0]) != read(sent, param[0]):
+            return f"the value of {_scrub(param[0])}"
+        return _other_target(row, sent) if kind == "state_change" else None
+    return payload
+
+
 # -- replays -------------------------------------------------------------------------
 class Replayer:
     """Re-sends stored flows through the engine's Repeater endpoint, keeps the evidence, enforces the time cap."""
 
     def __init__(self, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None, total_cap: float = TOTAL_CAP_S,
-                 costs: Optional[dict[int, int]] = None):
+                 costs: Optional[dict[int, int]] = None, proof: Optional[dict] = None):
         self.rows = rows
+        self.proof = proof
+        self._changed: Optional[Callable] = None
         self.send = send or _engine_send
         self.cap = total_cap
         self.deadline = time.monotonic() + total_cap
@@ -76,6 +140,10 @@ class Replayer:
         self.sent_cost += cost
         if detail.get("id"):
             self.flow_ids.append(int(detail["id"]))
+        if detail.get("_sent") is not None and detail.get("status_code") is not None:
+            self._changed = self._changed or _guard(self.proof, self.rows)
+            if (what := self._changed(r, detail["_sent"])):
+                raise Rewritten(REWRITTEN.format(fid=abs(int(r["id"])), what=what))
         return detail
 
 
@@ -98,6 +166,7 @@ def _engine_send(row, timeout: float, swap: Optional[tuple[str, str]] = None) ->
         conn = db.connect()
         try:
             conn.execute("UPDATE flows SET source='proof' WHERE id=?", (detail["id"],))
+            detail["_sent"] = db.get_flow_raw(conn, detail["id"])       # as it went out (session rules, global headers)
         finally:
             conn.close()
         detail["source"] = "proof"
@@ -125,7 +194,7 @@ def _failed(detail: dict) -> Optional[str]:
     if detail.get("status_code") is None:
         return detail.get("error") or "no response"
     # Part of an answer (cut off by a reset, a timeout or a size limit) is no answer to compare with another one.
-    if any(isinstance(n, str) and "truncated" in n for n in detail.get("session_notes") or []):
+    if any(isinstance(n, str) and ("truncated" in n or "still open" in n) for n in detail.get("session_notes") or []):
         return "the answer was cut short (truncated)"
     return None
 
@@ -138,6 +207,9 @@ def _fail(reason: str, rp: Replayer) -> dict:
 # (marker not in the body, no interaction, no delay, no difference). Only these failures can make a retest "fixed";
 # ``run`` drops the mark, so a verification's proof_result is unchanged.
 GONE = {"gone": True}
+# Mark on a failed result that says nothing about the proof: it could not start (no OAST session, ...) or its requests
+# did not go out as stored. Never stored over a proven finding's evidence (agent_routes).
+NOT_RUN = {"not_run": True}
 
 
 def _ok(reason: str, rp: Replayer, **extra) -> dict:

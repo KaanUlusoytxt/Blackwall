@@ -73,6 +73,9 @@ def _header_pairs(headers) -> list[list[str]]:
     return out
 
 
+MAX_HOPS = 10        # redirects one send_request follows
+
+
 @mcp.tool()
 def send_request(
     url: str,
@@ -107,7 +110,7 @@ def send_request(
 
     Args:
         url: full target URL (https://host/path).
-        method: HTTP method (GET/POST/...).
+        method: HTTP method (GET/POST/...), sent as given: "get" is not "GET" to a server.
         headers: {"Name": "value", ...} dict, or a list of ["Name", "value"] pairs (the same
             name may repeat in the list form) (optional).
         body: request body text (optional). Not together with body_base64. A string is sent
@@ -116,16 +119,17 @@ def send_request(
             No Content-Type is added for you, as with a text body: give
             {"Content-Type": "application/json"} if the target needs it (body_note reminds you).
         verify_tls: whether to verify the TLS certificate (default False).
-        follow_redirects: follow redirects (default False); each hop must be in the allow-list.
+        follow_redirects: follow redirects (default False), at most 10 hops; each hop must be in the allow-list.
             A hop that is refused (allow-list, scope, budget, pending approval) or fails ends the
-            chain: the result is the last response received, with redirect_not_followed
+            chain (as does the 10th): the result is the last response received, with redirect_not_followed
             {url, reason}. The requests before it WERE sent: do not repeat the call for them.
             Session headers you give in `headers` (Cookie, Authorization, CSRF/XSRF: the same
             rule as session_from_flow_id) are sent only on hops to the first request's origin
             (scheme + host + port); a hop to another origin goes without them and they come back
-            on a later hop to that origin. Other headers go on every hop. The withheld header
-            NAMES are listed in headers_dropped_on_redirect (values are never returned), the hop
-            URLs in session_headers_dropped_on_redirect.
+            on a later hop to that origin. A Host header you give is also sent only to that origin:
+            a hop elsewhere gets the Host of its own URL. Other headers go on every hop. The withheld
+            session header NAMES are listed in headers_dropped_on_redirect (values are never returned),
+            the hop URLs in session_headers_dropped_on_redirect.
         max_body_chars: clip the returned body (0 = full). A response body that is not UTF-8 is
             decoded with its charset (else UTF-8 with U+FFFD) and body_decoding says how and whether
             it is lossy; real binary content is "[binary N bytes]".
@@ -185,7 +189,8 @@ def send_request(
     from blackwall import authz
     # the caller's own session headers (same rule as session_from_flow_id): only for the first request's origin
     typed_session = {k.lower() for k, _ in authz.extract_session_headers([(k, v) for k, v in header_pairs])}
-    portable = [h for h in header_pairs if h[0].lower() not in typed_session]
+    # and its Host names that origin's site: another origin gets its own, as in Repeater
+    portable = [h for h in header_pairs if h[0].lower() not in typed_session and h[0].strip().lower() != "host"]
     engine._check_blackwall_running()
     cur_url, cur_method, cur_body, cur_b64 = url, method, body, body_base64
     redirects: list[str] = []
@@ -236,13 +241,15 @@ def send_request(
             loc = _header(f.get("resp_headers", []), "location")
             if not (follow_redirects and loc and f.get("status_code") in (301, 302, 303, 307, 308)):
                 break
-            if len(redirects) >= 10:
-                break
             try:
-                cur_url = str(httpx.URL(cur_url).join(loc))
+                next_url = str(httpx.URL(cur_url).join(loc))
             except (httpx.InvalidURL, ValueError) as exc:
                 not_followed = {"url": loc, "reason": f"the Location is not a valid URL: {exc}"}
                 break
+            if len(redirects) >= MAX_HOPS:
+                not_followed = {"url": next_url, "reason": f"redirect limit ({MAX_HOPS}) reached"}
+                break
+            cur_url = next_url
             redirects.append(cur_url)
             if f.get("status_code") in (301, 302, 303) and cur_method.upper() != "HEAD":
                 cur_method, cur_body, cur_b64 = "GET", None, None

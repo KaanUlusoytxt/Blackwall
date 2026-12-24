@@ -10,14 +10,15 @@ Run (usually started by the MCP client):
 
 Environment variables:
     BLACKWALL_URL            Blackwall HTTP API root (default http://127.0.0.1:8000)
-    BLACKWALL_AGENT_RUN      id of this agent run (default: random per MCP process). The engine
-                             keeps the run's budget (requests, time, concurrent jobs), approvals
-                             and audit log under it.
+    BLACKWALL_AGENT_RUN      label of this agent run (default: random per MCP process), shown in
+                             the audit log; on the shared agent token it also keeps the runs' flows
+                             and findings apart. The budget (requests, time, concurrent jobs) and the
+                             approvals belong to the agent token, not to this id.
     BLACKWALL_AGENT_TOKEN    agent token (default: the engine's blackwall_agent_token file). With
                              it every call goes through the engine's agent policy and cannot touch
                              scope, policy or approvals.
-    BLACKWALL_ALLOWED_HOSTS  allowed target hosts for send_request/run_intruder/run_authz
-                             (comma/space separated). If empty, both are refused.
+    BLACKWALL_ALLOWED_HOSTS  allowed target hosts for every tool that sends to a target
+                             (comma/space separated). If empty, they are refused.
                              Wildcards like "*.example.com" are supported.
                              Special value ``@scope`` (exactly, opt-in): follow the RUNNING engine's
                              scope instead of a static list, for a globally registered server that
@@ -128,7 +129,8 @@ def _run_http(transport: str, cfg: dict) -> None:
     """HTTP/SSE transport with DNS-rebinding protection and an optional bearer token.
 
     Binding to a non-loopback address needs BLACKWALL_MCP_ALLOW_REMOTE=1 *and*
-    BLACKWALL_MCP_TOKEN (clients send ``Authorization: Bearer <token>``).
+    BLACKWALL_MCP_TOKEN (clients send ``Authorization: Bearer <token>``). Clients may only name loopback, the
+    bound address or a host in BLACKWALL_MCP_EXTRA_HOSTS (comma-separated; an IPv6 address in brackets).
     """
     import sys
 
@@ -142,6 +144,10 @@ def _run_http(transport: str, cfg: dict) -> None:
                          "BLACKWALL_MCP_ALLOW_REMOTE=1 and BLACKWALL_MCP_TOKEN.")
     extra = [h.strip() for h in os.environ.get("BLACKWALL_MCP_EXTRA_HOSTS", "").split(",") if h.strip()]
     names = ["127.0.0.1", "localhost", "[::1]"] + ([host] if not loopback else []) + extra
+    if host in ("0.0.0.0", "::", "") and not extra:
+        print("Blackwall MCP: listening on every address, but only requests for 127.0.0.1 / localhost pass the Host "
+              "check. Set BLACKWALL_MCP_EXTRA_HOSTS to the name or address clients use (e.g. 192.168.1.20), or give "
+              "that address as --host.", file=sys.stderr, flush=True)
     sec = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[f"{n}:*" for n in names] + names,

@@ -9,8 +9,8 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from blackwall import agentbrowser, browser, cdp, config, db
-from blackwall.web.common import _agent_may_read_flow, _proxy_listening, _require_scope, _target_url
+from blackwall import agentbrowser, browser, cdp, config, db, launch
+from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _proxy_listening, _require_scope, _target_url
 
 router = APIRouter()
 
@@ -32,8 +32,12 @@ def api_browser_open(b: Optional[BrowserOpenIn] = None):
         browser.check_url(url)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    host = launch.proxy_host()
+    if not _proxy_listening(port):
+        raise TwoLanguageError(409, f"Tarayıcı açılmadı: Blackwall'un proxy'si {host}:{port} adresinde dinlemiyor.",
+                               f"The browser was not opened: Blackwall's proxy is not listening on {host}:{port}.")
     try:
-        return browser.open_browser(proxy_port=port, url=url)
+        return browser.open_browser(proxy_host=host, proxy_port=port, url=url)
     except browser.BrowserNotFound as e:
         raise HTTPException(status_code=404, detail=str(e))
     except browser.BrowserLaunchError as e:
@@ -131,15 +135,15 @@ def api_agent_browser_open(b: AgentOpenIn):
     port = config.agent_proxy_port()
     if not _proxy_listening(port):
         raise HTTPException(409, f"The agent browser runs through Blackwall's own agent proxy listener (AGENT_PROXY_PORT, "
-                                 f"default proxy port + 1), but nothing listens on 127.0.0.1:{port}.")
+                                 f"default proxy port + 1), but nothing listens on {launch.proxy_host()}:{port}.")
     if b.session_from_flow_id is not None and not b.url:
         raise HTTPException(400, "session_from_flow_id needs a url (on the same origin as the flow)")
     u = _agent_url(b.url) if b.url else None    # validates scheme, scope, loopback / own UI
-    vp = (b.width, b.height) if b.width and b.height else None
+    vp = (b.width, b.height) if b.width or b.height else None
     if b.session_from_flow_id is None:
-        return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp))
+        return _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"{launch.proxy_host()}:{port}", vp))
     origin, cookies, skipped, insecure = _handoff_cookies(b.session_from_flow_id, u)
-    out = _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"127.0.0.1:{port}", vp, (origin, cookies)))
+    out = _agent(lambda: agentbrowser.manager.open(b.name, b.url, f"{launch.proxy_host()}:{port}", vp, (origin, cookies)))
     out = {**out, "cookies_set": sorted(n for n, _ in cookies), "cookies_skipped_bot_check": skipped}
     if insecure:
         out["cookies_skipped_secure_prefix"] = insecure

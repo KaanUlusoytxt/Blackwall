@@ -52,7 +52,7 @@ From a checkout, the database, config and token stay in the repo directory.
 
 - **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
 - **Python 3.12+** (mitmproxy 12 needs it)
-- Optional: `certutil` (NSS tools) for the one-click browser's isolated CA trust, and a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for that feature.
+- Optional: a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for the one-click browser.
 
 ## Running, ports and data directory
 
@@ -78,7 +78,7 @@ PROXY_PORT=9090 WEB_PORT=9000 BLACKWALL_DB=/tmp/run1.db .venv/bin/python app.py
 
 To decrypt HTTPS, the client must trust the mitmproxy CA.
 
-- **Easiest:** click **Open browser** on the Start or History screen — it launches a throwaway Chromium with the CA pre-loaded into an isolated store. No manual setup. On Wayland, if Chromium dies at start or logs `'--ozone-platform=wayland' is not compatible with Vulkan` (it can then stay alive without a usable window), it is stopped and started once more with `--ozone-platform=x11` (XWayland); if that dies too, the error shows the last lines of `browser.log`. `POST /api/browser/open` takes an optional JSON body `{"url": "https://…"}` (http/https only) to open that page instead of `about:blank`.
+- **Easiest:** click **Open browser** on the Start or History screen — it launches a throwaway Chromium that accepts certificates signed by Blackwall's mitmproxy CA key; nothing is installed in a certificate store. No manual setup. Only if the CA file is missing or unreadable does it ignore all certificate errors. On Wayland, if Chromium dies at start or logs `'--ozone-platform=wayland' is not compatible with Vulkan` (it can then stay alive without a usable window), it is stopped and started once more with `--ozone-platform=x11` (XWayland); if that dies too, the error shows the last lines of `browser.log`. `POST /api/browser/open` takes an optional JSON body `{"url": "https://…"}` (http/https only) to open that page instead of `about:blank`.
 - **Your own browser:** the CA is generated under `~/.mitmproxy/` the first time the proxy runs (or visit `http://mitm.it` through the proxy; the proxy answers that page itself, so it works with a scope set). Import `~/.mitmproxy/mitmproxy-ca-cert.pem` into your browser/OS trust store and set its proxy to `127.0.0.1:8080`.
 
 ## Local API protection

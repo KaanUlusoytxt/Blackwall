@@ -17,7 +17,10 @@ def _parse_target(target: str) -> tuple[str, str, int]:
     t = (target or "").strip()
     if "://" not in t:
         t = "http://" + t
-    u = httpx.URL(t)
+    try:
+        u = httpx.URL(t)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"target is not a valid URL: {target!r} ({exc})") from exc
     scheme = u.scheme or "http"
     host = u.host or ""
     port = u.port or (443 if scheme == "https" else 80)
@@ -116,7 +119,8 @@ def run_intruder(
         timeout: per-request timeout (s).
         verify_tls: TLS verification.
         max_wait: maximum wait for results (s). When it runs out the job is cancelled in the engine
-            (no more requests go out) and the rows received so far are returned with a note.
+            (no more requests go out); answers still on their way get up to ``timeout`` (at most 15 s) more, then
+            the rows are returned with a note that says how many requests were sent and how many were answered.
         use_jar: default False = requests carry only the cookies in request_text (the shared
             cookie jar adds nothing). True = Intruder's jar behaviour (missing cookies added).
         allow_foreign_host: Host header injection test only (see send_request): each request's Host
@@ -182,9 +186,15 @@ def run_intruder(
         timed_out = state == "running"
         if timed_out:        # no orphan job: stop it in the engine, keep what came back so far
             engine._raise_for(c.post(f"/api/intruder/cancel/{job_id}"))
-            sr = c.get(f"/api/intruder/status/{job_id}")
-            engine._raise_for(sr)
-            data = sr.json()
+            # what is on the wire counts for the target: wait for its answers (and their flow_id)
+            deadline = _time.time() + min(max(timeout, 0.0), CANCEL_GRACE) + 2.0
+            while True:
+                sr = c.get(f"/api/intruder/status/{job_id}")
+                engine._raise_for(sr)
+                data = sr.json()
+                if data.get("finished", True) or _time.time() >= deadline:
+                    break
+                _time.sleep(0.2)
             state = data["state"]
             timed_out = state == "cancelled"      # it may have finished on its own just before the cancel
 
@@ -214,10 +224,13 @@ def run_intruder(
 
     note = None
     if timed_out:
-        note = (f"timed out after {max_wait:g}s; job cancelled, {data.get('done')} of {data.get('total')} "
-                "requests sent (raise max_wait or narrow the payloads to cover the rest)")
+        note = (f"timed out after {max_wait:g}s; job cancelled, {data.get('sent', data.get('done'))} of "
+                f"{data.get('total')} requests sent (raise max_wait or narrow the payloads to cover the rest)")
+        if data.get("in_flight"):
+            note += (f"; {data['in_flight']} of the sent ones had no answer yet and are not in the rows: look in "
+                     "History (source intruder) before you send them again")
     elif state != "done":
-        note = f"state={state}"
+        note = f"state={state}" + (f": {data['stopped']}" if data.get("stopped") else "")
     if scheme_note and results and all(r.get("error") for r in results):
         # every row failed (connection / TLS): the https guess is the first suspect
         note = f"every request failed; {scheme_note}" + (f"; {note}" if note else "")
@@ -226,6 +239,7 @@ def run_intruder(
         "state": state,
         "total": data.get("total"),
         "done": data.get("done"),
+        **({"sent": data["sent"]} if "sent" in data else {}),
         "grep_terms": grep_terms,
         "note": note,
         **({"scheme_note": scheme_note} if scheme_note else {}),
@@ -234,6 +248,7 @@ def run_intruder(
     return out
 
 
+CANCEL_GRACE = 15.0               # longest wait (s) for the answers still on the wire after max_wait
 INTRUDER_MAX_ROWS = 100           # rows shown to the agent; the rest is summarised in `groups`
 INTRUDER_MAX_CHARS = 30_000       # and at most about this much JSON for the shown rows
 

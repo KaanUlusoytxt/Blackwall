@@ -121,12 +121,13 @@ def cancel_jobs(key: str) -> int:
     return _cancel(key, owned)
 
 
-def _cancel(key: str, owned: dict[str, str]) -> int:
+def _cancel(key: str, owned: dict[str, str], why: str = "") -> int:
+    """``why``: shown on the job, when it is not simply the token's end."""
     n = 0
     for jid, kind in owned.items():
         try:        # one job that cannot be stopped must not leave the token's OTHER jobs running
             if _job_state(kind, jid) == "running":
-                _job_cancel(kind, jid)
+                _job_cancel(kind, jid, *((why,) if why else ()))
                 n += 1
         except Exception as exc:  # noqa: BLE001 - logged; the remaining jobs are still cancelled
             logging.getLogger("blackwall.agentpolicy").error(
@@ -161,9 +162,13 @@ def reset_run(key: str) -> bool:
 
 
 def drop_run(key: str) -> bool:
-    """Forget the token's run altogether (the token ended)."""
+    """Forget the token's run altogether (the token ended). No agent can use its open approvals any more: expired."""
     with _lock:
         _mark_ended(key)
+        for a in _approvals.values() if key in _ended else ():
+            if a["key"] == key and a["status"] in ("pending", "approved"):
+                a["status"], a["decided"] = "expired", time.time()
+                a.pop("view", None)
         return _runs.pop(key, None) is not None
 
 

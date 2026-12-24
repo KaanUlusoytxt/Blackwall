@@ -481,7 +481,10 @@ class _Dialer:
             raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if self.proxy:
                 if self.proxy.scheme == "https":
-                    raw = self._wrap(raw, host)
+                    try:
+                        raw = self._wrap(raw, host)
+                    except ssl.SSLCertVerificationError:        # (not the API's: that one was never asked)
+                        raise _Failed("the TLS certificate of the upstream proxy could not be verified", retry=False) from None
                 self._connect(raw)
             top: object = raw
             if self.tls:
@@ -534,6 +537,13 @@ def _drop(sock: socket.socket) -> None:
     _kill(sock)
     with contextlib.suppress(OSError):
         sock.close()
+
+
+def _hung_up(client: socket.socket) -> bool:
+    """Has the client left, now? (Data it still sends does not matter; a half-close is how the relay passes it on.)"""
+    p = select.poll()
+    p.register(client, select.POLLRDHUP)
+    return bool(p.poll(0))
 
 
 class _Listener(socket.socket):
@@ -631,8 +641,13 @@ class Gate:
                         self._open.add(client)
                         self._stats["connections"] += 1
                 if full:
+                    req = _Request()
+                    if not self._closed:
+                        req.status, req.reason = 503, "too many connections"
+                        self._count("refused")
+                        self._note(req)
                     client.settimeout(0.2)
-                    self._error(client, _Request(), Refused(503, "overloaded_error", "too many connections", True))
+                    self._error(client, req, Refused(503, "overloaded_error", "too many connections", True))
                     _drop(client)
             except (OSError, RuntimeError):     # the peer is gone, or out of threads
                 _drop(client)
@@ -749,8 +764,9 @@ class Gate:
                 raise _Refuse(verdict.status, verdict.type, verdict.message, verdict.retry)
             req.model = verdict.model
             secret = self._secret(cred)
+            if _hung_up(client):                # while it waited for a place
+                raise ConnectionResetError("the client went away")
             self._spend(len(body), verdict.model)
-            req.up = len(body)
             self._forward(client, req, verdict, cred, secret, body)
         finally:
             self._slots.release()
@@ -808,15 +824,36 @@ class Gate:
             if self._model is not None:
                 self._models[model] = self._models.get(model, 0) + 1
 
+    def _give_back(self, size: int, model: str) -> None:
+        """Undo ``_spend`` (which counts first, so that requests at the same time cannot pass the limit together) for a
+        request of which nothing was sent."""
+        with self._lock:
+            self._stats["requests"] -= 1
+            self._stats["bytes_up"] -= size
+            if self._model is not None:
+                self._models[model] -= 1
+                if not self._models[model]:
+                    del self._models[model]
+
     # -- to the API and back -------------------------------------------------------------------
     def _forward(self, client: socket.socket, req: _Request, ok: Allowed, cred: Credential, secret: str,
                  body: bytes) -> None:
+        dialed = False
         try:
             top, raw = self._dialer.dial()
+            dialed = True
         except ssl.SSLCertVerificationError:
             raise _Failed("the TLS certificate of the model API could not be verified", retry=False) from None
         except (OSError, UnicodeError) as exc:
             raise _Failed(f"the model API cannot be reached ({type(exc).__name__})") from None
+        finally:
+            if not dialed:
+                self._give_back(len(body), ok.model)
+        if _hung_up(client):
+            _drop(raw)
+            self._give_back(len(body), ok.model)
+            raise ConnectionResetError("the client went away")
+        req.up = len(body)                          # from here on it counts as sent
         with self._lock:
             self._open.add(raw)
             if self._closed:
@@ -840,6 +877,8 @@ class Gate:
             try:
                 watcher.start()
             except RuntimeError:
+                self._give_back(len(body), ok.model)
+                req.up = 0
                 raise _Failed("out of threads") from None
             started = True
             try:

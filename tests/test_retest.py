@@ -803,11 +803,15 @@ def test_a_truncated_answer_is_inconclusive():
     assert res["verdict"] == "inconclusive" and "truncated" in res["reason"], res
 
 
-def test_a_connection_cut_mid_body_has_no_status(api, wire, scan_scope):
-    """K7: the Repeater never hands back a half body with a status: a cut connection is an error (no status)."""
+def test_a_connection_cut_mid_body_is_no_answer(api, wire, scan_scope):
+    """K7: the Repeater shows what arrived of a half body, and always says so: a replay never judges it."""
     wire.responses[b"/cut"] = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\nonly a part"
     d = api.post("/api/repeater/send", json={"method": "GET", "url": wire.origin + "/cut", "timeout": 5}).json()
-    assert d["status_code"] is None and d["error"], d
+    assert d["resp_body"]["text"] == "only a part" and any("truncated" in n for n in d["session_notes"]), d
+    rows = {i: _row(i, q, cookie="sid=a", body="ok") for i, q in ((1, "x"), (2, "SLEEP(2)"), (3, "SLEEP(4)"))}
+    p = {"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": 2.0}
+    res = proof.retest(p, rows, lambda row, t: d)
+    assert res["verdict"] == "inconclusive" and "truncated" in res["reason"], res
 
 
 def test_with_session_refuses_a_primary_without_identity_and_a_mixed_session():

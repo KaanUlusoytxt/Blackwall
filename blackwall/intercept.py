@@ -38,13 +38,42 @@ def _norm_list(value, lower: bool = True) -> list[str]:
     return out
 
 
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://")
+
+
+def host_entry(entry: str) -> str:
+    """One entry of a host list as the bare host (or ``*.domain``) a request is compared with: ``[::1]``,
+    ``host:8080`` and ``http://host/`` are what people copy. "" when it names no host."""
+    from blackwall import config        # (config imports this module)
+    s = str(entry or "").strip().lower()
+    if m := _SCHEME.match(s):
+        s = re.split(r"[/?#]", s[m.end():], maxsplit=1)[0].rpartition("@")[2]
+    elif re.search(r"/\d+$", s):
+        return ""                       # an IP network: not supported here, and its address alone is another rule
+    else:
+        s = re.split(r"[/?#]", s, maxsplit=1)[0]
+    wild = s.startswith("*.")
+    host = config.bare_host(s[2:] if wild else s)
+    return ("*." if wild else "") + host if host else ""
+
+
+def host_list(value) -> list[str]:
+    """A saved host list. An entry that names no host stays as it is: without it the list could be empty, which means
+    every host. (The settings endpoints refuse it, see ``bad_hosts``.)"""
+    return list(dict.fromkeys(host_entry(h) or h for h in _norm_list(value)))
+
+
+def bad_hosts(value) -> list[str]:
+    return [h for h in _norm_list(value) if not host_entry(h)]
+
+
 def normalize_settings(data) -> dict:
     data = data if isinstance(data, dict) else {}
     skip = data.get("skip_ext")
     return {
         "requests": bool(data.get("requests", False)),
         "responses": bool(data.get("responses", False)),
-        "hosts": _norm_list(data.get("hosts")),                  # empty = every host
+        "hosts": host_list(data.get("hosts")),                   # empty = every host
         "methods": [m.upper() for m in _norm_list(data.get("methods"))],  # empty = every method
         "skip_ext": DEFAULT_SKIP_EXT[:] if skip is None else _norm_list(skip),
     }
@@ -53,7 +82,8 @@ def normalize_settings(data) -> dict:
 def _host_match(host: str, patterns: list[str]) -> bool:
     if not patterns:
         return True
-    host = (host or "").lower()
+    from blackwall import config
+    host = config.bare_host(host) or (host or "").lower()       # the spelling the entries are saved in
     for p in patterns:
         if p == host:
             return True
@@ -86,6 +116,14 @@ def decode_body(body: bytes) -> tuple[str, str]:
         return body.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
         return body.decode("latin-1"), "latin-1"
+
+
+def encode_body(text: str, encoding: str) -> bytes:
+    """Edited text -> bytes. In a latin-1 text every character is one byte of the original; a character latin-1 does
+    not have was typed (or put in by a rule) and goes as UTF-8, alone: the bytes around it stay."""
+    if encoding != "latin-1":
+        return text.encode("utf-8")
+    return re.sub("[^\x00-\xff]+", lambda m: m.group().encode("utf-8").decode("latin-1"), text).encode("latin-1")
 
 
 def render(start_line: str, headers: list[tuple[str, str]], body: bytes) -> tuple[str, str, str]:
@@ -177,10 +215,7 @@ def diff_edit(original_head: str, original_body: bytes, encoding: str,
     if _textarea(edited).partition("\n\n")[2] != _textarea(orig_text):
         multipart = re.search(r"(?im)^content-type:[ \t]*multipart/", _lf(e_head)) is not None
         e_body = _restore_line_ends(orig_text, e_body, multipart)
-        try:
-            new_body = e_body.encode(encoding if encoding in ("utf-8", "latin-1") else "utf-8")
-        except UnicodeEncodeError:  # typed a char latin-1 cannot hold
-            new_body = e_body.encode("utf-8")
+        new_body = encode_body(e_body, encoding)
     return new_head, new_body
 
 

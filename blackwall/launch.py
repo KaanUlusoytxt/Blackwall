@@ -5,6 +5,9 @@ Brings up mitmproxy (``mitmdump`` in its own process) and the FastAPI web UI
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import os
 import socket
 import subprocess
@@ -12,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NoReturn
 
 from blackwall import config, paths
 
@@ -54,6 +58,11 @@ def wait_port(host: str, port: int, timeout: float = 20.0, stop: threading.Event
 def connect_host(listen_host: str) -> str:
     """Address to dial for a listening host (0.0.0.0 / :: cannot be dialled)."""
     return "127.0.0.1" if listen_host in ("0.0.0.0", "::", "") else listen_host
+
+
+def proxy_host() -> str:
+    """Address of this Blackwall's proxy listeners: they listen on ``--listen-host``, not always on 127.0.0.1."""
+    return connect_host(os.environ.get("BLACKWALL_LISTEN_HOST", "").strip())
 
 
 def login_url(host: str, port: int) -> str:
@@ -109,6 +118,19 @@ def close_browsers() -> None:
         browser.close_all()
     except Exception:  # noqa: BLE001
         pass
+
+
+def end_process(status: int) -> NoReturn:
+    """End the engine's process after its cleanup. A normal exit would first wait for every worker thread, so one
+    send to a target that does not answer kept a process without UI alive, with the data folder locked."""
+    # Not imported here: a signal during start-up may come in the middle of that import (then no project is open).
+    settle = getattr(sys.modules.get("blackwall.project"), "settle", None)
+    if settle:
+        settle(30)
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+    os._exit(status)
 
 
 class AlreadyRunning(RuntimeError):
@@ -175,14 +197,31 @@ class WebServer:
         os.environ["WEB_PORT"] = str(port)
         # proxy_headers off: X-Forwarded-For from a local client must not rewrite the peer address
         # (the engine's caged-peer rule trusts the real source address only).
+        # timeout_graceful_shutdown: a request that still runs (a target that does not answer) must not hold the exit
         self.server = uvicorn.Server(uvicorn.Config(
-            app, host=host, port=port, log_level="warning", access_log=False, proxy_headers=False))
+            app, host=host, port=port, log_level="warning", access_log=False, proxy_headers=False,
+            timeout_graceful_shutdown=2))
         self.server.install_signal_handlers = lambda: None  # no signals in a thread
+        self.loop: asyncio.AbstractEventLoop | None = None
+        serve = self.server.serve
+
+        async def serve_here(sockets=None) -> None:
+            self.loop = asyncio.get_running_loop()
+            await serve(sockets)
+        self.server.serve = serve_here
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
     def start(self) -> None:
         self.thread.start()
 
     def stop(self) -> None:
+        """End the running jobs, then the server. Returns after some seconds even when a worker thread still waits
+        for a target (see ``end_process``)."""
+        from blackwall.web import project_routes
+        if self.loop is not None and self.thread.is_alive():
+            with contextlib.suppress(Exception):        # the server ended by itself, or a job does not end
+                asyncio.run_coroutine_threadsafe(project_routes.end_jobs(), self.loop).result(timeout=10)
+        # Requests that are cut off now are no errors to print.
+        logging.getLogger("uvicorn.error").setLevel(logging.CRITICAL)
         self.server.should_exit = True
         self.thread.join(timeout=5)

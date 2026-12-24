@@ -10,7 +10,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, db, h1scope, matchreplace, netcfg, netguard, plugins, session, uiprefs
+from blackwall import agentpolicy, config, db, h1scope, matchreplace, netcfg, netguard, plugins, ratelimit, session, uiprefs
 from blackwall.web.common import TwoLanguageError, _require_scope
 
 router = APIRouter()
@@ -27,6 +27,27 @@ def _update(change) -> dict:
 # ---------------------------------------------------------------------------
 # Scope (bug-bounty allow-list) + global (researcher) headers
 # ---------------------------------------------------------------------------
+def _bad_entries(bad: list[str]) -> TwoLanguageError:
+    shown = ", ".join(f"'{agentpolicy.clean_text(b.strip(), 200)}'" for b in bad[:10]) + (", …" if len(bad) > 10 else "")
+    return TwoLanguageError(
+        400, f"Geçerli bir host değil, kaydedilmedi: {shown} (host, *.alan, IP ağı; şema, port, yol ve IP aralığı olmadan)",
+        f"Not a valid host, not saved: {shown} (host, *.domain, IP network; without scheme, port, path or IP range)")
+
+
+def _scope_entries(value, exclusion: bool) -> tuple[list[str], list[str]]:
+    """(entries, texts that can match no host) of a list or a comma/space-separated string."""
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    good, bad = [], []
+    for v in value or []:
+        if str(v).strip():
+            try:
+                good.append(config.scope_entry(str(v), exclusion))
+            except ValueError:
+                bad.append(str(v))
+    return good, bad
+
+
 class ScopeConfig(BaseModel):
     scope_enabled: Optional[bool] = None
     allowed_hosts: object = None       # list[str] or a comma/space-separated string
@@ -45,8 +66,23 @@ def api_scope_get():
 
 @router.post("/api/scope")
 def api_scope_set(cfg: ScopeConfig):
+    per_host = (cfg.rate_limit or {}).get("per_host")
+    for host in [h for h in per_host if str(h).strip()] if isinstance(per_host, dict) else []:
+        try:
+            ratelimit.host_key(str(host))
+        except ValueError:
+            shown = agentpolicy.clean_text(str(host), 200)
+            raise TwoLanguageError(400, f"Hız sınırı: geçerli bir host değil: '{shown}'; hiçbir şey kaydedilmedi",
+                                   f"Rate limit: not a valid host: '{shown}'; nothing was saved")
     new = {k: v for k in ("scope_enabled", "allowed_hosts", "excluded_hosts", "global_headers")
            if (v := getattr(cfg, k)) is not None}
+    bad: list[str] = []
+    for k in ("allowed_hosts", "excluded_hosts"):
+        if k in new:
+            new[k], wrong = _scope_entries(new[k], exclusion=k == "excluded_hosts")
+            bad += wrong
+    if bad:                          # an exclusion that matches nothing would leave its host open
+        raise _bad_entries(bad)
     return _update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
 
 
@@ -58,20 +94,15 @@ class ScopeHost(BaseModel):
 @router.post("/api/scope/hosts")
 def api_scope_add_host(body: ScopeHost):
     """Human only: add one entry to ``allowed_hosts``; everything else stays, also what is saved at the same time."""
-    shown = agentpolicy.clean_text(body.host.strip(), 200)
     try:
         entry = config.scope_entry(body.host)
     except ValueError:
-        raise TwoLanguageError(400, f"Geçerli bir host değil: '{shown}' (host, *.alan, IP ağı; şema, port ve yol olmadan)",
-                               f"Not a valid host: '{shown}' (host, *.domain, IP network; without scheme, port or path)")
+        raise _bad_entries([body.host])
     out: dict = {}
 
     def add(d: dict) -> dict:
         allowed = list(d["allowed_hosts"])
-        if entry in allowed and "*" not in entry and "/" not in entry:
-            rule = config.excluded_by(entry, dict(d, scope_enabled=True))      # listed by name it may win over a pattern
-        else:
-            rule = next((e for e in d["excluded_hosts"] if config.entry_covers(e, entry)), None)
+        rule = config.blocking_rule(entry, d)
         if rule:
             raise TwoLanguageError(409, f"'{entry}' kapsama eklenmedi: dışlama kuralı '{rule}' engelliyor",
                                    f"'{entry}' was not added to the scope: the exclusion '{rule}' blocks it")
@@ -97,11 +128,45 @@ def api_scope_import(body: ScopeImport):
         parsed = h1scope.parse(body.text)
     except (ValueError, csv_Error) as exc:
         raise HTTPException(400, f"Scope okunamadı: {exc}")
+    out: dict = {}
+
+    def merged(d: dict) -> dict:
+        new = h1scope.merge(d, parsed, body.replace)
+        out["conflicts"] = h1scope.conflicts(d, new, parsed, body.replace)
+        return new
+
+    def apply(d: dict) -> dict:
+        new = merged(d)
+        listed = parsed["allowed"] or parsed["cancelled"] or (d["allowed_hosts"] and (d["scope_enabled"] or not body.replace))
+        if listed and not new["allowed_hosts"]:        # an empty allow-list means "no scope": every host would be open
+            raise _nothing_left(out["conflicts"], parsed["paths"])
+        return new
+
     if body.apply:
         if not parsed["allowed"] and not parsed["excluded"]:
             raise HTTPException(400, "İçe alınacak web varlığı yok")
-        parsed["config"] = _update(lambda d: h1scope.merge(d, parsed, body.replace))
-    return parsed
+        out["config"] = _update(apply)
+    else:
+        merged(config.load())
+    kept_out = {c["host"] for c in out["conflicts"]}
+    del parsed["cancelled"]                            # they are among the conflicts
+    return {**parsed, "allowed": [h for h in parsed["allowed"] if h not in kept_out], **out}
+
+
+def _nothing_left(conflicts: list[dict], paths: list[dict]) -> TwoLanguageError:
+    tr = "Kaydedilmedi: bu içe aktarmadan sonra izinli listede host kalmazdı; boş liste kapsamı kapatır ve her host'a izin verir."
+    en = "Not saved: this import would leave no host in the allow-list, and an empty list turns the scope off and lets every host through."
+    if conflicts:
+        names = ", ".join(c["host"] for c in conflicts[:10]) + (", …" if len(conflicts) > 10 else "")
+        tr += f" Hem kapsamda hem kapsam dışında: {names}."
+        en += f" Both in scope and out of scope: {names}."
+    hosts = {c["host"] for c in conflicts}
+    lines = [p["identifier"] for p in paths if p["host"] in hosts]
+    if lines:
+        shown = ", ".join(agentpolicy.clean_text(x, 200) for x in lines[:5]) + (", …" if len(lines) > 5 else "")
+        tr += f" Tek bir yol dışlanamaz, host'un tamamı dışlanır: host'u test edecekseniz şu satırları metinden çıkarın ve o yollardan kendiniz uzak durun: {shown}"
+        en += f" A path cannot be excluded on its own, only its whole host: to test the host, take these lines out of the text and keep away from those paths yourself: {shown}"
+    return TwoLanguageError(409, tr, en)
 
 
 # ---------------------------------------------------------------------------
@@ -166,10 +231,13 @@ class CookieIn(BaseModel):
 def api_cookie_set(c: CookieIn):
     if not c.domain.strip() or not c.name.strip():
         raise HTTPException(400, "domain ve name gerekli")
+    domain = c.domain.strip()
+    # ".example.com", as the jar table and the browsers write it, is a cookie for the subdomains too
+    host_only = c.host_only if "host_only" in c.model_fields_set else not domain.startswith(".")
     conn = db.connect()
     try:
-        db.jar_upsert(conn, {"domain": c.domain.strip().lower().lstrip("."), "name": c.name.strip(),
-                             "value": c.value, "path": c.path or "/", "host_only": c.host_only,
+        db.jar_upsert(conn, {"domain": session._host(domain.lstrip(".")), "name": c.name.strip(),
+                             "value": c.value, "path": c.path or "/", "host_only": host_only,
                              "expires": None})
     finally:
         conn.close()
@@ -293,8 +361,8 @@ def api_network_get():
 def api_network_set(body: dict):
     try:
         clean = netcfg.normalize_settings(body, strict=True)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+    except netcfg.SettingsError as exc:
+        raise TwoLanguageError(400, exc.tr, str(exc))
     saved = _update(lambda d: dict(d, network=clean))["network"]
     netcfg.apply_env(saved)
     return saved
@@ -329,14 +397,17 @@ def api_ui_prefs_set(body: UiPrefs):
 @router.get("/api/plugins")
 def api_plugins():
     files = plugins.discover()
-    loaded = []
+    loaded, bad = [], {}
     for p in plugins.current():
-        loaded.append({"id": p.id, "name": p.name, "file": getattr(p, "_file", ""),
-                       "fields": [{"name": f.name, "label": f.label or f.name, "type": f.type, "default": f.default}
-                                  for f in (p.fields or [])],
+        try:
+            fields = plugins.form_fields(p)
+        except plugins.ERRORS as exc:       # changed after the load: the others and the switch must still be shown
+            fields, bad[getattr(p, "_file", "")] = [], plugins.sendable(f"{type(exc).__name__}: {exc}")
+        loaded.append({"id": plugins.sendable(p.id), "name": plugins.sendable(p.name), "file": getattr(p, "_file", ""),
+                       "fields": fields,
                        "hooks": [h for h in plugins.HOOKS if plugins._implements(p, h)]})
     for f in files:
-        f["load_error"] = plugins._state["errors"].get(f["file"])
+        f["load_error"] = plugins._state["errors"].get(f["file"]) or bad.get(f["file"])
     return {"dir": str(plugins.PLUGIN_DIR), "files": files, "loaded": loaded,
             "examples": sorted(x.stem for x in plugins.EXAMPLES_DIR.glob("*.py"))}
 
@@ -375,16 +446,12 @@ async def api_plugin_run(plugin_id: str, body: PluginRun):
         raise HTTPException(404, "Eklenti bulunamadı")
     try:
         out = await asyncio.to_thread(p.run, body.params)
-    except Exception as exc:  # noqa: BLE001
+    except plugins.ERRORS as exc:
         plugins._fail(p, "run", exc)
-        raise HTTPException(400, f"Eklenti hatası: {type(exc).__name__}: {exc}")
+        raise HTTPException(400, plugins.sendable(f"Eklenti hatası: {type(exc).__name__}: {exc}"))
     finally:
         plugins._flush_logs(p)
-    try:
-        json.dumps(out)
-    except (TypeError, ValueError):
-        out = str(out)
-    return {"result": out}
+    return {"result": plugins.sendable(out)}
 
 
 @router.get("/api/plugins/log")

@@ -20,8 +20,8 @@ import string
 import time
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Optional
-from urllib.parse import urldefrag, urljoin, urlsplit
+from typing import Any, Callable, NamedTuple, Optional
+from urllib.parse import quote, unquote, urldefrag, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -32,6 +32,8 @@ DEFAULT_EXCLUDE = r"(?i)log-?out|sign-?out|logoff|delete|remove|destroy"
 MAX_PARSE = 2_000_000        # bytes of a response body parsed for links
 MAX_ROBOTS_CHARS = 500_000   # of a robots.txt read for paths (Google's own limit is 500 KiB)
 MAX_ROBOTS_PATHS = 2000      # content discovery requests every one of them
+ANALYZE_BATCH = 500          # responses read for links before the time is looked at
+ANALYZE_SECONDS = 2.0        # a site map read starts no further batch after this
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS discovered (
@@ -50,6 +52,28 @@ CREATE TABLE IF NOT EXISTS target_meta (key TEXT PRIMARY KEY, value TEXT);
 
 def init(conn) -> None:
     conn.executescript(SCHEMA)
+
+
+def exclude_matcher(pattern: Optional[str], whole_url: bool = False) -> Callable[[str], bool]:
+    """Whether a crawl may not open a URL. The default exclusion means actions (``/logout``, ``?do=delete``), so it
+    is not matched against the host (``undelete.example``), unless ``whole_url`` (an agent's crawl: the strict
+    reading). What was typed instead of it, or added to it, matches anywhere in the URL. The percent-decoded
+    spelling counts too."""
+    if not pattern:
+        return lambda url: False
+    rules: list[tuple[re.Pattern, bool]] = []       # (pattern, only behind the host?)
+    if not whole_url and (pattern + "|").startswith(DEFAULT_EXCLUDE + "|"):
+        rules.append((re.compile(DEFAULT_EXCLUDE), True))
+        if len(pattern) > len(DEFAULT_EXCLUDE):
+            rules.append((re.compile(pattern[len(DEFAULT_EXCLUDE) + 1:], re.I), False))
+    else:
+        rules.append((re.compile(pattern), False))
+
+    def matches(url: str) -> bool:
+        behind = re.sub(r"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*", "", url)
+        return any(rx.search(s) for rx, tail in rules
+                   for s in ((behind, unquote(behind)) if tail else (url, unquote(url))))
+    return matches
 
 
 # -- parsing -------------------------------------------------------------------
@@ -173,8 +197,17 @@ def _path_of(url: str) -> str:
         return ""
 
 
+def wire_url(url: str) -> str:
+    """``url`` in the spelling httpx (and a browser) requests it: letters outside ASCII and spaces percent-encoded,
+    the host in its ``xn--`` form. A URL httpx refuses stays as it is."""
+    try:
+        return str(httpx.URL(url))
+    except (httpx.InvalidURL, ValueError):
+        return url
+
+
 def resolve(base: str, raw: str) -> Optional[str]:
-    """``raw`` as an absolute http(s) URL without its fragment, else None (also for a link that is not a URL,
+    """``raw`` as an absolute http(s) URL (``wire_url``) without its fragment, else None (also for a link that is not a URL,
     e.g. ``http://[domain]/``: one bad link must not cost the page its other links)."""
     raw = (raw or "").strip()
     if not raw or raw.startswith(("javascript:", "mailto:", "tel:", "data:", "#")):
@@ -184,7 +217,7 @@ def resolve(base: str, raw: str) -> Optional[str]:
         urlsplit(u)
     except ValueError:
         return None
-    return u if u.startswith(("http://", "https://")) else None
+    return wire_url(u) if u.startswith(("http://", "https://")) else None
 
 
 # -- site map --------------------------------------------------------------------
@@ -218,6 +251,22 @@ def analyze_new(conn, batch: int = 500) -> int:
         if text:
             record_links(conn, parse_response(r["url"], ctype, text)["links"], r["id"])
     return len(rows)
+
+
+def _analyze(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]]) -> int:
+    """Read new responses for links, for about ``ANALYZE_SECONDS``. Returns how many are left unread (with
+    ``flow_ok``, an agent: only those it may read)."""
+    end = time.monotonic() + ANALYZE_SECONDS
+    while analyze_new(conn, ANALYZE_BATCH) >= ANALYZE_BATCH:
+        if time.monotonic() >= end:
+            break
+    else:
+        return 0
+    left = ("FROM flows WHERE id > (SELECT CAST(value AS INTEGER) FROM target_meta WHERE key='analyzed_upto')"
+            " AND resp_body IS NOT NULL AND source<>'intruder'")
+    if flow_ok is None:
+        return conn.execute(f"SELECT COUNT(*) AS n {left}").fetchone()["n"]
+    return sum(1 for r in conn.execute(f"SELECT host, url {left}") if flow_ok({"host": r["host"], "url": r["url"]}))
 
 
 def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int]) -> None:
@@ -258,9 +307,10 @@ def sitemap(conn, host: Optional[str] = None,
     """Hosts with counts; with ``host``, its nodes (requested + discovered), one per origin (scheme + port) and
     path: ``/a`` on http:80 and on https:443 are two nodes. ``flow_ok`` (an agent caller) is asked about every
     flow (``{"host", "url"}``): a flow it refuses adds no node, parameter or count, and a link found in its
-    response is not shown (e.g. a reset link in an out-of-scope webmail reached with ``Host: other``)."""
+    response is not shown (e.g. a reset link in an out-of-scope webmail reached with ``Host: other``).
+    ``unanalyzed``: responses not read for links yet (a big import); the next call goes on with them."""
     init(conn)
-    analyze_new(conn)
+    unread = _analyze(conn, flow_ok)
     hosts: dict[str, dict] = {}
     if flow_ok is None:
         for r in conn.execute("SELECT host, COUNT(*) AS n FROM flows WHERE source<>'intruder' GROUP BY host"):
@@ -273,7 +323,7 @@ def sitemap(conn, host: Optional[str] = None,
                 hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["requests"] += 1
         for r in _discovered(conn, flow_ok):
             hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] += 1
-    out: dict[str, Any] = {"hosts": sorted(hosts.values(), key=lambda h: h["host"])}
+    out: dict[str, Any] = {"hosts": sorted(hosts.values(), key=lambda h: h["host"]), "unanalyzed": unread}
     if not host:
         return out
     nodes: dict[tuple, dict] = {}
@@ -298,9 +348,9 @@ def sitemap(conn, host: Optional[str] = None,
             if name and name not in n["params"]:
                 n["params"].append(name)
     for r in _discovered(conn, flow_ok, host):
-        p = (r["path"] or "/").split("?", 1)[0]
         try:
-            sp = urlsplit(r["url"])
+            sp = urlsplit(wire_url(r["url"]))       # (rows of an older version hold the link as the page wrote it)
+            p = sp.path or "/"
             scheme = (sp.scheme or "").lower()
             port = sp.port or _default_port(scheme)
         except ValueError:          # a port outside 0-65535 in a page's link, "http://[::1/"
@@ -378,14 +428,16 @@ async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
     return resp, req
 
 
+def _cut(resp: httpx.Response) -> Optional[str]:
+    """Why only part of the body was read (an endless stream, a cancelled job), else None."""
+    note = resp.extensions.get("bw_cut") or resp.extensions.get("bw_stream_note") or ""
+    return note if "truncated" in note or "still open" in note else None
+
+
 def _text(resp: httpx.Response) -> str:
-    """The body as text, whatever charset the target declares. ``resp.text`` raises for a Python codec that is
-    not a text encoding (``charset=hex``, ``rot13``), ``idna``, ``undefined`` or ``utf-16`` without a BOM; with
-    ``utf-7`` it can hold half a surrogate pair, which no encoder after it takes."""
-    try:
-        return resp.text.encode("utf-8", "replace").decode("utf-8")
-    except Exception:  # noqa: BLE001 — each of these codecs raises something else
-        return resp.content.decode("utf-8", "replace")
+    """The body as text without half surrogate pairs (``utf-7`` can hold them), which no encoder after it takes.
+    ``httpsend`` already makes ``resp.text`` safe for any charset the target declares."""
+    return resp.text.encode("utf-8", "replace").decode("utf-8")
 
 
 def _store(conn, source: str, req: httpx.Request, resp: Optional[httpx.Response],
@@ -394,7 +446,8 @@ def _store(conn, source: str, req: httpx.Request, resp: Optional[httpx.Response]
     u = req.url
     path = u.raw_path.decode("ascii", "replace") if u.raw_path else "/"
     return db.insert_flow(
-        conn, source=source, method=req.method, scheme=u.scheme, host=u.host,
+        conn, source=source, method=req.method, scheme=u.scheme,
+        host=u.raw_host.decode("ascii"),        # as the proxy stores it (``xn--``), or one site shows as two hosts
         port=u.port or (443 if u.scheme == "https" else 80), path=path, url=str(u),
         http_version=resp.http_version if resp is not None else None,
         req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
@@ -403,7 +456,8 @@ def _store(conn, source: str, req: httpx.Request, resp: Optional[httpx.Response]
         reason=resp.reason_phrase if resp is not None else None,
         resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
         resp_body=resp.content if resp is not None else None,   # httpx: already decoded
-        duration_ms=(time.time() - started) * 1000.0, error=error, created_at=started,
+        duration_ms=(time.time() - started) * 1000.0, created_at=started,
+        error=error or (resp.extensions.get("bw_cut") if resp is not None else None),
     )
 
 
@@ -490,7 +544,7 @@ async def robots_urls(client, job: dict, origin: str, tool: str) -> list[str]:
     paths = parse_robots(text)
     if len(text) > MAX_ROBOTS_CHARS or len(paths) >= MAX_ROBOTS_PATHS:
         job["robots_truncated"] = True
-    return [origin.rstrip("/") + p for p in paths]
+    return list(dict.fromkeys(wire_url(origin.rstrip("/") + p) for p in paths))
 
 
 def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> list[tuple[str, str]]:
@@ -507,7 +561,7 @@ def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> li
     if job["submit_get_forms"]:
         for f in parsed["forms"]:
             if f["method"] == "GET" and f["inputs"]:
-                qs = "&".join(f"{i['name']}={i['value'] or 'test'}" for i in f["inputs"])
+                qs = urlencode([(i["name"], i["value"] or "test") for i in f["inputs"]])
                 nexts.append((f["action"].split("?", 1)[0] + "?" + qs, "form"))
     return nexts
 
@@ -517,7 +571,7 @@ async def crawl(job: dict) -> None:
     from blackwall import db, httpsend
     start = job["start_url"]
     host = urlsplit(start).hostname
-    exclude = re.compile(job["exclude"]) if job["exclude"] else None
+    excluded = exclude_matcher(job["exclude"], whole_url=bool(job.get("agent")))
     seen = {start}
     queue: asyncio.Queue = asyncio.Queue()
     await queue.put((start, 0))
@@ -554,7 +608,7 @@ async def crawl(job: dict) -> None:
                 fid = _store(conn, "crawler", req, resp, started)
                 job["done"] += 1
                 page = {"url": url, "status": resp.status_code, "length": len(resp.content),
-                        "depth": depth, "flow_id": fid, "error": None}
+                        "depth": depth, "flow_id": fid, "error": _cut(resp)}
                 job["pages"].append(page)
                 try:
                     nexts = _page_links(conn, job, url, resp, fid)
@@ -569,7 +623,7 @@ async def crawl(job: dict) -> None:
                     sp = urlsplit(u)
                     if sp.hostname != host or u in seen:
                         continue
-                    if exclude and exclude.search(u):
+                    if excluded(u):
                         job["skipped"] += 1
                         continue
                     seen.add(u)
@@ -587,7 +641,7 @@ async def crawl(job: dict) -> None:
             # depth 0 = the start page only: robots.txt paths would be depth-1 pages
             for ru in (await robots_urls(client, job, f"{sp0.scheme}://{sp0.netloc}", "crawler")
                        if job["max_depth"] > 0 else []):
-                if ru not in seen and not (exclude and exclude.search(ru)):
+                if ru not in seen and not excluded(ru):
                     seen.add(ru)
                     await queue.put((ru, 1))
             await asyncio.gather(*(worker(client) for _ in range(job["concurrency"])))
@@ -602,6 +656,46 @@ def _rand(n: int = 12) -> str:
     return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
 
 
+class _Fingerprint(NamedTuple):
+    """The answer to a random path, without that path's name."""
+    status: int
+    body: bytes
+    location: Optional[tuple[str, str, str]]
+
+
+def _redirect_to(resp: httpx.Response, name: str) -> Optional[tuple[str, str, str]]:
+    """(scheme, host, path) an answer redirects to, None if it is no redirect. Without the requested ``name``, a
+    ``;jsessionid=`` part, query and fragment (``next=``, ``state=``): they differ from request to request."""
+    if not 300 <= resp.status_code < 400 or not resp.headers.get("location"):
+        return None
+    try:
+        sp = urlsplit(urljoin(str(resp.request.url), resp.headers["location"]))
+    except ValueError:
+        return ("", "", resp.headers["location"])
+    return sp.scheme, sp.netloc.lower(), _without(sp.path.split(";", 1)[0], name)
+
+
+def _spellings(name: str) -> list[str]:
+    """``name`` as an answer may show it, longest first: also without its extension (``/x.php`` -> ``/x/``)."""
+    folder, slash, last = name.rpartition("/")
+    parts = last.split(".")
+    cut = [".".join(parts[:i]) for i in range(1, len(parts))]
+    return sorted({s for n in [name, *(folder + slash + c for c in cut if c)] if n for s in (n, quote(n))},
+                  key=len, reverse=True)
+
+
+def _without(path: str, name: str) -> str:
+    for n in _spellings(name):
+        path = path.replace(n, "")
+    return path
+
+
+def _length_without(body: bytes, names: list[str]) -> int:
+    for n in names:
+        body = body.replace(n.encode(), b"")
+    return len(body)
+
+
 async def discover(job: dict) -> None:
     from blackwall import db, httpsend
     lock = asyncio.Lock()
@@ -612,33 +706,42 @@ async def discover(job: dict) -> None:
 
     scanned: set[str] = set()
 
-    async def baseline(client, base: str, ext: str) -> tuple[int, bytes]:
-        """(status, body without the requested name) of a random path with this extension."""
+    async def baseline(client, base: str, ext: str, tail: str = "") -> _Fingerprint:
+        """What a random path with this extension answers. ``tail``: "/" for a directory."""
         token = _rand()
         name = token + (("." + ext) if ext else "")
         await _pace(job, lock)
-        resp, _ = await _fetch(client, "discovery", base + name, job)
-        body = resp.content.replace(name.encode(), b"")
-        job["baselines"][base + (("*." + ext) if ext else "")] = {
+        resp, _ = await _fetch(client, "discovery", base + name + tail, job)
+        body = resp.content
+        for n in _spellings(name):
+            body = body.replace(n.encode(), b"")
+        job["baselines"][base + (("*." + ext) if ext else "*" if tail else "") + tail] = {
             "status": resp.status_code, "length": len(body), "token": token}
-        return resp.status_code, b"" if resp.status_code == 404 else body      # is_hit never reads a 404's body
+        return _Fingerprint(resp.status_code, b"" if resp.status_code == 404 else body,      # is_hit never reads a 404's
+                            _redirect_to(resp, name))
 
-    def is_hit(resp: httpx.Response, base_fp: tuple[int, bytes], word: str) -> bool:
-        status, body = base_fp
+    def is_hit(resp: httpx.Response, base_fp: _Fingerprint, word: str) -> bool:
+        status, body, location = base_fp
         if resp.status_code == 404:
             return False
         if resp.status_code != status or status == 404:
             return True
+        # The same redirect status, but to another place than every unknown path (their bodies are often empty).
+        # The word is taken out of the random path's target too: it may be a part of it ("login").
+        to = _redirect_to(resp, word)
+        if to and location and to != (*location[:2], _without(location[2], word)):
+            return True
         # Same status as a random path: a soft-404 unless the body differs. Pages that echo the requested
         # path are normalised by removing it before comparing; it is removed from the baseline too, because
         # the page may hold the word itself (a link to /login on every page).
-        name = word.encode()
-        return abs(len(resp.content.replace(name, b"")) - len(body.replace(name, b""))) > 2
+        # Echoed without its extension? Asked apart: a short name ("a" of a.php) is also a part of random tokens.
+        return all(abs(_length_without(resp.content, names) - _length_without(body, names)) > 2
+                   for names in ([word], _spellings(word)))
 
     async def scan_dir(client, base: str, depth: int) -> None:
         scanned.add(base)
         # One baseline per extension: a site can answer 200 for any unknown path and 404 for an unknown *.php.
-        fps: dict[str, tuple[int, bytes]] = {}
+        fps: dict[str, _Fingerprint] = {}
         for ext in exts:
             if job["state"] != "running":
                 return
@@ -670,6 +773,11 @@ async def discover(job: dict) -> None:
                     job["errors"].append(f"{url}: {type(exc).__name__}")
                     return
                 job["done"] += 1
+                why = _cut(resp) if resp.status_code != 404 else None
+                if why:
+                    job["errors"].append(f"{url}: {why}")
+                    if resp.status_code == fps[ext][0]:      # only a whole body can be told from the "not found" page
+                        return
                 if not is_hit(resp, fps[ext], word + (("." + ext) if ext else "")):
                     return
                 fid = _store(conn, "discovery", req, resp, started)
@@ -680,6 +788,34 @@ async def discover(job: dict) -> None:
                                       or url.endswith("/"))
                 if is_dir:
                     found_dirs.append(url.rstrip("/") + "/")
+
+        listed_fps: dict[tuple[str, str, str], Optional[_Fingerprint]] = {}
+
+        async def listed_is_hit(resp: httpx.Response, url: str) -> bool:
+            """Whether a path robots.txt lists differs from an unknown one of the same directory and form."""
+            if resp.status_code == 404:
+                return False
+            sp = urlsplit(url)
+            tail = "/" if sp.path.endswith("/") else ""
+            parent, _, name = sp.path.rstrip("/").rpartition("/")
+            if not name:                    # "/?s=": the root itself, no unknown name to compare it with
+                return True
+            stem, _, ext = name.rpartition(".")
+            ext = max((e for e in exts if e and name.endswith("." + e)), key=len, default=ext)      # tar.gz
+            key = (f"{sp.scheme}://{sp.netloc}{parent}/", ext if stem else "", tail)
+            if key not in listed_fps:
+                if len(listed_fps) >= 100:            # (each may hold a whole page)
+                    listed_fps.pop(next(iter(listed_fps)))
+                try:
+                    listed_fps[key] = fps[key[1]] if key[0] == base and not tail and key[1] in fps \
+                        else await baseline(client, *key)
+                except httpsend.SendCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — nothing to compare with: the path stays listed
+                    job["errors"].append(f"baseline {key[0]}: {type(exc).__name__}: {exc}")
+                    listed_fps[key] = None
+            fp = listed_fps[key]
+            return fp is None or is_hit(resp, fp, name)
 
         await asyncio.gather(*(one(w, e) for w in job["words"] for e in fps))
         if depth == 0:
@@ -696,8 +832,11 @@ async def discover(job: dict) -> None:
                 except Exception as exc:  # noqa: BLE001
                     job["errors"].append(f"{ru}: {type(exc).__name__}")
                     continue
-                if resp.status_code == 404 or any(h["url"] == ru for h in job["hits"]):
-                    continue
+                try:
+                    if any(h["url"] == ru for h in job["hits"]) or not await listed_is_hit(resp, ru):
+                        continue
+                except httpsend.SendCancelled:
+                    break
                 fid = _store(conn, "discovery", req, resp, started)
                 job["hits"].append({"url": ru, "status": resp.status_code, "length": len(resp.content),
                                     "location": resp.headers.get("location", ""), "flow_id": fid,

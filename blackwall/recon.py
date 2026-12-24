@@ -259,7 +259,7 @@ def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: fl
         except httpx.ResponseNotRead:
             pass
     return db.insert_flow(
-        conn, source=SOURCE_TAG, method=req.method, scheme=u.scheme, host=u.host,
+        conn, source=SOURCE_TAG, method=req.method, scheme=u.scheme, host=u.raw_host.decode("ascii"),
         port=u.port or (443 if u.scheme == "https" else 80),
         path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u),
         http_version=resp.http_version if resp is not None else None,
@@ -268,7 +268,8 @@ def _store(conn, req: httpx.Request, resp: Optional[httpx.Response], started: fl
         status_code=resp.status_code if resp is not None else None,
         reason=resp.reason_phrase if resp is not None else None,
         resp_headers=list(resp.headers.multi_items()) if resp is not None else None,
-        resp_body=body, duration_ms=(time.time() - started) * 1000.0, error=error, created_at=started)
+        resp_body=body, duration_ms=(time.time() - started) * 1000.0,
+        error=error or (resp.extensions.get("bw_cut") if resp is not None else None), created_at=started)
 
 
 def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps: float,
@@ -303,7 +304,7 @@ def new_probe_fields(hosts, schemes, follow_redirects: bool, max_hosts: int, rps
 
 async def probe(job: dict) -> None:
     """Run a probe job built from ``new_probe_fields`` (mutates ``job`` as it goes)."""
-    from blackwall import config, session
+    from blackwall import config, httpsend, session
 
     entries: list[str] = job["entries"]
     job["total"] = len(entries)
@@ -351,6 +352,8 @@ async def probe(job: dict) -> None:
         if not job["rps"]:
             return
         async with pace_lock:
+            if job["state"] != "running":       # cancelled: nobody waits for a turn any more
+                return
             wait = pace["next"] - time.monotonic()
             if wait > 0:
                 await asyncio.sleep(wait)
@@ -368,26 +371,34 @@ async def probe(job: dict) -> None:
                 if not row["ips"]:
                     row["error"] = "DNS: no address"
                 else:
-                    errors = []
+                    errors, cancelled = [], False
                     for scheme in job["schemes"]:
-                        if job["state"] != "running":
-                            break
                         await wait_turn()
+                        if job["state"] != "running":
+                            cancelled = True
+                            break
                         url = f"{scheme}://{host if ':' not in host else '[' + host + ']'}{':' + str(port) if port else ''}/"
                         started, t0 = time.time(), time.perf_counter()
                         req = resp = None
-                        err = None
+                        err = own = None
                         tr = {"hops": [], "refused": None}
                         trace.set(tr)
                         try:
                             resp, req, _raw, _n = await session.send_async(
                                 client, tool=SOURCE_TAG, method="GET", url=url, headers=[],
-                                body=None, follow_redirects=job["follow_redirects"], verify_tls=False)
+                                body=None, follow_redirects=job["follow_redirects"], verify_tls=False,
+                                should_send=lambda: job["state"] == "running")
+                        except httpsend.SendCancelled:
+                            cancelled = True
+                            break
                         except Exception as exc:  # noqa: BLE001 — every failure becomes a row
                             err = _short_error(exc)
                             rq = getattr(exc, "request", None)
                             req = rq if isinstance(rq, httpx.Request) else None
-                        took = (time.perf_counter() - t0) * 1000.0
+                            own = getattr(exc, "bw_elapsed", None)
+                        if resp is not None:        # without the rate-limit wait
+                            own = req.extensions.get("bw_elapsed")
+                        took = (time.perf_counter() - t0 if own is None else own) * 1000.0
                         if req is None:
                             try:
                                 req = client.build_request("GET", url)
@@ -409,6 +420,10 @@ async def probe(job: dict) -> None:
                         errors.append(f"{scheme}: {err}")
                         row["scheme"], row["time_ms"] = scheme, round(took, 1)
                     else:
+                        row["error"] = "; ".join(errors)
+                    if cancelled:
+                        if not errors:           # never contacted: no row that looks like a probed host
+                            return
                         row["error"] = "; ".join(errors)
             rows.append(row)
             job["done"] += 1

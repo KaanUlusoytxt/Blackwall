@@ -101,6 +101,7 @@ def normalize(proof: Any) -> dict:
     return out
 
 
+STATE_READS = 3             # state_change without a reset: reads before and after the control; one more after the exploit
 _STATE_KEYS = ("action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id")
 _ID_KEYS = ("flow_id", "control_flow_id", "owner_flow_id", "baseline_flow_id", "double_flow_id",
             "original_flow_id") + _STATE_KEYS
@@ -138,9 +139,13 @@ def schedule(proof: dict) -> list[int]:
         chk = proof["check_flow_id"]
         rid, act = proof.get("reset_flow_id"), proof["action_flow_id"]
         # round 1: reset? read, control, read, exploit, read, read. Round 2 (only with a reset, other order:
-        # the exploit is the FIRST action): reset, read (marker gone), exploit, read (marker back)
-        return ([rid] if rid else []) + [chk, proof["control_action_flow_id"], chk, act, chk, chk] + (
-            [rid, chk, act, chk] if rid else [])
+        # the exploit is the FIRST action): reset, read (marker gone), exploit, read (marker back). Without a reset
+        # there is no second round, so a page that shows the marker by chance is met with more reads instead
+        if not rid:
+            return [chk] * STATE_READS + [proof["control_action_flow_id"]] + [chk] * STATE_READS + [act] + [chk] * (
+                STATE_READS + 1)
+        return [rid, chk, proof["control_action_flow_id"], chk, act, chk, chk,
+                rid, chk, act, chk]
     if k == "timing":
         return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3
     return [proof["original_flow_id"], *proof["true_flow_ids"], *proof["false_flow_ids"]] * 2
@@ -151,4 +156,6 @@ def cap_for(proof: dict) -> float:
     follows the claimed delay; the per-request timeout (2 d + 5) always fits inside it."""
     if proof["kind"] == "timing":
         return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
+    if proof["kind"] == "state_change" and not proof.get("reset_flow_id"):
+        return 2 * TOTAL_CAP_S                       # 12 requests (the MCP client waits 150 s)
     return TOTAL_CAP_S

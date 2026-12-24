@@ -37,9 +37,10 @@ MCP tool for host-wide runs) leaves such requests out altogether.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
-from urllib.parse import quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, agentpolicy, passive
@@ -61,7 +62,24 @@ passive.CATALOG.update({
 })
 
 AUTH_HEADERS = ("cookie", "authorization")
+# headers that carry a credential whatever the configuration says: "without credentials" must be true without them
+# (X-Auth-Token, X-Api-Key, apikey, X-Session-Token ...; the CSRF names have their own rule)
+_CREDENTIAL_HEADER = re.compile(r"(?i)^((x-)?((auth|access|session|api|user|id|private|bearer)[-_]?)?(token|key)|x-auth|(x-)?jwt"
+                                r"|x-session(-id)?)$")
+# ... of which an API key may be public: the same value in every client, logged in or not
+_CLIENT_KEY = re.compile(r"(?i)key$")
+# ... and names that carry one in the URL or, less loosely (a "token" there is often something else), in the body
+_URL_CREDENTIAL = re.compile(r"(?i)^((access|auth|session)?[_-]?token|api[_-]?key|jwt)$")
+_BODY_CREDENTIAL = re.compile(r"(?i)^((access|auth|session)[_-]?token|api[_-]?key)$")
+# analytics / bot-check / consent / load-balancer cookies: no session, and they change by themselves
+_TRACKING_COOKIE = re.compile(r"(?i)^(_ga|_gid$|_gat|_gcl_|_fbp$|_fbc$|_hj|_pk_|_clck$|_clsk$|__utm|__cf_bm$"
+                              r"|Optanon|CookieConsent|cookieyes|euconsent|AWSALB|AWSELB)")
+# cookies that say who the caller is: by name, else a long random value
+_SESSION_COOKIE = re.compile(r"(?i)sess|sid$|auth|token|jwt|identity|remember")
+_RANDOM_COOKIE = re.compile(r"(?=[^=%]*\d)(?=[^=%]*[A-Za-z])[A-Za-z0-9_\-.]{16,}(%3D|=)*")
 CSRF_PATTERNS = ("csrf", "xsrf")
+# json.loads (and a walk over its result) of a deeply nested body raises RecursionError, which is no ValueError
+_BAD_JSON = (ValueError, RecursionError)
 SNIPPET_LEN = 200
 # a Location that is a login page: /login, /log_in, /users/sign_in, /auth, /authorize ... but not /authors/5
 LOGIN_HINT = re.compile(r"(?i)/(log[-_]?in|sign[-_]?in|auth(?!ors?(?:[/?#]|$))|account/login)")
@@ -108,7 +126,7 @@ def negative_body(text: str) -> Optional[str]:
     ``result`` / ``response`` object); a falsy ``error`` (null, "", [], {}) never counts."""
     try:
         data = json.loads((text or "").strip())
-    except ValueError:
+    except _BAD_JSON:
         return None
     if not isinstance(data, dict):
         return None
@@ -129,6 +147,21 @@ def negative_body(text: str) -> Optional[str]:
 REDIRECTS = (301, 302, 303, 307, 308)
 
 
+def _other_location(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
+    """Both answers are redirects, to different places: another host or path, or another query / fragment once dynamic
+    values are masked (``?granted=1`` / ``?error=denied``). http -> https and a trailing slash are no difference."""
+    if orig.status not in REDIRECTS or rep.status not in REDIRECTS:
+        return False
+
+    def place(loc: str):
+        try:
+            to = urlsplit(urljoin(url, loc))
+        except ValueError:          # the target's Location is no URL ("http://[")
+            return loc
+        return to.netloc.lower(), to.path.rstrip("/"), active.mask_dynamic(to.query), active.mask_dynamic(to.fragment)
+    return place(orig.header("location")) != place(rep.header("location"))
+
+
 def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
     """The original got content (2xx) and the replay a redirect to another place (another host or path than
     ``url``; any Location when ``url`` is unknown): the replay was sent away instead of served. A redirect to the
@@ -138,7 +171,10 @@ def redirected_away(orig: active.Resp, rep: active.Resp, url: str = "") -> bool:
         return False
     if not url:
         return True
-    to, here = urlsplit(urljoin(url, loc)), urlsplit(url)
+    try:
+        to, here = urlsplit(urljoin(url, loc)), urlsplit(url)
+    except ValueError:      # a Location that is no URL: no known place
+        return False
     return (to.netloc.lower(), to.path.rstrip("/")) != (here.netloc.lower(), here.path.rstrip("/"))
 
 
@@ -153,7 +189,10 @@ def _self_link(chunk: str, url: str) -> bool:
     m = _HREF.match(chunk)
     if not (url and m and m.group(2)):
         return False
-    to, here = urlsplit(urljoin(url, m.group(2))), urlsplit(url)
+    try:
+        to, here = urlsplit(urljoin(url, m.group(2))), urlsplit(url)
+    except ValueError:      # a broken link in the page
+        return False
     if to.netloc.lower() != here.netloc.lower():
         return False
     p, h = to.path.rstrip("/"), here.path.rstrip("/")
@@ -226,6 +265,8 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
         return "enforced"       # 200 OK, but the body says it was refused
     if rep.status != orig.status:
         return "unknown"        # 429, 5xx, 400 ... say nothing about access control (401 / 403 / 404: above)
+    if _other_location(orig, rep, url):
+        return "unknown"        # two empty redirect bodies are not "the same content"
     if active.similar(orig, rep):
         return "bypassed"
     if len(orig.text) and abs(len(rep.text) - len(orig.text)) / max(len(orig.text), 1) > 0.3:
@@ -272,7 +313,7 @@ def _body_kind(headers, body: bytes) -> str:
 def _json_object(body: bytes) -> Optional[dict]:
     try:
         data = json.loads(body.decode("utf-8"))
-    except ValueError:
+    except _BAD_JSON:
         return None
     return data if isinstance(data, dict) else None
 
@@ -434,7 +475,7 @@ OWN_COOKIE_RATIO = 0.6   # share of the low session's cookies that must keep the
 OWN_IDENTITY_WHY = "low response carries the low user's own identity"
 OTHER_OBJECT_WHY = ("response is about a different object id than the one requested (likely created/upserted "
                     "in the low user's own account)")
-EMAIL_RX = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+EMAIL_RX = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 ID_RX = re.compile(r"\d{3,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
@@ -510,7 +551,6 @@ def names_object(base: active.Base, csrf_rx=None) -> bool:
     """Does the request name an object: an id-like path segment (digits, UUID, random token; ``v2`` and the ``3`` of
     ``/api/3/...`` are versions), or an id-like value / object-naming key in the query or body? ``csrf_rx``: top-level
     fields with such a name (a CSRF token looks like an id) are not counted."""
-    from urllib.parse import parse_qsl
     sp = urlsplit(base.url)
     # lower case: a long camelCase name (notificationSettings) is no random token
     segs = [unquote_plus(x).lower() for x in sp.path.split("/") if x]
@@ -531,11 +571,14 @@ def names_object(base: active.Base, csrf_rx=None) -> bool:
         try:
             data = json.loads(text)
             pairs = _json_items(data)
-        except ValueError:
+        except _BAD_JSON:
             pairs = parse_qsl(text, keep_blank_values=True)
             if not pairs:
                 return bool(ID_RX.search(text))
-        return carries(pairs)
+        try:
+            return carries(pairs)
+        except RecursionError:      # nested too deep to look through: it may name one
+            return True
     return False
 
 
@@ -571,6 +614,106 @@ def same_session(low, rec, names=None) -> bool:
     return sum(1 for n, v in lc.items() if rc.get(n) == v) / len(lc) >= OWN_COOKIE_RATIO
 
 
+def credential_header(name: str) -> bool:
+    return bool(_CREDENTIAL_HEADER.fullmatch(name))
+
+
+def _own_cookies(headers) -> dict[str, str]:
+    return {n: v for n, v in _cookie_pairs(headers).items() if not _TRACKING_COOKIE.search(n)}
+
+
+def _session_headers(headers, names=None) -> dict[str, str]:
+    """The session headers of a request but Cookie: Authorization, credential headers and ``names``, by lower-case name."""
+    want = {"authorization", *(n.lower() for n in names or ())} - {"cookie"}
+    return {k.lower(): v for k, v in headers if k.lower() in want or credential_header(k)}
+
+
+def own_request(low, rec, names=None) -> bool:
+    """The recorded request carries a session, and nothing in it that the low session does not have with the same value:
+    it was made as the low user, so replaying it as the low user compares a session with itself. Stricter than
+    ``same_session`` (every cookie counts, analytics ones apart): another user's request in the same browser shares many
+    cookies and must not be taken for the low user's."""
+    lh, rh = _session_headers(low, names), _session_headers(rec, names)
+    lc, rc = _own_cookies(low), _own_cookies(rec)
+    return bool(rh or rc) and all(lh.get(k) == v for k, v in rh.items()) and all(lc.get(n) == v for n, v in rc.items())
+
+
+_USER_CLAIMS = ("sub", "user_id", "userId", "uid", "username", "preferred_username", "email", "user")
+
+
+def _jwt_user(value: str) -> dict:
+    """The claims of a JWT (``Bearer`` before it or not) that name its user; {} for anything else."""
+    parts = value.split()[-1].split(".") if value.strip() else []
+    if len(parts) != 3 or not parts[0].startswith("eyJ") or len(parts[1]) > 20_000:
+        return {}
+    try:
+        data = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except _BAD_JSON:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    for box in (data, data.get("user"), data.get("data")):
+        if isinstance(box, dict):
+            got = {k: box[k] for k in _USER_CLAIMS if isinstance(box.get(k), (str, int))}
+            if got or isinstance(box.get("id"), (str, int)):
+                return got or {"id": box["id"]}
+    return {}
+
+
+
+def probably_own_request(low, rec, names=None) -> bool:
+    """The recorded request was probably made as the low user, though something in it differs from the low session: a
+    refreshed token of the same user, or the same session cookie next to a changed one (consent, last page). A token of
+    another user or another value of a session cookie says no: a second user of the same browser shares the rest. An
+    opaque session value that changes on every answer cannot be told from another user's."""
+    lh, rh = _session_headers(low, names), _session_headers(rec, names)
+    lc, rc = _own_cookies(low), _own_cookies(rec)
+    pairs = [(lh[k], rh[k]) for k in lh if k in rh] + [(lc[n], rc[n]) for n in lc if n in rc]
+    users = [(a, b) for x, y in pairs if (a := _jwt_user(x)) and (b := _jwt_user(y)) and a.keys() & b.keys()]
+    if any(a[k] != b[k] for a, b in users for k in a.keys() & b.keys()):
+        return False
+    if users:
+        return True
+
+    def equal(names) -> Optional[bool]:
+        both = [lc[n] == rc[n] for n in names if n in lc and n in rc]
+        return all(both) if both else None
+    named = equal([n for n in lc if _SESSION_COOKIE.search(n) and not re.search("|".join(CSRF_PATTERNS), n, re.I)])
+    if named is not None:
+        return named
+    personal = {k for k in rh if not _CLIENT_KEY.search(k) or k in {n.lower() for n in names or ()}}
+    tokens = [lh[k] == rh[k] for k in personal if k in lh]
+    if tokens:
+        return all(tokens)
+    if personal:       # a credential the low session does not have
+        return False
+    random = equal([n for n in lc if _RANDOM_COOKIE.fullmatch(lc[n])])
+    return random if random is not None else same_session(list(low), rec, names)
+
+
+def session_rank(headers, low=(), names=None) -> int:
+    """Which of several recorded requests of one endpoint a host-wide run tests (the highest, then the newest): 4 = made
+    with a session (a session cookie, Authorization, a header in ``names``), 3 = with some other cookie or only a
+    credential header (an API key may be the same for everyone), 2 = probably with the low user's session, 1 = with the
+    low session itself, 0 = without a session (a later, logged-out visit)."""
+    cookies, others = _own_cookies(headers), _session_headers(headers, names)
+    if not (cookies or others):
+        return 0
+    if low and own_request(low, headers, names):
+        return 1
+    if low and probably_own_request(low, headers, names):
+        return 2
+    sure = {"authorization", *(n.lower() for n in names or ())}
+    return 4 if sure & others.keys() or any(_SESSION_COOKIE.search(n) or _RANDOM_COOKIE.fullmatch(v)
+                                            for n, v in cookies.items()) else 3
+
+
+def other_credentials(base: active.Base) -> dict[str, str]:
+    """Credentials outside the headers, which no replay removes: ``{"query access_token": value, "body api_key": ..}``."""
+    out = {f"query {k}": v for k, v in parse_qsl(urlsplit(base.url).query) if v and _URL_CREDENTIAL.fullmatch(k)}
+    return out | {f"body {n}": str(v) for n, v in body_csrf_fields(base.body, base.headers, _BODY_CREDENTIAL) if v}
+
+
 def other_object(url: str, orig_text: str, rep_text: str) -> bool:
     """An id (3+ digits / UUID) from the request path or query sits in the original body under a JSON key, and the
     reply holds a different value under that key: the server answered about another object."""
@@ -591,7 +734,7 @@ def same_shape_list(a: str, b: str) -> bool:
     objects): a leaked LIST endpoint with fewer rows (20 vs 5) is still the same kind of data."""
     try:
         x, y = json.loads((a or "").strip()), json.loads((b or "").strip())
-    except ValueError:
+    except _BAD_JSON:
         return False
     if not (isinstance(x, list) and isinstance(y, list) and x and y):
         return False
@@ -606,7 +749,7 @@ def error_shaped(text: str) -> bool:
     t = (text or "").strip()
     try:
         data = json.loads(t)
-    except ValueError:
+    except _BAD_JSON:
         return len(t) < 1000 and bool(ERROR_TEXT.search(t))
     if data in (None, [], {}, "", 0, False):
         return True
@@ -648,6 +791,16 @@ WRITE_2XX_NOTE = ("the low-privileged replay of a state-changing request succeed
 SKIP_WRITE_WHY = ("state-changing request not replayed in a host-wide run; pass flow_ids or replay_writes=True")
 
 
+OWN_REQUEST_WHY = ("the tested request was recorded with the low-privileged session itself: replaying it with that session "
+                   "proves nothing (test a request of the privileged user)")
+PROBABLY_OWN_WHY = ("the tested request was probably recorded with the low-privileged user's own session (same session cookie, "
+                    "or a token of the same user): the same answer proves nothing (test a request of the privileged user)")
+OTHER_VALUES_WHY = "same page and data, but one value differs (the viewer's own id?), check manually"
+LOGIN_PAGE_WHY = ("original now shows a login form that the recorded response did not have: its session is stale, nothing "
+                  "to compare")
+_PASSWORD_FIELD = re.compile(r"""(?i)<input\b[^>]*\btype\s*=\s*["']?password\b""")
+
+
 def is_write(method: str, headers=()) -> bool:
     """A request that may change state: everything but GET/HEAD/OPTIONS, and any of those with a method-override
     header asking for DELETE/PUT/PATCH (``agentpolicy.override_unsafe``)."""
@@ -685,6 +838,14 @@ def session_stale(orig: active.Resp) -> bool:
     return orig.status in (401, 403) or (orig.status in REDIRECTS and bool(LOGIN_HINT.search(orig.header("location"))))
 
 
+def login_page_now(orig: active.Resp, stored: Optional[active.Resp]) -> bool:
+    """The re-sent original got a 2xx page with a password field where History recorded a clearly different 2xx page
+    without one: the application answers an expired session with its login page at the requested URL."""
+    return (stored is not None and not stored.error and stored.status is not None and 200 <= stored.status < 300
+            and orig.status is not None and 200 <= orig.status < 300 and bool(_PASSWORD_FIELD.search(orig.text))
+            and not _PASSWORD_FIELD.search(stored.text) and not active.similar(stored, orig))
+
+
 def unconditional(base: active.Base) -> active.Base:
     """``base`` without If-None-Match / If-Modified-Since / If-Match / If-Unmodified-Since / If-Range."""
     hs = [(k, v) for k, v in base.headers if k.lower() not in CONDITIONAL_HEADERS]
@@ -708,7 +869,7 @@ def carries_no_data(text: str) -> bool:
     ``{"data": {"files": {}, "template": null}}``. Replaying it as another user shows no access."""
     try:
         data = json.loads((text or "").strip())
-    except ValueError:
+    except _BAD_JSON:
         return False
 
     def empty(x) -> bool:
@@ -717,7 +878,10 @@ def carries_no_data(text: str) -> bool:
         if isinstance(x, list):
             return all(empty(v) for v in x)
         return x is None or x == ""
-    return isinstance(data, (dict, list)) and empty(data)
+    try:
+        return isinstance(data, (dict, list)) and empty(data)
+    except RecursionError:
+        return False
 
 
 SMALL_DIFF_WHY = "2xx, nearly the same page, but a stable part changed with the ids"
@@ -738,9 +902,62 @@ def stable_difference(orig_text: str, orig2_text: str, rep_text: str, payloads=(
     return None
 
 
+_SESSION_VALUE = re.compile(r"(?i)csrf|xsrf|token|nonce|session")
+
+
+_FRAME_TAG = re.compile(r"(?i)<(/?)(script|nav)\b")
+
+
+def _page_data(text: str) -> str:
+    """``text`` without its scripts and navigation: where a page puts the viewer's own id or customer number."""
+    out, pos, inside = [], 0, None
+    for m in _FRAME_TAG.finditer(text):
+        tag = m.group(2).lower()
+        if inside is None and not m.group(1):
+            out.append(text[pos:m.start()])
+            inside = tag
+        elif inside == tag and m.group(1):
+            pos, inside = m.start(), None
+    return "".join(out) + (text[pos:] if inside is None else "")
+
+
+def other_values(orig_text: str, orig2_text: str, rep_text: str) -> Optional[tuple[str, bool]]:
+    """(item, is it the viewer's id only): the first text run / JSON item of the original with a number (3+ digits: an
+    account number, a balance) that a second copy of the original repeats, while the replay has the same item with
+    another number: the caller got their own record. A counter or a timestamp differs between the two originals; tags
+    (a link with the user's id, a hidden CSRF field) and items that name a token are not looked at, nor are small
+    numbers (a badge). The flag is True when only scripts and navigation differ, or few items next to many equal ones
+    with a number or an e-mail: the page shows both users the same data, and who is looking at it."""
+    def value(m) -> str:
+        return "\x00" if sum(c.isdigit() for c in m.group()) >= 3 else m.group()
+
+    def shape(t: str) -> str:
+        return re.sub(r"[A-Za-z0-9]+", value, t)
+
+    def compare(a: str, b: str, c: str) -> tuple[list[str], int]:
+        second, theirs = set(active.chunks(b)), set(active.chunks(c))
+        shapes = {shape(t) for t in theirs}
+        differ, same = [], 0
+        for t in dict.fromkeys(active.chunks(a)):
+            if t not in second or t.startswith("<") or _SESSION_VALUE.search(t):
+                continue
+            if t in theirs:
+                same += shape(t) != t or bool(EMAIL_RX.search(t))
+            elif (s := shape(t)) != t and s in shapes:
+                differ.append(t)
+        return differ, same
+    texts = orig_text, orig2_text, rep_text
+    differ, same = compare(*texts)
+    if not differ:
+        return None
+    main = compare(*map(_page_data, texts))[0]
+    return (main or differ)[0], not main or same >= 5 * len(differ)
+
+
 def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], swapped: bool = False,
           payloads=(), baseline: Optional[active.Resp] = None, own: Optional[active.Resp] = None,
-          url: str = "", orig2: Optional[active.Resp] = None, self_scope: bool = False) -> tuple[str, str]:
+          url: str = "", orig2: Optional[active.Resp] = None, self_scope: bool = False,
+          read: bool = False) -> tuple[str, str]:
     """(verdict, reason). ``swapped``: the request carried substituted ids, so a differing 2xx
     body is the sign of access to another object (bypassed), and an identical one only means
     the ids may be ignored (unknown). ``payloads`` (the replaced values) are removed from the
@@ -753,12 +970,13 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     still counts as different when it lacks a piece of the page that both copies of the original share
     (``stable_difference``); such a bypass carries ``SMALL_DIFF_WHY``. ``self_scope``: the request names no object
     and its path is about the caller (``self_scoped``): the same content is "unknown" (``SELF_SCOPED_WHY``) even
-    when the low user never called it before (no ``own`` record to compare with)."""
+    when the low user never called it before (no ``own`` record to compare with). ``read``: the request changes no
+    state, so an empty 2xx body carries no data either (for a write an identical 204 can be the proof)."""
     if rep.error or rep.status is None:
         return "error", rep.error or "no response"
     if not swapped:
         v = verdict(orig, rep, enforce_rx, url)
-        if v == "bypassed" and carries_no_data(orig.text):
+        if v == "bypassed" and (carries_no_data(orig.text) or read and 200 <= rep.status < 300 and not orig.text.strip()):
             return "unknown", EMPTY_WHY
         if v == "bypassed" and own is not None and not own.error and own.status is not None \
                 and active.similar(own, rep):
@@ -782,6 +1000,9 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
             return v, f"status {orig.status} -> {rep.status}: {unclear_status(rep.status)}, check manually"
         if v == "unknown" and rep.status != orig.status:
             return v, f"status {orig.status} -> {rep.status}, check manually"
+        if v == "unknown" and _other_location(orig, rep, url):
+            return v, (f"both redirect ({rep.status}), but to different places: {snippet(orig.header('location'), 80) or '-'} "
+                       f"/ {snippet(rep.header('location'), 80) or '-'}, check manually")
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -790,6 +1011,9 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
     if rep.status >= 400:
         return "unknown", f"status {rep.status}: {unclear_status(rep.status)}, check manually"
     if 200 <= rep.status < 300:
+        no = negative_body(rep.text)
+        if no and not negative_body(orig.text) and not error_shaped(rep.text):      # error-shaped: "unknown", below
+            return "enforced", f"2xx, but the body refuses: {no}"
         diff = None
         if orig2 is not None and not orig2.error and orig2.status == orig.status:
             diff = stable_difference(orig.text, orig2.text, rep.text, payloads)
@@ -820,13 +1044,16 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
 async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitable[active.Resp]],
                        report: Callable[..., None], stored: Optional[active.Resp] = None,
                        own: Optional[active.Resp] = None,
-                       priv_headers: Optional[list[tuple[str, str]]] = None) -> dict:
+                       priv_headers: Optional[list[tuple[str, str]]] = None, priv_csrf=()) -> dict:
     """``stored``: the original response as History recorded it (used instead of re-sending a
     state-changing original). ``own``: the low session's own response to this very request; used only when the request
     names no object (``names_object``): on ``/users/4711`` it is an earlier bypass, not the low user's own record.
-    ``priv_headers``: a fresh privileged session (``priv_from_flow_id``): when the original is re-sent, it
-    and the privileged swapped-id replay carry these instead of the flow's own session headers. Kept out of
-    ``job`` on purpose: the job is served as JSON and must never carry their values.
+    ``priv_headers``: a fresh privileged session (``priv_from_flow_id``): the original, when it is re-sent, and the
+    privileged swapped-id replay (always) carry these instead of the flow's own session headers; ``priv_csrf``: that
+    session's body CSRF fields, for the same two. Kept out of ``job`` on purpose: the job is served as JSON and must
+    never carry their values.
+    A request made with the low session itself (``own_request``) gets no low replay with its own ids; one that probably was
+    (``probably_own_request``) gets it, but the same answer is ``unknown``.
     An original that got no page (``failed_original``: a stale session, any other 4xx / 5xx, 304) makes every replay
     of the row ``unknown``; nothing else is sent for it and nothing is reported."""
     base = unconditional(base)
@@ -841,29 +1068,74 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     strip_rx = TimedRegex(job["low_strip_rx"], ignorecase=True, on_timeout=True) if job.get("low_strip_rx") \
         else csrf_regex()
 
-    def cleaned(headers):
-        return [(k, v) for k, v in headers if k.lower() not in strip and not strip_rx.search(k)]
+    def cleaned(headers, keep=()):
+        return [(k, v) for k, v in headers if k in keep
+                or not (k.lower() in strip or credential_header(k) or strip_rx.search(k))]
 
     row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None,
            "low": None, "unauth": None, "swap": None}
     # a session is Cookie/Authorization or a configured session header (low_header_names, e.g. X-Api-Key)
     session_names = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()),
                      *(n.lower() for n in job.get("priv_strip") or ())}
-    if not any(k.lower() in session_names for k, _ in base.headers):
-        row["skipped"] = "original request carries no session header (Cookie/Authorization/low_header_names)"
+    if not any(k.lower() in session_names or credential_header(k) for k, _ in base.headers):
+        row.update(skipped="original request carries no session header (Cookie/Authorization/low_header_names)",
+                   skip_code="no_session")
         return row
+    named = {n.lower() for n in job.get("session_names") or ()}
+    low_now = {k.lower(): v for k, v in low_headers}
+    # made with the low session itself, or probably so (its token was refreshed, a consent cookie changed)
+    mine = bool(low_headers) and own_request(low_headers, base.headers, named)
+    maybe_mine = bool(low_headers) and not mine and probably_own_request(low_headers, base.headers, named)
+    # an API key that the other user sends with the same value is nobody's credential: it stays in the unauth replay
+    client_keys = [] if mine or maybe_mine else [
+        k for k, v in base.headers if credential_header(k) and _CLIENT_KEY.search(k) and k.lower() not in named
+        and low_now.get(k.lower()) == v]
+    removed = sorted({k for k, _ in base.headers if credential_header(k)} - set(client_keys), key=str.lower)
+    if removed:
+        row["removed_credentials"] = removed        # names only
+    # ... of which the low session has none and nobody named them: a denial may only mean that the header is missing (an
+    # API key every client sends), not that the low user is refused
+    missing = [k for k in removed if k.lower() not in {*low_now, *named}]
+    creds = other_credentials(base)
+
+    def carried(sent: active.Base) -> list[str]:
+        """Credentials in the URL or body that a replay still sends with the original's value."""
+        now = other_credentials(sent) if creds else {}
+        return [n for n, v in creds.items() if now.get(n) == v]
+
     write = is_write(base.method, base.headers)
-    if own is not None and names_object(base, strip_rx):
+    no_object = not names_object(base, strip_rx)
+    # with a fresh privileged session on the original the low replay is compared with that user's answer, not with itself
+    if (mine or maybe_mine) and priv_headers and (not write or job.get("resend_original")):
+        mine, maybe_mine, own = False, False, own or stored
+    if not no_object:
         own = None
-    pbase = base        # the privileged request as re-sent: the flow's session or the fresh one
+    if mine and not job["unauth"] and not apply_replacements(base, repl)[1]:
+        row.update(skipped=OWN_REQUEST_WHY, skip_code="own_request")
+        return row
+    not_fresh: list[str] = []
+    pbase = base        # the request as the privileged user sends it: the flow's session or the fresh one
+    if priv_headers:
+        # same rule as the low session: the flow's session headers out, the fresh flow's in
+        # (the configured session names and CSRF patterns; not the names only the low session sets)
+        pstrip = {*AUTH_HEADERS, *(n.lower() for n in job.get("priv_strip") or ()), *(k.lower() for k, _ in priv_headers)}
+        # a fresh page view has no CSRF header: the recorded one stays then, for a target that only wants to see one
+        new_csrf = any(strip_rx.search(k) for k, _ in priv_headers)
+        kept = [(k, v) for k, v in base.headers if k.lower() not in pstrip and not (new_csrf and strip_rx.search(k))]
+        pbase = active.Base(base.method, base.url, kept + list(priv_headers), base.body)
+        # what the fresh session has no value for: a denial may only mean that
+        fresh, fields = {k.lower() for k, _ in priv_headers}, {n for n, _ in priv_csrf}
+        not_fresh = [k for k, _ in base.headers if k.lower() not in fresh and (
+            bool(_own_cookies(base.headers)) if k.lower() == "cookie" else k.lower() in pstrip
+            or credential_header(k) and not _CLIENT_KEY.search(k))]
+        if write:
+            not_fresh += [k for k, _ in base.headers if strip_rx.search(k) and not new_csrf and k not in not_fresh]
+            not_fresh += [f"body {n}" for n, _ in body_csrf_fields(base.body, base.headers, strip_rx) if n not in fields]
+    fresh_names = sorted({k for k, _ in priv_headers or ()}, key=str.lower)      # names only
     if not write or job.get("resend_original"):
         if priv_headers:
-            # same rule as the low session: the flow's session headers out, the fresh flow's in
-            # (the configured session names and CSRF patterns; not the names only the low session sets)
-            pstrip = {*AUTH_HEADERS, *(n.lower() for n in job.get("priv_strip") or ()), *(k.lower() for k, _ in priv_headers)}
-            kept = [(k, v) for k, v in base.headers if k.lower() not in pstrip and not strip_rx.search(k)]
-            pbase = active.Base(base.method, base.url, kept + list(priv_headers), base.body)
-            row["priv_session"] = sorted({k for k, _ in priv_headers}, key=str.lower)    # names only
+            row["priv_session"] = fresh_names
+        pbase = swap_body_csrf(pbase, priv_csrf)[0]
         orig, row["orig_source"] = await send(pbase.url, pbase.headers, pbase.body), "resent"
     elif stored is not None and not stored.error and stored.status is not None:
         # re-sending a POST/PUT/DELETE as the privileged user would change the target's state (a second
@@ -872,16 +1144,18 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     else:
         row["skipped"] = (f"{base.method} may change state and History has no response for it: the original was not "
                           "re-sent (resend_original=true to allow it)")
+        row["skip_code"] = "no_response"
         return row
     row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, 120))
     if orig.error:
         row["error"] = orig.error
         return row
-    why = failed_original(orig)
+    login_page = row["orig_source"] == "resent" and login_page_now(orig, stored)
+    why = LOGIN_PAGE_WHY if login_page else failed_original(orig)
     if why:
         # a replay compared with it proves nothing either way (the same rate-limit or error page for everyone is no
         # bypass), so none is sent and every one the job asked for is "unknown"
-        if session_stale(orig):
+        if login_page or session_stale(orig):
             row["stale_original"] = True
         modes = (["low"] if low_headers else []) + (["unauth"] if job["unauth"] else [])
         if job.get("swap"):
@@ -896,7 +1170,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     def judged(*args, **kw):
         # the pattern that says "denied" gave up: a "bypassed" verdict would rest on a check that never ran
-        v, why = judge(*args, **kw)
+        v, why = judge(*args, read=not write, **kw)
         if v == "bypassed" and isinstance(enforce_rx, TimedRegex) and enforce_rx.timeouts:
             return "unknown", "enforce_regex timed out: check manually"
         return v, why
@@ -915,12 +1189,50 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             row["orig_resent_twice"] = True
         return orig2
 
+    async def with_own_values(r, v, why):
+        # nearly the same page, but with the low user's own numbers? Only for a read that names no object; the second
+        # copy of the original tells a stable value from a counter
+        nonlocal orig2
+        if v != "bypassed" or write or not no_object or r.text == orig.text:
+            return v, why
+        if orig2 is None:
+            orig2 = await send(pbase.url, pbase.headers, pbase.body)
+            row["orig_resent_twice"] = True
+        if orig2.error or orig2.status != orig.status or not (other := other_values(orig.text, orig2.text, r.text)):
+            return v, why
+        item, viewer = snippet(other[0], 80), other[1]
+        if viewer:
+            return v, f"{OTHER_VALUES_WHY}: {item}"
+        return "unknown", f"same page, but the low user got other values (probably their own record): {item}"
+
+    def as_sent(v, why, sent, low):
+        # what the low / unauthenticated replay really carried decides what its answer can show
+        if v == "bypassed" and (left := carried(sent)):
+            return "unknown", f"the replay still carried a credential of the original ({', '.join(left)}): proves nothing"
+        if v == "enforced" and low and missing:
+            return "unknown", (f"{why}; but {', '.join(missing)} was removed and the low-privileged session has none: the "
+                               "denial may only mean that this header is missing (add the low user's value)")
+        if v == "enforced" and not low and (keys := [k for k in missing if _CLIENT_KEY.search(k)]):
+            return "unknown", (f"{why}; but {', '.join(keys)} was removed too: if every client sends this key, the denial says "
+                               "nothing about the login (name the header in low_header_names if it is a personal credential)")
+        return v, why
+
+    def not_mine(v, why):
+        return ("unknown", PROBABLY_OWN_WHY) if v == "bypassed" and maybe_mine else (v, why)
+
     # about the caller, naming no object: the low replay's equal answer is the low user's own record
     mine_only = not changed and self_scoped(base)
 
-    def cell(r, swapped, baseline=None, own=None, second=None, self_scope=False):
+    async def cell(r, swapped, baseline=None, own=None, second=None, self_scope=False, sent=None, low=False):
         v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second,
                         self_scope=self_scope)
+        if sent is not None:        # None: the privileged session's own replay
+            v, why = as_sent(v, why, sent, low)
+        if low and not swapped:
+            v, why = await with_own_values(r, *not_mine(v, why))
+        if swapped and not low and v == "enforced" and not_fresh:
+            v, why = "unknown", (f"{why}; but the fresh privileged session has no value for {', '.join(not_fresh)}: the denial "
+                                 "may only mean that (take priv_from_flow_id from a request that carries it)")
         return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
                    **({"replaced": changed} if swapped else {}), **wrote(r)}
 
@@ -933,54 +1245,67 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         return {}
 
     low_hit = None
-    if low_headers:
+    if low_headers and mine and not changed:
+        row["low"] = {"status": None, "len": None, "verdict": "unknown", "reason": OWN_REQUEST_WHY, "snippet": ""}
+    elif low_headers:
         # the low session's own body CSRF token(s) replace the privileged user's in its replays
         csrf_body = [tuple(x) for x in job.get("low_body_csrf") or []]
         baseline = None
         if changed:         # the low session asking for the original ids: what "ids ignored" looks like
-            if (base.method.upper() in SAFE_METHODS and not write) or job.get("baseline_unsafe"):
+            if mine:        # the original is that request
+                row["low_baseline_skipped"] = OWN_REQUEST_WHY
+            elif (base.method.upper() in SAFE_METHODS and not write) or job.get("baseline_unsafe"):
                 lbase, swapped_csrf = swap_body_csrf(base, csrf_body)
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-                bv, bwhy = judged(orig, baseline, enforce_rx, url=base.url)
+                bv, bwhy = as_sent(*judged(orig, baseline, enforce_rx, url=base.url), lbase, True)
+                bv, bwhy = await with_own_values(baseline, *not_mine(bv, bwhy))
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
                                        **({"csrf_body": swapped_csrf} if swapped_csrf else {}), **wrote(baseline)}
                 if bv == "bypassed":
                     report("authz-bypass", base,
-                           f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B", baseline)
+                           f"low-privileged session, original ids: {baseline.status}, {len(baseline.text)} B"
+                           + (f"; {bwhy}" if bwhy.startswith(OTHER_VALUES_WHY) else ""), baseline,
+                           "tentative" if bwhy.startswith(OTHER_VALUES_WHY) else "firm")
             else:           # a state-changing request must not be sent unannounced with the original ids
                 row["low_baseline_skipped"] = (f"{base.method} may change the privileged user's object: "
                                                "no baseline sent (baseline_unsafe_methods=true to allow it)")
         lbase, swapped_csrf = swap_body_csrf(rbase, csrf_body)
         r = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-        v, row["low"] = cell(r, bool(changed), baseline, own, await second_original(r), self_scope=mine_only)
+        v, row["low"] = await cell(r, bool(changed), baseline, own, await second_original(r), self_scope=mine_only,
+                                   sent=lbase, low=True)
         if swapped_csrf:
             row["low"]["csrf_body"] = swapped_csrf
         if v == "bypassed":
             low_hit = r     # reported below, once the reply without credentials is known
     public = False
     if job["unauth"]:
-        r = await send(base.url, cleaned(base.headers), base.body)
-        v, row["unauth"] = cell(r, False)
+        r = await send(base.url, cleaned(base.headers, client_keys), base.body)
+        v, row["unauth"] = await cell(r, False, sent=base)
+        with_key = f"; sent with {', '.join(client_keys)}, which both users send with the same value" if client_keys else ""
         if v == "bypassed":
             # same reply with no credentials at all: if it names no requested id and no user, it may be public
             public = not names_object_or_user(base.url, r.text)
             if public:
                 row["unauth"]["reason"] = PUBLIC_WHY
-            report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials"
-                   + (f"; {PUBLIC_WHY}" if public else ""), r, "tentative" if public else "firm")
+            report("authz-unauth", base, f"same {r.status} response ({len(r.text)} B) without credentials" + with_key
+                   + (f"; {PUBLIC_WHY}" if public else ""), r, "tentative" if public or client_keys else "firm")
+        row["unauth"]["reason"] += with_key
     if low_hit is not None:
         if public and not changed:
             row["low"]["reason"] = PUBLIC_WHY
         why = PUBLIC_WHY if public and not changed else row["low"]["reason"]
         report("authz-bypass", base, f"{why}: {low_hit.status}, {len(low_hit.text)} B", low_hit,
-               "tentative" if (public and not changed) or why.startswith(SMALL_DIFF_WHY) else "firm")
+               "tentative" if (public and not changed) or why.startswith((SMALL_DIFF_WHY, OTHER_VALUES_WHY)) else "firm")
     if job.get("swap"):
         if not changed:
             row["swap_skipped"] = "no replacement matched this request"
         else:
-            sbase = apply_replacements(pbase, repl)[0] if pbase is not base else rbase   # the original's session
+            # the original's session, or the fresh one: also when the original itself was judged from History
+            sbase = swap_body_csrf(apply_replacements(pbase, repl)[0], priv_csrf)[0]
+            if priv_headers:
+                row["priv_session"] = fresh_names
             r = await send(sbase.url, sbase.headers, sbase.body)
-            v, row["swap"] = cell(r, True, second=await second_original(r))
+            v, row["swap"] = await cell(r, True, second=await second_original(r))
             if v == "bypassed":
                 report("authz-idor", sbase, f"privileged session, swapped ids: {r.status}, {len(r.text)} B", r,
                        "tentative" if row["swap"]["reason"].startswith(SMALL_DIFF_WHY) else "firm")

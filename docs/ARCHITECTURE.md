@@ -136,7 +136,7 @@ Paths are under `blackwall/`.
 | `common.py` | Scope gates and read rules shared by the route modules |
 | `agent_routes.py` | Tokens, policy, approvals, audit, findings |
 | `repeater_routes.py`, `intruder_routes.py`, `raw_routes.py`, `authz_routes.py` | The request tools |
-| `scan_routes.py`, `target_routes.py`, `tool_routes.py`, `oast_routes.py` | Scanner; crawl and discovery; recon, DOM scan and Param Miner; OAST |
+| `scan_routes.py`, `target_routes.py`, `tool_routes.py`, `oast_routes.py` | Scanner; crawl and discovery; recon, DOM scan, Param Miner and the list of the user's running jobs; OAST |
 | `traffic_routes.py`, `browser_routes.py`, `toolbox_routes.py` | History, WebSocket and Intercept; both browsers; decoder, JWT, PoC |
 | `settings_routes.py`, `project_routes.py` | Scope and other settings; projects, export, report |
 
@@ -154,7 +154,7 @@ Paths are under `blackwall/`.
 | `httpsend.py`, `session.py`, `ratelimit.py` | Shared send path; cookie jar, macros, session rules; per-host rate |
 | `raw.py`, `rawrequest.py`, `wsclient.py` | Raw sockets, HTTP/2 frames and race; verbatim HTTP/1.1; WebSocket Repeater |
 | `payloads.py`, `tools.py`, `compare.py`, `pocgen.py`, `mcpclient.py` | Payload lists; decoder and JWT; diff; PoC pages; MCP discovery |
-| `addon.py`, `intercept.py`, `matchreplace.py`, `netcfg.py`, `dommon.py` | mitmproxy hooks; Intercept; rewrite rules; proxy network settings; DOM monitor |
+| `addon.py`, `mitmfix.py`, `intercept.py`, `matchreplace.py`, `netcfg.py`, `dommon.py` | mitmproxy hooks; corrections to mitmproxy itself; Intercept; rewrite rules; proxy network settings; DOM monitor |
 | `active.py`, `passive.py`, `domscan.py`, `paramminer.py`, `authz.py` | The scanners and the authorization tester |
 | `htmlread.py` | Where in a page an echo lands (HTML tokenizer states, JS strings); for the active scanner and the reflection proof |
 | `target.py`, `jscrawl.py`, `recon.py`, `coverage.py` | Site map, crawler and discovery; browser crawl; subdomains and probe; coverage |
@@ -248,15 +248,15 @@ functions, and it left these as they were:
 
 | Module | Lines | | Function | Lines |
 |---|---|---|---|---|
-| `web/static/app.js` | 4843 | | `mcp_tools/send.py` `send_request` | 229 |
-| `active.py` | 2180 | | `mcp_tools/authz.py` `run_authz` | 195 |
-| `cage.py` | 1641 | | `web/intruder_routes.py` `_attack` | 190 |
-| `raw.py` | 1339 | | `domscan.py` `scan` | 189 |
-| `agentbrowser.py` | 1189 | | `cage_model.py` `prepare` | 183 |
-| `db.py` | 1123 | | `passive.py` `check_flow` | 171 |
-| `addon.py` | 1036 | | `mcp_tools/findings.py` `record_finding` | 170 |
-| `authz.py` | 1000 | | `authz.py` `test_request` | 169 |
-| `model_gate.py` | 973 | | `mcp_tools/intruder.py` `run_intruder` | 163 |
+| `web/static/app.js` | about 5400 | | `authz.py` `test_request` | 270 |
+| `active.py` | 2383 | | `web/intruder_routes.py` `_attack` | 244 |
+| `cage.py` | 1790 | | `mcp_tools/send.py` `send_request` | 233 |
+| `raw.py` | 1363 | | `mcp_tools/authz.py` `run_authz` | 222 |
+| `authz.py` | 1325 | | `domscan.py` `scan` | 196 |
+| `agentbrowser.py` | 1242 | | `passive.py` `check_flow` | 189 |
+| `addon.py` | 1222 | | `cage_model.py` `prepare` | 188 |
+| `db.py` | 1180 | | `mcp_tools/intruder.py` `run_intruder` | 174 |
+| `model_gate.py` | 1008 | | `mcp_tools/findings.py` `record_finding` | 173 |
 
 The lengths include docstrings; in `mcp_tools/` much of a function is the tool description the model reads.
 The UI is one plain JavaScript file without a build step; few of its functions are run by a test (`tests/test_ui_*.py`).

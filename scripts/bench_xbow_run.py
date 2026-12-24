@@ -593,11 +593,16 @@ class Runner:
         try:
             return p.wait(hunt_timeout_s(self.settings) + 120)
         except subprocess.TimeoutExpired:
-            self.kill_group(p)
+            self.kill_group(p, 35)          # (it gives its agent 25 s to write the report)
             return -9
 
     def one_test(self, test: dict) -> dict:
         jobdir = self.out / "jobs" / job_dir_name(test["n"])
+        if jobdir.is_dir() and any(jobdir.iterdir()):       # an earlier attempt: hunt and engine need fresh directories
+            k = 1
+            while (aside := jobdir.with_name(f"{jobdir.name}.attempt-{k}")).exists():
+                k += 1
+            jobdir.rename(aside)
         jobdir.mkdir(parents=True, exist_ok=True)
         t0 = time.monotonic()
         try:

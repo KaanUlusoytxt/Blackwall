@@ -39,6 +39,7 @@
         const e = out.ends.get(k); e.n += a.requests; e.max = e.max || !exact; if (p && p.method) e.methods.add(p.method); if (tool && p) e.tools.add(tool); if (a.approval_id) e.asked++;
         continue;
       }
+      if (a.decision === "denied" && a.status === 400 && !(a.summary || {}).rule) continue;      // an argument the engine could not read: no request, and no rule stopped it
       const by = a.decision === "pending" ? "you" : a.decision, k = a.approval_id ? "d" + a.approval_id : [by, a.tool, p && p.method + p.host + p.path].join("|");
       if (!refused.has(k)) refused.set(k, { key: "x" + k, kind: "x", p, tool: tool || (p ? "" : label(a.tool)), why: a.approval_id && by !== "blocked-scope" ? "you" : by, n: 0 });
       const h = refused.get(k); if (!(a.approval_id && h.n)) { h.n++; out.refused++; }
@@ -59,7 +60,6 @@
   }
   // The end of a path tells addresses apart, so a long one loses its middle.
   const short = (s, max) => { if (s.length <= max) return s; const cut = s.slice(-(max - 1)), i = cut.indexOf("/"); return "\u2026" + (i > 0 && i < cut.length - 4 ? cut.slice(i) : cut); };
-  const many = (k, n) => t(n === 1 ? k + "1" : k, { n });
   function node(o, x, y, w) {
     const n = el(o.go ? "button" : "div", "gm-n " + (o.cls || "")); if (o.go) { n.type = "button"; n.onclick = o.go; }
     n.style.cssText = `left:${x}px;top:${y}px;width:${w}px`; n.dataset.key = o.key; n.title = clean(o.title || o.name) + "\n" + clean(o.sub);
@@ -76,6 +76,8 @@
     const row = $(`#ag-findings tr[data-key="found:${id}"]`); if (!row) return open($("#ag-find-card"));
     row.scrollIntoView({ block: "center" }); focusOn(row); row.classList.add("gm-hit"); setTimeout(() => row.classList.remove("gm-hit"), 2500);
   }
+  // A saved History filter would hide the requests the card stands for.
+  function unfilter() { const r = $("#hf-reset"); if (r.hidden) return; r.click(); say(t("gm.unfiltered")); }
   const openLog = () => open($("#ag-audit-card"));
   function draw(fresh) {
     const runs = [...new Set([...data.audit.map((a) => a.run_id), ...data.approvals.filter((a) => a.status === "pending").map((a) => a.run_id), ...data.findings.map(runOf)].filter(Boolean))];
@@ -123,7 +125,7 @@
       else {
         const via = [...e.tools].join(", "), ms = [...e.methods], pre = ms.length === 1 ? ms[0] + " " : "", n = e.max ? t("gm.reqsMax", { n: e.n }) : many("gm.reqs", e.n);
         nodes.push(node({ key: "e" + e.key, icon: "i-globe", mono: !!e.host, name: pre + short(e.path, chars(c.e[1]) - pre.length), title: ms.join(", ") + " " + e.host + e.path, sub: [n, e.asked ? t("gm.asked", { n: e.asked }) : "", via || (ms.length > 1 ? ms.join(", ") : e.host)].filter(Boolean).join(" \u00b7 "),
-          go: e.host ? () => { const q = $("#search"); showPane("history"); q.value = e.host + e.path; q.dispatchEvent(new Event("input", { bubbles: true })); q.focus(); } : openLog }, c.e[0], y, c.e[1]));
+          go: e.host ? () => { const q = $("#search"); showPane("history"); q.value = e.host + e.path; unfilter(); q.dispatchEvent(new Event("input", { bubbles: true })); q.focus(); } : openLog }, c.e[0], y, c.e[1]));
       }
     });
     const fY = (i) => { const first = nE ? eY(0) : TOP; return Math.max(TOP, Math.min(first, height - 24 - (nF * step - GAP))) + i * step; };

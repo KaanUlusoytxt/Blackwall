@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import compare, config, db, mcpclient, payloads, pocgen, tools
-from blackwall.web.common import _require_scope
+from blackwall.web.common import TwoLanguageError, _require_scope
 
 router = APIRouter()
 
@@ -150,6 +150,8 @@ class CompareIn(BaseModel):
 async def api_compare(body: CompareIn):
     try:
         return await asyncio.to_thread(compare.diff, body.a, body.b, body.mode)
+    except compare.TooDifferent as exc:
+        raise TwoLanguageError(400, "metinler karşılaştırılamayacak kadar büyük ve farklı", str(exc))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
@@ -178,6 +180,7 @@ class JwtDecodeRequest(BaseModel):
 
 class JwtSignRequest(BaseModel):
     payload: object
+    payload_text: Optional[str] = None   # the payload as JSON text: signed exactly as given, instead of payload
     alg: str = "HS256"           # "none" | "HS256" | "RS256"
     secret: str = ""
     header: Optional[dict] = None   # optional extra header fields
@@ -210,6 +213,7 @@ class ModulusRecoverRequest(BaseModel):
     token1: str
     token2: str
     payload: object = None          # payload for the demo HS256 test tokens
+    payload_text: Optional[str] = None   # the same as JSON text, signed exactly as given
     header: Optional[dict] = None   # header for the demo HS256 test tokens
 
 
@@ -231,6 +235,7 @@ def api_jwt_sign(reqdata: JwtSignRequest):
             extra_header=reqdata.header,
             private_key_pem=reqdata.private_key_pem,
             jku=reqdata.jku,
+            payload_text=reqdata.payload_text,
         )
     except Exception as exc:
         raise HTTPException(400, f"İmzalama başarısız: {exc}")
@@ -247,11 +252,12 @@ def api_jwt_jwk2pem(reqdata: Jwk2PemRequest):
 @router.post("/api/jwt/recover-modulus")
 def api_jwt_recover_modulus(reqdata: ModulusRecoverRequest):
     try:
-        return tools.recover_rsa_modulus(
+        return tools.recover_rsa_modulus_apart(
             reqdata.token1,
             reqdata.token2,
             payload=reqdata.payload,
             extra_header=reqdata.header,
+            payload_text=reqdata.payload_text,
         )
     except Exception as exc:
         raise HTTPException(400, f"Modülüs türetme başarısız: {exc}")

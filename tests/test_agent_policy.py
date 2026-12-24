@@ -214,7 +214,8 @@ def test_exploit_server_write_modes(agent_api, scope):
 
 
 def test_policy_roundtrip_and_validation(agent_api):
-    p = _set_policy(agent_api, approval={"race": "bogus", "large_job": "deny"}, budget={"max_requests": "12"})
+    assert agent_api.human.post("/api/agent/policy", json={"approval": {"race": "bogus"}}).status_code == 400
+    p = _set_policy(agent_api, approval={"large_job": "deny"}, budget={"max_requests": "12"})
     assert p["approval"]["race"] == "ask" and p["approval"]["large_job"] == "deny"
     assert p["budget"]["max_requests"] == 12
     assert config.load()["agent_policy"] == p

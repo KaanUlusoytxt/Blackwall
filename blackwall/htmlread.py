@@ -252,6 +252,14 @@ def _is_js(attrs: dict[str, str], svg: bool) -> bool:
     return not kind or ascii_lower(kind.strip(_WS)) in _JS_TYPES
 
 
+def loads_script(text: str, i: int) -> bool:
+    """Whether the <script> tag whose name starts at ``i`` loads and runs an external script (a ``src``, no data block,
+    and an end tag behind it: a <script> that is never closed is not run)."""
+    end, _name, _closed, attrs = _Reader(text, []).tag(i, False)
+    src = attrs.pop("src", "").strip(_WS)
+    return bool(src) and _is_js(attrs, False) and bool(re.search("</script", text[end:], re.I))
+
+
 @dataclass
 class _SvgScript:
     """The text of an open <svg><script>: it goes on behind comments, CDATA sections and child elements."""

@@ -17,7 +17,7 @@ and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.m
     result.json = {"stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
                    "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int (proven + candidates),
                    "findings_proven": int, "findings_candidate": int, "error": str|None}
-    exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM), 1 error
+    exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM/SIGHUP), 1 error
 """
 from __future__ import annotations
 
@@ -122,7 +122,8 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   whole word): pick data the server made (a key, a token, a stored address). Access WITHOUT a session
   is replayed but stays a candidate (the engine cannot tell private data from a public page): a human
   confirms it. XSS: add "reflection": true, the marker is the payload in the request, the control is the
-  same request with that one parameter value changed. The marker must leave the place it lands in.
+  same request with that one parameter value changed. The marker must leave the place it lands in; in page text it needs an
+  event handler or a script (<img src=x onerror=alert(1)>; a plain <b> proves nothing).
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
 - timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
   parameter value changed: delay d (1-8 s), twice d, none. The double must be slower than the single by
@@ -402,6 +403,9 @@ class Findings:
         return sum(1 for f in self.items if f["status"] == status)
 
 
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)      # (HUP: the user closed the terminal)
+
+
 class RunState:
     def __init__(self) -> None:
         self.finished = False
@@ -438,6 +442,10 @@ def build_hunt_tools(findings: Findings, state: RunState):
 
 
 # -- tool allow-list ------------------------------------------------------------------------
+# After ``finish`` nothing more is sent to the target. A finding recorded in the same message as it is not lost.
+AFTER_FINISH = ("mcp__blackwall__record_finding", "mcp__hunt__finish")
+
+
 def tool_allowed(name: str) -> bool:
     return isinstance(name, str) and name in ALLOWED_TOOLS
 
@@ -454,9 +462,12 @@ async def _guard(input_data: dict, tool_use_id: Any, context: Any) -> dict:
     name = (input_data or {}).get("tool_name", "")
     if tool_allowed(name):
         return {}
+    return _deny(f"tool {name!r} is not available in a hunt run")
+
+
+def _deny(reason: str) -> dict:
     return {"hookSpecificOutput": {
-        "hookEventName": "PreToolUse", "permissionDecision": "deny",
-        "permissionDecisionReason": f"tool {name!r} is not available in a hunt run"}}
+        "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}
 
 
 def _import_sdk():
@@ -477,8 +488,16 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
                                    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy",
                                    "no_proxy", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE") if env.get(k)}
     # ONE target: the MCP server only talks to this exact host (the engine's scope is enforced on top of it)
-    mcp_env["BLACKWALL_ALLOWED_HOSTS"] = _host(args.target)
+    # (in the form that server compares with: no trailing dot)
+    from blackwall import config
+    mcp_env["BLACKWALL_ALLOWED_HOSTS"] = config.canon_host(_host(args.target)) or _host(args.target)
     mcp_env["BLACKWALL_AGENT_RUN"] = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
+
+    async def guard(input_data: dict, tool_use_id: Any, context: Any) -> dict:
+        name = (input_data or {}).get("tool_name", "")
+        if state.finished and tool_allowed(name) and name not in AFTER_FINISH:
+            return _deny("the run is finished: call no more tools and end your turn")
+        return await _guard(input_data, tool_use_id, context)
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mcp_env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_root, env.get("PYTHONPATH", "")) if p)
     return sdk.ClaudeAgentOptions(
@@ -500,7 +519,7 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         skills=[],
         permission_mode="default",
         can_use_tool=_can_use_tool,
-        hooks={"PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[_guard])]},
+        hooks={"PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[guard])]},
     )
 
 
@@ -536,7 +555,14 @@ def _block_text(block: Any) -> str:
     return ""
 
 
-_BUDGET_TEXT = re.compile(r"agent budget exceeded:\s*max_(?:requests|duration_s)=")
+_BUDGET_TEXT = re.compile(r"agent budget exceeded:\s*max_(?:requests|duration_s)=(?:(\d+) \(used (\d+))?")
+
+
+def _budget_spent(text: str) -> bool:
+    """Is this the engine's refusal because the run's budget is used up? One call that asked for more than is left
+    (a sweep of 200 payloads with 100 to go) is refused in the same words, and the run goes on."""
+    m = _BUDGET_TEXT.search(text.lower())
+    return bool(m) and (m[1] is None or int(m[2]) >= int(m[1]))
 
 
 def _observe(msg: Any, state: RunState, counts: dict) -> None:
@@ -552,7 +578,7 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
             # text a target put into a response.
             tool = state.tool_names.get(str(getattr(b, "tool_use_id", "")), "")
             if (getattr(b, "is_error", False) and tool.startswith("mcp__blackwall__")
-                    and _BUDGET_TEXT.search(_block_text(b).lower())):
+                    and _budget_spent(_block_text(b))):
                 state.budget_hit = True
     if kind == "ResultMessage":
         state.turns = int(getattr(msg, "num_turns", 0) or state.turns)
@@ -578,7 +604,8 @@ def _stop_reason(state: RunState, interrupted: bool) -> str:
     if state.budget_hit or state.timed_out:
         return "budget"
     if state.max_turns_hit:
-        return "max_turns"      # (the SDK raises after this error result: the exception is not the cause)
+        # The CLI needs one more turn after ``finish``: a run that finished on its last turn is done.
+        return "done" if state.finished else "max_turns"      # (the SDK raises after this error result: the exception is not the cause)
     if state.error:
         return "error"
     if state.finished:
@@ -716,7 +743,7 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
     counts = {"assistant": 0}
     interrupted = False
     orig_handlers = {}
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in STOP_SIGNALS:
         with contextlib.suppress(OSError, ValueError):
             orig_handlers[sig] = signal.getsignal(sig)
 
@@ -730,7 +757,7 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
             interrupted = True
             task.cancel()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in STOP_SIGNALS:
             try:
                 loop.add_signal_handler(sig, _stop)
             except (NotImplementedError, RuntimeError, ValueError):
@@ -749,7 +776,7 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
         except asyncio.CancelledError:
             interrupted = True
         finally:
-            for sig in (signal.SIGINT, signal.SIGTERM):
+            for sig in STOP_SIGNALS:
                 try:
                     loop.remove_signal_handler(sig)
                 except (NotImplementedError, RuntimeError, ValueError):
@@ -785,9 +812,9 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
 
 
 def _ignore_interrupts() -> None:
-    """SIGINT/SIGTERM -> ignored (the launcher forwards an interrupt more than once, and the user may press
+    """SIGINT/SIGTERM/SIGHUP -> ignored (the launcher forwards an interrupt more than once, and the user may press
     Ctrl+C twice). A no-op off the main thread."""
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    for sig in STOP_SIGNALS:
         with contextlib.suppress(OSError, ValueError):
             signal.signal(sig, signal.SIG_IGN)
 

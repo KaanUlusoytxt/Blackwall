@@ -36,6 +36,7 @@ def _oast_scan_evidence(rec: dict) -> "tuple[str, str]":
 OAST_STATE: dict[str, Any] = {
     "client": None,
     "task": None,
+    "poll": None,              # the task of the running (or last) poll
     "polling": False,
     "server": None,
     "backend": "interactsh",   # "interactsh" | "collaborator"
@@ -55,6 +56,7 @@ _URLS_LOCK = threading.Lock()  # a payload is added from the event loop and from
 MAX_OAST_INTERACTIONS = 2000
 MAX_OAST_URLS = 200            # payload URLs kept (the last ones, a scan's go first); status shows at most this many
 MAX_OAST_STATUS_INTERACTIONS = 500
+LAST_POLL_WAIT = 5.0           # seconds Stop waits for the last interactions
 
 
 class OastStart(BaseModel):
@@ -112,42 +114,72 @@ def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "t
     return "", "", False
 
 
+async def _oast_poll(client: Any) -> bool:
+    """One poll of the session: its interactions are attributed and listed. False (and ``error``) when it failed."""
+    normalize = OAST_STATE["normalize"] or oast.normalize_interaction
+    try:
+        raws = await asyncio.to_thread(client.poll)
+        if OAST_STATE["client"] is not client:       # answered after its session had ended
+            return False
+        for item in raws:
+            n = normalize(item)
+            n["index"] = OAST_STATE["next_index"]
+            OAST_STATE["next_index"] += 1
+            n["received_at"] = time.time()
+            token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""), n.get("protocol", ""))
+            n["token"] = token
+            n["note"] = note
+            n["matched"] = matched
+            OAST_STATE["interactions"].append(n)
+        if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
+            del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
+        OAST_STATE["error"] = None
+        OAST_STATE["last_ok"] = time.time()          # a retest needs a successful poll after its replay
+        return True
+    except (oast.InteractshError, collaborator.CollaboratorError) as exc:
+        OAST_STATE["error"] = str(exc)
+    except Exception as exc:  # keep the loop alive
+        OAST_STATE["error"] = f"{type(exc).__name__}: {exc}"
+    return False
+
+
 async def _oast_loop() -> None:
     client = OAST_STATE["client"]
-    normalize = OAST_STATE["normalize"] or oast.normalize_interaction
     while OAST_STATE["polling"] and OAST_STATE["client"] is client:      # never past its own session
-        try:
-            raws = await asyncio.to_thread(client.poll)
-            for item in raws:
-                n = normalize(item)
-                n["index"] = OAST_STATE["next_index"]
-                OAST_STATE["next_index"] += 1
-                n["received_at"] = time.time()
-                token, note, matched = _oast_attribute(n["full_id"], n.get("unique_id", ""), n.get("protocol", ""))
-                n["token"] = token
-                n["note"] = note
-                n["matched"] = matched
-                OAST_STATE["interactions"].append(n)
-            if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
-                del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
-            OAST_STATE["error"] = None
-            OAST_STATE["last_ok"] = time.time()          # a retest needs a successful poll after its replay
-        except (oast.InteractshError, collaborator.CollaboratorError) as exc:
-            OAST_STATE["error"] = str(exc)
-        except Exception as exc:  # keep the loop alive
-            OAST_STATE["error"] = f"{type(exc).__name__}: {exc}"
+        # a task of its own: Stop ends this loop, but not a poll whose answer the server gives only once
+        OAST_STATE["poll"] = asyncio.create_task(_oast_poll(client))
+        await asyncio.shield(OAST_STATE["poll"])
         await asyncio.sleep(OAST_STATE["interval"])
 
 
-async def _oast_stop_current() -> None:
+async def _oast_last_poll(client: Any) -> bool:
+    """Fetch what arrived since the last poll, before the session ends. False when that failed or took too long."""
+    deadline = time.monotonic() + LAST_POLL_WAIT
+    poll = OAST_STATE.get("poll")
+    if poll and not poll.done():                     # one at a time: the running one first
+        await asyncio.wait({poll}, timeout=LAST_POLL_WAIT)
+    if not poll or poll.done():
+        poll = OAST_STATE["poll"] = asyncio.create_task(_oast_poll(client))
+        await asyncio.wait({poll}, timeout=max(0.0, deadline - time.monotonic()))
+        if poll.done():
+            return poll.result()
+    poll.cancel()
+    return False
+
+
+async def _oast_stop_current() -> bool:
+    """End the session. False when interactions of its last seconds may be missing."""
     OAST_STATE["polling"] = False
     task = OAST_STATE["task"]
     if task:
         task.cancel()
     client = OAST_STATE["client"]
+    complete = True
     if client:
+        complete = await _oast_last_poll(client)
         await asyncio.to_thread(client.deregister)
     OAST_STATE["task"] = None
+    return complete
 
 
 def _oast_add_url(rec: dict, scan: bool = False) -> None:
@@ -171,6 +203,21 @@ def _oast_is_hidden(hidden: set, *texts: str) -> bool:
     return bool(hidden) and any(h in str(t or "").lower() for h in hidden for t in texts)
 
 
+def forget_project() -> None:
+    """The project was changed: the hits and the notes on the payloads (requests of the old one) go. The session and its
+    payloads stay, as a payload that is out can still call back."""
+    with _URLS_LOCK:
+        OAST_STATE["interactions"] = []
+        for u in [*OAST_STATE["urls"], *(o["rec"] for payloads in list(SCAN_PAYLOADS.values()) for o in payloads)]:
+            u["note"], u["hits"] = "", 0
+
+
+def _oast_note(rec: dict) -> str:
+    """A payload's note as the caller may read it. It names the request a human's or a scan's payload went into: any
+    host, the query as it was sent. An agent gets none."""
+    return "" if netguard.agent_ctx.get() else rec.get("note", "")
+
+
 def _oast_status() -> dict:
     client = OAST_STATE["client"]
     hidden = _oast_hidden_for_caller()
@@ -183,7 +230,7 @@ def _oast_status() -> dict:
             "timestamp": i["timestamp"],
             "full_id": i["full_id"],
             "token": i.get("token", ""),
-            "note": i.get("note", ""),
+            "note": _oast_note(i),
             "matched": i.get("matched", False),
             "received_at": i["received_at"],
         }
@@ -191,7 +238,7 @@ def _oast_status() -> dict:
         if not _oast_is_hidden(hidden, i.get("full_id"), i.get("unique_id"))
     ]
     urls = [
-        {"url": u["url"], "note": u["note"], "hits": u["hits"]}
+        {"url": u["url"], "note": _oast_note(u), "hits": u["hits"]}
         for u in OAST_STATE["urls"]
         if not _oast_is_hidden(hidden, u["label"])
     ]
@@ -210,11 +257,18 @@ def _oast_status() -> dict:
 
 @router.post("/api/oast/start")
 async def api_oast_start(cfg: OastStart):
-    await _oast_stop_current()
+    """Start a session. One that still ran is ended first and returned as ``replaced``: the server gave its last
+    interactions only once, and the new session's list starts empty."""
+    running = OAST_STATE["client"] is not None
+    complete = await _oast_stop_current()
+    replaced = None
+    if running:
+        old = _oast_status()
+        replaced = {k: old[k] for k in ("server", "backend", "urls", "interactions", "count", "error")}
+        replaced["last_poll"] = complete
     backend = cfg.backend if cfg.backend in ("interactsh", "collaborator") else "interactsh"
-    OAST_STATE.update(
-        client=None, interactions=[], urls=[], error=None, next_index=0,
-        server=cfg.server, backend=backend, interval=max(2.0, cfg.interval),
+    OAST_STATE.update(      # the old lists stay until the new session is there: registering it may fail
+        client=None, polling=False, error=None, server=cfg.server, backend=backend, interval=max(2.0, cfg.interval),
     )
     if backend == "collaborator":
         client = collaborator.CollaboratorClient(server=cfg.server, token=cfg.token)
@@ -226,12 +280,12 @@ async def api_oast_start(cfg: OastStart):
         await asyncio.to_thread(client.register)
     except (oast.InteractshError, collaborator.CollaboratorError) as exc:
         raise HTTPException(400, str(exc))
-    OAST_STATE["client"] = client
+    OAST_STATE.update(client=client, interactions=[], urls=[], next_index=0)
     OAST_STATE["started_at"] = time.time()
     _oast_add_url(_oast_url_record(client))
     OAST_STATE["polling"] = True
     OAST_STATE["task"] = asyncio.create_task(_oast_loop())
-    return _oast_status()
+    return _oast_status() | {"replaced": replaced}
 
 
 @router.post("/api/oast/generate")
@@ -267,9 +321,11 @@ async def api_oast_resume():
 
 @router.post("/api/oast/stop")
 async def api_oast_stop():
-    await _oast_stop_current()
-    OAST_STATE.update(client=None, server=None, started_at=None)
-    return {"ok": True}
+    client = OAST_STATE["client"]
+    complete = await _oast_stop_current()
+    if OAST_STATE["client"] is client:      # not when a new session was started meanwhile
+        OAST_STATE.update(client=None, polling=False, server=None, started_at=None)
+    return {"ok": True, "last_poll": complete}
 
 
 @router.get("/api/oast/status")

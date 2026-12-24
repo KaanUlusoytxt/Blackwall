@@ -88,7 +88,9 @@ def override_unsafe(headers) -> Optional[str]:
 def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), raw=None) -> dict:
     """One concrete request as the human will read it. ``unsafe``: a state-changing method, OR something that
     can put more on the wire than its first line says (the verbatim path, Transfer-Encoding). ``raw``: its
-    (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary."""
+    (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary. A planner may set
+    ``adds``: what the engine does beyond these bytes when it sends (``send_plan._Extras``); it does not make a request
+    state-changing."""
     why = list(why)
     framing = []
     for k, v in headers or ():
@@ -101,13 +103,41 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     if ov:
         why.append(f"method override header ({clean_text(ov, 60)})")
     m = (method or "").strip()
-    return {"method": clean_text(m.upper(), 40), "line": clean_text(redact(line, 300)), "connect": connect,
+    return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(line, 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
             "unsafe": method_is_unsafe(m) or bool(why), "raw": raw}
 
 
-def _fact_from_text(text: str, connect: str, why=()) -> dict:
-    """A concrete request text (Intruder / Race): read with the parser the engine sends with."""
+def _as_sent(headers, body, cfg: Optional[dict] = None) -> list:
+    """The header lines ``httpsend.build_request`` sends for these: the global headers in, a typed Content-Length
+    corrected."""
+    from blackwall import config, httpsend
+    if any(str(k).lower() == "content-length" for k, _ in headers):
+        headers = httpsend.recompute_headers(headers, body)
+    return config.apply_to_pairs(headers, cfg)
+
+
+_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def _split_breaks(headers) -> tuple[list, list[str]]:
+    """(header lines as a server may read them, reasons): a line break inside a header (usually a lone CR, which no
+    parser here ends a line at) goes out as it is over HTTP/2 and in a race; what follows it can be a header of its own,
+    or after an empty line another request."""
+    out, why = [], []
+    for k, v in headers:
+        lines = _BREAK.split(f"{k}: {v}")
+        if len(lines) == 1:
+            out.append((k, v))
+            continue
+        out += [(n, x.strip()) for n, _, x in (ln.partition(":") for ln in lines)]
+        why = ["line break inside a header (a server can read more headers or another request)"]
+    return out, why
+
+
+def _fact_from_text(text: str, connect: str, why=(), cfg: Optional[dict] = None, breaks: bool = True) -> dict:
+    """A concrete request text (Intruder / Race): read with the parser the engine sends with. ``breaks``: a line break
+    inside a header can go out (``_split_breaks``); the HTTP/1.1 client refuses such a request."""
     from blackwall import httpsend, tools
     norm = (text or "").replace("\r\n", "\n").lstrip("\n")
     line = norm.split("\n", 1)[0]
@@ -117,6 +147,10 @@ def _fact_from_text(text: str, connect: str, why=()) -> dict:
         return _fact(line.split(None, 1)[0] if line.split() else "", line, connect, 0, [],
                      list(why) + ["unparseable request (the engine refuses it)"], (connect, [], norm.encode("utf-8", "replace")))
     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body)) or b""      # as Intruder / Race send it
+    headers = _as_sent(headers, body, cfg)
+    if breaks:
+        headers, more = _split_breaks(headers)
+        why = [*why, *more]
     return _fact(method, line, connect, len(body), headers, why, (_full_url(connect, path), headers, body))
 
 
@@ -150,12 +184,14 @@ def _render(facts: list[dict]) -> tuple[list[str], dict]:
     never dropped silently; identical requests are folded into one line with a count."""
     groups: dict[tuple, int] = {}
     for f in facts:
-        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"], f.get("varies"))
+        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"], f.get("varies"),
+             f.get("adds", ()))
         groups[k] = groups.get(k, 0) + 1
 
     def row(k, n):
-        _u, _m, line, connect, body, framing, why, varies = k
-        extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in (*why, varies) if w]
+        _u, _m, line, connect, body, framing, why, varies, adds = k
+        line = line.replace("->", "-\\u003e")      # the arrow before the server is the engine's alone, the line is the agent's
+        extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in (*why, varies) if w] + [f"+ {a}" for a in adds]
         return f"  [{n}x] {line}  ->  {connect}  | " + "; ".join(extra)
 
     unsafe = [(k, n) for k, n in groups.items() if k[0]]

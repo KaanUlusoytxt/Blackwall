@@ -33,7 +33,7 @@ from typing import Any, Optional
 
 import httpx
 
-from blackwall import browser, cdp, launch, paths
+from blackwall import browser, cdp, launch, netguard, paths
 from blackwall.tools import HTTP_WS
 
 DEFAULT_VIEWPORT = (1400, 900)
@@ -97,6 +97,8 @@ class AgentBrowserError(Exception):
 _FIND_JS = r"""
 (function (sel, text) {
   var CLICKABLE = 'a,button,[role=button],[role=link],input[type=submit],input[type=button],label,summary';
+  // offsets in the folded text are used in the original: U+0130 is the one letter toLowerCase() makes longer
+  function fold(s) { return s.replace(/\u0130/g, 'i').toLowerCase(); }
   function visible(e) {
     var r = e.getBoundingClientRect(), cs = getComputedStyle(e);
     return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
@@ -109,9 +111,9 @@ _FIND_JS = r"""
   function textBox(e, want) {
     var w = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), n, range = document.createRange();
     while ((n = w.nextNode())) {
-      var k = n.data.toLowerCase().indexOf(want);
+      var k = fold(n.data).indexOf(want);
       if (k >= 0) {
-        range.setStart(n, k); range.setEnd(n, k + want.length);
+        range.setStart(n, k); range.setEnd(n, Math.min(k + want.length, n.data.length));
         var r = firstRect(range);
         if (r) return r;
       }
@@ -125,6 +127,18 @@ _FIND_JS = r"""
     if (!(r.width > 0 && r.height > 0)) return 'zero size';
     if ((e.matches && e.matches(':disabled')) || e.getAttribute('aria-disabled') === 'true') return 'disabled';
     return '';
+  }
+  function covering(e, x, y) {     // what gets a click at x,y instead of e ('' = e, its label or the button it is in)
+    var top = document.elementFromPoint(x, y);
+    if (!top || e.contains(top) || e.control === top) return '';
+    var label = top.closest('label');
+    if (label && (label.control === e || label.contains(e))) return '';
+    if (top.contains(e) && top.matches(CLICKABLE)) return '';
+    // a part that takes no pointer events (icon, text) of a menu item, tab or div: the click is its parent's. A link
+    // or button that takes none is switched off: that click is still reported.
+    if (top.contains(e) && !e.matches(CLICKABLE) && getComputedStyle(e).pointerEvents === 'none') return '';
+    var cls = (top.getAttribute('class') || '').trim().split(/\s+/)[0];
+    return top.tagName.toLowerCase() + (top.id ? '#' + top.id : '') + (cls ? '.' + cls : '');
   }
   var el = null, hit = null, want = '', matches = 0, index = -1;
   if (sel) {
@@ -143,13 +157,13 @@ _FIND_JS = r"""
     }
   }
   else {
-    want = text.trim().toLowerCase();
+    want = fold(text.trim());
     var best = null, bestLen = 1e9;
     var all = document.querySelectorAll('*');
     for (var i = 0; i < all.length; i++) {
       var e = all[i];
       if (!visible(e)) continue;
-      var t = ((e.innerText || e.value || e.getAttribute('aria-label') || e.title || e.placeholder || '') + '').trim().toLowerCase();
+      var t = fold(((e.innerText || e.value || e.getAttribute('aria-label') || e.title || e.placeholder || '') + '').trim());
       if (t.indexOf(want) < 0) continue;
       if (t.length < bestLen || (t.length === bestLen && best.contains(e))) { best = e; bestLen = t.length; }
     }
@@ -167,7 +181,7 @@ _FIND_JS = r"""
   if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
     return {error: 'the ' + el.tagName.toLowerCase() + ' found is outside the viewport and cannot be scrolled into it'};
   }
-  var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on};
+  var out = {x: x, y: y, tag: el.tagName.toLowerCase(), visible: visible(el), on: on, covered_by: covering(el, x, y)};
   if (sel) { out.matches = matches; out.match_index = index; }
   return out;
 })(%s, %s)
@@ -204,6 +218,7 @@ _PICK_JS = r"""
   if (!sel) {
     var a = document.activeElement;
     if (!a || a === document.body || a === document.documentElement) return 'no element has focus';
+    while (a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;   // the field, not its host
     return a;
   }
   var all = document.querySelectorAll(sel), seen = {};
@@ -223,7 +238,8 @@ _PICK_JS = r"""
 _FOCUS_FN = r"""function (clear) {
   this.scrollIntoView({block: 'center', behavior: 'instant'});
   this.focus();
-  var focused = document.activeElement === this || this.contains(document.activeElement);
+  var active = this.getRootNode().activeElement;      // inside a shadow root document.activeElement is the host
+  var focused = !!active && (active === this || this.contains(active));
   if (focused && clear) {
     if (typeof this.select === 'function') this.select();
     else if (this.isContentEditable) document.execCommand('selectAll');
@@ -231,7 +247,7 @@ _FOCUS_FN = r"""function (clear) {
   var field = this.tagName === 'INPUT' || this.tagName === 'TEXTAREA';
   return {focused: focused, tag: this.tagName.toLowerCase(),
           password: this.tagName === 'INPUT' && (this.type || '').toLowerCase() === 'password',
-          length: field ? this.value.length : (this.innerText || '').length};
+          length: field ? this.value.length : (this.innerText || '').replace(/\n$/, '').length};
 }"""
 
 # Called on the element after typing: the length of its value (never the value itself).
@@ -259,6 +275,12 @@ def _clip(value: Any, n: int = CLIP) -> Any:
     if isinstance(value, str) and len(value) > n:
         return value[:n] + "…"
     return value
+
+
+def _shown_url(url: str, n: int) -> str:
+    """A page address for an error text: a password in its query masked (before clipping, which could hide the name)."""
+    from blackwall import agentpolicy
+    return _clip(agentpolicy.mask_url(url), n)
 
 
 def check_viewport(w: int, h: int) -> tuple[int, int]:
@@ -675,7 +697,7 @@ class AgentSession:
         frames = self._frames(sid)
         hits = [f for f in frames[1:] if frame in f["url"]]
         if len(hits) != 1:
-            listing = "; ".join(_clip(f["url"], 120) for f in frames[1:21]) or "none"
+            listing = "; ".join(_shown_url(f["url"], 120) for f in frames[1:21]) or "none"
             more = f" (+{len(frames) - 21} more)" if len(frames) > 21 else ""
             raise AgentBrowserError(f"{'No' if not hits else len(hits)} frame{'s' if len(hits) > 1 else ''} "
                                     f"of this tab match {_clip(frame, 80)!r}; child frames: {listing}{more}")
@@ -704,17 +726,22 @@ class AgentSession:
                     and ((e.get("params") or {}).get("context") or {}).get("auxData", {}).get("frameId") == f["id"]
                     and e["params"]["context"]["auxData"].get("isDefault")), None)
         if ctx is None:
-            raise AgentBrowserError(f"Frame {_clip(f['url'], 120)!r} has no script context (not loaded yet?).")
+            raise AgentBrowserError(f"Frame {_shown_url(f['url'], 120)!r} has no script context (not loaded yet?).")
         return self._result(self.b.call("Runtime.evaluate", {**params, "contextId": ctx}, sid, timeout=timeout))
 
     def _result(self, res: dict) -> Any:
         if "exceptionDetails" in res:
             d = res["exceptionDetails"]
-            msg = (d.get("exception") or {}).get("description") or d.get("text", "script error")
+            exc = d.get("exception") or {}
+            msg = exc.get("description") or d.get("text", "script error")
+            if not exc.get("description") and "value" in exc:      # throw "text" / a promise rejected with it
+                msg += f": {_clip(exc['value'] if isinstance(exc['value'], str) else json.dumps(exc['value']), 1000)}"
             raise AgentBrowserError(f"JS error: {msg}")
         r = res.get("result", {})
         if r.get("subtype") == "error":
             raise AgentBrowserError(f"JS error: {r.get('description')}")
+        if "unserializableValue" in r:       # a number JSON does not have: "10n", "NaN", "Infinity", "-0"
+            return 0 if r["unserializableValue"] == "-0" else r["unserializableValue"]
         return r.get("value")
 
     def _leave_stuck_tab(self, exc: Exception) -> tuple[str, Any]:
@@ -743,7 +770,7 @@ class AgentSession:
             with contextlib.suppress(cdp.CDPError):
                 self._attach(first)
         raise AgentBrowserError(f"{exc}; unresponsive tab(s): " +
-                                ", ".join(f"{t} ({_clip(urls.get(t, ''), 80)})"
+                                ", ".join(f"{t} ({_shown_url(urls.get(t, ''), 80)})"
                                           + (f": {self._open_dialog(t)}" if self._open_dialog(t) else "") for t in stuck))
 
     def info(self) -> dict:
@@ -761,9 +788,15 @@ class AgentSession:
             title = self._eval("document.title")
         except (cdp.CDPError, AgentBrowserError) as exc:
             return {"name": self.name, "alive": False, "error": str(exc)}
+        masked: list[str] = []
+        if netguard.agent_ctx.get():     # a password the user's login put in the address; the user's own list keeps it
+            from blackwall import agentpolicy
+            url, masked = agentpolicy.mask_url_fields(url)
         out = {"name": self.name, "alive": True, "url": _clip(url), "title": _clip(title),
                "viewport": list(self.viewport), "profile": str(self.profile), "tabs": len(self._pages()),
                "target": self.target if sid else None}
+        if masked:
+            out["masked_fields"] = masked
         dialogs = self.take_dialogs()
         if dialogs:
             out["dialogs"] = dialogs   # JS dialogs that opened and were auto-handled (text is untrusted)
@@ -892,6 +925,7 @@ class AgentSession:
             sid = self._ensure_page()
             on = None
             picked: dict = {}
+            covered = ""
             if selector or text:
                 what = f"selector {selector!r}" if selector else f"text {text!r}"
                 pos = self._eval(_FIND_JS % (json.dumps(selector or ""), json.dumps(text or "")))
@@ -900,6 +934,7 @@ class AgentSession:
                 if pos.get("error"):
                     raise AgentBrowserError(f"Nothing clicked: {pos['error']} for {what}.")
                 x, y, on = pos["x"], pos["y"], pos.get("on")
+                covered = pos.get("covered_by") or ""
                 if selector:
                     picked = {"matches": pos.get("matches"), "match_index": pos.get("match_index")}
             elif x is None or y is None:
@@ -926,6 +961,10 @@ class AgentSession:
                         self.b.call("Emulation.setFocusEmulationEnabled", {"enabled": False}, sid)
             self._follow_new_tab(before)
             time.sleep(0.15)
+            if covered:
+                picked["warning"] = (f"the click went to <{_clip(covered, 120)}>, not to the {pos['tag']} for {what}: that "
+                                     "element is what the page has at this point. If it is a banner, dialog or loading "
+                                     "layer, deal with it first; else click by x,y.")
             return {"clicked": {"x": round(x, 1), "y": round(y, 1), **({"on": on} if on else {})}, **picked,
                     **self.info()}
 
@@ -1030,22 +1069,30 @@ class AgentSession:
                     raise
             wait *= 2
 
+    def resize(self, width: Optional[int] = None, height: Optional[int] = None) -> None:
+        """Set the viewport; a side not given keeps its value. Persists for the session (re-applied on tab changes)."""
+        if not (width or height):
+            return
+        with self.lock:
+            size = check_viewport(int(width or self.viewport[0]), int(height or self.viewport[1]))
+            self._answering_page()
+            self.viewport = size
+            self._apply_viewport()
+
     def screenshot(self, width: Optional[int] = None, height: Optional[int] = None,
                    full_page: bool = False) -> dict:
         with self.lock, self._acting():
             sid = self._answering_page()
-            if width or height:
-                w = int(width or self.viewport[0])
-                h = int(height or self.viewport[1])
-                self.viewport = check_viewport(w, h)
-                self._apply_viewport()   # persists for the session (re-applied on tab changes)
+            self.resize(width, height)
             params: dict[str, Any] = {"format": "png"}
+            size: dict[str, Any] = {}
             if full_page:
                 m = self.b.call("Page.getLayoutMetrics", {}, sid)
                 cs = m.get("cssContentSize") or m.get("contentSize") or {}
-                params.update(captureBeyondViewport=True, clip={
-                    "x": 0, "y": 0, "width": min(cs.get("width", self.viewport[0]), MAX_SIDE),
-                    "height": min(cs.get("height", self.viewport[1]), MAX_FULL_HEIGHT), "scale": 1})
+                pw, ph = cs.get("width", self.viewport[0]), cs.get("height", self.viewport[1])
+                w, h = min(pw, MAX_SIDE), min(ph, MAX_FULL_HEIGHT)
+                params.update(captureBeyondViewport=True, clip={"x": 0, "y": 0, "width": w, "height": h, "scale": 1})
+                size = {"page_size": [pw, ph], "image_size": [w, h], "truncated": (w, h) != (pw, ph)}
             state = self.b.call("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, sid)
             hidden = self._result(state) == "hidden"
             try:
@@ -1056,7 +1103,8 @@ class AgentSession:
                     raise
                 raise AgentBrowserError(f"{exc}: this tab is behind another tab or its window is hidden; ask the user "
                                         "to bring it to the front, or read it with browser_text.") from exc
-            return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data))}
+            return {"png_base64": data, "viewport": list(self.viewport), "bytes": len(base64.b64decode(data)),
+                    **size}
 
     def text(self, selector: Optional[str] = None, max_chars: int = MAX_TEXT, frame: Optional[str] = None) -> dict:
         with self.lock, self._acting():
@@ -1087,10 +1135,11 @@ class Manager:
             return self._name_locks.setdefault(name, threading.Lock())
 
     def open(self, name: str, url: Optional[str], proxy: str,
-             viewport: Optional[tuple[int, int]] = None,
+             viewport: Optional[tuple[Optional[int], Optional[int]]] = None,
              cookies: Optional[tuple[str, list[tuple[str, str]]]] = None) -> dict:
         """``cookies``: (origin, [(name, value)]) set in the window before it navigates to ``url``
         (the session hand-over; the caller checked the origin and dropped the bot-check cookies).
+        ``viewport``: (width, height), None = keep that side; also applied to a session that is already open.
         ``cookies_replaced`` in the result: names of older cookies that would have been sent next to them."""
         _check_name(name)
         if cookies and not url:
@@ -1111,14 +1160,18 @@ class Manager:
                 except Exception:  # noqa: BLE001
                     pass
                 s = None
+            reused = s is not None
             if s is None:
+                size = DEFAULT_VIEWPORT
                 if viewport:
-                    check_viewport(*viewport)
+                    size = check_viewport(viewport[0] or size[0], viewport[1] or size[1])
                 try:
-                    s = AgentSession(name, proxy, viewport or DEFAULT_VIEWPORT)
+                    s = AgentSession(name, proxy, size)
                 except cdp.CDPError as exc:
                     raise AgentBrowserError(f"Could not start the browser: {exc}")
                 self._sessions[name] = s
+        if reused and viewport:
+            s.resize(*viewport)
         replaced = s.set_cookies(*cookies) if cookies else []
         if url:
             out = s.nav(url)

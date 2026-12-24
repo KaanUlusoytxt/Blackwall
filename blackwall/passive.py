@@ -22,8 +22,10 @@ import re
 import sqlite3
 import time
 from itertools import islice
-from typing import Callable, Optional
-from urllib.parse import parse_qsl, urlsplit
+from typing import Callable, Iterator, Optional
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+from blackwall.htmlread import unescape
 
 SEV_ORDER = {"high": 0, "medium": 1, "low": 2, "info": 3}
 
@@ -35,13 +37,13 @@ CATALOG: dict[str, dict] = {
         "fix": ("Sıkı bir Content-Security-Policy (script-src 'self', object-src 'none') ekleyin.",
                 "Send a strict Content-Security-Policy (script-src 'self', object-src 'none').")},
     "clickjacking": {"sev": "low", "name": ("Clickjacking koruması yok", "Frameable response (clickjacking)"),
-        "desc": ("Sayfa başka bir sitede iframe içine alınabilir (X-Frame-Options / frame-ancestors yok).",
-                 "The page can be framed by another site (no X-Frame-Options / frame-ancestors)."),
+        "desc": ("Sayfa başka bir sitede iframe içine alınabilir (X-Frame-Options / frame-ancestors yok ya da etkisiz).",
+                 "The page can be framed by another site (X-Frame-Options / frame-ancestors missing or without effect)."),
         "fix": ("X-Frame-Options: DENY veya CSP frame-ancestors 'none' gönderin.",
                 "Send X-Frame-Options: DENY or CSP frame-ancestors 'none'.")},
-    "hsts-missing": {"sev": "low", "name": ("HSTS yok", "Strict-Transport-Security missing"),
-        "desc": ("HTTPS yanıtında HSTS yok; ilk bağlantı HTTP'ye düşürülebilir.",
-                 "HTTPS response without HSTS; a first visit can be downgraded to HTTP."),
+    "hsts-missing": {"sev": "low", "name": ("HSTS yok ya da etkisiz", "Strict-Transport-Security missing or without effect"),
+        "desc": ("HTTPS yanıtında HSTS yok ya da kapalı (max-age=0); bağlantı HTTP'ye düşürülebilir.",
+                 "HTTPS response without HSTS, or with one that is off (max-age=0); a visit can be downgraded to HTTP."),
         "fix": ("Strict-Transport-Security: max-age=31536000; includeSubDomains ekleyin.",
                 "Add Strict-Transport-Security: max-age=31536000; includeSubDomains.")},
     "nosniff-missing": {"sev": "info", "name": ("X-Content-Type-Options yok", "X-Content-Type-Options missing"),
@@ -109,6 +111,10 @@ CATALOG: dict[str, dict] = {
     "cleartext-password": {"sev": "high", "name": ("Parola açık metin gönderiliyor", "Cleartext submission of password"),
         "desc": ("Parola alanı olan form HTTP üzerinden gönderiliyor.", "A form with a password field submits over HTTP."),
         "fix": ("Tüm siteyi HTTPS'e taşıyın.", "Serve the whole site over HTTPS.")},
+    "password-form-http": {"sev": "low", "name": ("Parola formu HTTP sayfasında", "Password form on a page loaded over HTTP"),
+        "desc": ("Form parolayı HTTPS'e gönderiyor, ama sayfanın kendisi HTTP ile geliyor: aradaki biri formu değiştirebilir.",
+                 "The form submits the password over HTTPS, but the page itself comes over HTTP: someone in between can change the form."),
+        "fix": ("Sayfayı da HTTPS üzerinden sunun.", "Serve the page over HTTPS too.")},
     "password-autocomplete": {"sev": "info", "name": ("Parola alanında autocomplete açık", "Password field with autocomplete enabled"),
         "desc": ("Tarayıcı parolayı kaydedebilir.", "The browser may store the password."), "fix": ("autocomplete=\"off\" / \"new-password\" kullanın.", "Use autocomplete=\"off\" / \"new-password\".")},
     "open-redirect": {"sev": "medium", "name": ("Olası açık yönlendirme", "Possible open redirect"),
@@ -131,7 +137,7 @@ CATALOG: dict[str, dict] = {
                  "The request carries a JWT; try the JWT tab attacks (alg:none, algorithm confusion, jku/jwk)."),
         "fix": ("İmzayı sabit algoritmayla doğrulayın, header'daki anahtarlara güvenmeyin.", "Verify with a fixed algorithm; never trust keys from the header.")},
     "jwt-none": {"sev": "high", "name": ("JWT alg:none", "JWT with alg:none"),
-        "desc": ("İmzasız (alg:none) JWT kullanılıyor.", "An unsigned (alg:none) JWT is in use."), "fix": ("alg:none'ı reddedin.", "Reject alg:none.")},
+        "desc": ("İstekte imzasız (alg:none) bir JWT var.", "The request carries an unsigned (alg:none) JWT."), "fix": ("alg:none'ı reddedin.", "Reject alg:none.")},
     "content-type-missing": {"sev": "info", "name": ("Content-Type belirtilmemiş", "Content type not specified"),
         "desc": ("Gövdeli yanıtta Content-Type yok.", "A response with a body has no Content-Type."), "fix": ("Doğru Content-Type gönderin.", "Send a correct Content-Type.")},
 }
@@ -155,12 +161,12 @@ def _split(url: str):
         return urlsplit("?" + url.partition("?")[2])
 
 
-def _params(url: str, req_headers: list, req_body: Optional[bytes]) -> list[tuple[str, str]]:
-    out = [(k, v) for k, v in parse_qsl(_split(url).query, keep_blank_values=True)]
+def _params(url: str, req_headers: list, req_body: Optional[bytes], charset: str = "utf-8") -> list[tuple[str, str]]:
+    out = [(k, v) for k, v in parse_qsl(_split(url).query, keep_blank_values=True, encoding=charset)]
     ctype = _h1(req_headers, "content-type").lower()
     if req_body and ("x-www-form-urlencoded" in ctype or (not ctype and b"=" in req_body[:200])):
         try:
-            out += parse_qsl(req_body.decode("utf-8"), keep_blank_values=True)
+            out += parse_qsl(req_body.decode(charset), keep_blank_values=True, encoding=charset)
         except UnicodeDecodeError:
             pass
     elif req_body and "json" in ctype:
@@ -168,14 +174,15 @@ def _params(url: str, req_headers: list, req_body: Optional[bytes]) -> list[tupl
             obj = json.loads(req_body)
             if isinstance(obj, dict):
                 out += [(k, str(v)) for k, v in obj.items() if isinstance(v, (str, int, float))]
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     return out
 
 
 SQL_ERRORS = re.compile(
-    r"(You have an error in your SQL syntax|SQLSTATE\[|ORA-\d{5}|PostgreSQL.{0,40}ERROR|pg_query\(\)|"
-    r"unterminated quoted string|SQLite3?::|sqlite3\.OperationalError|Microsoft OLE DB Provider for SQL Server|"
+    r"(You have an error in your SQL syntax|SQLSTATE\[|(?<![A-Za-z0-9])(?-i:ORA-\d{5})(?!\d)|PostgreSQL.{0,40}ERROR|pg_query\(\)|"
+    # not the bare "unterminated quoted string": the shell dash says that too
+    r"unterminated quoted string at or near|SQLite3?::|sqlite3\.OperationalError|Microsoft OLE DB Provider for SQL Server|"
     r"Unclosed quotation mark after the character string|quoted string not properly terminated|"
     r"syntax error at or near|Warning: mysqli?_|"
     # syntax errors only: a data or cast error also comes from a bound parameter, which is not injection
@@ -190,7 +197,10 @@ STACK = re.compile(
     # one start per run of names and a bounded length: linear on "System.System.System..."
     # (the letter of an escaped line break in a JSON string is no part of the name)
     r"(?:(?<![A-Za-z.])|(?<=\\[nrt]))System\.[A-Za-z.]{1,200}Exception|Server Error in '/' Application|node_modules/[^ ]{1,300}:\d+:\d+)")
-SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|"
+# A PEM header counts only with key data behind it (also escaped, or in joined string literals): crypto libraries
+# hold the header alone.
+SECRETS = re.compile(r"(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+                     r"(?=(?:[\s\"'`+,]|\\{1,4}[nr])*(?:Proc-Type|[A-Za-z0-9+/=]{40}))|AKIA[0-9A-Z]{16}|"
                      r"AIza[0-9A-Za-z_\-]{35}|xox[baprs]-[0-9A-Za-z-]{10,}|ghp_[0-9A-Za-z]{36}|"
                      r"sk_live_[0-9a-zA-Z]{24,})")
 MAX_SECRETS = 10          # different secrets reported per response
@@ -258,6 +268,8 @@ def _is_session_cookie(name: str) -> bool:
     return bool(SESSION_NAMES.search(re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()))
 
 
+# History sources whose requests a tester or an agent wrote
+_TOOL_SOURCES = ("repeater", "mcp", "ws-repeater", "proof")
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 
@@ -291,10 +303,10 @@ def _between(text: str, start: str, end: str, limit: int) -> list[str]:
 
 def _forms(text: str) -> list[tuple[str, str]]:
     """(attrs, inner) of each <form ...>...</form>, like
-    re.findall(r"(?is)<form\\b([^>]*)>(.*?)</form>", text) but linear."""
+    re.findall(r"(?is)<form\\b([^>]*)>(.*?)</form>", text) but linear, and a ">" in a quoted value does not end the tag."""
     out, pos = [], 0
     while m := _FORM_OPEN.search(text, pos):
-        gt = text.find(">", m.end())
+        gt = _attrs(text, m.end())[1]
         close = _FORM_CLOSE.search(text, gt + 1) if gt != -1 else None
         if close is None:       # no later <form can be closed either
             break
@@ -328,6 +340,108 @@ def _is_html(ctype: str, body: str) -> bool:
     return "html" in ctype or body.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
 
 
+def _may_run_script(ctype: str, body: str) -> bool:
+    """A type in which an echoed value can become script: markup (HTML, XML, SVG), a script itself (JSONP), or no usable
+    type, which the browser guesses. Not JSON or plain text."""
+    mime = ctype.split(";", 1)[0].strip()
+    return _is_html(ctype, body) or "/" not in mime or bool(re.search(r"[/+]xml$|javascript|ecmascript", mime))
+
+
+def _frame_protection(headers: list) -> bool:
+    """Whether a browser refuses to show the page in a frame of any other site. ``frame-ancestors`` wins over
+    X-Frame-Options; every policy sent is enforced, so one that restricts is enough."""
+    policies = []
+    for csp in _h(headers, "content-security-policy"):
+        for policy in csp.lower().split(","):
+            sources = next((d.split()[1:] for d in policy.split(";") if d.split()[:1] == ["frame-ancestors"]), None)
+            if sources is not None:
+                policies.append(sources)
+    if policies:
+        return any(not set(p) & {"*", "http:", "https:", "http://*", "https://*"} for p in policies)
+    values = {v.strip().lower() for h in _h(headers, "x-frame-options") for v in h.split(",")} - {""}
+    known = values & {"deny", "sameorigin", "allowall"}
+    return bool(known) if len(values) > 1 else bool(known - {"allowall"})      # contradicting values: refused
+
+
+def _hsts_on(headers: list) -> bool:
+    m = re.search(r"(?i)(?:^|;)\s*max-age\s*=\s*\"?(\d+)", _h1(headers, "strict-transport-security"))
+    return bool(m and m[1].strip("0"))
+
+
+# One attribute, as a browser reads it: a name inside another attribute's value is none
+_ATTR = re.compile(r"[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]*)))?")
+_TAG_OR_COMMENT = re.compile(r"<(?:(!--)|([A-Za-z][^\s/>]*))")
+_COMMENT_CLOSE = re.compile(r"--!?>")
+_RAW_CLOSE = {t: re.compile(rf"(?i)</{t}(?=[\s/>])") for t in ("script", "style", "textarea", "title")}
+
+
+def _attrs(text: str, pos: int) -> tuple[dict[str, str], int]:
+    """The attributes of the tag whose name ends at ``pos`` (the first of a name counts), and where its ">" is (-1:
+    never closed)."""
+    attrs: dict[str, str] = {}
+    while m := _ATTR.match(text, pos):
+        attrs.setdefault(m[1].lower(), m[2] or m[3] or m[4] or "")
+        pos = m.end()
+    return attrs, text.find(">", pos)
+
+
+def _start_tags(text: str) -> Iterator[tuple[str, dict[str, str]]]:
+    """(name, attributes) of every start tag, without those in a comment or in the text of a script. Linear."""
+    pos = 0
+    while m := _TAG_OR_COMMENT.search(text, pos):
+        if m[1]:
+            close = _COMMENT_CLOSE.search(text, m.start() + 2)       # <!--> is a whole comment
+            if close is None:
+                return
+            pos = close.end()
+            continue
+        name = m[2].lower()
+        attrs, gt = _attrs(text, m.end())
+        if gt == -1:
+            return
+        yield name, attrs
+        pos = gt + 1
+        if name in _RAW_CLOSE:
+            if (close := _RAW_CLOSE[name].search(text, pos)) is None:
+                return
+            pos = close.start()
+
+
+def _submits_over_http(page_url: str, page_scheme: str, base: str, attrs: str, inner: str) -> bool:
+    """Whether a form (its attributes and content) sends to an http address: its ``action`` or a button's
+    ``formaction``, read against the page's address and its <base href>."""
+    buttons = (a["formaction"] for name, a in _start_tags(inner) if name in ("button", "input") and "formaction" in a)
+    for target in [_attrs(attrs, 0)[0].get("action", ""), *islice(buttons, 50)]:
+        target = unescape(target).strip()
+        try:
+            # an empty action is the page itself, whatever <base> says
+            scheme = urlsplit(urljoin(urljoin(page_url, base), target) if target else page_url).scheme.lower()
+        except ValueError:
+            scheme = page_scheme
+        if (scheme if scheme in ("http", "https") else page_scheme) == "http":     # javascript: sends from the page
+            return True
+    return False
+
+
+_COMMENT_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_COMMENT_TOKEN = re.compile(r"[A-Za-z0-9+/_-]{24,}={0,2}")
+
+
+def _comment_key(comment: str) -> str:
+    """The text that tells comments apart, without what changes on every load: numbers, times, ids and tokens."""
+    def token(m: re.Match) -> str:
+        s = m[0]
+        return "#" if re.search(r"\d", s) and re.search(r"[a-z]", s) and re.search(r"[A-Z]", s) else s
+
+    def word(m: re.Match) -> str:
+        w = m[0]
+        if re.search(r"\d", w) and (len(w) >= 20 or len(w) >= 8 and re.fullmatch(r"[0-9a-fA-F]+", w)):
+            return "#"
+        return re.sub(r"\d+", "#", w)
+    text = _COMMENT_TOKEN.sub(token, _COMMENT_UUID.sub("#", comment.strip()[:400]))
+    return re.sub(r"#(?:[.:,]#)+", "#", re.sub(r"\w+", word, text))[:80]
+
+
 # -- the checks ----------------------------------------------------------------------
 def check_flow(f: dict) -> list[dict]:
     """f: url, scheme, host, path, method, req_headers, req_body(bytes), status_code,
@@ -342,11 +456,13 @@ def check_flow(f: dict) -> list[dict]:
     html = _is_html(ctype, body)
     khost = key_host(url, host)
 
-    def add(tid, key, evidence="", detail="", where=None, severity=None):
+    def add(tid, key, evidence="", detail="", where=None, severity=None, confidence=None):
         issue = {"type": tid, "key": f"{tid}|{khost}|{key}", "evidence": evidence[:500],
                  "detail": detail[:1000], "path": where if where is not None else path}
         if severity:
             issue["severity"] = severity
+        if confidence:
+            issue["confidence"] = confidence
         out.append(issue)
 
     if status is None:
@@ -354,13 +470,14 @@ def check_flow(f: dict) -> list[dict]:
 
     # security headers (once per host, on HTML 2xx pages)
     if html and 200 <= status < 300:
-        csp = ", ".join(_h(rh, "content-security-policy")).lower()     # the browser enforces every policy sent
-        if not csp:
+        if not _h1(rh, "content-security-policy"):
             add("csp-missing", "", "", url, where="/")
-        if not _h1(rh, "x-frame-options") and "frame-ancestors" not in csp:
-            add("clickjacking", "", "", url, where="/")
-        if scheme == "https" and not _h1(rh, "strict-transport-security"):
-            add("hsts-missing", "", "", url, where="/")
+        if not _frame_protection(rh):
+            xfo = ", ".join(_h(rh, "x-frame-options"))
+            add("clickjacking", "", f"X-Frame-Options: {xfo}" if xfo else "", url, where="/")
+        if scheme == "https" and not _hsts_on(rh):
+            sts = _h1(rh, "strict-transport-security")
+            add("hsts-missing", "", f"Strict-Transport-Security: {sts}" if sts else "", url, where="/")
         if not _h1(rh, "x-content-type-options"):
             add("nosniff-missing", "", "", url, where="/")
 
@@ -380,12 +497,16 @@ def check_flow(f: dict) -> list[dict]:
 
     # parameters: reflection, open redirect, sensitive data in URL
     params = _params(url, qh, f.get("req_body"))      # decoded once, as the server does: never decode again
+    if f.get("charset"):                              # a page in another charset takes its parameters in that one
+        have = set(params)
+        params += [p for p in _params(url, qh, f.get("req_body"), f["charset"]) if p not in have]
+    runs = _may_run_script(ctype, body)
     location = _h1(rh, "location")
     for k, v in params:
         if location and re.match(r"(?i)^(https?:)?//", v) and location.startswith(v[:60]):
             add("open-redirect", f"{path}|{k}", f"{k}={v} → Location: {location}", f"parameter: {k}")
         if len(v) >= 4 and body and v in body and not v.isdigit() and v.lower() not in ("true", "false", "null"):
-            if any(c in v for c in "<>\"'"):   # special characters came back unencoded
+            if runs and any(c in v for c in "<>\"'"):   # special characters came back unencoded
                 add("reflected-xss", f"{path}|{k}", f"{k}={v[:120]}", f"parameter: {k}")
             else:
                 idx = body.find(v)
@@ -410,7 +531,15 @@ def check_flow(f: dict) -> list[dict]:
         try:
             head = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
             if str(head.get("alg", "")).lower() == "none":
-                add("jwt-none", "", token[:80], "alg: none", where="/")
+                if status in (401, 403):
+                    pass                              # refused: the server does what it should
+                elif f.get("source") in _TOOL_SOURCES:
+                    # its own key: it must not hide the same token in the application's own traffic
+                    add("jwt-none", "sent by a tool", token[:80], "alg: none; sent by a tool (Repeater, an agent), so it "
+                        "may be a forged test token: check whether the answer accepted it", where="/",
+                        severity="low", confidence="tentative")
+                else:
+                    add("jwt-none", "", token[:80], "alg: none", where="/")
                 break
         except Exception:  # noqa: BLE001
             pass
@@ -455,7 +584,7 @@ def check_flow(f: dict) -> list[dict]:
         if m:
             add("version-disclosure", f"body|{m.group(0)}", m.group(0), url, where=path)
         secrets: dict[str, str] = {}             # value -> key part: one issue each, at most MAX_SECRETS
-        for m in SECRETS.finditer(sample):
+        for m in SECRETS.finditer(body):         # the whole text: script bundles are often larger than the sample
             value = m.group(0)
             if value not in secrets:             # Slack tokens of one workspace start alike: a hash tells them apart
                 part = value[:20]
@@ -484,14 +613,17 @@ def check_flow(f: dict) -> list[dict]:
         if html:
             for c in _between(sample, "<!--", "-->", 50):
                 if COMMENT_WORDS.search(c):
-                    add("interesting-comment", c.strip()[:80], "<!--" + c.strip()[:300] + "-->")
+                    add("interesting-comment", _comment_key(c), "<!--" + c.strip()[:300] + "-->")
+            base: Optional[str] = None                 # read only for a page with a password form
             for attrs, inner in _forms(sample):
                 if not re.search(r"(?i)type\s*=\s*[\"']?password", inner):
                     continue
-                action = re.search(r"(?i)action\s*=\s*[\"']([^\"']*)", attrs)
-                target = action.group(1) if action else ""
-                if scheme == "http" or target.lower().startswith("http://"):
+                if base is None:
+                    base = next((unescape(a["href"]).strip() for n, a in _start_tags(sample) if n == "base" and "href" in a), "")
+                if _submits_over_http(url, scheme, base, attrs, inner):
                     add("cleartext-password", path, f"<form {attrs.strip()[:160]}>")
+                elif scheme == "http":
+                    add("password-form-http", path, f"<form {attrs.strip()[:160]}>")
                 pw = _tag_with(inner, _INPUT_OPEN, _PASSWORD_TYPE, closed=True)
                 if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw + attrs):
                     add("password-autocomplete", path, pw[:200])
@@ -535,16 +667,49 @@ def init(conn) -> None:
     conn.executescript(SCHEMA)
 
 
+_RANK = "CASE {}.confidence WHEN 'certain' THEN 2 WHEN 'firm' THEN 1 ELSE 0 END"
+# A later, surer proof replaces the evidence and its request together; severity and the user's status stay
+_SURER = ", ".join(f"{c} = CASE WHEN {_RANK.format('excluded')} > {_RANK.format('issues')} THEN excluded.{c} ELSE issues.{c} END"
+                   for c in ("confidence", "evidence", "detail", "url", "flow_id"))
+
+
 def record(conn, issue: dict, f: dict, origin: str = "passive") -> None:
     cat = CATALOG.get(issue["type"], {"sev": issue.get("severity", "info")})
     now = time.time()
     conn.execute(
         "INSERT INTO issues (key, type, severity, confidence, host, path, url, flow_id, evidence, detail,"
         " origin, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
-        " ON CONFLICT(key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at",
+        " ON CONFLICT(key) DO UPDATE SET count = count + 1, updated_at = excluded.updated_at, " + _SURER,
         (issue["key"], issue["type"], issue.get("severity") or cat["sev"],
          issue.get("confidence") or CONFIDENCE.get(issue["type"], "firm"), f["host"], issue["path"],
          f["url"], f["id"], issue.get("evidence", ""), issue.get("detail", ""), origin, now, now))
+
+
+def _utf16(body: bytes, declared: str) -> Optional[str]:
+    """The text of a UTF-16 page (byte order mark, or declared and with the NUL bytes its markup must have), else None:
+    it also decodes as UTF-8, to text with a NUL behind every letter."""
+    name = declared.lower().replace("_", "-")
+    if body[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        name = "utf-16"
+    elif name not in ("utf-16", "utf-16le", "utf-16be") or b"\0" not in body:
+        return None
+    elif name == "utf-16":
+        name = "utf-16le"                       # what browsers take without a mark
+    try:
+        return codecs.getincrementaldecoder(name)().decode(body)      # half a character at the cut is left out
+    except UnicodeDecodeError:
+        return None
+
+
+def _other_charset(body: bytes, declared: str) -> tuple[str, str]:
+    """(text, charset) of a body that is no UTF-8: the declared charset if it can read the body, else latin-1."""
+    try:
+        name = codecs.lookup(declared).name
+        if name not in ("idna", "punycode", "utf-8") and not name.startswith("utf-16"):
+            return body.decode(name), name      # refuses codecs that are no charset ("hex", ...)
+    except Exception:  # noqa: BLE001 - the target chose the name
+        pass
+    return body.decode("latin-1"), "latin-1"
 
 
 def flow_for_check(row) -> dict:
@@ -552,20 +717,24 @@ def flow_for_check(row) -> dict:
     resp_headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
     plain = row["resp_plain"] if "resp_plain" in row.keys() else None
     body = plain if plain is not None else db.decode_content(row["resp_body"], resp_headers)[0]
-    text, cut = "", (body or b"")[:1_000_000]
-    if body:
+    text, cut, charset = "", (body or b"")[:1_000_000], ""
+    declared = re.search(r"(?i)charset\s*=\s*[\"']?([^\s;\"']+)", _h1(resp_headers, "content-type"))
+    if (wide := _utf16(cut, declared[1] if declared else "")) is not None:
+        text = wide
+    elif body:
         try:
             # a character split by the cut is left out; it does not make the page "not UTF-8"
             dec = codecs.getincrementaldecoder("utf-8")()
             text = dec.decode(cut, final=len(body) <= 1_000_000)
             cut = cut[:len(cut) - len(dec.getstate()[0])]        # nor for a plugin, which reads the bytes
         except UnicodeDecodeError:
-            text = cut.decode("latin-1")
+            text, charset = _other_charset(cut, declared[1] if declared else "")
     return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
             "path": row["path"], "method": row["method"], "source": row["source"],
             "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
             "req_body": row["req_body"], "status_code": row["status_code"],
-            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": cut}
+            "resp_headers": resp_headers, "resp_text": text, "resp_bytes": cut,
+            "charset": charset}           # what the page is in when that is not UTF-8 (or UTF-16)
 
 
 def _text(v, limit: int) -> str:

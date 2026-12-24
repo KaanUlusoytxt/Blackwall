@@ -163,7 +163,7 @@ window.bwUi = (() => {
   // Fill `box` with the text line by line; textContent stays exactly the text (copy and save read it).
   function lines(box, text) {
     box.textContent = "";
-    const all = text.split("\n"), start = all.findIndex((l) => /HTTP\/[\d.]+/.test(l));
+    const all = text.split("\n"), start = all.findIndex((l) => !l.startsWith("# ") && /HTTP\/[\d.]+/.test(l));      // a note can name HTTP too
     let blank = all.findIndex((l, i) => i > start && !l.trim());
     if (blank < 0) blank = all.length;
     const head = el("span", { class: "hd" }), rest = el("span", { class: "bd" }), body = all.slice(blank + 1).join("\n");
@@ -181,7 +181,7 @@ window.bwUi = (() => {
   }
   // A long answer is not coloured line by line, only split where the headers end (for the header and body views).
   function halves(box, text) {
-    const at = text.search(/HTTP\/[\d.]+/), m = /\r?\n\r?\n/.exec(text.slice(at)), cut = m ? at + m.index + m[0].length : text.length;
+    const skip = /^(?:# .*\n)*/.exec(text)[0].length, at = skip + text.slice(skip).search(/HTTP\/[\d.]+/), m = /\r?\n\r?\n/.exec(text.slice(at)), cut = m ? at + m.index + m[0].length : text.length;
     box.textContent = "";
     box.append(el("span", { class: "hd", text: text.slice(0, cut) }), el("span", { class: "bd", text: text.slice(cut) }));
   }
@@ -255,7 +255,7 @@ window.bwUi = (() => {
   let scanLast = 0;
   function flows(list) {
     const filtered = $("#search").value.trim() !== "" || !$("#hf-reset").hidden, none = !list.length;
-    $("#his-count").textContent = none ? "" : t("his.count", { n: num(list.length) + (list.length >= HIST_LIMIT ? "+" : "") });
+    $("#his-count").textContent = none ? "" : many("his.count", list.length, num(list.length) + (list.length >= HIST_LIMIT ? "+" : ""));
     $("#his-empty").hidden = !none;
     $("#flows").hidden = none;
     if (none) {
@@ -445,21 +445,23 @@ window.bwUi = (() => {
     else row("ag.lScope", "—", t("ag.lScopeOff"));
   }
   function approvals(list) {
-    if (list.length > waiting.length) tell(t("ag.waitingN", { n: list.length }));
+    if (list.length > waiting.length) tell(many("ag.waitingN", list.length));
     waiting = list; asked = true; soon();
   }
 
   // ---- Start --------------------------------------------------------------------------
-  const home = { url: store.get("bw-target", ""), add: true, edit: false, err: "", opened: false, busy: false, hosts: null, recent: null, tried: false, sig: "" };
+  // The target and "skip" are stored with the project they belong to: another window may have opened another project since,
+  // and it does not always share this storage (the desktop window and a browser do not). url null: not read yet.
+  const savedTarget = () => { const s = store.get("bw-target", null); return s && s.url && s.project === project.id ? String(s.url) : ""; };
+  const home = { url: null, add: true, edit: false, err: "", opened: false, busy: false, hosts: null, recent: null, tried: false, sig: "" };
   // Another project: its own target, its own first steps.
   function projectChanged() {
-    for (const k of ["bw-target", "bw-home-skip"]) { try { localStorage.removeItem(k); } catch {} }
-    Object.assign(home, { url: "", add: true, edit: false, err: "", opened: false, busy: false, hosts: null, recent: null, tried: false, sig: "" });
+    Object.assign(home, { url: null, add: true, edit: false, err: "", opened: false, busy: false, hosts: null, recent: null, tried: false, sig: "" });
     refresh();
   }
   async function saveTarget() {
     const fail = (m) => { home.err = m; home.busy = false; draw(); const i = $("#home-url"); if (i) i.focus(); };
-    const raw = home.url.trim();
+    const raw = home.url.trim(), { gen } = project;
     if (!raw) return fail(t("home.eEmpty"));
     if (!/^https?:\/\//i.test(raw)) return fail(t("home.eScheme"));
     if (/\s/.test(raw)) return fail(t("home.eUrl"));
@@ -470,13 +472,14 @@ window.bwUi = (() => {
       home.busy = true; draw();
       // the engine adds it to what is saved, and refuses a host that an exclusion keeps out
       const r = await ssJson("/api/scope/hosts", "POST", { host, scope_enabled: true }).catch(() => null);
+      if (gen !== project.gen) return;      // another project was opened meanwhile: this target is not its
       if (!r) return fail(t("js.down"));
       if (!r.ok) return fail(agDetail(r.data) || t("js.errorWord"));
       applyScope(r.data.config);
       tell(t(r.data.added ? "home.scopeAdded" : "home.scopeHad", { host, by: vis(r.data.covered_by) }));
     }
     Object.assign(home, { err: "", busy: false, edit: false });
-    store.set("bw-target", raw);
+    store.set("bw-target", { url: raw, project: project.id });
     draw();
     const n = $("#home-open"); if (n) n.focus();
   }
@@ -489,7 +492,7 @@ window.bwUi = (() => {
     draw();
   }
   function steps() {
-    const target = home.url && !home.edit && store.get("bw-target", "") === home.url;
+    const target = home.url && !home.edit && savedTarget() === home.url;
     const step = (n, k, state, ...kids) => el("section", { class: "card step " + state },
       el("div", { class: "no" }, state === "done" ? icon("check") : null, t("home.step", { n }) + (state === "done" ? " · " + t("home.done") : "")),
       el("h2", { text: t(k) }), el("p", { text: t(k + "d") }), el("div", { class: "do" }, ...kids));
@@ -556,7 +559,7 @@ window.bwUi = (() => {
     if (cfg && !scoped()) wait(t("home.wScope"), t("home.wScopeD"), "scope");
     if (c.high) wait(t("home.wHigh", { n: c.high }), t("nav.issues"), "issues", () => { go("issues"); $("#is-sev").value = "high"; issRender(); });
     // status of the latest answers
-    const cls = [["home.st2", (f) => f.status_code >= 200 && f.status_code < 300], ["home.st3", (f) => f.status_code >= 300 && f.status_code < 400], ["home.st4", (f) => f.status_code >= 400 && f.status_code < 500],
+    const cls = [["home.st2", (f) => f.status_code >= 200 && f.status_code < 300], ["home.st3", (f) => f.status_code >= 300 && f.status_code < 400], ["home.st4", (f) => f.status_code >= 400 && f.status_code < 500 && f.source !== "blocked"],
       ["home.st5", (f) => f.status_code >= 500], ["home.stE", (f) => !(f.status_code >= 200) && f.source !== "blocked"], ["home.stB", (f) => f.source === "blocked"]];
     const bars = el("div", { class: "bars" }, el("p", { class: "hint", text: t("home.statN", { n: num(rec.length) }) }));
     for (const [k, is] of cls) {
@@ -581,7 +584,7 @@ window.bwUi = (() => {
           card("home.wait4", null, w.length ? el("div", { class: "rows" }, ...w) : none(t(asked && iss.counts ? "home.nothing" : "home.unread"))),
           rec.length ? card("home.stat", null, bars) : null))];
   }
-  const isNew = () => !store.get("bw-home-skip", false) && home.hosts && !home.hosts.some((h) => h.requests) && !home.recent.length;
+  const isNew = () => (project.id === null || store.get("bw-home-skip", null) !== project.id) && home.hosts && !home.hosts.some((h) => h.requests) && !home.recent.length;
   function draw() {
     if (!active("home")) return;
     const picked = window.getSelection();
@@ -590,9 +593,10 @@ window.bwUi = (() => {
       if (home.tried) { home.sig = ""; $("#home-body").replaceChildren(el("p", { class: "hint", role: "status", text: t("home.noRead") })); }
       return;
     }
+    if (home.url === null) home.url = savedTarget();
     const first = isNew();
     const sig = getLang() + JSON.stringify(first
-      ? [1, home.add, home.edit, home.err, home.opened, home.busy, store.get("bw-target", ""), cfg && [cfg.scope_enabled, cfg.allowed_hosts]]
+      ? [1, home.add, home.edit, home.err, home.opened, home.busy, savedTarget(), cfg && [cfg.scope_enabled, cfg.allowed_hosts]]
       : [2, home.hosts, home.recent.map((f) => [f.id, f.status_code, f.error]), iss.items.map((i) => [i.id, i.status]), iss.counts, waiting.length, ic.pending.length, scoped(), $("#is-passive").checked, asked]);
     if (sig === home.sig) return;
     home.sig = sig;
@@ -600,7 +604,7 @@ window.bwUi = (() => {
     const acts = $("#home-acts"), box = $("#home-body");
     keepFocus($("#pane-home"), () => {
       acts.textContent = ""; box.textContent = "";
-      acts.append(first ? el("button", { text: t("home.skip"), onclick: () => { store.set("bw-home-skip", true); draw(); } })
+      acts.append(first ? el("button", { text: t("home.skip"), onclick: () => { store.set("bw-home-skip", project.id); draw(); } })
         : el("button", { class: "pri bi i-browser", text: t("home.open"), onclick: () => $("#open-browser").click() }));
       box.append(...(first ? steps() : overview()).filter(Boolean));
     });
@@ -609,7 +613,9 @@ window.bwUi = (() => {
   function soon() { clearTimeout(timer); timer = setTimeout(draw, 60); }
   async function refresh() {
     if (!active("home")) return;
+    const { gen } = project;
     const [m, f] = await Promise.all([getJson("/api/sitemap"), getJson("/api/flows?limit=" + HIST_LIMIT)]);
+    if (gen !== project.gen || (f && !projectSame(f.project))) return;      // the project that was open before
     if (m) home.hosts = m.hosts;
     if (f) home.recent = f.flows;
     home.tried = true;

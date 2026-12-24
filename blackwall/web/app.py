@@ -154,6 +154,7 @@ async def _passive_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(security.purge_expired)     # an expired agent token's jobs stop, also when nobody calls
+            await asyncio.to_thread(agentpolicy.stop_overdue)   # ... and those of one whose time budget is over
             last.pop("agent token expiry", None)
         except Exception as exc:  # noqa: BLE001 — keep the loop alive
             _loop_error(last, "agent token expiry", exc)
@@ -242,7 +243,7 @@ _ERR_EN = {
     "Bulgu bulunamadı": "Issue not found",
     "Proje bulunamadı": "Project not found",
     "Eklenti bulunamadı": "Plugin not found",
-    "kind report | har | json | issues olmalı": "kind must be report | har | json | issues",
+    "kind report | har | json | issues | draft olmalı": "kind must be report | har | json | issues | draft",
     "Dosya çok büyük": "File too large",
     "Geçersiz HAR (JSON değil)": "Invalid HAR (not JSON)",
     "min_sev high | medium | low | info olmalı": "min_sev must be high | medium | low | info",
@@ -298,6 +299,8 @@ _ERR_RE = (
     (re.compile(r"^Toplam istek sayısı (\d+), üst sınır (\d+)\. "
                 r"Payload listelerini küçültün\.$"),
      r"Total requests \1, limit \2. Reduce your payload lists."),
+    (re.compile(r"^DOM taraması en çok (\d+) URL alır, (\d+) verildi\. Listeyi bölün\.$"),
+     r"A DOM scan takes at most \1 URLs, \2 were given. Split the list."),
     (re.compile(r"^repeat en çok (\d+) olabilir$"), r"repeat can be at most \1"),
 )
 
@@ -335,10 +338,12 @@ def _agent_job_state(kind: str, job_id: str) -> Optional[str]:
 agentpolicy.set_job_lookup(_agent_job_state)
 
 
-def _agent_job_cancel(kind: str, job_id: str) -> None:
-    """Stop a job the agent policy says must end (its token was revoked or expired)."""
+def _agent_job_cancel(kind: str, job_id: str, why: str = "") -> None:
+    """Stop a job the agent policy says must end (its token was revoked or expired, or ``why``)."""
     job = (INTRUDER_JOBS if kind == "intruder" else TARGET_JOBS if kind == "target" else TOOL_JOBS).get(job_id)
     if job and job["state"] == "running":
+        if why:
+            job["stopped"] = why
         job["state"] = "cancelled"
 
 

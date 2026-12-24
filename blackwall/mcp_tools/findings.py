@@ -62,7 +62,8 @@ def record_finding(
             data that belongs to identity B", so it needs three requests you sent yourself:
             ``flow_id``: A's exploit request (e.g. GET /order/2 with A's cookie). ``control_flow_id``:
             the SAME request (method, URL, body byte-identical) sent with the session of a THIRD
-            logged-in account (neither A nor B; a logged-out control is refused) that gets the same
+            logged-in account (neither A nor B, nor A's session with another language / workspace
+            cookie; a logged-out control is refused) that gets the same
             kind of answer (same status class: a missing id or a login page is no control) without
             the marker; required when ``flow_id`` carries a session. When every logged-in user sees
             the data, the control sees it too: no proof. ``owner_flow_id``: B's OWN view of the
@@ -92,7 +93,8 @@ def record_finding(
             is the payload that is in the request of ``flow_id`` (contains one of ``< > " '``), the
             control is the same request with that one parameter value changed, and the marker must
             come back verbatim, unencoded, in a text/html response and not in the control. It must leave
-            the place it lands in.
+            the place it lands in; in the text of the page it must bring an event handler or a script
+            (``<img src=x onerror=alert(1)>``, ``<script>alert(1)</script>``; a plain ``<b>`` runs nothing).
           - ``oast`` (SSRF, blind injection, out-of-band): ``{"kind": "oast", "flow_id": N,
             "oast_id": "<label>"}``. A HUMAN must have started the OAST session (you cannot); take the
             first DNS label (33 chars) of a payload URL from ``check_oast`` ``subdomains`` and put it
@@ -124,7 +126,8 @@ def record_finding(
             letters / digits. Each true needs a false twin that is the same text with that comparison
             flipped (any other comparison unchanged), the two trues (and the two falses) use
             DIFFERENT literals (``1=1`` and ``2=2``, not ``1=1`` and ``1==1``), the original value
-            holds no comparison and each of the four values STARTS with it (the payload is the original
+            holds no comparison and each of the four values STARTS with it (XML / multipart: the same body
+            with the condition added after the field's value; the payload is the original
             with the condition added: ``1`` / ``1 AND 1=1``; template injection: original ``1``, values
             ``1{% if 1 == 1 %}{% else %}2{% endif %}``, then ``2 == 2``, ``1 == 2``, ``2 == 3``: a true condition
             must add nothing to the page, so ``1{{1==1}}`` fails), and no two of the four values may differ in more than 24 characters
@@ -155,7 +158,7 @@ def record_finding(
             same identity as the actions and the reset, answering 2xx before AND after (pick a page whose
             CONTENT changes). ``S`` (optional) restores your own change. Sequence: reset -> read ->
             control -> read -> exploit -> read -> read, and with a reset a second round (reset -> read
-            -> exploit -> read). The marker (6+ characters) must be absent from the early reads and
+            -> exploit -> read); without a reset one round with more reads (3, 3 and 4: 12 requests). The marker (6+ characters) must be absent from the early reads and
             present in the late ones, and control and exploit must answer the same status class. The
             marker must be a CONSEQUENCE: it may not appear (raw, URL-decoded, JSON-unescaped, base64) in
             any request, may not contain the value (4+ characters) of the differing parameter, and may
@@ -248,7 +251,8 @@ def verify_finding(id: int) -> dict:
     (an access-mode replay_marker without ``owner_flow_id`` or without a session, a differential whose
     values do not flip a literal comparison) becomes a candidate with the reason; record it again with
     the proof asked for. A proven finding whose verification could not start (approval, budget, policy, another
-    run's flows, scope) stays proven: ``proof_result.passed`` is false there and ``reason`` says why. A proof flow whose Host header names a host outside the scope is replayed only
+    run's flows, scope, verification limit, busy, proof flows gone from History, no OAST session), or whose requests a
+    session rule / global header changed on their way, stays proven: ``proof_result.passed`` is false there and ``reason`` says why. A proof flow whose Host header names a host outside the scope is replayed only
     when you sent it yourself with send_request(allow_foreign_host=True) (excluded / local names never).
     The finding's host must be in ``BLACKWALL_ALLOWED_HOSTS``.
     """

@@ -25,6 +25,7 @@ from typing import Optional
 from mitmproxy import ctx, http
 from mitmproxy.http import Headers
 from mitmproxy.addons.next_layer import NeedsMoreData, NextLayer
+from mitmproxy.net import encoding
 from mitmproxy.proxy.layer import NextLayer as NextLayer_
 from mitmproxy.net.tls import starts_like_tls_record
 from mitmproxy.proxy import layers
@@ -32,9 +33,12 @@ from mitmproxy.proxy.layers.http import HTTPMode
 
 import json
 import re
+from urllib.parse import urlsplit
 
-from blackwall import agentpolicy, config, db, dommon, hostguard, intercept, matchreplace, netcfg, netguard, plugins, session
+from blackwall import agentpolicy, config, db, dommon, hostguard, intercept, matchreplace, mitmfix, netcfg, netguard, plugins, session
 from blackwall.plugin_api import Request as PRequest, Response as PResponse
+
+mitmfix.apply()
 
 DROPPED_REASON = "DROPPED (intercept)"
 # Blackwall's own browser (JS crawler) marks its requests with this header so they are
@@ -80,6 +84,55 @@ def _raw_headers(pairs) -> Headers:
                     for k, v in pairs])
 
 
+def _shown_host(msg) -> Optional[bytes]:
+    """HTTP/2 and HTTP/3 name the host in ``:authority``, not in a header. Intercept, rules and plugins get it as a
+    Host line; ``_put_headers`` takes it back. None: nothing to add."""
+    if isinstance(msg, http.Request) and (msg.is_http2 or msg.is_http3) and "host" not in msg.headers:
+        return msg.data.authority or None
+    return None
+
+
+def _put_headers(msg, headers: Headers, shown: Optional[bytes]) -> None:
+    """Set edited headers. ``shown``: what ``_shown_host`` gave before the edit. A changed or added Host becomes the
+    ``:authority`` (both together are refused by servers); with the line deleted the old one stays."""
+    if shown is not None:
+        if msg.is_http2 or msg.is_http3:
+            hosts = [v.strip() for k, v in headers.fields if k.lower() == b"host"]
+            new = next((v for v in reversed(hosts) if v and v != shown), None)
+            if new is not None:
+                msg.data.authority = new
+            headers = Headers([(k, v) for k, v in headers.fields if k.lower() != b"host"])
+        else:
+            msg.data.authority = b""        # the first line was changed to HTTP/1, where Host is a header
+    msg.headers = headers
+
+
+def _encode_body(msg, body: bytes) -> bytes:
+    """``body`` in the Content-Encoding the message names; as it is when that is not one we can apply."""
+    try:
+        return encoding.encode(body, msg.headers.get("content-encoding", "").strip().lower() or "identity")
+    except Exception:  # noqa: BLE001
+        return body
+
+
+def _set_body(msg, body: bytes, decoded_ok: bool) -> None:
+    """An edited body, in the form ``_body_for_edit`` gave it."""
+    msg.raw_content = _encode_body(msg, body) if decoded_ok else body
+    if "transfer-encoding" not in msg.headers:
+        msg.headers["content-length"] = str(len(msg.raw_content))
+
+
+def _bodyless(flow: http.HTTPFlow) -> bool:
+    """An answer that ends with its headers: bytes after them would be read as the next answer."""
+    status = flow.response.status_code
+    return flow.request.method.upper() == "HEAD" or status < 200 or status in (204, 304)
+
+
+def _note(flow: http.HTTPFlow, text: str) -> None:
+    """Told on the flow's History row: the proxy's own output is seen by nobody."""
+    flow.metadata.setdefault("bw_notes", []).append(text)
+
+
 class _StreamCopy:
     """``response.stream`` of an event stream: every chunk goes to the client as it arrives, a bounded copy stays
     for History."""
@@ -89,12 +142,13 @@ class _StreamCopy:
         self.cut = False
         self.project: Optional[str] = None  # the project open when the stream began (db.project_id)
         self.skipped: list[str] = []        # what could not act on the body because it was not held back
+        self.bodyless = False               # a rule changed the status to one without a body: nothing is passed on
 
-    def __call__(self, chunk: bytes) -> bytes:
+    def __call__(self, chunk: bytes) -> bytes | list:
         room = db.MAX_DECODED_BODY - len(self.data)
         self.data += chunk[:room]
         self.cut = self.cut or len(chunk) > room
-        return chunk
+        return [] if self.bodyless else chunk
 
     def note(self) -> Optional[str]:
         out = []
@@ -411,6 +465,10 @@ class BlackwallAddon:
         elif strip_cookie(flow.request.headers):
             ctx.log.info("Blackwall: removed the UI token cookie from a proxied request")
         self.__dict__.setdefault("tunnels", {})[flow.client_conn.id] = f"{flow.request.host}:{flow.request.port}"
+        try:
+            flow.metadata["bw_project"] = db.project_id(self.conn)
+        except Exception:  # noqa: BLE001 - unknown: treated as the project that is open when the answer comes
+            pass
         if tag in TOOL_SOURCES:
             flow.metadata["bw_source"] = tag
         if flow.request.host == dommon.REPORT_HOST:
@@ -450,9 +508,18 @@ class BlackwallAddon:
                 {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"},
             )
             return
+        if not agent and flow.metadata.get("bw_nostore"):
+            # Blackwall's own UI in the proxied browser: passed on as it is. Held, it could not even show the held
+            # message or turn Intercept off.
+            flow.metadata["bw_own_ui"] = True
+            return
+        self._dom_fresh_page(flow, cfg)
         # In scope: apply the configured global headers (overwrite same-named).
         for name, value in config.active_headers(cfg):
-            flow.request.headers[name] = value
+            if name.lower() == "host":
+                flow.request.host_header = value        # (HTTP/2: the :authority)
+            else:
+                flow.request.headers[name] = value
         self._match_replace(flow, "req", cfg)
         self._plugins_request(flow)
         if agent:
@@ -461,6 +528,10 @@ class BlackwallAddon:
             if late:
                 self._block(flow, f"Blocked by Blackwall: {late}.\n")
                 return
+        elif not config.host_in_scope(flow.request.host, cfg):      # a plugin sent it to another host
+            self._block(flow, f"Blocked by Blackwall: host is out of scope"
+                              f"{config.out_of_scope_note(flow.request.host, cfg)}.\n")
+            return
         ic = cfg["intercept"]
         req = flow.request
         if ic["requests"] and intercept.matches(ic, req.host, req.method, req.path):
@@ -477,6 +548,9 @@ class BlackwallAddon:
             return
         if "text/event-stream" not in resp.headers.get("content-type", "").lower():
             return
+        if flow.metadata.get("bw_own_ui"):
+            resp.stream = True
+            return
         cfg = config.load()
         if self._hold_response(flow, cfg):
             return
@@ -486,6 +560,7 @@ class BlackwallAddon:
         except Exception as exc:  # noqa: BLE001 - the stream still goes to the client
             ctx.log.warn(f"Blackwall: project of an event stream not read: {exc}")
         self._match_replace(flow, "resp", cfg)      # (no body yet: only the first line and the headers)
+        copy.bodyless = _bodyless(flow)
         if any(r.get("enabled") and r["type"] == "resp_body" for r in cfg.get("match_replace") or []):
             copy.skipped.append("match & replace")
         if plugins.has("on_response"):
@@ -503,15 +578,29 @@ class BlackwallAddon:
         if isinstance(flow.response.stream, _StreamCopy):       # already with the client
             self._store(flow)
             return
+        if flow.metadata.get("bw_own_ui"):
+            return
         if not flow.metadata.get("blackwall_blocked"):
             cfg = config.load()
             self._match_replace(flow, "resp", cfg)
             self._plugins_response(flow)
             self._update_cookie_jar(flow, cfg)
-            if self._hold_response(flow, cfg):
+            if self._hold_response(flow, cfg) and self._same_project(flow):
                 await self._hold(flow, "response")
         self._store(flow)
         self._dom_inject(flow)
+
+    @staticmethod
+    def _dom_fresh_page(flow: http.HTTPFlow, cfg: dict) -> None:
+        """A page of a monitored host is asked for in full: after a 304 the browser shows its own copy, which has no
+        monitor script. Other resources keep their conditions."""
+        h = flow.request.headers
+        if not dommon.host_enabled(cfg["dom_monitor"], flow.request.host):
+            return
+        dest = h.get("sec-fetch-dest")
+        if dest in ("document", "iframe", "frame") if dest else "text/html" in h.get("accept", "").lower():
+            h.pop("if-none-match", None)
+            h.pop("if-modified-since", None)
 
     @staticmethod
     def _dom_inject(flow: http.HTTPFlow) -> None:
@@ -531,7 +620,8 @@ class BlackwallAddon:
             html = resp.get_text(strict=False)
             if not html or "__bwdom" in html:
                 return
-            resp.text = dommon.inject(html, st)
+            resp.text = dommon.inject(dommon.drop_meta_csp(html) if st["strip_csp"] else html, st)
+            resp.headers["cache-control"] = "no-store"      # the copy with the script is for this visit only
             if st["strip_csp"]:
                 for h in ("content-security-policy", "content-security-policy-report-only"):
                     resp.headers.pop(h, None)
@@ -543,6 +633,14 @@ class BlackwallAddon:
         after its headers. The request reached the target either way, so it is stored."""
         self._store(flow)
 
+    def _same_project(self, flow: http.HTTPFlow) -> bool:
+        """Is the project the request was made in still open? (Not known counts as yes.)"""
+        began = flow.metadata.get("bw_project")
+        try:
+            return began is None or began == db.project_id(self.conn)
+        except Exception:  # noqa: BLE001
+            return True
+
     def _store(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("bw_stored") or flow.metadata.get("bw_nostore"):
             return
@@ -550,10 +648,17 @@ class BlackwallAddon:
         req = flow.request
         resp = flow.response
         blocked = bool(flow.metadata.get("blackwall_blocked"))
-        note = None
+        if not self._same_project(flow):
+            ctx.log.warn(f"Blackwall: flow not stored, another project was opened meanwhile: {req.pretty_url}")
+            return
+        notes = list(flow.metadata.get("bw_notes") or [])
+        if big := flow.metadata.get("bw_body_too_large"):
+            notes.append(f"body larger than {db.MAX_DECODED_BODY} bytes (on the wire or decoded); not applied to it: "
+                         + ", ".join(dict.fromkeys(big)))
         if resp is not None and isinstance(resp.stream, _StreamCopy):
             resp.raw_content = bytes(resp.stream.data)
-            note = resp.stream.note()
+            if text := resp.stream.note():
+                notes.insert(0, text)
             # What came before New project / Open project belongs to the project that was closed (as a held message)
             try:
                 same = resp.stream.project == db.project_id(self.conn)
@@ -588,15 +693,15 @@ class BlackwallAddon:
                 req_headers=self._header_text(req),
                 req_body=req.raw_content,
                 status_code=resp.status_code if resp else None,
-                reason=resp.reason if resp else None,
+                reason=db.header_text(resp.data.reason) if resp else None,
                 resp_headers=self._header_text(resp) if resp else None,
                 resp_body=resp.raw_content if resp else None,
                 duration_ms=duration_ms,
                 error=error,
                 created_at=req.timestamp_start,
             )
-            if note:
-                db.annotate_flow(self.conn, flow_id, None, note)
+            if notes:
+                db.annotate_flow(self.conn, flow_id, None, db.wire_text("; ".join(dict.fromkeys(notes)))[:2000])
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store HTTP flow: {exc}")
 
@@ -683,8 +788,47 @@ class BlackwallAddon:
         return True, body, decoded_ok
 
     @staticmethod
+    def _reframe(flow: http.HTTPFlow, msg, before: Headers, what: str) -> None:
+        """The headers were rewritten (``before``: the old ones), the body was not. Whoever did it saw the body decoded
+        and in one piece, so it is put into the new Content-Encoding, and gets a length when the header that told it
+        is gone. A Content-Length written on purpose stays."""
+        def label(headers) -> str:
+            return headers.get("content-encoding", "").strip().lower()
+        raw, recoded = msg.raw_content, False
+        if label(before) != label(msg.headers) and raw != b"":
+            after, msg.headers = msg.headers, before
+            ok, body, decoded_ok = BlackwallAddon._body_for_edit(flow, msg, f"change of Content-Encoding ({what})")
+            msg.headers = after
+            if raw is None or not ok:       # an event stream, or too large: the body stays, so its label does too
+                msg.headers.set_all("content-encoding", before.get_all("content-encoding"))
+            elif decoded_ok:
+                msg.raw_content = _encode_body(msg, body or b"")
+                recoded = True
+        if not msg.raw_content or "transfer-encoding" in msg.headers:
+            return
+        length = msg.headers.get("content-length")
+        if (length is None and ("content-length" in before or "transfer-encoding" in before)) or (
+                recoded and length is not None and length == before.get("content-length")):
+            msg.headers["content-length"] = str(len(msg.raw_content))
+
+    @staticmethod
+    def _end_at_headers(flow: http.HTTPFlow) -> None:
+        """The status was changed to one without a body (200 -> 204)."""
+        resp = flow.response
+        if not _bodyless(flow):
+            return
+        if resp.raw_content:
+            resp.raw_content = b""
+        resp.trailers = None
+        no_length = resp.status_code < 200 or resp.status_code == 204
+        if no_length or flow.request.method.upper() != "HEAD":
+            resp.headers.pop("transfer-encoding", None)     # else the last chunk is still written
+        if no_length:       # (HEAD and 304 may name the length the body would have)
+            resp.headers.pop("content-length", None)        # HTTP/2 clients refuse the answer
+
+    @staticmethod
     def _match_replace(flow: http.HTTPFlow, kind: str, cfg: dict) -> None:
-        rules = cfg.get("match_replace") or []
+        rules = [r for r in cfg.get("match_replace") or [] if r.get("enabled") and r["type"].startswith(kind)]
         if not rules:
             return
         msg = flow.request if kind == "req" else flow.response
@@ -693,32 +837,40 @@ class BlackwallAddon:
         if kind == "req":
             start = f"{msg.method} {msg.path} {msg.http_version}"
         else:
-            start = f"{msg.http_version} {msg.status_code} {msg.reason}"
-        ok, body, decoded_ok = BlackwallAddon._body_for_edit(flow, msg, f"match & replace ({kind})")
-        if not ok:
-            return
+            start = f"{msg.http_version} {msg.status_code} {db.header_text(msg.data.reason)}"
+        body, decoded_ok = None, True       # None: body rules do not act
+        if any(r["type"].endswith("_body") for r in rules) and not (kind == "resp" and flow.request.method == "HEAD"):
+            _ok, body, decoded_ok = BlackwallAddon._body_for_edit(flow, msg, f"match & replace ({kind})")
         try:
-            new_start, headers, new_body, changed = matchreplace.apply(
-                rules, kind, start, list(msg.headers.items(multi=True)), body)
+            shown, before = _shown_host(msg), msg.headers
+            headers = list(before.items(multi=True))
+            if shown is not None:
+                headers.insert(0, ("Host", shown.decode("utf-8", "surrogateescape")))
+            skipped: list[str] = []
+            new_start, headers, new_body, changed = matchreplace.apply(rules, kind, start, headers, body, skipped)
+            for text in skipped:
+                _note(flow, text)
             if not changed:
                 return
             if new_start != start:
-                if kind == "req":
-                    m, p, v = intercept.parse_request_line(new_start)
-                    msg.method, msg.path = m, p
-                    if v:
-                        msg.http_version = v
-                else:
-                    v, code, reason = intercept.parse_status_line(new_start)
-                    msg.status_code, msg.reason = code, reason
-            msg.headers = _raw_headers(headers)
-            if new_body is not body:
-                if decoded_ok:
-                    msg.content = new_body
-                else:
-                    msg.raw_content = new_body
-                    if "transfer-encoding" not in msg.headers:
-                        msg.headers["content-length"] = str(len(new_body))
+                try:
+                    if kind == "req":
+                        m, p, v = intercept.parse_request_line(new_start)
+                        msg.method, msg.path = m, p
+                        if v:
+                            msg.http_version = v
+                    else:
+                        v, code, reason = intercept.parse_status_line(new_start)
+                        msg.status_code, msg.data.reason = code, db.wire_bytes(reason)
+                except ValueError as exc:       # the other rules still act
+                    _note(flow, f"match & replace first-line rule not applied: {exc}")
+            _put_headers(msg, _raw_headers(headers), shown)
+            if new_body is not body and not (kind == "resp" and _bodyless(flow)):
+                _set_body(msg, new_body, decoded_ok)
+            else:
+                BlackwallAddon._reframe(flow, msg, before, "match & replace")
+            if kind == "resp":
+                BlackwallAddon._end_at_headers(flow)
             flow.metadata["bw_match_replace"] = True
         except Exception as exc:  # noqa: BLE001 — a bad rule must not break traffic
             ctx.log.warn(f"Blackwall: match & replace failed: {exc}")
@@ -728,21 +880,44 @@ class BlackwallAddon:
         if not plugins.has("on_request"):
             return
         r = flow.request
-        ok, before, _ = BlackwallAddon._body_for_edit(flow, r, "plugin on_request")
+        ok, before, decoded_ok = BlackwallAddon._body_for_edit(flow, r, "plugin on_request")
         if not ok:
             return
         try:
-            method, url, headers, body, changed = plugins.run_request(
-                "proxy", r.method, r.pretty_url, list(r.headers.items(multi=True)), before)
+            shown, old_headers, old_url = _shown_host(r), r.headers, r.pretty_url
+            pairs = list(old_headers.items(multi=True))
+            if shown is not None:
+                pairs.insert(0, ("Host", shown.decode("utf-8", "surrogateescape")))
+            method, url, headers, body, changed = plugins.run_request("proxy", r.method, old_url, pairs, before)
             if changed:
-                if url != r.pretty_url:
-                    r.url = url
+                if url != old_url:
+                    BlackwallAddon._plugin_url(r, old_url, url)
                 r.method = method
-                r.headers = _raw_headers(headers)
+                _put_headers(r, _raw_headers(headers), shown)
                 if (body or b"") != (before or b""):
-                    r.content = body or b""
+                    _set_body(r, body or b"", decoded_ok)
+                else:
+                    BlackwallAddon._reframe(flow, r, old_headers, "plugin")
         except Exception as exc:  # noqa: BLE001
             ctx.log.warn(f"Blackwall: plugin on_request failed: {exc}")
+
+    @staticmethod
+    def _plugin_url(r: http.Request, old: str, new: str) -> None:
+        """The URL a plugin sees names the Host header, which need not be the address the request is dialled to. Only
+        a plugin that changed the host, port or scheme moves the request to another server."""
+        def server(url: str) -> tuple:
+            u = urlsplit(url)
+            return u.scheme, u.hostname, u.port or {"https": 443, "http": 80}.get(u.scheme)
+        prefix = old[:-len(r.path)] if old.endswith(r.path) else old
+        if new.startswith(prefix) and new[len(prefix):][:1] in ("/", "?", "#", ""):
+            path = new[len(prefix):]        # (whatever the Host header holds, also what is no host at all)
+        elif server(old) == server(new):
+            path = re.sub(r"^[^:/?#]+://[^/?#]*", "", new)
+        else:
+            r.url = new
+            return
+        path = path if path.startswith("/") else "/" + path
+        r.path = re.sub(r"\s", lambda c: f"%{ord(c.group()):02X}", path, flags=re.ASCII)
 
     @staticmethod
     def _plugins_response(flow: http.HTTPFlow) -> None:
@@ -750,20 +925,26 @@ class BlackwallAddon:
             return
         r, s = flow.request, flow.response
         ok_req, req_body, _ = BlackwallAddon._body_for_edit(flow, r, "plugin on_response (request body)")
-        ok_resp, resp_body, _ = BlackwallAddon._body_for_edit(flow, s, "plugin on_response")
+        ok_resp, resp_body, decoded_ok = BlackwallAddon._body_for_edit(flow, s, "plugin on_response")
         if not (ok_req and ok_resp):
             return
         try:
             req = PRequest(r.method, r.pretty_url, [[k, v] for k, v in r.headers.items(multi=True)],
                            req_body or b"")
-            resp = PResponse(s.status_code, s.reason, [[k, v] for k, v in s.headers.items(multi=True)],
+            resp = PResponse(s.status_code, db.header_text(s.data.reason), [[k, v] for k, v in s.headers.items(multi=True)],
                              resp_body or b"")
             before_body = resp.body
             if plugins.run_response("proxy", req, resp):
-                s.status_code, s.reason = resp.status, resp.reason
+                old_headers = s.headers
+                s.status_code, s.data.reason = resp.status, db.wire_bytes(resp.reason)
                 s.headers = _raw_headers(resp.headers)
-                if resp.body != before_body:
-                    s.content = resp.body
+                if resp.body != before_body and not _bodyless(flow):
+                    _set_body(s, resp.body, decoded_ok)
+                else:
+                    BlackwallAddon._reframe(flow, s, old_headers, "plugin")
+                if resp.body != before_body and _bodyless(flow):
+                    _note(flow, "plugin on_response: the body was not sent, an answer to HEAD and a 1xx, 204 or 304 has none")
+                BlackwallAddon._end_at_headers(flow)
         except Exception as exc:  # noqa: BLE001
             ctx.log.warn(f"Blackwall: plugin on_response failed: {exc}")
 
@@ -776,7 +957,7 @@ class BlackwallAddon:
             # shared jar would mix their sessions (newest wins per name).
             return
         set_cookies = flow.response.headers.get_all("set-cookie")
-        if set_cookies:
+        if set_cookies and self._same_project(flow):
             try:
                 session.jar_store(self.conn, flow.request.host, flow.request.path,
                                   [db.wire_text(c) for c in set_cookies])
@@ -792,8 +973,11 @@ class BlackwallAddon:
         headers = self._header_text(msg)
         if phase == "request":
             start = f"{msg.method} {db.header_text(msg.data.path)} {msg.http_version}"
+            shown = _shown_host(msg)
+            if shown is not None:
+                headers.insert(0, ("Host", db.header_text(shown)))
         else:
-            start = f"{msg.http_version} {msg.status_code} {msg.reason}"
+            start = f"{msg.http_version} {msg.status_code} {db.header_text(msg.data.reason)}"
         ok, body, decoded_ok = self._body_for_edit(flow, msg, f"intercept ({phase})")
         if not ok:
             return
@@ -874,6 +1058,7 @@ class BlackwallAddon:
                     enc: str, decoded_ok: bool, edited: str) -> None:
         new_head, new_body = intercept.diff_edit(head, body, enc, edited)
         msg = flow.request if phase == "request" else flow.response
+        before, shown = msg.headers, _shown_host(msg)
         if new_head is not None:
             start, headers = new_head
             if phase == "request":
@@ -884,17 +1069,18 @@ class BlackwallAddon:
                     msg.http_version = version
             else:
                 version, code, reason = intercept.parse_status_line(start)
-                msg.status_code, msg.reason = code, reason
+                msg.status_code, msg.data.reason = code, db.wire_bytes(reason)
                 if version:
                     msg.http_version = version
-            msg.headers = Headers([(db.wire_bytes(k), db.wire_bytes(v)) for k, v in headers])
-        if new_body is not None:
-            if decoded_ok:
-                msg.content = new_body          # re-applies Content-Encoding, fixes Content-Length
-            else:
-                msg.raw_content = new_body
-                if "transfer-encoding" not in msg.headers:
-                    msg.headers["content-length"] = str(len(new_body))
+            _put_headers(msg, Headers([(db.wire_bytes(k), db.wire_bytes(v)) for k, v in headers]), shown)
+        if new_body is not None and not (phase == "response" and _bodyless(flow)):
+            _set_body(msg, new_body, decoded_ok)        # re-applies Content-Encoding, fixes Content-Length
+        else:
+            BlackwallAddon._reframe(flow, msg, before, "intercept")
+        if phase == "response":
+            if new_body and _bodyless(flow):
+                _note(flow, "intercept: the body was not sent, an answer to HEAD and a 1xx, 204 or 304 has none")
+            BlackwallAddon._end_at_headers(flow)
 
     # -- Injection queue ----------------------------------------------------
     def running(self) -> None:

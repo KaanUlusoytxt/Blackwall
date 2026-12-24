@@ -117,16 +117,30 @@ def _proxy_host(proxy: str) -> str:
     return hostport.rsplit(":", 1)[0] if hostport.count(":") == 1 else hostport
 
 
+_running: "set[Browser]" = set()
+
+
+def close_all() -> None:
+    """Shutdown: end every browser that still runs and delete its temporary profile. A call that waits for one fails."""
+    for b in list(_running):
+        with contextlib.suppress(Exception):        # still starting, or its own thread closes it right now
+            b.close()
+
+
 class Browser:
+    dismiss_dialogs = False
+
     def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
                  extra_args: Optional[list[str]] = None, timeout: float = 20.0,
                  headless: bool = True, profile_dir: Optional[str] = None,
-                 isolate_services: bool = True, spki: Optional[str] = None) -> None:
+                 isolate_services: bool = True, spki: Optional[str] = None, dismiss_dialogs: bool = False) -> None:
         """``headless=False`` opens a visible window (user and agent share it); ``profile_dir``
         makes the profile persistent (kept on close); ``isolate_services=False`` sends the
         browser's Google service hosts through the proxy too instead of blocking them.
         ``spki`` (base64 SHA-256 of the mitmproxy CA's public key) trusts only that CA instead
-        of ignoring every certificate error."""
+        of ignoring every certificate error. ``dismiss_dialogs`` answers every JavaScript dialog at once
+        (nobody sits in front of a scan; an open dialog freezes the page until it is answered)."""
+        self.dismiss_dialogs = dismiss_dialogs
         self.binary = binary or browser.find_browser()
         if not self.binary:
             raise CDPError("No Chromium/Chrome found on the system (install chromium or google-chrome).")
@@ -207,6 +221,7 @@ class Browser:
         self._log = open(self._log_path, "wb")
         self.proc = subprocess.Popen(args, close_fds=False, preexec_fn=child_fds,
                                      stdin=subprocess.DEVNULL, stdout=self._log, stderr=self._log)
+        _running.add(self)
         os.close(to_child_r)
         os.close(from_child_w)
         self._w = os.fdopen(to_child_w, "wb", buffering=0)
@@ -263,6 +278,19 @@ class Browser:
                 if b"\\ud" in raw.lower():       # an escaped surrogate: a half emoji, or a whole one
                     msg = _whole_text(msg)
                 self._push(msg)
+                if self.dismiss_dialogs and msg.get("method") == "Page.javascriptDialogOpening":
+                    self._dismiss(msg)
+
+    def _dismiss(self, ev: dict) -> None:
+        """Answer a dialog without waiting for the reply: this runs in the thread that reads the replies. "Leave
+        this page?" gets a yes (the navigation is ours), everything else a no."""
+        accept = (ev.get("params") or {}).get("type") == "beforeunload"
+        with self._lock:
+            self._next += 1
+            msg = {"id": self._next, "method": "Page.handleJavaScriptDialog", "params": {"accept": accept},
+                   "sessionId": ev.get("sessionId")}
+            with contextlib.suppress(OSError, ValueError):       # the browser is gone
+                self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
 
     def _push(self, msg: dict) -> None:
         with self._cond:
@@ -386,6 +414,7 @@ class Browser:
                 f.close()
         if not self.persistent:
             shutil.rmtree(self.profile, ignore_errors=True)
+        _running.discard(self)
 
     def alive(self) -> bool:
         return self.proc.poll() is None and not self._closed

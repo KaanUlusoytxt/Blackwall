@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Optional
 
@@ -10,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import config, db, hostguard, httpsend, netguard, raw, rawrequest, session, tools, wsclient
-from blackwall.web.common import _agent_names_or_403, _require_scope, _scope_hook
+from blackwall.web.common import TwoLanguageError, _agent_names_or_403, _require_scope, _scope_hook, other_project
 
 router = APIRouter()
 
@@ -60,6 +61,8 @@ def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, in
         scheme, (host, port) = "https", tools.clean_host(tools.host_header(headers))
     if not host:
         raise ValueError("no target: fill in the target or a Host header")
+    if port is not None and not 1 <= port <= 65535:       # the resolver would wrap it to another port
+        raise ValueError(f"port {port} is not 1-65535")
     # an IPv6 literal without its brackets, as scope entries and sockets take it
     return scheme, raw._unbracket(host), port or (443 if scheme == "https" else 80)
 
@@ -67,18 +70,22 @@ def _repeater_target(target: Optional[str], headers: list) -> tuple[str, str, in
 def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
     """The header lines of an editor text, parsed loosely (name: value), for the connect-target rule."""
     return [(k.strip(), v.strip()) for k, c, v in
-            (h.partition(":") for h in raw_text.replace("\r\n", "\n").split("\n\n", 1)[0].split("\n")[1:])
+            (h.partition(":") for h in rawrequest._split(raw_text)[1])
             if c]
+
+
+_BLANK = re.compile(r"[\x00-\x20\x7f]")       # what no URL can hold
 
 
 def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exact_body: Optional[bytes] = None) -> dict:
     """Send the editor text byte for byte (rawrequest) and record it in History. ``exact_body``: the body of a
     structured call, sent as it is (its line endings are data, not an editor's)."""
-    line = reqdata.raw.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
+    line = rawrequest._split(reqdata.raw)[0]
     parts = line.split()
     if len(parts) < 2:
-        raise HTTPException(400, f"invalid request line: {line!r} (expected 'METHOD target [HTTP/x]')")
-    method, target = parts[0], parts[1]
+        raise TwoLanguageError(400, f"Geçersiz istek satırı: {line!r} (beklenen: 'METOT hedef [HTTP/x]')",
+                               f"invalid request line: {line!r} (expected 'METHOD target [HTTP/x]')")
+    method, target = parts[0], rawrequest.line_target(line)      # History shows the whole target, spaces included
     loose = _raw_loose_headers(reqdata.raw)
     try:
         scheme, host, port = _repeater_target(reqdata.target, loose)
@@ -102,7 +109,17 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     except OSError as exc:
         error = f"{type(exc).__name__}: {exc}"
     duration_ms = (time.time() - started) * 1000.0
+    error = error or next((n for n in notes if n.startswith("response truncated: ")), None)
     version, status, reason, resp_headers, resp_body = rawrequest.parse_response(data)
+    # A chunked answer is shown without its framing, as on the normal path (Content-Encoding could not be undone
+    # through it). Framing that is odd, cut short or followed by more bytes is a smuggling clue: left as received.
+    te = ",".join(v for k, v in resp_headers if k.lower() == "transfer-encoding")
+    if te.rsplit(",", 1)[-1].strip().lower() == "chunked" and method.upper() != "HEAD" and status not in (204, 304):
+        plain = rawrequest.dechunk(resp_body)
+        if plain is not None:
+            resp_body, extra = plain
+            notes.append("chunked framing removed from the response body"
+                         + (f"; it also carried: {'; '.join(extra)[:500]}" if extra else ""))
     head, _, body = wire.partition(b"\r\n\r\n")
     sent_headers = [(db.header_text(k).strip(tools.HTTP_WS), db.header_text(v).strip(tools.HTTP_WS)) for k, c, v in
                     (h.partition(b":") for h in head.split(b"\r\n")[1:]) if c]
@@ -111,8 +128,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     conn = db.connect()
     try:
         flow_id = db.insert_flow(
-            conn, source="repeater", method=method.upper(), scheme=scheme, host=host, port=port,
-            path=target, url=(origin + target) if target.startswith("/") else target,
+            conn, source="repeater", method=method, scheme=scheme, host=host, port=port,
+            path=target, url=(origin if target.startswith("/") else "") + _BLANK.sub(lambda c: f"%{ord(c.group()):02X}", target),
             http_version=version, req_headers=sent_headers, req_body=body or None,
             status_code=status, reason=reason, resp_headers=resp_headers if data else None,
             resp_body=resp_body if data else None, duration_ms=duration_ms, error=error,
@@ -150,7 +167,7 @@ def _structured_as_raw(method: str, url: str, headers: list, body: Optional[byte
     if u.scheme not in ("http", "https") or not u.host:
         return None
     target = httpsend.raw_target(url).decode("ascii")      # as written, like the httpx path
-    lines = [f"{method.upper()} {target} HTTP/1.1"]
+    lines = [f"{method} {target} HTTP/1.1"]
     if not any(k.lower() == "host" for k, _ in headers):
         lines.append(f"Host: {u.netloc.decode('ascii')}")
     lines += [f"{k}: {v}" for k, v in headers]
@@ -177,6 +194,12 @@ def _repeater_plan(reqdata: "RepeaterRequest") -> dict:
         if not reqdata.url:
             raise HTTPException(400, "url or raw is required")
         method, url = reqdata.method, reqdata.url
+        try:
+            port_ok = httpsend._port_ok(httpx.URL(url))
+        except (httpx.InvalidURL, TypeError):
+            port_ok = True                          # not a URL at all: told where it is sent
+        if not port_ok:
+            raise HTTPException(400, f"port {httpx.URL(url).port} is not 1-65535")
         if reqdata.body_base64 is not None:
             try:
                 body = tools.decode_base64(reqdata.body_base64)
@@ -225,7 +248,7 @@ def _hop_flow(resp: httpx.Response) -> dict:
         req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
         resp_headers=list(resp.headers.multi_items()), resp_body=resp.content,
-        duration_ms=resp.elapsed.total_seconds() * 1000.0)
+        duration_ms=resp.elapsed.total_seconds() * 1000.0, error=resp.extensions.get("bw_cut"))
 
 
 def _repeater_send(reqdata: RepeaterRequest):
@@ -237,7 +260,7 @@ def _repeater_send(reqdata: RepeaterRequest):
     try:
         parsed = httpx.URL(url)
     except httpx.InvalidURL as exc:
-        raise HTTPException(400, f"invalid URL: {exc}")
+        raise TwoLanguageError(400, f"Geçersiz URL: {exc}", f"invalid URL: {exc}")
     _require_scope(parsed.host or "")
     pre = _agent_names_or_403(hostguard.header_names(method, httpsend.raw_target(url).decode("ascii", "replace"),
                                                      headers), parsed.host or "")
@@ -254,6 +277,7 @@ def _repeater_send(reqdata: RepeaterRequest):
     resp: Optional[httpx.Response] = None
     sent_raw: Optional[str] = None
     sent_url = url
+    took: Optional[float] = None       # the request's own time, without a session macro before it
     try:
         with httpx.Client(
             verify=reqdata.verify_tls,
@@ -270,6 +294,7 @@ def _repeater_send(reqdata: RepeaterRequest):
                 headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
                 verify_tls=reqdata.verify_tls, jar=reqdata.use_jar,
             )
+            took = sent_req.extensions.get("bw_elapsed")
             notes += send_notes
             if resp.extensions.get("bw_stream_note"):
                 notes.append(resp.extensions["bw_stream_note"])
@@ -277,10 +302,12 @@ def _repeater_send(reqdata: RepeaterRequest):
             headers = [(db.header_text(k), db.header_text(v)) for k, v in sent_req.headers.raw]
             body = sent_req.content or None
             sent_url = str(sent_req.url)
+            error = resp.extensions.get("bw_cut")      # with the status and the part that arrived, as the proxy stores it
             parsed = sent_req.url
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-    duration_ms = (time.time() - started) * 1000.0
+        took = getattr(exc, "bw_elapsed", took)
+    duration_ms = (time.time() - started if took is None else took) * 1000.0
 
     conn = db.connect()
     try:
@@ -289,7 +316,7 @@ def _repeater_send(reqdata: RepeaterRequest):
             # request the user wrote, and its flow id) showing the last hop's response, as "follow redirects" asks.
             ids = [db.insert_flow(conn, **_hop_flow(r)) for r in [*resp.history, resp]]
             detail, final = db.get_flow(conn, ids[0]), db.get_flow(conn, ids[-1])
-            for k in ("http_version", "status_code", "reason", *(f for f in final if f.startswith("resp_"))):
+            for k in ("http_version", "status_code", "reason", "error", *(f for f in final if f.startswith("resp_"))):
                 detail[k] = final[k]
             detail["duration_ms"] = duration_ms
             detail["redirect_flow_ids"] = ids[1:]
@@ -297,7 +324,7 @@ def _repeater_send(reqdata: RepeaterRequest):
             detail = db.get_flow(conn, db.insert_flow(
                 conn,
                 source="repeater",
-                method=method.upper(),
+                method=method,
                 scheme=parsed.scheme or "http",
                 host=parsed.host or "",
                 port=parsed.port or (443 if parsed.scheme == "https" else 80),
@@ -362,7 +389,7 @@ def api_wsrep_open(body: WsRepOpen):
         old.close()
         WS_REPEATER.pop(old.id, None)
     WS_REPEATER[sess.id] = sess
-    head = sess.handshake_raw.decode("latin-1").split("\r\n")
+    head = [db.header_text(line) for line in sess.handshake_raw.split(b"\r\n")]
     conn = db.connect()
     try:
         db.insert_flow(
@@ -381,6 +408,7 @@ def api_wsrep_open(body: WsRepOpen):
 @router.post("/api/wsrep/{sid}/send")
 def api_wsrep_send(sid: str, body: WsRepSend):
     sess = _wsrep(sid)
+    _require_scope(sess.host)       # the scope may have changed since the connection was opened
     try:
         data = tools.decode_base64(body.base64) if body.base64 is not None else None
     except ValueError as exc:
@@ -415,25 +443,53 @@ class RepeaterTabs(BaseModel):
     tabs: list[dict] = Field(default_factory=list)
     active_id: Optional[int] = None
     seq: int = 0
+    # What the tabs were read with (GET). Given: a PUT over another project's tabs, or over tabs another window has saved
+    # meanwhile, is refused. Not given: stored as they are.
+    project: Optional[str] = None
+    rev: Optional[int] = None
+
+
+def _repeater_state(conn) -> dict:
+    state = db.get_ui_state(conn, "repeater")
+    if not isinstance(state, dict):
+        state = {"tabs": [], "active_id": None, "seq": 0}
+    rev = state.get("rev")          # (from a project file it can be anything; the page reads integers up to 2**53)
+    return {**state, "rev": rev if type(rev) is int and 0 <= rev < 2 ** 52 else 0}
 
 
 @router.get("/api/repeater/tabs")
 def api_repeater_tabs_get():
     conn = db.connect()
     try:
-        return db.get_ui_state(conn, "repeater") or {"tabs": [], "active_id": None, "seq": 0}
+        db.project_load(conn)
+        conn.execute("BEGIN")                   # the tabs and the id of one and the same project
+        out = {**_repeater_state(conn), "project": db.project_load(conn)}
+        conn.execute("COMMIT")
+        return out
     finally:
         conn.close()
 
 
 @router.put("/api/repeater/tabs")
 def api_repeater_tabs_put(state: RepeaterTabs):
-    data = state.model_dump()
-    if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > REPEATER_TABS_MAX:
+    data = state.model_dump(exclude={"project", "rev"})
+    text = json.dumps(data, ensure_ascii=False)
+    if db._SURROGATES.search(text):         # half of an emoji (a text cut there) has no UTF-8 form
+        text = db._SURROGATES.sub("\ufffd", text)
+        data = json.loads(text)
+    if len(text.encode("utf-8")) > REPEATER_TABS_MAX:
         raise HTTPException(413, "Repeater tabs are too large to store")
     conn = db.connect()
     try:
-        db.set_ui_state(conn, "repeater", data)
+        conn.execute("BEGIN IMMEDIATE")
+        if state.project is not None and state.project != db.project_load(conn):
+            raise other_project()
+        rev = _repeater_state(conn)["rev"]
+        if state.rev is not None and state.rev != rev:
+            raise TwoLanguageError(409, "Repeater sekmelerini bu arada başka bir pencere kaydetti",
+                                   "Another window has saved the Repeater tabs meanwhile")
+        db.set_ui_state(conn, "repeater", {**data, "rev": rev + 1})
+        conn.execute("COMMIT")
     finally:
-        conn.close()
-    return {"ok": True}
+        conn.close()            # (an open transaction is rolled back)
+    return {"ok": True} if state.rev is None else {"ok": True, "rev": rev + 1}

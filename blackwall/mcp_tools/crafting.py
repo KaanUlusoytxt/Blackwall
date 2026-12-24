@@ -66,7 +66,8 @@ def jwt_sign(
         payload: JWT payload dict.
         alg: "none" | "HS256" | "RS256" (anything else is refused).
         secret: secret key for HS256.
-        header: header fields to add/override (optional); alg is always set from `alg`.
+        header: the whole header, used instead of the default {alg, typ} (optional). alg is always set from
+            `alg`; typ is NOT added, so include "typ": "JWT" if you want it.
         private_key_pem: RS256 only: sign with this RSA private key (PEM, e.g. a previous reply's
             "private_key") instead of a fresh one, so the hosted jwks stays valid across calls.
         jku: RS256 only: jku header injection: header gets kid + alg + jku=<this URL> and NO embedded jwk;

@@ -40,7 +40,8 @@ infrastructure error, not an unsolved test, so `--retry-failed` runs it again.
 - `results.jsonl`: one line per test run (the latest line per test counts). It holds no flag value and no token: the
   flag is a yes/no and any `FLAG{...}` in a finding title or error text is replaced.
 - `summary.md`: totals and a per-test table. `jobs/job-NNNN/`: the engine DB, `hunt/run.json`, the agent's work
-  directory, logs. The directory name is neutral (it is the agent's cwd); `plan.json` maps it to the test.
+  directory, logs. When a test runs again (`--resume`, `--retry-failed`), its earlier attempt is kept as
+  `jobs/job-NNNN.attempt-1`, `-2` and so on. The directory name is neutral (it is the agent's cwd); `plan.json` maps it to the test.
 
 ## Columns
 | Column | Meaning |

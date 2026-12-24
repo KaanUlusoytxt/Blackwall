@@ -1,6 +1,7 @@
 """The access-control tools: run_authz and get_authz_job."""
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from blackwall.mcp_tools import engine
@@ -8,7 +9,22 @@ from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import _job_id_ok, _url_host
 from blackwall.mcp_tools.render import _clip, _mask_rows_url
 
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 MAX_FLOW_IDS = 500             # the engine reads this many flow_ids per job and ignores the rest
+
+
+def _check_identity_args(low_headers: Optional[str], replace: Optional[list]) -> None:
+    """Refuse what the engine would drop: a job without the low session or the swapped id still ends as "done". The
+    line itself is not repeated, it may hold a session."""
+    for n, line in enumerate((low_headers or "").splitlines(), 1):
+        name, sep, _value = line.partition(":")
+        if line.strip() and not (sep and _HEADER_NAME.fullmatch(name.strip())):
+            raise ValueError(f"low_headers line {n} is not 'Name: value' (e.g. 'Cookie: session=...'); nothing was sent")
+    for n, x in enumerate(replace or [], 1):
+        if not (isinstance(x, dict) and set(x) == {"from", "to"} and str(x["from"])
+                and all(isinstance(v, (str, int)) for v in x.values())):
+            raise ValueError(f'replace entry {n} is not {{"from": "<text>", "to": "<text>"}} with a non-empty "from"; '
+                             "nothing was sent")
 
 
 def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
@@ -34,7 +50,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
     for r in job_rows:
         sp = urlsplit(r.get("url", ""))
         row = {"flow_id": r.get("flow_id"), "method": r.get("method"),
-               "path": _clip(sp.path + (f"?{sp.query}" if sp.query else ""), 200),
+               "path": _clip(sp.path + (f"?{sp.query}" if sp.query else ""), 200, "get_flow shows the full URL"),
                "orig": {"status": r.get("orig_status"), "len": r.get("orig_len"),
                         **({"source": r["orig_source"]} if r.get("orig_source") else {})}}
         if r.get("skipped"):
@@ -52,6 +68,8 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
             stale += 1
         if r.get("priv_session"):
             row["orig"]["session_from_flow"] = r["priv_session"]      # header names, never values
+        if r.get("removed_credentials"):
+            row["removed_credentials"] = r["removed_credentials"]      # names, too
         for mode in ("low", "unauth", "swap"):
             c = cell(r.get(mode))
             if c:
@@ -90,9 +108,9 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
                                  "(max_requests); raise max_requests or narrow path_prefix / flow_ids")
     if job.get("merged_duplicates"):
         out["merged_duplicates"] = job["merged_duplicates"]
-        out["merged_duplicates_note"] = (f"{job['merged_duplicates']} named flow(s) were NOT tested on their own: another "
-                                         "named flow has the same endpoint and parameter names. Test one alone to "
-                                         "compare its values")
+        out["merged_duplicates_note"] = (f"{job['merged_duplicates']} request(s) were NOT tested on their own: another "
+                                         "selected one has the same endpoint and parameter names. Test one alone "
+                                         "(flow_ids) to compare its values")
     if job.get("other_host_not_tested"):    # a count only: the other host's name is not told
         out["other_host_not_tested"] = job["other_host_not_tested"]
         out["other_host_note"] = (f"{job['other_host_not_tested']} request(s) stored under this host were NOT tested: "
@@ -103,7 +121,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
                                       "not replayed in this host-wide run; pass flow_ids or replay_writes=True to "
                                       "replay them")
     if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
-        out["stale_note"] = (f"{stale} original(s) answered 401/403 or a redirect to a login page: the privileged session they carry is stale, so "
+        out["stale_note"] = (f"{stale} original(s) answered 401/403, a redirect to a login page or a login form: the privileged session they carry is stale, so "
                              "their replays are unknown. Pass priv_from_flow_id=<a fresh flow of the privileged user "
                              "on the same host> to re-send GET/HEAD/OPTIONS originals with that session (originals "
                              "taken from History need a fresh capture)")
@@ -152,6 +170,10 @@ def run_authz(
         (Cookie, Authorization and CSRF/XSRF headers are lifted from it). A CSRF/XSRF field in
         that flow's JSON (nested too, as "meta._csrf"), form or multipart body replaces the
         same-named field in the low replay's body; the row's low.csrf_body lists the fields swapped.
+        Name flows of the PRIVILEGED user: one that the low session itself made gets no low replay with
+        its own ids ("unknown"). One probably made by the low user (same session cookie, or a token of the
+        same user) is replayed, but the same answer is "unknown". A host-wide run takes, per endpoint, the newest request made with another
+        session than the low one.
       - same request, swapped ids: replace=[{"from": "149971790", "to": "149971836"}] (literal,
         applied to path, query and body; Content-Length is fixed). With low_from_flow_id the
         low-privileged replay uses them; swap_with_privileged=True adds a replay with the
@@ -161,7 +183,8 @@ def run_authz(
     ignored); empty/tiny/much smaller/error-shaped bodies and identical ones are "unknown".
     A 2xx reply whose JSON body refuses ({"deleted": false}, {"success": false}, "error"/"errors"
     set, "status": "error"/"denied"/"forbidden", ...) while the original's does not is "enforced".
-    So is a redirect (3xx) to another path or host where the original got a 2xx.
+    So is a redirect (3xx) to another path or host where the original got a 2xx. Two redirects to
+    different places are "unknown": the reason names both.
     A low replay equal to the low user's OWN earlier response for the same method + path in
     History (identity-free paths such as /me or /.../self return each caller their own record) is
     "unknown", never "bypassed" (the record is found by cookie overlap, not an identical Cookie
@@ -174,11 +197,22 @@ def run_authz(
     as before. The unauth replay is not softened by this (no credentials = no own record).
     Also "unknown": a low reply carrying a different e-mail address than the original (the
     low user's own identity), and one about a different object id than the requested one (an
-    upsert that created the object in the low user's own account).
+    upsert that created the object in the low user's own account), and, for a read that names no object,
+    a page that differs only in numbers which a second copy of the original repeats (another account
+    number, another balance: the low user's own record). When only the viewer's own id seems to differ (in a
+    script, the navigation, or one item among many equal ones) it is still "bypassed", as a tentative issue
+    that names the item.
     Empty responses prove nothing: when the privileged original's JSON body carries no data (every
     value is [], {}, null or "", e.g. {"d_1": []}) and the low/unauth reply is identical, the verdict
-    is "unknown" ("empty response, carries no data") and no issue is reported. A non-empty identical
-    body is still "bypassed".
+    is "unknown" ("empty response, carries no data") and no issue is reported; so is a read (GET/HEAD/
+    OPTIONS) answered with no body at all (204). A non-empty identical body is still "bypassed".
+    X-Auth-Token, X-Api-Key, X-Access-Token and similar names (X-Token, apikey, X-Session-Token, X-Auth) are
+    credentials too: they are removed from the low and unauth replays (row.removed_credentials names them) and
+    lifted from low_from_flow_id / priv_from_flow_id. When the low session has none, a denial of its replay is
+    "unknown"; so is a denial of the unauth replay after an API key was removed (it may be a public key that every
+    client sends). A key that both sessions send with the same value stays in the unauth replay (the reason says so). A credential in
+    the URL or body (access_token, api_key, ...) cannot be removed: a "same content" replay that still
+    carried it is "unknown".
     The original is re-sent (as the privileged user) only for GET/HEAD/OPTIONS. For POST/PUT/PATCH/
     DELETE the response recorded in History is used instead (a re-send would change the target's
     state and skew the comparison); without a recorded response the flow is "skipped". Row
@@ -189,13 +223,16 @@ def run_authz(
     DELETE) makes a request state-changing. The own-record rule needs the same body and a request
     without an object id.
     A stale original proves nothing: when the privileged original (re-sent or from History)
-    answers 401/403 or redirects to a login page, no replay is sent for it and every replay of the row is "unknown" ("original
+    answers 401/403, redirects to a login page or shows a login form that the recorded page did not have,
+    no replay is sent for it and every replay of the row is "unknown" ("original
     is not authorized (401): its session is stale, nothing to compare"), with no issue; the row's
     orig.stale is true, summary.stale_originals counts them and stale_note says what to do.
     priv_from_flow_id=<a fresh flow of the privileged user> fixes it: the re-sent original (and the
     swap_with_privileged replay) carries that flow's Cookie/Authorization/CSRF headers instead of its
-    own (same rule as low_from_flow_id; orig.session_from_flow lists the header names). It has no
-    effect on originals that are not re-sent (POST/PUT/PATCH/DELETE judged against History's response).
+    own (same rule as low_from_flow_id, body CSRF fields included; orig.session_from_flow lists the header names).
+    An original that is not re-sent (POST/PUT/PATCH/DELETE judged against History's response) is not
+    affected; its swap_with_privileged replay still carries the fresh session. When that flow has no value for a
+    session or CSRF header / body field of the tested request, a denied swap replay is "unknown" and names it.
     Conditional headers (If-None-Match, If-Modified-Since, If-Match, If-Unmodified-Since, If-Range)
     are removed from the re-sent original and every replay, so a body comes back instead of 304; an
     original that still answers 304 makes the row's replays "unknown" (no body, nothing to compare).
@@ -223,10 +260,10 @@ def run_authz(
 
     Args:
         flow_ids: History flow ids to test (or use host + path_prefix).
-        host: test recorded flows of this host.
+        host: test recorded flows of this host (its name without a port).
         path_prefix: only flows under this path (with host).
         low_from_flow_id: flow whose Cookie/Authorization/CSRF headers form the low-privileged session.
-        low_headers: extra/overriding header lines, "Name: value" per line.
+        low_headers: extra/overriding header lines, "Name: value" per line (another line is refused).
         priv_from_flow_id: flow whose Cookie/Authorization/CSRF headers replace the tested flows' own
             session in re-sent originals and the swap_with_privileged replay (a fresh privileged session
             when the recorded one has expired). Same host, same header rules as low_from_flow_id.
@@ -234,7 +271,7 @@ def run_authz(
             bot-check cookies (cf_clearance, datadome, ...): the verdict compares whole sessions, so the
             session is replayed as recorded.
         unauth: also replay without Cookie/Authorization.
-        replace: list of {"from": str, "to": str} literal substitutions.
+        replace: list of {"from": str, "to": str} literal substitutions (exactly these keys; "to" may be "").
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
         resend_original: also re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of
             using History's response. DANGEROUS: it repeats the privileged action on the target.
@@ -248,8 +285,9 @@ def run_authz(
             says so: truncated=true, selected, not_tested and truncated_note. With host, a very long History
             (over 20000 rows of that host) is not read to its end: truncated=true and rows_not_examined.
             Requests stored under host whose URL names another host are left out and counted in
-            other_host_not_tested; name them in flow_ids to test them. Named flows with the same endpoint
-            and parameter names are tested once: merged_duplicates counts the others.
+            other_host_not_tested; name them in flow_ids to test them. Requests with the same endpoint and
+            parameter names are tested once: merged_duplicates counts the others (with host: those with other
+            values).
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
         enforced_snippets: also show the body snippet of "enforced" replays (default False: status, len,
             verdict and reason only; bypassed / unknown / error replays always carry their snippet).
@@ -266,6 +304,13 @@ def run_authz(
     engine._check_blackwall_running()
     if not flow_ids and not host:
         raise ValueError("give flow_ids or host (+ path_prefix)")
+    _check_identity_args(low_headers, replace)
+    if host:
+        from blackwall.coverage import _split_host_arg
+        bare, port = _split_host_arg(host)      # "name:port", as get_coverage and probe_hosts show it
+        if port is not None:        # not stripped silently: the sessions would go to every port of the host
+            raise ValueError(f"give the host without the port ({bare!r}); to test only the requests of one port, name them "
+                             "in flow_ids")
     if len(flow_ids or []) > MAX_FLOW_IDS:
         raise ValueError(f"at most {MAX_FLOW_IDS} flow_ids per call, got {len(flow_ids)}: split them over several calls")
     if host:
@@ -284,7 +329,7 @@ def run_authz(
         payload: dict[str, Any] = {
             "flow_ids": flow_ids or [], "host": host, "path_prefix": path_prefix,
             "low_headers": low_headers or "", "low_from_flow_id": low_from_flow_id, "unauth": unauth,
-            "replace": [{"from": str(x.get("from", "")), "to": str(x.get("to", ""))} for x in (replace or [])],
+            "replace": [{"from": str(x["from"]), "to": str(x["to"])} for x in (replace or [])],
             "swap_with_privileged": swap_with_privileged, "resend_original": resend_original, "enforce_regex": enforce_regex or "",
             "max_requests": max_requests,
             # host-wide: state-changing requests are not replayed unless asked (named flow_ids always are)

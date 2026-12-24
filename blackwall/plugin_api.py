@@ -18,7 +18,8 @@ the traffic continues unchanged):
 
 * ``on_request(req: Request, ctx: Context)`` — before a request leaves the proxy
   (``ctx.tool == "proxy"``) or a tool (repeater, intruder, scanner, crawler, ...).
-  Change it in place.
+  Change it in place. ``req.body`` is bytes (``req.text`` is the same as a string); a
+  string put there is sent as UTF-8, any other type is an error and the change is undone.
 * ``on_response(req: Request, resp: Response, ctx: Context)`` — after the response.
   In the proxy the response can be changed in place; for tools it is read-only.
 * ``passive_check(req, resp) -> list[Issue]`` — runs once per stored History flow,
@@ -28,6 +29,10 @@ the traffic continues unchanged):
   ``point.report(Issue(...), resp)``.
 * ``fields`` + ``run(params: dict) -> str | dict`` — a form in the Plugins tab;
   ``run`` gets the field values and its return value is shown.
+
+Hooks must not block: the proxy runs them one after the other, and every other request
+waits meanwhile. Give a network call in a hook a short timeout. A hook that takes longer
+than a second is named in the plugin log.
 
 Plugins run with your user rights: only put files you trust in the folder. They
 are disabled until you enable them in the Plugins tab.

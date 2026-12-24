@@ -412,7 +412,7 @@ def test_m3_authz_budget_is_actually_charged_per_flow(lab, flow_cleanup):
 # ===== M4 ===========================================================================================
 def test_m4_approval_shows_what_will_be_sent(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask", "race": "ask"})
-    req = "GET /alpha HTTP/1.1\nHost: x\n\n---\nDELETE /beta/99 HTTP/1.1\nHost: x\n"
+    req = "GET /alpha HTTP/1.1\nHost: 127.0.0.1\n\n---\nDELETE /beta/99 HTTP/1.1\nHost: 127.0.0.1\n"
     r = lab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": lab.inn.port, "request": req})
     assert r.status_code == 428
     what = [a for a in agentpolicy.list_approvals("pending")][0]["what"]
@@ -420,14 +420,14 @@ def test_m4_approval_shows_what_will_be_sent(lab):
     assert f"127.0.0.1:{lab.inn.port}" in what
     # Repeater: the real connect target, not a free-text host
     r = lab.api.post("/api/repeater/send", json={"raw": "DELETE /gamma HTTP/1.1\nHost: decoy.example\n\n",
-                                                 "target": f"http://127.0.0.1:{lab.inn.port}"})
+                                                 "target": f"http://127.0.0.1:{lab.inn.port}", "allow_foreign_host": True})
     assert r.status_code == 428
     what = [a for a in agentpolicy.list_approvals("pending") if "gamma" in a["what"]][0]["what"]
     assert "DELETE /gamma" in what and f"127.0.0.1:{lab.inn.port}" in what
     # Intruder: request line, payload count, target taken from the engine's own rule
     r = lab.api.post("/api/intruder/start", json={
         "request_text": "DELETE /del/§1§ HTTP/1.1\nHost: decoy.example\n\n", "scheme": "http", "host": "127.0.0.1",
-        "port": lab.inn.port, "payload_sets": [["a", "b", "c"]]})
+        "port": lab.inn.port, "payload_sets": [["a", "b", "c"]], "allow_foreign_host": True})
     assert r.status_code == 428
     what = [a for a in agentpolicy.list_approvals("pending") if "/del/" in a["what"]][0]["what"]
     assert "payload_count" in what and '"payload_count": 3' in what and f"127.0.0.1:{lab.inn.port}" in what

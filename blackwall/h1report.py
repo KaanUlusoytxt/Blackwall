@@ -3,7 +3,8 @@
 The draft fills the fields the form asks for — title, asset, weakness (CWE),
 severity — and a Markdown body: summary, steps to reproduce (with a curl
 command), the request and response as evidence, impact and remediation.
-Credentials (Cookie, Set-Cookie, Authorization, API key headers, JWTs, known token formats) are
+Credentials (Cookie, Set-Cookie, Authorization, token and API key headers, password, token and API key
+fields, private keys, JWTs, known token formats) are
 masked by default everywhere in the draft — headers, curl, bodies and the finding's evidence —
 since a report is read by people outside the engagement.
 
@@ -16,8 +17,9 @@ import base64
 import re
 import shlex
 from typing import Optional
+from urllib.parse import unquote_plus, urlsplit
 
-from blackwall import db, passive
+from blackwall import agentpolicy, db, passive
 
 # HackerOne weakness names are CWE based; (CWE id, name).
 CWE = {
@@ -43,6 +45,7 @@ CWE = {
     "email-disclosure": (200, "Information Disclosure"),
     "sensitive-url": (598, "Use of GET Request Method With Sensitive Query Strings"),
     "cleartext-password": (319, "Cleartext Transmission of Sensitive Information"),
+    "password-form-http": (319, "Cleartext Transmission of Sensitive Information"),
     "password-autocomplete": (522, "Insufficiently Protected Credentials"),
     "open-redirect": (601, "Open Redirect"),
     "open-redirect-active": (601, "Open Redirect"),
@@ -149,7 +152,39 @@ H1_SEVERITY = {"high": "high", "medium": "medium", "low": "low", "info": "none"}
 
 SECRET_HEADERS = {"cookie", "set-cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
                   "x-csrf-token", "x-xsrf-token"}
-_SKIP_CURL = {"host", "content-length", "connection"}
+# Other names an API gives its credential header (X-Access-Token, Private-Token, Api-Key, X-Session-Id ...).
+_SECRET_NAME = re.compile(r"token|secret|session|password|passwd|credential|jwt|csrf|xsrf|api[-_]?key|"
+                          r"(?:access|private|subscription|auth)[-_]?key|(?:^|[-_])auth$")
+_SKIP_CURL = {"content-length", "connection"}
+
+
+def is_secret_header(name: str) -> bool:
+    n = str(name).strip().lower()
+    if n.startswith("access-control-"):      # Access-Control-Allow-Credentials: true is the proof of a CORS finding
+        return False
+    return n in SECRET_HEADERS or _SECRET_NAME.search(n) is not None
+
+
+# Names (without separators, lower case) of a body or query field that holds a credential: access_token, X-Amz-Security-Token,
+# clientSecret, user[api_key] ... Passwords are agentpolicy's.
+_TOKEN_FIELD = re.compile(r"(?:token|secret|apikey|secretkey|accesskey|privatekey|sessionid|sessid|jwt)$|^(?:sid|csrf|xsrf)$")
+# Its value, up to a character a token does not hold: a payload in such a field (%3Cscript, ' OR 1=1) is the finding's proof.
+_TOKEN_VALUE = r"""(?:\\/|%(?!0|2[0278]|29|3[CEce]|7[BDbd])|[^\s&#%<>"'(){}\\]){6,}"""
+_JSON_TOKEN = re.compile(r"""(\\?["']([^"'\\]{1,64})\\?["']\s*:\s*\\?["'])(?:\\/|[^\s<>"'{}\\]){6,}""")
+_FORM_TOKEN = re.compile(r"((?:\A\s*|(?<=[?&#])|(?<=&amp;))([^=&?#\s<>\"']{1,64})=)" + _TOKEN_VALUE)
+
+
+def _is_token_field(name: str) -> bool:
+    parts = [p for p in re.split(r"[\[\]]", unquote_plus(name)) if p]
+    return bool(parts) and _TOKEN_FIELD.search(re.sub(r"[\s_.\-]", "", parts[-1]).lower()) is not None
+
+
+def _token_fields(text: str) -> str:
+    """``text`` with the values of token fields (JSON, form or query, multipart) masked; everything else stays as sent."""
+    def pair(m: "re.Match[str]") -> str:
+        return m.group(1) + "<redacted>" if _is_token_field(m.group(2)) else m.group(0)
+    text = agentpolicy.masking._mask_multipart(text, [], _is_token_field).replace(agentpolicy.MASK, "<redacted>")
+    return _FORM_TOKEN.sub(pair, _JSON_TOKEN.sub(pair, text))
 
 
 def _mask(name: str, value: str) -> str:
@@ -167,12 +202,18 @@ def _mask(name: str, value: str) -> str:
 
 
 def _headers(pairs: list, redact: bool) -> list[tuple[str, str]]:
-    return [(k, _mask(k, v) if redact and k.lower() in SECRET_HEADERS else v) for k, v in pairs]
+    if not redact:
+        return [(k, v) for k, v in pairs]
+    pairs = agentpolicy.mask_header_urls(pairs)[0] or []        # a password in the query of a Referer / Location
+    return [(k, _mask(k, v) if is_secret_header(k) else _token_fields(v.replace(agentpolicy.MASK, "<redacted>")))
+            for k, v in pairs]
 
 
 # Header values shorter than this are not scrubbed from free text (a 2-character cookie value such
 # as "en" would otherwise blank every "en" in the report); the header lines themselves are always masked.
 _MIN_SECRET = 6
+# A header known only by its name's pattern may hold a plain word (X-Token-Type: Bearer): a longer value is asked for.
+_MIN_NAMED = 8
 _JWT_ANY = re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{5,})\.eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?")
 
 
@@ -183,7 +224,7 @@ def _secret_values(flow: Optional[dict]) -> list[str]:
     if flow:
         for k, v in list(flow.get("req_headers") or []) + list(flow.get("resp_headers") or []):
             n, v = k.lower(), str(v)
-            if n not in SECRET_HEADERS:
+            if not is_secret_header(n):
                 continue
             if n == "cookie":
                 vals |= {p.split("=", 1)[1].strip() for p in v.split(";") if "=" in p}
@@ -193,8 +234,8 @@ def _secret_values(flow: Optional[dict]) -> list[str]:
                     vals.add(first.split("=", 1)[1].strip())
             elif n in ("authorization", "proxy-authorization"):
                 vals.add(v.split(" ", 1)[1].strip() if " " in v.strip() else v.strip())
-            else:
-                vals.add(v.strip())
+            elif n in SECRET_HEADERS or len(v.strip()) >= _MIN_NAMED:
+                vals |= {v.strip(), v.strip().rpartition(" ")[2]}        # "Bearer abc": also "abc" alone
     return sorted((x for x in vals if len(x) >= _MIN_SECRET), key=len, reverse=True)
 
 
@@ -217,55 +258,112 @@ def _scrub(text: str, secrets: list[str], tail: bool = False) -> str:
     return text
 
 
+_PRIVATE_KEY = re.compile(r"(-----BEGIN [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----)(.*?)"
+                          r"(-----END [A-Z0-9 ]{0,30}PRIVATE KEY(?: BLOCK)?-----|\Z)", re.S)
+
+
+def _clean(text: str, secrets: list[str], tail: bool = False) -> str:
+    """One whole piece of the draft (a body, the evidence) with ``_scrub``, the inside of a private key (up to its END line,
+    or to the end of the piece when that is missing), password and token fields masked. Done before the piece is cut to a length:
+    a value cut in half is not found any more."""
+    text = _token_fields((agentpolicy.mask_passwords(text)[0] or "").replace(agentpolicy.MASK, "<redacted>"))
+    text = _PRIVATE_KEY.sub(lambda m: m.group(1) + "\n<redacted>\n" + m.group(3) if m.group(2).strip() else m.group(0), text)
+    return _scrub(text, secrets, tail=tail)
+
+
+def _url(url: str, redact: bool) -> str:
+    return _token_fields((agentpolicy.mask_url(url) or "").replace(agentpolicy.MASK, "<redacted>")) if redact else url
+
+
 def _evidence(issue: dict, flow: Optional[dict], redact: bool) -> str:
     ev = issue.get("evidence") or ""
     if not redact:
         return ev
     if issue.get("type", "").startswith("cookie-"):
         ev = _mask("set-cookie", ev)       # the evidence is the Set-Cookie line: mask even a short value
-    return _scrub(ev, _secret_values(flow), tail=True)
+    return _clean(ev, _secret_values(flow), tail=True)
+
+
+# A binary body up to this size is written into the curl line (base64); a larger one has to be attached as a file.
+_INLINE_BINARY = 6000
+
+
+def _sent(flow: dict) -> tuple[list, bytes, str]:
+    """(headers, body bytes, kind) of the request as curl has to send it; kind: "" (no body), "text" or "binary" (not UTF-8,
+    or with a NUL byte, which no shell argument can hold)."""
+    stored = flow.get("req_body") or {}
+    headers, sent = db.resend_decoded(flow.get("source"), flow["req_headers"], base64.b64decode(stored["base64"])
+                                      if stored.get("base64") else (stored.get("text") or "").encode("utf-8", "surrogatepass"))
+    try:
+        kind = "" if not sent else "binary" if "\0" in sent.decode("utf-8") else "text"
+    except UnicodeDecodeError:
+        kind = "binary"
+    return headers, sent, kind
+
+
+def _body_file(flow: dict, redact: bool) -> int:
+    """Size of the body the curl line reads from body.bin, 0 when it carries the body itself. With masking on a binary body
+    is never written out: base64 (or a compressed body) would hide a credential from the masking and from the reader."""
+    _, sent, kind = _sent(flow)
+    return len(sent) if kind == "binary" and (redact or len(sent) > _INLINE_BINARY) else 0
+
+
+def _own_host(url: str, value: str) -> bool:
+    """Is ``value`` the Host header curl sends for ``url`` by itself (the default port may be written or not)?"""
+    try:
+        u = urlsplit(url)
+        port = u.port
+    except ValueError:
+        return False
+    host = u.netloc.rpartition("@")[2].lower()
+    default = {"http": 80, "https": 443}.get(u.scheme.lower())
+    if port == default and port is not None:
+        host = host.rpartition(":")[0]
+    return value.strip().lower() in ({host, f"{host}:{default}"} if port in (None, default) else {host})
 
 
 def curl_command(flow: dict, redact: bool = True) -> str:
     """One curl line that sends the same request (headers as sent, body verbatim)."""
+    headers, sent, kind = _sent(flow)
     # the method is quoted too: it is stored as sent, and a page / agent can send any token as a method
-    parts = ["curl", "-i", "-s", "-k", "-X", shlex.quote(flow["method"]), shlex.quote(flow["url"])]
-    stored = flow.get("req_body") or {}
-    body = stored.get("text")
-    headers, sent = db.resend_decoded(flow.get("source"), flow["req_headers"], base64.b64decode(stored["base64"])
-                                      if stored.get("base64") else (body or "").encode("utf-8", "surrogatepass"))
+    method = ["-I"] if flow["method"] == "HEAD" and not kind else ["-X", shlex.quote(flow["method"])]   # -X HEAD waits for a body
+    # -g --path-as-is: {} [] and ../ in the URL are sent as they are. -S: an error is shown in spite of -s.
+    parts = [" ".join(["curl", "-i", "-s", "-k", *method, shlex.quote(_url(flow["url"], redact))]), "-g --path-as-is -S"]
     for k, v in _headers(headers, redact):
-        if k.lower() in _SKIP_CURL or k.startswith(":"):
+        if k.lower() in _SKIP_CURL or k.startswith(":") or (k.lower() == "host" and _own_host(flow["url"], v)):
             continue
-        parts += ["-H", shlex.quote(f"{k}: {v}")]
-    if body:
-        parts += ["--data-binary", shlex.quote(sent.decode("utf-8", "surrogatepass"))]
-    elif stored.get("base64"):         # body.bin: the body without its chunk lines
-        parts += ["--data-binary", "@body.bin"]
-    return " \\\n  ".join(_group(parts))
-
-
-def _group(parts: list[str]) -> list[str]:
-    """Keep flag and value on one line: curl -i -s -k -X POST 'url' / -H '…' / --data-binary '…'."""
-    out, i = [" ".join(parts[:7])], 7
-    while i < len(parts):
-        out.append(parts[i] + " " + parts[i + 1])
-        i += 2
-    return out
+        parts.append("-H " + shlex.quote(f"{k}: {v}" if v.strip() else f"{k};"))      # "Name:" would remove the header
+    if kind and not any(k.lower() == "content-type" for k, _ in headers):
+        parts.append("-H 'Content-Type:'")                     # or curl adds its own
+    if kind == "text":
+        text = sent.decode("utf-8")
+        # not --data-binary: that reads a file when the body starts with "@"
+        parts.append("--data-raw " + shlex.quote(_clean(text, _secret_values(flow)) if redact else text))
+    elif kind and _body_file(flow, redact):         # body.bin: the body without its chunk lines
+        parts.append("--data-binary @body.bin")
+    elif kind:
+        parts[0] = f"printf %s '{base64.b64encode(sent).decode('ascii')}' | base64 -d | " + parts[0]
+        parts.append("--data-binary @-")
+    return " \\\n  ".join(parts)
 
 
 def _raw(flow: dict, redact: bool, limit: int) -> tuple[str, str]:
+    secrets = _secret_values(flow) if redact else []
+
     def cut(s: str) -> str:
         return s if len(s) <= limit else s[:limit] + f"\n… [{len(s) - limit} more characters]"
-    req = f"{flow['method']} {flow['path']} {flow.get('http_version') or 'HTTP/1.1'}\n" + \
-        "\n".join(f"{k}: {v}" for k, v in _headers(db.resend_headers(flow.get("source"), flow["req_headers"]), redact)) + "\n\n" + \
-        ((flow["req_body"] or {}).get("text") or "")
-    resp = ""
-    if flow.get("status_code") is not None:
-        resp = f"{flow.get('http_version') or 'HTTP/1.1'} {flow['status_code']} {flow.get('reason') or ''}\n" + \
-            "\n".join(f"{k}: {v}" for k, v in _headers(flow["resp_headers"], redact)) + "\n\n" + \
-            ((flow["resp_body"] or {}).get("text") or "")
-    return cut(req.rstrip()), cut(resp.rstrip())
+
+    def message(first: str, headers: list, body: Optional[dict]) -> str:
+        body = body or {}
+        text = body.get("text") or (f"[binary body, {body.get('size')} bytes]" if body.get("base64") else "")
+        head = first + "\n" + "\n".join(f"{k}: {v}" for k, v in _headers(headers, redact)) + "\n\n"
+        return cut((_scrub(head, secrets) + _clean(text, secrets, tail=True) if redact else head + text).rstrip())
+    req = message(f"{flow['method']} {_url(flow['path'], redact)} {flow.get('http_version') or 'HTTP/1.1'}",
+                  db.resend_headers(flow.get("source"), flow["req_headers"]), flow["req_body"])
+    if flow.get("status_code") is None:
+        return req, ""
+    return req, message(f"{flow.get('http_version') or 'HTTP/1.1'} {flow['status_code']} {flow.get('reason') or ''}",
+                        flow["resp_headers"], flow["resp_body"])
 
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]")
@@ -306,10 +404,10 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
     flow = db.get_flow(conn, issue["flow_id"]) if issue.get("flow_id") else None
     cwe_id, cwe_name = CWE.get(issue["type"], (None, None))
     weakness = f"CWE-{cwe_id}: {cwe_name}" if cwe_id else ""
-    where = issue["url"]
+    where = _url(issue["url"], redact)
     point = f" ({_code(issue['detail'])})" if issue.get("detail") else ""
     # the title is plain text (one line): target-controlled host / path cannot add lines to it
-    title = " ".join(_visible(f"{issue['name']} — {issue['host']}{issue['path']}").split())
+    title = " ".join(_visible(f"{issue['name']} — {issue['host']}{_url(issue['path'], redact)}").split())
     impact = IMPACT.get(_IMPACT_KEY.get(issue["type"], "disclosure"), IMPACT["disclosure"])[li]
 
     md = [f"## {L('Özet', 'Summary')}", "",
@@ -324,6 +422,9 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
         md += [f"{step}. {L('Aşağıdaki isteği gönderin', 'Send the following request')}"
                f"{L(' (oturum açmış bir test hesabıyla)', ' (as a logged-in test account)') if any(k.lower() in ('cookie', 'authorization') for k, _ in flow['req_headers']) else ''}:",
                "", _fence(curl_command(flow, redact), "bash"), ""]
+        if n := _body_file(flow, redact):
+            md += [L(f"`body.bin`, isteğin ikili gövdesidir ({n} bayt); taslakta yoktur. Rapora dosya olarak ekleyin.",
+                     f"`body.bin` is the request's binary body ({n} bytes). It is not in this draft: attach it to the report as a file."), ""]
         step += 1
     if issue.get("evidence"):
         md += [f"{step}. {L('Yanıtta şunu görün', 'Observe in the response')}:", "", _fence(_evidence(issue, flow, redact)), ""]
@@ -345,7 +446,7 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
         secrets = _secret_values(flow)
         text = _scrub(text, secrets)
         title = _scrub(title, secrets)
-        text += f"\n_{L('Kimlik bilgileri <redacted> olarak gizlendi.', 'Credentials are shown as <redacted>.')}_\n"
+        text += f"\n_{L('Tanınan kimlik bilgileri <redacted> olarak gizlendi. Göndermeden önce gövdeleri ve URL\'leri kendiniz de denetleyin.', 'Recognised credentials are shown as <redacted>. Check the bodies and URLs yourself before you send it.')}_\n"
     return {"issue_id": issue_id, "title": title, "asset": issue["host"], "weakness": weakness,
             "severity": H1_SEVERITY.get(issue["severity"], "none"), "impact": impact,
             "markdown": text}

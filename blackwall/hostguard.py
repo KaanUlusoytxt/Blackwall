@@ -305,7 +305,12 @@ def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
 
     def s(x):       # text is judged as the bytes it is sent as (db.wire_bytes)
         return (x if isinstance(x, (bytes, bytearray)) else db.wire_bytes(str(x))).decode("latin-1")
-    return request_names(s(method), s(target), [s(v) for k, v in headers if s(k).strip().lower() == "host"])
+    pairs = [(s(k), s(v)) for k, v in headers]
+    hosts = [v for k, v in pairs if k.strip().lower() == "host"]
+    # a line break inside a header (HTTP/2 and Race send a lone CR): what follows may be read as a Host line of its own
+    hosts += [h for k, v in pairs if "\r" in k + v or "\n" in k + v for h in _split_head(f"\n{k}: {v}")[2]
+              if k.strip().lower() != "host" or h.strip() != v.strip()]
+    return request_names(s(method), s(target), hosts)
 
 
 # -- the rule --------------------------------------------------------------------------------------

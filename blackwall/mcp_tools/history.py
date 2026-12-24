@@ -148,7 +148,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
 
     With parts: {id, url, method, status} plus only the selected parts, each a separate string:
     request_headers / response_headers ("Name: value" lines), request_body / response_body
-    (clipped to max_body_chars). A failed flow carries "error" instead of the response parts.
+    (clipped to max_body_chars). A failed flow carries "error" instead of the response parts
+    (next to them when part of the response arrived).
     Example: parts=["request_body"] to read just a JSON request body without the headers.
 
     Password values in the request body, the URL query and the query of a Referer / Location header
@@ -194,7 +195,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         if not b or b.get("size", 0) == 0:
             return ""
         if text is not None:
-            return _clip(text, max_body_chars)
+            return _clip(text, max_body_chars, "increase max_body_chars (0 = full)")
         return _binary_label(b)
 
     # a body that is not UTF-8 is decoded here for the agent (charset / lossy, see _agent_body); the
@@ -229,7 +230,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         values = {"request_headers": req_hdr, "request_body": _body(req_body, req_text),
                   "response_headers": resp_hdr, "response_body": _body(resp_body, resp_text)}
         for p in FLOW_PARTS:
-            if p in parts and not (p.startswith("response_") and f.get("error")):
+            if p in parts and not (p.startswith("response_") and f.get("error") and f.get("status_code") is None):
                 out[p] = values[p]
         # the fields masked in what is shown: the url always, the body and the headers when asked for
         shown_masked = set(url_masked) | set(body_masked if "request_body" in parts else ())
@@ -243,12 +244,14 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
             out["body_decoding"] = shown
         return out
     req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n{req_hdr}\n\n{_body(req_body, req_text)}"
-    if f.get("error"):
+    if f.get("error") and f.get("status_code") is None:
         resp = f"ERROR: {f['error']}"
         decoding.pop("response_body", None)
     else:
         resp = (f"{f.get('http_version') or 'HTTP/1.1'} {f.get('status_code') or ''} "
                 f"{f.get('reason') or ''}\n{resp_hdr}\n\n{_body(resp_body, resp_text)}")
+        if f.get("error"):
+            resp = f"ERROR: {f['error']}\n\n{resp}"
     return {
         "id": f["id"], "url": f["url"], "status": f.get("status_code"),
         "request": req, "response": resp,
@@ -345,7 +348,7 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     requests of that kind were sent to it (scan = active scanner, authz, intruder, manual =
     send_request / Repeater / MCP client, proof = proof replays). Your browser_* requests count as seen,
     never as tested; send_request and proof replays count as tested, never as seen (an endpoint only
-    they reached has seen 0). It does NOT mean the endpoint is free of any vulnerability class or was
+    they reached has seen 0). A request that got no connection (refused, no such host) counts as neither. It does NOT mean the endpoint is free of any vulnerability class or was
     tested completely.
 
     Rows: {method, host ("name" or "name:port"; left out when it equals the `host` you gave),

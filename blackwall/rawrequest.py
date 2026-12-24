@@ -38,12 +38,20 @@ def _split(text: str) -> tuple[str, list[str], str]:
     return lines[0], lines[1:], body if sep else ""
 
 
+def line_target(line: str) -> str:
+    """The target of a request line as a server may read it: all between the method and a closing ``HTTP/x``, spaces
+    included ('' without one)."""
+    rest = (line.split(None, 1) + ["", ""])[1].strip()
+    head = rest.rsplit(None, 1)
+    return head[0] if len(head) == 2 and head[1].upper().startswith("HTTP/") else rest
+
+
 def raw_reasons(text: str, update_content_length: bool = True) -> list[str]:
     """Why this request cannot go through httpx unchanged (empty: it can)."""
     line, headers, _ = _split(text)
     reasons: list[str] = []
     parts = line.split()
-    if len(parts) >= 2 and not parts[1].startswith(("/", "*")):
+    if len(parts) >= 2 and not parts[1].startswith("/"):       # "*" (OPTIONS) too: a URL has no such path
         reasons.append("absolute-form or unusual request target")
     if len(parts) != 3 or parts[2].upper() not in ("HTTP/1.1", "HTTP/2", "HTTP/2.0"):
         reasons.append("request line is not 'METHOD target HTTP/1.1'")
@@ -97,6 +105,26 @@ def _interim(status: Optional[int]) -> bool:
     return status is not None and 100 <= status < 200 and status != 101
 
 
+def _lf_only(data, scan: int, start: int = 0) -> Optional[bool]:
+    """Does this response end its lines with a bare LF (RFC 9112 2.2: accepted)? Its status line decides: a CRLF
+    response with a bare LF inside a header value is still a CRLF response. None: no line end yet (from ``scan``)."""
+    nl = data.find(b"\n", scan)
+    return None if nl == -1 else nl > start and data[nl - 1] != 0x0D
+
+
+def _head_end(data, scan: int, lf: bool) -> tuple[int, int]:
+    """(end of the head, start of the body), searched from ``scan``; (-1, -1): not there yet."""
+    if not lf:
+        i = data.find(b"\r\n\r\n", scan)
+        return (i, i + 4) if i != -1 else (-1, -1)
+    found = [(i, i + len(end)) for end in (b"\n\n", b"\n\r\n") if (i := data.find(end, scan)) != -1]
+    return min(found, default=(-1, -1))
+
+
+def _crlf(head: bytes, lf: bool) -> bytes:
+    return re.sub(rb"\r?\n", b"\r\n", head) if lf else head
+
+
 class _Framing:
     """Incremental HTTP/1.1 response framing over a growing buffer: interim 1xx responses are skipped, the final
     one is complete by its Content-Length / chunked framing (or never: read until close). Each byte is looked at
@@ -106,6 +134,7 @@ class _Framing:
         self.head_request = head_request
         self.start = 0          # where the current (not yet framed) response begins
         self.hscan = 0          # where to resume looking for the end of its head
+        self.lf: Optional[bool] = None    # this response's lines end with a bare LF (None: not known yet)
         self.mode: Optional[str] = None   # None (head not complete), "done", "length", "chunked", "close"
         self.need = 0           # "length": the buffer size at which the body is complete
         self.cpos = 0           # "chunked": start of the next chunk-size (or trailer) line
@@ -114,18 +143,20 @@ class _Framing:
 
     def complete(self, buf) -> bool:
         while self.mode is None:
-            end = buf.find(b"\r\n\r\n", self.hscan)
+            if self.lf is None:
+                self.lf = _lf_only(buf, self.hscan, self.start)
+            end, body_start = _head_end(buf, self.hscan, bool(self.lf))
             if end == -1:
                 self.hscan = max(self.start, len(buf) - 3)
                 return False
-            head = bytes(buf[self.start:end])
+            head = _crlf(bytes(buf[self.start:end]), bool(self.lf))
             status = raw._parse_status(head)
             if _interim(status):
                 self.interim.append(status)
-                self.start = self.hscan = end + 4
+                self.start = self.hscan = body_start
+                self.lf = None
                 continue
             hdrs = raw._header_dict(head)
-            body_start = end + 4
             if self.head_request or (status is not None and (100 <= status < 200 or status in (204, 304))):
                 self.mode = "done"
             elif "chunked" in hdrs.get("transfer-encoding", "").lower():
@@ -262,12 +293,13 @@ def parse_response(data: bytes) -> tuple[Optional[str], Optional[int], Optional[
     """(version, status, reason, [(name, value)], body) of the final response — body as received; interim 1xx
     responses before it (100 Continue, 103 Early Hints) are skipped."""
     while True:
-        end = data.find(b"\r\n\r\n")
-        if end == -1 or end + 4 >= len(data) or not _interim(raw._parse_status(data[:end])):
+        lf = bool(_lf_only(data, 0))
+        end, body_start = _head_end(data, 0, lf)
+        head = _crlf(data[:end] if end != -1 else data, lf)
+        if end == -1 or body_start >= len(data) or not _interim(raw._parse_status(head)):
             break   # (an interim response with nothing after it - the final one never came - is shown as is)
-        data = data[end + 4:]
-    end = data.find(b"\r\n\r\n")
-    head, body = (data[:end], data[end + 4:]) if end != -1 else (data, b"")
+        data = data[body_start:]
+    body = data[body_start:] if end != -1 else b""
     lines = head.decode("latin-1").split("\r\n")
     parts = lines[0].split(" ", 2) if lines and lines[0] else []
     version = parts[0] if parts else None
@@ -281,3 +313,28 @@ def parse_response(data: bytes) -> tuple[Optional[str], Optional[int], Optional[
             headers.append((k.strip(HTTP_WS), v.strip(HTTP_WS)))
     return version, status, reason, headers, body
 
+
+def dechunk(body: bytes) -> Optional[tuple[bytes, list[str]]]:
+    """(data, what else the framing carried: extensions and trailers) of a chunked body, or None unless it is
+    complete, well formed and the last thing on the connection: anything else must be seen as it arrived."""
+    out, extra, pos = bytearray(), [], 0
+    while True:
+        le = body.find(b"\r\n", pos)
+        line = body[pos:le] if le != -1 else b""
+        size = raw._chunk_size(line)
+        if size is None:
+            return None
+        if b";" in line:
+            extra.append(line.partition(b";")[2].decode("latin-1").strip())
+        pos = le + 2
+        if size == 0:
+            break
+        out += body[pos:pos + size]
+        pos += size
+        if body[pos:pos + 2] != b"\r\n":
+            return None
+        pos += 2
+    while (le := body.find(b"\r\n", pos)) > pos:
+        extra.append(body[pos:le].decode("latin-1"))
+        pos = le + 2
+    return (bytes(out), extra) if le == pos and pos + 2 == len(body) else None

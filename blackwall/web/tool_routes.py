@@ -15,9 +15,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from blackwall import (
-    active, agentpolicy, browser, config, db, dommon, domscan, httpsend, netguard, paramminer, passive, recon, session, target,
+    active, agentpolicy, browser, config, db, dommon, domscan, httpsend, launch, netguard, paramminer, passive, recon, session, target,
 )
-from blackwall.web.common import _enforce_scope, _proxy_listening, _require_scope, req_lang
+from blackwall.web.common import _enforce_scope, _proxy_listening, _require_scope, refuse_bad_hosts, req_lang
 
 router = APIRouter()
 
@@ -45,6 +45,7 @@ def _new_tool_job(kind: str, **fields) -> dict:
             if j["state"] != "running":
                 TOOL_JOBS.pop(jid, None)
     job = {"id": uuid.uuid4().hex[:10], "kind": kind, "created": time.time(), "state": "running",
+           "agent": bool(netguard.agent_ctx.get()),
            "done": 0, "total": 0, "log": [], "found": [], "requests": 0, **fields}
     TOOL_JOBS[job["id"]] = job
     return job
@@ -79,8 +80,10 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
                         conn.close()
                 except Exception as exc:  # noqa: BLE001 — History is a record, never a reason to fail a replay
                     logging.getLogger("blackwall.authz").warning("request not written to History: %s", exc)
-            # leave the rate-limit wait out: time-based checks compare response times
-            took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
+            # leave the rate-limit wait and session macros out: time-based checks compare response times
+            took = req.extensions.get("bw_elapsed", time.perf_counter() - started)
+            if why := httpsend.part_only(resp):
+                return active.Resp(None, "", [], took, why, hist_id=hist_id)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
                                took, None, req, resp, hist_id)
         except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot: nothing was sent
@@ -133,6 +136,20 @@ async def _run_tool(job: dict, coro) -> None:
 # session values an authz job keeps for its own replays (the low session's Cookie / Authorization / CSRF
 # headers, its body CSRF tokens): an agent reading the job gets their names only
 _JOB_SESSION_FIELDS = ("low_headers", "low_body_csrf")
+
+
+@router.get("/api/jobs/running")
+def api_jobs_running():
+    """The running jobs the human started, newest first: a page loaded again finds them here. An agent's jobs are left
+    out (they are not this screen's; the agent policy counts and ends them), and no agent may call this. The scanner
+    has its own list."""
+    from blackwall.web import intruder_routes, raw_routes, target_routes
+    out = []
+    for kind, jobs in (("intruder", intruder_routes.INTRUDER_JOBS), ("raw", raw_routes.RAW_JOBS),
+                       (None, target_routes.TARGET_JOBS), (None, TOOL_JOBS)):
+        out += [(j["created"], {"id": jid, "kind": kind or j["kind"], "state": j["state"]})
+                for jid, j in list(jobs.items()) if j["state"] == "running" and not j.get("agent")]
+    return {"jobs": [j for _, j in sorted(out, key=lambda x: -x[0])]}
 
 
 @router.get("/api/tools/job/{job_id}")
@@ -190,6 +207,13 @@ class ProbeIn(BaseModel):
 def _recon_job_out(job: dict) -> dict:
     out = {k: v for k, v in job.items() if k != "entries"}
     out["log"] = job["log"][-30:]
+    if netguard.agent_ctx.get() and job["kind"] == "probe":     # password query values, as in the crawl / discovery jobs
+        names: set = set()
+        for col in ("url", "location"):
+            out["rows"], got = agentpolicy.mask_rows_url(out.get("rows"), col)
+            names.update(got)
+        if names:
+            out["masked_fields"] = sorted(names)
     return out
 
 
@@ -308,6 +332,7 @@ def api_recon_probe_cancel(job_id: str):
 
 
 # -- DOM scanner (DOM Invader-like, headless Chromium through the proxy)
+DOMSCAN_MAX_URLS = 20          # pages of one scan
 DOMSCAN_CHECKS = ("url", "messages", "proto", "clobbering")
 
 
@@ -322,9 +347,12 @@ async def api_domscan(body: DomScanIn):
     bad = [c for c in body.checks if c not in DOMSCAN_CHECKS]
     if bad:
         raise HTTPException(400, f"Bilinmeyen kontrol: {', '.join(bad)}")
-    urls = [u.strip() for u in body.urls if u.strip()][:20]
+    urls = [u.strip() for u in body.urls if u.strip()]
     if not urls:
         raise HTTPException(400, "Taranacak URL yok")
+    if len(urls) > DOMSCAN_MAX_URLS:
+        raise HTTPException(400, f"DOM taraması en çok {DOMSCAN_MAX_URLS} URL alır, {len(urls)} verildi. "
+                                 "Listeyi bölün.")
     cfg = config.load()
     if not config.scope_defined(cfg):
         raise HTTPException(400, "DOM taraması kapsam ister: Scope sekmesinde kapsamı açıp en az bir host ekleyin.")
@@ -336,12 +364,12 @@ async def api_domscan(body: DomScanIn):
             raise HTTPException(403, f"Kapsam dışı host: {host}{config.out_of_scope_note(host)}")
     port = int(os.environ.get("PROXY_PORT", "8080"))
     if not _proxy_listening(port):
-        raise HTTPException(409, f"The DOM scan runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+        raise HTTPException(409, f"The DOM scan runs through Blackwall's proxy, but nothing listens on {launch.proxy_host()}:{port}.")
     if not browser.find_browser():
         raise HTTPException(404, "No Chromium/Chrome found on the system (install chromium or google-chrome).")
     job = _new_tool_job("domscan", urls=urls, checks=body.checks, timeout=max(3.0, min(body.timeout, 60.0)),
                         total=len(urls), current="", loads=0)
-    asyncio.create_task(_run_domscan(job, f"http://127.0.0.1:{port}"))
+    asyncio.create_task(_run_domscan(job, f"http://{launch.proxy_host()}:{port}"))
     return {"job_id": job["id"]}
 
 
@@ -401,6 +429,7 @@ def api_dom_settings_get():
 def api_dom_settings(body: DomSettings):
     new = {k: v for k in ("enabled", "hosts", "canary", "strip_csp", "postmessage")
            if (v := getattr(body, k)) is not None}
+    refuse_bad_hosts(new.get("hosts"))
     return config.update(lambda d: dict(d, dom_monitor={**d["dom_monitor"], **new}))["dom_monitor"]
 
 

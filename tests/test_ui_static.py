@@ -37,7 +37,7 @@ def _fn(src: str, start: str, end: str) -> str:
 def test_repeater_tabs_persist_is_bounded_and_reports_failure():
     # 16 MB of tab JSON is refused with 413; the UI swallowed it, so every later change was lost.
     app = _app()
-    body = _fn(app, "const repPersist = debounce(", "}, 500);")
+    body = _fn(app, "const repPersist = debounce(", "// What a tab holds")
     assert "catch {}" not in body
     assert "res.ok" in body and "#rep-save-state" in body
     assert "rep.tabs.map(repPersistCopy)" in body

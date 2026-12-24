@@ -24,7 +24,7 @@ from wsproto import ConnectionType, WSConnection
 from wsproto.events import (AcceptConnection, BytesMessage, CloseConnection, Message, Ping,
                             RejectConnection, RejectData, Request, TextMessage)
 
-from blackwall import raw
+from blackwall import db, raw
 
 # Headers wsproto writes itself (or that would break the handshake if duplicated).
 _OWN = {"host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version",
@@ -81,9 +81,13 @@ class WsSession:
         offered = [p.strip() for _, v in protos for p in v.split(",") if p.strip()]
         if offered:
             extra = [h for h in extra if h not in protos]
+        from blackwall import httpsend      # the bytes the HTTP Repeater sends for the same header and URL
         try:
+            if not all(k.isascii() and v.isascii() for k, v in protos):
+                raise ValueError("Sec-WebSocket-Protocol: a subprotocol can only have ASCII characters")
             self._sock, _ = raw.open_connection(self.host, self.port, self.tls, self.timeout)
-            data = self._ws.send(Request(host=host_hdr, target=self.target, extra_headers=extra,
+            data = self._ws.send(Request(host=host_hdr, target=httpsend.raw_target(self.target).decode("ascii"),
+                                         extra_headers=httpsend.header_bytes(extra),
                                          subprotocols=offered))
             if offered:         # ... but the header goes out as the user wrote it
                 data = data.replace(f"Sec-WebSocket-Protocol: {', '.join(offered)}\r\n".encode("ascii"),
@@ -134,12 +138,12 @@ class WsSession:
             for ev in self._ws.events():
                 if isinstance(ev, AcceptConnection):
                     self.state, self.status = "open", 101
-                    self.response_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in ev.extra_headers]
+                    self.response_headers = [(db.header_text(k), db.header_text(v)) for k, v in ev.extra_headers]
                     if ev.subprotocol is not None:
                         self.response_headers.append(("Sec-WebSocket-Protocol", ev.subprotocol))
                 elif isinstance(ev, RejectConnection):
                     self.state, self.status = "rejected", ev.status_code
-                    self.response_headers = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in ev.headers]
+                    self.response_headers = [(db.header_text(k), db.header_text(v)) for k, v in ev.headers]
                 elif isinstance(ev, RejectData):
                     self._reject_body += bytes(ev.data)
                     self._reject_done = ev.body_finished

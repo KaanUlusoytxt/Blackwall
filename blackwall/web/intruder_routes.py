@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import re
+import sys
 import time
 import uuid
 from typing import Any, Optional
@@ -12,13 +14,14 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, rawrequest, session, tools
+from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, raw, rawrequest, session, tools
 from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
 
 MAX_CONCURRENCY = 100
 MAX_STORED_BODY = 200_000  # stored response body (characters)
+MAX_KEPT_BYTES = 300_000_000  # memory for the requests and responses of all jobs together
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +61,7 @@ class IntruderStart(BaseModel):
 
 
 INTRUDER_HISTORY_BATCH = 100   # flows per History write (one transaction)
+INTRUDER_HISTORY_EVERY = 1.0   # seconds after which fewer are written too
 
 
 def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> dict:
@@ -73,7 +77,7 @@ def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, dur
         req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
         resp_headers=list(resp.headers.multi_items()), resp_body=body, duration_ms=duration_ms,
-        created_at=started)
+        error=resp.extensions.get("bw_cut"), created_at=started)
 
 
 def _intruder_flows(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> list[dict]:
@@ -96,6 +100,100 @@ def _not_as_written(concrete: str) -> list[str]:
     it more freely (a payload with spaces, no version, an absolute URL)."""
     head = concrete.replace("\r\n", "\n").lstrip("\n").partition("\n")[2]
     return rawrequest.raw_reasons("GET / HTTP/1.1\n" + head)
+
+
+_BYTE_MARK_OR_CR = re.compile(r"\{\{(?:hex|b64):[0-9A-Za-z+/=\s]*\}\}|\r\n?")
+_OPEN_MARK = re.compile(r"\{\{(?:hex|b64):[0-9A-Za-z+/=\s]*\Z")
+
+
+def _body_positions(segments: list[str]) -> list[bool]:
+    """Per payload position: does it lie in the request body, outside a ``{{hex:..}}`` / ``{{b64:..}}`` marker of the
+    template? Only there can a payload carry any byte (``httpsend.expand_bytes``)."""
+    out, before = [], ""
+    for seg in segments[:-1]:
+        before += seg.replace("\r\n", "\n")
+        out.append("\n\n" in before.lstrip("\n") and not _OPEN_MARK.search(before))
+        before += "x"                  # the payload: two line ends around it are no blank line
+    return out
+
+
+def _keep_cr(value: str) -> str:
+    """A payload for the body with its carriage returns as byte markers: ``tools.parse_request`` reads the text around
+    it as an editor's and turns CRLF into LF."""
+    return _BYTE_MARK_OR_CR.sub(lambda m: m[0] if m[0][0] == "{" else "{{hex:" + m[0].encode().hex() + "}}", value)
+
+
+def _concrete(segments: list[str], values: list[str], in_body: list[bool]) -> str:
+    """The text of one request as it is sent; the agent policy judges and shows the same."""
+    return tools.build_request(segments, [_keep_cr(v) if b else v for v, b in zip(values, in_body)])
+
+
+_HTTP2 = ("HTTP/2", "HTTP/2.0")
+# There was no connection to the target the request could have gone out on.
+_NOT_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+
+
+def _marked_line(segments: list[str]) -> bool:
+    """Does a payload position reach into the HTTP version of the request line?"""
+    line = "\0".join(segments).replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
+    return "\0" in line and not re.search(r"[ \t]HTTP/[0-9.]+[ \t]*\Z", line)
+
+
+def _line_version(concrete: str) -> Optional[str]:
+    """The HTTP version written in the request line."""
+    line = concrete.replace("\r\n", "\n").lstrip("\n").split("\n", 1)[0]
+    m = re.search(r"[ \t](HTTP/\S*)\s*\Z", line, re.IGNORECASE)
+    return m[1] if m else None
+
+
+def _size(job: dict) -> int:
+    return job.get("kept", 0)
+
+
+def _drop_exchanges(job: dict) -> None:
+    job["responses"].clear()
+    job["requests"].clear()
+    job["kept"] = 0
+
+
+def _keep_exchange(job: dict, index: int, request: str, response: str) -> None:
+    """Keep one request / response for the result view. Over ``MAX_KEPT_BYTES`` the oldest ended jobs lose theirs
+    first; an attack that is larger by itself keeps what came first."""
+    size = sys.getsizeof(request) + sys.getsizeof(response)
+    jobs = [j for j in INTRUDER_JOBS.values() if j is not job]
+    room = MAX_KEPT_BYTES - size - _size(job) - sum(map(_size, jobs))
+    for j in sorted((j for j in jobs if j["state"] != "running" and _size(j)), key=lambda j: j["created"]):
+        if room >= 0:
+            break
+        room += _size(j)
+        _drop_exchanges(j)
+    if room < 0:
+        return
+    job["requests"][index], job["responses"][index] = request, response
+    job["kept"] = _size(job) + size
+
+
+def forget_project() -> None:
+    """After a project switch: the ended jobs keep their rows (whoever waits for one can still read it), but no
+    traffic of the old project, and no ids of its History, which would name other requests now."""
+    for job in list(INTRUDER_JOBS.values()):
+        if job.get("finished"):
+            _drop_exchanges(job)
+            job["old_project"] = True
+            for row in job["results"]:
+                row.pop("flow_id", None)
+
+
+def _not_kept(job: dict, index: int) -> str:
+    """What the result view says for a row without its response."""
+    row = next((r for r in list(job["results"]) if r["index"] == index), None)
+    if row is None:
+        return "(no response)"
+    if job.get("old_project"):
+        return "(no longer kept: the project was changed)"
+    if row.get("flow_id"):
+        return f"(no longer kept here, to save memory; it is in History: request {row['flow_id']})"
+    return "(no longer kept, to save memory)"
 
 
 def _intruder_flush(rows: list[dict]) -> Optional[list[int]]:
@@ -136,8 +234,15 @@ async def _run_intruder(job_id: str) -> None:
     except Exception as exc:  # noqa: BLE001
         logging.getLogger("blackwall.intruder").exception("intruder %s failed", job_id)
         job["stopped"] = f"the attack failed: {type(exc).__name__}: {exc}"
+    finally:
+        job["finished"] = True         # every answer is in, and in History; "cancelled" alone only stops new requests
     if job["state"] != "cancelled":
         job["state"] = "done"
+
+
+# The request being sent in this task: "sent" once it really goes out (after scope and rate limit), "tries" the
+# requests it took so far (redirect hops, the retry of a session rule).
+_on_wire: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("blackwall_intruder_row", default=None)
 
 
 async def _attack(job_id: str) -> None:
@@ -147,6 +252,8 @@ async def _attack(job_id: str) -> None:
     sem = asyncio.Semaphore(job["concurrency"])
     segments = job["segments"]
     cases: list[list[str]] = job["cases"]
+    in_body = _body_positions(segments)
+    version_marked = _marked_line(segments)
     pace_lock = asyncio.Lock()
     pace = {"next": 0.0}
 
@@ -155,9 +262,10 @@ async def _attack(job_id: str) -> None:
         if not job["delay_ms"] and not job["jitter_ms"]:
             return
         async with pace_lock:
-            now = time.monotonic()
-            if pace["next"] > now:
-                await asyncio.sleep(pace["next"] - now)
+            while (left := pace["next"] - time.monotonic()) > 0 and job["state"] != "cancelled":
+                await asyncio.sleep(min(left, 0.25))
+            if job["state"] == "cancelled":       # nor does it hold up the ones behind it
+                return
             gap = job["delay_ms"] + (random.randint(0, job["jitter_ms"]) if job["jitter_ms"] else 0)
             pace["next"] = time.monotonic() + gap / 1000.0
 
@@ -168,8 +276,14 @@ async def _attack(job_id: str) -> None:
         # swap first: other tasks keep appending while the (threaded) write runs
         batch, history[:] = list(history), []
         if batch and project.generation() == generation:      # never into the History of another project
+            flows = [flow for _, flow in batch]
             try:
-                ids = await asyncio.to_thread(_intruder_flush, [flow for _, flow in batch])
+                try:
+                    ids = await asyncio.to_thread(_intruder_flush, flows)
+                except RuntimeError as exc:
+                    if "cannot schedule new futures" not in str(exc):
+                        raise
+                    ids = _intruder_flush(flows)          # Blackwall is closing: no worker thread any more
                 for (res, _), fid in zip(batch, ids or ()):
                     res["flow_id"] = fid
             except Exception as exc:  # noqa: BLE001 — History is a convenience; the attack results stand
@@ -177,20 +291,40 @@ async def _attack(job_id: str) -> None:
                 logging.getLogger("blackwall.intruder").warning(
                     "intruder %s: %d History rows lost: %s: %s", job_id, len(batch), type(exc).__name__, exc)
 
+    ended = asyncio.Event()
+
+    async def flush_regularly() -> None:
+        """A slow attack shows in History while it runs, and a killed engine loses a second of it, not 100 rows."""
+        while not ended.is_set():
+            try:
+                await asyncio.wait_for(ended.wait(), INTRUDER_HISTORY_EVERY)
+            except asyncio.TimeoutError:
+                await flush_history()
+
+    async def went_out(_request: httpx.Request) -> None:
+        row = _on_wire.get()
+        if row is None:
+            return
+        row["tries"] += 1
+        if not row["sent"]:
+            row["sent"] = True
+            job["sent"] += 1
+            job["in_flight"] += 1
+
     async with httpx.AsyncClient(
         verify=job["verify_tls"],
         follow_redirects=job["follow_redirects"],
         max_redirects=job["max_redirects"],
         timeout=job["timeout"],
         http2=job["http2"],
-        event_hooks={"request": [_ascope_hook]},
+        event_hooks={"request": [_ascope_hook, went_out]},
     ) as client:
 
         async def one(index: int, values: list[str]) -> None:
             async with sem:
                 if job["state"] == "cancelled":
                     return
-                concrete = tools.build_request(segments, values)
+                concrete = _concrete(segments, values, in_body)
                 grep_terms = job["grep_terms"]
                 result: dict[str, Any] = {
                     "index": index,
@@ -205,10 +339,11 @@ async def _attack(job_id: str) -> None:
                 await throttle()
                 if job["state"] == "cancelled":
                     return
-                started = time.perf_counter()
                 sent_raw = concrete  # if parsing fails, at least keep the raw text
                 hostguard.clear_last()
                 sent = True
+                wire = {"sent": False, "tries": 0}
+                _on_wire.set(wire)
                 try:
                     # Target is resolved from the source flow (scheme+host+port), NOT the
                     # Host: line; path comes from the request line. Then the same send path as Repeater.
@@ -232,6 +367,13 @@ async def _attack(job_id: str) -> None:
                         if why:
                             raise ValueError("Intruder cannot send this request as written (" + "; ".join(why)
                                              + "); request not sent. Repeater can send it byte for byte")
+                    if path == "*":
+                        raise ValueError("Intruder cannot send the request target '*' as written; request not sent. "
+                                         "Repeater can send it byte for byte")
+                    version = _line_version(concrete) if version_marked else None
+                    if version and version not in (("HTTP/1.1", *_HTTP2) if job["http2"] else ("HTTP/1.1",)):
+                        raise ValueError(f"Intruder cannot send the HTTP version {version[:40]!r}; request not sent. "
+                                         + ("Turn its HTTP/2 option on" if version in _HTTP2 else "Repeater and Raw can"))
                     url = _intruder_url(job["scheme"], job["host"], job["port"], headers, path)
                     if job["stay_on_host"] and not _same_host(url, job["host"]):
                         raise PermissionError(OTHER_HOST_WHY)
@@ -241,9 +383,14 @@ async def _attack(job_id: str) -> None:
                         verify_tls=job["verify_tls"], jar=job["use_jar"],
                         should_send=lambda: job["state"] != "cancelled",
                     )
+                    if resp.extensions.get("bw_stream_note"):       # e.g. only part of the body was read
+                        notes = [*notes, resp.extensions["bw_stream_note"]]
                     if notes:
                         result["session"] = notes
-                    dur = (time.perf_counter() - started - _req.extensions.get("bw_rate_wait", 0.0)) * 1000.0
+                    dur = _req.extensions.get("bw_elapsed", 0.0) * 1000.0
+                    went = (resp.history or [resp])[0].http_version        # HTTP/2 is negotiated with the target
+                    if version and (version in _HTTP2) != (went in _HTTP2):
+                        result["error"] = f"the request went out as {went}, not as written ({version})"
                     text = resp.text
                     # grep-match: search each string in the response BODY (before truncation)
                     if grep_terms:
@@ -276,11 +423,8 @@ async def _attack(job_id: str) -> None:
                         f"{resp.http_version} {resp.status_code} {resp.reason_phrase}"
                     )
                     hdrs = "\n".join(f"{k}: {v}" for k, v in resp.headers.multi_items())
-                    job["responses"][index] = (
-                        status_line + "\n" + hdrs + "\n\n" + text
-                        + ("\n\n[... truncated ...]" if truncated else "")
-                    )
-                    job["requests"][index] = sent_raw
+                    _keep_exchange(job, index, sent_raw, status_line + "\n" + hdrs + "\n\n" + text
+                                   + ("\n\n[... truncated ...]" if truncated else ""))
                     if job["save_history"]:
                         # the result row links to the request that carried the payload, not to a later hop
                         flows = _intruder_flows(_req, resp, time.time() - dur / 1000.0, dur)
@@ -294,14 +438,19 @@ async def _attack(job_id: str) -> None:
                     raise
                 except Exception as exc:
                     result["error"] = f"{type(exc).__name__}: {exc}"
-                    result["duration_ms"] = (time.perf_counter() - started) * 1000.0
-                    job["responses"][index] = f"ERROR: {result['error']}"
-                    job["requests"][index] = sent_raw
+                    if (took := getattr(exc, "bw_elapsed", None)) is not None:     # None: it was never sent
+                        result["duration_ms"] = took * 1000.0
+                    if wire["tries"] == 1 and isinstance(exc, _NOT_CONNECTED):
+                        job["sent"] -= 1
+                    _keep_exchange(job, index, sent_raw, f"ERROR: {result['error']}")
                 finally:
+                    if wire["sent"]:
+                        job["in_flight"] -= 1
                     if sent:
                         job["results"].append(result)
                         job["done"] += 1
 
+        flusher = asyncio.create_task(flush_regularly())
         try:
             if job["recursive"]:
                 # Recursive grep: each payload is extracted from the previous response.
@@ -312,14 +461,22 @@ async def _attack(job_id: str) -> None:
                     job["last_extract"] = None
                     job["last_extract_timeout"] = False
                     try:
-                        vals = [payloads.process_one(value, job["recursive"].get("processing") or []) or ""]
+                        vals = [payloads.process_one(value, job["recursive"].get("processing") or [],
+                                                     binary=in_body == [True]) or ""]
                     except Exception as exc:  # noqa: BLE001 - e.g. hex-decode of a value that is not hex
                         job["stopped"] = (f"payload processing failed for request {i} (value {value[:80]!r}): "
                                           f"{type(exc).__name__}: {exc}")
                         job["total"] = i
                         break
                     await one(i, vals)
+                    if job["last_extract"] is None and job["state"] == "cancelled":
+                        break                # not sent, or its answer came too late to matter
                     if job["last_extract"] is None:
+                        row = job["results"][-1]
+                        if row["error"]:                   # there was no response the regex could match
+                            job["stopped"] = f"request {i} failed: {row['error']}"
+                            job["total"] = i + 1
+                            break
                         job["stopped"] = (f"the recursive grep regex timed out after request {i} (not a no-match; "
                                           "simplify the pattern)" if job.get("last_extract_timeout")
                                           else f"no match for the recursive grep regex after request {i}")
@@ -329,6 +486,8 @@ async def _attack(job_id: str) -> None:
             else:
                 await asyncio.gather(*(one(i, v) for i, v in enumerate(cases)))
         finally:
+            ended.set()
+            await flusher
             await flush_history()      # also on cancel: the rest of the batch is not lost
 
 
@@ -371,6 +530,11 @@ def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optiona
     for rx in cfg.grep_extract:
         re.compile(rx)
     sets = cfg.payload_sets
+    paired = cfg.attack == "pitchfork"       # a skipped payload takes its whole row with it
+    in_body = _body_positions(segments)
+
+    def binary(i: int) -> bool:              # may list i give any bytes? Only where all its positions can carry them
+        return all(in_body) if cfg.attack in ("sniper", "battering") else in_body[i:i + 1] == [True]
     if cfg.payload_specs is not None:
         rec = [s for s in cfg.payload_specs if s.get("type") == "recursive"]
         if rec:
@@ -384,12 +548,12 @@ def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optiona
             sets = [[""] * min(payloads.count(recursive), MAX_REQUESTS)]
         else:
             sets = []
-            for spec in cfg.payload_specs:
+            for i, spec in enumerate(cfg.payload_specs):
                 spec = dict(spec)
                 spec["processing"] = payloads.validate_rules(spec.get("processing"))
-                sets.append(payloads.generate(spec, MAX_REQUESTS))
+                sets.append(payloads.generate(spec, MAX_REQUESTS, paired, binary(i)))
     elif cfg.processing:
-        sets = [payloads.process(lst, payloads.validate_rules(cfg.processing[i]))
+        sets = [payloads.process(lst, payloads.validate_rules(cfg.processing[i]), paired, binary(i))
                 if i < len(cfg.processing) else lst for i, lst in enumerate(sets)]
     cases = tools.build_cases(cfg.attack, defaults, sets, MAX_REQUESTS)
     return segments, defaults, recursive, cases
@@ -397,6 +561,7 @@ def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optiona
 
 @router.post("/api/intruder/start")
 async def api_intruder_start(cfg: IntruderStart):
+    cfg.host = raw._unbracket(cfg.host.strip())     # scope entries take an IPv6 literal without brackets
     try:
         segments, defaults, recursive, cases = _intruder_cases(cfg)
     except (ValueError, re.error, TypeError, AttributeError) as exc:
@@ -434,7 +599,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "scheme": cfg.scheme,
         "host": cfg.host.strip(),
         "port": cfg.port,
-        "grep_terms": [t for t in (s.strip() for s in cfg.grep) if t],
+        "grep_terms": [t for t in (s.rstrip("\r\n") for s in cfg.grep) if t.strip()],
         "extract": [rx for rx in cfg.grep_extract if rx],
         "recursive": recursive,
         "agent": is_agent,
@@ -455,7 +620,10 @@ async def api_intruder_start(cfg: IntruderStart):
         "use_jar": cfg.use_jar,
         "save_history": True if netguard.agent_ctx.get() else cfg.save_history,   # an agent cannot hide its traffic
         "total": len(cases),
-        "done": 0,
+        "done": 0,             # rows: answered, failed or refused
+        "sent": 0,             # requests that went out (not: connection refused); of these the ones without an answer yet
+        "in_flight": 0,
+        "finished": False,     # True once nothing more will be added (after a cancel: later than ``state``)
         "results": [],
         "responses": {},
         "requests": {},
@@ -474,6 +642,9 @@ def api_intruder_status(job_id: str):
         "state": job["state"],
         "total": job["total"],
         "done": job["done"],
+        "sent": job.get("sent", job["done"]),
+        "in_flight": job.get("in_flight", 0),
+        "finished": job.get("finished", job["state"] != "running"),
         "attack": job["attack"],
         "grep_terms": job["grep_terms"],
         "extract": job["extract"],
@@ -497,7 +668,9 @@ def api_intruder_result(job_id: str, index: int):
     job = INTRUDER_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
-    response = job["responses"].get(index, "(no response)")
+    response = job["responses"].get(index)
+    if response is None:
+        response = _not_kept(job, index)
     masked: list[str] = []
     if netguard.agent_ctx.get():     # password query values in the response's Location / Refresh / ... headers
         response, masked = agentpolicy.mask_raw_head_urls(response)

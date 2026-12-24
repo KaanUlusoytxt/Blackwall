@@ -155,6 +155,7 @@
           <section class="card tg-tree"><div class="ch"><h2 data-i18n="tg.sitemap">Adresler</h2><button id="tg-refresh" class="mini" data-i18n="ss.refresh">Yenile</button></div><div class="cb">
             <select data-i18n-aria="is.hostAria" aria-label="Site" id="tg-host"></select>
             <label class="inline"><input type="checkbox" id="tg-show-disc" checked /> <span data-i18n="tg.showDisc">Keşfedilmemişleri göster</span></label>
+            <p id="tg-unread" class="hint" hidden></p>
             <ul id="tg-nodes" class="tg-nodes"></ul>
           </div></section>
           <div class="tg-main">
@@ -327,6 +328,7 @@
 <div class="pick"><div class="tx"><h3 data-i18n="sc.selReq">Geçmişte seçili istek</h3><p id="sc-sel" class="mono"></p></div><button id="sc-sel-go" class="bi i-scanner"></button></div>
 <div class="pick"><div class="tx"><h3 data-i18n="sc.part">Sitenin bir bölümü</h3><div class="ss-row"><label class="f"><span data-i18n="sc.site">Site</span><select id="sc-host"></select></label><label class="f grow"><span data-i18n="sc.path">Yol</span><input id="sc-prefix" type="text" value="/" spellcheck="false" /></label></div><p class="hint" data-i18n="sc.siteHint">Sitenin, bu yolla başlayan yakalanmış istekleri taranır.</p></div></div>
 <p class="hint" data-i18n="sc.hint">Tarama buradan, Geçmiş'te seçili istekten ya da Site haritasındaki bir yoldan başlar. Kör enjeksiyon ve SSRF için önce OAST ekranından bir oturum aç.</p>
+<p id="sc-state" class="hint" hidden></p>
 <p id="sc-no-oast" class="hint" data-i18n="sc.noOast" hidden>OAST oturumu yok: kör (bant dışı) kontroller atlanacak.</p>
 </div></section>
 <section class="card "><div class="ch"><h2 data-i18n="sc.jobs">Taramalar</h2></div><div class="cb">
@@ -416,7 +418,7 @@
             <label class="inline"><input type="checkbox" id="nw-verify" /> <span data-i18n="nw.verify">Hedef TLS sertifikasını doğrula</span></label>
           </div>
           <div class="ss-row">
-            <label class="f grow"><span data-i18n="nw.cert">İstemci sertifikası (PEM)</span><input id="nw-cert" type="text" placeholder="~/certs/client.pem" /></label>
+            <label class="f grow"><span data-i18n="nw.cert">İstemci sertifikası (PEM; yalnız proxy kullanır, Repeater ve diğer araçlar göndermez)</span><input id="nw-cert" type="text" placeholder="~/certs/client.pem" /></label>
           </div>
           <label class="lbl" for="nw-reverse" data-i18n="nw.reverse">Reverse dinleyiciler (proxy ayarlanamayan istemciler için; her satır hedef@port)</label>
 <textarea id="nw-reverse" rows="2" spellcheck="false" placeholder="https://api.target.com@8081"></textarea>
@@ -487,7 +489,7 @@
 </div>
 <details class="ic-rules card">
           <summary data-i18n="ic.rules">Yakalama kuralları</summary><div class="cb">
-          <label class="lbl" for="ic-hosts" data-i18n="ic.hosts">Host'lar (boş = hepsi; her satır bir host, *.domain wildcard)</label>
+          <label class="lbl" for="ic-hosts" data-i18n="ic.hosts">Host'lar (boş = hepsi; her satır bir host, *.domain wildcard; port ayırt edilmez)</label>
 <textarea id="ic-hosts" rows="3" spellcheck="false" placeholder="*.web-security-academy.net"></textarea>
           <label class="lbl" for="ic-methods" data-i18n="ic.methods">Metotlar (boş = hepsi; örn. POST PUT)</label>
 <input id="ic-methods" type="text" placeholder="POST PUT DELETE" />
@@ -531,7 +533,7 @@
 <section class="card "><div class="ch"><h2 data-i18n="intr.cReq">İstek ve işaretler</h2></div><div class="cb">
 <div class="rep-row">
           <button id="intr-load" data-i18n="intr.load">⟵ Seçili isteği yükle</button>
-          <label class="f grow"><span data-i18n="intr.target">Hedef</span><input id="intr-target" type="text" data-i18n-ph="intr.targetPh" placeholder="https://host:port (yüklenince otomatik)" /></label>
+          <label class="f grow"><span data-i18n="intr.target">Hedef</span><input id="intr-target" type="text" data-i18n-title="intr.targetTitle" title="Bağlanılacak hedef. Şema yazılmazsa https kullanılır." data-i18n-ph="intr.targetPh" placeholder="https://host:port (yüklenince otomatik)" /></label>
           <span class="hint"><span data-i18n-html="intr.markHint">Payload konumlarını <code>§...§</code> ile işaretle.</span> <button id="intr-mark" class="mini" data-i18n="intr.mark">Seçimi işaretle</button></span>
         </div>
         <label class="lbl" for="intr-req" data-i18n="intr.rawReq">Ham istek</label>
@@ -700,7 +702,7 @@
           <label class="f"><span data-i18n="race.timeout">Zaman aşımı (sn)</span><input id="race-timeout" type="number" value="10" min="1" step="0.5" /></label>
           <label data-i18n-title="race.idleTip" title="Yanıt başladıktan sonra bu kadar süre veri gelmezse okuma biter; hiç yanıt gelmezse zaman aşımı beklenir" class="f"><span data-i18n="race.idle">Sessizlik sınırı (sn)</span><input id="race-idle" type="number" value="1" min="0.1" step="0.1" /></label>
         </div>
-        <p class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek canonical HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; header/body birebir korunur.</p>
+        <p class="hint" data-i18n="race.hintLong">Last-byte sync: her istek son baytı hariç gönderilir; tüm bağlantılar hazır olunca son baytlar aynı anda basılır. İstek HTTP/1.1 olarak kurulur, Content-Length gövdeye göre hesaplanır; istek satırı, header ve body yazıldığı gibi gider. Yazıldığı gibi gidemeyen istek (Transfer-Encoding, bozuk header satırı) gerekçesiyle reddedilir.</p>
 
 </div></section><section class="card "><div class="ch"><h2 data-i18n="race.cReq">İstekler</h2></div><div class="cb">
 <label class="lbl" for="race-req" data-i18n="race.rawReq">Ham istek</label>
@@ -860,7 +862,7 @@
 
         <details class="ss-sec card">
 <summary lang="en">CSRF PoC</summary><div class="cb">
-          <p class="hint" data-i18n="csrf.hint">Geçmiş'te seçili istekten kurbanın tarayıcısına aynı isteği attıran sayfa. Alanlar her satırda ad=değer; token satırını silebilir, değeri değiştirebilirsin. JSON gövde text/plain hilesiyle gider.</p>
+          <p class="hint" data-i18n="csrf.hint">Geçmiş'te seçili istekten kurbanın tarayıcısına aynı isteği attıran sayfa. Alanlar her satırda ad=değer; token satırını silebilir, değeri değiştirebilirsin. Satır sonu \n, ters bölü \\, addaki eşittir \= yazılır. JSON gövde text/plain hilesiyle gider.</p>
           <div class="ss-row">
             <button id="csrf-gen" data-i18n="csrf.fromSel">Seçili istekten üret</button>
             <label class="f"><span data-i18n="csrf.method">Metot</span><select id="csrf-method"><option value="auto">auto</option><option>POST</option><option>GET</option></select></label>
@@ -959,7 +961,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 
         <details class="ss-sec card">
 <summary data-i18n="ds.title">DOM tarayıcı (DOM Invader benzeri)</summary><div class="cb">
-          <p class="hint" data-i18n="ds.hint">Başsız Chromium sayfayı proxy üzerinden açar; URL parametrelerine, hash'e, window.name'e, postMessage'a ve prototype pollution kaynaklarına kanarya koyar, kanaryanın ulaştığı sink'i gerçek bir payload'la doğrular. Yalnız Kapsam'daki host'lar.</p>
+          <p class="hint" data-i18n="ds.hint">Başsız Chromium sayfayı proxy üzerinden açar; URL parametrelerine, hash'e, window.name'e, postMessage'a ve prototype pollution kaynaklarına kanarya koyar, kanaryanın ulaştığı sink'i gerçek bir payload'la doğrular. Yalnız Kapsam'daki host'lar. En çok 20 URL.</p>
           <textarea id="ds-urls" rows="2" spellcheck="false" data-i18n-ph="ds.urlsPh" placeholder="URL&#x27;ler, her satır bir (boşsa Geçmiş&#x27;te seçili istek)"></textarea>
           <div class="ss-row">
             <label class="inline"><input type="checkbox" class="ds-chk" value="url" checked /> <span data-i18n="ds.url">URL / hash / window.name</span></label>
@@ -976,7 +978,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 
         <details class="ss-sec card">
 <summary data-i18n="dm.title">DOM XSS izleyici</summary><div class="cb">
-          <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle aç (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir.</p>
+          <p class="hint" data-i18n="dm.hint">Açıkken proxy, seçili host'ların HTML sayfalarına sink'leri izleyen bir script ekler. Sayfayı kanarya değeriyle aç (örn. ?q=bwdom veya #bwdom); kanaryanın ya da URL'deki bir değerin ulaştığı sink'ler burada listelenir. İzleyiciyi açmadan önce gezdiğin sayfayı bir kez yenile: tarayıcı kendi kopyasını gösterirse script eklenemez.</p>
           <div class="ss-row">
             <label class="inline"><input type="checkbox" id="dm-enabled" /> <span data-i18n="dm.enabled">Açık</span></label>
             <input id="dm-hosts" type="text" data-i18n-ph="dm.hostsPh" placeholder="Host&#x27;lar (boş = hepsi)" />
@@ -1153,7 +1155,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 <div class="tw"><table class="ss-table"><thead><tr><th data-i18n="ag.th.run">Çalıştırma</th><th class="num" data-i18n="ag.th.requests">İstek</th><th class="num" data-i18n="ag.th.seconds">Saniye</th><th class="num" data-i18n="ag.th.jobs">İş</th><th class="num" data-i18n="ag.th.blocked">Bloklanan</th><th></th></tr></thead><tbody id="ag-runs"></tbody></table></div>
 </div></section>
 <details class="ss-sec card" id="ag-policy" open><summary data-i18n="ag.policy">Politika</summary><div class="cb">
-<label class="lbl" data-i18n="ag.budget">Ajan çalıştırması başına bütçe (0 = sınırsız)</label>
+<label class="lbl" data-i18n="ag.budget">Ajan token'ı başına bütçe (0 = sınırsız)</label>
         <div class="ss-row">
           <label class="f"><span data-i18n="ag.maxReq">Hedef istekleri</span><input id="ag-max-requests" class="ss-narrow" type="text" /></label>
           <label class="f"><span data-i18n="ag.seconds">Saniye</span><input id="ag-max-duration" class="ss-narrow" type="text" /></label>

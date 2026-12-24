@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import ssl
 from typing import Optional
 from urllib.parse import quote
 
@@ -33,6 +34,52 @@ def _list(value) -> list[str]:
     return [str(v).strip() for v in value or [] if str(v).strip()]
 
 
+_REGEX_CHARS = re.compile(r"[\\^$()|+?\[\]]")      # a pass-through entry with one of these is a regex, not a host
+
+
+class SettingsError(ValueError):
+    """Settings that cannot be used; ``tr`` is the text in Turkish."""
+
+    def __init__(self, errors: list[tuple[str, str]]) -> None:
+        super().__init__("; ".join(en for en, _ in errors))
+        self.tr = "; ".join(tr for _, tr in errors)
+
+
+def _port_ok(port: Optional[str]) -> bool:
+    return port is None or 1 <= int(port) <= 65535
+
+
+def _upstream_ok(upstream: str) -> bool:
+    m = _UPSTREAM.fullmatch(upstream)
+    return bool(m) and _port_ok(m.group(3))
+
+
+def _reverse_ok(entry: str) -> bool:
+    m = _REVERSE.fullmatch(entry)
+    return bool(m) and _port_ok(m.group(3)) and _port_ok(m.group(2).partition(":")[2] or None)
+
+
+def _cert_error(path: str) -> Optional[str]:
+    """None when mitmproxy can use this client certificate; else why not ("" for what OpenSSL refuses). With a file it
+    cannot use, EVERY upstream TLS connection fails."""
+    try:
+        if os.path.isdir(path):             # it reads <host>.pem only, for that host
+            bad = [n for n in sorted(os.listdir(path)) if n.endswith(".pem") and _cert_error(os.path.join(path, n)) is not None]
+            if bad:
+                logging.getLogger("blackwall.netcfg").warning(
+                    "client certificates in %s without a usable certificate and unencrypted key: %s", path, ", ".join(bad))
+            return None
+        if not os.path.isfile(path):
+            return "not a regular file"
+        # the password: without one OpenSSL would ask for it on the terminal and wait
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(path, password=lambda: "-")
+        return None
+    except (ssl.SSLError, ValueError):
+        return ""
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+
+
 def normalize_settings(data, strict: bool = False) -> dict:
     data = data if isinstance(data, dict) else {}
     out = {
@@ -40,28 +87,40 @@ def normalize_settings(data, strict: bool = False) -> dict:
         "upstream_auth": str(data.get("upstream_auth") or "").strip(),
         "client_cert": str(data.get("client_cert") or "").strip(),
         "reverse": _list(data.get("reverse")),
-        "passthrough": [h.lower() for h in _list(data.get("passthrough"))],
+        # a regex stays as typed: \D in lower case means the opposite (matching ignores case anyway)
+        "passthrough": [h if _REGEX_CHARS.search(h) else h.lower() for h in _list(data.get("passthrough"))],
         "verify_upstream_tls": bool(data.get("verify_upstream_tls", True)),
     }
     errors = []
-    if out["upstream"] and not _UPSTREAM.fullmatch(out["upstream"]):
-        errors.append("upstream must look like http://host:port")
+    if out["upstream"] and not _upstream_ok(out["upstream"]):
+        errors.append(("upstream must look like http://host:port (port 1-65535)",
+                       "üst proxy http://host:port biçiminde olmalı (port 1-65535)"))
     if out["upstream_auth"] and ":" not in out["upstream_auth"]:
-        errors.append("upstream auth must be user:password")
+        errors.append(("upstream auth must be user:password", "üst proxy kimliği kullanıcı:parola biçiminde olmalı"))
     if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
-        errors.append(f"client certificate not found: {out['client_cert']}")
-    for r in out["reverse"]:
-        m = _REVERSE.fullmatch(r)
-        if not m or not (1 <= int(m.group(3)) <= 65535):
-            errors.append(f"reverse listener must look like https://target.com@8081: {r}")
+        errors.append((f"client certificate not found: {out['client_cert']}",
+                       f"istemci sertifikası bulunamadı: {out['client_cert']}"))
+    elif out["client_cert"] and strict:      # only on a save: the proxy process reads the same settings elsewhere
+        out["client_cert"] = os.path.abspath(os.path.expanduser(out["client_cert"]))
+        why = _cert_error(out["client_cert"])
+        if why is not None:
+            shown = out["client_cert"] + (f" ({why})" if why else "")
+            errors.append((f"client certificate cannot be used: {shown}; the PEM file must hold "
+                           "the certificate and its private key, without a password",
+                           f"istemci sertifikası kullanılamıyor: {shown}; PEM dosyasında "
+                           "sertifika ve parolasız özel anahtarı birlikte bulunmalı"))
+    errors += [(f"reverse listener must look like https://target.com@8081 (ports 1-65535): {r}",
+                f"ters dinleyici https://hedef.com@8081 biçiminde olmalı (portlar 1-65535): {r}")
+               for r in out["reverse"] if not _reverse_ok(r)]
     bad = [h for h in out["passthrough"] if not _compiles(h)]
-    errors += [f"invalid pass-through pattern: {h}" for h in bad]
+    errors += [(f"invalid pass-through pattern: {h}", f"geçersiz TLS geçiş deseni: {h}") for h in bad]
     if errors:
         if strict:
-            raise ValueError("; ".join(errors))
+            raise SettingsError(errors)
+        # a port no proxy can have stays: without the upstream the tools would go straight to the target
         if out["upstream"] and not _UPSTREAM.fullmatch(out["upstream"]):
             out["upstream"] = ""
-        out["reverse"] = [r for r in out["reverse"] if _REVERSE.fullmatch(r)]
+        out["reverse"] = [r for r in out["reverse"] if _reverse_ok(r)]
         if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
             out["client_cert"] = ""
         if bad:     # one broken entry must not keep the proxy from applying the rest (the upstream!)
@@ -80,7 +139,7 @@ def _compiles(entry: str) -> bool:
 
 def host_pattern(h: str) -> str:
     """'example.com' / '*.example.com' -> ignore_hosts regex; anything with regex chars is kept."""
-    if re.search(r"[\\^$()|+?\[\]]", h):
+    if _REGEX_CHARS.search(h):
         return h
     h = h[2:] if h.startswith("*.") else h
     return r"^(.+\.)?" + re.escape(h) + r"(:\d+)?$"

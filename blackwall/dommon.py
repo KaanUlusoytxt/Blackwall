@@ -8,8 +8,11 @@ $(html)) and reports a call when the value contains the canary or a piece of a
 DOM source (location.search / hash, window.name, document.referrer). postMessage
 traffic is reported too. Reports go to ``<page scheme>://blackwall.invalid/__dom``
 via ``navigator.sendBeacon``; the proxy answers that host itself and stores the
-event, so nothing leaves the machine. The page's CSP is removed on injected
-responses (optional) so the inline script can run.
+event, so nothing leaves the machine. The page's CSP (header and ``<meta>``) is
+removed on injected responses (optional) so the inline script can run and report.
+While the monitor is on, a page request is sent without ``If-None-Match`` /
+``If-Modified-Since`` (a 304 would show the browser's copy without the script) and an
+injected page is not cached.
 
 ``eval`` is deliberately not wrapped: JavaScript treats ``eval(x)`` as a direct eval
 (with the caller's local scope) only when it calls the original eval function, so a
@@ -23,6 +26,8 @@ import json
 import re
 import time
 from typing import Optional
+
+from blackwall import intercept
 
 REPORT_HOST = "blackwall.invalid"
 REPORT_PATH = "/__dom"
@@ -47,12 +52,9 @@ CREATE TABLE IF NOT EXISTS dom_events (
 
 def normalize_settings(data) -> dict:
     data = data if isinstance(data, dict) else {}
-    hosts = data.get("hosts") or []
-    if isinstance(hosts, str):
-        hosts = hosts.replace(",", " ").split()
     return {
         "enabled": bool(data.get("enabled", False)),
-        "hosts": [h.strip().lower() for h in hosts if str(h).strip()],
+        "hosts": intercept.host_list(data.get("hosts")),
         "canary": str(data.get("canary") or "bwdom").strip()[:40] or "bwdom",
         "strip_csp": bool(data.get("strip_csp", True)),
         "postmessage": bool(data.get("postmessage", True)),
@@ -158,11 +160,7 @@ setTimeout(function(){ clearInterval(jq); }, 15000);
 def host_enabled(settings: dict, host: str) -> bool:
     if not settings.get("enabled"):
         return False
-    hosts = settings.get("hosts") or []
-    if not hosts:
-        return True
-    host = (host or "").lower()
-    return any(p == host or (p.startswith("*.") and (host == p[2:] or host.endswith(p[1:]))) for p in hosts)
+    return intercept._host_match(host, settings.get("hosts") or [])
 
 
 def script(settings: dict) -> str:
@@ -174,6 +172,35 @@ _HEAD_OPEN = re.compile(r"<head\b", re.I | re.A)
 _HTML_OPEN = re.compile(r"<html\b", re.I | re.A)
 # a doctype at the start (after a BOM, white space and comments); every step has one way to match, so it is linear
 _DOCTYPE = re.compile(r"\ufeff?(?:\s|<!--(?:(?!-->).)*-->)*<!doctype\b[^>]*>", re.I | re.S)
+
+
+_META_NEXT = re.compile(r"<(?:(!--)|(script)\b|(meta)\b|/head\b|body\b)", re.I | re.A)
+_META_CSP = re.compile(r"""([\s/"']http-equiv\s*=\s*["']?\s*)(?=content-security-policy\b)""", re.I | re.A)
+_SCRIPT_END = re.compile(r"</script\b", re.I | re.A)
+
+
+def drop_meta_csp(html: str) -> str:
+    """The page with the ``<meta http-equiv=Content-Security-Policy>`` tags of its head made void (renamed): such a
+    policy would stop the monitor's reports. Text in comments and scripts stays. Every step moves forward: linear."""
+    out, done, pos = [], 0, 0
+    while m := _META_NEXT.search(html, pos):
+        if m.group(1):
+            end = html.find("-->", m.end())
+        elif m.group(2):
+            close = _SCRIPT_END.search(html, m.end())
+            end = close.start() if close else -1
+        elif m.group(3):
+            end = html.find(">", m.end())
+            if end != -1:
+                tag = html[m.start():end]
+                out += [html[done:m.start()], _META_CSP.sub(r"\1x-removed-", tag, count=1)]
+                done = end
+        else:
+            break                   # the end of the head: a policy further down does not count
+        if end == -1:
+            break
+        pos = end
+    return "".join(out) + html[done:]
 
 
 def inject(html: str, settings: dict) -> str:

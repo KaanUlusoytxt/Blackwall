@@ -9,16 +9,16 @@ import uuid
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from blackwall import config
+from blackwall import config, security
 from blackwall.agentpolicy.approvals import _approval_for, _prune_approvals, _sweep, fingerprint
 from blackwall.agentpolicy.audit import _audit_insert, _audit_update
-from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, clean_text, policy
+from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, RuleRefused, clean_text, policy
 from blackwall.agentpolicy.describing import describe
 from blackwall.agentpolicy.facts import _json
 from blackwall.agentpolicy.masking import redact
 from blackwall.agentpolicy.routes import _CANCEL_ID, _JOB_TOOLS, _READ_JOB_ID, _READ_JOB_TOOLS, _TARGET_JOB_ID, route
 from blackwall.agentpolicy.runs import (
-    MAX_OWNED, Run, _approvals, _cancel, _ended, _lock, _running_jobs, authz_judged, current, effective_budget,
+    MAX_OWNED, Run, _approvals, _cancel, _ended, _lock, _running_jobs, _runs, authz_judged, current, effective_budget,
     get_run, refund,
 )
 
@@ -49,8 +49,38 @@ def _out_of_scope(facts) -> Optional[str]:
             + ("" if config.scope_defined() else " (agent calls need a defined scope containing the host)"))
 
 
+def _more_budget(key: str, limit: str) -> str:
+    """What helps against a used-up budget. It belongs to the token: a new run id on a shared token changes nothing."""
+    shared = key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY)
+    return (f"Raise agent_policy.budget.{limit} in Blackwall's Agent tab (0 = unlimited) or "
+            + ("have a human press Reset budget in the runs table there (a new run id does not reset it)." if shared
+               else "start a new agent run."))
+
+
+def stop_overdue() -> int:
+    """Cancel the running jobs of every token whose time budget is over (the app calls it regularly): a job does not
+    go on sending after the agent was stopped. The token itself goes on, so a reset or a higher limit helps."""
+    now, n = time.time(), 0
+    with _lock:
+        runs = [(r.id, r.label, r.started, dict(r.owned)) for r in _runs.values() if r.owned]
+    for key, label, started, owned in runs:
+        limit = effective_budget(key)["max_duration_s"]
+        if not limit or now - started <= limit:
+            continue
+        why = f"cancelled: the agent's time budget is over (max_duration_s={limit})"
+        stopped = _cancel(key, owned, why)
+        if stopped:
+            n += stopped
+            _audit_insert({"ts": now, "run_id": label, "tool": "time_limit", "method": "", "path": "",
+                           "summary": {"token": key, "jobs_cancelled": stopped}, "decision": "blocked-budget",
+                           "reason": why})
+    return n
+
+
 def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[str], Optional[str]]:
     """(decision, refusal response or None, reason, approval id). Charges the budget when allowed."""
+    # the run that makes this call; ``run.label`` is the last one seen, and several runs can share a token
+    label = (current.get() or ("", ""))[1]
     pol = policy()
     bud, appr = effective_budget(run.id, pol), pol["approval"]
     with _lock:
@@ -59,22 +89,20 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             run.blocked += 1
             msg = "This agent token has ended (revoked or expired). Nothing was sent."
             return "denied", _refuse(401, msg), msg, None
-        # 1. wall clock: a finished run can only look at its status
+        # 1. wall clock: a finished run can only look at its status and at what its own jobs found
         elapsed = time.time() - run.started
-        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings") \
+        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings", "target_job", *_READ_JOB_TOOLS) \
                 and not tool.endswith("_cancel"):
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_duration_s={bud['max_duration_s']} (run {run.id} is "
-                   f"{int(elapsed)} s old). Raise agent_policy.budget.max_duration_s in Blackwall's Agent "
-                   f"tab (0 = unlimited) or start a new agent run.")
+                   f"{int(elapsed)} s old). {_more_budget(run.id, 'max_duration_s')}")
             return "blocked-budget", _refuse(429, msg, limit="max_duration_s"), msg, None
         # 2. request budget
         cost = d["cost"]
         if cost and bud["max_requests"] and run.requests + cost > bud["max_requests"]:
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_requests={bud['max_requests']} (used {run.requests}, this call "
-                   f"needs {cost}). Raise agent_policy.budget.max_requests in Blackwall's Agent tab "
-                   f"(0 = unlimited).")
+                   f"needs {cost}). {_more_budget(run.id, 'max_requests')}")
             return "blocked-budget", _refuse(429, msg, limit="max_requests", used=run.requests, needed=cost), msg, None
         # 3. concurrent jobs
         if d["job"] and bud["max_concurrent_jobs"] and _running_jobs(run) >= bud["max_concurrent_jobs"]:
@@ -99,6 +127,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             cats = [c for c, m in modes.items() if m == "ask"]
             # (probe_hosts shows only its first hosts, and the engine skips the ones out of scope one by one)
             out = _out_of_scope(d.get("shown") or ()) if tool != "probe_hosts" else None
+            out = out or d.get("refused")
             if out:                     # the engine would refuse it anyway: do not have a human approve it first
                 run.blocked += 1
                 return "blocked-scope", _refuse(403, out), out, None
@@ -135,7 +164,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 if d.get("detail"):
                     what += "\n" + "\n".join(d["detail"])
                 from blackwall import approvalview
-                _approvals[aid] = {"id": aid, "key": run.id, "run_id": run.label, "tool": tool, "fp": fp,
+                _approvals[aid] = {"id": aid, "key": run.id, "run_id": label or run.label, "tool": tool, "fp": fp,
                                    "view": approvalview.view(d["shown"], d["count"], cost),
                                    "status": "pending", "what": what, "why": why, "categories": cats,
                                    "created": now, "decided": None, "expires": now + APPROVAL_TTL}
@@ -214,10 +243,12 @@ async def handle(request, call_next, key: str, label: str = ""):
     try:
         d = await asyncio.to_thread(describe, tool, method, path, request.url.query, body)
     except BadArgs as exc:
-        run.blocked += 1
+        rule = isinstance(exc, RuleRefused)      # only this one was stopped; the others are typing errors, not "blocked"
+        if rule:
+            run.blocked += 1
         msg = f"Invalid argument: {exc}. Nothing was sent."
         row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,
-               "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 400}
+               "summary": {"token": key, **({"rule": True} if rule else {})}, "decision": "denied", "reason": msg, "status": 400}
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(400, msg)
     fp = fingerprint(method, path, body, d.get("canon"))
@@ -280,6 +311,10 @@ async def handle(request, call_next, key: str, label: str = ""):
     if resp.status_code >= 400 and _nothing_sent(tool, resp.status_code, _json(data).get("detail")):
         refund(key, d["cost"], charged_at)
         row["requests"] = 0
+        with _lock:                 # nor was the approval used: the same call is refused again without a new question
+            used = _approvals.get(approval_id or "")
+            if used and used["status"] == "used" and key not in _ended:
+                used["status"] = "approved"
     if resp.status_code == 403:
         final = "blocked-scope"
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)

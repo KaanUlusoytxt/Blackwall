@@ -50,8 +50,8 @@ def is_password_field(name: str) -> bool:
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
 
 
-def _mask_multipart(text: str, masked: list[str]) -> str:
-    """The value line of every multipart part named like a password replaced by MASK (names added to ``masked``).
+def _mask_multipart(text: str, masked: list[str], named=is_password_field) -> str:
+    """The value line of every multipart part named like a password (``named``) replaced by MASK (names added to ``masked``).
     One pass over the lines: the text is the target's choice, and a regex over whole parts can take minutes."""
     if "form-data;" not in text:
         return text
@@ -71,7 +71,7 @@ def _mask_multipart(text: str, masked: list[str]) -> str:
         _, disposition, rest = bare.partition("form-data;")
         if disposition:
             in_head = True
-            field = field or next((n for n in _PART_NAME_RE.findall(rest) if is_password_field(n)), None)
+            field = field or next((n for n in _PART_NAME_RE.findall(rest) if named(n)), None)
         elif in_head and not bare:
             in_head, value_next = False, field is not None
     return "\n".join(lines)

@@ -115,8 +115,8 @@ def count(spec: dict) -> int:
     raise ValueError(f"unknown payload type: {t}")
 
 
-def generate(spec: dict, limit: int) -> list[str]:
-    """Materialise a (non-recursive) spec. Raises if it exceeds ``limit``."""
+def generate(spec: dict, limit: int, keep_skipped: bool = False, binary: bool = False) -> list[Optional[str]]:
+    """Materialise a (non-recursive) spec. Raises if it exceeds ``limit``. ``keep_skipped``, ``binary``: ``process``."""
     n = count(spec)
     if n > limit:
         raise ValueError(f"payload set produces {n} payloads, limit {limit}")
@@ -139,7 +139,7 @@ def generate(spec: dict, limit: int) -> list[str]:
         out = [""] * n
     else:
         raise ValueError("recursive payloads are generated while the attack runs")
-    return process(out, spec.get("processing") or [])
+    return process(out, spec.get("processing") or [], keep_skipped, binary)
 
 
 def validate_rules(rules: list) -> list[dict]:
@@ -158,10 +158,39 @@ def validate_rules(rules: list) -> list[dict]:
     return clean
 
 
-def process_one(p: str, rules: list[dict]) -> Optional[str]:
-    """Apply the rules; None means the payload is skipped."""
+# Decoder ops that take bytes as they are; the others read text.
+_BYTE_OPS = frozenset({"base64-encode", "base64-decode", "base64url-encode", "base64url-decode", "url-encode",
+                       "url-decode", "url-encode-all", "hex-encode", "hex-decode", "md5", "sha1", "sha256", "sha512"})
+
+
+def _as_text(data: bytes, payload: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        shown = data[:16].hex(" ") + (" ..." if len(data) > 16 else "")
+        raise ValueError(
+            f"payload {payload[:80]!r}: processing gives bytes that are no UTF-8 text ({shown}). Such bytes can only be "
+            "sent at a position in the request body, and no text rule can follow them; elsewhere end the rules with a "
+            "URL-encode, hex-encode or base64-encode step") from None
+
+
+def process_one(p: str, rules: list[dict], binary: bool = False) -> Optional[str]:
+    """Apply the rules; None means the payload is skipped. Bytes travel between the transforms, as in the Decoder. A
+    result that is no UTF-8 text is a ValueError or, with ``binary``, the marker the send path turns into those bytes
+    (``{{hex:c0ae}}``, ``httpsend.expand_bytes``: in the request body only)."""
+    first, data = p, None            # data: the payload as bytes, after a transform; None: ``p`` holds it
     for r in rules:
         op = r["op"]
+        if op == "url-encode-all" or (op == "transform" and r["name"] in _BYTE_OPS):
+            data = p.encode("utf-8", "surrogatepass") if data is None else data
+            data = tools._apply_bytes(r["name"] if op == "transform" else op, data)
+            continue
+        if data is not None and op in ("prefix", "suffix"):
+            extra = str(r.get("value", "")).encode("utf-8", "surrogatepass")
+            data = extra + data if op == "prefix" else data + extra
+            continue
+        if data is not None:
+            p, data = _as_text(data, first), None
         if op == "prefix":
             p = str(r.get("value", "")) + p
         elif op == "suffix":
@@ -174,9 +203,7 @@ def process_one(p: str, rules: list[dict]) -> Optional[str]:
             elif m:
                 p = p.replace(m, rep)
         elif op == "transform":
-            p = tools.apply_op(r["name"], p)
-        elif op == "url-encode-all":
-            p = "".join(f"%{b:02X}" for b in p.encode("utf-8"))
+            p = _as_text(tools._apply_bytes(r["name"], p.encode("utf-8", "surrogatepass")), first)
         elif op == "upper":
             p = p.upper()
         elif op == "lower":
@@ -187,16 +214,25 @@ def process_one(p: str, rules: list[dict]) -> Optional[str]:
             match, _ = regex_search(r.get("regex") or "", p)
             if match is not None:                       # timed out counts as "no match": payload kept
                 return None
-    return p
+    if data is None:
+        return p
+    try:
+        return _as_text(data, first)
+    except ValueError:
+        if not binary:
+            raise
+        return "{{hex:" + data.hex() + "}}"
 
 
-def process(items: list[str], rules: list[dict]) -> list[str]:
+def process(items: list[str], rules: list[dict], keep_skipped: bool = False, binary: bool = False) -> list[Optional[str]]:
+    """The payloads after the rules, without the skipped ones. ``keep_skipped``: those stay as None, so that lists
+    paired by position (pitchfork) stay paired. ``binary``: see ``process_one``."""
     if not rules:
         return list(items)
     out = []
     for p in items:
-        q = process_one(p, rules)
-        if q is not None:
+        q = process_one(p, rules, binary)
+        if q is not None or keep_skipped:
             out.append(q)
     return out
 

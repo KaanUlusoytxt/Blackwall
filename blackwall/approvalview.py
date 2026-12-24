@@ -23,6 +23,7 @@ MAX_URL = 4000
 MAX_HEADERS = 60
 MAX_VALUE = 2000              # ... of one header value
 _WINDOW = 256 * 1024          # of a longer body only this much is read (masking looks further than what is shown)
+MAX_MARKS = 4                 # combining marks on one character; written languages use up to three or four
 REDACTED = "[redacted]"
 
 _NUMBER_PAIR = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)(-?\d[\d.eE+-]*)')
@@ -43,9 +44,17 @@ def digest(fact: dict) -> str:
 
 
 def _visible(text: str, keep: str = "") -> str:
-    """Control, bidi and other invisible characters written out (``\\u202e``): they could reorder or hide text."""
-    return "".join(c if c in keep or unicodedata.category(c) not in ap._BAD_CHARS
-                   else f"\\u{ord(c):04x}" if ord(c) < 0x10000 else f"\\U{ord(c):08x}" for c in text)
+    """Control, bidi and other invisible characters written out (``\\u202e``): they could reorder or hide text. So are
+    combining marks after ``MAX_MARKS`` on one character: a stack of them is drawn over the lines above."""
+    if text.isascii() and text.isprintable():
+        return text
+    out, marks = [], 0
+    for c in text:
+        cat = unicodedata.category(c)
+        marks = marks + 1 if cat in ("Mn", "Me") else 0
+        out.append(c if c in keep or (cat not in ap._BAD_CHARS and marks <= MAX_MARKS)
+                   else f"\\u{ord(c):04x}" if ord(c) < 0x10000 else f"\\U{ord(c):08x}")
+    return "".join(out)
 
 
 def _mask_line(text: str) -> str:
@@ -135,8 +144,8 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         used += len(rows[-1]["name"]) + len(rows[-1]["value"])
     b = _body(body, max(0, min(MAX_BODY, room - used)))
     used += len(b.get("text") or b.get("base64") or "")
-    return {"times": times, "method": fact["method"], "url": u, "connect": fact["connect"],
-            "state_changing": fact["unsafe"], "notes": [*fact["why"], *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,
+    return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
+            "state_changing": fact["unsafe"], "notes": [*fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,
             "headers_total": len(headers), "headers_truncated": len(rows) < len(headers), "body": b}, used
 
 

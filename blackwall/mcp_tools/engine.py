@@ -16,7 +16,8 @@ from blackwall.mcp_tools.app import _RefusedValue
 
 BASE_URL = os.environ.get("BLACKWALL_URL", "http://127.0.0.1:8000").rstrip("/")
 HTTP_TIMEOUT = float(os.environ.get("BLACKWALL_MCP_TIMEOUT", "150"))
-# Identity of this agent run: the engine counts budget / approvals / audit per run id.
+# Label of this agent run (audit log; on the shared token also the owner of flows and findings). Budget and approvals
+# belong to the agent token.
 RUN_ID = os.environ.get("BLACKWALL_AGENT_RUN", "").strip() or f"mcp-{secrets.token_hex(4)}"
 
 
@@ -24,6 +25,7 @@ RUN_ID = os.environ.get("BLACKWALL_AGENT_RUN", "").strip() or f"mcp-{secrets.tok
 # Helpers
 # ---------------------------------------------------------------------------
 SCOPE_MODE = "@scope"
+NO_HOST = "The target is not a valid URL with a host (check the host name and the port); nothing was sent."
 
 
 def _allowed_hosts() -> list[str]:
@@ -58,7 +60,9 @@ def _scope_refusal(host: str, scope: Optional[dict]) -> Optional[str]:
         return ("BLACKWALL_ALLOWED_HOSTS=@scope but the engine's scope is off or empty — refusing. "
                 "Define the program's scope in Blackwall's Scope tab first.")
     host = (host or "").lower()
-    if not host or not config.host_in_scope(host, scope):
+    if not host:
+        return NO_HOST
+    if not config.host_in_scope(host, scope):
         return f"'{host}' is out of the engine's scope{config.out_of_scope_note(host, scope)}."
     return None
 
@@ -92,6 +96,8 @@ def _require_allowed(host: str) -> None:
             "contacted. Set an allowed host first, e.g. "
             "BLACKWALL_ALLOWED_HOSTS=\"0a12.web-security-academy.net\"."
         )
+    if not host:
+        raise ValueError(NO_HOST)
     if not _host_allowed(host):
         raise ValueError(
             f"'{host}' is not in the allow-list. Allowed: {', '.join(allowed)}. "

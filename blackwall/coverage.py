@@ -10,7 +10,8 @@ Derived from History (the ``flows`` table) on every call: no table, no bookkeepi
 
 What this record says, and what it does not: "requests of these kinds were SENT to this endpoint".
 It never says an endpoint is free of a vulnerability class, that a test was complete, or that every
-parameter was covered. An endpoint marked tested by ``manual`` may have had one request.
+parameter was covered. An endpoint marked tested by ``manual`` may have had one request. A request that got no
+connection (refused, no such host) was not sent: its endpoint is listed, but it counts as neither.
 
 Endpoint key: METHOD + scheme://host[:port] + normalised path. The query string is not part of the
 key; path segments that look like ids (all digits, UUID, long hex, long base64url-like token) become
@@ -55,6 +56,10 @@ MAX_PARAM_CHARS = 100
 MAX_STATUSES = 6
 DEFAULT_LIMIT, MAX_LIMIT = 200, 1000
 
+# ``flows.error`` of a request that never left: no connection (Errno 101 / 113: no route). Not a read timeout or a
+# closed connection: there the request may have arrived.
+_NOT_CONNECTED = re.compile(r"(?:ConnectError|ConnectTimeout|ConnectionRefusedError|gaierror)\b|"
+                            r"OSError: \[Errno (?:101|113)\]")
 _DEFAULT_PORT = {"http": 80, "https": 443}
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _HEX = re.compile(r"[0-9a-fA-F]{16,}")
@@ -131,7 +136,7 @@ def _body_names(body: Optional[bytes], ctype: str) -> list[str]:
     if "json" in ctype:
         try:
             data = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             return []
         return [str(k)[:MAX_PARAM_CHARS] for k in data if str(k)] if isinstance(data, dict) else []
     return []
@@ -209,7 +214,7 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
     sources = list(SEEN_SOURCES) + list(TEST_KINDS)
     where.append(f"source IN ({','.join('?' * len(sources))})")
     args += sources
-    sql = ("SELECT id, source, method, scheme, host, port, path, url, status_code, req_headers,"
+    sql = ("SELECT id, source, method, scheme, host, port, path, url, status_code, error, req_headers,"
            " LENGTH(req_body) AS body_len FROM flows WHERE " + " AND ".join(where)
            + " ORDER BY id DESC LIMIT ?")
     rows = conn.execute(sql, [*args, WINDOW + 1]).fetchall()
@@ -229,7 +234,9 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
         if ep is None:
             ep = eps[key] = _Ep(*key)
         src = r["source"]
-        if src in TEST_KINDS:
+        if r["status_code"] is None and _NOT_CONNECTED.match(r["error"] or ""):
+            pass                                 # nothing was sent: the endpoint is listed, but neither seen nor tested
+        elif src in TEST_KINDS:
             ep.tested[TEST_KINDS[src]] += 1
         else:
             ep.seen += 1

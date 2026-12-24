@@ -19,8 +19,9 @@ what you wrote; use session rules there).
 
 Regex rules run time limited (``payloads.regex_sub``): ``re`` holds the GIL, so a
 catastrophic pattern would stall the proxy. A rule whose match times out (or whose
-text is longer than ``payloads.REGEX_MAX_TEXT``) is not applied to that message and a
-warning is logged; the other rules still apply.
+text is longer than ``payloads.REGEX_MAX_TEXT``), or whose replacement is invalid, is not
+applied to that message, which is logged and noted on its History row; the other rules
+still apply.
 """
 from __future__ import annotations
 
@@ -28,6 +29,7 @@ import logging
 import re
 from typing import Optional
 
+from blackwall.intercept import encode_body
 from blackwall.payloads import REGEX_MAX_TEXT, regex_sub
 
 TYPES = ("req_first_line", "req_header", "req_body",
@@ -42,7 +44,8 @@ class _NotApplied(Exception):
 
 
 def normalize_rules(value, strict: bool = False) -> list[dict]:
-    """Clean a rule list. Invalid regexes raise with ``strict`` (API input), else are dropped."""
+    """Clean a rule list. An invalid regex or replacement raises with ``strict`` (API input). Else a rule with an
+    invalid regex is dropped; one with an invalid replacement stays, and ``apply`` skips it."""
     out = []
     for r in value or []:
         if not isinstance(r, dict) or r.get("type") not in TYPES:
@@ -57,20 +60,29 @@ def normalize_rules(value, strict: bool = False) -> list[dict]:
         }
         if rule["regex"] and rule["match"]:
             try:
-                re.compile(rule["match"])
+                pattern = re.compile(rule["match"])
             except re.error as exc:
                 if strict:
                     raise ValueError(f"invalid regex {rule['match']!r}: {exc}")
                 continue
+            if strict:
+                try:
+                    pattern.sub(_template(rule), "")        # re reads the replacement even when nothing matches
+                except (re.error, IndexError, ValueError, OverflowError) as exc:
+                    raise ValueError(f"invalid replacement {rule['replace']!r} for {rule['match']!r}: {exc}")
         if not rule["match"] and not rule["type"].endswith("_header"):
             continue  # an empty match only means something for headers (add)
         out.append(rule)
     return out
 
 
+def _template(rule: dict) -> str:
+    return _DOLLAR.sub(r"\\g<\1>", rule["replace"])
+
+
 def _sub(rule: dict, text: str) -> str:
     if rule["regex"]:
-        repl = _DOLLAR.sub(r"\\g<\1>", rule["replace"])
+        repl = _template(rule)
         if len(text) > REGEX_MAX_TEXT:
             raise _NotApplied(f"text longer than {REGEX_MAX_TEXT} characters")
         out, timed_out = regex_sub(rule["match"], repl, text)
@@ -85,8 +97,9 @@ def _active(rules: list[dict], kind: str) -> list[dict]:
 
 
 def apply(rules: list[dict], kind: str, start_line: str, headers: list[tuple[str, str]],
-          body: Optional[bytes]) -> tuple[str, list[tuple[str, str]], Optional[bytes], bool]:
-    """Apply the ``kind`` ("req" | "resp") rules.
+          body: Optional[bytes], skipped: Optional[list] = None,
+          ) -> tuple[str, list[tuple[str, str]], Optional[bytes], bool]:
+    """Apply the ``kind`` ("req" | "resp") rules. A rule that fails is left out; ``skipped`` gets a text about it.
 
     Returns (start_line, headers, body, changed). ``body`` is returned unchanged
     (same object) when no body rule changed it.
@@ -99,9 +112,11 @@ def apply(rules: list[dict], kind: str, start_line: str, headers: list[tuple[str
     for rule in active:
         try:
             start_line, headers, new_body, hit = _apply_rule(rule, start_line, headers, new_body)
-        except _NotApplied as exc:
+        except Exception as exc:  # noqa: BLE001 - _apply_rule returns new values, so nothing is half done
             log.warning("Blackwall: match & replace rule %r (%s) not applied: %s",
                         rule["match"], rule["type"], exc)
+            if skipped is not None:
+                skipped.append(f"match & replace rule {rule['match'][:80]!r} ({rule['type']}) not applied: {exc}")
             continue
         changed = changed or hit
     return start_line, headers, new_body, changed
@@ -146,9 +161,6 @@ def _apply_rule(rule: dict, start_line: str, headers: list[tuple[str, str]],
             text, enc = body.decode("latin-1"), "latin-1"
         new = _sub(rule, text)
         if new != text:
-            try:
-                body = new.encode(enc)
-            except UnicodeEncodeError:
-                body = new.encode("utf-8")
+            body = encode_body(new, enc)
             changed = True
     return start_line, headers, body, changed

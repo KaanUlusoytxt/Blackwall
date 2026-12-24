@@ -245,7 +245,7 @@ def scope_v6(agent_api):
 
 @pytest.mark.parametrize("path, body", [
     ("/api/repeater/send", {"method": "DELETE", "url": "http://[2001:db8::5]/x"}),
-    ("/api/repeater/send", {"raw": "DELETE /x HTTP/1.1\nHost: a\nHost: b\n\n", "target": "http://[2001:db8::5]:81"}),
+    ("/api/repeater/send", {"raw": "DELETE /x HTTP/1.1\nHost: a.ok.test\nHost: b.ok.test\n\n", "target": "http://[2001:db8::5]:81"}),
     ("/api/race/run", {"host": "2001:db8::5", "port": 80, "request": "GET / HTTP/1.1\nHost: a.ok.test\n\n", "count": 2}),
     ("/api/intruder/start", {"request_text": "DELETE /§a§ HTTP/1.1\nHost: a.ok.test\n\n", "scheme": "http",
                              "host": "2001:db8::5", "port": 80, "payload_sets": [["1"]]}),

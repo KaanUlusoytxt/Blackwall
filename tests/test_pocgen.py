@@ -57,7 +57,7 @@ def test_csrf_poc_escapes_and_submits():
     r = pocgen.parse_request("POST", "https://lab.test/c", [], b'q=%22%3E%3Cscript%3E')
     out = pocgen.csrf_poc(r)
     assert '<input type="hidden" name="q" value="&quot;&gt;&lt;script&gt;">' in out["html"]
-    assert "document.getElementById('bw-form').submit();" in out["html"]
+    assert "HTMLFormElement.prototype.submit.call(document.getElementById('bw-form'));" in out["html"]
     assert out["html"].count("<script>") == 1
 
 

@@ -57,7 +57,7 @@ def test_xss_in_a_drawn_page_is_still_found():
 
 
 # -- proof: replay_marker in reflection mode --------------------------------------------------
-PAYLOAD = "<b>ZQ7x1ab</b>"
+PAYLOAD = "<b onclick=ZQ7x1ab()>"
 
 
 def _reflect(status, extra):

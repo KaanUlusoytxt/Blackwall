@@ -1401,7 +1401,7 @@ def test_a_second_verification_of_a_token_is_busy_not_blocked(agent_api, scope, 
     assert started.wait(10)
     before = _used(agent_api)
     busy = agent_api.post(f"/api/agent/findings/{done['id']}/verify").json()
-    assert busy["status"] == "candidate" and busy["proof_result"]["reason"].startswith("verification busy")
+    assert busy["status"] == "proven" and busy["proof_result"]["reason"].startswith("verification busy")
     assert "list_findings" in busy["proof_result"]["reason"] and "keep testing" in busy["proof_result"]["reason"].lower()
     assert _used(agent_api) == before                           # the refusal came before any charge
     gate.set()
@@ -1769,7 +1769,7 @@ def test_exploit_that_changes_nothing_does_not_prove(agent_api, sscope):
     k = _flow(agent_api, sscope, "/profile", "POST", ALICE + FORM, "name=alice")
     chk = _flow(agent_api, sscope, "/profile", headers=ALICE)
     p = _sc(action_flow_id=x, control_action_flow_id=k, check_flow_id=chk)
-    _candidate_with(agent_api, sscope, [x], p, "marker not found in check 3")
+    _candidate_with(agent_api, sscope, [x], p, "marker not found in check 7")
 
 
 def test_a_check_that_is_not_a_success_does_not_prove(agent_api, sscope):
@@ -1831,7 +1831,7 @@ def test_cost_is_charged_and_unsent_requests_are_refunded_on_an_exception(agent_
     x, k, chk, rs, p = _mass(agent_api, sscope, reset=False)
     sscope.reset()
     base = _used(agent_api)
-    assert _srec(agent_api, sscope, [x], p)["status"] == "proven" and _used(agent_api) == base + 6   # no reset: 6
+    assert _srec(agent_api, sscope, [x], p)["status"] == "proven" and _used(agent_api) == base + 12   # no reset: 10 reads, 2 actions
     sscope.reset()
     real, calls = proof.replay._engine_send, {"n": 0}
 
@@ -1844,7 +1844,7 @@ def test_cost_is_charged_and_unsent_requests_are_refunded_on_an_exception(agent_
     mid = _used(agent_api)
     r = _srec(agent_api, sscope, [x], p)
     assert r["status"] == "candidate" and "failed unexpectedly (OperationalError)" in r["proof_result"]["reason"]
-    assert _used(agent_api) == mid + 4                         # 4 may have gone out, 2 are given back
+    assert _used(agent_api) == mid + 4                         # 4 may have gone out, 8 are given back
     assert calls["n"] == 4                                     # and nothing was retried
 
 
@@ -2025,7 +2025,7 @@ def test_h2_a_threshold_page_does_not_prove_with_a_reset_and_reports_one_round_w
     r = _srec(agent_api, tgt, [x], _sx(x, k, chk, "solve the captcha", rs), path="/addr")
     assert r["status"] == "candidate" and "request count / order" in r["proof_result"]["reason"], r
     # accepted limit (named in docs/plans/proof.md): without a reset there is one round only; it is reported
-    tgt.st["hits"] = 0
+    tgt.st["hits"] = -3                                # the page changes between the 7th and the 9th request
     r2 = _srec(agent_api, tgt, [x], _sx(x, k, chk, "solve the captcha"), path="/addr")
     assert r2["status"] == "proven" and r2["proof_result"]["order_checked"] is False
 
@@ -2076,9 +2076,9 @@ def test_m2_at_most_three_verifications_per_finding_for_every_kind(agent_api, ss
         assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["proof_result"]["attempts"] == n
     before = _used(agent_api)
     last = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert last["status"] == "candidate" and last["proof_result"]["reason"].startswith("verification limit reached")
+    assert last["status"] == "proven" and last["proof_result"]["reason"].startswith("verification limit reached")
     assert _used(agent_api) == before and last["proof_result"]["attempts"] == 3
-    assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "candidate"
+    assert proof.get(r["id"])["status"] == "proven"
     # a human is not limited and does not burn the agent's attempts
     assert agent_api.human.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "proven"
 
@@ -2090,7 +2090,7 @@ def test_m2_the_limit_covers_the_other_kinds_and_refusals_do_not_count(agent_api
     for _ in range(2):
         assert agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()["status"] == "proven"
     again = agent_api.post(f"/api/agent/findings/{r['id']}/verify").json()
-    assert again["status"] == "candidate" and "verification limit reached" in again["proof_result"]["reason"]
+    assert again["status"] == "proven" and "verification limit reached" in again["proof_result"]["reason"]
     # busy slots and pending approvals do not use up attempts
     r2 = _record(agent_api, scope, [v], p, path="/order/2")
     with proof.slot(OWNER):

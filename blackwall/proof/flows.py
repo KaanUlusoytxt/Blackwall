@@ -6,10 +6,10 @@ import json
 import os
 import re
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from blackwall import db
+from blackwall import config, db, httpsend
 from blackwall.htmlread import unescape
 from blackwall.proof.base import ProofError
 
@@ -32,6 +32,18 @@ def _origin_of(url: str) -> tuple[str, str, int, str]:
     return scheme, (u.hostname or "").lower(), port, u.path or "/"
 
 
+def same_host(a: str, b: str) -> bool:
+    """Two spellings of one host name (``bücher.example`` / ``xn--bcher-kva.example``). A name that cannot be converted
+    is only the same as itself."""
+    a, b = a.lower(), b.lower()
+    return a == b or config.canon_host(a) == config.canon_host(b) != ""
+
+
+def wire_path(path: str) -> str:
+    """A URL path as it is sent: non-ASCII characters percent-encoded, everything else as written."""
+    return httpsend.raw_target(path or "/").decode("ascii")
+
+
 def load_flows(ids: list[int]) -> dict[int, sqlite3.Row]:
     conn = db.connect()
     try:
@@ -50,9 +62,9 @@ def check_flows(ids: list[int], host: str, in_scope: Callable[[str], bool]) -> d
     rows = load_flows(ids)
     for i in ids:
         fh = str(rows[i]["host"]).lower() if i in rows else ""
-        if not fh or fh != host and not in_scope(fh):
+        if not fh or not same_host(fh, host) and not in_scope(fh):
             raise ProofError(f"flow {i} does not exist")
-        if fh != host:
+        if not same_host(fh, host):
             raise ProofError(f"flow {i} is on host {fh}, the finding is on {host}")
     return rows
 
@@ -306,8 +318,13 @@ def identity_only_variant(a, b) -> tuple[Optional[str], str]:
                             and k.lower() not in _DERIVED_HEADERS)
     if rest(ha) != rest(hb):
         return None, "headers other than Cookie / Authorization / identity headers differ"
-    ia = {k.lower(): v for k, v in ha if k.lower() in IDENTITY_HEADERS}
-    ib = {k.lower(): v for k, v in hb if k.lower() in IDENTITY_HEADERS}
+    def ident(h) -> dict[str, str]:         # HTTP/2 sends one Cookie header per cookie: together they are the identity
+        out: dict[str, str] = {}
+        for k, v in h:
+            if (n := k.lower()) in IDENTITY_HEADERS:
+                out[n] = f"{out[n]}; {v}" if n in out else v
+        return out
+    ia, ib = ident(ha), ident(hb)
     names = sorted(k for k in set(ia) | set(ib) if ia.get(k) != ib.get(k))
     if not names:
         return None, "the control is the same request as the exploit: it must use another identity (or none)"
@@ -404,10 +421,82 @@ def _session_identity(row, without: Optional[str] = None) -> dict[str, Any]:
                 cs = frozenset(x.strip() for x in v.split(";") if x.strip()
                                and (without is None or x.split("=", 1)[0].strip() != without))
                 if cs or without is None:
-                    out[n] = cs
+                    out[n] = cs | out.get(n, frozenset())       # HTTP/2: one header per cookie
             else:
-                out[n] = v
+                out[n] = f"{out[n]}, {v}" if n in out else v
     return out
+
+
+_LOGIN_HEADERS = ("authorization", "x-auth-token", "x-access-token", "x-session-id", "x-session")
+_GATE_HEADERS = ("x-api-key", "proxy-authorization")
+_USER_HEADERS = ("x-user", "x-user-id", "x-userid", "x-forwarded-user", "x-remote-user")
+# cookie names that hold a login ("sid" but not sidebar / inside; not a CSRF or anti-forgery cookie)
+_LOGIN_COOKIE = re.compile(r"sess|sid(?!e)|auth|token|jwt|logged_?in|remember|applicationcookie|aspnetcore\.cookies", re.I)
+# ... nor one that counts visitors (a firewall, analytics, chat, payment script): one browser keeps it for every account
+_NO_LOGIN_COOKIE = re.compile(r"csrf|xsrf|forgery|^visid_incap|^ai_session$|^_hjSess|^__stripe_sid$|"
+                              r"^intercom-session-|^aws-waf-token$|^AMP_TOKEN$", re.I)
+# may name the browser instead of the user, and a cookie that names the user
+_DEVICE_COOKIE = re.compile(r"device|visitor|guest|anon|browser|track", re.I)
+_USER_COOKIE = re.compile(r"(?:.*[_.-])?(?:user|uid|user_?id|user_?name|login|member|member_?id|identity)", re.I)
+_FLAG = re.compile(r"|0|1|true|false|yes|no|on|off", re.I)
+
+
+def _login_cookies(ident: dict[str, Any]) -> dict[str, str]:
+    """name=value -> name of the cookies of a session identity that hold a login, by their name."""
+    out = {}
+    for c in ident.get("cookie") or ():
+        name, _, value = c.partition("=")
+        name = name.strip()
+        if _LOGIN_COOKIE.search(name) and not _NO_LOGIN_COOKIE.search(name) and value and (
+                re.search(r"sess|sid", name, re.I) or not _FLAG.fullmatch(value.strip())):
+            out[c] = name
+    return out
+
+
+def _apart(people: list[dict[str, Any]], device: bool) -> bool:
+    """Whether all three (or more) session identities carry one login cookie (``device`` false: or a cookie / header
+    that names the user) under the same name, each with another value: then a value they all share separates nobody."""
+    def ids(ident) -> dict[str, str]:
+        out = {n: c for c, n in _login_cookies(ident).items() if not _DEVICE_COOKIE.search(n)}
+        if not device:
+            out |= {n: c for c in ident.get("cookie") or () if _USER_COOKIE.fullmatch(n := c.partition("=")[0].strip())
+                    and not _DEVICE_COOKIE.search(n)}
+            out |= {h: ident[h] for h in _USER_HEADERS if ident.get(h)}
+        return out
+    each = [ids(i) for i in people]
+    return len(each) > 2 and any(len({e.get(n) for e in each} - {None}) == len(each) for n in each[0])
+
+
+def shared_login(a, b, without: Optional[str] = None, people: Iterable = ()) -> Optional[str]:
+    """What shows that requests ``a`` and ``b`` were sent with the SAME login although their session identities differ
+    (one session with another language or workspace cookie), None when nothing does. HTTP Basic credentials and an
+    X-Api-Key (often a gate in front of the whole site) and a header that names a user count only when no login cookie
+    or header differs. ``people``: the requests of all identities of the proof. What all of them share is a gate, or the
+    cookie of the one browser they used, when something else tells each from the others (``_apart``)."""
+    ia, ib = _session_identity(a, without), _session_identity(b, without)
+    who = [_session_identity(r, without) for r in people]
+    same = [h for h in _LOGIN_HEADERS if ia.get(h) and ia.get(h) == ib.get(h)]
+    gates = [h for h in same if h == "authorization" and ia[h].lower().startswith("basic")]
+    ca, cb = _login_cookies(ia), _login_cookies(ib)
+    if (h := next((h for h in same if h not in gates), None)):
+        return f"the same {h.title()} header"
+    both = {c for c in ca.keys() & cb.keys() if not (_DEVICE_COOKIE.search(ca[c]) and _apart(who, True)
+                                                    and all(c in _login_cookies(i) for i in who))}
+    if both:
+        return f"the same cookie {_scrub(sorted(ca[c] for c in both)[0])}"
+    gates += [h for h in _GATE_HEADERS if ia.get(h) and ia.get(h) == ib.get(h)]
+    weak = [h for h in gates if not (all(i.get(h) == ia[h] for i in who) and _apart(who, False))]
+    weak += [h for h in _USER_HEADERS if ia.get(h) and ia.get(h) == ib.get(h)]
+    if weak and ca.keys() == cb.keys() and all(ia.get(h) == ib.get(h) for h in _LOGIN_HEADERS + _GATE_HEADERS):
+        return f"the same {weak[0].title()} header"
+    return None
+
+
+def _inserted(orig: str, value: str) -> Optional[str]:
+    """The one piece that was added to ``orig`` to make ``value`` (None when it is not ``orig`` with one piece added)."""
+    p = len(os.path.commonprefix([orig, value]))
+    end = len(value) - (len(orig) - p)
+    return value[p:end] if end > p and value[end:] == orig[p:] else None
 
 
 def _filled(a: Any, b: Any, prefix: str = "") -> list[tuple[str, str]]:

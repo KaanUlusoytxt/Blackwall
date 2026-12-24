@@ -22,6 +22,7 @@ def status(key: str) -> dict:
             "requests": {"used": run.requests, "limit": p["max_requests"] or None},
             "duration_s": {"used": elapsed, "limit": p["max_duration_s"] or None},
             "concurrent_jobs": {"used": _running_jobs(run), "limit": p["max_concurrent_jobs"] or None},
+            "blocked": run.blocked,
             "note": "limit null = unlimited. A human raises limits in Blackwall's Agent tab (a token's own "
                     "budget can only be tighter than the policy).",
         }
@@ -32,7 +33,7 @@ def status(key: str) -> dict:
 def all_runs() -> list[dict]:
     with _lock:
         ids = list(_runs)
-    return [status(r) | {"blocked": _runs[r].blocked} for r in ids if r in _runs]
+    return [status(r) for r in ids if r in _runs]
 
 
 def fingerprint(method: str, path: str, body: bytes, canon: Any = None) -> str:

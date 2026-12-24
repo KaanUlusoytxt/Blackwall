@@ -12,6 +12,8 @@ import html
 import itertools
 import json
 import re
+import subprocess
+import sys
 import urllib.parse
 import uuid
 from typing import Any, Optional
@@ -26,6 +28,21 @@ def _b64_pad(s: str) -> bytes:
     s2 = s.strip().encode("ascii", "ignore")
     pad = (-len(s2)) % 4
     return s2 + b"=" * pad
+
+
+def _b64_strict(data: bytes) -> bytes:
+    """The Decoder's base64: both alphabets, white space, missing padding and joined padded values are fine. Any other
+    character is an error: skipping it would shift the rest and show wrong bytes as a result."""
+    text = b"".join(data.split()).translate(bytes.maketrans(b"-_", b"+/"))
+    bad = re.search(r"[^A-Za-z0-9+/=]", text.decode("utf-8", "replace"))
+    if bad:
+        raise ValueError(f"not base64: unexpected character {bad.group(0)!r}")
+    out = b""
+    for part in re.split(rb"=+", text):
+        if len(part) % 4 == 1:
+            raise ValueError("not base64: one character too many or too few")
+        out += base64.b64decode(part + b"=" * (-len(part) % 4), validate=True)
+    return out
 
 
 DECODER_OPS = {
@@ -70,11 +87,11 @@ def _apply_bytes(op: str, data: bytes) -> bytes:
     if op == "base64-encode":
         return base64.b64encode(data)
     if op == "base64-decode":
-        return base64.b64decode(_b64_pad(data.decode("latin-1")))
+        return _b64_strict(data)
     if op == "base64url-encode":
         return base64.urlsafe_b64encode(data).rstrip(b"=")
     if op == "base64url-decode":
-        return base64.urlsafe_b64decode(_b64_pad(data.decode("latin-1")))
+        return _b64_strict(data)
     if op == "url-encode":
         return urllib.parse.quote(data, safe="").encode("ascii")
     if op == "url-decode":
@@ -154,6 +171,26 @@ def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def _unwrapped(token: str) -> str:
+    """The token without white space: one copied from a terminal or a mail holds line breaks."""
+    return "".join(token.split())
+
+
+_JWT_SEGMENT = re.compile(r"[A-Za-z0-9_-]+=*")
+
+
+def _signed_parts(token: str) -> list[str]:
+    """The three segments of a signed JWT. A character that is not base64url is refused: decoding skips it, but the
+    signature would then be checked over another text and never match."""
+    parts = _unwrapped(token).split(".")
+    if len(parts) != 3 or not parts[2]:
+        raise ValueError("a signed JWT is needed (header.payload.signature)")
+    for name, seg in zip(("header", "payload", "signature"), parts):
+        if seg and not _JWT_SEGMENT.fullmatch(seg):
+            raise ValueError(f"the token's {name} holds a character that is not base64url")
+    return parts
+
+
 def _int_to_b64url(value: int) -> str:
     """Big-endian, minimal-length base64url of a non-negative integer (JWK n/e)."""
     length = max(1, (value.bit_length() + 7) // 8)
@@ -169,9 +206,7 @@ def jwt_crack(token: str, candidates, limit: int = JWT_CRACK_MAX) -> dict:
 
     Returns {"alg", "secret" (None if not found), "tried"}.
     """
-    parts = token.strip().split(".")
-    if len(parts) != 3 or not parts[2]:
-        raise ValueError("a signed JWT is needed (header.payload.signature)")
+    parts = _signed_parts(token)
     header = json.loads(_b64url_decode(parts[0]))
     alg = str(header.get("alg", "")).upper() if isinstance(header, dict) else ""
     if alg not in _HMAC_ALGS:
@@ -190,36 +225,54 @@ def jwt_crack(token: str, candidates, limit: int = JWT_CRACK_MAX) -> dict:
     return {"alg": alg, "secret": None, "tried": tried}
 
 
+def _writable(value: Any) -> bool:
+    """Can ``value`` be sent as JSON? NaN, 1e999 and half an emoji ("\\ud83d") are parsed, but cannot be written again."""
+    try:
+        json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except ValueError:
+        return False
+    return True
+
+
 def jwt_decode(token: str) -> dict:
-    """Decode a JWT without verification (header/payload/signature)."""
-    token = token.strip()
+    """Decode a JWT without verification (header/payload/signature). A segment that is not JSON, or JSON that cannot be
+    written again (``_writable``), is returned as its text."""
+    token = _unwrapped(token)
     parts = token.split(".")
     if len(parts) not in (2, 3):
         raise ValueError("Invalid JWT: expected 2-3 dot-separated segments")
 
-    def _parse(seg: str) -> Any:
+    def _parse(seg: str) -> tuple[Any, Any]:
+        """(parsed, shown)"""
         raw = _b64url_decode(seg).decode("utf-8", "replace")
         try:
-            return json.loads(raw)
+            value = json.loads(raw)
         except json.JSONDecodeError:
-            return raw  # show as raw text
+            return raw, raw  # show as raw text
+        return value, value if _writable(value) else raw
 
-    header = _parse(parts[0])
-    payload = _parse(parts[1])
-    signature_b64 = parts[2] if len(parts) == 3 else ""
+    header, header_shown = _parse(parts[0])
+    _, payload_shown = _parse(parts[1])
+    signature_b64 = parts[2].encode("utf-8", "backslashreplace").decode("utf-8") if len(parts) == 3 else ""
     alg = header.get("alg") if isinstance(header, dict) else None
+    if not _writable(alg):
+        alg = json.dumps(alg)
     return {
-        "header": header,
-        "payload": payload,
+        "header": header_shown,
+        "payload": payload_shown,
         "signature": signature_b64,
         "alg": alg,
         "parts": len(parts),
     }
 
 
-def _signing_input(header: dict, payload: Any) -> str:
-    h = _b64url_encode(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    p = _b64url_encode(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+def _signing_input(header: dict, payload: Any, payload_text: Optional[str] = None) -> str:
+    def text(value: Any) -> str:          # allow_nan=False: "Infinity" / "NaN" would make a token that is not JSON
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if payload_text is not None:
+        json.loads(payload_text)
+    h = _b64url_encode(text(header).encode("utf-8"))
+    p = _b64url_encode((text(payload) if payload_text is None else payload_text).encode("utf-8"))
     return f"{h}.{p}"
 
 
@@ -231,8 +284,12 @@ def jwt_sign(
     extra_header: dict | None = None,
     private_key_pem: str = "",
     jku: str = "",
+    payload_text: Optional[str] = None,
 ) -> dict:
     """Produce a new token with alg:none, HS256, or RS256.
+
+    ``payload_text``: the payload as JSON text, signed exactly as given instead of ``payload`` (a repeated key or 1e999
+    does not survive parsing).
 
     RS256 forges a token signed by an RSA-2048 key. Two header-injection variants:
       * default (``jku`` empty): embed the public key in the header as a ``jwk``
@@ -247,15 +304,14 @@ def jwt_sign(
     # Base it on the user-supplied header (and field order); otherwise a sane default.
     header: dict = dict(extra_header) if extra_header else {"alg": alg, "typ": "JWT"}
     header["alg"] = "none" if alg == "NONE" else alg  # always set alg per the choice
-    header.setdefault("typ", "JWT")
 
     if alg == "NONE":
-        signing_input = _signing_input(header, payload)
+        signing_input = _signing_input(header, payload, payload_text)
         # alg:none tokens have an empty signature segment but keep the trailing dot.
         return {"token": f"{signing_input}.", "header": header}
 
     if alg == "HS256":
-        signing_input = _signing_input(header, payload)
+        signing_input = _signing_input(header, payload, payload_text)
         sig = hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
         return {"token": f"{signing_input}.{_b64url_encode(sig)}", "header": header}
 
@@ -289,7 +345,7 @@ def jwt_sign(
             header.pop("jku", None)
             header["jwk"] = jwk
 
-        signing_input = _signing_input(header, payload)
+        signing_input = _signing_input(header, payload, payload_text)
         sig = key.sign(signing_input.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
         pem = key.private_bytes(
             encoding=serialization.Encoding.PEM,
@@ -372,9 +428,7 @@ def _emsa_pkcs1_v15(signing_input: str, em_len: int, hash_name: str) -> bytes:
 
 def _token_sig_and_message(token: str) -> "tuple[int, int, int]":
     """From a signed JWT return (s, m, k): signature int, PKCS#1 message int, byte length."""
-    parts = token.strip().split(".")
-    if len(parts) != 3 or not parts[2]:
-        raise ValueError("each token must be a complete, signed JWT (3 segments)")
+    parts = _signed_parts(token)
     try:
         header = json.loads(_b64url_decode(parts[0]))
     except Exception:
@@ -395,6 +449,7 @@ def recover_rsa_modulus(
     payload: Any = None,
     extra_header: dict | None = None,
     e: int = 65537,
+    payload_text: Optional[str] = None,
 ) -> dict:
     """Recover the server's RSA public key from TWO RS256 JWTs (the "sig2n" trick).
 
@@ -460,6 +515,7 @@ def recover_rsa_modulus(
                     alg="HS256",
                     secret=pem,
                     extra_header=extra_header,
+                    payload_text=payload_text,
                 )["token"]
                 results.append({
                     "n_hex": format(n, "x"),
@@ -471,6 +527,40 @@ def recover_rsa_modulus(
             return {"e": exp, "count": len(results), "candidates": results}
 
     return {"e": e, "count": 0, "candidates": []}
+
+
+RECOVER_TIMEOUT = 180.0      # seconds; two 2048-bit tokens need about 20
+_RECOVER_SRC = """
+import json, sys
+q = json.load(sys.stdin)
+sys.path[:] = q["path"]
+from blackwall import tools
+try:
+    out = {"ok": tools.recover_rsa_modulus(q["token1"], q["token2"], **q["options"])}
+except ValueError as exc:
+    out = {"error": str(exc)}
+json.dump(out, sys.stdout)
+"""
+
+
+def recover_rsa_modulus_apart(token1: str, token2: str, **options) -> dict:
+    """``recover_rsa_modulus`` in a process of its own: gmpy2 holds the GIL while it computes, and in the engine's process
+    every request, approval and running job would stand still for that time."""
+    # -I: nothing is imported from the current directory; the child gets this process's import path
+    ask = json.dumps({"path": sys.path, "token1": token1, "token2": token2, "options": options})
+    try:
+        r = subprocess.run([sys.executable, "-I", "-c", _RECOVER_SRC], input=ask.encode("ascii"),
+                           capture_output=True, timeout=RECOVER_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"no result after {RECOVER_TIMEOUT:g} seconds; stopped")
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        raise ValueError(f"the calculation stopped with status {r.returncode}: "
+                         + r.stderr.decode("utf-8", "replace").strip()[-300:])
+    if "error" in out:
+        raise ValueError(out["error"])
+    return out["ok"]
 
 
 # ---------------------------------------------------------------------------
@@ -540,7 +630,8 @@ def build_cases(
         if len(payload_sets) < n:
             raise ValueError(f"pitchfork requires {n} lists (one per position)")
         k = min(len(payload_sets[i]) for i in range(n))
-        return [[payload_sets[i][j] for i in range(n)] for j in range(k)]
+        rows = [[payload_sets[i][j] for i in range(n)] for j in range(k)]
+        return [row for row in rows if None not in row]       # None: skipped by a rule, the whole pair goes
 
     if attack == "cluster":
         if len(payload_sets) < n:

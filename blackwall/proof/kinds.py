@@ -12,16 +12,16 @@ from urllib.parse import quote, quote_plus, unquote_plus
 
 from blackwall import active
 from blackwall.proof.base import OAST_WAIT_S, ProofError, Stop
-from blackwall.proof.spec import _STATE_KEYS, cap_for
+from blackwall.proof.spec import _STATE_KEYS, STATE_READS, cap_for
 from blackwall.proof.flows import (
-    _headers_of, _plain_value, _scrub, _session_identity, _shown, describe_diff, describe_state_diff,
-    one_param_variant,
+    _body_params, _headers_of, _inserted, _params_of, _plain_value, _scrub, _session_identity, _shown, describe_diff,
+    describe_state_diff, one_param_variant,
 )
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
 from blackwall.proof.planning import _owner_rows
 from blackwall.proof.replay import (
-    GONE, Replayer, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
+    GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
 )
 
 _rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
@@ -63,9 +63,19 @@ def _no_breakout(text: str, marker: str) -> str:
     """Why the verbatim echo of ``marker`` proves no XSS ("" if it does): none of its occurrences changes how
     the page is parsed where it lands (shared with the active scanner's context parser). A javascript: URL is never
     proven: whether a browser runs it depends on the whole page, so a human opens it."""
-    broke, ctxs = active.reflection_breaks_out(text, marker)
+    broke, ctxs = active.reflection_breaks_out(text, marker, runs=True)
     if broke or not ctxs:
         return ""
+    if active.reflection_breaks_out(text, marker)[0]:
+        if re.search(r"script:|\bsrcdoc\s*=", marker, re.I):
+            return ("the marker came back verbatim, but in the text of the page it only brings a javascript: URL or an "
+                    "iframe's srcdoc, which the engine does not judge: whether a browser runs it depends on the whole "
+                    "page. A human should open the page in a browser, or use a marker with an event handler (<img src=x "
+                    "onerror=alert(1)>) or a <script> element")
+        return ("the marker came back verbatim, but in the text of the page it only brings a tag that runs nothing: a "
+                "sanitizer may let harmless tags such as <b> through on purpose, so this does not prove XSS. Use a "
+                "marker that can run script: a tag with an event handler (<img src=x onerror=alert(1)>) or a <script> "
+                "element")
     where = "; ".join(f"{active.describe_xss_context(c)} (e.g. a marker ending in {active.xss_breakout_hint(c)!r})"
                       for c in ctxs)
     url = ""
@@ -219,13 +229,13 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
     client = st["client"]
     if client is None:
         return _fail("no active OAST session: a human must start one in Blackwall's OAST tab (an agent cannot "
-                     "start it)", rp)
+                     "start it)", rp) | NOT_RUN
     if not st["polling"]:
-        return _fail("the OAST session is paused (not polling); resume it and verify again", rp)
+        return _fail("the OAST session is paused (not polling); resume it and verify again", rp) | NOT_RUN
     fid, mine = p["flow_id"], p["oast_id"].lower()
     if not any_label and mine not in {str(u.get("label", "")).lower() for u in st["urls"]}:
         return _fail(f"oast_id {mine} is not a payload label issued by the running OAST session (take the first DNS "
-                     f"label of a URL from check_oast)", rp)
+                     f"label of a URL from check_oast)", rp) | NOT_RUN
     rec = eng._oast_url_record(client, f"proof verification (flow {fid})", secret=True)
     eng._oast_add_url(rec)
     fresh = str(rec["label"]).lower()
@@ -234,8 +244,12 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
         row = dict(rp.rows[fid])
         if not _swap_label(row, mine, fresh):
             return _fail(f"oast_id {mine} does not appear in the request of flow {fid}", rp)
+        if row.get("foreign_host"):         # the names this agent may address again: with the fresh label in place of its own
+            row["foreign_host"] = re.sub(re.escape(mine), fresh, str(row["foreign_host"]), flags=re.I)
         since = time.time()
         d = rp.replay(fid, row=row)
+        if d.get("_sent") is not None and not _swap_label(dict(d["_sent"]), fresh, fresh):
+            raise Rewritten(REWRITTEN.format(fid=fid, what="the OAST label is no longer in it"))
         note = f" (replay got no complete response: {_failed(d)})" if _failed(d) else ""
         end = min(time.monotonic() + wait_s, rp.deadline)
         while True:
@@ -356,6 +370,26 @@ def _uninject(body: str, value: str, orig_value: str, orig_body: str) -> tuple[s
     return body, ambiguous
 
 
+def _echoed(a, b, ch: tuple[str, str, str]) -> tuple[str, str]:
+    """(value, original value) of the changed parameter ``ch`` (``one_param_variant`` of requests ``a``, ``b``) as a page
+    echoes them, for ``_uninject``: a JSON string without its quotes, the one value that changed of a parameter sent
+    several times, and of an opaque body only the piece added to it."""
+    name, orig, value = ch
+    if name.startswith("cookie:"):
+        return value, orig
+    if name == "body":
+        orig, value = _plain_value(a, name), _plain_value(b, name)
+        piece = _inserted(orig, value)
+        return (value, orig) if piece is None else (piece, "")
+    changed = [(x, y) for x, y in zip(_params_of(a)[name], _params_of(b)[name]) if x != y]
+    if len(changed) == 1:
+        orig, value = changed[0]
+    ctype = next((v for k, v in _headers_of(b) if k.lower() == "content-type"), "")
+    if name.startswith("body:") and _body_params(ctype, b["req_body"] or b"")[0] == "json":
+        orig, value = (json.loads(x) if x.startswith('"') and len(changed) == 1 else x for x in (orig, value))
+    return value, orig
+
+
 def _differs(a: list, b: list, content: bool) -> Optional[str]:
     """How two stable sides differ: body length > 5 %, or (``content``: both byte-stable, echo-free, the trues equal to
     the original) the body itself. Bodies are compared with the echo of the injected value undone. The status is
@@ -386,7 +420,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
             else:
                 ch, _ = one_param_variant(rp.rows[oid], rp.rows[flow], cookies=True)
                 if ch:
-                    body, amb = _uninject(body, ch[2], ch[1], orig_body)
+                    body, amb = _uninject(body, *_echoed(rp.rows[oid], rp.rows[flow], ch), orig_body)
                     ambiguous |= amb
             sides[flow].append((d.get("status_code"), body))
     for side, flow in names:
@@ -435,7 +469,7 @@ def _differential(p: dict, rp: Replayer) -> dict:
         body = _body(d).decode("utf-8", "replace")
         ch, _ = one_param_variant(rp.rows[oid], row, cookies=True)
         if ch:
-            body, _amb = _uninject(body, ch[2], ch[1], orig_body)
+            body, _amb = _uninject(body, *_echoed(rp.rows[oid], row, ch), orig_body)
         got = [(d.get("status_code"), body)] * 2
         like = (got[0][0] == o[0][0] and not _differs(got, o, content) and _len_close(len(body), len(o[0][1]), 0.02)
                 if want else
@@ -479,11 +513,19 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         _d, bad = act(rid, "reset")
         if bad:
             return bad
-    d1, bad = read(1)
-    if bad:
-        return bad
-    first_reads = [_text(d1), ""]
-    if marker in _text(d1):
+    # With a reset the second round guards against a page that shows the marker by chance; without one, more reads do
+    before, after = (1, 2) if rid else (STATE_READS, STATE_READS + 1)
+    first_reads = []
+    for n in range(1, before + 1):
+        d, bad = read(n)
+        if bad:
+            return bad
+        first_reads.append(_text(d))
+        if marker not in first_reads[-1]:
+            continue
+        if n > 1:
+            return _fail(f"the marker came up before any action (check {n} shows it, the one before did not): the "
+                         f"page shows it by itself (a rotating text, a time), it is no consequence", rp) | extra
         if rid:
             return _fail(f"the marker is already in the page after the reset flow {rid}: the reset did not restore "
                          f"the state", rp) | extra
@@ -499,13 +541,14 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     if marker in _text(ctl):
         return _fail(f"the marker is in the response of the control action (flow {cid}): it does not depend on "
                      f"the exploit parameter", rp) | extra
-    d2, bad = read(2)
-    if bad:
-        return bad
-    first_reads[1] = _text(d2)
-    if marker in _text(d2):
-        return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
-                     f"({extra['diff']})", rp) | extra
+    for n in range(before + 1, 2 * before + 1):
+        d, bad = read(n)
+        if bad:
+            return bad
+        first_reads.append(_text(d))
+        if marker in _text(d):
+            return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
+                         f"({extra['diff']})", rp) | extra
     exp, bad = act(aid, "exploit")
     if bad:
         return bad
@@ -517,14 +560,15 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     # an exploit that answers with the new state (a profile JSON with the admin flag) is normal. The proof stands
     # on the separate reads below, and the human sees the flag.
     extra["marker_in_exploit_response"] = marker in _text(exp)
-    for n in (3, 4):
+    late = 2 * before + 1
+    for n in range(late, late + after):
         d, bad = read(n)
         if bad:
             return bad
         if marker not in _text(d):
             return _fail(f"marker not found in check {n} (flow {kid}) after the exploit action (flow {aid})"
-                         + ("" if n == 3 else ": the change is not stable (it showed in check 3 only)"), rp) | extra | (
-                GONE if n == 3 else {})
+                         + ("" if n == late else f": the change is not stable (check {late} showed it)"), rp) | extra | (
+                GONE if n == late else {})
     if rid:
         # Round 2, other order, to kill pages that follow the request COUNT or ORDER (a counter, a captcha after N
         # requests): reset -> read: gone -> exploit as the FIRST action -> read: back.
@@ -552,12 +596,12 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         # One round only: a marker with digits ("have 2 saved", a time) may follow how many requests came before.
         norm = lambda t: re.sub(r"\d+", "#", t)      # noqa: E731
         nm = norm(marker)
-        if "#" in nm and (nm in norm(first_reads[0]) or nm in norm(first_reads[1])):
+        if "#" in nm and any(nm in norm(t) for t in first_reads):
             return _fail("the marker is a count or a time (its digits change, the rest of it is already on the page "
                          "before the exploit): give a reset_flow_id so the proof runs in a second order, or pick text "
                          "without numbers", rp) | extra
     note = " (the exploit action's own answer also holds the marker)" if extra["marker_in_exploit_response"] else ""
-    return _ok(f"marker absent before and after the control action, present in two reads after the exploit action "
+    return _ok(f"marker absent before and after the control action, present in {after} reads after the exploit action "
                f"{'and again in a second round in the other order ' if rid else ''}({extra['diff']}); checks answered {extra['check_statuses']}{note}; whether this change should have "
                f"been possible is for a human to judge", rp, **extra)
 
@@ -571,9 +615,11 @@ def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = No
     """Execute a normalized proof against flows that were already checked. Returns
     {passed, reason, replay_flow_ids, requests_sent}; never raises for an expected failure (it is a candidate with a
     reason). An unexpected error is a failed proof too, with the requests it already cost counted."""
-    rp = Replayer(rows, send, total_cap if total_cap is not None else cap_for(proof), costs)
+    rp = Replayer(rows, send, total_cap if total_cap is not None else cap_for(proof), costs, proof)
     try:
         res = _RUN[proof["kind"]](proof, rp)
+    except Rewritten as exc:
+        res = {"passed": False, "reason": str(exc), "replay_flow_ids": rp.flow_ids} | NOT_RUN
     except Stop as exc:
         res = {"passed": False, "reason": str(exc), "replay_flow_ids": rp.flow_ids}
     except Exception as exc:  # noqa: BLE001 — counted, refunded and audited by the caller, never a 500

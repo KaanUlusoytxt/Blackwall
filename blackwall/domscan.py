@@ -9,7 +9,7 @@ Sources tried, each with its own canary token so a sink hit names its source:
 
 * URL: every query parameter, common extra parameter names, the fragment (on load
   and as a ``hashchange``), ``window.name``; inline ``onclick`` elements are clicked.
-* Web messages: ``postMessage`` to the page — a string, and JSON objects / strings
+* Web messages: a message from another origin — a string, and JSON objects / strings
   built from the property names and string literals in the recorded listeners.
 * Client-side prototype pollution: ``__proto__`` / ``constructor.prototype`` in the
   query string and the fragment, including sanitizer-bypass spellings; for a working
@@ -328,6 +328,41 @@ _SWITCH_RX = re.compile(r"switch\s*\(\s*[\w$]+(?:\.[\w$]+)*\.([A-Za-z_$][\w$]{0,
 _CASE_RX = re.compile(r"""case\s+(['"])([^'"\\\n]{1,60})\1""")
 
 
+_NAME = r"[A-Za-z_$][\w$]{0,40}"
+_ASSIGN_RX = re.compile(rf"(?<![\w$.])({_NAME})\s*=(?![=>])\s*(?=([^;,\n]{{1,200}}))")
+_UNPACK_RX = re.compile(r"\{([^{}]{1,400})\}\s*=(?![=>])\s*(?=([^;,\n]{1,200}))")
+_UNPACK_DATA_RX = re.compile(r"\bdata\s*:\s*\{([^{}]{1,400})\}")
+_FIELD_RX = re.compile(rf"^\s*({_NAME})\s*(?::\s*({_NAME})\s*)?(?:=[^=].*)?$", re.S)
+
+
+def message_fields(src: str) -> tuple[list[str], dict[str, str]]:
+    """Names a listener reads from the message itself, whatever they are called (``e.data.value``,
+    ``const {type, html: h} = e.data``, ``m = JSON.parse(e.data); m.src``), and the local names of the unpacked
+    ones ({local: field})."""
+    holders = {"data"} if re.search(r"^[^)=]{0,200}\{[^{}]*\bdata\b", src) else set()      # ({origin, data}) => ...
+
+    def from_message(rhs: str) -> bool:
+        return re.search(r"\.data\b|JSON\.parse\s*\(", rhs) is not None or \
+            any(re.match(rf"\s*{re.escape(h)}\b", rhs) for h in holders)
+    for m in _ASSIGN_RX.finditer(src):
+        if from_message(m.group(2)):
+            holders.add(m.group(1))
+    local: dict[str, str] = {}
+    fields: list[str] = []
+    unpacked = [m.group(1) for m in _UNPACK_RX.finditer(src) if from_message(m.group(2))]
+    for part in ",".join(unpacked + [m.group(1) for m in _UNPACK_DATA_RX.finditer(src)]).split(","):
+        f = _FIELD_RX.match(part)
+        if f:
+            fields.append(f.group(1))
+            local[f.group(2) or f.group(1)] = f.group(1)
+    names = "|".join(re.escape(h) for h in sorted(holders, key=len, reverse=True))
+    read = rf"(?:\.data|JSON\.parse\s*\([^()]{{0,100}}\){rf'|(?<![\w$.])(?:{names})' if names else ''})\s*\??\.({_NAME})(\s*\()?"
+    for m in re.finditer(read, src):
+        if m.group(1) != "length" and not (m.group(2) and m.group(1) in _LISTENER_SKIP):      # (.split( is a method)
+            fields.append(m.group(1))
+    return list(dict.fromkeys(fields)), local
+
+
 def message_shapes(listener_srcs: list[str], limit: int = 24) -> list[dict]:
     """Objects to post, built from the listeners: every property name the listener reads
     gets a canary slot; a string literal compared with a property (``m.type === "x"``,
@@ -337,6 +372,17 @@ def message_shapes(listener_srcs: list[str], limit: int = 24) -> list[dict]:
     pairs: list[tuple[str, str]] = []
     loose: list[str] = []
     for src in listener_srcs:
+        fields, local = message_fields(src)
+        keys += [k for k in fields if k not in keys]
+        for name, field in local.items():
+            n = rf"(?<![\w$.]){re.escape(name)}"
+            for m in re.finditer(rf"""{n}\s*[!=]==?\s*(['"])([^'"\\\n]{{1,60}})\1""", src):
+                if (field, m.group(2)) not in pairs:
+                    pairs.append((field, m.group(2)))
+            for sw in re.finditer(rf"switch\s*\(\s*{re.escape(name)}\s*\)\s*\{{", src):
+                for c in _CASE_RX.finditer(src[sw.end():sw.end() + 4000]):
+                    if (field, c.group(2)) not in pairs:
+                        pairs.append((field, c.group(2)))
         for m in _PROP_RX.finditer(src):
             k = m.group(1)
             if k not in _LISTENER_SKIP and k not in keys:
@@ -387,12 +433,52 @@ def gadget_names(scripts: str, limit: int = 300) -> list[str]:
     return [n for n in out if n not in _NOT_GADGETS]
 
 
+def origin_check(src: str) -> tuple[str, str]:
+    """(what a listener's text says about an origin check, confidence that there is none)."""
+    if re.search(r"\borigin\b", re.sub(r"\blocation\s*\.\s*origin\b", "", src)):      # e.origin, ({origin, data}) => ...
+        return "the listener reads the origin (check how it compares it)", "tentative"
+    return "no origin check seen", "tentative" if re.search(r"\borigin\b", src) else "firm"
+
+
+# Where test messages come from: another site. The page posting to itself would pass a check for its own origin.
+MESSAGE_ORIGIN = f"https://sender.{cdp.CANARY_DOMAIN}"
+
+
+# The sender's window: an empty frame of an opaque origin, so a listener can answer it but not look into it. In a
+# shadow tree, where neither window.frames nor the page's selectors find it.
+MESSAGE_JS = r"""
+((data, origin, framed) => {
+  let f = window.__bwSender;
+  if (!f || !f.contentWindow) {
+    const host = document.createElement("div");
+    f = document.createElement("iframe");
+    f.setAttribute("sandbox", "");
+    host.style.display = "none";
+    host.attachShadow({ mode: "closed" }).appendChild(f);
+    document.documentElement.appendChild(host);
+    Object.defineProperty(window, "__bwSender", { value: f, configurable: true });
+  }
+  const source = f.contentWindow, own = Object.getOwnPropertyDescriptor(window, "parent");
+  if (framed) Object.defineProperty(window, "parent", { value: source, configurable: true });
+  try { window.dispatchEvent(new MessageEvent("message", { data, origin, source })); }
+  finally { if (framed) Object.defineProperty(window, "parent", own); }
+})
+"""
+_PARENT_RX = re.compile(r"\b(?:window|self)\s*\.\s*parent\b|(?<![\w$.])parent\b")
+
+
+def message_js(data: str, framed: bool = False) -> str:
+    """Script that delivers ``data`` (a JavaScript literal) to the page's listeners as a message from another site;
+    ``framed``: from the site that has the page in a frame (``window.parent``)."""
+    return f"({MESSAGE_JS.strip()})({data}, {json.dumps(MESSAGE_ORIGIN)}, {json.dumps(framed)})"
+
+
 def with_params(url: str, pairs: list[tuple[str, str]], keep: bool = True) -> str:
     sp = urlsplit(url)
     base = parse_qsl(sp.query, keep_blank_values=True) if keep else []
     # ':' '/' and brackets stay literal, as an attacker's link would carry them.
     q = urlencode(base + pairs, safe=":/[]") if pairs or base else ""
-    return urlunsplit((sp.scheme, sp.netloc, sp.path, q, ""))
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, q, sp.fragment))       # (a hash route is part of the page)
 
 
 def _text(v, limit: int) -> str:
@@ -415,6 +501,18 @@ class Obs:
         self.listeners: list[str] = []
         self.navs: list[str] = []
         self.status: Optional[int] = None    # HTTP status of the first document response
+        self.framable = False                # no header of that response forbids another site to frame it
+        self.error = ""                      # why the page did not load; "" when the target answered
+
+
+def _proxy_answer(resp: dict) -> str:
+    """Why the proxy answered instead of the target ("" for the target's own answer, whatever its status)."""
+    h = {str(k).lower(): str(v) for k, v in (resp.get("headers") or {}).items()}
+    if h.get("x-blackwall") == "blocked-out-of-scope":
+        return "out of scope"
+    if resp.get("status") == 502 and h.get("server", "").startswith("mitmproxy"):
+        return "the target could not be reached (502 from the proxy)"
+    return ""
 
 
 class DomScanner:
@@ -424,6 +522,7 @@ class DomScanner:
         self.found: list[dict] = []
         self.confirmed: set[str] = set()        # sources already proven to give XSS
         self.main_frame = self._main_frame()
+        self.lost = 0                           # page loads the target did not answer
 
     def _main_frame(self) -> Optional[str]:
         """Id of the tab's top frame (stable across its navigations); None if Chrome won't say."""
@@ -456,6 +555,10 @@ class DomScanner:
             elif m == "Network.responseReceived":
                 if p.get("type") == "Document" and obs.status is None:
                     obs.status = (p.get("response") or {}).get("status")
+                    h = {str(k).lower(): str(v) for k, v in ((p.get("response") or {}).get("headers") or {}).items()}
+                    obs.framable = "x-frame-options" not in h and \
+                        "frame-ancestors" not in h.get("content-security-policy", "").lower()
+                    obs.error = obs.error or _proxy_answer(p.get("response") or {})
             elif m in ("Network.requestWillBeSent", "Page.frameRequestedNavigation"):
                 if m == "Network.requestWillBeSent" and p.get("type") != "Document":
                     continue                     # a script/image load is not a navigation
@@ -512,12 +615,15 @@ class DomScanner:
             self.page.goto(f"{sp.scheme}://{sp.netloc}/", self.timeout)
             m2 = self.b.mark()
             try:
-                self.page.eval(f"window.name = {json.dumps(name)}; location.href = {json.dumps(url)}; 1")
+                # "/" -> "/#/home" would only change the fragment: that document has to be loaded again
+                self.page.eval(f"window.name = {json.dumps(name)}; (() => {{ const u = new URL({json.dumps(url)});"
+                               " if (u.href.split('#')[0] !== location.href.split('#')[0]) { location.href = u.href; return; }"
+                               " history.replaceState(null, '', u.href); location.reload(); })(); 1")
             except cdp.CDPError:
                 pass
             self.page.settle(m2, self.timeout)
         else:
-            self.page.goto(url, self.timeout)
+            obs.error = self.page.goto(url, self.timeout)[1] or ""
         time.sleep(wait)
         self.quiet(mark)
         if click is not None:
@@ -541,6 +647,7 @@ class DomScanner:
         except cdp.CDPError:
             pass
         self._collect(mark, obs)
+        self.lost += bool(obs.error)
         self.job["loads"] = self.job.get("loads", 0) + 1
         return obs
 
@@ -564,7 +671,11 @@ class DomScanner:
         job = self.job
         self.confirmed = set()                  # per page: a source proven on one page says nothing of another
         job["current"] = f"{url} · baseline"
+        self.lost, loads = 0, job.get("loads", 0)
         base = self.load(url)
+        if base.error:
+            job["log"].append(f"{url}: not scanned: {base.error}")
+            return
         scripts = ""
         try:
             scripts = self.page.eval(SCRIPTS_JS, await_promise=True, timeout=self.timeout) or ""
@@ -642,22 +753,25 @@ class DomScanner:
         if "messages" in checks and self.running() and listeners:
             job["current"] = f"{url} · web messages"
             msgs: list[tuple[str, dict]] = []      # (js expression posting it, token info)
-            tok = new_token()
-            msgs.append((f"postMessage({json.dumps(canary_url(tok))}, '*')",
-                         {tok: {"source": "postMessage (string)", "src": ("msg", None)}}))
-            for shape in message_shapes(listeners):
-                for as_json in (False, True):
-                    info, obj = {}, {}
-                    for k, v in shape.items():
-                        if v is None:
-                            t = new_token()
-                            info[t] = {"source": f"postMessage ({'JSON' if as_json else 'object'}) .{k}",
-                                       "src": ("msgobj", (shape, k, as_json))}
-                            obj[k] = canary_url(t)
-                        else:
-                            obj[k] = v
-                    data = json.dumps(json.dumps(obj)) if as_json else json.dumps(obj)
-                    msgs.append((f"postMessage({data}, '*')", info))
+            # A listener may accept messages of the framing page only (no such page exists where framing is forbidden).
+            as_parent = base.framable and _PARENT_RX.search("\n".join([scripts, *listeners]))
+            for framed in (False, True) if as_parent else (False,):
+                tok = new_token()
+                msgs.append((message_js(json.dumps(canary_url(tok)), framed),
+                             {tok: {"source": "postMessage (string)", "src": ("msg", framed), "framed": framed}}))
+                for shape in message_shapes(listeners):
+                    for as_json in (False, True):
+                        info, obj = {}, {}
+                        for k, v in shape.items():
+                            if v is None:
+                                t = new_token()
+                                info[t] = {"source": f"postMessage ({'JSON' if as_json else 'object'}) .{k}",
+                                           "src": ("msgobj", (shape, k, as_json, framed)), "framed": framed}
+                                obj[k] = canary_url(t)
+                            else:
+                                obj[k] = v
+                        data = json.dumps(json.dumps(obj)) if as_json else json.dumps(obj)
+                        msgs.append((message_js(data, framed), info))
             pending = msgs
             while pending and self.running():
                 tokens = {}
@@ -681,10 +795,8 @@ class DomScanner:
                 note(obs, tokens)
                 pending = pending[max(1, sent):]
             for src in listeners:
-                checked = re.search(r"\.origin\b", src) is not None
-                self.report("web-message", url, "postMessage", "message listener",
-                            ("origin is checked" if checked else "no origin check") + ":\n" + src[:800],
-                            "firm" if not checked else "tentative")
+                says, confidence = origin_check(src)
+                self.report("web-message", url, "postMessage", "message listener", f"{says}:\n{src[:800]}", confidence)
 
         # 3. prototype pollution ---------------------------------------------------------------
         if "proto" in checks and self.running():
@@ -739,16 +851,18 @@ class DomScanner:
                             f"<a id={n}><a id={n} name=… href=…>", "tentative")
 
         # 5. confirm each flow --------------------------------------------------------------------
-        done: set[tuple[str, str]] = set()
+        done: set[tuple[str, str, bool]] = set()
         for f in flows:
             if not self.running():
                 break
-            k = (f["source"], f["sink"])
+            k = (f["source"], f["sink"], f.get("framed", False))
             if k in done or f["source"] in self.confirmed:
                 continue
             done.add(k)
             job["current"] = f"{url} · confirm {f['source']} → {f['sink']}"
             self._confirm(url, f)
+        if self.lost and self.running():
+            job["log"].append(f"{url}: not fully scanned: {self.lost} of {job['loads'] - loads} page loads got no answer")
 
     def _pp_url(self, url: str, where: str, parts: list[tuple[str, str]]) -> str:
         if where == "query":
@@ -772,12 +886,12 @@ class DomScanner:
         if kind == "name":
             return self.load(url, name=value)
         if kind == "msg":
-            return self.load(url, actions=[f"postMessage({json.dumps(value)}, '*'); 1"])
+            return self.load(url, actions=[message_js(json.dumps(value), arg) + "; 1"])
         if kind == "msgobj":
-            shape, key, as_json = arg
+            shape, key, as_json, framed = arg
             obj = {k: (value if k == key else (v if v is not None else "x")) for k, v in shape.items()}
             data = json.dumps(json.dumps(obj)) if as_json else json.dumps(obj)
-            return self.load(url, actions=[f"postMessage({data}, '*'); 1"])
+            return self.load(url, actions=[message_js(data, framed) + "; 1"])
         if kind == "pp":
             where, tmpl, name = arg
             return self.load(self._pp_url(url, where, [(tmpl.format(p=name), value)]))
@@ -786,6 +900,8 @@ class DomScanner:
     def _confirm(self, url: str, f: dict) -> None:
         sink, source = f["sink"], f["source"]
         trace = f"value at sink: {f['value'][:300]}" + (f"\nstack:\n{f['stack']}" if f.get("stack") else "")
+        if f.get("framed"):
+            trace = "sent as the page that frames this one (event.source is window.parent)\n" + trace
         for tmpl in payloads_for(sink):
             if not self.running():
                 return
@@ -824,7 +940,7 @@ def run(job: dict, proxy: Optional[str]) -> None:
     """Scan ``job["urls"]`` (blocking; run it in a worker thread)."""
     timeout = float(job.get("timeout") or 15)
     try:
-        with cdp.Browser(proxy, timeout=timeout + 10) as b:
+        with cdp.Browser(proxy, timeout=timeout + 10, dismiss_dialogs=True) as b:
             s = b.new_page()
             b.call("Runtime.addBinding", {"name": BINDING}, s)
             if proxy:
@@ -841,6 +957,9 @@ def run(job: dict, proxy: Optional[str]) -> None:
                         job["log"].append(f"{url}: {exc}")
                     except Exception as exc:  # noqa: BLE001 - one odd (or hostile) page must not end the scan
                         job["log"].append(f"{url}: scan of this page stopped early: {type(exc).__name__}: {exc}")
+                    if not b.alive() and job["state"] == "running":
+                        raise cdp.CDPError(f"the browser ended while {url} was scanned; "
+                                           f"{job['done']} of {len(job['urls'])} pages are done")
                     job["done"] += 1
             finally:
                 _store(sc.found)

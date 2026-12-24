@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import base64
 import codecs
+import contextvars
 import functools
 import json
 import re
+import time
 from http.cookiejar import DefaultCookiePolicy
 from typing import Callable, Optional, Union
 
+import httpcore
 import httpx
 
 from blackwall import db
@@ -192,6 +195,11 @@ def header_bytes(headers: list[tuple[str, str]]) -> list[tuple[bytes, bytes]]:
     return [(db.wire_bytes(k), db.wire_bytes(v)) for k, v in headers]
 
 
+def _port_ok(url: httpx.URL) -> bool:
+    """The resolver takes a port above 65535 modulo 65536: the request would go to another port than the one named."""
+    return url.port is None or 1 <= url.port <= 65535
+
+
 def build_request(
     client: Union[httpx.Client, httpx.AsyncClient],
     *,
@@ -215,9 +223,11 @@ def build_request(
     changed = False
     # Plugins (on_request) see the final request and may change it.
     from blackwall import plugins
+    asked_url = url
     method, url, final_headers, body, changed = plugins.run_request(tool, method, url, final_headers, body)
     if changed:
         final_headers = recompute_headers(final_headers, body)
+    url_changed = url != asked_url
     from blackwall import netguard
     if netguard.agent_ctx.get() and any(k.strip().lower() == "host" and not v.isascii() for k, v in final_headers):
         # hostguard judges the bytes on the wire one way; a server may read non-ASCII ones as another name
@@ -227,13 +237,16 @@ def build_request(
     target = raw_target(url)
     m = _ORIGIN_RE.match(url)
     req = client.build_request(
-        method.upper(),
+        method,
         (m.group(0) + target.decode("ascii")) if m else url,
         headers=header_bytes(final_headers),
         content=(body if body else None),
     )
+    if not _port_ok(req.url):
+        raise ValueError(f"port {req.url.port} is not 1-65535; request not sent")
     # Send the request-target as written (no dot-segment removal, no re-encoding).
     req.url = RawTargetURL(req.url, target)
+    req.method = method        # as written ("get", "pOST"): httpx makes it upper case, but methods are case-sensitive
     # Do not add httpx's own default headers the user did not write.
     written = {k.lower() for k, _ in final_headers}
     for name in _HTTPX_DEFAULT_HEADERS:
@@ -241,6 +254,7 @@ def build_request(
             del req.headers[name]
     if changed:
         req.extensions["bw_plugins_changed"] = True   # lets callers record what was really sent
+        req.extensions["bw_plugins_url"] = url_changed
     req.extensions["bw_tool"] = tool                  # the rate limit applies per tool kind
     return req, render_sent(req)
 
@@ -341,23 +355,119 @@ def _wire_note() -> str:
     return f"body truncated: more than {MAX_WIRE_BODY} bytes on the wire; connection dropped, showing what arrived"
 
 
+# httpx's timeout is per read: a server that sends a byte now and then keeps a response open for good. A body that is
+# endless by its type is read for the request's timeout, any other for a multiple of it (a slow download is no fault).
+_ENDLESS_TYPES = ("text/event-stream", "multipart/x-mixed-replace")
+BODY_MIN_S, BODY_TIMEOUTS = 60.0, 4.0
+CANCEL_GRACE_S = 1.0        # a response that was nearly complete when its job was cancelled is still taken
+
+
+class _ReadLimit:
+    """When to stop reading a body that keeps coming, asked after each chunk (a silent one ends by httpx's timeout).
+    ``should_send``: the job's "still running"."""
+
+    def __init__(self, resp: httpx.Response, should_send: Optional[Callable[[], bool]] = None) -> None:
+        ext = resp._request.extensions if resp._request is not None else {}
+        timeout = (ext.get("timeout") or {}).get("read")
+        ctype = resp.headers.get("content-type", "").lower()
+        if timeout is not None and not any(t in ctype for t in _ENDLESS_TYPES):
+            timeout = max(BODY_MIN_S, BODY_TIMEOUTS * timeout)
+        self.resp, self.seconds, self.should_send = resp, timeout, should_send
+        self.keeps_part = ext.get("bw_tool") == "repeater"     # Repeater shows what arrived; elsewhere it is an error
+        self.started = time.monotonic()
+
+    def reached(self) -> Optional[str]:
+        took = time.monotonic() - self.started
+        if self.seconds is not None and took >= self.seconds:
+            return f"not complete after {self.seconds:g} s"
+        if self.should_send is not None and took >= CANCEL_GRACE_S and not self.should_send():
+            return "cancelled while it was read"
+        return None
+
+    def cut(self, why: str) -> str:
+        """The note for a response that is only shown in part (proofs and retests look for "truncated")."""
+        note = self.resp.extensions["bw_cut"] = f"response truncated: {why}; showing what arrived"
+        return note
+
+
+def part_only(resp: httpx.Response) -> Optional[str]:
+    """Why this answer is no evidence for a tool that compares answers: where its body stops is chance (cut off, the
+    job was cancelled, or a stream that never paused). A stream that fell silent is judged by what it sent."""
+    return resp.extensions.get("bw_cut") or resp.extensions.get("bw_never_silent")
+
+
+# The head of a response has the same total limit: a server that sends a header line now and then never lets a single
+# read time out. httpcore has no such limit; its "trace" hook tells when it waits for the head and hands over each
+# new connection, whose reads are then bounded.
+_head_until: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar("bw_head_until", default=None)
+
+
+def _bound_reads(stream, is_async: bool) -> None:
+    read = stream.read
+
+    def left(timeout: Optional[float]) -> Optional[float]:
+        until = _head_until.get()
+        if until is None:
+            return timeout
+        rest = until - time.monotonic()
+        if rest <= 0:
+            raise httpcore.ReadTimeout("the response headers were not complete in time")
+        return rest if timeout is None else min(timeout, rest)
+
+    async def read_async(max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        return await read(max_bytes, left(timeout))
+    stream.read = read_async if is_async else lambda max_bytes, timeout=None: read(max_bytes, left(timeout))
+
+
+def _limit_head(req: httpx.Request, is_async: bool) -> None:
+    timeout = (req.extensions.get("timeout") or {}).get("read")
+    if timeout is None:
+        return
+    limit = max(BODY_MIN_S, BODY_TIMEOUTS * timeout)
+
+    def trace(name: str, info: dict) -> None:
+        if ".receive_response_headers." in name:
+            _head_until.set(time.monotonic() + limit if name.endswith(".started") else None)
+        elif name.endswith((".connect_tcp.complete", ".start_tls.complete")) and info.get("return_value") is not None:
+            _bound_reads(info["return_value"], is_async)
+
+    async def trace_async(name: str, info: dict) -> None:
+        trace(name, info)
+    req.extensions["trace"] = trace_async if is_async else trace
+
+
 def _read_raw_sync(resp: httpx.Response) -> tuple[bytes, Optional[str]]:
-    chunks, total = [], 0
-    for chunk in resp.iter_raw():
-        chunks.append(chunk)
-        total += len(chunk)
-        if total > MAX_WIRE_BODY:
-            return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+    chunks, total, limit = [], 0, _ReadLimit(resp)
+    try:
+        for chunk in resp.iter_raw():
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_WIRE_BODY:
+                return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+            if (why := limit.reached()) and resp.headers.get("content-length") != str(total):
+                return b"".join(chunks), limit.cut(why)
+    except httpx.TransportError as exc:
+        if not limit.keeps_part:
+            raise
+        return b"".join(chunks), limit.cut(f"{type(exc).__name__}: {exc}")
     return b"".join(chunks), None
 
 
-async def _read_raw_async(resp: httpx.Response) -> tuple[bytes, Optional[str]]:
-    chunks, total = [], 0
-    async for chunk in resp.aiter_raw():
-        chunks.append(chunk)
-        total += len(chunk)
-        if total > MAX_WIRE_BODY:
-            return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+async def _read_raw_async(resp: httpx.Response,
+                          should_send: Optional[Callable[[], bool]] = None) -> tuple[bytes, Optional[str]]:
+    chunks, total, limit = [], 0, _ReadLimit(resp, should_send)
+    try:
+        async for chunk in resp.aiter_raw():
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > MAX_WIRE_BODY:
+                return b"".join(chunks)[:MAX_WIRE_BODY], _wire_note()
+            if (why := limit.reached()) and resp.headers.get("content-length") != str(total):
+                return b"".join(chunks), limit.cut(why)
+    except httpx.TransportError as exc:
+        if not limit.keeps_part:
+            raise
+        return b"".join(chunks), limit.cut(f"{type(exc).__name__}: {exc}")
     return b"".join(chunks), None
 
 
@@ -365,6 +475,7 @@ def _stream_too_large(chunks: list) -> bool:
     return sum(len(c) for c in chunks) > db.MAX_DECODED_BODY
 
 
+_STREAM_OPEN = "event stream: still open at the timeout; showing what arrived"
 _STREAM_TOO_LARGE = "event stream: body too large; truncated"
 
 
@@ -431,19 +542,38 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
     cookies.observe(resp)
     try:
         nxt = type(client)._build_redirect_request(client, req, resp)
-        usable = nxt.url.scheme in ("http", "https") and bool(nxt.url.raw_host.decode("ascii").encode("idna"))
+        usable = (nxt.url.scheme in ("http", "https") and bool(nxt.url.raw_host.decode("ascii").encode("idna"))
+                  and _port_ok(nxt.url))
+        nxt.url = nxt.url.copy_with(fragment=None)        # never sent: History shows the hop as it went out
     except Exception:  # noqa: BLE001 - any error means httpx cannot go there
         usable = False
     if not usable:
         resp.extensions["bw_redirect_note"] = "redirect not followed: its Location is not a usable http(s) URL"
         return None
+    if nxt.method == req.method.upper():
+        nxt.method = req.method        # as written (see build_request)
     nxt.read()         # keep the body readable (History); it is in memory already
     headers = [(k, v) for k, v in nxt.headers.raw if k.lower() != b"cookie"]
     value = cookies.header_for(nxt.url)
     if value:
         headers.append((b"Cookie", value))
+    if _agent_must_ask(req, nxt.method, headers):
+        resp.extensions["bw_redirect_note"] = ("redirect not followed: it would repeat a state-changing request at an "
+                                               "address nobody approved; send that one as a call of its own")
+        return None
     nxt.headers = httpx.Headers(headers)
     return nxt
+
+
+def _agent_must_ask(req: httpx.Request, method: str, headers: list) -> bool:
+    """Is this hop of an agent's request one that needs an approval of its own (``unsafe_methods``)? The approval of the
+    first request covers that one only. A macro's steps are the human's."""
+    from blackwall import agentpolicy, netguard
+    if not netguard.agent_ctx.get() or req.extensions.get("bw_tool") == "macro":
+        return False
+    pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in headers]
+    return bool(agentpolicy.method_is_unsafe(method) or agentpolicy.override_unsafe(pairs)) \
+        and agentpolicy.policy()["approval"]["unsafe_methods"] != "allow"
 
 
 def _too_many(client, history: list, nxt: httpx.Request) -> None:
@@ -473,6 +603,7 @@ def redirect_note(resp: httpx.Response) -> Optional[str]:
             path = u.raw_path.split(b"?", 1)[0].decode("ascii", "replace")
             shown.append(f"{r.status_code} {origin}{path}")
         notes.append("redirects followed: " + " -> ".join(shown))
+    notes += [f"{r.status_code} hop: {r.extensions['bw_cut']}" for r in resp.history if r.extensions.get("bw_cut")]
     if resp.extensions.get("bw_redirect_note"):
         notes.append(resp.extensions["bw_redirect_note"])
     return "; ".join(notes) or None
@@ -484,6 +615,7 @@ def _read_sync(req: httpx.Request, resp: httpx.Response) -> httpx.Response:
             _set_body(resp, *_read_raw_sync(resp))
             return resp
         rpc_id, body, note = _rpc_id(req.content), _StreamBody(resp), None
+        limit = _ReadLimit(resp)
         try:
             for chunk in resp.iter_raw():
                 body.add(chunk)
@@ -493,21 +625,30 @@ def _read_sync(req: httpx.Request, resp: httpx.Response) -> httpx.Response:
                 if rpc_id is not None and sse_has_response(b"".join(body.chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break
+                if limit.reached():
+                    note = resp.extensions["bw_never_silent"] = _STREAM_OPEN
+                    break
         except httpx.TimeoutException:
-            note = "event stream: still open at the timeout; showing what arrived"
+            note = _STREAM_OPEN
+        except httpx.TransportError as exc:
+            if not limit.keeps_part:
+                raise
+            note = "event stream: " + limit.cut(f"{type(exc).__name__}: {exc}")
         body.finish(resp, note)
         return resp
     finally:
         resp.close()
 
 
-async def _read_async(req: httpx.Request, resp: httpx.Response) -> httpx.Response:
+async def _read_async(req: httpx.Request, resp: httpx.Response,
+                      should_send: Optional[Callable[[], bool]] = None) -> httpx.Response:
     """Async twin of _read_sync."""
     try:
         if not _is_stream(resp):
-            _set_body(resp, *(await _read_raw_async(resp)))
+            _set_body(resp, *(await _read_raw_async(resp, should_send)))
             return resp
         rpc_id, body, note = _rpc_id(req.content), _StreamBody(resp), None
+        limit = _ReadLimit(resp, should_send)
         try:
             async for chunk in resp.aiter_raw():
                 body.add(chunk)
@@ -517,8 +658,18 @@ async def _read_async(req: httpx.Request, resp: httpx.Response) -> httpx.Respons
                 if rpc_id is not None and sse_has_response(b"".join(body.chunks), rpc_id):
                     note = "event stream: stopped after the JSON-RPC response"
                     break
+                if why := limit.reached():
+                    if why.startswith("cancelled"):
+                        note = "event stream: " + limit.cut(why)
+                    else:
+                        note = resp.extensions["bw_never_silent"] = _STREAM_OPEN
+                    break
         except httpx.TimeoutException:
-            note = "event stream: still open at the timeout; showing what arrived"
+            note = _STREAM_OPEN
+        except httpx.TransportError as exc:
+            if not limit.keeps_part:
+                raise
+            note = "event stream: " + limit.cut(f"{type(exc).__name__}: {exc}")
         body.finish(resp, note)
         return resp
     finally:
@@ -528,15 +679,16 @@ async def _read_async(req: httpx.Request, resp: httpx.Response) -> httpx.Respons
 def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) -> httpx.Response:
     """client.send that reads event streams up to the JSON-RPC response.
 
-    Automated tools wait for their host's rate-limit slot first; the wait is kept
-    in ``req.extensions["bw_rate_wait"]`` so response timings can leave it out.
+    Automated tools wait for their host's rate-limit slot first, for every redirect hop too; the waits are summed
+    in the first request's ``extensions["bw_rate_wait"]`` so response timings can leave them out.
 
     Redirects are followed here, one ``client.send`` per hop, so the client's request hooks (scope, budget) run for
     every hop. ``resp.history`` holds the earlier responses, each read and with its own ``request``.
     ``req.extensions["bw_cookies"]``: cookie rows a later hop may need (``session.HopCookies``).
     A later hop that fails: see ``_received``."""
     from blackwall import ratelimit, session
-    req.extensions["bw_rate_wait"] = ratelimit.wait_sync(req.url.host, req.extensions.get("bw_tool", "tool"))
+    tool = req.extensions.get("bw_tool", "tool")
+    req.extensions["bw_rate_wait"] = ratelimit.wait_sync(req.url.host, tool)
     stateless(client)
     cookies = session.HopCookies(req) if follow_redirects else None
     history: list[httpx.Response] = []
@@ -545,6 +697,8 @@ def send_sync(client: httpx.Client, req: httpx.Request, follow_redirects: bool) 
         try:
             if history:
                 _too_many(client, history, req)
+                first.extensions["bw_rate_wait"] += ratelimit.wait_sync(req.url.host, tool)
+            _limit_head(req, False)
             resp = client.send(req, follow_redirects=False, stream=True, **({"auth": _NoAuth()} if history else {}))
             resp.history = list(history)
             try:
@@ -567,29 +721,33 @@ async def send_async(client: httpx.AsyncClient, req: httpx.Request, follow_redir
     """Async twin of send_sync. ``should_send`` is asked after the rate-limit wait, right before the request goes
     out: False raises ``SendCancelled``. Before a redirect hop, False ends the chain at the 3xx."""
     from blackwall import ratelimit, session
-    req.extensions["bw_rate_wait"] = await ratelimit.wait_async(req.url.host, req.extensions.get("bw_tool", "tool"))
+    first, tool = req, req.extensions.get("bw_tool", "tool")
+    ratelimit.should_send.set(should_send)       # a cancelled job stops waiting and takes no slot
+    req.extensions["bw_rate_wait"] = await ratelimit.wait_async(req.url.host, tool)
     if should_send is not None and not should_send():
         raise SendCancelled("cancelled before the request was sent")
     stateless(client)
     cookies = session.HopCookies(req) if follow_redirects else None
     history: list[httpx.Response] = []
     while True:
+        _limit_head(req, True)
         resp = await client.send(req, follow_redirects=False, stream=True,
                                  **({"auth": _NoAuth()} if history else {}))
         resp.history = list(history)
         try:
             nxt = _next_hop(client, req, resp, cookies) if follow_redirects else None
             if nxt is not None:
-                _set_body(resp, *(await _read_raw_async(resp)))
+                _set_body(resp, *(await _read_raw_async(resp, should_send)))
         except BaseException:
             await resp.aclose()
             raise
         if nxt is None:
-            return await _read_async(req, resp)
+            return await _read_async(req, resp, should_send)
         await resp.aclose()
+        _too_many(client, [*history, resp], nxt)
+        first.extensions["bw_rate_wait"] += await ratelimit.wait_async(nxt.url.host, tool)
         if should_send is not None and not should_send():
             resp.extensions["bw_redirect_note"] = "redirect not followed: cancelled"
             return resp
         history.append(resp)
-        _too_many(client, history, nxt)
         req = nxt

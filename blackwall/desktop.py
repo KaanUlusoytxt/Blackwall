@@ -70,7 +70,7 @@ def run(args: argparse.Namespace) -> int:
     except ImportError:
         print("The desktop window needs the 'desktop' extra (pywebview + Qt), which is not installed.\n"
               "  Install it:  pipx install --force 'blackwall[desktop] @ git+https://github.com/KaanUlusoytxt/Blackwall.git'\n"
-              f"  Or use your browser: starting headless mode; open http://127.0.0.1:{args.web_port}\n",
+              "  Or use your browser: starting headless mode; open the one-time Login URL it prints\n",
               file=sys.stderr)
         return cli.run_headless(args)
 
@@ -86,22 +86,25 @@ def run(args: argparse.Namespace) -> int:
     web_host = launch.connect_host(args.listen_host)
     os.environ["WEB_PORT"] = str(args.web_port)   # the proxy child tells Blackwall's own UI apart by this port
     proxy = web = None
-    cleaned = threading.Event()
+    cleaned, clean = threading.Event(), threading.Event()      # started, done
 
     def cleanup() -> None:
         if cleaned.is_set():
             return
         cleaned.set()
-        launch.close_browsers()
-        if proxy is not None:
-            launch.stop_proxy(proxy)
-        if web is not None:
-            web.stop()
+        try:
+            launch.close_browsers()
+            if proxy is not None:
+                launch.stop_proxy(proxy)
+            if web is not None:
+                web.stop()
+        finally:
+            clean.set()
 
     # Ctrl-C, SIGTERM or a closed terminal must not orphan the proxy, during start-up neither: installed before it runs.
     def _on_signal(signum, frame) -> None:  # noqa: ANN001
         cleanup()
-        os._exit(0)
+        launch.end_process(0)
 
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)               # no SIGHUP on Windows
@@ -118,10 +121,13 @@ def run(args: argparse.Namespace) -> int:
         return _show_window(args, webview, web_host, cleanup)
     finally:
         cleanup()
+        clean.wait(30)      # the closed window's event runs it in a thread of its own, and the process ends after this
 
 
 def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> int:
     """Wait for the engine, then run the window until it is closed. Returns the exit status."""
+    from blackwall import cli
+
     if not launch.wait_port(web_host, args.web_port):
         print("Failed to start the web server.", file=sys.stderr)
         return 1
@@ -133,6 +139,7 @@ def _show_window(args: argparse.Namespace, webview, web_host: str, cleanup) -> i
     print(f"Proxy  : http://{web_host}:{args.proxy_port}")
     print(f"Web UI : http://{web_host}:{args.web_port}")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
+    cli.warn_listen_host(args.listen_host)
 
     from blackwall import uiprefs      # after the data directory is known
     window = webview.create_window(

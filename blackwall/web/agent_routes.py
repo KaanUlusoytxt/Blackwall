@@ -18,7 +18,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, proof, security
-from blackwall.web.common import _agent_may_read_flow, _url_host
+from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_host
 
 router = APIRouter()
 
@@ -98,9 +98,23 @@ def api_agent_policy_get():
 
 @router.post("/api/agent/policy")
 def api_agent_policy_set(body: dict):
+    """A value that cannot be read is a 400 and changes nothing: silently replaced, it could loosen a stored limit."""
+    known = agentpolicy.DEFAULT_POLICY
     for k in ("budget", "approval"):
         if body.get(k) is not None and not isinstance(body[k], dict):
             raise HTTPException(400, f"{k} must be an object")
+    unknown = [k for k in body if k not in known] + [f"{k}.{x}" for k in known for x in body.get(k) or () if x not in known[k]]
+    if unknown:
+        raise HTTPException(400, f"unknown policy setting: {', '.join(map(str, unknown))[:200]}")
+    for k in known:
+        for name, v in (body.get(k) or {}).items():
+            if isinstance(known[k][name], str):
+                if str(v).lower() not in agentpolicy.MODES:
+                    raise HTTPException(400, f"{k}.{name} must be one of {', '.join(agentpolicy.MODES)}")
+            elif not agentpolicy.whole(v):      # never read as 0, which is "unlimited"
+                raise TwoLanguageError(400, f"'{name}' sıfır ya da daha büyük bir tam sayı olmalı; hiçbir şey kaydedilmedi",
+                                       f"'{name}' must be a whole number, zero or more; nothing was saved")
+
     def change(d: dict) -> dict:
         cur = agentpolicy.policy()
         return dict(d, agent_policy={k: dict(cur[k], **(body.get(k) or {})) for k in ("budget", "approval")})
@@ -181,8 +195,9 @@ def _result(finding_id: int, status: str, res: dict) -> dict:
 
 
 # marks a proof_result of a verification the engine did not start for a reason that says nothing about the proof
-# (approval, budget, policy, another run's flows, scope): never stored over a proven finding's evidence
-NOT_RUN = {"not_run": True}
+# (approval, budget, policy, another run's flows, scope, the limit, flows gone from History, no OAST session), or whose
+# requests a session rule changed on their way: never stored over a proven finding's evidence
+NOT_RUN = proof.NOT_RUN
 
 
 def _store_result(f: dict, status: str, res: dict) -> None:
@@ -222,13 +237,13 @@ def _verify_counted(f: dict, agent: bool, key: str, label: str) -> dict:
     (a pending approval, a refusal or a busy slot did not). The count lives in ``proof_result.attempts``."""
     prev = int((f.get("proof_result") or {}).get("attempts") or 0)
     if agent and f.get("proof") and prev >= proof.MAX_VERIFICATIONS:
-        return _candidate(f"verification limit reached: this finding was verified {prev} times "
-                          f"(at most {proof.MAX_VERIFICATIONS}); record fresh flows as a new finding") | {"attempts": prev}
+        return _candidate(f"verification limit reached: this finding was verified {prev} times by an agent (at most "
+                          f"{proof.MAX_VERIFICATIONS}); record fresh flows as a new finding") | {"attempts": prev} | NOT_RUN
     res = _verify(f, agent, key, label)
     if not f.get("proof"):
         return res
     sent = res.pop("requests_sent", 0)
-    return res | {"attempts": prev + (1 if sent or res.get("state") == VERIFYING else 0)}
+    return res | {"attempts": prev + (1 if agent and (sent or res.get("state") == VERIFYING) else 0)}
 
 
 def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
@@ -243,6 +258,7 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
     else:
         owner = agentpolicy.owner_key(f["token_id"], f["run_label"]) if f["token_id"] != "human" else None
     rows: dict = {}
+    ids: list[int] = []
     try:
         p = proof.normalize(f["proof"])
         ids = proof.proof_flow_ids(p)
@@ -251,8 +267,9 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
-        # the caller may not replay these flows (another run's, or the scope changed): nothing is said about the proof
-        not_mine = owner is not None and any(r["owner"] != owner for r in rows.values())
+        # the caller may not replay these flows (another run's, or the scope changed), or they are gone from History
+        # (check_flows gave no rows): nothing is said about the proof
+        not_mine = bool(ids) and not rows or owner is not None and any(r["owner"] != owner for r in rows.values())
         return _candidate(str(exc)) | (NOT_RUN if not_mine or not in_scope(f["host"]) else {})
     slot_key = agentpolicy.owner_key(key, label) if agent else key
     what = f"finding #{f['id']} ({p['kind']} proof)"
@@ -295,10 +312,12 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                     return
             attempts = prev + (1 if res.pop("requests_sent", 0) else 0)
             res = res | {"attempts": attempts}
-            res.pop("not_run", None)
+            status = "proven" if res["passed"] else "candidate"
+            if res.pop("not_run", None) and f["status"] == "proven":
+                status, res = "proven", f["proof_result"] | {"attempts": attempts}
             for i in range(3):                                      # before the slot frees; retried
                 try:
-                    _store_result(f, "proven" if res["passed"] else "candidate", res)
+                    _store_result(f, status, res)
                     break
                 except Exception:  # noqa: BLE001 - e.g. a locked database
                     if i == 2:
@@ -326,7 +345,9 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
                           "the background. Its result (proven, or candidate with the reason) will appear in "
                           "list_findings. Keep testing meanwhile; do not call verify_finding or record_finding for "
                           "it again until then.")}
-        _store_result(f, "candidate", res | {"attempts": prev + 1})
+        # a proven finding keeps its evidence in the row: a verification that is interrupted gives it back
+        kept = {"previous": f["proof_result"]} if f["status"] == "proven" else {}
+        _store_result(f, "candidate", res | {"attempts": prev + 1} | kept)
         return res
 
 
@@ -335,9 +356,12 @@ def _write_interrupted(f: dict, attempts: int) -> None:
     fid = f["id"]
     res = _candidate("verification interrupted: the result could not be stored; call verify_finding again") | {
         "attempts": attempts}
+    status = "candidate"
+    if f["status"] == "proven":                         # an interruption says nothing about the proof it had
+        status, res = "proven", f["proof_result"] | {"attempts": attempts}
     for i in range(3):
         try:
-            _store_result(f, "candidate", res)
+            _store_result(f, status, res)
             return
         except Exception as exc:  # noqa: BLE001
             if i == 2:
@@ -442,7 +466,7 @@ def _own(finding_id: int, agent: bool, key: str) -> dict:
 @router.post("/api/agent/findings/{finding_id}/verify")
 def api_finding_verify(finding_id: int, request: Request):
     """Re-run the proof (e.g. after an approval, or after the agent fixed the flows). Agents: own findings only. A
-    proven finding whose verification could not start (``NOT_RUN``) keeps its status and stored evidence."""
+    proven finding whose verification could not start or says nothing (``NOT_RUN``) keeps its status and evidence."""
     agent, key, label = _caller(request)
     f = _own(finding_id, agent, key)
     if f["status"] == "false_positive":
@@ -451,9 +475,13 @@ def api_finding_verify(finding_id: int, request: Request):
     if res.get("state") == VERIFYING:
         return _result(finding_id, VERIFYING, res)
     if res.get("busy"):                                 # nothing ran: do not overwrite the finding's real state
-        return _result(finding_id, "candidate", res)
+        return _result(finding_id, f["status"], res)
     if res.pop("not_run", False) and f["status"] == "proven":
-        res["reason"] += " (nothing was replayed: the finding stays proven by its stored proof)"
+        old = f["proof_result"] or {}
+        if res.get("attempts", 0) > (old.get("attempts") or 0):      # requests went out: they count
+            _store_result(f, "proven", old | {"attempts": res["attempts"]})
+        res["reason"] += (" (" + ("" if res["replay_flow_ids"] else "nothing was replayed: ") +
+                          "the finding stays proven by its stored proof)")
         return _result(finding_id, "proven", res)
     status = "proven" if res["passed"] else "candidate"
     _store_result(f, status, res)

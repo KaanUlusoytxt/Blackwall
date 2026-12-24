@@ -14,7 +14,7 @@ import json
 import re
 import time
 from typing import Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -39,6 +39,19 @@ def _header(headers: list, name: str) -> str:
     return next((v for k, v in headers if k.lower() == name), "")
 
 
+_NOT_UTF8 = "bytes that are not valid UTF-8 were replaced by U+FFFD: this page cannot send them unchanged"
+
+
+def _lossy(data: "bytes | str") -> bool:
+    """Does the percent-decoded text hold bytes that are not UTF-8 (the page is UTF-8 and cannot send them)?"""
+    raw = data.encode("utf-8", "surrogatepass") if isinstance(data, str) else data
+    try:
+        unquote_to_bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    return False
+
+
 def parse_request(method: str, url: str, headers: list, body: Optional[bytes]) -> dict:
     """What a cross-site page needs: method, action URL, fields and how they are encoded.
 
@@ -54,21 +67,31 @@ def parse_request(method: str, url: str, headers: list, body: Optional[bytes]) -
     if out["method"] == "GET" or not body:
         out["fields"] = [list(p) for p in parse_qsl(parts.query, keep_blank_values=True)]
         out["url"] = urlunsplit(parts._replace(query=""))
+        out["query_fields"] = True
         if out["method"] != "GET":
             out["notes"].append("empty body: the query string is sent as form fields")
+        if _lossy(parts.query):
+            out["notes"].append(_NOT_UTF8)
         return out
     if "multipart/form-data" in ctype:
         out["fields"], skipped = _multipart_fields(_header(headers, "content-type"), body)
         out["notes"] += [f"file field '{n}' left out: a form cannot attach a file cross-site" for n in skipped]
         out["encoding"] = "multipart"
+        if any("\ufffd" in n + v for n, v in out["fields"]) and "\ufffd".encode() not in body:
+            out["notes"].append(_NOT_UTF8)
         return out
     text = body.decode("utf-8", "replace")
+    # a declared type wins (XML holds "=" too); without one the text decides
+    form = "x-www-form-urlencoded" in ctype or (
+        not ctype and "=" in text and "\n" not in text.strip() and not text.lstrip().startswith("<"))
+    if (_lossy(body) if form else "\ufffd" in text and "\ufffd".encode() not in body):
+        out["notes"].append(_NOT_UTF8)
     if "json" in ctype or text.lstrip()[:1] in ("{", "["):
         out["json_body"] = text
         out["encoding"] = "text/plain"
         out["notes"].append("JSON body: sent as text/plain (works only if the server ignores Content-Type)")
         return out
-    if "x-www-form-urlencoded" in ctype or ("=" in text and "\n" not in text.strip()):
+    if form:
         out["fields"] = [list(p) for p in parse_qsl(text, keep_blank_values=True)]
         return out
     out["encoding"] = "text/plain"
@@ -117,6 +140,13 @@ def _json_trick(body: str) -> list[list[str]]:
     return [[name, value]] if sep else [[s, ""]]
 
 
+def _action_query(req: dict, query: str) -> str:
+    """The query of the target URL without the pairs that are already form fields: a GET request's full URL may be typed
+    as the target, and the fields (also a changed or deleted one) are what the user wants sent."""
+    own = {tuple(f) for f in req["fields"]} if req.get("query_fields") else set()
+    return "&".join(p for p in query.split("&") if own.isdisjoint(parse_qsl(p, keep_blank_values=True)))
+
+
 def csrf_poc(req: dict, *, fields: Optional[list] = None, method: str = "auto",
              encoding: str = "auto", delivery: str = "form", auto_submit: bool = True,
              action: str = "", prestep_url: str = "", referrer: str = "",
@@ -155,21 +185,28 @@ def csrf_poc(req: dict, *, fields: Optional[list] = None, method: str = "auto",
             notes.append("top-level navigation is always GET: method set to GET")
             m = "GET"
         u = urlsplit(target)
-        q = "&".join(x for x in (u.query, urlencode([tuple(f) for f in fields])) if x)
+        q = "&".join(x for x in (_action_query(req, u.query), urlencode([tuple(f) for f in fields])) if x)
         nav = urlunsplit(u._replace(query=q))
         go = f"document.location = {_js(nav)};"
         lines.append(f'<a id="bw-go" href="{_attr(nav)}">click</a>')
     else:
         enctype = {"multipart": "multipart/form-data", "text/plain": "text/plain"}.get(enc)
+        query = urlsplit(target).query if m == "GET" else ""
+        if query:             # the browser replaces the query of a GET form's action with the fields: it goes in as fields
+            target = urlunsplit(urlsplit(target)._replace(query=""))
+            query = _action_query(req, query)
+            if _lossy(query) and _NOT_UTF8 not in notes:
+                notes.append(_NOT_UTF8)
         attrs = f'id="bw-form" action="{_attr(target)}" method="{m}"'
         if enctype and m == "POST":
             attrs += f' enctype="{enctype}"'
         lines.append(f"<form {attrs}>")
-        for n, v in fields:
+        # not in the returned "fields": the user edits those and sends them back, which would add the query twice
+        for n, v in [*parse_qsl(query, keep_blank_values=True), *fields]:
             lines.append(f'  <input type="hidden" name="{_attr(n)}" value="{_attr(v)}">')
         lines.append('  <input type="submit" value="Submit request">')
         lines.append("</form>")
-        go = "document.getElementById('bw-form').submit();"
+        go = "HTMLFormElement.prototype.submit.call(document.getElementById('bw-form'));"    # a field may be named "submit"
         if m == "GET" and enc != "urlencoded":
             notes.append("GET forms ignore enctype: fields go in the query string")
     if prestep_url:

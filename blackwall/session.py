@@ -20,6 +20,7 @@ Proxy Match & Replace lives in ``matchreplace.py``; these rules apply to the too
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
 import json
 import logging
@@ -56,7 +57,7 @@ def normalize_rule(r: dict, strict: bool = False) -> Optional[dict]:
     rule = {
         "enabled": bool(r.get("enabled", True)),
         "name": str(r.get("name") or "rule").strip() or "rule",
-        "tools": [t for t in _norm_list(r.get("tools") or list(TOOLS)) if t in TOOLS],
+        "tools": [t for t in _norm_list(list(TOOLS) if r.get("tools") is None else r["tools"]) if t in TOOLS],
         "hosts": _norm_list(r.get("hosts")),
         "macro_id": int(r["macro_id"]) if str(r.get("macro_id") or "").isdigit() else None,
         "when": r.get("when") if r.get("when") in WHEN else "always",
@@ -92,10 +93,19 @@ def normalize_settings(data, strict: bool = False) -> dict:
     }
 
 
+def _host(host: str) -> str:
+    """One spelling per host (``config.canon_host``): the proxy hands over ``www.çiek.test``, httpx
+    ``www.xn--iek-1la.test``. A name that has no such spelling stays as it is, in lower case."""
+    from blackwall import config
+    return config.canon_host(host) or (host or "").lower()
+
+
 def host_match(host: str, patterns: list[str]) -> bool:
     if not patterns:
         return True
-    host = (host or "").lower()
+    from blackwall import config
+    host = _host(host)
+    patterns = [config.canon_entry(p) for p in patterns]
     return any(p == host or (p.startswith("*.") and (host == p[2:] or host.endswith(p[1:])))
                for p in patterns)
 
@@ -120,14 +130,14 @@ def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict
     name = name.strip(HTTP_WS)
     if not name:
         return None
-    host = (req_host or "").lower()
+    host = _host(req_host)
     cookie = {"name": name, "value": value.strip(HTTP_WS), "domain": host, "host_only": True,
               "path": None, "path_default": False, "expires": None, "delete": False, "secure": False}
     for attr in parts[1:]:
         k, _, v = attr.partition("=")
         k, v = k.strip(HTTP_WS).lower(), v.strip(HTTP_WS)
         if k == "domain" and v:
-            d = v.lstrip(".").lower()
+            d = _host(v.lstrip("."))
             # A server may only set cookies for its own domain or a parent of it.
             if host == d or host.endswith("." + d):
                 cookie["domain"], cookie["host_only"] = d, False
@@ -160,11 +170,14 @@ def parse_set_cookie(header: str, req_host: str, req_path: str) -> Optional[dict
 
 
 def jar_store(conn, host: str, path: str, set_cookies: list[str]) -> None:
-    from blackwall import db
+    from blackwall import config, db
     for header in set_cookies or []:
         c = parse_set_cookie(header, host, path)
         if c is None:
             continue
+        old = config._unicode_host(c["domain"])      # the spelling older versions stored for the proxy's cookies
+        if old != c["domain"]:
+            db.jar_delete_cookie(conn, old, c["path"], c["name"], c["path_default"])
         if c["delete"]:
             db.jar_delete_cookie(conn, c["domain"], c["path"], c["name"], c["path_default"])
         else:
@@ -180,13 +193,13 @@ def _path_match(cookie_path: str, req_path: str) -> bool:
 def pick_cookies(rows: list[dict], host: str, path: str) -> dict[str, dict]:
     """{name: row} of the cookies (jar rows / ``parse_set_cookie`` dicts) that belong to this host and path. Secure
     is not looked at here (``pick_for_url``)."""
-    host = (host or "").lower()
+    host = _host(host)
     now = time.time()
     picked: dict[str, tuple[tuple[float, int], dict]] = {}
     for c in rows:
         if c["expires"] is not None and c["expires"] <= now:
             continue
-        dom = c["domain"]
+        dom = _host(c["domain"])
         ok = host == dom if c["host_only"] else (host == dom or host.endswith("." + dom))
         if not ok or not _path_match(c["path"], path):
             continue
@@ -218,8 +231,8 @@ def jar_cookies_for(conn, host: str, path: str) -> list[tuple[str, str]]:
 
 
 def _forget(rows: list[dict], c: dict) -> None:
-    key = (c["domain"], c["path"], c["name"])
-    rows[:] = [r for r in rows if (r["domain"], r["path"], r["name"]) != key]
+    key = (_host(c["domain"]), c["path"], c["name"])
+    rows[:] = [r for r in rows if (_host(r["domain"]), r["path"], r["name"]) != key]
 
 
 def remember_cookies(rows: list[dict], resp: httpx.Response) -> list[dict]:
@@ -317,26 +330,28 @@ def pop_keep_cookies(headers: list[tuple[str, str]]) -> tuple[list[tuple[str, st
 def merge_cookies(headers: list[tuple[str, str]], cookies: list[tuple[str, str]],
                   keep_existing: bool = False, keep_names: frozenset | set = frozenset()) -> list[tuple[str, str]]:
     """Merge cookies into the Cookie header: same names are replaced (kept when
-    ``keep_existing``, or when listed in ``keep_names``), new ones added."""
+    ``keep_existing``, or when listed in ``keep_names``), new ones added. A replaced name that was written twice stays
+    once (the second value would be the old session); a piece without a value (``flag``) stays as written."""
     if not cookies:
         return headers
-    existing: list[tuple[str, str]] = []
+    existing: list[tuple[Optional[str], str]] = []      # (name or None, the piece as written)
     for k, v in headers:
         if k.lower() == "cookie":
-            for part in v.split(";"):
-                n, sep, val = part.strip(HTTP_WS).partition("=")
-                if sep and n:
-                    existing.append((n, val))
+            for part in (p.strip(HTTP_WS) for p in v.split(";")):
+                n, sep, _val = part.partition("=")
+                if part:
+                    existing.append((n if sep and n else None, part))
     new = {n: v for n, v in cookies}
-    for n, _v in existing:
+    for n, _part in existing:
         if keep_existing or n in keep_names:
             new.pop(n, None)
     if not new:
         return headers
-    merged = [(n, new.pop(n)) if n in new else (n, v) for n, v in existing]
-    merged += list(new.items())
+    replaced = set(new)
+    merged = [f"{n}={new.pop(n)}" if n in new else part for n, part in existing if n not in replaced or n in new]
+    merged += [f"{n}={v}" for n, v in new.items()]
     out = [(k, v) for k, v in headers if k.lower() != "cookie"]
-    out.append(("Cookie", "; ".join(f"{n}={v}" for n, v in merged)))
+    out.append(("Cookie", "; ".join(merged)))
     return out
 
 
@@ -380,10 +395,8 @@ def fill_request(target: str, headers: list[tuple[str, str]], body: Optional[byt
     if body:
         ctype = next((v.lower() for k, v in headers if k.lower() == "content-type"), "")
         fill = fill_urlencoded if "x-www-form-urlencoded" in ctype else fill_placeholders
-        try:
-            body = fill(body.decode("utf-8"), values).encode("utf-8")
-        except UnicodeDecodeError:
-            pass
+        # surrogateescape: the bytes of an uploaded file next to the placeholder stay what they are
+        body = fill(body.decode("utf-8", "surrogateescape"), values).encode("utf-8", "surrogateescape")
     return target, headers, body
 
 
@@ -392,9 +405,33 @@ def _replace_urlencoded(s: str, values: dict) -> str:
         k, sep, _ = part.partition("=")
         name = unquote_plus(k)
         if sep and name in values:
-            return f"{k}={quote(str(values[name]), safe='')}"
+            return f"{k}={_form_value(values[name])}"
         return part
     return "&".join(one(p) for p in s.split("&"))
+
+
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+
+
+def _replace_json(text: str, values: dict) -> Optional[str]:
+    """``text`` with the values of the named top-level members replaced and every other character as written
+    (duplicate keys, ``1.10``, ``1e999``, spacing). None when it is no JSON object with such a member."""
+    obj = json.loads(text)
+    if not isinstance(obj, dict) or not any(k in obj for k in values):
+        return None
+    value, out, last = json.JSONDecoder(), [], 0
+    at = _JSON_WS.match(text, _JSON_WS.match(text).end() + 1).end()       # behind "{"
+    while text[at] != "}":
+        key, at = json.decoder.scanstring(text, at + 1)
+        start = _JSON_WS.match(text, _JSON_WS.match(text, at).end() + 1).end()       # behind ":"
+        _, end = value.raw_decode(text, start)
+        if key in values:              # every member of that name: no old token stays behind
+            out += [text[last:start], json.dumps(values[key])]
+            last = end
+        at = _JSON_WS.match(text, end).end()
+        if text[at] == ",":
+            at = _JSON_WS.match(text, at + 1).end()
+    return "".join([*out, text[last:]])
 
 
 def update_params(url: str, headers: list[tuple[str, str]], body: Optional[bytes],
@@ -409,18 +446,12 @@ def update_params(url: str, headers: list[tuple[str, str]], body: Optional[bytes
     if not body:
         return url, body
     ctype = next((v.lower() for k, v in headers if k.lower() == "content-type"), "")
-    try:
-        text = body.decode("utf-8")
-    except UnicodeDecodeError:
-        return url, body
+    text = body.decode("utf-8", "surrogateescape")      # bytes that are no UTF-8 (an uploaded file) come back as they are
     if "json" in ctype or text.lstrip().startswith("{"):
         try:
-            obj = json.loads(text)
-            if isinstance(obj, dict) and any(k in obj for k in values):
-                for k in values:
-                    if k in obj:
-                        obj[k] = values[k]
-                return url, json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            new = _replace_json(text, values)
+            if new is not None:
+                return url, new.encode("utf-8", "surrogateescape")
         except ValueError:
             pass
     if "multipart/form-data" in ctype:
@@ -428,9 +459,9 @@ def update_params(url: str, headers: list[tuple[str, str]], body: Optional[bytes
             text = re.sub(
                 r'(name="' + re.escape(name) + r'"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)[^\r\n]*',
                 lambda m: m.group(1) + str(val), text)
-        return url, text.encode("utf-8")
+        return url, text.encode("utf-8", "surrogateescape")
     if "=" in text and "\n" not in text.strip():
-        return url, _replace_urlencoded(text, values).encode("utf-8")
+        return url, _replace_urlencoded(text, values).encode("utf-8", "surrogateescape")
     return url, body
 
 
@@ -499,7 +530,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
               target: Optional[str] = None, should_send: Optional[Callable[[], bool]] = None) -> dict:
     """Run every step; returns {"values", "cookies", "cookie_rows", "steps", "ok"}.
 
-    Cookies are kept per run (seeded from the jar) and also written back to the jar. Each goes only to the steps
+    Cookies are kept per run (seeded from the jar) and also written back to the jar while it records cookies. Each goes only to the steps
     (and later to the tool's request) its domain, path and Secure allow; ``cookie_rows`` are the cookies the run
     set with those attributes, ``cookies`` their plain name -> value view.
     ``target`` is the host (``host[:port]``) of the request that triggered the macro:
@@ -516,8 +547,9 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     ``should_send`` (a job's "still running") is asked right before every request goes out, redirect hops included:
     False raises ``httpsend.SendCancelled``. The same after a project switch, for a run started before it.
     """
-    from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, project, tools
+    from blackwall import agentpolicy, config, db, httpsend, netguard, payloads, project, ratelimit, tools
     charged = [0]
+    record = config.load()["session"]["cookie_jar"]["enabled"]
     generation = project.generation()
 
     def scope_hook(request: httpx.Request) -> None:      # runs after the rate-limit wait
@@ -540,6 +572,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     cookies: list[dict] = []          # rows this run set
     steps_out: list[dict] = []
     conn = db.connect()
+    asks = ratelimit.should_send.set(should_send)      # a cancelled job's step does not wait for its slot either
     try:
         known = db.jar_list(conn)     # the jar's rows, updated with what the run sets
         with httpx.Client(verify=verify_tls, timeout=timeout,
@@ -581,7 +614,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     for r in list(resp.history) + [resp]:
                         sc = set_cookies_of(r)
                         if sc:
-                            jar_store(conn, r.url.host, r.url.path, sc)
+                            if record:
+                                jar_store(conn, r.url.host, r.url.path, sc)
                             remember_cookies(known, r)
                             remember_cookies(cookies, r)
                     client.cookies.clear()  # cookies are managed explicitly above
@@ -609,6 +643,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                     info["error"] = f"{type(exc).__name__}: {exc}"
                     break
     finally:
+        ratelimit.should_send.reset(asks)
         conn.close()
     if netguard.agent_ctx.get():
         agentpolicy.audit_extra("session_macro", macro.get("name") or "macro", charged[0])
@@ -769,6 +804,23 @@ def _plugin_response(tool: str, req: httpx.Request, resp: httpx.Response) -> Non
         Response(resp.status_code, resp.reason_phrase, [[k, v] for k, v in resp.headers.multi_items()], resp.content))
 
 
+@contextlib.contextmanager
+def _timed(req: httpx.Request):
+    """``req.extensions["bw_elapsed"]``: seconds this request took, without its rate-limit wait and without the macros
+    that ran before it. What a tool shows and compares as the response time. When the send fails, the error carries it
+    (``exc.bw_elapsed``): its caller has no request."""
+    started = time.perf_counter()
+
+    def took() -> float:
+        return time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
+    try:
+        yield
+    except Exception as exc:
+        exc.bw_elapsed = took()        # type: ignore[attr-defined]
+        raise
+    req.extensions["bw_elapsed"] = took()
+
+
 def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
               headers: list[tuple[str, str]], body: Optional[bytes],
               follow_redirects: bool, verify_tls: bool = False, jar: Optional[bool] = None):
@@ -793,11 +845,13 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
         req.extensions["bw_cookies"] = known
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
-        resp = httpsend.send_sync(client, req, follow_redirects)
+        with _timed(req):
+            resp = httpsend.send_sync(client, req, follow_redirects)
         if not keep:   # a deliberately broken cookie: its Set-Cookie must not replace the real session
             _observe(resp, cfg)
         _plugin_response(tool, req, resp)
-        bad = [r for r in on_invalid if is_invalid(r, resp, notes)]
+        # part of an answer says nothing about the session
+        bad = [] if resp.extensions.get("bw_cut") else [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad:
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             results = results + _run_rule_macros(bad, notes, verify_tls, target)
@@ -861,7 +915,8 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
         if req.extensions.get("bw_plugins_changed"):
             notes.append("plugins: request modified")
-        resp = await httpsend.send_async(client, req, follow_redirects, should_send)
+        with _timed(req):
+            resp = await httpsend.send_async(client, req, follow_redirects, should_send)
         if cfg["session"]["cookie_jar"]["enabled"] and not keep and tool not in NO_JAR_TOOLS:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
@@ -880,7 +935,8 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         if req.extensions.get("bw_plugins_changed") and attempt == 0:
             notes.append("plugins: request modified")
         try:
-            resp = await httpsend.send_async(client, req, follow_redirects, should_send)
+            with _timed(req):
+                resp = await httpsend.send_async(client, req, follow_redirects, should_send)
         except httpsend.SendCancelled:
             if first is None:
                 raise
@@ -888,7 +944,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         if not keep:
             await asyncio.to_thread(_observe, resp, cfg)
         _plugin_response(tool, req, resp)
-        bad = [r for r in on_invalid if is_invalid(r, resp, notes)]
+        bad = [] if resp.extensions.get("bw_cut") else [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad and (should_send is None or should_send()):
             notes.append(f"session invalid ({', '.join(r['name'] for r in bad)}) → macro, retry")
             first = resp, req, sent_raw

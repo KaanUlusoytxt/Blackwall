@@ -87,27 +87,50 @@ CLICK_JS = r"""
 })
 """
 
-FILL_JS = r"""
-((index, user, pass, submit) => {
+# Where a form of the open page would be sent now: [method, URL].
+FORM_TARGET_JS = r"""
+((index) => {
   const f = document.forms[index];
-  if (!f) return false;
-  const pick = (el) => {
-    const t = (el.type || el.tagName).toLowerCase(), n = (el.name || "").toLowerCase();
-    if (t === "hidden" || t === "submit" || t === "button" || t === "file" || el.disabled) return;
-    if (t === "password") { el.value = pass; return; }
-    if (t === "checkbox" || t === "radio") { el.checked = true; return; }
-    if (el.tagName === "SELECT") { const o = [...el.options].find((o) => o.value); if (o) el.value = o.value; return; }
-    if (el.value) return;
-    if (user && /user|login|email|name|account/.test(n + " " + t)) { el.value = user; return; }
-    el.value = t === "email" ? "blackwall@example.com" : t === "number" || t === "range" ? "1"
-      : t === "tel" ? "5550000" : t === "url" ? "https://example.com/" : t === "date" ? "2024-01-01"
-      : "blackwall";
-  };
-  for (const el of f.elements) pick(el);
-  if (submit) { if (f.requestSubmit) f.requestSubmit(); else f.submit(); }
-  return true;
+  if (!f) return null;
+  try {
+    return [(f.getAttribute("method") || "GET").toUpperCase(),
+            new URL(f.getAttribute("action") || location.href, document.baseURI).href];
+  } catch (e) { return null; }
 })
 """
+
+# Fills form ``index`` and submits it, if it still goes to ``want`` ([method, URL]); checked in the same script as the
+# submit, because another page may have been opened since the form was read. Values are set the way typing does (the
+# native setter, then input and change events): React and Vue keep what those events tell them, not el.value.
+FILL_JS = r"""
+((index, user, pass, want) => {
+  const f = document.forms[index];
+  const same = () => JSON.stringify((TARGET)(index)) === JSON.stringify(want);
+  if (!f || !same()) return false;
+  const kinds = { INPUT: HTMLInputElement, TEXTAREA: HTMLTextAreaElement, SELECT: HTMLSelectElement };
+  const put = (el, v) => {
+    Object.getOwnPropertyDescriptor(kinds[el.tagName].prototype, "value").set.call(el, v);
+    for (const t of ["input", "change"]) el.dispatchEvent(new Event(t, { bubbles: true }));
+  };
+  const pick = (el) => {
+    if (!kinds[el.tagName]) return;
+    const t = (el.type || el.tagName).toLowerCase(), n = (el.name || "").toLowerCase();
+    if (t === "hidden" || t === "submit" || t === "button" || t === "file" || el.disabled) return;
+    if (t === "password") { put(el, pass); return; }
+    if (t === "checkbox" || t === "radio") { if (!el.checked) el.click(); return; }
+    if (el.tagName === "SELECT") { const o = [...el.options].find((o) => o.value); if (o) put(el, o.value); return; }
+    if (el.value) return;
+    if (user && /user|login|email|name|account/.test(n + " " + t)) { put(el, user); return; }
+    put(el, t === "email" ? "blackwall@example.com" : t === "number" || t === "range" ? "1"
+      : t === "tel" ? "5550000" : t === "url" ? "https://example.com/" : t === "date" ? "2024-01-01"
+      : "blackwall");
+  };
+  for (const el of [...f.elements]) pick(el);
+  if (!same()) return false;            // the page's own handlers sent the form somewhere else
+  if (f.requestSubmit) f.requestSubmit(); else f.submit();
+  return true;
+})
+""".replace("TARGET", FORM_TARGET_JS.strip())
 
 
 def _js_regex(rx: Optional["re.Pattern"]) -> str:
@@ -143,27 +166,49 @@ def get_form_url(form: dict) -> Optional[str]:
     return form["action"].split("#", 1)[0].split("?", 1)[0] + "?" + urlencode(pairs)
 
 
+SUBMIT_GRACE = 0.6            # s a submitted form gets to start its first request, on top of the quiet time
+
+
+def _no_query(url: Optional[str]) -> str:
+    return re.split(r"[?#]", url or "", maxsplit=1)[0]
+
+
 class _Page:
     def __init__(self, b: cdp.Browser, session: str) -> None:
         self.b, self.s = b, session
+        self.frame: Optional[str] = None      # the tab's top frame
+        self.doc_mark = 0                     # where the load of the last whole document began
+        self.status: Optional[int] = None     # and its HTTP status
 
-    def settle(self, mark: int, timeout: float, quiet: float = 0.4) -> None:
-        """Wait until the page has loaded and no request has been in flight for ``quiet`` s."""
+    def settle(self, mark: int, timeout: float, quiet: float = 0.4, load: Optional[bool] = True) -> None:
+        """Wait until the page has loaded and no request has been in flight for ``quiet`` s. ``load=False``: no
+        document is loaded (a hash route), wait only for its requests. ``load=None``: unknown (a submitted form may
+        load a page or only call fetch); the load is waited for once a document is asked for."""
         deadline = time.monotonic() + timeout
-        self.b.wait_event("Page.loadEventFired", self.s, mark, max(0.1, timeout))
+        if load:
+            self.b.wait_event("Page.loadEventFired", self.s, mark, max(0.1, timeout))
+        loading = False
         inflight: set = set()
         last = time.monotonic()
+        if load is None:
+            last += SUBMIT_GRACE              # the submit itself is a task of its own: give it time to start
         while time.monotonic() < deadline:
             evs, mark = self.b.events_since(mark, self.s)
             for e in evs:
                 m, p = e.get("method"), e.get("params", {})
+                if m in ("Page.loadEventFired", "Page.navigatedWithinDocument"):
+                    loading = False
+                    last = time.monotonic()
+                elif m in ("Page.frameRequestedNavigation", "Network.requestWillBeSent") and load is None \
+                        and p.get("frameId") == self.frame and p.get("type", "Document") == "Document":
+                    loading = True
                 if m == "Network.requestWillBeSent":
                     inflight.add(p.get("requestId"))
                     last = time.monotonic()
                 elif m in ("Network.loadingFinished", "Network.loadingFailed"):
                     inflight.discard(p.get("requestId"))
                     last = time.monotonic()
-            if not inflight and time.monotonic() - last >= quiet:
+            if not inflight and not loading and time.monotonic() - last >= quiet:
                 return
             time.sleep(0.05)
 
@@ -176,14 +221,19 @@ class _Page:
             return None, str(exc)
         if res.get("errorText"):
             return None, res["errorText"]
-        self.settle(mark, timeout)
-        evs, _ = self.b.events_since(mark, self.s)
-        status = None
+        self.frame = res.get("frameId") or self.frame
+        loader = res.get("loaderId")           # none: only the fragment changed, the document stays
+        self.settle(mark, timeout, load=bool(loader))
+        if loader:
+            self.doc_mark, self.status = mark, None
+        evs, _ = self.b.events_since(self.doc_mark, self.s)
         for e in evs:
             p = e.get("params", {})
-            if e.get("method") == "Network.responseReceived" and p.get("type") == "Document":
-                status = p.get("response", {}).get("status")
-        return status, None
+            # (an iframe's document has the same type, but another frame and loader)
+            if e.get("method") == "Network.responseReceived" and p.get("type") == "Document" \
+                    and (p.get("loaderId") == loader if loader else p.get("frameId") == self.frame):
+                self.status = p.get("response", {}).get("status")
+        return self.status, None
 
     def eval(self, expr: str, timeout: float = 10.0, await_promise: bool = False):
         res = self.b.call("Runtime.evaluate", {"expression": expr, "returnByValue": True,
@@ -213,7 +263,8 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
 
     start = job["start_url"]
     host = urlsplit(start).hostname
-    exclude = re.compile(job["exclude"]) if job.get("exclude") else None
+    exclude = re.compile(job["exclude"]) if job.get("exclude") else None      # for the buttons' texts
+    excluded = target.exclude_matcher(job.get("exclude"))
     timeout = float(job.get("timeout") or 15)
     # The password is kept under "_password" so the job status API never returns it.
     user, password = job.get("username") or "", job.get("_password") or ""
@@ -232,7 +283,7 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
         k = key(u)
         if sp.hostname != host or k in seen:
             return
-        if exclude and exclude.search(u):
+        if excluded(u):
             job["skipped"] += 1
             return
         if not config.host_in_scope(sp.hostname or ""):
@@ -247,6 +298,29 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
     conn = db.connect()
     target.init(conn)
 
+    def running() -> bool:
+        return job["state"] == "running"
+
+    def submit(b, page: _Page, form: dict, guard: bool = True) -> bool:
+        """Fill and submit ``form`` (as EXTRACT_JS read it) on the open page. False, and nothing is sent, when the
+        page changed so that its place is taken by another form, when the form now leads to an excluded address, or
+        when the crawl was cancelled."""
+        mark = b.mark()
+        now = page.eval(f"({FORM_TARGET_JS.strip()})({form['index']})")
+        # the query may differ (a token made for each load); the exclusion looks at the one it has now
+        if not now or now[0] != form["method"] or _no_query(now[1]) != _no_query(form["action"]) \
+                or (guard and excluded(now[1])):
+            job["log"].append(f"form {form['action']}: not submitted, the page changed")
+            return False
+        if not running():
+            return False
+        if not page.eval(f"{fill}({form['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, "
+                         f"{json.dumps(now)})"):
+            job["log"].append(f"form {form['action']}: not submitted, the page changed")
+            return False
+        page.settle(mark, timeout, load=None)
+        return True
+
     def follow(b, page: _Page, info: dict, clicked: list[str], mark: int, rec: dict) -> None:
         """Queue what the open page leads to: links, routes, navigations and forms."""
         url, depth = rec["url"], rec["depth"]
@@ -256,22 +330,26 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
         for f in info.get("forms", []):
             if job["state"] != "running":
                 return
-            if exclude and exclude.search(f["action"] or ""):
+            if excluded(f["action"] or ""):
                 continue
             if f["method"] == "GET":
                 gu = get_form_url(f)
                 if gu:
                     found.append((gu, "form"))
             elif job.get("submit_post_forms") or (f["login"] and user and password):
-                fmark = b.mark()
+                # back to the page first: a click or the form before this one may have opened another
+                if "#" in url:                # else only the fragment "changes" and the page stays as it is; not a
+                    page.goto("about:blank", timeout)       # reload: that could send the form before this one again
+                _, err = page.goto(url, timeout)
+                if err:
+                    job["log"].append(f"form {f['action']}: not submitted, {url} did not load again: {err}")
+                    continue
                 try:
-                    page.eval(f"{fill}({f['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, true)")
-                    page.settle(fmark, timeout)
-                    found.append((page.eval("location.href"), "form-post"))
-                    job["forms_submitted"] = job.get("forms_submitted", 0) + 1
+                    if submit(b, page, f):
+                        job["forms_submitted"] = job.get("forms_submitted", 0) + 1
+                        found.append((page.eval("location.href"), "form-post"))
                 except cdp.CDPError as exc:
                     job["log"].append(f"form {f['action']}: {exc}")
-                page.goto(url, timeout)          # back to the page for the next form
         if job["state"] != "running":
             return
         rec["found"] = len(found)
@@ -280,7 +358,7 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             push(u, depth + 1, kind)
 
     try:
-        with cdp.Browser(proxy, timeout=timeout + 10) as b:
+        with cdp.Browser(proxy, timeout=timeout + 10, dismiss_dialogs=True) as b:
             s = b.new_page()
             if proxy:
                 b.call("Network.setExtraHTTPHeaders", {"headers": {"X-Blackwall-Source": "crawler-js"}}, s)
@@ -292,14 +370,13 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             if user and password:
                 login_url = job.get("login_url") or start
                 _, err = page.goto(login_url, timeout)
-                info = page.eval(EXTRACT_JS) if not err else None
+                info = page.eval(EXTRACT_JS) if not err and running() else None
                 form = next((f for f in (info or {}).get("forms", []) if f["login"]), None)
-                if form is None:
+                if not running():            # cancelled while the login page loaded: the credentials stay here
+                    pass
+                elif form is None:
                     job["log"].append(f"login: no form with a password field at {login_url}")
-                else:
-                    mark = b.mark()
-                    page.eval(f"{fill}({form['index']}, {json.dumps(user)}, {json.dumps(password)}, true)")
-                    page.settle(mark, timeout)
+                elif submit(b, page, form, guard=False):
                     job["logged_in_at"] = page.eval("location.href")
                     job["log"].append(f"login submitted at {login_url} → {job['logged_in_at']}")
 
@@ -327,7 +404,7 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                     info = {}
                     job["log"].append(f"{url}: {exc}")
                 clicked: list[str] = []
-                if job.get("click", True):
+                if job.get("click", True) and running():
                     try:
                         page.eval(clicks, await_promise=True, timeout=timeout)
                         clicked = page.eval("(window.__bw && window.__bw.urls) || []") or []

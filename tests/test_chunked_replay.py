@@ -233,7 +233,7 @@ def test_a_body_chunked_by_hand_is_not_chunked_twice(api, srv):
         "text": None, "base64": base64.b64encode(b"2\r\n\xff\xfe\r\n0\r\n\r\n").decode()},
         "req_headers": [["Transfer-Encoding", "chunked"]]})
     assert "Transfer-Encoding" not in binary and "@body.bin" in binary
-    assert "Transfer-Encoding" not in curl and curl.endswith("--data-binary id=1")
+    assert "Transfer-Encoding" not in curl and curl.endswith("--data-raw id=1")
     assert back["source"] == "import" and bytes(back["req_body"]) == b"id=1"
     assert "transfer-encoding" not in back["req_headers"].lower()
 

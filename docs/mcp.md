@@ -38,14 +38,14 @@ first-class tool calls and help you work a target end to end:
 | `get_sitemap` | The site map: hosts, then one host's requested paths and links seen but not yet requested (sends nothing). |
 | `send_request` | Send one request (Repeater) and return the response; `session_from_flow_id` borrows a History flow's session headers; `response_headers` = `"all"` (default) / `"none"` / a list of names (case-insensitive) trims the returned headers and says how many were left out (`headers_omitted`); Set-Cookie values are shown as `«N chars»` unless `reveal_set_cookie=True`. |
 | `run_intruder` | Replay a `§...§`-marked raw request with payload sets and return the (summarised) result table. |
-| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. A host-wide run (`host` / `path_prefix`, no `flow_ids`) does **not** replay state-changing requests (anything but GET/HEAD/OPTIONS) by default: they are listed as skipped (`summary.skipped_writes`); name them with `flow_ids` or pass `replay_writes=True`. A state-changing replay that gets a non-refusal 2xx as another identity is flagged (`state_changed_as_low`, `summary.low_writes_2xx`, a one-line `warning` on top): it may have changed the target. The UI's Authz screen replays as before and marks such rows with ⚠ and the note. |
+| `run_authz` | Autorize-style access-control test: replay recorded flows with another user's session, without credentials, or with swapped ids. A host-wide run (`host` / `path_prefix`, no `flow_ids`) does **not** replay state-changing requests (anything but GET/HEAD/OPTIONS) by default: they are listed as skipped (`summary.skipped_writes`); name them with `flow_ids` or pass `replay_writes=True`. Per endpoint it takes the newest request made with another session than the low one; a request the low session made itself is not compared with itself, and the same answer to one it probably made (same session cookie, or a refreshed token of the same user) is "unknown". A state-changing replay that gets a non-refusal 2xx as another identity is flagged (`state_changed_as_low`, `summary.low_writes_2xx`, a one-line `warning` on top): it may have changed the target. The UI's Authz screen replays as before and marks such rows with ⚠ and the note. |
 | `get_authz_job` | The current result of a `run_authz` job. |
 | `crawl` | Plain HTTP crawler (no browser): breadth-first over same-host GET links, within limits the engine enforces for agents. |
 | `discover_content` | Content discovery (like dirb / ffuf) with built-in wordlists plus at most 200 extra words, soft-404 filtered. |
 | `get_target_job` | The current result of a `crawl` / `discover_content` job (sends nothing). |
 | `cancel_target_job` | Stop a running `crawl` / `discover_content` job that your token started. |
 | `find_subdomains` | Passive subdomain discovery from crt.sh and HackerTarget; the target is not contacted. Only a domain the scope names (a host entry, or the root of a `*.domain` entry). |
-| `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location, through scope, rate limit and History. |
+| `probe_hosts` | One `GET /` per host (httpx-like): status, server, title, Location (and the final `url` after a followed redirect), through scope, rate limit and History. |
 | `get_probe_job` | The current result of a `probe_hosts` job (sends nothing; use it instead of calling `probe_hosts` again). |
 | `exploit_server` | Drive a PortSwigger-style exploit server: `STORE`, `VIEW_EXPLOIT`, `DELIVER_TO_VICTIM` or `ACCESS_LOG`. |
 | `decode` | Run text through a multi-layer encode / decode / hash pipeline (Decoder). |
@@ -62,7 +62,7 @@ first-class tool calls and help you work a target end to end:
 | `browser_click` | Click with real mouse events, by CSS selector (the first visible, enabled match: hidden / zero-size / disabled matches skipped, `matches` and `match_index` say which; none fits = error), visible text or viewport x,y. |
 | `browser_type` | Type text into the focused element or the first visible, editable match of a selector (hidden / disabled / readonly fields skipped; none fits = error); reads back `value_length` (never the value) and warns when it is off (the user types passwords and codes, not the agent). |
 | `browser_key` | Press one key (Enter, Tab, Escape, arrows, ... or one character). |
-| `browser_screenshot` | A PNG screenshot of the page, optionally of the full page. |
+| `browser_screenshot` | A PNG screenshot of the page, optionally of the full page (up to 4000 x 12000 px; a text beside the image says when it was cut). |
 | `browser_text` | The visible text of the page, a selector or one iframe. |
 | `browser_list` | The open agent browser sessions with their URL and title. |
 | `browser_close` | Close a session's window; its profile and logins are kept. |
@@ -84,7 +84,8 @@ values in request bodies (JSON, form, multipart; also client-to-server WebSocket
 are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
 match that masked text, not the stored value. The URL rule covers every URL an agent is handed from History or from the
 target: flow URLs, the URL-valued headers `Referer`, `Location`, `Content-Location` and `Refresh`, `send_request`'s
-response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits.
+response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits, host probe rows, and the page
+address the `browser_*` tools report (not what `browser_eval` or `browser_text` read from the page itself).
 The cookie VALUES a target sets (`Set-Cookie` / `Set-Cookie2` in `send_request` and `get_flow` output) are shown as
 `«N chars»` (N = the value's length; name and attributes such as `Path`, `Domain`, `Max-Age`, `Expires`, `HttpOnly`,
 `Secure`, `SameSite` kept; an empty value, a cookie being deleted, stays empty) and named `set-cookie:<name>` in
@@ -95,7 +96,8 @@ History, Repeater and the UI keep the real value, and response bodies, other hea
 `Authorization` and other tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless
 `BLACKWALL_MCP_ALLOW_REMOTE=1` and `BLACKWALL_MCP_TOKEN` are set, and with
-`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. As with the UI, **only use it against systems you own or are explicitly
+`BLACKWALL_MCP_TOKEN` set requires `Authorization: Bearer <token>`. With `--host 0.0.0.0`, name the addresses
+clients use in `BLACKWALL_MCP_EXTRA_HOSTS` ([details](../MCP_README.md#http-mode-claude-desktop-custom-connector)). As with the UI, **only use it against systems you own or are explicitly
 authorized to test.**
 
 Claude Code setup is in [Connect an AI agent](#connect-an-ai-agent-claude-code); Claude Desktop, the HTTP

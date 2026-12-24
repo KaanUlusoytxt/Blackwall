@@ -76,7 +76,7 @@ def test_curl_is_a_valid_shell_command():
     cmd = h1report.curl_command(flow, redact=False)
     argv = shlex.split(cmd.replace("\\\n", " "))
     assert argv[:7] == ["curl", "-i", "-s", "-k", "-X", "POST", "https://shop.test/api/items"]
-    assert argv[argv.index("--data-binary") + 1] == "q=it's \"quoted\" $(id)"
+    assert argv[argv.index("--data-raw") + 1] == "q=it's \"quoted\" $(id)"
     assert "Host: shop.test" not in argv and "Content-Length" not in " ".join(argv)
     # bash parses it without running anything
     assert subprocess.run(["bash", "-n", "-c", cmd]).returncode == 0

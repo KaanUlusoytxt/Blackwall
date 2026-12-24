@@ -46,6 +46,9 @@ RESULT_MAX_BYTES = 1 << 20      # result.json comes from the caged agent: never 
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
 DEADLINE_GRACE_S = 180          # on top of --max-minutes: the agent stops by itself then and writes its report
+# After Ctrl+C, TERM or the deadline, before the cage is killed: the SDK gives the CLI 5 s to end when a model request
+# is open, then the agent fetches the findings (at most 15 s) and writes its report.
+KILL_GRACE_S = 25.0
 AGENT_MODULE = "blackwall.hunt_agent"
 # Model requests of a run, at most: one per turn, plus what the CLI repeats when the API is busy and its side jobs
 # (a summary of a long conversation). It bounds what other code in the cage can spend; --max-usd is the CLI's own limit.
@@ -136,6 +139,12 @@ def check_target(url: str, scope: dict) -> str:
         scheme = host = ""
     if scheme not in ("http", "https") or not host:
         raise cage.CageError(f"not an http(s) URL: {url}")
+    try:
+        port = u.port
+    except ValueError:                  # not a number, or above 65535
+        port = 0
+    if port == 0:
+        raise cage.CageError(f"the port is not one that can be requested: {url}")
     if not (scope.get("scope_enabled") and scope.get("allowed_hosts")):
         raise cage.CageError("no strict scope is defined (scope off or empty): hunt needs the target's host "
                              "in Blackwall's scope first.")
@@ -398,6 +407,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
+    cage_args.kill_grace_s = KILL_GRACE_S
     cage_args.gate_model = gate_model(args.model)
     cage_args.gate_fallback = REFUSAL_FALLBACK.get(cage_args.gate_model or "")
     cage_args.gate_max_requests = args.max_turns * GATE_REQUESTS_PER_TURN + GATE_REQUESTS_EXTRA
@@ -412,7 +422,9 @@ def run_hunt(args: argparse.Namespace) -> int:
     status: dict = {}
     signalled: list[int] = []
     rc, interrupted, error, ran = 1, False, None, True
-    old_term = signal.signal(signal.SIGTERM, _raise_interrupted)
+    # (HUP: a closed terminal must not end this launcher before run.json is written; ``nohup`` stays as it is)
+    old = {s: signal.signal(s, _raise_interrupted) for s in (signal.SIGTERM, signal.SIGHUP)
+           if signal.getsignal(s) is not signal.SIG_IGN or s == signal.SIGTERM}
     # a source checkout is not installed: the caged `python -m blackwall.hunt_agent` finds the package here
     old_pp = os.environ.get("PYTHONPATH")
     old_cli = {k: os.environ.get(k) for k in CLI_ENV}
@@ -427,7 +439,8 @@ def run_hunt(args: argparse.Namespace) -> int:
         error, rc, ran = f"the cage refused to start: {exc}", EXIT_REFUSED, False
         print(f"blackwall hunt: refusing to start: {exc}", file=sys.stderr)
     finally:
-        signal.signal(signal.SIGTERM, old_term)
+        for s, h in old.items():
+            signal.signal(s, h)
         for k, v in old_cli.items():
             if v is None:
                 os.environ.pop(k, None)

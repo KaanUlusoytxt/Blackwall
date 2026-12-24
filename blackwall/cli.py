@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 import threading
+import traceback
 
 from blackwall import __version__
 
@@ -37,7 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="web UI port (default 8000, env WEB_PORT)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (env BLACKWALL_DB); "
                    "config, token, projects and plugins live next to it")
-    p.add_argument("--listen-host", default=os.environ.get("BLACKWALL_LISTEN_HOST", "127.0.0.1"),
+    p.add_argument("--listen-host", default=os.environ.get("BLACKWALL_LISTEN_HOST", "").strip() or "127.0.0.1",
                    help="bind address for proxy and UI (default 127.0.0.1; 0.0.0.0 only in a container)")
     p.add_argument("--version", action="version", version=f"blackwall {__version__}")
     return p
@@ -57,6 +58,8 @@ def _check_listen(args: argparse.Namespace) -> None:
         raise SystemExit("The agent proxy port must differ from the proxy and web ports (--agent-proxy-port).")
     if args.web_port == args.proxy_port:
         raise SystemExit("The web port and the proxy port must differ (--web-port, --proxy-port).")
+    if not args.listen_host.strip():        # the servers would take "" as "every interface"
+        raise SystemExit("--listen-host is empty; use 127.0.0.1 (or 0.0.0.0 in a container).")
     if ":" in args.listen_host:
         raise SystemExit(f"--listen-host {args.listen_host}: IPv6 listen addresses are not supported; "
                          "use 127.0.0.1 (or 0.0.0.0 in a container).")
@@ -84,6 +87,12 @@ def configure_env(args: argparse.Namespace) -> None:
     os.environ["AGENT_PROXY_PORT"] = str(args.agent_proxy_port)   # the agent browser + the proxy child use it
     os.environ["WEB_PORT"] = str(args.web_port)
     os.environ["BLACKWALL_LISTEN_HOST"] = args.listen_host   # the proxy child's internal-address guard reads it
+
+
+def warn_listen_host(host: str) -> None:
+    if host not in ("127.0.0.1", "localhost"):
+        print(f"Warning: listening on {host} — anyone who can reach these ports can use the "
+              "proxy; publish them on 127.0.0.1 only (see docs/install.md).", file=sys.stderr)
 
 
 def run_headless(args: argparse.Namespace) -> int:
@@ -150,19 +159,22 @@ def _serve(args: argparse.Namespace, proxy, done: threading.Event) -> int:
     print(f"Web UI : http://{dial}:{args.web_port}")
     print(f"Login  : {launch.login_url(host, args.web_port)}   (one-time link: open it in your browser)")
     print(f"DB     : {os.environ['BLACKWALL_DB']}")
-    if host not in ("127.0.0.1", "localhost"):
-        print(f"Warning: listening on {host} — anyone who can reach these ports can use the "
-              "proxy; publish them on 127.0.0.1 only (see docs/install.md).", file=sys.stderr)
+    warn_listen_host(host)
     sys.stdout.flush()
     # Wake up regularly: also notice a proxy that died on its own.
     while not done.wait(1.0):
         if proxy.poll() is not None:
+            if done.wait(0.2):           # the Ctrl-C that stops Blackwall reaches the proxy too, maybe first
+                break
             print("The proxy process exited; shutting down.", file=sys.stderr)
-            break
+            return 1
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Without ``argv`` this is the process entry (the ``blackwall`` script, ``python -m blackwall``, app.py): once an
+    engine has run, it ends the process itself (``launch.end_process``)."""
+    is_entry = argv is None
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["cage"]:   # `blackwall cage [options] -- <command...>`: own parser (the command is free-form)
         from blackwall import cage
@@ -173,9 +185,19 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_env(args)
     if args.headless or args.command == "serve":
-        return run_headless(args)
-    from blackwall import desktop
-    return desktop.run(args)
+        run = run_headless
+    else:
+        from blackwall import desktop
+        run = desktop.run
+    if not is_entry:
+        return run(args)
+    from blackwall import launch
+    try:
+        status = run(args)
+    except Exception:  # noqa: BLE001 - printed as Python would, without its wait for the worker threads
+        traceback.print_exc()
+        status = 1
+    launch.end_process(status)
 
 
 if __name__ == "__main__":

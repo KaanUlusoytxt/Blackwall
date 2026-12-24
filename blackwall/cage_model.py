@@ -521,10 +521,14 @@ def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str 
     if other := _other_base(effective):
         acc = ModelAccess(dict(given), note=f"model gate: off (ANTHROPIC_BASE_URL names {other[:100]}: the command "
                                      "holds the credentials for it itself, as given)", leave=unread)
-        if config_rel != CONFIG_COPY and (new := first_run(None)):
+        new = first_run(None) if config_rel != CONFIG_COPY else {}
+        mine = {rel: doc for rel, doc in docs.items() if rel not in dict(copied)}
+        linked = {rel: raw for rel, (path, raw) in mine.items() if os.path.islink(path)}
+        if new or linked:
             # (a login file is only copied from the overlay once there is one)
-            _write_overlay(acc, out_dir, {**new, **{rel: raw for rel, (_, raw) in docs.items()
-                                                    if os.path.basename(rel) == LOGIN}})
+            _write_overlay(acc, out_dir, {**linked, **new, **{rel: raw for rel, (_, raw) in mine.items()
+                                                              if os.path.basename(rel) == LOGIN}})
+        _warn_dead_links(home_from, names or [], links or {}, skip, {}, home, sight)
         return acc
     provider = any(_set(effective, p) for p in _PROVIDERS)      # Bedrock and the like: their settings stay
     drop = ENV_DROP | ({"ANTHROPIC_BASE_URL"} if provider else set(_ROUTING))
@@ -599,7 +603,7 @@ def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str 
             hide(path, raw)
         elif rel in changed:
             hide(path, raw)
-        elif rel in own:
+        elif rel in own or os.path.islink(path):        # (a linked settings file: the copy would be a link to nowhere)
             changed[rel] = data         # (nobody else copies it)
 
     _hide_real_files(acc, vault, [h for h in (env.get("HOME"), home_from, *(homes or ())) if h],
@@ -616,6 +620,7 @@ def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str 
               f"{', '.join(unread)[:300]}")
     if home_from or changed or copied_links:
         _write_overlay(acc, out_dir, changed, own, copied_links)
+    _warn_dead_links(home_from, names or [], links or {}, skip, copied_links, home, sight)
     _warn_project_settings("".join(sight.workdir))
     acc.credentials = vault.credentials
     if not acc.credentials:
@@ -637,6 +642,32 @@ def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str 
     what = " and ".join(n for k, n in ((model_gate.API_KEY, "API key"), (model_gate.OAUTH, "login token")) if k in kinds)
     acc.note = f"model gate: on (your {what} stays outside the cage; checked requests to api.anthropic.com only)"
     return acc
+
+
+def _warn_dead_links(home_from: str, names: list[str], links: dict[str, str], skip: Iterable[str],
+                     copied: dict[str, str], home: str, sight: Sight) -> None:
+    """A link inside a copied entry stays a link (what it leads to was not checked): name those that lead nowhere in
+    the cage, or the command would silently miss a CLAUDE.md or a skill."""
+    def hidden(p: str) -> bool:
+        return os.path.exists(p) and _within(p, [*sight.private, *([home_from] if home_from else [])]) and not _within(p, sight.shown)
+    dead = [rel for rel, to in copied.items() if os.path.isabs(to) and hidden(to)]
+    own = [os.path.join(home, n) for n in names if n not in links]      # there under the same path
+    for name in names if home_from else ():
+        top = links.get(name, os.path.join(home_from, name))
+        if name in skip or not top or not os.path.isdir(top):
+            continue
+        for d, dirs, files in os.walk(top):
+            if d == top:
+                dirs[:], files = [x for x in dirs if x not in skip], [x for x in files if x not in skip]
+            for p in (os.path.join(d, x) for x in (*dirs, *files) if x not in (LOGIN, *_SETTINGS)):
+                if not os.path.islink(p):
+                    continue
+                real, whole = os.path.realpath(p), os.path.isabs(os.readlink(p))
+                if hidden(real) and not _within(real, own) and (whole or not _within(real, [top])):
+                    dead.append(os.path.join(name, os.path.relpath(p, top)))
+    if dead:
+        _warn(f"links that lead nowhere in the cage, as it does not show their targets: {', '.join(dead[:8])[:600]}"
+              f"{f' and {len(dead) - 8} more' if len(dead) > 8 else ''}. Name the targets with --ro if the command needs them")
 
 
 def _warn_project_settings(workdir: str) -> None:

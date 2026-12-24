@@ -6,7 +6,7 @@ from typing import Optional
 import httpx
 from fastapi import HTTPException, Request
 
-from blackwall import config, hostguard, netguard
+from blackwall import config, hostguard, intercept, netguard
 
 # Intruder limits
 MAX_REQUESTS = 10_000      # max total requests generated per attack
@@ -20,6 +20,20 @@ class TwoLanguageError(HTTPException):
     def __init__(self, status_code: int, tr: str, en: str) -> None:
         super().__init__(status_code, tr)
         self.detail_en = en
+
+
+def refuse_bad_hosts(value) -> None:
+    """400 for a host list with an entry that names no host: it would be saved and never match."""
+    bad = intercept.bad_hosts(value)
+    if bad:
+        shown = ", ".join(h[:80] for h in bad[:5])
+        raise TwoLanguageError(400, f"Geçerli bir host değil: {shown} (host ya da *.alan; boş liste = hepsi)",
+                               f"Not a valid host: {shown} (host or *.domain; an empty list means all)")
+
+
+def other_project() -> TwoLanguageError:
+    """What the caller names belongs to the project that was open before."""
+    return TwoLanguageError(409, "Bu arada başka bir proje açıldı; kaydedilmedi", "Another project was opened meanwhile; not saved")
 
 
 def req_lang(request: Optional[Request], default: str = "tr") -> str:
@@ -128,8 +142,10 @@ def _target_url(url: str) -> httpx.URL:
 
 def _proxy_listening(port: int) -> bool:
     import socket as _socket
+
+    from blackwall import launch
     try:
-        with _socket.create_connection(("127.0.0.1", port), timeout=1):
+        with _socket.create_connection((launch.proxy_host(), port), timeout=1):
             return True
     except OSError:
         return False

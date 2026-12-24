@@ -157,7 +157,8 @@ def update_result(f: dict, status: str, proof_result: dict) -> bool:
 def fail_stale_verifying(conn: Optional[sqlite3.Connection] = None) -> int:
     """Engine startup, or a project that is being opened (``conn``: its open transaction): a ``verifying`` row whose
     thread died with the process that saved it gets the reason "interrupted" (its status stays: candidate, or a
-    human's false_positive). Returns how many rows changed."""
+    human's false_positive). One that was proven before (``previous``) gets that result back: an interruption says
+    nothing about the proof. Returns how many rows changed."""
     own = conn is None
     if own:
         conn = _connect()
@@ -173,6 +174,10 @@ def fail_stale_verifying(conn: Optional[sqlite3.Connection] = None) -> int:
                 continue
             new = {"passed": False, "reason": "interrupted: the engine stopped while this proof was being verified; "
                    "call verify_finding again", "replay_flow_ids": [], "attempts": pr.get("attempts", 1)}
+            old = pr.get("previous")
+            if isinstance(old, dict) and old.get("passed"):
+                new = old | {"attempts": pr.get("attempts", 1)}
+                conn.execute("UPDATE agent_findings SET status='proven' WHERE id=? AND status!='false_positive'", (r["id"],))
             conn.execute("UPDATE agent_findings SET proof_result=?, updated_at=? WHERE id=?",
                          (json.dumps(new), time.time(), r["id"]))
             n += 1

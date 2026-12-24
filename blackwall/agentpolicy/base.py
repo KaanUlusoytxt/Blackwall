@@ -36,24 +36,42 @@ DEFAULT_POLICY: dict = {
 def _nonneg(v: Any, default: int) -> int:
     try:
         return max(0, int(float(v)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def whole(v: Any) -> bool:
+    """Is it a limit as a person means one: a whole number, zero or more (also ``"300"`` and ``5000.0``)?"""
+    try:
+        return not isinstance(v, bool) and float(v) >= 0 and float(v).is_integer()
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _limit(v: Any, default: int) -> int:
+    """A budget limit from the config file. 0 means unlimited, so only a written 0 becomes one: ``-1``, ``0.5`` and what cannot
+    be read give the default."""
+    try:
+        return int(float(v)) if not isinstance(v, bool) and (float(v) >= 1 or float(v) == 0) else default
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def normalize(value: Any) -> dict:
-    """The ``agent_policy`` config key: defaults filled in, bad values replaced."""
+    """The ``agent_policy`` config key: defaults filled in, bad values replaced. A mode that is none of ``MODES`` is read
+    as "ask", never as a default that allows."""
     value = value if isinstance(value, dict) else {}
     b = value.get("budget") if isinstance(value.get("budget"), dict) else {}
     a = value.get("approval") if isinstance(value.get("approval"), dict) else {}
     d = DEFAULT_POLICY
-    out = {"budget": {k: _nonneg(b.get(k, d["budget"][k]), d["budget"][k]) for k in d["budget"]},
+    out = {"budget": {k: _limit(b.get(k, d["budget"][k]), d["budget"][k]) for k in d["budget"]},
            "approval": {}}
     for k, default in d["approval"].items():
         if k == "large_job_threshold":
-            out["approval"][k] = max(1, _nonneg(a.get(k, default), default))
+            out["approval"][k] = max(1, _nonneg(a.get(k, default), default))      # too low asks more often: the strict side
         else:
             mode = str(a.get(k, default)).lower()
-            out["approval"][k] = mode if mode in MODES else default
+            out["approval"][k] = mode if mode in MODES else "ask"
     return out
 
 
@@ -67,6 +85,12 @@ def policy() -> dict:
 # the connect target. So a charge can only drift from the wire if the engine itself changes.
 class BadArgs(ValueError):
     """An argument that cannot be read (wrong type, bad number, a request the engine refuses): HTTP 400, audited."""
+
+
+class RuleRefused(BadArgs):
+    """A call that can be read, but that an agent rule does not allow: HTTP 400 too, and it counts as blocked."""
+
+
 _BAD_CHARS = ("Cc", "Cf", "Zl", "Zp", "Cs")      # Cs: a lone surrogate, which no JSON answer can carry
 
 

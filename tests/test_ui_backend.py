@@ -95,7 +95,7 @@ def test_a_proof_approval_is_bound_to_the_content_of_its_flows(lab):
 
 def test_the_body_is_shown_as_sent_on_every_way_in(lab):
     url = f"http://127.0.0.1:{lab.inn.port}"
-    for req, want in (({"raw": "PUT /r HTTP/1.1\nHost: x\n\na=1", "target": url}, "a=1"),
+    for req, want in (({"raw": "PUT /r HTTP/1.1\nHost: 127.0.0.1\n\na=1", "target": url}, "a=1"),
                       ({"body_base64": "YT0x\nYg=="}, "a=1b"),
                       ({"headers": [["Transfer-Encoding", "chunked"]], "body_text": "3\r\na=1\r\n0\r\n\r\n"}, "3\r\na=1\r\n0\r\n\r\n")):
         r = _ask(lab, **req)
@@ -156,7 +156,7 @@ def test_the_details_are_bounded():
 def test_a_bulk_call_shows_its_state_changing_requests_and_the_count(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
     r = lab.api.post("/api/intruder/start", json={
-        "request_text": "§GET§ /i HTTP/1.1\nHost: x\n\na={{hex:41}}", "scheme": "http", "host": "127.0.0.1",
+        "request_text": "§GET§ /i HTTP/1.1\nHost: 127.0.0.1\n\na={{hex:41}}", "scheme": "http", "host": "127.0.0.1",
         "port": lab.inn.port, "payload_sets": [["GET"] * 5 + [f"GET /{i}?" for i in range(40)] + ["DELETE"]]})
     assert r.status_code == 428, r.text
     d = _pending(lab)["request_details"]
@@ -169,7 +169,7 @@ def test_race_and_exploit_server_show_their_requests(lab):
     _set_policy(lab.api, approval={"race": "ask", "exploit_write": "ask"})
     origin = f"http://127.0.0.1:{lab.inn.port}"
     assert lab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": lab.inn.port, "tls": False, "count": 6,
-                                               "request": "POST /buy HTTP/1.1\nHost: x\n\nid=1"}).status_code == 428
+                                               "request": "POST /buy HTTP/1.1\nHost: 127.0.0.1\n\nid=1"}).status_code == 428
     q = _pending(lab)["request_details"]
     assert q["requests_total"] == 6 and q["requests"][0]["times"] == 6 and q["requests"][0]["body"]["text"] == "id=1"
     assert q["requests"][0]["url"]["text"] == origin + "/buy"
@@ -310,6 +310,8 @@ def test_the_new_endpoints_are_for_the_human_only(agent_api, method, path):
 
 # -- strict base64 ----------------------------------------------------------------------------------------
 class _Ws:
+    host = "127.0.0.1"
+
     def __init__(self):
         self.sent = []
 
@@ -387,7 +389,7 @@ def test_the_login_page_speaks_both_languages(headers, lang):
 
 
 # -- what a second review found ---------------------------------------------------------------------------------
-@pytest.mark.parametrize("position", ["PUT /u HTTP/1.1\nHost: x\n\ncsrf=§a§", "PUT /u HTTP/1.1\nHost: x\nX-T: §a§\n\na=1"])
+@pytest.mark.parametrize("position", ["PUT /u HTTP/1.1\nHost: 127.0.0.1\n\ncsrf=§a§", "PUT /u HTTP/1.1\nHost: 127.0.0.1\nX-T: §a§\n\na=1"])
 def test_a_recursive_grep_does_not_look_like_the_same_request_n_times(lab, position):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
 
@@ -410,7 +412,7 @@ def test_a_recursive_grep_does_not_look_like_the_same_request_n_times(lab, posit
 def test_a_recursive_grep_in_the_body_of_a_plain_request_needs_no_approval(lab):
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})
     d = agentpolicy.describe("run_intruder", "POST", "/api/intruder/start", "", json.dumps({
-        "request_text": "POST /u HTTP/1.1\nHost: x\n\ncsrf=§a§", "scheme": "http", "host": "127.0.0.1", "port": lab.inn.port,
+        "request_text": "POST /u HTTP/1.1\nHost: 127.0.0.1\n\ncsrf=§a§", "scheme": "http", "host": "127.0.0.1", "port": lab.inn.port,
         "payload_specs": [{"type": "recursive", "regex": "csrf=(.*?);", "initial": "SAFE", "count": 3}]}).encode())
     assert d["categories"] == [] and d["summary"]["unsafe_requests"] == 0          # the note changes no decision
 
@@ -425,7 +427,7 @@ def test_user_and_password_of_a_url_are_masked(lab):
 
 
 def test_a_folded_secret_header_is_masked(lab):
-    raw = ("PUT /r HTTP/1.1\nHost: x\nAuthorization:\n Bearer abcdefSECRET123\n\tx:SECRETTAIL\nX-A: 1\n plain:2\n"
+    raw = ("PUT /r HTTP/1.1\nHost: 127.0.0.1\nAuthorization:\n Bearer abcdefSECRET123\n\tx:SECRETTAIL\nX-A: 1\n plain:2\n"
            "Cookie: a=SECRETC;\n sid=SECRETSID\nBasic SECRETBASIC1\nCookie : b=SECRETB\n\na=1")
     assert _ask(lab, raw=raw, target=f"http://127.0.0.1:{lab.inn.port}").status_code == 428
     a = _pending(lab)
@@ -452,7 +454,7 @@ def test_an_exploit_server_write_says_what_it_does(lab, body, notes, changing):
 
 @pytest.mark.parametrize("req", [
     {"method": "PU\ud800T"}, {"headers": [["X-\ud800", "\ud800"]]}, {"body_text": "a=\ud800"}, {"url_tail": "\ud800"},
-    {"raw": "PUT /\ud800 HTTP/1.1\nHost: x\nTransfer-Encoding: \ud800\nX-HTTP-Method-Override: PUT\ud800\n\na=\ud800"}])
+    {"raw": "PUT /\ud800 HTTP/1.1\nHost: 127.0.0.1\nTransfer-Encoding: \ud800\nX-HTTP-Method-Override: PUT\ud800\n\na=\ud800"}])
 def test_a_lone_surrogate_cannot_take_the_approval_list_down(lab, req):
     origin = f"http://127.0.0.1:{lab.inn.port}"
     if "url_tail" in req:

@@ -14,12 +14,17 @@ Config (``rate_limit`` in blackwall_config.json)::
 
     {"enabled": true, "rps": 10.0, "exempt_hosts": ["127.0.0.1", ...],
      "per_host": {"api.example.com": 2.0}}
+
+``per_host``: the entry that names the host exactly counts; else the lowest rate of the patterns that match it. The
+order of the entries means nothing.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
+from typing import Callable, Optional
 
 MANUAL_TOOLS = frozenset({"repeater", "exploit", "mcp", "race"})
 DEFAULT_EXEMPT = ["127.0.0.1", "localhost", "::1", "*.web-security-academy.net"]
@@ -27,7 +32,13 @@ DEFAULTS = {"enabled": True, "rps": 10.0, "exempt_hosts": list(DEFAULT_EXEMPT), 
 MIN_RPS, MAX_RPS = 0.1, 1000.0
 
 _lock = threading.Lock()
-_next: dict[str, float] = {}       # host -> monotonic time of its next free slot
+_last: dict[str, float] = {}       # host -> monotonic time of the last slot taken
+_queue: dict[str, list] = {}       # host -> who waits for a slot, in order of arrival
+_SLICE = 0.25                      # seconds a waiter sleeps at most before it looks at the rate and the job again
+
+# "Is the job still running?" of the request that waits in this context: False ends the wait without taking a slot.
+should_send: contextvars.ContextVar[Optional[Callable[[], bool]]] = contextvars.ContextVar(
+    "blackwall_rate_should_send", default=None)
 
 
 def _rps(v, default: float) -> float:
@@ -35,6 +46,31 @@ def _rps(v, default: float) -> float:
         return max(MIN_RPS, min(float(v), MAX_RPS))
     except (TypeError, ValueError):
         return default
+
+
+def host_key(entry: str) -> str:
+    """A ``per_host`` entry in the spelling scope entries have (``config.scope_entry``). A scheme, port or path typed
+    with the host is dropped: the limit is per host. ValueError for a text that can match no host."""
+    from blackwall import config, tools
+    try:
+        return config.scope_entry(entry)
+    except ValueError:
+        return config.scope_entry(tools.clean_host(entry)[0])
+
+
+def _per_host(per: dict) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for h, r in per.items():
+        h = str(h).strip().lower()
+        if not h:
+            continue
+        try:
+            h = host_key(h)
+        except ValueError:
+            pass                   # POST /api/scope refuses it; one from an older file stays visible
+        rps = _rps(r, DEFAULTS["rps"])
+        out[h] = min(rps, out.get(h, rps))
+    return out
 
 
 def normalize(value) -> dict:
@@ -46,7 +82,7 @@ def normalize(value) -> dict:
         "enabled": bool(v.get("enabled", DEFAULTS["enabled"])),
         "rps": _rps(v.get("rps"), DEFAULTS["rps"]),
         "exempt_hosts": config._norm_hosts(exempt) if exempt is not None else list(DEFAULT_EXEMPT),
-        "per_host": {str(h).strip().lower(): _rps(r, DEFAULTS["rps"]) for h, r in per.items() if str(h).strip()},
+        "per_host": _per_host(per),
     }
 
 
@@ -61,40 +97,79 @@ def rate_for(host: str, tool: str, cfg: dict | None = None) -> float | None:
     h = config.bare_host(host)
     if any(config.host_matches(h, e) for e in rl["exempt_hosts"]):
         return None
-    for pattern, rps in rl["per_host"].items():
-        if config.host_matches(h, pattern):
-            return rps
-    return rl["rps"]
+    if h in rl["per_host"]:
+        return rl["per_host"][h]
+    return min((rps for pattern, rps in rl["per_host"].items() if config.host_matches(h, pattern)), default=rl["rps"])
 
 
-def reserve(host: str, tool: str, cfg: dict | None = None) -> float:
-    """Take the host's next slot; returns how long to wait before sending."""
-    rps = rate_for(host, tool, cfg)
-    if rps is None:
-        return 0.0
-    from blackwall import config
-    key = config.bare_host(host)
-    with _lock:
-        now = time.monotonic()
-        slot = max(now, _next.get(key, 0.0))
-        _next[key] = slot + 1.0 / rps
-    return slot - now
+class _Turn:
+    """One request's wait for its host's next free slot. A slot is taken only when it is due, never ahead: a
+    cancelled job leaves none behind, and a changed rate counts at once. Waiters go in order of arrival."""
+
+    def __init__(self, host: str, tool: str) -> None:
+        from blackwall import config
+        self.host, self.tool, self.key = host, tool, config.bare_host(host)
+        self.started = time.monotonic()
+        self.slept = False
+
+    def step(self) -> float:
+        """Seconds to sleep before asking again; 0: go on (slot taken, no limit, or the job was cancelled)."""
+        ask = should_send.get()
+        if ask is not None and not ask():
+            return 0.0
+        rps = rate_for(self.host, self.tool)
+        if rps is None:
+            return 0.0
+        gap = 1.0 / rps
+        with _lock:
+            now = time.monotonic()
+            queue = _queue.setdefault(self.key, [])
+            last = _last.get(self.key)
+            free = now if last is None else last + gap
+            if now >= free:
+                # Woken a little late: the next slot is counted from when this one was due, so the pace holds.
+                if self in queue:
+                    queue.remove(self)
+                    now = max(free, now - gap)
+                _last[self.key] = now
+                return 0.0
+            if self not in queue:
+                queue.append(self)
+            self.slept = True
+            return min(free + queue.index(self) * gap - now, _SLICE)
+
+    def end(self) -> float:
+        with _lock:
+            queue = _queue.get(self.key, [])
+            if self in queue:
+                queue.remove(self)
+            if not queue:
+                _queue.pop(self.key, None)
+        return time.monotonic() - self.started if self.slept else 0.0
 
 
 def wait_sync(host: str, tool: str) -> float:
-    w = reserve(host, tool)
-    if w > 0:
-        time.sleep(w)
-    return w
+    """Wait for the host's next slot and take it; returns the seconds waited."""
+    turn = _Turn(host, tool)
+    try:
+        while (w := turn.step()) > 0:
+            time.sleep(w)
+    finally:
+        waited = turn.end()
+    return waited
 
 
 async def wait_async(host: str, tool: str) -> float:
-    w = reserve(host, tool)
-    if w > 0:
-        await asyncio.sleep(w)
-    return w
+    turn = _Turn(host, tool)
+    try:
+        while (w := turn.step()) > 0:
+            await asyncio.sleep(w)
+    finally:
+        waited = turn.end()
+    return waited
 
 
 def reset() -> None:
     with _lock:
-        _next.clear()
+        _last.clear()
+        _queue.clear()

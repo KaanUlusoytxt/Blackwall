@@ -324,9 +324,12 @@ def build_plan(args: argparse.Namespace) -> dict:
         if any(_within(str(home_src), t) for t in places):
             raise CageError(f"--home-from {home_src} lies in {_place(str(home_src), places)}. The command could "
                             "change what the next cage takes from it: keep that home elsewhere.")
+    home_keep = _home_names(home_src, args.home_from, args.home_keep) if home_src and args.home_keep else list(HOME_KEEP)
     private = [*([str(home)] if str(home) != "/nonexistent-home" else []), *_SCRATCH_DIRS]
     # (a second look, now that the paths that need no trust are known: a link to one of those shows nothing new)
     plain = [real for real, link in (_way_out(str(Path(p).expanduser()), places) for p in args.ro or []) if not link]
+    ro_ways = [_way(str(Path(p).expanduser())) for p in args.ro or []]
+    ro_inside = _ro_in_workdir(ro_ways, str(workdir))
     ro_extra = list(filter(None, (_vetted("--ro", p, places, private, [str(workdir), *_own_dirs(), *plain]) for p in args.ro or [])))
     sens = _resolved_dirs(*sensitive)
     for p in ro_extra:
@@ -367,17 +370,40 @@ def build_plan(args: argparse.Namespace) -> dict:
         "share_token": bool(args.share_token),
         "hide_files": hide, "cover_dirs": _cover_dirs(_resolved_dirs(*sensitive, real_cfg.parent), home, keep=_resolved_dirs(ca.parent)),
         "workdir": str(workdir), "home": str(home), "tty": bool(args.tty),
-        "home_from": str(home_src) if home_src else "", "home_keep": list(args.home_keep or HOME_KEEP),
-        "home_links": _home_links(home_src, list(args.home_keep or HOME_KEEP), protect, places) if home_src else {},
+        "home_from": str(home_src) if home_src else "", "home_keep": home_keep,
+        "home_links": _home_links(home_src, home_keep, protect, places) if home_src else {},
         "ro_paths": (ro := _tool_paths(args.cmd, ro_extra, home, [*sens, str(real_cfg)], places)),
         # bound under the link's own path, with where it leads: whatever else the helper finds there was swapped
         "ro_links": {p: _vetted_way("the command", p, places, private, [str(workdir), *ro])[0]
                      for p in ro if os.path.islink(p) and not any(_within(p, t) for t in places)},
+        "ro_inside": ro_inside,
+        # the links on the way to a --ro path, which the private home and scratch directories hide
+        "ro_names": {k: _way(k)[0] for _, links in ro_ways for k in links
+                     if any(_within(k, p) for p in private) and not any(_within(k, b) for b in (str(workdir), *ro))},
         "places": places,
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
     }
+
+
+def _ro_in_workdir(ways: list[tuple[str, list[str]]], workdir: str) -> list[str]:
+    """The --ro paths that lie in the work dir: there with it, but to be kept from the command's writes."""
+    out: list[str] = []
+    for real, links in ways:
+        if not _within(real, workdir) or real in out:
+            continue
+        if real == workdir:
+            raise CageError(f"--ro {real} is the work dir itself, the one directory the command may write to. Name what "
+                            "it must not change in it, or use another --workdir.")
+        if link := next((k for k in links if _within(k, workdir)), ""):
+            print(f"blackwall cage: warning: {real} is read-only in the cage, but not the link {link} that leads to it: "
+                  "the command can put something else in its place", file=sys.stderr)
+        if os.path.isfile(real) and os.stat(real).st_nlink > 1:
+            print(f"blackwall cage: warning: {real} is read-only in the cage, but the file has another name (a hard link): "
+                  "if that lies in the work dir too, the command can change the content there", file=sys.stderr)
+        out.append(real)
+    return out
 
 
 def _sensitive_dirs(ca: Path | None = None) -> list[Path]:
@@ -545,6 +571,23 @@ def _vetted(what: str, path: str, places: list[str] | tuple, private: list[str] 
 def _own_dirs() -> list[str]:
     from blackwall import paths
     return [str(paths.PACKAGE_DIR), os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)]
+
+
+def _home_names(home_src: Path, typed: str, names: list[str]) -> list[str]:
+    """The --home-keep names, relative to --home-from: a shell makes a full path of ``~/.npmrc``."""
+    out = []
+    for name in names:
+        full = os.path.normpath(os.path.join(home_src, os.path.expanduser(name)))
+        bases = (str(home_src), os.path.abspath(os.path.expanduser(typed)))        # (a home can itself be a link)
+        base = next((b for b in bases if _within(full, b)), None)
+        if base is None:
+            raise CageError(f"--home-keep {name} is not in --home-from {home_src}: give the name of an entry of that directory")
+        rel = os.path.relpath(full, base)
+        if not os.path.lexists(os.path.join(home_src, rel)):
+            print(f"blackwall cage: warning: --home-keep {name}: there is no {rel} in {home_src}, nothing is copied for it",
+                  file=sys.stderr)
+        out.append(rel)
+    return out
 
 
 def _home_links(home_src: Path, names: list[str], protect: list[str], places: list[str] | tuple = ()) -> dict[str, str]:
@@ -774,7 +817,10 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
     return out
 
 
-KILL_GRACE_S = 5.0     # TERM / INT to the launcher: seconds before the cage is killed
+KILL_GRACE_S = 5.0     # the command was told to end: seconds before the cage is killed
+SAME_PRESS_S = 1.0     # one Ctrl+C can be delivered twice, so close together
+INT_AGAIN_S = 3.0      # so close to the last one, a Ctrl+C means the cage and not what runs in it
+INT_RELAY = signal.SIGUSR1  # the launcher's word to the helper for "the user pressed Ctrl+C"
 HOME_KEEP = (".claude", ".claude.json", ".gitconfig")
 # Big or per-machine state the agent CLI does not need to start; never copied.
 HOME_SKIP = {"projects", "file-history", "shell-snapshots", "todos", "debug", "telemetry", "statsig",
@@ -854,7 +900,6 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
     return dst
 
 
-LONG_LISTS = ("unreachable_mounts", "hide_files", "home_leave")
 MODEL_PORTS = (8790, 8791, 8792)        # inside the cage, where only the two relays can be in the way
 
 
@@ -1004,6 +1049,7 @@ def revoke_agent_token(plan: dict) -> None:
 _PDEATHSIG_EXEC = (
     "import ctypes,os,signal,sys\n"
     "ctypes.CDLL(None).prctl(1, int(signal.SIGKILL), 0, 0, 0)\n"       # PR_SET_PDEATHSIG
+    "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"      # a closed terminal would end unshare, and with it the cage at once
     "if os.getppid() != int(sys.argv[1]): os._exit(1)\n"               # the launcher is already gone
     "os.execv(sys.argv[2], sys.argv[2:])\n")
 
@@ -1066,12 +1112,29 @@ def _deferred_interrupts():
             os.kill(os.getpid(), got[0])
 
 
+def _command(cmd: list[str], workdir: str) -> list[str]:
+    """The command starts in the work dir. ``./tool`` means the caller's directory, where ``_tool_paths`` found and
+    bound it: name it in full if that is another one (not its target: a venv's python depends on its own name)."""
+    folder, name = os.path.split(cmd[0])
+    if not folder or os.path.isabs(cmd[0]) or os.path.realpath(_cwd()) == workdir:
+        return list(cmd)
+    return [os.path.join(os.path.realpath(os.path.join(_cwd(), folder)), name), *cmd[1:]]
+
+
+def _say(text: str) -> None:
+    """A line on stderr from a signal handler or a timer: ``print`` may not be entered twice, and the terminal can be gone."""
+    with contextlib.suppress(OSError):
+        os.write(2, f"blackwall cage: {text}\n".encode())
+
+
 def launch(args: argparse.Namespace, final_status: dict | None = None, signalled: list | None = None) -> int:
     """Run the cage. ``final_status``, if given, is filled (before the token is revoked) with the engine's
     view of the cage's token run (``GET /api/agent/status``: requests used, limits), for callers like hunt.
     ``signalled``, if given, receives the number of every INT/TERM/HUP this launcher got while the cage ran,
     so a caller can tell an interrupt from a crash even when the cage had to be killed (rc -9).
     ``args.deadline_s``, if set, ends a command that is still running after that many seconds.
+    ``args.kill_grace_s``, if set, is for a command that works on its own: so many seconds (not ``KILL_GRACE_S``) to wrap
+    up, the first Ctrl+C ends it too, and the second kills it.
     ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt)."""
     from blackwall import security
     plan = build_plan(args)
@@ -1098,18 +1161,20 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
         if gate:
             servers.append(gate)
         plan["hide_files"].append(_remember_workdir(plan["workdir"]))
-        # Some lists can be long (the mounts of a k8s node, transcripts that hold a key): they go in a file, not into
-        # the one env string (E2BIG at 128 KiB).
-        lists_file = os.path.join(sockdir, "long-lists.json")
-        Path(lists_file).write_text(json.dumps({k: plan[k] for k in LONG_LISTS}))
         unshare = system_tool("unshare")
-        spec = dict({k: v for k, v in plan.items() if k not in ("outside", "places", *LONG_LISTS)}, lists_file=lists_file, unshare=unshare, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
-                    env=access.env, cmd=list(args.cmd),
+        nohup = signal.getsignal(signal.SIGHUP) is signal.SIG_IGN       # (then so for the command, as outside a cage)
+        spec = dict({k: v for k, v in plan.items() if k not in ("outside", "places")}, unshare=unshare, agent_sock=agent_sock, engine_sock=engine_sock, sockdir=sockdir,
+                    env=access.env, cmd=_command(args.cmd, plan["workdir"]), nohup=nohup,
                     uid=os.getuid(), gid=os.getgid(), cwd=plan["workdir"])
+        # In a file, not in one env string (E2BIG at 128 KiB): a prompt can be long, and the mounts of a k8s node, or
+        # the transcripts that hold a key. The helper removes it before the command starts.
+        spec_file = os.path.join(sockdir, "spec.json")
+        with os.fdopen(os.open(spec_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+            json.dump(spec, f)
         root = str(Path(__file__).resolve().parent.parent)
         from blackwall.cage_model import helper_env
         henv = helper_env(dict(os.environ))
-        henv[SPEC_ENV] = json.dumps(spec)
+        henv[SPEC_ENV] = spec_file
         # Both Pythons start outside the cage: no module may come from the work dir, by the current directory (-P, cwd)
         # or a PYTHONPATH of the user's. An earlier command can have left a ctypes.py there.
         henv["PYTHONPATH"] = root
@@ -1117,32 +1182,72 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
                unshare, "--user", "--map-root-user", "--net", "--mount", "--pid",
                "--ipc", "--uts", "--cgroup", "--fork", "--kill-child", "--",
                sys.executable, "-P", "-m", "blackwall.cage", "--inner"]
-        proc = subprocess.Popen(cmd, env=henv, cwd="/")
+        try:
+            proc = subprocess.Popen(cmd, env=henv, cwd="/")
+        except OSError as exc:
+            raise CageError(f"could not start the cage: {exc.strerror or exc}") from exc
+
+        own_grace = getattr(args, "kill_grace_s", None)
+        grace = KILL_GRACE_S if own_grace is None else own_grace
+        presses: list[float] = []           # Ctrl+C, each soon after the one before
+        asked: list[float] = []             # when a signal first asked a command with its own grace to end
+        ending: list[threading.Timer] = []
 
         def forward(signum, frame):   # noqa: ANN001
             if signalled is not None:
                 signalled.append(int(signum))
+            now = time.monotonic()
+            if own_grace is None and signum == signal.SIGINT and not ending:
+                # In a shell or a REPL Ctrl+C ends what runs there, not the session: only pass it on
+                if presses and now - presses[-1] > INT_AGAIN_S:
+                    presses.clear()
+                presses.append(now)
+                if len(presses) < 3:
+                    if len(presses) == 2:
+                        _say("Ctrl+C once more ends the cage")
+                    pass_on(signum)
+                    return
+                signum = signal.SIGTERM         # now the command itself is asked to end, not what runs in it
+            if own_grace is not None and signum != signal.SIGHUP:
+                if asked and now - asked[0] > SAME_PRESS_S:
+                    kill()
+                    return
+                if not asked:
+                    asked.append(now)
+                    _say(f"ending: the command has {grace:g} s to finish its work; Ctrl+C again kills it now")
             stop(signum)
 
-        def stop(signum: int = signal.SIGTERM) -> None:
+        def pass_on(signum: int) -> None:
             with contextlib.suppress(OSError):
                 proc.send_signal(signum)
-            # util-linux `unshare --fork` does not pass TERM on: also signal its child, the namespace's pid 1
+            # util-linux `unshare --fork` does not pass a signal on: also signal its child, the namespace's pid 1
             # (the inner helper), which hands it to the command so it can wrap up (hunt writes result.json)
             for cpid in _child_pids(proc.pid):
                 with contextlib.suppress(OSError):
-                    os.kill(cpid, signum)
-            if signum in (signal.SIGTERM, signal.SIGINT):
-                # util-linux `unshare --fork` ignores both in the parent: forward, then kill after a grace
-                # period (PDEATHSIG and --kill-child take the rest of the cage down with it)
-                def _kill() -> None:
-                    with contextlib.suppress(OSError):
-                        if proc.poll() is None:
-                            proc.kill()
-                t = threading.Timer(KILL_GRACE_S, _kill)
+                    os.kill(cpid, signum)       # (SIGINT: only ends a helper that is still setting up)
+                    if signum == signal.SIGINT:
+                        os.kill(cpid, INT_RELAY)
+
+        def kill() -> None:
+            with contextlib.suppress(OSError):
+                if proc.poll() is None:
+                    proc.kill()
+
+        def too_late() -> None:
+            if proc.poll() is None:
+                _say(f"the command still ran {grace:g} s after it was told to end: the cage is killed")
+                kill()
+
+        def stop(signum: int = signal.SIGTERM) -> None:
+            pass_on(signum)
+            if not ending:
+                # `unshare --fork` ignores the signal in the parent: kill after a grace period (PDEATHSIG and
+                # --kill-child take the rest of the cage down with it)
+                t = threading.Timer(grace, too_late)
                 t.daemon = True
+                ending.append(t)
                 t.start()
-        old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        old = {s: signal.signal(s, forward) for s in (signal.SIGINT, signal.SIGTERM, *(() if nohup else (signal.SIGHUP,)))}
         try:
             return _wait_with_heartbeat(proc, plan, getattr(args, "deadline_s", None), stop)
         finally:
@@ -1183,7 +1288,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--proxy-host", default="127.0.0.1", help="where the agent listener runs (default 127.0.0.1)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
     p.add_argument("--workdir", metavar="DIR",
-                   help="the ONE writable directory (default: the current directory). Refused when it is "
+                   help="the ONE writable directory (default: the current directory). The command starts there, so "
+                        "relative paths in its arguments mean this directory. Refused when it is "
                         "or contains Blackwall's data/config/plugin/CA/DB dirs or code, or is / or $HOME")
     p.add_argument("--home-from", metavar="DIR",
                    help="copy agent-CLI config (default: .claude, .claude.json, .gitconfig) from this home "
@@ -1192,7 +1298,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--home-keep", action="append", metavar="NAME",
                    help="entry of --home-from to copy (repeatable; replaces the default list)")
     p.add_argument("--ro", action="append", metavar="PATH",
-                   help="make this path visible read-only inside (repeatable; e.g. a tool installed under $HOME)")
+                   help="make this path visible read-only inside (repeatable; e.g. a tool installed under $HOME). In the "
+                        "work dir: keep the command from changing it (e.g. .git)")
     p.add_argument("--tty", action="store_true",
                    help="keep the caller's controlling terminal (job control, raw-mode TUIs). Weaker: where "
                         "dev.tty.legacy_tiocsti=1 a caged process could inject keystrokes into your shell")
@@ -1252,7 +1359,7 @@ def _mount(src, target, fstype, flags, data=None, at=None) -> None:
     if _libc is None:
         _libc = ctypes.CDLL(None, use_errno=True)
         _libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_char_p]
-    enc = lambda x: x.encode() if x is not None else None   # noqa: E731
+    enc = lambda x: os.fsencode(x) if x is not None else None   # noqa: E731
     if _libc.mount(enc(src), enc(at or target), enc(fstype), flags, enc(data)) != 0:
         err = ctypes.get_errno()
         raise OSError(err, f"mount {src or fstype} on {target}: {os.strerror(err)}")
@@ -1286,20 +1393,24 @@ def _remount_ro(path: str, more: int = 0) -> None:
 
 
 def _umount_lazy(path: str) -> None:
-    if _libc.umount2(path.encode(), 2) != 0:                       # MNT_DETACH
+    if _libc.umount2(os.fsencode(path), 2) != 0:                       # MNT_DETACH
         err = ctypes.get_errno()
         raise OSError(err, f"umount {path}: {os.strerror(err)}")
+
+
+def _mountinfo_fields() -> list[list[str]]:
+    """The fields of each line. A path in it is bytes of any kind: only a space ends a field, only a newline a line."""
+    raw = Path("/proc/self/mountinfo").read_bytes()
+    return [os.fsdecode(line).split(" ") for line in raw.split(b"\n") if line]
 
 
 def _mountinfo() -> list[tuple[str, str]]:
     """(mount point, fs type) for every mount in this namespace."""
     out = []
-    with open("/proc/self/mountinfo") as fh:
-        for line in fh:
-            f = line.split()
-            sep = f.index("-")
-            mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
-            out.append((mp, f[sep + 1]))
+    for f in _mountinfo_fields():
+        sep = f.index("-")
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4])
+        out.append((mp, f[sep + 1]))
     return out
 
 
@@ -1311,8 +1422,7 @@ def _covered(mp: str) -> bool:
     finally:
         os.close(fd)
     m = re.search(r"^mnt_id:\s*(\d+)", info, re.M)
-    with open("/proc/self/mountinfo") as fh:
-        points = {f[0]: f[4] for f in map(str.split, fh)}
+    points = {f[0]: f[4] for f in _mountinfo_fields()}
     seen = points.get(m.group(1)) if m else None
     return seen is not None and re.sub(r"\\([0-7]{3})", lambda x: chr(int(x.group(1), 8)), seen) != mp
 
@@ -1344,11 +1454,27 @@ def unreachable_mounts() -> list[str]:
     return sorted({mp for mp, _fs in _mountinfo() if _unreachable(mp)})
 
 
-def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str] = frozenset()) -> None:
+def _hold_in_place(path: str, workdir: str) -> None:
+    """Make ``path`` (in the work dir) a mount of its own, to be remounted read-only, and every directory on the way to
+    it: a mount point cannot be renamed or removed, so the command cannot put another directory in its place."""
+    way = [path]
+    while (up := os.path.dirname(way[-1])) != workdir:
+        way.append(up)
+    for p in reversed(way):
+        fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+        try:
+            _is_still(p, fd)
+            _mount(f"/proc/self/fd/{fd}", p, None, MS_BIND | MS_REC, at=f"/proc/self/fd/{fd}")
+        finally:
+            os.close(fd)
+
+
+def _make_readonly(rw_exact: set[str], rw_tree: str, unreachable: frozenset[str] = frozenset(),
+                   ro_inside: list[str] | tuple = ()) -> None:
     """Remount every mount read-only except the writable ones: the mounts listed in ``rw_exact`` (our
-    private tmpfs mounts) and everything at or under ``rw_tree`` (the work dir). Fails closed."""
+    private tmpfs mounts) and everything at or under ``rw_tree`` (the work dir) but ``ro_inside``. Fails closed."""
     for mp, fstype in _mountinfo():
-        if fstype in _SKIP_RO_FS or mp in rw_exact or _within(mp, rw_tree):
+        if fstype in _SKIP_RO_FS or mp in rw_exact or _within(mp, rw_tree) and not any(_within(mp, p) for p in ro_inside):
             continue
         if mp == "/proc" or mp.startswith("/proc/") or mp == "/sys" or mp.startswith("/sys/"):
             continue
@@ -1511,6 +1637,16 @@ def _build_filesystem(spec: dict) -> None:
             overlay = os.path.join(stage, os.path.relpath(overlay, sockdir))
         _copy_home(home_stage, home_mount, spec["home_keep"] if home_stage else [], home_links, overlay, spec["home_leave"])
 
+    # The names by which the user gave a --ro path, before anything of the host is bound here again. (A copied link can
+    # lead out of the private home: nothing is made behind one.)
+    for link, real in spec["ro_names"].items():
+        top = os.path.dirname(link)
+        while not os.path.lexists(top):
+            top = os.path.dirname(top)
+        if os.path.realpath(top) == top and not os.path.lexists(link):
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(real, link)
+
     # 3. Put the staged paths back where they were, shallowest first.
     for st, target in sorted(binds, key=lambda b: len(b[1])):
         if target in spec["ro_links"] and os.path.islink(target):
@@ -1528,6 +1664,8 @@ def _build_filesystem(spec: dict) -> None:
         if st:
             _umount_lazy(st)
     shutil.rmtree(stage_root, ignore_errors=True)
+    for p in sorted(spec["ro_inside"], key=len):
+        _hold_in_place(p, workdir)
 
     # 4. Mask files that must not be readable (the human token, the DB), and directories of such files.
     for f in spec["hide_files"]:
@@ -1540,7 +1678,7 @@ def _build_filesystem(spec: dict) -> None:
     rw = {"/tmp", "/var/tmp", "/dev/shm", "/run", home_mount}     # (/dev/pts is its own devpts instance)
     # a scratch path that a read-only bind covers again is the host's, not our tmpfs: never leave it writable
     rw = {m for m in rw if not any(_within(m, p) for p in spec["ro_paths"])}
-    _make_readonly(rw, workdir, frozenset(spec.get("unreachable_mounts") or ()))
+    _make_readonly(rw, workdir, frozenset(spec.get("unreachable_mounts") or ()), spec["ro_inside"])
     # the sockdir and tool binds are read-only on purpose: connect() to a socket needs no write access.
 
 
@@ -1584,10 +1722,11 @@ def _new_session_keyring() -> None:
 
 
 def inner_main() -> int:
-    spec = json.loads(os.environ.pop(SPEC_ENV))
+    spec_file = os.environ.pop(SPEC_ENV)
     try:
-        with open(spec["lists_file"], encoding="utf-8") as fh:
-            spec.update(json.load(fh))
+        with open(spec_file, encoding="utf-8") as fh:
+            spec = json.load(fh)
+        os.unlink(spec_file)            # (the socket directory is visible to the command)
         _loopback_up()
         _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).
@@ -1600,7 +1739,7 @@ def inner_main() -> int:
             serve_tcp_to_unix(listen_tcp(spec["model_port"]), spec["model_sock"])
         _new_session_keyring()
         _lock_down_helper()
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"blackwall cage: refusing to start: could not set up the cage: {exc}", file=sys.stderr)
         return EXIT_REFUSED
 
@@ -1608,6 +1747,10 @@ def inner_main() -> int:
     cmd = [spec["unshare"], "--user", f"--map-user={spec['uid']}", f"--map-group={spec['gid']}", "--", *spec["cmd"]]
     try:
         env = dict(spec["env"], HOME=spec["home"])
+        if "PWD" in env:
+            env["PWD"] = spec["cwd"]    # where the command starts, not where the caller was
+        if not spec["nohup"]:           # (ignored since the launcher's exec; the command would inherit that)
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
         # New session = no controlling terminal (TIOCSTI on the caller's tty is refused) unless --tty.
         child = subprocess.Popen(cmd, env=env, cwd=spec["cwd"], start_new_session=not spec.get("tty"))
     except OSError as exc:
@@ -1617,21 +1760,27 @@ def inner_main() -> int:
     last: dict[int, float] = {}
 
     def forward(signum, frame):   # noqa: ANN001
-        # The launcher and the terminal can both deliver one Ctrl+C: pass on the same signal once a second
         now = time.monotonic()
-        if now - last.get(signum, -10.0) < 1.0:
-            return
+        if signum == INT_RELAY:
+            signum = signal.SIGINT          # every press counts: a program may end on the second one
+        elif now - last.get(signum, -10.0) < 1.0:
+            return                          # the launcher and the terminal can both deliver one signal
         last[signum] = now
-        with contextlib.suppress(OSError):
-            child.send_signal(signum)
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if child.returncode is None:        # (not ``send_signal``: it polls, and could take the status from the loop below)
+            with contextlib.suppress(OSError):
+                os.kill(child.pid, signum)
+    # The terminal sends a Ctrl+C to the launcher and to this process: only the launcher's word is passed on, so one press
+    # is one signal, however close the next one is.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for s in (INT_RELAY, signal.SIGTERM, *(() if spec["nohup"] else (signal.SIGHUP,))):
         signal.signal(s, forward)
-    while True:
-        try:
-            rc = child.wait()
-            break
-        except InterruptedError:
-            continue
+    # As pid 1 this process inherits every orphan of the cage: without a wait for them all, a daemon that was stopped
+    # would look alive (a zombie) until the cage ends.
+    while child.returncode is None:
+        pid, status = os.waitpid(-1, 0)
+        if pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+    rc = child.returncode
     return 128 - rc if rc < 0 else rc
 
 

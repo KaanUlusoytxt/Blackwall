@@ -9,15 +9,16 @@ from typing import Any, Optional
 MAX_BODY_CHARS = int(os.environ.get("BLACKWALL_MCP_MAX_BODY_CHARS", "3000"))
 
 
-def _clip(text, limit):
-    """Clip a body to protect the LLM context window. limit<=0 returns it in full."""
+def _clip(text, limit, hint="increase max_body_chars or use get_flow for the full body"):
+    """Clip a body to protect the LLM context window. limit<=0 returns it in full. ``hint``: how the caller of
+    this tool gets the rest."""
     if text is None:
         return ""
     if limit <= 0 or len(text) <= limit:
         return text
     return (text[:limit] +
             f"\n\n...[{len(text) - limit}/{len(text)} chars truncated; "
-            f"increase max_body_chars or use get_flow for the full body]")
+            f"{hint}]")
 
 
 # Bodies the engine could not decode as UTF-8 arrive as base64 (``db._decode_body``; the UI and the stored

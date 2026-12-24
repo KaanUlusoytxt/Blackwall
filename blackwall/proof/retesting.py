@@ -11,7 +11,7 @@ from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, Sto
 from blackwall.proof.spec import cap_for, primary_flow, schedule
 from blackwall.proof.flows import (
     _body_params, _col, _cookies_of, _headers_of, _params_of, _scrub, _session_identity, _set_cookie,
-    one_param_variant, plain_read,
+    one_param_variant, plain_read, shared_login,
 )
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import replay
@@ -158,9 +158,10 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
         raise ProofError(f"session_from_flow_id={sid} carries no session besides the cookie {inj}, which is the "
                          f"parameter this proof injects into (each flow keeps its own value of it): there is nothing "
                          f"to refresh, retest without session_from_flow_id")
+    people = [sess_row, *(r for r in rows.values() if _session_identity(r, inj) not in (ident, {}))]
     for i, r in rows.items():
         other = _session_identity(r, inj)
-        if other != ident and other and other == mine:
+        if other != ident and other and (other == mine or shared_login(r, sess_row, inj, people)):
             raise ProofError(f"session_from_flow_id={sid} carries the session of flow {i}, another identity of this "
                              f"proof (the control or the data owner): a retest as that identity would always look "
                              f"fixed. Give a flow of the identity that showed the bug")
@@ -294,6 +295,22 @@ def _like_stored(d: dict, row) -> Optional[str]:
     return None
 
 
+def _fields(row) -> dict[str, tuple]:
+    """``_params_of`` with the fields of a multipart body too, and JSON strings without their quotes."""
+    params = _params_of(row)
+    ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
+    body = row["req_body"] or b""
+    kind, _names = _body_params(ctype, body)
+    if kind == "multipart":
+        for part in re.split(r"(?:^|\r?\n)--", body.decode("utf-8", "replace")):
+            head, _, value = part.replace("\r\n", "\n").partition("\n\n")
+            if (m := re.search(r'[;\s]name="?([^";\n]+)', head)):
+                params["body:" + m.group(1)] = (*params.get("body:" + m.group(1), ()), value)
+    elif kind == "json":
+        params = {k: tuple(v.strip('"') if k.startswith("body:") else v for v in vs) for k, vs in params.items()}
+    return params
+
+
 def _stale_token(p: dict, rows: dict) -> Optional[str]:
     """With a fresh session: the token of the OLD session that the finding's own request still carries (a CSRF field
     in its query / body, a token header), None when it has none. The target may refuse such a request with an ordinary
@@ -306,18 +323,7 @@ def _stale_token(p: dict, rows: dict) -> Optional[str]:
         payload = ch[0] if ch else None
     else:
         payload = _changed_param(p, rows)
-    params = _params_of(row)
-    ctype = next((v for k, v in _headers_of(row) if k.lower() == "content-type"), "")
-    body = row["req_body"] or b""
-    kind, _names = _body_params(ctype, body)
-    if kind == "multipart":
-        for part in re.split(r"(?:^|\r?\n)--", body.decode("utf-8", "replace")):
-            head, _, value = part.replace("\r\n", "\n").partition("\n\n")
-            if (m := re.search(r'[;\s]name="?([^";\n]+)', head)):
-                params["body:" + m.group(1)] = (*params.get("body:" + m.group(1), ()), value)
-    elif kind == "json":
-        params = {k: tuple(v.strip('"') if k.startswith("body:") else v for v in vs) for k, vs in params.items()}
-    names += [k for k, vs in params.items() if k != payload and _is_token(k.partition(":")[2], vs)
+    names += [k for k, vs in _fields(row).items() if k != payload and _is_token(k.partition(":")[2], vs)
               and not (p["kind"] == "oast" and any(p["oast_id"] in v.lower() for v in vs))]
     return ", ".join(_scrub(n) for n in names) or None
 
@@ -486,7 +492,7 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
     if kind == "differential":
         return "fixed", ("two stable rounds: the false variants now answer like the original and the true ones "
                          f"({res['reason']})")
-    # state_change: the exploit action did not produce the marker on read 3; read once more
+    # state_change: the exploit action did not produce the marker on the first read after it; read once more
     kid = p["check_flow_id"]
     d = rp.replay(kid)
     if d.get("status_code") is not None and p["marker"] in _text(d):
@@ -530,7 +536,7 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
     if sess_row is not None:
         look.setdefault(int(sess_row["id"]), sess_row)
     cap = cap_for(proof) + (OAST_WAIT_S + REQUEST_TIMEOUT_S if proof["kind"] == "oast" else 0)
-    rp = Replayer(rows, rec, cap, costs)
+    rp = Replayer(rows, rec, cap, costs, proof)
     if (why := _still_one_param(proof, rows)):           # never replay a proof whose payload is gone: false "fixed"
         return {"verdict": "inconclusive", "reason": f"the proof's flows no longer carry its payload: {why}",
                 "replay_flow_ids": [], "responses": [], "requests_sent": 0}

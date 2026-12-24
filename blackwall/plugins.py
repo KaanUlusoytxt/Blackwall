@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import inspect
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from blackwall import config
 from blackwall.plugin_api import Context, Issue, Plugin, Request, Response
@@ -33,6 +35,9 @@ _state: dict[str, Any] = {"loaded": {}, "sig": None, "checked": 0.0, "errors": {
 config.dir_pin_ok(PLUGIN_DIR, "plugin")      # pin the directory seen at startup (see config.dir_pin_ok)
 _sink = None          # callable(plugin_id, level, message) — set by each process
 PROCESS = "web"
+# What a plugin's own code may raise. SystemExit too: ``sys.exit("pip install x first")`` in a plugin would end the
+# proxy or the engine. Not every BaseException: a cancelled scan and Ctrl-C must get through.
+ERRORS = (Exception, SystemExit)
 
 
 def normalize_settings(data) -> dict:
@@ -54,13 +59,23 @@ def _emit(pid: str, level: str, msg: str) -> None:
             pass
 
 
+def sendable(value):
+    """A plugin's value as an answer can carry it: as it is when it is JSON, else as text. A lone surrogate, which no
+    answer can hold, is written as its escape."""
+    try:
+        json.dumps(value, allow_nan=False, ensure_ascii=False).encode("utf-8")
+        return value
+    except (TypeError, ValueError, RecursionError):
+        return str(value).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 # -- discovery (no code execution) ------------------------------------------------
 def _static_info(path: Path) -> dict:
-    info = {"file": path.stem, "plugins": [], "error": None}
+    info = {"file": sendable(path.stem), "plugins": [], "error": None}
     try:
         tree = ast.parse(path.read_text("utf-8"), filename=str(path))
     except (SyntaxError, UnicodeDecodeError, OSError) as exc:
-        info["error"] = f"{type(exc).__name__}: {exc}"
+        info["error"] = sendable(f"{type(exc).__name__}: {exc}")
         return info
     for node in tree.body:
         if not isinstance(node, ast.ClassDef):
@@ -72,7 +87,7 @@ def _static_info(path: Path) -> dict:
             if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
                 if isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
                     if st.targets[0].id in ("id", "name", "description"):
-                        meta[st.targets[0].id] = st.value.value
+                        meta[st.targets[0].id] = sendable(st.value.value)
                 if st.targets[0].id == "fields":
                     meta["hooks"].append("run")
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) and st.name in HOOKS:
@@ -126,13 +141,28 @@ def _load_file(name: str) -> list[Plugin]:
             inst = obj()
             if not hasattr(inst, "_log"):          # an __init__ that does not call super().__init__()
                 inst._log = []
-            inst.id = inst.id or obj.__name__.lower()
-            inst.name = inst.name or obj.__name__
+            inst.id = sendable(str(inst.id or obj.__name__.lower()))
+            inst.name = sendable(str(inst.name or obj.__name__))
             inst._file = name
+            form_fields(inst)
             found.append(inst)
     if not found:
         raise ValueError("no Plugin subclass found")
     return found
+
+
+def form_fields(p: Plugin) -> list[dict]:
+    """The plugin's form as JSON values for the Plugins screen; TypeError when ``fields`` is not a list of Field."""
+    fields = p.fields or []
+    if not isinstance(fields, (list, tuple)):
+        raise TypeError(f"{p.id}.fields must be a list of Field, not {type(fields).__name__}")
+    out = []
+    for f in fields:
+        if not all(hasattr(f, a) for a in ("name", "label", "type", "default")):
+            raise TypeError(f"{p.id}.fields must hold Field objects (blackwall.plugin_api.Field), not {type(f).__name__}")
+        out.append({"name": sendable(str(f.name)), "label": sendable(str(f.label or f.name)),
+                    "type": sendable(str(f.type)), "default": sendable(f.default)})
+    return out
 
 
 def current() -> list[Plugin]:
@@ -154,8 +184,8 @@ def current() -> list[Plugin]:
                 try:
                     loaded[name] = _load_file(name)
                     _emit(name, "info", f"loaded in {PROCESS}")
-                except Exception as exc:  # noqa: BLE001
-                    errors[name] = f"{type(exc).__name__}: {exc}"
+                except ERRORS as exc:
+                    errors[name] = sendable(f"{type(exc).__name__}: {exc}")
                     _emit(name, "error", f"load failed in {PROCESS}: {errors[name]}")
             _state.update(loaded=loaded, errors=errors, sig=sig)
         return [p for ps in _state["loaded"].values() for p in ps]
@@ -188,16 +218,73 @@ def _snap(msg, names: tuple) -> dict:
     return {n: [[k, v] for k, v in msg.headers] if n == "headers" else getattr(msg, n) for n in names}
 
 
+SLOW_HOOK = 1.0     # seconds; in the proxy nothing else moves while a hook runs
+
+
+def _timed(p: Plugin, hook: str, call):
+    """``call()``; one that takes long is named in the plugin log, since all traffic waited for it."""
+    start = time.monotonic()
+    try:
+        return call()
+    finally:
+        took = time.monotonic() - start
+        if took > SLOW_HOOK:
+            _emit(getattr(p, "_file", p.id), "warn",
+                  f"{p.id}.{hook} ({PROCESS}) took {took:.1f} s; other traffic waits while a hook runs")
+
+
+def _text(value, what: str) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8", "surrogateescape")
+    elif isinstance(value, int):
+        value = str(value)
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be str, not {type(value).__name__}")
+    value.encode("utf-8", "surrogateescape")        # half a surrogate pair cannot be sent
+    return value
+
+
+def _server(url: str) -> str:
+    """Scheme, host and port as written; never raises."""
+    return re.match(r"(?:[^/?#]*//)?[^/?#]*", url).group()
+
+
+def _check(msg, before: dict) -> None:
+    """Put what a plugin left in ``msg`` into the types the senders need; raises (the change is then undone and
+    logged) when it cannot be sent. Without this the new headers went out with the old body."""
+    if isinstance(msg.body, str):
+        msg.body = msg.body.encode("utf-8")
+    elif msg.body is None:
+        msg.body = b""
+    elif isinstance(msg.body, (bytearray, memoryview)):
+        msg.body = bytes(msg.body)
+    elif not isinstance(msg.body, bytes):
+        raise TypeError(f"body must be bytes, not {type(msg.body).__name__}")
+    msg.headers = [[_text(k, "header name"), _text(v, "header value")] for k, v in msg.headers]
+    if isinstance(msg, Request):
+        msg.method, msg.url = _text(msg.method, "method"), _text(msg.url, "url")
+        if _server(msg.url) != _server(before["url"]):      # (in the proxy it is the Host header: may be no host at all)
+            new = urlsplit(msg.url)
+            if not new.hostname or new.port == 0:           # (.port raises for a bad one)
+                raise ValueError(f"url has no valid host and port: {msg.url[:200]!r}")
+    else:
+        msg.reason = _text(msg.reason or "", "reason")
+        msg.status = int(msg.status)
+        if not 100 <= msg.status <= 999:
+            raise ValueError(f"invalid status: {msg.status}")
+
+
 def _run_in_place(plugins: list, hook: str, msg, names: tuple, call) -> tuple[dict, dict]:
     """Run ``call(plugin)`` for each plugin; what a plugin changed before it raised is undone, changes of the
     others stay. Returns the message's fields (before, after)."""
     before = good = _snap(msg, names)
     for p in plugins:
         try:
-            call(p)
+            _timed(p, hook, lambda: call(p))
+            _check(msg, before)
             good = _snap(msg, names)
             msg.headers = [list(h) for h in good["headers"]]      # a plugin may have assigned an iterator: now used up
-        except Exception as exc:  # noqa: BLE001
+        except ERRORS as exc:
             _fail(p, hook, exc)
             for n in names:
                 setattr(msg, n, [list(h) for h in good[n]] if n == "headers" else good[n])
@@ -232,10 +319,9 @@ def passive(req: Request, resp: Response) -> list[tuple[Plugin, Issue]]:
         if not _implements(p, "passive_check"):
             continue
         try:
-            for issue in p.passive_check(req, resp) or []:
-                if isinstance(issue, Issue):
-                    out.append((p, issue))
-        except Exception as exc:  # noqa: BLE001
+            _timed(p, "passive_check", lambda: out.extend(
+                (p, issue) for issue in p.passive_check(req, resp) or [] if isinstance(issue, Issue)))
+        except ERRORS as exc:
             _fail(p, "passive_check", exc)
         _flush_logs(p)
     return out

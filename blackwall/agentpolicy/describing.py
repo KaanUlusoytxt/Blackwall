@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from typing import Optional
 
+from blackwall import config
 from blackwall.agentpolicy.authz_plan import _plan_authz
 from blackwall.agentpolicy.base import BadArgs, clean_text, policy
 from blackwall.agentpolicy.discovery import _plan_target
-from blackwall.agentpolicy.facts import _fact, _hops, _read_model, _render, _url_target
+from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target
 from blackwall.agentpolicy.masking import _url_summary, redact
 from blackwall.agentpolicy.routes import _JOB_TOOLS
-from blackwall.agentpolicy.send_plan import _plan_intruder, _plan_race, _plan_send_request
+from blackwall.agentpolicy.send_plan import _Extras, _plan_intruder, _plan_race, _plan_send_request, name_refusal
 
 
 def _check_exploit(b: dict, action: str) -> None:
@@ -60,6 +61,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     cost, cats, summ, facts = 0, [], {}, None
     shown: Optional[list[dict]] = None          # concrete requests of a call without ``facts``, for the human's view
     detail: list[str] = []
+    refused: Optional[str] = None               # why the engine will refuse the call, known before a human is asked
     judged: Optional[tuple[frozenset, int]] = None
     if tool == "send_request":
         cost, facts, summ = _plan_send_request(m)
@@ -69,7 +71,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cost, facts, summ = _plan_race(m)
         cats.append("race")
     elif tool == "run_authz":
-        cost, detail, summ, unsafe, writes, shown = _plan_authz(b)
+        cost, detail, summ, unsafe, writes, shown, refused = _plan_authz(b)
         if unsafe:
             cats.append("unsafe_method")        # replays of state-changing flows (low / no / privileged session)
         judged = (writes, summ["flows"])
@@ -89,6 +91,10 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
                  for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
     elif tool in ("crawl", "discover_content"):
         cost, summ = _plan_target(tool, m, b)
+        extras = _Extras("crawler" if tool == "crawl" else "discovery", None)
+        names = [clean_text(k, 60) for k, _ in config.active_headers(extras.cfg)]
+        detail = [f"  + {n}" for n in extras.notes(str(b.get("start_url") or b.get("base_url") or "").strip(), ())
+                  + ((f"global headers are added: {', '.join(names)}",) if names else ())]
     elif tool == "exploit_server":
         action = str(b.get("action", "STORE"))
         _check_exploit(b, action)
@@ -143,7 +149,13 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cats.append("large_job")
     if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
-    return {"cost": cost, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
+    if shown:           # authz, probe, exploit server: the same send path adds the global headers and runs the plugins
+        extras = _Extras(tool, False)
+        shown = [dict(f, raw=(f["raw"][0], _as_sent(f["raw"][1], f["raw"][2], extras.cfg), f["raw"][2]),
+                      adds=extras.notes(f["raw"][0], ())) for f in shown]
+    if facts and cats:
+        refused = name_refusal(tool, m, facts)
+    return {"cost": cost, "refused": refused, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
             "canon": b if m is not None else None, "authz_judged": judged,
             "shown": facts if facts is not None else shown or [],
             "count": len(facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}

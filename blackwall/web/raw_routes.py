@@ -4,16 +4,19 @@ from __future__ import annotations
 import asyncio
 import base64
 import re
+import string
 import time
 import uuid
 from typing import Optional
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, hostguard, httpsend, netguard, raw, session, tools
+from blackwall import config, db, hostguard, httpsend, netguard, raw, rawrequest, session, tools
 from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope
+from blackwall.web.intruder_routes import _body_positions, _concrete
 
 router = APIRouter()
 
@@ -80,6 +83,15 @@ def _raw_response_info(resp: bytes) -> dict:
             ctype = v.strip()
             break
     return {"status_line": lines[0][:200], "size": len(resp), "content_type": ctype[:200]}
+
+
+def _match_window(resp: bytes, rx: "re.Pattern[str]") -> int:
+    """Where the kept part (``raw.RACE_BODY_CAP`` bytes) of a matched round's response starts: 0, or shortly before
+    the match when that lies further on."""
+    if len(resp) <= raw.RACE_BODY_CAP:
+        return 0
+    m = rx.search(resp.decode("latin-1"))
+    return 0 if m is None or m.end() <= raw.RACE_BODY_CAP else max(0, m.start() - 1024)
 
 
 async def _raw_sleep(job: dict, seconds: float) -> None:
@@ -149,9 +161,14 @@ async def _run_raw_repeat(job_id: str) -> None:
             if trigger:
                 job["matches"] += 1
                 if len(job["match_results"]) < RAW_MAX_MATCHES:
+                    starts = [_match_window(r, rx) for r in resps]
+                    kept = [r[s:s + raw.RACE_BODY_CAP] for r, s in zip(resps, starts)]
                     job["match_results"].append({
                         "round": rnd, "responses": info,
-                        "responses_base64": [base64.b64encode(r[:raw.RACE_BODY_CAP]).decode("ascii") for r in resps]})
+                        "responses_base64": [base64.b64encode(k).decode("ascii") for k in kept],
+                        # which bytes of a longer response these are ([first, last + 1, all]; None: all of them)
+                        "responses_part": [None if len(k) == len(r) else [s, s + len(k), len(r)]
+                                           for r, s, k in zip(resps, starts, kept)]})
                 if job["after_match_wait_ms"]:
                     job["waiting"] = True
                     await _raw_sleep(job, job["after_match_wait_ms"] / 1000.0)
@@ -386,7 +403,8 @@ def race_requests(text: str, payloads: list[str]) -> list[str]:
         if len(parts) != 1 or not marked:
             raise ValueError("a payload list needs exactly one request with §markers§")
         segments, defaults = tools.parse_positions(parts[0])
-        parts = [tools.build_request(segments, [v] * len(defaults)) for v in values]
+        in_body = _body_positions(segments)
+        parts = [_concrete(segments, [v] * len(defaults), in_body) for v in values]      # a CRLF in the body stays one
     elif marked:
         # Markers without payloads: send the default values.
         parts = [tools.build_request(*tools.parse_positions(p)) for p in parts]
@@ -395,11 +413,36 @@ def race_requests(text: str, payloads: list[str]) -> list[str]:
     return parts
 
 
+def _race_refused(text: str, http2: bool) -> list[str]:
+    """Why the headers of this request cannot be raced as written (``rawrequest.raw_reasons``): the race would change
+    them, or its framing, without a word. The request line goes out as typed (``_typed_line``), and so do two Host
+    headers over HTTP/1.1."""
+    head = text.replace("\r\n", "\n").lstrip("\n").partition("\n")[2]
+    return [r for r in rawrequest.raw_reasons("GET / HTTP/1.1\n" + head) if http2 or r != "more than one Host header"]
+
+
+def _typed_line(wire: bytes, text: str, path: str) -> bytes:
+    """``wire`` with the request target and HTTP/1.x version the user typed: a URL (what the request is built from)
+    has no absolute form and no ``*``, and always goes out as HTTP/1.1."""
+    line, _, rest = wire.partition(b"\r\n")
+    method, target, version = line.split(b" ", 2)
+    if not path.startswith("/"):
+        target = quote(path, safe=string.punctuation).encode("ascii")
+    typed = text.lstrip("\r\n").split("\n", 1)[0].split()[-1]
+    if re.fullmatch(r"HTTP/1\.[0-9]", typed):
+        version = typed.encode("ascii")
+    return b" ".join([method, target, version]) + b"\r\n" + rest
+
+
 def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
     """(request texts, parsed requests, single, copies): what a race sends. One request alone (also a
     one-payload list) is sent ``count`` times; a group once each. The agent policy charges exactly
     ``len(texts) * copies``. Raises ValueError."""
     texts = race_requests(reqdata.request, reqdata.payloads)
+    why = [r for t in texts for r in _race_refused(t, reqdata.sync_mode == "single-packet")]
+    if why:
+        raise ValueError("Race cannot send this request as written (" + "; ".join(list(dict.fromkeys(why))[:4])
+                         + "); nothing was sent. Repeater and Raw can send it byte for byte")
     # {{hex:..}} / {{b64:..}} become their bytes in both modes, as in Repeater
     parsed = [(m, p, h, httpsend.expand_bytes(httpsend.fix_multipart_crlf(h, b)))
               for m, p, h, b in map(tools.parse_request, texts)]
@@ -470,16 +513,21 @@ async def api_race_run(reqdata: RaceRequest):
             prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
         )
     else:
-        # last-byte (HTTP/1.1): the exact same wire bytes as Repeater.
+        # last-byte (HTTP/1.1): the same wire bytes as Repeater, session jar, global headers and plugins included
         scheme = "https" if reqdata.tls else "http"
         wires = []
         with httpx.Client() as client:
-            for method, path, headers, body in parsed:
+            for text, (method, path, headers, body) in zip(texts, parsed):
                 url = tools.resolve_url(scheme, raw.url_host(host), port, path)
-                req, _ = httpsend.build_request(
-                    client, method=method, url=url, headers=headers,
-                    body=body, tool="race")
-                wires.append(httpsend.request_wire_bytes(req))
+                try:
+                    req, _ = httpsend.build_request(
+                        client, method=method, url=url, headers=headers,
+                        body=body, tool="race")
+                except (ValueError, httpx.InvalidURL) as exc:
+                    raise HTTPException(400, str(exc))
+                wire = httpsend.request_wire_bytes(req)
+                # (a plugin's own URL is not undone: "/" keeps the target of the wire)
+                wires.append(_typed_line(wire, text, "/" if req.extensions.get("bw_plugins_url") else path))
         result = await asyncio.to_thread(
             raw.race_last_byte,
             host=host, port=port, use_tls=reqdata.tls, payloads=wires * copies,
@@ -502,16 +550,11 @@ async def api_race_run(reqdata: RaceRequest):
 
 
 def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) -> str:
-    """Render an HTTP/2 request as readable text for display (including pseudo-headers)."""
+    """Render an HTTP/2 request for display (including pseudo-headers), one character per byte sent (latin-1), as the
+    HTTP/1.1 requests are shown: the hex view is made from this text."""
     forbidden = {"host", "connection", "keep-alive", "proxy-connection",
                  "transfer-encoding", "upgrade", "content-length"}
     lines = [f":method: {method}", f":path: {path}", ":scheme: https",
              f":authority: {authority}"]
     lines += [f"{k.lower()}: {v}" for k, v in headers if k.lower() not in forbidden]
-    text = "\r\n".join(lines) + "\r\n\r\n"
-    if body:
-        try:
-            text += body.decode("utf-8")
-        except UnicodeDecodeError:
-            text += body.decode("latin-1")
-    return text
+    return (db.wire_bytes("\r\n".join(lines) + "\r\n\r\n") + (body or b"")).decode("latin-1")

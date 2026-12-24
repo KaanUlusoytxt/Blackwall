@@ -59,7 +59,7 @@ class _BlackwallMCP(MCPServer):
     The MCP SDK (2.x) shows the model only ``Error executing tool <name>`` for any exception
     other than ``ToolError``. Blackwall's tools signal refusals the agent must read and act on
     (out of scope, pending approval, budget reached, bad argument, engine unreachable) with
-    ``ValueError`` / ``RuntimeError`` / ``httpx.HTTPError``; those are re-raised as ``ToolError``
+    ``ValueError`` / ``httpx.InvalidURL`` / ``RuntimeError`` / ``httpx.HTTPError``; those are re-raised as ``ToolError``
     with the same text. Anything else stays a masked crash (logged server-side only).
     """
 
@@ -73,7 +73,7 @@ class _BlackwallMCP(MCPServer):
                     return fn(*a, **kw)
                 except ToolError:
                     raise
-                except ValueError as exc:
+                except (ValueError, httpx.InvalidURL) as exc:      # InvalidURL is neither of the httpx / Value errors
                     raise _RefusedValue(str(exc) or type(exc).__name__) from exc
                 except (RuntimeError, httpx.HTTPError) as exc:
                     raise _RefusedRuntime(str(exc) or type(exc).__name__) from exc

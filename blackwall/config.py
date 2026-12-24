@@ -5,7 +5,8 @@ that both must see live in a small JSON file (``blackwall_config.json`` next to
 the DB, overridable via ``BLACKWALL_CONFIG``). The web UI writes it; the proxy
 addon re-reads it per request (cached by the file's identity, time and size). A save
 replaces the file in one step. A file that is there but cannot be read never means
-"no scope": the last good config stays, and with none nothing is in scope.
+"no scope": the last good config stays, and with none nothing is in scope. A file that
+disappears while Blackwall runs is written back.
 
 Config shape::
 
@@ -65,12 +66,12 @@ def canon_host(host: str) -> str:
     which one a send path dials is then unknown, so it is refused rather than guessed.
 
     ``""`` as well for anything that is not a host: the result must be a name of ``[a-z0-9_-]`` labels joined by
-    single dots, or an IPv6 literal (``valid_host``). ``evil.example:1:x.corp.test``, ``a/b.corp.test``,
+    single dots, or an IPv6 literal (``valid_host``), which gets its shortest form. ``evil.example:1:x.corp.test``, ``a/b.corp.test``,
     ``%61dmin.corp.test`` name no host, so no scope entry (``*.corp.test`` matches by suffix) may take them in."""
     h = (host or "").strip()
     if h.isascii():
         h = h.lower().rstrip(".")
-        return h if valid_host(h) else ""
+        return (str(ipaddress.IPv6Address(h)) if ":" in h else h) if valid_host(h) else ""
     try:
         a = h.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError:
@@ -101,21 +102,37 @@ def valid_host(h: str) -> bool:
         return False
 
 
-def _unicode_host(host: str) -> str:
-    """The Unicode spelling of a canonical (ASCII) host, for scope entries written in Unicode globs."""
+def _unicode_host(host: str, exclusion: bool = False) -> str:
+    """The Unicode spelling of a canonical (ASCII) host, for scope entries written in Unicode globs. For an exclusion
+    also of a name only the newer IDNA standard has (``xn--fa-hia.de``)."""
     if "xn--" not in host:
         return host
     try:
         return host.encode("ascii").decode("idna")
     except UnicodeError:
+        if not exclusion:
+            return host
+    try:
+        return ".".join(p[4:].encode("ascii").decode("punycode") if p.startswith("xn--") else p for p in host.split("."))
+    except UnicodeError:
         return host
+
+
+def _loose(name: str) -> str:
+    """A Unicode name without what the two IDNA standards treat differently (``ß`` / ``ss``, joiners, emoji selectors)."""
+    return re.sub("[\u200c\u200d\ufe00-\ufe0f]", "", name.casefold())
 
 
 def canon_entry(entry: str) -> str:
     """A scope entry in the spelling ``canon_host`` gives hosts: ``*.münchen.de`` -> ``*.xn--mnchen-3ya.de``,
     ``münchen.de:443`` (cage entries) -> ``xn--mnchen-3ya.de:443``. A Unicode glob (``*müller*.de``) cannot be
-    IDNA-encoded; it stays in NFKC lower case and is matched against the host's Unicode spelling."""
+    IDNA-encoded; it stays in NFKC lower case and is matched against the host's Unicode spelling.
+    A trailing dot and the brackets of an IPv6 literal go: hosts are compared without them."""
     e = (entry or "").strip().lower().rstrip("/")
+    if e.strip("*."):                            # never "*." -> "*"
+        e = e.rstrip(".")
+    if ":" in e:
+        e = canon_host(e[1:-1] if e.startswith("[") and e.endswith("]") else e) or e
     if not e or e.isascii():
         return e
     import unicodedata
@@ -142,6 +159,60 @@ def _norm_hosts(value) -> list[str]:
         if h and h not in seen:
             seen.add(h)
             out.append(h)
+    return out
+
+
+_IPV4_RANGE = re.compile(r"(\d+(?:\.\d+){3})\s*[-\u2013]\s*(\d+(?:\.\d+){3}|\d+)")
+
+
+def ip_range(text: str) -> list[str] | None:
+    """``10.0.0.1-10.0.0.20`` / ``10.0.0.1-20`` as IP networks; None when the text is no such range, ValueError when
+    it is one that cannot be (reversed, an octet over 255)."""
+    m = _IPV4_RANGE.fullmatch((text or "").strip())
+    if not m:
+        return None
+    first, last = m.groups()
+    if "." not in last:
+        last = first.rpartition(".")[0] + "." + last
+    nets = ipaddress.summarize_address_range(ipaddress.IPv4Address(first), ipaddress.IPv4Address(last))
+    return [str(n.network_address) if n.num_addresses == 1 else str(n) for n in nets]
+
+
+def host_part(text: str) -> str:
+    """The host a URL-like text names, lower case: without scheme, user, port, path and trailing dot."""
+    s = re.sub(r"^[a-z][a-z0-9+.-]*://", "", (text or "").strip().lower())
+    s = re.split(r"[/?#]", s, maxsplit=1)[0].rsplit("@", 1)[-1]
+    if s.startswith("[") and "]" in s:                    # [v6]:port
+        s = s[1:s.index("]")]
+    elif s.count(":") == 1:
+        s = s.split(":", 1)[0]
+    return s.rstrip(".")
+
+
+_told_entries: set[str] = set()
+
+
+def _checked_hosts(value, exclusion: bool = False) -> list[str]:
+    """The entries of a stored list. One that can match no host (``scope_entry``; from an older version or a file
+    written by hand) is logged once. An exclusion is then read as the host or the IP range it names, because one
+    that matches nothing leaves the host open; an allowed entry stays as it is: it only keeps a host closed."""
+    out: list[str] = []
+    for e in _norm_hosts(value):
+        read = [e]
+        try:
+            scope_entry(e, exclusion)
+        except ValueError:
+            if exclusion:
+                try:
+                    read = ip_range(e) or [scope_entry(host_part(e), True)]
+                except ValueError:
+                    pass
+            if e not in _told_entries:
+                _told_entries.add(e)
+                _log.warning("scope: the %s entry %r is not a host, *.domain, IP network or pattern; %s",
+                             "excluded" if exclusion else "allowed", e,
+                             "it matches nothing" if read == [e] else f"read as {', '.join(read)}")
+        out += [r for r in read if r not in out]
     return out
 
 
@@ -199,11 +270,11 @@ def _norm_headers(value) -> list[dict]:
 
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
-    hosts = _norm_hosts(data.get("allowed_hosts"))
+    hosts = _checked_hosts(data.get("allowed_hosts"))
     if len(hosts) > 1 or not data.get("scope_enabled", True):
         # a real scope was saved next to the marker, or the scope turned off: the marker has done its job
         hosts = [h for h in hosts if h != UNREADABLE_HOST]
-    excluded = _norm_hosts(data.get("excluded_hosts"))
+    excluded = _checked_hosts(data.get("excluded_hosts"), exclusion=True)
     # local imports: these modules have no config dependency
     from blackwall import agentpolicy, dommon, intercept, matchreplace, netcfg, plugins, ratelimit, session
     return {
@@ -326,12 +397,21 @@ def load() -> dict:
     try:
         stamp = _stamp(CONFIG_PATH.stat())
     except FileNotFoundError:
-        data = _seed()
-        try:
-            save(data)
-        except OSError:
-            pass
-        return data
+        with _lock:
+            if CONFIG_PATH.exists():     # the other process (engine or proxy) has just written it back
+                return load()
+            _unreadable_seen.clear()     # a file that could not be read is gone too: there is nothing to keep a copy of
+            last = _cache["data"]
+            if last is not None and not _cache.get("gone"):    # deleted or moved while Blackwall runs: that must not open the scope
+                _cache["gone"] = True                          # said once, until the file is read or saved again
+                _log.warning("the config file %s is gone; the settings in use are written back (to start with new ones, "
+                             "delete it while Blackwall is not running)", CONFIG_PATH)
+            data = last if last is not None else _seed()
+            try:
+                save(data)
+            except OSError:
+                pass
+            return data
     except OSError as exc:
         return _unreadable(exc)
 
@@ -350,6 +430,7 @@ def load() -> dict:
     with _lock:
         _cache["mtime"] = stamp
         _cache["data"] = data
+        _cache["gone"] = False
         _unreadable_seen.clear()
     return data
 
@@ -453,6 +534,7 @@ def save(data: dict) -> dict:
             _keep_damaged()
         _cache["mtime"] = _write(text)
         _cache["data"] = data
+        _cache["gone"] = False
         _unreadable_seen.clear()
     return data
 
@@ -586,7 +668,9 @@ def host_matches(host: str, entry: str, unicode_names: bool = False) -> bool:
     if not entry.isascii() and (unicode_names or _is_glob(entry)):
         # an entry canon_entry could not encode (a Unicode glob; for an EXCLUSION also a name the two IDNA
         # standards spell differently): match the host's Unicode spelling
-        host = _unicode_host(host)
+        host = _unicode_host(host, unicode_names)
+        if unicode_names:
+            host, entry = _loose(host), _loose(entry)
         if entry == host:
             return True
     if _is_glob(entry):
@@ -602,12 +686,19 @@ def host_matches(host: str, entry: str, unicode_names: bool = False) -> bool:
     return False
 
 
-def scope_entry(text: str) -> str:
+def _spelled(text: str, ascii_chars: str) -> bool:
+    """Can a scope entry hold these characters: the given ASCII ones, and of the others all but spaces, control
+    characters, dashes and the ideographic full stop? (``\\w`` alone would refuse the vowel signs of Hindi or Thai.)"""
+    import unicodedata
+    return all(re.fullmatch(ascii_chars, ch) if ch.isascii() else ch in "\u200c\u200d" or
+               (unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cs", "Pd", "Zl", "Zp", "Zs") and ch != "\u3002") for ch in text)
+
+
+def scope_entry(text: str, exclusion: bool = False) -> str:
     """One scope entry a person names (exact host, ``*.domain``, IP network or glob), in the stored spelling.
-    ValueError for a text that could never match a host (a URL, a port, two hosts), which a list would keep in vain."""
+    ValueError for a text that could never match a host (a URL, a port, two hosts), which a list would keep in vain.
+    An ``exclusion`` may be a name the two IDNA standards spell differently: it blocks both (``host_matches``)."""
     e = canon_entry(text)
-    if e.startswith("[") and e.endswith("]") and ":" in e:
-        e = e[1:-1]
     if "/" in e:
         try:
             ipaddress.ip_network(e, strict=False)
@@ -615,13 +706,21 @@ def scope_entry(text: str) -> str:
         except ValueError:
             raise ValueError(text) from None
     if _is_glob(e):
-        if re.fullmatch(r"[\w.*-]+", e):
+        if _spelled(e, r"[\w.*?\[\]!-]"):
             return e
         raise ValueError(text)
     head, name = ("*.", e[2:]) if e.startswith("*.") else ("", e)
-    if not canon_host(name):
+    c = canon_host(name)
+    if not c:
+        if exclusion and not name.isascii() and _spelled(name, r"[\w.-]") and all(name.split(".")):
+            return e
         raise ValueError(text)
-    return head + canon_host(name)
+    # only digits: an address, or no host at all (10.0.0.1-20); a lone "-" is what is left of "10.0.0.1 - 10.0.0.20"
+    if re.fullmatch(r"[\d.-]+|[_.-]+|\d+(\.\d+){3}-[^.]*", c):
+        from blackwall import netguard
+        if netguard.parse_ip(c) is None:
+            raise ValueError(text)
+    return head + c
 
 
 def entry_covers(broad: str, entry: str) -> bool:
@@ -641,6 +740,16 @@ def entry_covers(broad: str, entry: str) -> bool:
     return host_matches(entry, broad, unicode_names=True)
 
 
+def blocking_rule(entry: str, data: dict) -> str | None:
+    """The exclusion that keeps an entry of (or for) the allow-list out of scope, else None. A pattern or network
+    counts as kept out only when one exclusion covers all of it."""
+    if "*" in entry or "/" in entry:
+        return next((e for e in data.get("excluded_hosts") or () if entry_covers(e, entry)), None)
+    # a host already listed by name may win over a pattern; one that is not listed does not
+    allowed = data.get("allowed_hosts") or ()
+    return excluded_by(entry, dict(data, scope_enabled=True, allowed_hosts=allowed if entry in allowed else ["*"]))
+
+
 def excluded_by(host: str, data: dict | None = None) -> str | None:
     """The ``excluded_hosts`` entry that keeps this host out of scope (the first match), else None.
     Exclusions win over the allow-list — except that a host the program lists by name stays in scope
@@ -648,8 +757,11 @@ def excluded_by(host: str, data: dict | None = None) -> str | None:
     data = data if data is not None else load()
     if not data.get("scope_enabled") or not data.get("allowed_hosts"):
         return None
+    from blackwall import netguard
     host = canon_host(host)
-    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e, unicode_names=True)]
+    ip = netguard.parse_ip(host)                # 16843009 and ::ffff:1.1.1.1 are 1.1.1.1
+    hits = [e for e in data.get("excluded_hosts") or () if host_matches(host, e, unicode_names=True)
+            or (ip is not None and (host_matches(str(ip), e) or netguard.parse_ip(e) == ip))]
     if hits and not (host in data["allowed_hosts"] and all("*" in e for e in hits)):
         return hits[0]
     return None
@@ -711,6 +823,10 @@ def inject_into_raw_text(text: str, data: dict | None = None, mode: str = "crlf"
         return text
     if mode == "escape":
         return _inject_escaped(text, active)
+    # Blank lines in front (a paste artifact): the senders skip them, Raw sends them; the header goes in either way.
+    rest = text.lstrip("\r\n")
+    if len(rest) < len(text):
+        return text[:len(text) - len(rest)] + inject_into_raw_text(rest, data, mode)
     # The line ending of the head: a body may have another one (CRLF in a body under an LF head).
     eol = "\r\n" if text.partition("\n")[0].endswith("\r") else "\n"
     lines = text.split(eol)
@@ -732,8 +848,9 @@ def inject_into_raw_text(text: str, data: dict | None = None, mode: str = "crlf"
 def _inject_escaped(text: str, active: list[tuple[str, str]]) -> str:
     """inject_into_raw_text for Raw's escape syntax (``\\r\\n`` typed as text)."""
     flat = text.replace("\r", "").replace("\n", "")          # real newlines are ignored there
+    start = re.match(r"(?:\\r|\\n)*", flat).end()            # blank lines in front of the request line
     for end in ("\\r\\n\\r\\n", "\\n\\n"):
-        i = flat.find(end)
+        i = flat.find(end, start)
         if i != -1:
             eol = end[: len(end) // 2]
             esc = lambda v: v.replace("\\", "\\\\")

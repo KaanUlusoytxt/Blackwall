@@ -527,6 +527,9 @@ def test_wire_pipelined_requests_are_judged_on_every_path(hlab):
         req = f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n{hdr}\r\n\r\n{body}"
         r = hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "tls": False,
                                                  "request": req, "count": 1, "sync_mode": "last-byte", "timeout": 5})
+        if hdr.startswith("Transfer-Encoding"):      # refused earlier, for anyone: a race would rewrite its framing
+            assert r.status_code == 400 and "Transfer-Encoding" in r.json()["detail"], r.text
+            continue
         assert r.status_code == 403 or "no parameter allows it" in (r.json().get("error") or ""), r.text
     # Intruder (httpx): the body goes through the pool guard
     req = (f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\nX: §a§\r\nContent-Type: text/plain\r\n\r\n"

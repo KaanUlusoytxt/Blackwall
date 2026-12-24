@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import re
+from typing import Optional
 from urllib.parse import urlsplit
 
-from blackwall.agentpolicy.base import BadArgs, clean_text
-from blackwall.agentpolicy.facts import _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _url_target
+from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
+from blackwall.agentpolicy.facts import (
+    _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target,
+)
 from blackwall.agentpolicy.masking import _url_summary, redact
 
 _FOLDED = re.compile(r"""^header line kept as written: ['"](?: |\\t).*""", re.S)
@@ -17,10 +20,104 @@ def _reason(text: str) -> str:
     return redact(_FOLDED.sub("folded header line kept as written", text))
 
 
+class _Extras:
+    """What the engine adds to the requests of one call when they go out, for the approval: session rules, cookie jar
+    (names only), plugins, followed redirects. The global headers are among the headers shown (``facts._as_sent``)."""
+
+    def __init__(self, tool: str, jar, follow: bool = False, plugins_run: bool = True) -> None:
+        from blackwall import config, db, plugins, session
+        self.tool, self.follow, self.cfg = tool, follow, config.load()
+        self.rows, self.jar = [], session.jar_applies(self.cfg, tool, jar)
+        if self.jar:
+            conn = db.connect()
+            try:
+                self.rows = db.jar_list(conn)
+            finally:
+                conn.close()
+        self.macros: dict = {}
+        self.plugins = [p.id for p in plugins.current() if plugins._implements(p, "on_request")] if plugins_run else []
+
+    def _rules(self, host: str) -> list[str]:
+        from blackwall import session
+        out = []
+        for r in session.active_rules(self.cfg, self.tool, host) if self.tool != "race" else ():
+            if r["macro_id"] not in self.macros:
+                self.macros[r["macro_id"]] = session._macro_for(r)
+            macro = self.macros[r["macro_id"]]
+            if macro is not None:
+                what = f"macro '{clean_text(macro['name'], 60)}' ({len(macro.get('steps') or ())} requests)"
+                out.append(f"session rule '{clean_text(r['name'], 60)}': " + (
+                    f"{what} runs first; its values and cookies go into this request" if r["when"] == "always" else
+                    f"if the answer looks logged out, {what} runs and this request is sent again"))
+        return out
+
+    def notes(self, url: str, headers, names: bool = True) -> tuple[str, ...]:
+        """For one request. ``names`` False: without the names of the cookies (one of thousands, not shown itself)."""
+        import httpx
+        from blackwall import session
+        try:
+            u = httpx.URL(url)
+        except (httpx.InvalidURL, TypeError):
+            return ()                       # the engine refuses it
+        out = self._rules(u.host)
+        if self.jar:
+            now = ""
+            if names:
+                typed = {p.strip().partition("=")[0] for k, v in headers if str(k).lower() == "cookie" for p in str(v).split(";")}
+                got = [clean_text(n, 60) for n in session.pick_for_url(self.rows, u) if n not in typed]
+                now = ", now: " + (", ".join(got[:20]) + (f" and {len(got) - 20} more" if len(got) > 20 else "") or "none")
+            out.append(f"cookies of the cookie jar are added when it is sent{now}")
+        if self.plugins:
+            out.append("plugins may change it before it is sent: " + clean_text(", ".join(self.plugins), 200))
+        if self.follow:
+            out.append(f"up to {_hops(True) - 1} redirects are followed, to addresses in the scope that the target names")
+        return tuple(out)
+
+
+def _names(fact: dict, m, extra=()) -> Optional[str]:
+    """Why ``hostguard`` will refuse this request of a call for a name it addresses, or None. Known before a human is
+    asked: no approval changes it."""
+    from blackwall import hostguard
+    host = urlsplit(fact["connect"]).hostname or "" if "://" in fact["connect"] else ""
+    with hostguard.permitted(bool(m.allow_foreign_host)):
+        v = hostguard.check([*fact.get("names", ()), *extra], host, audit=False) if host else None
+    return redact(v.refused, 600) if v is not None and v.refused else None
+
+
+def _header_names(method: str, target: str, headers) -> list:
+    from blackwall import hostguard
+    try:
+        return hostguard.header_names(method, target, headers)
+    except UnicodeError:            # a lone surrogate: cannot be sent; the card shows it written out
+        return []
+
+
+def name_refusal(tool: str, m, facts: list[dict]) -> Optional[str]:
+    """The refusal the engine's endpoint will give this call for a Host header, request line or SNI (``_names``)."""
+    from fastapi import HTTPException
+    from blackwall import hostguard, tools
+    from blackwall.web import intruder_routes
+    if tool == "run_intruder":
+        try:
+            with hostguard.permitted(bool(m.allow_foreign_host)):
+                intruder_routes._intruder_template_names(m, *tools.parse_positions(m.request_text))
+        except HTTPException as exc:
+            return redact(exc.detail, 600)
+        return None
+    seen = {id(f["raw"]): f for f in facts if f.get("raw")}
+    return next((why for f in seen.values() if (why := _names(f, m))), None)
+
+
+def _line_note(line: str) -> str:
+    from blackwall import approvalview
+    shown = approvalview._visible(redact(approvalview._mask_line(line), 1000))
+    return f"request line as sent{' (cut)' if len(line) > 1000 else ''}: {shown}"
+
+
 def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     """(cost, facts, summary) of a Repeater call, from the engine's own plan (verbatim path or httpx)."""
     from fastapi import HTTPException
-    from blackwall import rawrequest
+    from blackwall import config, db, hostguard, httpsend, rawrequest
     eng = _engine()
     try:
         plan = eng._repeater_plan(m)
@@ -29,11 +126,11 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     cost = _hops(m.follow_redirects)
     if plan["verbatim"]:
         rq = plan["reqdata"]
-        norm = rq.raw.replace("\r\n", "\n").lstrip("\n")
-        line = norm.split("\n", 1)[0]
-        head = norm.partition("\n\n")[0]
-        # the bytes that go out: {{hex:}} / {{b64:}} markers in the body are expanded there
-        wire = rawrequest.build_wire(rq.raw, rq.update_content_length, plan.get("body"))
+        # Everything shown is read from the bytes that go out: the global headers are in, {{hex:}} / {{b64:}} markers
+        # in the body are expanded, and a lone CR has become the line end it is on the wire.
+        wire = rawrequest.build_wire(config.inject_into_raw_text(rq.raw), rq.update_content_length, plan.get("body"))
+        head, _, sent_body = wire.partition(b"\r\n\r\n")
+        line, *lines = [db.header_text(ln) for ln in head.split(b"\r\n")]
         loose = eng._raw_loose_headers(rq.raw)
         try:
             scheme, host, port = eng._repeater_target(rq.target, loose)
@@ -44,18 +141,21 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         if len(parts) < 2:
             raise BadArgs(f"invalid request line: {clean_text(line, 100)!r} (expected 'METHOD target [HTTP/x]')")
         why = ["sent byte for byte (verbatim path): " + "; ".join(list(dict.fromkeys(map(_reason, plan["reasons"])))[:4])]
-        sent_body = wire.partition(b"\r\n\r\n")[2]
-        fact = _fact(parts[0] if parts else "", line, connect, len(sent_body),
-                     [(k, v) for k, c, v in (h.partition(":") for h in head.split("\n")[1:]) if c], why,
+        target = rawrequest.line_target(line)
+        if line.split(" ") != [parts[0].upper(), target, "HTTP/1.1"]:        # the card's title does not say it
+            why.append(_line_note(line))
+        fact = _fact(parts[0], line, connect, len(sent_body),
+                     [(k, v) for k, c, v in (h.partition(":") for h in lines) if c], why,
                      # every line as it is, one without a colon too
-                     (_full_url(connect, parts[1]), [h.partition(":")[::2] for h in head.split("\n")[1:]], sent_body))
+                     (_full_url(connect, target), [h.partition(":")[::2] for h in lines], sent_body))
+        fact["names"] = hostguard.wire_names(wire)
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
         # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
         # in the body or after a zero Content-Length): charge every request line found in it
         cost = max(1, len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
     else:
-        headers = plan["headers"]
+        headers = _as_sent(plan["headers"], plan["body"])
         import httpx
         try:
             httpx.URL(plan["url"])
@@ -66,12 +166,17 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
             line = f"{plan['method']} {u.path or '/'}" + (f"?{u.query}" if u.query else "") + " HTTP/1.1"
         except ValueError:
             line = f"{plan['method']} ?"
-        facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), headers,
-                       raw=(plan["url"], headers, plan["body"] or b""))]
+        shown_h, why = _split_breaks(headers) if m.http2 else (headers, ())
+        facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), shown_h, why,
+                       raw=(plan["url"], shown_h, plan["body"] or b""))]
+        facts[0]["adds"] = _Extras("repeater", m.use_jar, m.follow_redirects).notes(plan["url"], headers)
+        facts[0]["names"] = _header_names(
+            plan["method"], httpsend.raw_target(plan["url"]).decode("ascii", "replace"), headers)
     f0 = facts[0]
     summ = {"connect": f0["connect"], "method": f0["method"], "url": _url_summary(m.url or m.target or ""),
             "headers": sorted({str(h[0]) for h in (m.headers or []) if h})[:20], "body_bytes": f0["body"],
-            "verbatim": bool(plan["verbatim"]), "follow_redirects": m.follow_redirects}
+            "verbatim": bool(plan["verbatim"]), "follow_redirects": m.follow_redirects,
+            **({"use_jar": True} if m.use_jar and not plan["verbatim"] else {})}
     return cost, facts, summ
 
 
@@ -84,14 +189,17 @@ AGENT_MAX_RANGE = 2000        # most values one numeric payload spec may produce
 
 def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     from blackwall import payloads, tools
+    from blackwall.web.intruder_routes import _not_as_written
     eng = _engine()
     for name, ms in (("delay_ms", m.delay_ms), ("jitter_ms", m.jitter_ms)):
         if ms > AGENT_MAX_DELAY_MS:
-            raise BadArgs(f"{name}={ms}: an agent attack may wait at most {AGENT_MAX_DELAY_MS} ms between requests")
+            raise RuleRefused(f"{name}={ms}: an agent attack may wait at most {AGENT_MAX_DELAY_MS} ms between requests")
     for spec in (m.payload_specs or []):          # before anything is generated or multiplied
         try:
             if isinstance(spec, dict) and spec.get("type") == "numbers" and payloads.count(spec) > AGENT_MAX_RANGE:
-                raise BadArgs(f"a numeric range may have at most {AGENT_MAX_RANGE} values for an agent")
+                raise RuleRefused(f"a numeric range may have at most {AGENT_MAX_RANGE} values for an agent")
+        except RuleRefused:
+            raise
         except (ValueError, TypeError) as exc:
             raise BadArgs(str(exc))
     try:
@@ -102,6 +210,8 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         raise BadArgs("no requests to generate (the payload lists may be empty)")
     if len(cases) > eng.MAX_REQUESTS:
         raise BadArgs(f"{len(cases)} requests; the limit is {eng.MAX_REQUESTS}")
+    from blackwall.web import intruder_routes
+    in_body = intruder_routes._body_positions(segments)
     rec_why: tuple = ()
     varies = None
     if rec:
@@ -110,7 +220,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         # rest as unknown unless the position lies wholly inside the body (then method and target are fixed).
         from blackwall import payloads
         try:
-            first = payloads.process_one(rec.get("initial") or "", rec.get("processing") or []) or ""
+            first = payloads.process_one(rec.get("initial") or "", rec.get("processing") or [], binary=in_body == [True]) or ""
         except (ValueError, TypeError, re.error) as exc:
             raise BadArgs(str(exc))
         cases = [[first] for _ in cases]
@@ -122,29 +232,40 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     from blackwall import approvalview
     facts = []
     shown: dict = {True: set(), False: set()}
+    extras, adds = _Extras("intruder", m.use_jar, m.follow_redirects), {}
+    refused: Optional[list] = None if m.http2 or rec else []
     for values in cases:
-        concrete = tools.build_request(segments, values)
+        concrete = intruder_routes._concrete(segments, values, in_body)
+        if refused is not None:             # until one request can be sent
+            refused = _not_as_written(concrete) or None
         connect = "?"
         try:
             _method, path, headers, _body = tools.parse_request(concrete)
             connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
         except ValueError:
             pass
-        fact = _fact_from_text(concrete, connect, rec_why)
+        fact = _fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2)
         # thousands of requests: only those a human will be shown keep their body, the others just their identity
         fact["same"] = approvalview.digest(fact)
         fact["varies"] = varies
         kept = shown[fact["unsafe"]]
+        if fact["same"] not in adds:
+            adds[fact["same"]] = extras.notes(*fact["raw"][:2], names=len(kept) < approvalview.MAX_REQUESTS)
+        fact["adds"] = adds[fact["same"]]
         if fact["same"] in kept or len(kept) >= approvalview.MAX_REQUESTS:
             fact["raw"] = None
         else:
             kept.add(fact["same"])
         facts.append(fact)
+    if refused:         # every row would end in this error: nobody is asked to approve it
+        raise BadArgs("Intruder cannot send any of these requests as written (" + "; ".join(map(_reason, refused[:4]))
+                      + "). send_request can send one byte for byte")
     per = _hops(m.follow_redirects)
     cost = len(cases) * per
     sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))
     summ = {"attack": m.attack, "payload_count": len(cases), "payload_sets": sizes[:10], "concurrency":
-            max(1, min(m.concurrency, eng.MAX_CONCURRENCY)), "follow_redirects": m.follow_redirects}
+            max(1, min(m.concurrency, eng.MAX_CONCURRENCY)), "follow_redirects": m.follow_redirects,
+            **({"use_jar": True} if m.use_jar else {})}
     return cost, facts, summ
 
 
@@ -158,11 +279,20 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
     host, port = tools.clean_host(m.host, m.port)
     scheme = "https" if (m.tls or m.sync_mode == "single-packet") else "http"
     connect = _connect(scheme, host or "?", port or (443 if scheme == "https" else 80))
-    facts = [_fact_from_text(t, connect) for t in texts]
+    single_packet, sni = m.sync_mode == "single-packet", (m.sni or "").strip()
+    extras = _Extras("race", m.use_jar, plugins_run=not single_packet)
+    facts = [_fact_from_text(t, connect, cfg=extras.cfg) for t in texts]
+    for f, text, (method, path, _h, _b) in zip(facts, texts, _parsed):
+        url, headers, _body = f["raw"]
+        f["adds"] = extras.notes(url, headers) + ((f"TLS SNI: {clean_text(sni, 200)}",) if sni else ())
+        line = text.lstrip("\r\n").split("\n", 1)[0].strip()
+        if not single_packet and re.search(r"[ \t]HTTP/1\.[02-9]$", line):        # the card's title does not say it
+            f["adds"] += (_line_note(line),)
+        f["names"] = _header_names(method, path, headers) + ([("TLS SNI", sni)] if sni else [])
     cost = len(texts) * copies
     if copies > 1:                                      # the single request is sent ``copies`` times
         facts = [dict(f) for f in facts for _ in range(copies)]
     summ = {"connect": connect, "groups": len(texts), "copies": copies, "sync_mode": m.sync_mode,
-            "payload_count": len([v for v in m.payloads if v != ""])}
+            "payload_count": len([v for v in m.payloads if v != ""]), **({"use_jar": True} if m.use_jar else {})}
     return cost, facts, summ
 AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery / intruder may ask between requests (more is refused)

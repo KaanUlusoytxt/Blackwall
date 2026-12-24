@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from blackwall import browser
+from blackwall.web import browser_routes
 
 
 class _Dead:
@@ -31,6 +32,7 @@ class _Alive:
 def launch(monkeypatch, tmp_path):
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
     monkeypatch.setattr(browser, "log_path", lambda: tmp_path / "browser.log")
+    monkeypatch.setattr(browser_routes, "_proxy_listening", lambda port: True)
     seen = {}
 
     def factory(proc):
@@ -195,6 +197,7 @@ def test_api_open_takes_an_optional_url(api, monkeypatch, tmp_path):
         seen["url"] = url
         return {"pid": 1, "url": url or "about:blank"}
     monkeypatch.setattr(browser, "open_browser", fake)
+    monkeypatch.setattr(browser_routes, "_proxy_listening", lambda port: True)
     assert api.post("/api/browser/open").status_code == 200 and seen["url"] is None  # the button: no body
     r = api.post("/api/browser/open", json={"url": "https://example.test/"})
     assert r.status_code == 200 and seen["url"] == "https://example.test/"

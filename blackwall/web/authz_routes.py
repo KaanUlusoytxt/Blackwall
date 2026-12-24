@@ -31,9 +31,11 @@ class AuthzIn(BaseModel):
     flow_ids: list[int] = Field(default_factory=list)
     host: Optional[str] = None
     path_prefix: Optional[str] = None
+    path_segment: bool = False     # path_prefix is a site map node: only this path and what is below it
     low_headers: str = ""          # "Cookie: session=..." lines for the low-privileged user
     low_from_flow_id: Optional[int] = None   # take the low-privileged session from this History flow
-    priv_from_flow_id: Optional[int] = None  # fresh privileged session for re-sent originals (same rule as low)
+    # fresh privileged session for re-sent originals and the swap_with_privileged replay (same rule as low)
+    priv_from_flow_id: Optional[int] = None
     low_header_names: list[str] = Field(default_factory=lambda: list(authz.AUTH_HEADERS))
     csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
     replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
@@ -59,7 +61,7 @@ def _stored_text(raw: bytes, headers: list) -> str:
 
 
 def _resp_of_row(r) -> Optional[active.Resp]:
-    if r is None or r["status_code"] is None or r["resp_body"] is None:
+    if r is None or r["status_code"] is None or r["resp_body"] is None or r["error"]:     # error: only part of it came
         return None
     raw = r["resp_plain"] if "resp_plain" in r.keys() and r["resp_plain"] is not None else r["resp_body"]
     hdrs = [(k, v) for k, v in json.loads(r["resp_headers"] or "[]")]
@@ -90,7 +92,8 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
             return stored, None
         sp = urlsplit(base.url)
         host = (sp.hostname or "").lower()
-        rows = conn.execute("SELECT * FROM flows WHERE host = ? AND method = ? AND id != ? AND status_code IS NOT NULL"
+        rows = conn.execute("SELECT * FROM flows WHERE host = ? AND UPPER(method) = ? AND id != ? AND status_code IS NOT NULL"
+                            " AND error IS NULL"
                             " AND source NOT IN ('blocked', 'scanner', 'intruder', 'authz') ORDER BY id DESC LIMIT 400",
                             (host, base.method.upper(), fid)).fetchall()
         for r in rows:
@@ -108,7 +111,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
 def _authz_session_flow(fid: int, body: AuthzIn):
     """(row, host, request headers, session headers) of the History flow an authz session is taken from
     (``low_from_flow_id`` / ``priv_from_flow_id``): Cookie, Authorization and CSRF/XSRF headers by
-    ``low_header_names`` / ``csrf_patterns``. Out of an agent's scope it is as absent as an unknown id."""
+    ``low_header_names`` / ``csrf_patterns``, and the ``authz.credential_header`` ones (no replay keeps the original's). Out of an agent's scope it is as absent as an unknown id."""
     conn = db.connect()
     try:
         r = db.get_flow_raw(conn, fid)
@@ -119,7 +122,8 @@ def _authz_session_flow(fid: int, body: AuthzIn):
         raise HTTPException(404, "Akış bulunamadı")
     _require_scope(host)
     fh = [(k, v) for k, v in json.loads(r["req_headers"] or "[]")]
-    return r, host, fh, authz.extract_session_headers(fh, body.low_header_names, body.csrf_patterns)
+    names = [*body.low_header_names, *(k for k, _ in fh if authz.credential_header(k))]
+    return r, host, fh, authz.extract_session_headers(fh, names, body.csrf_patterns)
 
 
 def _replay_allow_of(fid: int) -> "hostguard.Allow":
@@ -130,18 +134,22 @@ def _replay_allow_of(fid: int) -> "hostguard.Allow":
         conn.close()
 
 
-def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_requests: int, agent: bool) -> dict:
+def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_requests: int, agent: bool,
+                    low=(), names=None, path_segment: bool = False) -> dict:
     """The History requests an authz job replays: THE one selection, used by ``/api/authz`` and by the agent policy
     (``agentpolicy._authz_flows``), so the requests the policy judges (``unsafe_methods`` approval) are exactly the
     ones the engine sends. ``bases``: replayed, ``writes``: skipped (``skip_writes``), ``selected``: everything
     matched (before the cap), ``window``: ``rows_not_examined`` when the History row window was hit and
     ``flow_ids_not_read`` when more ids were named than are read, ``other_host``: how
-    many in-scope requests an agent's host-wide run leaves out because their URL names another host."""
+    many in-scope requests an agent's host-wide run leaves out because their URL names another host. ``low`` (the low
+    session's headers) and ``names`` (``low_header_names``) choose which recorded request of an endpoint a host-wide run
+    tests (``authz.session_rank``): both callers must pass the same."""
     # select everything first: requests cut by max_requests are counted and reported, never silently dropped
-    sb = ScanIn(flow_ids=list(flow_ids or []), host=host, path_prefix=path_prefix, max_requests=1_000_000)
+    sb = ScanIn(flow_ids=list(flow_ids or []), host=host, path_prefix=path_prefix, path_segment=path_segment,
+                max_requests=1_000_000)
     # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
     window: dict = {}
-    selected = _scan_bases(conn, sb, window)
+    selected = _scan_bases(conn, sb, window, lambda headers: authz.session_rank(headers, low, names))
     other_host = 0
     if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
@@ -184,8 +192,10 @@ async def api_authz(body: AuthzIn):
     # Its header values stay in this request handler (never in the job, which is served as JSON)
     priv: list[tuple[str, str]] = []
     priv_host = ""
+    priv_csrf: list = []
     if body.priv_from_flow_id is not None:
-        _r, priv_host, _fh, priv = _authz_session_flow(body.priv_from_flow_id, body)
+        r, priv_host, fh, priv = _authz_session_flow(body.priv_from_flow_id, body)
+        priv_csrf = authz.body_csrf_fields(r["req_body"], fh, csrf_rx)
         if not priv:
             raise HTTPException(400, "priv_from_flow_id: akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
     # Headers removed from every replay before the low session is added (and from the
@@ -208,7 +218,7 @@ async def api_authz(body: AuthzIn):
     conn = db.connect()
     try:
         sel = authz_selection(conn, body.flow_ids, body.host, body.path_prefix, body.skip_writes, body.max_requests,
-                              bool(netguard.agent_ctx.get()))
+                              bool(netguard.agent_ctx.get()), low, body.low_header_names, body.path_segment)
     finally:
         conn.close()
     selected, writes, bases, window, cap = sel["selected"], sel["writes"], sel["bases"], sel["window"], sel["cap"]
@@ -225,11 +235,12 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, "Taranacak istek bulunamadı")
         conn = db.connect()
         try:
-            raise nothing_to_scan(conn, ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix))
+            raise nothing_to_scan(conn, ScanIn(flow_ids=body.flow_ids, host=body.host, path_prefix=body.path_prefix,
+                                               path_segment=body.path_segment))
         finally:
             conn.close()
     skipped_rows = [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None,
-                     "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skipped_write": True,
+                     "unauth": None, "swap": None, "skipped": authz.SKIP_WRITE_WHY, "skip_code": "write", "skipped_write": True,
                      "flow_id": f} for f, b in writes[:cap]]
     cut, cut_log = selection_cut(window)
     if sel["other_host"]:
@@ -245,29 +256,42 @@ async def api_authz(body: AuthzIn):
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
+                        session_names=[n.lower() for n in body.low_header_names],
                         delay_ms=max(0, body.delay_ms), total=len(bases) + len(skipped_rows), rows=skipped_rows,
                         done=len(skipped_rows), selected=len(selected),
                         not_tested=len(selected_run) - len(bases), **cut,
                         **({"skipped_writes": len(writes)} if body.skip_writes else {}))
     job["log"].extend(cut_log)
 
+    async def test_one(client, fid, base) -> dict:
+        send = _sender(job, client, "authz", base.method, history=True)
+
+        def report(itype, b, evidence, r, confidence="firm"):
+            _record_tool_issue(job, itype, b.url, "authorization", evidence, r, fid, confidence)
+        names = [*body.low_header_names, *(k for k, _ in low if authz.credential_header(k))]
+        stored, own = _authz_history(fid, base, low, names, csrf_rx)
+        # a replay addresses a name outside the scope only when this agent sent the original with
+        # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
+        tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
+        try:
+            return await authz.test_request(job, base, send, report, stored, own, priv or None, priv_csrf)
+        finally:
+            hostguard.reset(tok)
+
     async def run():
+        failed = 0
         async with _tool_client() as client:
             for fid, base in bases:
                 if job["state"] != "running":
                     break
-                send = _sender(job, client, "authz", base.method, history=True)
-
-                def report(itype, b, evidence, r, confidence="firm", _fid=fid):
-                    _record_tool_issue(job, itype, b.url, "authorization", evidence, r, _fid, confidence)
-                stored, own = _authz_history(fid, base, low, body.low_header_names, csrf_rx)
-                # a replay addresses a name outside the scope only when this agent sent the original with
-                # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
-                tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
                 try:
-                    row = await authz.test_request(job, base, send, report, stored, own, priv or None)
-                finally:
-                    hostguard.reset(tok)
+                    row = await test_one(client, fid, base)
+                except Exception as exc:  # noqa: BLE001 - one odd answer must not cost the requests after it
+                    row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None, "low": None,
+                           "unauth": None, "swap": None, "error": f"{type(exc).__name__}: {exc}"[:300]}
+                    failed += 1
+                    if failed == 1:         # the same error on every request would push the other lines out
+                        job["log"].append(f"flow {fid} could not be judged, the run goes on: {row['error']}")
                 row["flow_id"] = fid
                 job["rows"].append(row)
                 job["done"] += 1

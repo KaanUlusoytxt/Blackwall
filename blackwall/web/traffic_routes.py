@@ -9,7 +9,9 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from blackwall import agentpolicy, config, coverage, db, intercept, netguard, tools
-from blackwall.web.common import _agent_may_read, _agent_may_read_flow, _csv, _require_scope
+from blackwall.web.common import (
+    TwoLanguageError, _agent_may_read, _agent_may_read_flow, _csv, _require_scope, other_project, refuse_bad_hosts,
+)
 from blackwall.web.oast_routes import _oast_hidden_for_caller, _oast_is_hidden
 
 router = APIRouter()
@@ -35,6 +37,7 @@ def api_flows(
     host: Optional[str] = None,
     port: Optional[int] = Query(None, ge=1, le=65535),
     path_prefix: Optional[str] = None,
+    path_segment: bool = False,
     after_id: Optional[int] = Query(None, ge=0),
     exclude: list[str] = Query(default=[]),
 ):
@@ -50,6 +53,7 @@ def api_flows(
                                  and (ui_filter is None or ui_filter(h)))
     conn = db.connect()
     try:
+        load = None if agent else db.project_load(conn)
         # an agent searches what it is shown (password values masked), never the stored value:
         # otherwise body_q / q would be an oracle for a masked password
         flows = db.list_flows(
@@ -57,7 +61,7 @@ def api_flows(
             status=_csv(status), sources=_csv(sources), exclude_sources=_csv(exclude_sources),
             hide_static=hide_static,
             params_only=params_only, highlighted_only=highlighted_only, host_filter=host_filter,
-            host=host, port=port, path_prefix=path_prefix, after_id=after_id, exclude=exclude,
+            host=host, port=port, path_prefix=path_prefix, path_segment=path_segment, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
             mask_url=agentpolicy.mask_url if agent else None,
             mask_headers=agentpolicy.search_headers if agent else None,
@@ -69,7 +73,8 @@ def api_flows(
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
     if agent:          # password values in a URL query are masked for an agent (History keeps them)
         flows = [agentpolicy.mask_flow_url(f) for f in flows]
-    return {"flows": flows}
+        return {"flows": flows}
+    return {"flows": flows, "project": load}       # a window sees here that another one opened a project
 
 
 @router.get("/api/coverage")
@@ -94,8 +99,10 @@ def api_coverage(host: Optional[str] = None, untested_only: bool = False,
 class Annotation(BaseModel):
     highlight: Optional[str] = None   # red | orange | yellow | green | blue | purple | None
     note: Optional[str] = None
+    project: Optional[str] = None     # the "project" of the list the id comes from: refused when another one is open now
 
 
+MAX_NOTE = 2000
 HIGHLIGHTS = {"red", "orange", "yellow", "green", "blue", "purple"}
 
 
@@ -103,9 +110,14 @@ HIGHLIGHTS = {"red", "orange", "yellow", "green", "blue", "purple"}
 def api_flow_annotate(flow_id: int, a: Annotation):
     if a.highlight and a.highlight not in HIGHLIGHTS:
         raise HTTPException(400, "Geçersiz renk")
+    if len(a.note or "") > MAX_NOTE:      # said, not cut: the end would be missing the next time
+        raise TwoLanguageError(400, f"Not en çok {MAX_NOTE} karakter olabilir (bu {len(a.note)}); kaydedilmedi",
+                               f"A note can be at most {MAX_NOTE} characters (this one has {len(a.note)}); it was not saved")
     conn = db.connect()
     try:
-        if not db.annotate_flow(conn, flow_id, a.highlight, (a.note or "")[:2000]):
+        if not db.annotate_flow(conn, flow_id, a.highlight, a.note or "", a.project):
+            if a.project is not None and a.project != db.project_load(conn):
+                raise other_project()
             raise HTTPException(404, "Akış bulunamadı")
     finally:
         conn.close()
@@ -179,13 +191,20 @@ def api_intercept_state():
 def api_intercept_settings(body: InterceptSettings):
     new = {k: v for k in ("requests", "responses", "hosts", "methods", "skip_ext")
            if (v := getattr(body, k)) is not None}
-    saved = config.update(lambda d: dict(d, intercept={**d["intercept"], **new}))["intercept"]
-    # Turning a phase off releases what is held in it (Burp behaviour).
+    refuse_bad_hosts(new.get("hosts"))
+    old: dict = {}
+
+    def change(d: dict) -> dict:
+        old.update(d["intercept"])
+        return dict(d, intercept={**d["intercept"], **new})
+    saved = config.update(change)["intercept"]
+    # Turning a phase off releases what is held in it (Burp behaviour). With Responses off a response may still be
+    # held, asked for with its request: only the change from on to off releases those.
     conn = db.connect()
     try:
         if not saved["requests"]:
             db.intercept_release(conn, "request")
-        if not saved["responses"]:
+        if old["responses"] and not saved["responses"]:
             db.intercept_release(conn, "response")
     finally:
         conn.close()

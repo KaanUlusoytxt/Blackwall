@@ -5,15 +5,114 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
+Second bug hunt: AI agents searched the whole app again; 289 confirmed bugs, nearly all fixed, with regression tests (`tests/test_hunt2_*.py`).
+
+Security
+- Scope: an entry that can match no host (a URL, a port, a path, an IP range) is refused and named instead of saved; before, a host excluded that way stayed reachable, for agents too. Such exclusions in an existing settings file are repaired on load; such an allowed entry must be corrected before the next save.
+- Scope: an excluded IP address is recognised in every spelling (long IPv6, decimal or hex IPv4, IPv4-mapped IPv6), and an excluded `faß.de` blocks both names it can stand for. An excluded `*shop.test` now also blocks `myshop.test`.
+- Scope import: an import that would leave the allow-list empty, and so let every host through, is refused (409). Families such as `*-staging.example.com`, IP ranges and remarks behind an address are read correctly, and the result names conflicts and paths.
+- A settings file that disappears while Blackwall runs is written back; before, the scope was silently turned off. To reset the settings, delete it while Blackwall is stopped.
+- An empty `BLACKWALL_LISTEN_HOST` means `127.0.0.1` and no longer opens the proxy and the UI on every interface; write `0.0.0.0` for that. The desktop window warns about a non-local address too.
+- A plugin can no longer send proxied traffic to a host outside the scope (403), and one that changes only the path no longer moves the request to the server named in the `Host` header. The WebSocket Repeater checks the scope for every message.
+- Agents: a redirect (307/308) no longer repeats a `DELETE`, `PUT` or `PATCH` at another address unless such methods are allowed, and a typed `Host` header does not cross to another origin.
+- Agents: a header hidden behind a lone CR (a method override, `Transfer-Encoding`, `Host`) is noticed in Race and HTTP/2 requests too: the call counts as state-changing and the hidden lines are shown on the approval card.
+- Agents: password values in browser addresses and host probe results are masked, and notes on OAST payloads are not shown to agents.
+
+Interface
+- Agent limits: an empty, negative or mistyped number ("2h", "5.000") is refused, in the form and in the API (400), instead of being saved as unlimited or as another number. Unknown policy settings are refused too.
+- Unsaved edits of the scope, network, DOM monitor and agent limits forms survive a look at another screen. A form whose settings could not be read cannot be saved over them.
+- The Scope screen names a rate limit line it cannot read, or a rate outside 0.1 to 1000 per second, and saves nothing. Other tools no longer cut numbers such as `1.000`.
+- After a page reload the tool screens show your running jobs again, with Cancel. A failed status poll no longer freezes a screen, a double click starts one job, and after an engine restart the buttons are freed.
+- Late answers no longer replace a newer History search, Decoder result or Intercept edit, and a failed search or Clear History is reported. A History note over 2000 characters is refused instead of cut.
+- Refused values name the field and the limit instead of `[object Object]`, and status lines and tool results follow a language switch.
+- Closing Blackwall while a target did not answer left an invisible process that kept attacking and locked the data folder. Jobs are ended first now and the process ends within seconds; a project that is being opened is finished first (at most 30 s).
+- Headless mode exits with status 1 when the proxy process has crashed. Open Browser says when the proxy is not listening (409), and a specific `--listen-host` works for all built-in browsers.
+
+Proxy and Intercept
+- Match & Replace: an invalid replacement is refused when saved (400), and a rule that fails is skipped alone and noted in History; before, it switched off all rules for that message. First-line and header rules also act on messages over 16 MiB.
+- When a rule, a plugin or Intercept changes or removes `Content-Encoding`, `Transfer-Encoding` or `Content-Length`, the body is encoded and framed to match. Make a deliberate mismatch in the Repeater.
+- Messages with trailers, answers after `103 Early Hints` or `100 Continue`, and answers without a body (HEAD, 1xx, 204, 304) pass correctly, also when a rule changes the status.
+- HTTP/2 requests show a `Host` line that can be changed in Intercept, by a rule or a plugin; before, an added `Host` made the request fail. A typed character such as ş no longer changes the other bytes of a binary body.
+- Intercept and DOM monitor host lists accept `[::1]`, `host:port` and URLs and refuse what names no host (400). Saving another Intercept setting no longer releases a held response.
+- Blackwall's own UI is not intercepted or rewritten any more; it froze when Intercept was turned on. The DOM monitor works on pages with a CSP in a `<meta>` tag and on pages the browser had cached.
+- Plugins: `sys.exit()`, malformed `fields`, a value of a wrong type or half an emoji no longer ends the proxy or breaks the Plugins screen; the error is shown at the plugin. Issues reported before an error are kept.
+- Network settings: impossible ports and unusable client certificates are refused, and pass-through patterns keep their case (`\D` was saved as `\d`).
+
+Repeater, Intruder and Raw
+- A response that never ends or is cut off keeps its status, headers and received part, with the reason (it shows as `ERR` in History). Event streams end at the request's timeout, other bodies after 60 s or four times the timeout, whichever is longer.
+- The rate limit per host also counts followed redirects, so tools that follow them get slower. The exact host wins, else the lowest matching pattern, in every spelling of the host.
+- The method is sent as typed (`get`, `pOST`), also for agents, and `OPTIONS *` works. Ports above 65535 are refused.
+- Send to Repeater from History goes to the server that was contacted; after an edited `Host` header it went, cookies included, to the host named there.
+- CRLF and lone CR in a text body are kept when a request is loaded into Repeater, Intruder or Race, as `{{hex:0d0a}}` markers. A request with `Transfer-Encoding` keeps normal lines in the Repeater.
+- Intruder: a target without a scheme means https, as in Repeater (it was http); write `http://` for a plain target. IPv6 targets work with a scope set.
+- Intruder: payload rules pass bytes on unchanged, search strings keep their spaces, and skip-if in a pitchfork attack drops the whole pair. A payload in the method or HTTP version that is not sent as written is an error row.
+- Intruder: a cancelled attack ends with its last answers and closing Blackwall no longer loses up to 100 rows. Stored responses are limited to 300 MB, oldest attack first, and dropped on a project change.
+- Session rules: a rule with no tool ticked applies to no tool (it applied to all). Uploads with a binary file get the fresh token, and only the named values of a JSON body change.
+- Cookie jar: a cookie for `.example.com` goes to subdomains, and macros respect *Record cookies*; with it off, a login macro may run again for every request. Response times leave out session macros and rate limit waits.
+- Race sends the request line as typed and refuses a request it would have to change (400, `Transfer-Encoding` for example). An answer that stopped early is no longer starred as the winner; Raw over HTTP/2 returns the whole response.
+
+Scanner and tools
+- Active scanner: when the target stops answering or answers 429 / 503, the lost requests are counted and the request is marked as not fully tested; before, it looked like a clean result. Cancelling in the middle of a page gives no finding.
+- Active scanner: finds XSS behind many escaped echoes, XXE in XML with a byte order mark or its own DOCTYPE, SSTI with digit grouping, and injection in JSON sent under another Content-Type. Scans can send more requests.
+- Active scanner: fewer false alarms from MongoDB ObjectId and duplicate key errors, shell quoting errors and `ORA-` lookalikes. A `javascript:` URL is firm only on an element that runs it.
+- Passive scanner: `X-Frame-Options`, `frame-ancestors` and HSTS count only when they have an effect, so some sites get new findings. Other charsets are read, and an echo in JSON is no longer reported as XSS.
+- Passive scanner: password forms are judged by where they really send. An HTTP page whose form posts to HTTPS is the new low issue `password-form-http`, no longer `cleartext-password`.
+- Clear + rescan keeps the findings of active tools and false-positive marks, and is refused (409) while passive scanning is off.
+- Authorization tester: a host-wide run no longer takes the low user's own or a logged-out request for the privileged one. Different redirects, empty answers, login pages with status 200 and refusals in JSON are no longer bypasses.
+- Authorization tester: `X-Auth-Token`, `X-Api-Key` and similar headers are removed from the replays, and `priv_from_flow_id` also works for swapped writes. More unclear results are `unknown`; one bad answer no longer ends the run.
+- Browser crawl: a click that opened another page could make the crawler submit that page's form (a delete form, say) or type the login into it. Only the form that was read is submitted, and `confirm()` is always answered with no.
+- DOM scanner: a listener that accepts only its own origin is no longer a confirmed XSS, dialogs no longer block pages, and a page that did not load is named. More than 20 URLs are refused (400).
+- Param Miner and content discovery: fewer false hits from pages that print their own URL, headers or form and from catch-all redirects. Param Miner stops and says so when the target limits, blocks, logs out or drops connections.
+- Site map: selecting `/user` no longer includes `/users-admin`, when listing, scanning or testing. Links with non-ASCII letters or a space are one entry, and coverage no longer counts a request that got no connection.
+- OAST: Stop fetches the last callbacks (up to 5 s longer), and a refused Start no longer empties the list. Opening or creating a project clears the old hits and notes.
+
+Findings and proof
+- Access proofs whose flows share one login (another language or workspace cookie, the same `X-Api-Key`) are refused, and the shared value is named.
+- Reflection proofs: a harmless tag such as `<b>` in page text no longer counts; the marker must bring an event handler or a script. `javascript:` URLs and `srcdoc` are reported as not judged.
+- A `state_change` proof without a reset flow reads the page 10 times (12 requests, up to 120 s), because a page with random text could pass by chance.
+- Retest says `inconclusive`, not `fixed`, when a session rule or global header changed the payload, session or object id. A proven finding stays proven when nothing was concluded, and your own verifications no longer use up the agent's 3.
+- Boolean and timing proofs work for XML, multipart and plain text bodies and payloads without spaces, and an OAST payload in the `Host` header can be verified.
+
+Agent and MCP
+- The approval card shows everything that is sent: global headers, jar cookies (names), session rules, plugins, redirects and TLS SNI. A call the engine would refuse anyway is refused without asking, and an approval is not used up when nothing was sent.
+- Running agent jobs stop when the token's time budget is over, and open approvals of an ended token disappear. A call that an agent rule refuses counts as blocked; one with unreadable arguments does not.
+- `run_intruder` returns the answers still on their way after `max_wait` (it can take up to 17 s longer) and says how many requests were `sent`. `send_request` says when it stopped at 10 redirects.
+- `run_authz` refuses malformed `low_headers` and `replace` entries, `get_history` takes `%` and `_` as plain characters, and `jwt_sign` no longer adds `typ` to a header you give.
+- Browser tools: `browser_click` warns when another element received the click, `browser_open` resizes an open window, and clipped text or screenshots say so. `browser_eval` returns BigInt, NaN and Infinity as text.
+
+Cage
+- `--ro` for a path in the work dir (`--ro .git`) now protects it; it was ignored without a word. So `git commit` in the cage fails with it; a file with another hard link gives a warning.
+- Every Ctrl+C reaches the command and one no longer ends the cage; the third in quick succession does, after 5 s if needed. A closed terminal gives the command the same 5 s.
+- `./tool` is looked up where you are, also with `--workdir`, and `$PWD` is the work dir. `--home-keep` outside `--home-from` is refused (125), and links that lead nowhere in the cage are named.
+- `blackwall hunt`: the first Ctrl+C or a closed terminal gives the agent up to 25 s for its report, a second Ctrl+C kills it. After `finish` it can only record findings, and a target with an unusable port is refused (125).
+
+Projects and data
+- Saving or uploading over a project file that the open project did not come from asks first. In the API it is a 409 unless `overwrite` is true, so scripts need that flag.
+- After Clear History, save and open, new requests no longer take the ids of deleted ones; before, findings and reports could show another site's request as evidence.
+- When one window opens a project the others follow, and unsaved changes in them are dropped. Repeater tabs changed in two windows are merged instead of overwritten.
+- Two saves at once no longer leave a broken file, and a full disk or locked database is reported as that (409) with nothing changed. A request still waiting when the project changes is not stored in the new one.
+- A HAR import leaves out HTTP/2 pseudo-headers, so those requests can be sent and scanned.
+
+Reports
+- Report draft: the curl line sends the recorded request (`../`, `{}`, a forged `Host`, a body starting with `@`, which made curl upload a local file). The download holds your edits.
+- Report draft: private keys, passwords, tokens, API keys and session values are masked in headers, bodies, URLs and evidence. Check bodies and URLs yourself before you send it.
+- CSRF PoC, Comparer, JWT and Decoder: a field named `submit` works, large lists compare quickly, key recovery no longer freezes the engine, and a payload is signed as typed. Text that is not base64 is an error, also in payload rules and the MCP `decode` tool.
+
+Known limits
+- Proxy and tools: a plugin hook that blocks still stalls the proxy (it is named in the plugin log). The client certificate is used by the proxy only, Race cannot send a hand-written chunked request, and a lone LF in a multipart body goes out as CRLF.
+- Authorization tester: a session value that changes on every answer cannot be told from another user's, so name the privileged flows in `flow_ids`.
+- Proofs: three real accounts behind a shared Basic or API-key gate are refused when the session cookie has an unknown name. A page with random text can still pass `state_change` by chance (about 1 in 1000 without a reset flow, 1 in 64 with one).
+- Other tools: the DOM scanner does not prove listeners that check `window.top` or `window.opener`, a non-ASCII host used in Repeater or Intruder can show as a second host in the site map, and `cage --home-from` names linked `CLAUDE.md` files and skills but does not copy them.
+
 Bug hunt on the whole code base: AI agents searched for bugs group by group, others fixed and checked them, with regression tests (`tests/test_hunt_*.py`).
 
 Security
 - An agent's `DELETE`, `PUT` and `PATCH` requests, and requests of an unusual form that can carry another one (`Transfer-Encoding`, two `Host` lines, a hand-set `Content-Length`), now wait for your approval by default (before: allowed and logged). On the agent browser and in the cage's proxy, which cannot wait, `DELETE`, `PUT` and `PATCH` are refused and the agent is told to use `send_request`; this also holds for what you click in the agent's own browser window. An existing settings file is switched to **Ask** too, because it says `allow` whether you chose that or not; if you set it to Allow on the Agent and approvals screen again, it stays. `blackwall hunt` says at the start that such requests will wait. Such a request to a host outside the scope is refused at once instead of asking you first.
 - The database (captured traffic with sessions and passwords), saved projects, exports, the settings file, the browser log and the example signing plugin's secret could be read by other users of the computer. They are created for you alone now (0600), and existing ones are fixed when Blackwall starts. A copy of the example signing plugin installed earlier still creates its file the old way: delete `request_signer.py` from your plugins folder and install the examples again. If you shared one of them with a group on purpose, set that again on a copy.
 - The messages for a missing `desktop` or `hunt` extra told you to install `blackwall` by name. On PyPI that name belongs to another project. They now give this repository's address.
-- `blackwall cage` and `hunt`: the raw tunnel to `api.anthropic.com` is gone. Code in the cage could use it with an API key of its own, or have Anthropic's servers fetch a URL, to carry data out. The API is now reached through a model gate outside the cage that lets only plain model requests through. The real API key or Claude login never enters the cage (environment, `--home-from` files): the command holds a placeholder. `cage_allow_hosts` is empty by default, and an Anthropic host in it (older settings), in TLS pass-through or as an address opens no tunnel for agents. Changes you may notice: WebSearch does not work in the cage, WebFetch only with `skipWebFetchPreflight`, `apiKeyHelper` is not used there, logins of remote MCP servers are not copied, and a `CLAUDE_CONFIG_DIR` outside your home or under `--ro` is used as a cleaned copy (writes there are lost at exit). Other base addresses, Bedrock and Vertex work as before. See README, "Agent cage".
+- `blackwall cage` and `hunt`: the raw tunnel to `api.anthropic.com` is gone. Code in the cage could use it with an API key of its own, or have Anthropic's servers fetch a URL, to carry data out. The API is now reached through a model gate outside the cage that lets only plain model requests through. The real API key or Claude login never enters the cage (environment, `--home-from` files): the command holds a placeholder. `cage_allow_hosts` is empty by default, and an Anthropic host in it (older settings), in TLS pass-through or as an address opens no tunnel for agents. Changes you may notice: WebSearch does not work in the cage, WebFetch only with `skipWebFetchPreflight`, `apiKeyHelper` is not used there, logins of remote MCP servers are not copied, and a `CLAUDE_CONFIG_DIR` outside your home or under `--ro` is used as a cleaned copy (writes there are lost at exit). Other base addresses, Bedrock and Vertex work as before. See docs/agent-safety.md, "Agent cage".
 - `blackwall cage` and `hunt`: a command could leave a Python module (`ctypes.py`, say) in its work dir, and the next cage started from that directory ran it **outside** the cage, with your rights. The launcher's helpers no longer load modules from the current directory or your `PYTHONPATH`. The same with an `unshare` or `git` left in a work dir's `.venv/bin` or `node_modules/.bin` that is in your `PATH`: both now come from the system's directories.
-- `blackwall cage`: what a command leaves in its work dir no longer gives the next cage more than the first one had. Work dirs are remembered (`cage-workdirs.jsonl` in the data directory). The cage does not start when Claude's directory (`CLAUDE_CONFIG_DIR`, `~/.claude`) or `--home-from` lies in one of them, or when a link there leads `--ro`, the work dir (also the current directory, if you changed to it through that link) or the command to something hidden; name the target itself if you mean it (a venv on a uv Python: `--ro ~/.local/share/uv/python`). Of the file `SSL_CERT_FILE` names only the certificates are passed on, and the model gate takes none from a work dir. Files that cannot be read are not copied by `--home-from`. A path that another cage swaps while this one starts is noticed, also where something is mounted: a directory of a command's choice could come to lie over a system one, and its programs ran with the helper's rights over the cage. See README, "What an earlier cage left".
+- `blackwall cage`: what a command leaves in its work dir no longer gives the next cage more than the first one had. Work dirs are remembered (`cage-workdirs.jsonl` in the data directory). The cage does not start when Claude's directory (`CLAUDE_CONFIG_DIR`, `~/.claude`) or `--home-from` lies in one of them, or when a link there leads `--ro`, the work dir (also the current directory, if you changed to it through that link) or the command to something hidden; name the target itself if you mean it (a venv on a uv Python: `--ro ~/.local/share/uv/python`). Of the file `SSL_CERT_FILE` names only the certificates are passed on, and the model gate takes none from a work dir. Files that cannot be read are not copied by `--home-from`. A path that another cage swaps while this one starts is noticed, also where something is mounted: a directory of a command's choice could come to lie over a system one, and its programs ran with the helper's rights over the cage. See docs/agent-safety.md, "What an earlier cage left".
 - A TLS greeting that arrives in two parts no longer breaks an allowed tunnel on the agent listener.
 - A settings file that is damaged or cannot be read no longer turns the scope off: the last good settings stay, or nothing is in scope (and the agent cage opens no tunnel) and the reason is told. Until the scope is saved again (or turned off), other settings are not saved over that file and the reason is told (in the Scope tab too); the save that replaces it keeps the old file as `blackwall_config.json.damaged`, and is refused when no copy can be kept. The file is replaced in one step, two settings saved at the same time are both kept, and relative `BLACKWALL_*` paths name the same file in the engine and the proxy.
 - `blackwall cage` with a command directly in `/tmp` (or `--ro /tmp`) gave it the host's real `/tmp`, writable. Only the command's file is visible now, and `/tmp`, `/var/tmp`, `/dev/shm` and `/run` are refused as `--ro` and work dir. Where the settings file is a symlink, the directory it leads to is hidden too.

@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, browser, db, jscrawl, netguard, target
+from blackwall import agentpolicy, browser, db, jscrawl, launch, netguard, target
 from blackwall.web.common import (
     MAX_REQUESTS, _agent_may_read, _agent_may_read_flow, _proxy_listening, _require_scope, _target_url,
 )
@@ -178,7 +178,7 @@ async def api_crawl(c: CrawlIn):
 def _start_js_crawl(c: "CrawlIn", u: httpx.URL) -> dict:
     port = int(os.environ.get("PROXY_PORT", "8080"))
     if not _proxy_listening(port):
-        raise HTTPException(409, f"The browser crawl runs through Blackwall's proxy, but nothing listens on 127.0.0.1:{port}.")
+        raise HTTPException(409, f"The browser crawl runs through Blackwall's proxy, but nothing listens on {launch.proxy_host()}:{port}.")
     if not browser.find_browser():
         raise HTTPException(404, "No Chromium/Chrome found on the system (install chromium or google-chrome).")
     if c.login_url:
@@ -190,18 +190,18 @@ def _start_js_crawl(c: "CrawlIn", u: httpx.URL) -> dict:
         max_clicks=max(0, min(c.max_clicks, 50)), login_url=c.login_url or None,
         username=c.username, _password=c.password, pages=[], queued=0, skipped=0, log=[])
     job = TARGET_JOBS[job_id]
-    asyncio.create_task(_run_js_crawl(job, f"http://127.0.0.1:{port}"))
+    asyncio.create_task(_run_js_crawl(job, f"http://{launch.proxy_host()}:{port}"))
     return {"job_id": job_id, "engine": "browser"}
 
 
 @router.post("/api/target/discover")
 async def api_discover(d: DiscoverIn):
     u = _target_url(d.base_url)
-    path = u.path or "/"
+    path = u.raw_path.split(b"?", 1)[0].decode("ascii") or "/"      # as sent: %2F is no "/", %23 no fragment
     if not path.endswith("/"):
         # ".../file.ext" -> its directory; ".../dir" -> ".../dir/"
         path = path.rsplit("/", 1)[0] + "/" if "." in path.rsplit("/", 1)[-1] else path + "/"
-    base = str(u.copy_with(path=path, query=None, fragment=None))
+    base = str(u.copy_with(raw_path=path.encode("ascii"), fragment=None))
     try:
         words, exts = _discover_words(d)
     except ValueError as exc:

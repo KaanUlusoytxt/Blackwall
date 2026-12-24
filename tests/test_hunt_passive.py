@@ -382,6 +382,7 @@ def test_an_error_on_one_page_keeps_the_scan_and_its_findings(conn, monkeypatch)
         def __exit__(self, *a): pass
         def new_page(self): return "s"
         def call(self, *a, **k): return {}
+        def alive(self): return True
 
     def scan(self, url):
         self.report("dom-xss", url, "location.hash", "innerHTML", "ran", "certain", "p")

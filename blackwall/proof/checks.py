@@ -1,6 +1,7 @@
 """The static rules a proof must meet against its stored flows before anything is sent."""
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from typing import Optional
@@ -9,8 +10,8 @@ from urllib.parse import urlsplit
 from blackwall.proof.base import MAX_BODY, ProofError
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
-    _body_params, _col, _headers_of, _origin_of, _session_identity, _shown, bind_reason, identity_only_variant,
-    one_param_variant, plain_read, state_param_diff,
+    _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
+    identity_only_variant, one_param_variant, plain_read, same_host, shared_login, state_param_diff, wire_path,
 )
 from blackwall.proof.markers import _MarkerText, _SENT_BY, marker_in_request, marker_sent, marker_written
 from blackwall.proof.boolean import _check_boolean
@@ -23,6 +24,18 @@ def _num_in(value: str, x: float) -> bool:
     13 / 3.5 / 0.03)."""
     t = str(int(x)) if x == int(x) else repr(x)
     return re.search(r"(?<![\d.])0*" + re.escape(t) + r"(?:\.0+)?(?![\d]|\.\d)", value) is not None
+
+
+def _changed_part(base: str, value: str) -> str:
+    """The part of ``value`` that differs from ``base``, widened to whole numbers (SLEEP(10) / SLEEP(12): 12, not 2)."""
+    p = len(os.path.commonprefix([base, value]))
+    s = len(os.path.commonprefix([base[p:][::-1], value[p:][::-1]]))
+    end = len(value) - s
+    while p > 0 and value[p - 1] in "0123456789.":
+        p -= 1
+    while end < len(value) and value[end] in "0123456789.":
+        end += 1
+    return value[p:end]
 
 
 def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None,
@@ -48,7 +61,7 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         r = rows[prim]
         pu = urlsplit(str(r["url"]))
         got = (str(r["scheme"]).lower(), str(r["host"]).lower(), int(r["port"]), pu.path or "/")
-        if got != (scheme, host, port, path):
+        if (got[0], got[2], wire_path(got[3])) != (scheme, port, wire_path(path)) or not same_host(got[1], host):
             raise ProofError(f"flow {prim} is {got[0]}://{got[1]}:{got[2]}{got[3]}, the finding is "
                              f"{scheme}://{host}:{port}{path}: the proof must replay the finding's own request")
     kind = proof["kind"]
@@ -83,8 +96,11 @@ def _check_one_param(proof: dict, rows: dict) -> None:
             if not ch:
                 raise ProofError(f"the {what} flow {proof[key]} must be the baseline flow {proof['baseline_flow_id']} "
                                  f"with ONE parameter value changed: {why}")
-            if not _num_in(ch[2], d * mult):
-                raise ProofError(f"the changed value of the {what} ({ch[0]} = {_shown(ch[0], ch[2], ch[1])[:80]!r}) must "
+            ov, v = _plain_value(base, ch[0]), _plain_value(rows[proof[key]], ch[0])
+            if ch[0] == "body":             # a number elsewhere in an XML / multipart / text body is not the delay
+                v = _changed_part(ov, v)
+            if not _num_in(v, d * mult):
+                raise ProofError(f"the changed value of the {what} ({ch[0]} = {_scrub(_shown(ch[0], v, ov))[:80]!r}) must "
                                  f"contain the delay "
                                  f"{d * mult:g} (e.g. SLEEP({d * mult:g})): the claimed delay has to be what was asked for")
             names.add(ch[0])
@@ -132,6 +148,7 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
         return
     oid = proof.get("owner_flow_id")
     mine = _session_identity(a)
+    people = [rows[i] for i in (fid, cid, oid) if i]
     if cid is None and mine:
         raise ProofError(f"proof.control_flow_id is required: flow {fid} carries a session, so the control is the same "
                          f"request sent with another identity that must NOT see the marker")
@@ -158,6 +175,10 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
         if ctl == mine:
             raise ProofError(f"the control flow {cid} has the same session as the exploit flow {fid}: the control must "
                              f"be a third logged-in account")
+        if (why := shared_login(a, b, people=people)):
+            raise ProofError(f"the control flow {cid} carries {why} as the exploit flow {fid}, so it is the same login "
+                             f"with other cookies / headers: the control must be a third logged-in account. "
+                             + _SHARED_HINT)
     # Ownership witness: an access bug is "identity A sees data of identity B". Without B's own view of the data
     # the engine cannot tell it from A seeing A's own data (a profile, a debug page showing the caller's session).
     if not oid:
@@ -177,6 +198,10 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     if owner == mine:
         raise ProofError(f"the owner flow {oid} has the same identity as the exploit flow {fid}: this data appears to "
                          f"belong to the identity that requests it. " + OWNER_HOWTO)
+    if mine and (why := shared_login(a, o, people=people)):
+        raise ProofError(f"the owner flow {oid} carries {why} as the exploit flow {fid}, so it is the same login with "
+                         f"other cookies / headers (a language, a workspace): this data appears to belong to the "
+                         f"identity that requests it. {_SHARED_HINT}. " + OWNER_HOWTO)
     if str(o["method"]).upper() == str(a["method"]).upper() and str(o["url"]) == str(a["url"]) \
             and (o["req_body"] or b"") == (a["req_body"] or b""):
         raise ProofError(f"the owner flow {oid} is the exploit request itself sent with another identity: two "
@@ -185,6 +210,9 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     if cid is not None and _session_identity(b) == owner:
         raise ProofError(f"the control flow {cid} has the session of the data owner (flow {oid}): the owner may see "
                          f"its own data; the control must be a third logged-in account")
+    if cid is not None and (why := shared_login(b, o, people=people)):
+        raise ProofError(f"the control flow {cid} carries {why} as the owner flow {oid}, so it is the owner's login: "
+                         f"the control must be a third logged-in account. " + _SHARED_HINT)
     stored = _col(o, "resp_plain")
     if stored is None:
         stored = _col(o, "resp_body")
@@ -210,6 +238,8 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
                          f"data it is. Pick text of the owner's that contains no value you sent")
 
 
+_SHARED_HINT = ("If that value is no login (the same for every account), send the flows again without it. If "
+                "the site refuses them then, record the finding without a proof: a human reads the evidence")
 OWNER_HOWTO = ("Give owner_flow_id: a request you sent with the OWNER's session (another account than the exploit "
                "identity) to a page where the owner sees its OWN data by its session (its profile, its order list, its "
                "default page), whose answer holds the marker; the engine replays it as the owner (marker present) "

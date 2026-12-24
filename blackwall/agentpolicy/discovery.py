@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from blackwall.agentpolicy.base import BadArgs
+from blackwall.agentpolicy.base import BadArgs, RuleRefused
 from blackwall.agentpolicy.facts import _engine
 from blackwall.agentpolicy.masking import _url_summary
 from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS
@@ -48,6 +48,7 @@ def _delay_refusal(b: dict) -> Optional[str]:
 
 def crawl_refusal(b: dict) -> Optional[str]:
     """Why an AGENT may not start this crawl (``b``: the validated CrawlIn as a dict), or None."""
+    from blackwall import target
     if b.get("js"):
         return ("the browser crawler (js=true) is not available to an agent: its Chromium sends through the "
                 "proxy listener, outside the agent's send limits. Use the plain crawler (js=false).")
@@ -64,7 +65,12 @@ def crawl_refusal(b: dict) -> Optional[str]:
         exclude = agent_crawl_exclude(b.get("exclude"))
     except ValueError as exc:
         return str(exc)
-    if re.search(exclude, str(b.get("start_url") or "").strip()):   # the start page too, not only queued links
+    start = str(b.get("start_url") or "").strip()
+    if target.exclude_matcher(exclude, whole_url=True)(start):   # the start page too, not only queued links
+        origin = re.match(r"[^:/]*://[^/?#]*", start)
+        if origin and re.search(exclude, origin.group()):
+            return ("start_url matches the crawl exclusion (logout / sign-out / delete ... or one of your terms) in its "
+                    "host name: an agent cannot crawl this host. Use send_request, or ask the user to crawl it.")
         return ("start_url matches the crawl exclusion (logout / sign-out / delete ... or one of your terms): an "
                 "agent crawl never fetches such a URL. Start from another page.")
     return None
@@ -105,11 +111,11 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
 
 
 def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
-    """(cost, summary) of an agent crawl / content discovery; BadArgs if the agent rules refuse it."""
+    """(cost, summary) of an agent crawl / content discovery; RuleRefused if the agent rules refuse it."""
     if tool == "crawl":
         why = crawl_refusal(b)
         if why:
-            raise BadArgs(why)
+            raise RuleRefused(why)
         cost = crawl_cost(b)
         return cost, {"start_url": _url_summary(b.get("start_url") or ""), "max_pages": b.get("max_pages"),
                       "max_depth": b.get("max_depth"), "robots": bool(b.get("robots")),
@@ -120,7 +126,7 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
         raise BadArgs(str(exc))
     why = discover_refusal(b, words, exts)
     if why:
-        raise BadArgs(why)
+        raise RuleRefused(why)
     cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
     return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
                   "words": len(words), "extensions": exts[:10], "max_requests_est": cost}

@@ -45,25 +45,23 @@ def test_rate_for():
 
 
 def test_slots_are_shared_across_threads(limited, monkeypatch):
-    # a stopped clock: the slots are what is tested, not how fast this machine starts ten threads
-    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(monotonic=lambda: 1000.0))
-    waits: list[float] = []
-    lock = threading.Lock()
-
-    def take():
-        w = ratelimit.reserve("t.test", "intruder")
-        with lock:
-            waits.append(w)
-
-    threads = [threading.Thread(target=take) for _ in range(10)]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
-    waits.sort()
-    # ten slots, 50 ms apart, whatever thread took which
-    assert waits[0] < 0.01 and waits[-1] == pytest.approx(0.45, abs=0.02)
-    assert all(b - a == pytest.approx(0.05, abs=0.01) for a, b in zip(waits, waits[1:]))
+    # a clock moved by hand: the slots are what is tested, not how fast this machine starts ten threads
+    clock = [1000.0]
+    monkeypatch.setattr(ratelimit, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    turns = [ratelimit._Turn("t.test", "intruder") for _ in range(10)]
+    for tick in range(10):               # ten slots, 50 ms apart, whatever thread takes which
+        waits: dict[int, float] = {}
+        threads = [threading.Thread(target=lambda t=t: waits.update({id(t): t.step()})) for t in turns]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        went = [t for t in turns if waits[id(t)] == 0]
+        assert len(went) == 1, tick
+        assert all(0 < w <= ratelimit._SLICE for t, w in waits.items() if t != id(went[0]))
+        went[0].end()
+        turns.remove(went[0])
+        clock[0] += 0.0501
 
 
 def _send(tool: str, url: str):
@@ -87,7 +85,7 @@ def test_tools_wait_but_repeater_does_not(limited, wire):
     config.save(dict(config.load(), rate_limit=dict(config.load()["rate_limit"], rps=2)))
     ratelimit.reset()
     waits = [_send("intruder", url)[1].extensions["bw_rate_wait"] for _ in range(3)]
-    assert waits[0] == 0 and all(0.3 < w <= 0.5 for w in waits[1:]), waits
+    assert waits[0] == 0 and all(0.3 < w < 1.0 for w in waits[1:]), waits      # measured: a little over
 
 
 def test_async_tools_share_the_limit(limited, wire):

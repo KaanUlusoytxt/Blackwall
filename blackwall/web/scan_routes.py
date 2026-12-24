@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import uuid
@@ -77,12 +78,22 @@ def api_issue_status(issue_id: int, body: IssueStatus):
 
 @router.delete("/api/issues")
 def api_issues_clear(rescan: bool = False):
+    """Delete every issue. ``rescan``: only what the passive scan of History brings back; the findings of the active
+    tools and the false-positive marks stay."""
+    if rescan and not config.load()["scanner"]["passive"]:
+        raise TwoLanguageError(409, "Pasif tarama kapalı: yeniden tarama yapılmaz, hiçbir bulgu silinmedi. Önce pasif "
+                                    "taramayı açın.",
+                               "Passive scanning is off: nothing would be scanned again, so no finding was deleted. "
+                               "Turn passive scanning on first.")
     conn = db.connect()
     try:
         passive.init(conn)
-        n = conn.execute("DELETE FROM issues").rowcount
         if rescan:
+            n = conn.execute("DELETE FROM issues WHERE origin = 'passive' AND status != 'false_positive'").rowcount
+            conn.execute("UPDATE issues SET count = 0 WHERE origin = 'passive'")      # they are counted again
             passive.reset(conn)
+        else:
+            n = conn.execute("DELETE FROM issues").rowcount
     finally:
         conn.close()
     return {"deleted": n}
@@ -107,6 +118,7 @@ class ScanIn(BaseModel):
     flow_ids: list[int] = Field(default_factory=list)
     host: Optional[str] = None             # or: every request under host (+ path_prefix)
     path_prefix: Optional[str] = None
+    path_segment: bool = False             # path_prefix is a site map node: only this path and what is below it
     # sspp changes server state (poisons Object.prototype), so it runs only when asked for by name
     checks: list[str] = Field(default_factory=lambda: [c for c in active.CHECKS if c != "sspp"])
     insertion_points: list[str] = Field(default_factory=lambda: list(active.IP_KINDS))
@@ -127,7 +139,7 @@ _SCAN_MAX_ROWS = 20000       # ...and examines at most this many (static files a
 MAX_FLOW_IDS = 500           # the first flow_ids of a call that are read
 
 
-def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[int, active.Base]]:
+def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None) -> list[tuple[int, active.Base]]:
     """Distinct, non-static, non-tool requests to scan, newest first.
 
     Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
@@ -135,8 +147,12 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
     max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]. The flow_ids past
     the first MAX_FLOW_IDS are not read: info["flow_ids_not_read"]. Named flows left out because an earlier one has the
     same endpoint and parameter names: info["merged_duplicates"] (in-scope hosts only: an agent is not told that a
-    flow on another host exists)."""
-    out, seen = [], set()
+    flow on another host exists). ``rank`` (request headers -> number, the authorization tester's): in host mode the
+    request with the highest one stands for its endpoint, the newest among equals, and the requests with other values
+    left out for it are counted as merged_duplicates too."""
+    out: list = []
+    seen: dict[str, list] = {}      # key -> [index in out, rank, digests of the requests seen (ranked host mode)]
+    ranked = rank is not None and not body.flow_ids
 
     def take(r) -> bool:          # False once max_requests is reached
         if r["source"] in _SCAN_SKIP_SOURCES or db._ext(r["path"]) in db.STATIC_EXT:
@@ -145,11 +161,18 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
         headers, sent = db.resend_decoded(r["source"], headers, r["req_body"])
         b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=sent)
         key = active.request_key(b.method, b.url, b.body, b.ctype)
+        level = rank(b.headers) if ranked else 0
+        same = hashlib.sha256(repr((b.url, b.body or b"")).encode("utf-8", "surrogatepass")).digest() if ranked else b""
         if key not in seen:
-            seen.add(key)
+            seen[key] = [len(out), level, {same}]
             out.append((r["id"], b))
-        elif body.flow_ids and info is not None and config.host_in_strict_scope(httpx.URL(b.url).host or ""):
+            return len(out) < body.max_requests
+        if (body.flow_ids or ranked and same not in seen[key][2]) and info is not None \
+                and config.host_in_strict_scope(httpx.URL(b.url).host or ""):
             info["merged_duplicates"] = info.get("merged_duplicates", 0) + 1
+        seen[key][2].add(same)
+        if level > seen[key][1]:
+            out[seen[key][0]], seen[key][1] = (r["id"], b), level
         return len(out) < body.max_requests
 
     if body.flow_ids:
@@ -163,8 +186,9 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None) -> list[tuple[i
         where = f"host = ? AND source NOT IN ({','.join('?' * len(_SCAN_SKIP_SOURCES))})"
         args: list[Any] = [body.host, *_SCAN_SKIP_SOURCES]
         if body.path_prefix and body.path_prefix != "/":
-            where += " AND path LIKE ? ESCAPE '\\'"
-            args.append(body.path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+            cond, more = db.path_filter("path", body.path_prefix, body.path_segment)
+            where += f" AND {cond}"
+            args += more
         examined, last_id, full = 0, None, False
         while examined < _SCAN_MAX_ROWS and not full:
             w, a = (where, args) if last_id is None else (where + " AND id < ?", [*args, last_id])
@@ -198,10 +222,10 @@ def nothing_to_scan(conn, body: ScanIn) -> TwoLanguageError:
         rows = [r for r in found if r is not None]
         missing = len(ids) - len(rows)
     else:
-        rows, missing = conn.execute("SELECT source, path FROM flows WHERE host = ? ORDER BY id DESC LIMIT ?",
-                                     (body.host, _SCAN_MAX_ROWS)).fetchall(), 0
-        prefix = (body.path_prefix or "/").lower()
-        rows = [r for r in rows if prefix == "/" or str(r["path"]).lower().startswith(prefix)]
+        cond, more = db.path_filter("path", body.path_prefix, body.path_segment) \
+            if (body.path_prefix or "/") != "/" else ("1", [])
+        rows, missing = conn.execute(f"SELECT source, path FROM flows WHERE host = ? AND {cond} ORDER BY id DESC LIMIT ?",
+                                     (body.host, *more, _SCAN_MAX_ROWS)).fetchall(), 0
     blocked = sum(r["source"] == "blocked" for r in rows)
     tools_ = [r["source"] for r in rows if r["source"] in _SCAN_SKIP_SOURCES and r["source"] != "blocked"]
     static = sum(r["source"] not in _SCAN_SKIP_SOURCES and db._ext(r["path"]) in db.STATIC_EXT for r in rows)
@@ -265,8 +289,10 @@ async def _run_scan(job: dict, bases: list) -> None:
                 body=body_bytes or None, follow_redirects=False, verify_tls=job["verify_tls"],
                 should_send=lambda: not stopped())
             job["requests"] += 1
-            # leave the rate-limit wait out: time-based checks compare response times
-            took = time.perf_counter() - started - req.extensions.get("bw_rate_wait", 0.0)
+            # leave the rate-limit wait and session macros out: time-based checks compare response times
+            took = req.extensions.get("bw_elapsed", time.perf_counter() - started)
+            if why := httpsend.part_only(resp):      # (not CANCELLED: that means "never sent", so nothing to undo)
+                return active.Resp(None, "", [], took, why)
             return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
                                took, None, req, resp)
         except httpsend.SendCancelled:     # cancelled while it waited for its rate-limit slot
@@ -298,7 +324,9 @@ async def _run_scan(job: dict, bases: list) -> None:
             passive.record(conn, issue, {"host": sp.hostname, "url": cur["url"], "id": fid}, origin="active")
         finally:
             conn.close()
-        job["found"].append({"type": itype, "url": cur["url"], "point": ip.label})
+        hit = {"type": itype, "url": cur["url"], "point": ip.label}
+        if hit not in job["found"]:        # a candidate that the time-based check proved later is one finding
+            job["found"].append(hit)
 
     def oast_new(note: str) -> Optional[str]:
         client_ = OAST_STATE["client"]
@@ -406,6 +434,8 @@ async def api_scan_start(body: ScanIn):
     job = {"id": job_id, "created": time.time(), "finished": None, "state": "running",
            "checks": body.checks, "insertion_points": body.insertion_points, "points": body.points,
            "headers": header_names, "scope": scope, "blocked": 0, "timing_skipped": 0,
+           # requests that got no answer / a 429 or 503, and base requests whose target stopped answering
+           "no_answer": 0, "limited": 0, "not_fully_tested": 0,
            "concurrency": max(1, min(body.concurrency, 20)), "delay_ms": max(0, body.delay_ms),
            "time_checks": body.time_checks, "sleep_s": max(2, min(body.sleep_s, 20)),
            "oast_wait": max(0, min(body.oast_wait, 120)), "verify_tls": body.verify_tls,

@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -419,9 +420,29 @@ def _ext(path: str) -> str:
     return last.rsplit(".", 1)[-1].lower() if "." in last else ""
 
 
+def _like(text: str) -> str:
+    """``text`` found anywhere, as a LIKE pattern for ``ESCAPE '\\'``: its own % and _ are plain characters."""
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _finite(x):
+    """A stored number JSON can carry: infinity (an odd HAR, a hand-made project file) stopped the whole list."""
+    return None if isinstance(x, float) and not math.isfinite(x) else x
+
+
 def list_flows(conn: sqlite3.Connection, *, limit: int = 200, offset: int = 0, **filters) -> list[dict]:
     """One page of ``iter_flows`` (same filters)."""
     return list(islice(iter_flows(conn, **filters), offset, offset + max(limit, 1)))
+
+
+def path_filter(col: str, prefix: str, segment: bool = False) -> tuple[str, list]:
+    """SQL condition and arguments for the paths under ``prefix``. By default the ones that start with this text (without
+    case; not LIKE, SQLite refuses a pattern over 50,000 bytes). ``segment``: a node of the site map, so only that path
+    itself and what is below it: /user, /user?id=1 and /user/1, not /users-admin."""
+    if segment:
+        p = prefix.rstrip("/")
+        return f"({col} = ? OR substr({col}, 1, ?) IN (?, ?))", [p, len(p) + 1, p + "/", p + "?"]
+    return f"substr(lower({col}), 1, length(?)) = lower(?)", [prefix, prefix]
 
 
 def iter_flows(
@@ -441,6 +462,7 @@ def iter_flows(
     host: Optional[str] = None,
     port: Optional[int] = None,
     path_prefix: Optional[str] = None,
+    path_segment: bool = False,                # path_prefix is a site map node (see path_filter)
     after_id: Optional[int] = None,
     exclude: Optional[list[str]] = None,       # plain-text substrings: rows whose path contains one are dropped
     mask_body=None,                            # callable(stored request body) -> text searched by body_q
@@ -466,14 +488,14 @@ def iter_flows(
         conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
         url_col, path_col = "bw_mask_url(url)", "bw_mask_url(path)"
     if q:
-        like = f"%{q}%"
-        where.append(f"({url_col} LIKE ? OR host LIKE ? OR method LIKE ? OR note LIKE ?)")
+        like = _like(q)
+        where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in (url_col, "host", "method", "note")) + ")")
         args += [like, like, like, like]
     if body_q:
-        like = f"%{body_q}%"
+        like, esc = _like(body_q), "ESCAPE '\\'"
         # LIKE ends at the first NUL of a binary body; instr looks at all of its bytes (upper / lower case as typed)
-        where.append(f"({body_col} LIKE ? OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ?"
-                     f" OR {req_hdr_col} LIKE ? OR {resp_hdr_col} LIKE ?"
+        where.append(f"({body_col} LIKE ? {esc} OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ? {esc}"
+                     f" OR {req_hdr_col} LIKE ? {esc} OR {resp_hdr_col} LIKE ? {esc}"
                      " OR instr(COALESCE(resp_plain, resp_body), CAST(? AS BLOB)) > 0"
                      + (" OR instr(req_body, CAST(? AS BLOB)) > 0" if mask_body is None else "") + ")")
         args += [like] * 4 + [body_q] * (2 if mask_body is None else 1)
@@ -508,8 +530,9 @@ def iter_flows(
         where.append("port = ?")
         args.append(port)
     if path_prefix:
-        where.append(f"{path_col} LIKE ? ESCAPE '\\'")
-        args.append(path_prefix.replace("%", "\\%").replace("_", "\\_") + "%")
+        cond, more = path_filter(path_col, path_prefix, path_segment)
+        where.append(cond)
+        args += more
     if after_id is not None:
         where.append("id > ?")
         args.append(after_id)
@@ -531,13 +554,15 @@ def iter_flows(
             continue
         if row_filter is not None and not row_filter(dict(r)):
             continue
-        yield dict(r)
+        yield {**dict(r), "created_at": _finite(r["created_at"]), "duration_ms": _finite(r["duration_ms"])}
 
 
 def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[str],
-                  note: Optional[str]) -> bool:
-    cur = conn.execute("UPDATE flows SET highlight=?, note=? WHERE id=?",
-                       (highlight or None, note or None, flow_id))
+                  note: Optional[str], load: Optional[str] = None) -> bool:
+    """``load``: only while this project is open (``project_load``); in another one the id names another request."""
+    cur = conn.execute("UPDATE flows SET highlight=?, note=? WHERE id=?"
+                       " AND (? IS NULL OR EXISTS (SELECT 1 FROM ui_state WHERE key='project_load' AND value=?))",
+                       (highlight or None, note or None, flow_id, load, json.dumps(load)))
     return cur.rowcount == 1
 
 
@@ -672,6 +697,7 @@ def flow_detail(row: sqlite3.Row) -> dict:
     d.pop("resp_plain", None)            # search copy only; the UI decodes resp_body itself
     d.pop("foreign_host", None)          # bookkeeping (hostguard.replay_allow), not part of the flow
     d.pop("owner", None)                 # bookkeeping (which agent token sent the flow), not part of the flow
+    d.update({k: _finite(d[k]) for k in ("created_at", "duration_ms") if k in d})
     d["req_headers"] = json.loads(d["req_headers"]) if d.get("req_headers") else []
     d["resp_headers"] = json.loads(d["resp_headers"]) if d.get("resp_headers") else []
     d["req_body"] = _decode_body(d.get("req_body"))
@@ -796,14 +822,17 @@ def ws_flow_start(
         """
         INSERT INTO ws_flows (flow_id, created_at, host, port, path, url, state)
         VALUES (?,?,?,?,?,?, 'open')
-        ON CONFLICT(flow_id) DO UPDATE SET state='open'
+        ON CONFLICT(flow_id) DO UPDATE SET state='open', closed_at=NULL, close_code=NULL, close_reason=NULL
         """,
         (flow_id, created_at, _storable(host), port, _storable_url(path), _storable_url(url)),
     )
 
 
 def ws_flow_known(conn: sqlite3.Connection, flow_id: str) -> bool:
-    return conn.execute("SELECT 1 FROM ws_flows WHERE flow_id=?", (flow_id,)).fetchone() is not None
+    """False for a connection whose row must be written (again): another project was opened meanwhile, or the same one
+    from its file (``ws_close_saved`` closed the row)."""
+    return conn.execute("SELECT 1 FROM ws_flows WHERE flow_id=? AND COALESCE(close_reason, '') <> ?",
+                        (flow_id, WS_SAVED_REASON)).fetchone() is not None
 
 
 def ws_flow_end(
@@ -836,6 +865,16 @@ def ws_close_stale(conn: sqlite3.Connection, *, before: float, now: Optional[flo
                        "WHERE state='open' AND created_at < ?",
                        (time.time() if now is None else now, WS_STALE_REASON, before))
     return cur.rowcount
+
+
+WS_SAVED_REASON = "project was saved while connected"
+
+
+def ws_close_saved(conn: sqlite3.Connection) -> None:
+    """After a project was opened: a connection that was open when the project was saved is closed. One that is still
+    alive gets its row back with its next message (``ws_flow_known``)."""
+    conn.execute("UPDATE ws_flows SET state='closed', closed_at=COALESCE(closed_at, ?), close_reason=? WHERE state='open'",
+                 (time.time(), WS_SAVED_REASON))
 
 
 def ws_insert_message(
@@ -881,16 +920,19 @@ def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0,
     """Messages of one WebSocket flow, oldest first; ``q`` is a plain-text match on the content.
     ``mask_c2s`` (agent callers): callable(stored content) -> text; ``q`` then matches a client
     message as the caller is shown it (password values masked), not the stored text."""
-    like = None if not q else "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    like = None if not q else _like(q)
     col = "CAST(content AS TEXT)"
+    # LIKE ends at the first NUL of a binary message; instr looks at all of its bytes (upper / lower case as typed)
+    raw = "instr(content, CAST(? AS BLOB)) > 0"
     if mask_c2s is not None:
-        conn.create_function("bw_mask_body", 1, mask_c2s, deterministic=True)
+        conn.create_function("bw_mask_body", 1, lambda b: (mask_c2s(b) or "").replace("\0", " "), deterministic=True)
         col = "(CASE WHEN direction='c2s' THEN bw_mask_body(content) ELSE CAST(content AS TEXT) END)"
+        raw = f"(direction='s2c' AND {raw})"        # never the stored bytes of a client message: a masked password
     rows = conn.execute(
         "SELECT * FROM ws_messages WHERE flow_id=? AND id>?"
-        f" AND (? IS NULL OR {col} LIKE ? ESCAPE '\\')"
+        f" AND (? IS NULL OR {col} LIKE ? ESCAPE '\\' OR {raw})"
         " ORDER BY id ASC LIMIT ?",
-        (flow_id, after_id, like, like, -1 if limit is None else limit),
+        (flow_id, after_id, like, like, q or "", -1 if limit is None else limit),
     ).fetchall()
     out = []
     for r in rows:
@@ -1105,9 +1147,24 @@ def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, 
 def project_id(conn: sqlite3.Connection) -> str:
     """The id of the project that is open now, made on first use. It is project data: New project clears it, a saved
     file keeps it, so it tells whether another project was opened in between."""
+    known = get_ui_state(conn, "project_id")        # asked for every proxied message: no write when it is there
+    if known:
+        return known
     conn.execute("INSERT OR IGNORE INTO ui_state (key, value, updated_at) VALUES ('project_id', ?, ?)",
                  (json.dumps(uuid.uuid4().hex), time.time()))
     return get_ui_state(conn, "project_id")
+
+
+def project_load(conn: sqlite3.Connection) -> str:
+    """Tells one opening of a project from the next, the same file opened twice included (``project_id`` does not):
+    a window that shows what was there before must not write into what is there now. Kept in the database, so a restart
+    does not change it."""
+    load = get_ui_state(conn, "project_load")
+    if isinstance(load, str):
+        return load
+    conn.execute("INSERT OR IGNORE INTO ui_state (key, value, updated_at) VALUES ('project_load', ?, ?)",
+                 (json.dumps(uuid.uuid4().hex), time.time()))
+    return get_ui_state(conn, "project_load")
 
 
 def get_ui_state(conn: sqlite3.Connection, key: str):

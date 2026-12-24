@@ -76,7 +76,7 @@ from blackwall.proof.planning import (
     approval_notes,
 )
 from blackwall.proof.replay import (
-    Replayer, _body, _text, _failed, _fail, GONE, _ok, _len_close, WITNESS_SIMILARITY, _page_similarity,
+    Replayer, _body, _text, _failed, _fail, GONE, NOT_RUN, _ok, _len_close, WITNESS_SIMILARITY, _page_similarity,
 )
 from blackwall.proof.kinds import (
     _is_html, _no_breakout, _replay_marker, CONTROL_NOT_LOGGED_IN, _same_answer, _oast_hit, _oast, _swap_label,

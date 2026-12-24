@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 import time
 from contextlib import closing
@@ -12,10 +13,15 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response as _RawResponse, StreamingResponse
 from pydantic import BaseModel
 
-from blackwall import config, db, netcfg, passive, paths, project
-from blackwall.web.common import _csv, req_lang
+from blackwall import cdp, config, db, netcfg, passive, paths, project
+from blackwall.web.common import TwoLanguageError, _csv, req_lang
 
 router = APIRouter()
+
+
+def _forget_oast() -> None:
+    from blackwall.web import oast_routes
+    oast_routes.forget_project()
 
 
 # ---------------------------------------------------------------------------
@@ -25,17 +31,45 @@ class ProjectName(BaseModel):
     name: str
 
 
+class ProjectSave(ProjectName):
+    overwrite: bool = False         # also replace a file the open project did not come from
+
+
+def _name_taken(exc: project.NameTaken) -> TwoLanguageError:
+    return TwoLanguageError(409, f"'{exc}' adında kayıtlı bir proje zaten var; üzerine yazılmadı",
+                            f"A saved project named '{exc}' already exists; it was not replaced")
+
+
+def _bad_file(exc: ValueError) -> HTTPException:
+    if isinstance(exc, project.Damaged):
+        return TwoLanguageError(400, f"Proje dosyası hasarlı ya da okunamıyor ({exc})",
+                                f"The project file is damaged or cannot be read ({exc})")
+    if isinstance(exc, project.NotOpened):
+        return TwoLanguageError(409, f"Proje açılamadı ({exc}). Hiçbir şey değiştirilmedi.",
+                                f"The project could not be opened ({exc}). Nothing was changed.")
+    return HTTPException(400, str(exc))
+
+
+def _not_written(exc: Exception) -> TwoLanguageError:
+    return TwoLanguageError(500, f"Proje dosyası yazılamadı ({exc}). Eski dosya, varsa, olduğu gibi duruyor.",
+                            f"The project file could not be written ({exc}). The old file, if there was one, is unchanged.")
+
+
 @router.get("/api/project")
 def api_projects():
     return {"projects": project.list_projects(), "dir": str(project.PROJECT_DIR)}
 
 
 @router.post("/api/project/save")
-def api_project_save(body: ProjectName):
+def api_project_save(body: ProjectSave):
     try:
-        return project.save(body.name)
+        return project.save(body.name, body.overwrite)
+    except project.NameTaken as exc:
+        raise _name_taken(exc)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    except (sqlite3.Error, OSError) as exc:
+        raise _not_written(exc)
 
 
 # The tasks that run jobs. ``_WAITED``: not ended by force, because a thread behind the task would go on (a headless
@@ -44,6 +78,7 @@ _FORCED = {"_run_intruder", "_run_tool", "_run_target_job"}
 _WAITED = {"_run_scan", "_run_domscan", "_run_js_crawl", "_run_raw_repeat"}
 _STOP_GRACE = 1.0        # seconds a cancelled job gets to end by itself
 _STOP_WAIT = 15.0        # ... and the ones in _WAITED
+_END_WAIT = 5.0          # ... when Blackwall is being closed
 
 
 def _cancel_jobs() -> None:
@@ -53,6 +88,11 @@ def _cancel_jobs() -> None:
         for job in list(jobs.values()):
             if job["state"] == "running":
                 job["state"] = "cancelled"
+
+
+def _forget_traffic() -> None:
+    from blackwall.web import intruder_routes
+    intruder_routes.forget_project()
 
 
 def _job_tasks(names: set) -> set:
@@ -76,17 +116,32 @@ async def _stop_jobs() -> None:
                                  "Try again in a moment.")
 
 
+async def end_jobs() -> None:
+    """For the shutdown: as ``_stop_jobs``, but never an error, and it does not wait for long."""
+    _cancel_jobs()
+    if tasks := _job_tasks(_FORCED | _WAITED):
+        await asyncio.wait(tasks, timeout=_STOP_GRACE)
+    for t in _job_tasks(_FORCED):
+        t.cancel()
+    if _job_tasks(_WAITED):                 # a page that is still loading: its browser, and so the wait for it, ends
+        await asyncio.to_thread(cdp.close_all)
+    if tasks := _job_tasks(_FORCED | _WAITED):
+        await asyncio.wait(tasks, timeout=_END_WAIT)
+
+
 @router.post("/api/project/open")
 async def api_project_open(body: ProjectName):
     try:
         await asyncio.to_thread(project.check_openable, body.name)      # a refused name stops no job
         await _stop_jobs()
         out = await asyncio.to_thread(project.open_project, body.name)
+        _forget_oast()
         _cancel_jobs()                      # started while the data was replaced
+        _forget_traffic()
     except FileNotFoundError:
         raise HTTPException(404, "Proje bulunamadı")
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        raise _bad_file(exc)
     except config.NotSaved as exc:
         raise HTTPException(409, str(exc))
     netcfg.apply_env(config.load()["network"])
@@ -101,10 +156,14 @@ class NewProject(BaseModel):
 async def api_project_new(body: NewProject = NewProject()):
     await _stop_jobs()
     try:
+        _forget_oast()
         await asyncio.to_thread(project.new_project, body.keep_config)
     except config.NotSaved as exc:          # the data is cleared, the settings are not: no 4xx ("nothing changed")
+        _cancel_jobs()
+        _forget_traffic()
         raise HTTPException(500, str(exc))
     _cancel_jobs()                          # started while the data was replaced
+    _forget_traffic()
     netcfg.apply_env(config.load()["network"])
     return {"ok": True}
 
@@ -130,14 +189,18 @@ def api_project_download(name: str):
 
 
 @router.post("/api/project/upload")
-async def api_project_upload(request: Request, name: str):
+async def api_project_upload(request: Request, name: str, overwrite: bool = False):
     data = await request.body()
     if len(data) > 2_000_000_000:
         raise HTTPException(400, "Dosya çok büyük")
     try:
-        return project.import_file(name, data)
+        return await asyncio.to_thread(project.import_file, name, data, overwrite)
+    except project.NameTaken as exc:
+        raise _name_taken(exc)
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        raise _bad_file(exc)
+    except OSError as exc:
+        raise _not_written(exc)
 
 
 _MAX_ROWID = 2 ** 63 - 1    # SQLite INTEGER: a larger id names no row
@@ -234,11 +297,12 @@ def api_report(request: Request, min_sev: str = "info", host: Optional[str] = No
 
 
 class ExportSave(BaseModel):
-    kind: str                     # report | har | json | issues
+    kind: str                     # report | har | json | issues | draft
     min_sev: str = "info"
     host: Optional[str] = None
     title: str = ""
     requests: bool = True
+    text: str = ""                # draft: the bug report draft as edited on the screen (Markdown)
 
 
 @router.post("/api/export/save")
@@ -265,7 +329,10 @@ def api_export_save(request: Request, body: ExportSave):
     elif body.kind == "issues":
         resp = api_export_issues(request, body.host)
         path = out_dir / f"blackwall-issues-{stamp}.json"
+    elif body.kind == "draft":
+        resp = _RawResponse(body.text.encode("utf-8", "replace"))
+        path = out_dir / f"blackwall-draft-{stamp}.md"
     else:
-        raise HTTPException(400, "kind report | har | json | issues olmalı")
+        raise HTTPException(400, "kind report | har | json | issues | draft olmalı")
     paths.write_private(path, resp.body)
     return {"path": str(path), "size": path.stat().st_size}
