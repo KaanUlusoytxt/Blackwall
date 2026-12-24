@@ -494,9 +494,12 @@ def test_a_preference_that_no_answer_can_carry_is_refused(api, prefs, bad):
     assert post(r'"\ud83d\ude00"').json()["prefs"] == {"bw-lang": "en", "bw-x": "\U0001f600"}
 
 
-def test_the_reason_of_an_empty_scan_does_not_read_the_bodies(api, scan_scope, flow_cleanup):
+def test_the_reason_of_an_empty_scan_does_not_read_the_bodies(api, scan_scope, flow_cleanup, monkeypatch):
     import tracemalloc
+
+    from blackwall import passive
     from blackwall.web import scan_routes
+    monkeypatch.setattr(passive, "scan_new", lambda *a, **k: 0)      # the background scan reads the bodies, in the same process
     conn = db.connect()
     try:
         ids = [db.insert_flow(conn, source="proxy", method="GET", scheme="http", host="big.test", port=80, path=f"/{i}.js",
