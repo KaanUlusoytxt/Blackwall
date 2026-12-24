@@ -30,6 +30,10 @@ Extras:
   and the swapped ids (IDOR test, ``swap``). A replaced request is judged differently:
   other data coming back with a 2xx is the finding, not "identical response".
 
+* ``low_member_of`` (id -> role): organisations / projects the low-privileged account legitimately belongs to. A read of
+  one of them that comes back the same is ``unknown`` instead of an issue (:func:`member_access`): the member may be
+  entitled to it. What is not certainly one of them, every write, and access without a session are judged as before.
+
 A replay of a state-changing request (not GET/HEAD/OPTIONS) is really sent: one that comes back 2xx and not as a
 refusal (:func:`write_succeeded`) is flagged on the replay (``state_changed``) and the row
 (``state_changed_as_low`` + ``state_change_note``), next to its verdict. The job option ``skip_writes`` (set by the
@@ -40,7 +44,7 @@ from __future__ import annotations
 import base64
 import json
 import re
-from urllib.parse import parse_qsl, quote_plus, unquote_plus, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote_plus, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
 from blackwall import active, agentpolicy, passive
@@ -547,6 +551,11 @@ def self_scoped(base: active.Base) -> bool:
     return not names_object(base)
 
 
+def _version_segment(segs: list[str], i: int) -> bool:
+    return bool(_VERSION_SEG.fullmatch(segs[i])) or (
+        0 < i < len(segs) - 1 and segs[i - 1] in _API_SEG and bool(_BARE_VERSION.fullmatch(segs[i])))
+
+
 def names_object(base: active.Base, csrf_rx=None) -> bool:
     """Does the request name an object: an id-like path segment (digits, UUID, random token; ``v2`` and the ``3`` of
     ``/api/3/...`` are versions), or an id-like value / object-naming key in the query or body? ``csrf_rx``: top-level
@@ -555,10 +564,7 @@ def names_object(base: active.Base, csrf_rx=None) -> bool:
     # lower case: a long camelCase name (notificationSettings) is no random token
     segs = [unquote_plus(x).lower() for x in sp.path.split("/") if x]
 
-    def version(i: int) -> bool:
-        return bool(_VERSION_SEG.fullmatch(segs[i])) or (
-            0 < i < len(segs) - 1 and segs[i - 1] in _API_SEG and bool(_BARE_VERSION.fullmatch(segs[i])))
-    if any(_id_like(x) and not version(i) for i, x in enumerate(segs)):
+    if any(_id_like(x) and not _version_segment(segs, i) for i, x in enumerate(segs)):
         return True
 
     def carries(pairs) -> bool:
@@ -580,6 +586,130 @@ def names_object(base: active.Base, csrf_rx=None) -> bool:
         except RecursionError:      # nested too deep to look through: it may name one
             return True
     return False
+
+
+# -- low_member_of: what a request is about, for a tester who says "the low account is a member of org-7". Only what is
+# certainly that organisation counts; whatever the lists below do not know keeps its ordinary verdict.
+MEMBER_LIMITS = (50, 200, 60)       # entries, characters of an id, characters of a role
+_API_PREFIX = re.compile(r"(?i)api|rest|version|app|console|web|platform|internal|public|backend"
+                         r"|v\d+(\.\d+)?((alpha|beta|rc)\d*)?")
+# what one can be a member of: the only names a declared id may stand behind
+_CONTAINER_NAME = (r"(org|organi[sz]ation|project|team|workspace|tenant|account|company|companie|group|space|site|store|shop"
+                   r"|business|department|environment|repo|repository|repositorie|board)(s|es)?")
+_CONTAINER = re.compile("(?i)" + _CONTAINER_NAME)
+_CONTAINER_KEY = re.compile("(?i)" + _CONTAINER_NAME + "([_-]?(id|ids|slug|key|uuid))?")
+_SAME_CONTAINER = {"organisation": "org", "organization": "org", "companie": "company", "repository": "repo", "repositorie": "repo"}
+# query keys that choose a page, a period or a layout, with a value that does; "from=globex" names something
+_NUMBER_KEY = re.compile(r"(?i)limit|offset|page|per_?page|page_?size|size|count|first|last|take|skip|top|cursor|after|before"
+                         r"|from|to|since|until|start|end|(start|end|from|to)_?(date|time|at)|date|month|year|_|ts|timestamp"
+                         r"|timeout")
+_NUMBER_OR_DATE = re.compile(r"(\d+|\d{4}-\d{2}(-\d{2}([T ][\d:.]+(Z|[+-][\d:]+)?)?)?)?", re.A)
+_LAYOUT_KEY = re.compile(r"(?i)granularity|interval|period|sort|sort_?(by|order)|order|order_?by|direction|format|locale|lang"
+                         r"|tz|timezone")
+_LAYOUT_VALUE = re.compile(r"[\w+\-:./]{0,40}", re.A)
+_FLAG_KEY = re.compile(r"(?i)(include_?)?(deleted|archived)|recoverable|verbose|pretty")
+# words of a path that name no object: /projects/branches/count, /billing/credit_balance
+_PLAIN_WORDS = frozenset("""count usage usage-status usage_status status summary stats search list shared limits balance
+    consumption branches projects members teams settings models credit_balance billing ai_gateway""".split())
+# headers that choose the tenant, the user or the path in place of the URL
+_CHOOSING_HEADER = re.compile(r"(?i)(?!sec-)(.*[-_])?(" + _CONTAINER_NAME + r"([-_]?(id|ids|slug|key|uuid|name))?"
+                              r"|user[-_]?(id|name)|impersonate.*|on[-_]behalf[-_]of|act[-_]as|sudo|original[-_]ur[li]"
+                              r"|rewrite[-_]url|forwarded[-_](uri|path|prefix))")
+
+
+def _container_of(m) -> str:
+    name = m.group(1).lower()
+    return _SAME_CONTAINER.get(name, name)
+
+
+def member_map(raw: dict) -> dict[str, str]:
+    """``low_member_of`` checked and tidied: {id: role}, the id percent-decoded; one that may name several things
+    (``_plain_id``) is given with its collection, ``orgs/7``, and kept as ``org/7``. ValueError names the bad entry
+    (nothing is dropped silently)."""
+    most, id_len, role_len = MEMBER_LIMITS
+    if len(raw) > most:
+        raise ValueError(f"low_member_of: at most {most} ids")
+    out = {}
+    for n, (k, v) in enumerate(raw.items(), 1):
+        k, v = str(k).strip().strip("/"), " ".join(str(v or "").split())
+        kind, sep, typed = k.rpartition("/")
+        ident, box = unquote(typed), _CONTAINER.fullmatch(kind)
+        if not typed or len(k) > id_len or len(v) > role_len or any(c.isspace() or c in "?&,;" for c in k) or sep and not box \
+                or any(c in "/\\" or not c.isprintable() for c in ident) or ident in (".", ".."):
+            raise ValueError(f"low_member_of entry {n}: give one id exactly as it stands in the URL (no spaces, '?', '&', ',' "
+                             f"or ';'; at most {id_len} characters), alone or as orgs/<id>, projects/<id> ..., and a role of "
+                             f"at most {role_len} characters")
+        if _plain_id(ident) and not box:
+            raise ValueError(f"low_member_of entry {n}: another object may have such a short or plain id too; write what it "
+                             "is in front of it, e.g. orgs/7 or projects/acme")
+        out[f"{_container_of(box)}/{ident}" if box else ident] = v
+    return out
+
+
+def _path_segments(path: str) -> Optional[list[str]]:
+    """The decoded segments, or None when the path may lead elsewhere than it reads (``..``, an encoded slash, ``;``)."""
+    segs = [unquote(x) for x in path.split("/") if x]
+    for x in segs:
+        twice = unquote(x)
+        if any(y in (".", "..") or any(c in y for c in "/\\;") for y in (x, twice)):
+            return None
+    return segs
+
+
+def _plain_id(ident: str) -> bool:
+    """Not unique by its looks: another kind of object may have the same id (7, 1200, acme)."""
+    return len(ident) < 8 or ident.isdecimal() or not any(c.isdigit() for c in ident)
+
+
+def member_access(sent: active.Base, declared: dict, swapped_to=()) -> Optional[tuple[str, list[str]]]:
+    """``(declared id, ids further down the path)`` when the request is certainly about something the low account was
+    declared a member of, else None (judged as before). The id stands right behind one container name at the start of the
+    path (``/api/v2/projects/<id>/...``) or in the query of a path that names no object; everything else in the query is a
+    known layout choice or declared too, and no header chooses a tenant, a user or another path. So
+    ``/orgs/globex/projects/<id>``, ``/globex/<id>``, ``?project_ids=<id>,<other>``, ``?email=...``,
+    ``/projects/<id>/..%2f<other>``, a body, and a swapped-in id that was not declared are not taken."""
+    if not declared or (sent.body or b"").strip():
+        return None
+    if any(unquote(x) not in {k.rpartition("/")[2] for k in declared} for x in swapped_to):
+        return None
+
+    def known(ident: str, m) -> Optional[str]:
+        return next((k for k in (ident, f"{_container_of(m)}/{ident}") if k in declared), None) if m else None
+    for k, v in sent.headers:
+        if (h := _CHOOSING_HEADER.fullmatch(k)) and not known(v.strip(), _CONTAINER_KEY.fullmatch(h.group(2))):
+            return None
+    sp = urlsplit(sent.url)
+    segs = _path_segments(sp.path)
+    if segs is None:
+        return None
+
+    def prefix(i: int) -> bool:
+        return bool(_API_PREFIX.fullmatch(segs[i])) or i > 0 and segs[i - 1].lower() in _API_SEG \
+            and bool(_BARE_VERSION.fullmatch(segs[i]))
+    start = next((i for i in range(len(segs)) if not prefix(i)), len(segs))
+    rest = segs[start:]
+    found, inside = [], []
+    if len(rest) > 1 and (key := known(rest[1], _CONTAINER.fullmatch(rest[0]))):
+        found = [key]
+        inside = [x for x in rest[2:] if _id_like(x.lower()) and x not in declared]
+    elif any(x.lower() not in _PLAIN_WORDS and not (i == 0 and _CONTAINER.fullmatch(x)) for i, x in enumerate(rest)):
+        return None
+    for k, v in parse_qsl(sp.query, keep_blank_values=True):
+        if _NUMBER_KEY.fullmatch(k) and _NUMBER_OR_DATE.fullmatch(v) or _LAYOUT_KEY.fullmatch(k) and _LAYOUT_VALUE.fullmatch(v) \
+                or _FLAG_KEY.fullmatch(k) and v in ("true", "false", "0", "1", ""):
+            continue
+        for x in v.split(","):
+            if (key := known(x, _CONTAINER_KEY.fullmatch(re.sub(r"(\[\d*\])+$", "", k)))) is None:
+                return None
+            found.append(key)
+    return (found[0], inside) if found else None
+
+
+def member_why(found: tuple[str, list[str]], role: str) -> str:
+    ident, inside = found
+    return (f"the low-privileged account was declared a member of {snippet(ident, 60)}" + (f" ({role})" if role else "")
+            + ": it may be entitled to read this; compare it with what that role is allowed to see"
+            + (f" (also names {', '.join(snippet(x, 40) for x in inside[:3])})" if inside else ""))
 
 
 def _cookie_pairs(headers) -> dict[str, str]:
@@ -1220,6 +1350,18 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     def not_mine(v, why):
         return ("unknown", PROBABLY_OWN_WHY) if v == "bypassed" and maybe_mine else (v, why)
 
+    members = job.get("low_member_of") or {}
+
+    def as_member(v, why, sent, swapped=False) -> tuple[str, str, dict]:
+        # only a read: a change that a member's session got through is still an issue
+        # (``sent`` has the recorded headers; the replay adds the low session's, which may hold a method override)
+        sent = active.Base(sent.method, sent.url, cleaned(sent.headers) + low_headers, sent.body)
+        if v != "bypassed" or write or is_write(sent.method, sent.headers):
+            return v, why, {}
+        if found := member_access(sent, members, [b for _a, b in repl] if swapped else ()):
+            return "unknown", member_why(found, members[found[0]]), {"member": {"id": found[0], "role": members[found[0]]}}
+        return v, why, {}
+
     # about the caller, naming no object: the low replay's equal answer is the low user's own record
     mine_only = not changed and self_scoped(base)
 
@@ -1230,10 +1372,11 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             v, why = as_sent(v, why, sent, low)
         if low and not swapped:
             v, why = await with_own_values(r, *not_mine(v, why))
+        v, why, member = as_member(v, why, sent, swapped) if low else (v, why, {})
         if swapped and not low and v == "enforced" and not_fresh:
             v, why = "unknown", (f"{why}; but the fresh privileged session has no value for {', '.join(not_fresh)}: the denial "
                                  "may only mean that (take priv_from_flow_id from a request that carries it)")
-        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text),
+        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text), **member,
                    **({"replaced": changed} if swapped else {}), **wrote(r)}
 
     def wrote(r) -> dict:
@@ -1259,7 +1402,8 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
                 bv, bwhy = as_sent(*judged(orig, baseline, enforce_rx, url=base.url), lbase, True)
                 bv, bwhy = await with_own_values(baseline, *not_mine(bv, bwhy))
-                row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy,
+                bv, bwhy, member = as_member(bv, bwhy, lbase)
+                row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy, **member,
                                        **({"csrf_body": swapped_csrf} if swapped_csrf else {}), **wrote(baseline)}
                 if bv == "bypassed":
                     report("authz-bypass", base,

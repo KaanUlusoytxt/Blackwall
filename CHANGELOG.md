@@ -74,6 +74,7 @@ Findings and proof
 - Boolean and timing proofs work for XML, multipart and plain text bodies and payloads without spaces, and an OAST payload in the `Host` header can be verified.
 
 Agent and MCP
+- Authorization tester: `run_authz(low_member_of={id: role})`, and a field on the screen, declare the organizations and projects the low-privileged account belongs to. A read of one is marked "member" instead of reported as broken access control. Writes, undeclared IDs and access without a session are reported as before.
 - The approval card shows everything that is sent: global headers, jar cookies (names), session rules, plugins, redirects and TLS SNI. A call the engine would refuse anyway is refused without asking, and an approval is not used up when nothing was sent.
 - Running agent jobs stop when the token's time budget is over, and open approvals of an ended token disappear. A call that an agent rule refuses counts as blocked; one with unreadable arguments does not.
 - `run_intruder` returns the answers still on their way after `max_wait` (it can take up to 17 s longer) and says how many requests were `sent`. `send_request` says when it stopped at 10 redirects.

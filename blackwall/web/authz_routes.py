@@ -39,6 +39,8 @@ class AuthzIn(BaseModel):
     low_header_names: list[str] = Field(default_factory=lambda: list(authz.AUTH_HEADERS))
     csrf_patterns: list[str] = Field(default_factory=lambda: list(authz.CSRF_PATTERNS))
     replace: list[AuthzReplace] = Field(default_factory=list)   # literal from -> to in path/query/body
+    # {id: role}: organisations / projects the low account belongs to; the same answer to a read of one is no issue
+    low_member_of: dict[str, str] = Field(default_factory=dict)
     swap_with_privileged: bool = False   # 3rd replay: privileged session + replaced ids (IDOR)
     resend_original: bool = False   # re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of using History's response
     baseline_unsafe_methods: bool = False   # also send the low-session baseline (original ids) for POST/PUT/PATCH/DELETE
@@ -208,6 +210,12 @@ async def api_authz(body: AuthzIn):
     repl = [(x.from_, x.to) for x in body.replace if x.from_]
     if not low and not body.unauth and not (body.swap_with_privileged and repl):
         raise HTTPException(400, "Düşük yetkili header'lar ya da kimliksiz test gerekli")
+    try:
+        members = authz.member_map(body.low_member_of)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if members and not low:
+        raise HTTPException(400, "low_member_of needs the low-privileged session (low_from_flow_id or low_headers)")
     if body.swap_with_privileged and not repl:
         raise HTTPException(400, "swap_with_privileged için replace gerekli")
     if body.enforce_regex:
@@ -254,7 +262,7 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, f"priv_from_flow_id host '{priv_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
-                        replace=repl, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
+                        replace=repl, low_member_of=members, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
                         session_names=[n.lower() for n in body.low_header_names],
                         delay_ms=max(0, body.delay_ms), total=len(bases) + len(skipped_rows), rows=skipped_rows,

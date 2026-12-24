@@ -4113,12 +4113,13 @@ function dsShow(j, again) {
 $("#dsc-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
 
 // Authorization tester
-function azCell(x) {
+function azCell(x, base) {      // base: the same session's read of the original ids, in a run with swapped ones
   if (!x) return el("td", { text: "—" });
-  return el("td", { class: "az-" + x.verdict, title: (x.reason || "") + (x.snippet ? "\n" + x.snippet : ""),
+  return el("td", { class: "az-" + x.verdict, title: (x.reason || "") + (base && base.member ? "\n" + base.reason : "") + (x.snippet ? "\n" + x.snippet : ""),
     text: x.status == null && x.verdict === "unknown"      // not sent: the original gave nothing to compare
       ? `— · ${t("az.v." + x.verdict, null, x.verdict)}`
-      : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` + (x.state_changed ? " · ⚠" : "") });
+      : `${x.status ?? "ERR"} · ${x.len} B · ${t("az.v." + x.verdict, null, x.verdict)}` + ((x.member || (base && base.member)) ? ` · ${t("az.member")}` : "") +
+        (x.state_changed ? " · ⚠" : "") });
 }
 // why a request was not tested (the engine's skip_code); an unknown code shows the engine's own text
 const AZ_SKIP = { no_session: "az.skipped", no_response: "az.skipNoResponse", own_request: "az.skipOwn" };
@@ -4137,13 +4138,15 @@ function azRow(r) {
     url.appendChild(el("div", { class: "az-write", title: r.state_change_note || "", text: "⚠ " + t("az.stateChanged") }));
   return el("tr", {}, el("td", { text: String(r.flow_id) }), url,
     r.skipped ? el("td", { title: r.skipped, text: AZ_SKIP[r.skip_code] ? t(AZ_SKIP[r.skip_code]) : r.skipped })
-      : r.error ? el("td", { title: r.error, text: `${t("az.v.error")}: ${r.error}` }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low), azCell(r.unauth), azCell(r.swap));
+      : r.error ? el("td", { title: r.error, text: `${t("az.v.error")}: ${r.error}` }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low, r.low_baseline), azCell(r.unauth), azCell(r.swap));
 }
 $("#az-start").onclick = async () => {
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
     swap_with_privileged: $("#az-swap").checked,
     replace: $("#az-repl").value.split("\n").map((l) => l.split("=>")).filter((p) => p.length >= 2 && p[0].trim())
       .map((p) => ({ from: p[0].trim(), to: p.slice(1).join("=>").trim() })) };
+  const members = $("#az-member").value.split("\n").filter((l) => l.trim()).map((l) => l.split("=>").map((x) => x.trim()));
+  if (members.length) body.low_member_of = Object.fromEntries(members.map((p) => [p[0], p.slice(1).join(" ")]));
   const lf = $("#az-lowflow").value.trim();
   if (lf) { body.low_from_flow_id = parseInt(lf, 10); if (!(body.low_from_flow_id > 0)) { stateLine("#az-state", () => t("az.needFlow")); return; } }
   if ($("#az-target").value === "flow") {

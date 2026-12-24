@@ -13,7 +13,7 @@ _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 MAX_FLOW_IDS = 500             # the engine reads this many flow_ids per job and ignores the rest
 
 
-def _check_identity_args(low_headers: Optional[str], replace: Optional[list]) -> None:
+def _check_identity_args(low_headers: Optional[str], replace: Optional[list], low_member_of: Optional[dict] = None) -> None:
     """Refuse what the engine would drop: a job without the low session or the swapped id still ends as "done". The
     line itself is not repeated, it may hold a session."""
     for n, line in enumerate((low_headers or "").splitlines(), 1):
@@ -25,6 +25,9 @@ def _check_identity_args(low_headers: Optional[str], replace: Optional[list]) ->
                 and all(isinstance(v, (str, int)) for v in x.values())):
             raise ValueError(f'replace entry {n} is not {{"from": "<text>", "to": "<text>"}} with a non-empty "from"; '
                              "nothing was sent")
+    if low_member_of:
+        from blackwall.authz import member_map
+        member_map(low_member_of)
 
 
 def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
@@ -36,13 +39,13 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
     def cell(x):
         if not x:
             return None
-        keys = ("status", "len", "verdict", "reason", "csrf_body") \
+        keys = ("status", "len", "verdict", "reason", "csrf_body", "member") \
             if x.get("verdict") == "enforced" and not enforced_snippets \
-            else ("status", "len", "verdict", "reason", "snippet", "csrf_body")
+            else ("status", "len", "verdict", "reason", "snippet", "csrf_body", "member")
         return {k: x.get(k) for k in keys if x.get(k) is not None}
 
     rows, summary = [], {"requests": 0, "skipped": 0, "errors": 0}
-    stale = writes_2xx = 0
+    stale = writes_2xx = members = 0
     # the tested requests come from History: password query values in their URLs are masked (the engine too)
     job_rows, row_masked = _mask_rows_url(job.get("rows", []))
     found, found_masked = _mask_rows_url(job.get("found", []))
@@ -74,8 +77,12 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
             c = cell(r.get(mode))
             if c:
                 row[mode] = c
+                members += bool(c.get("member"))
                 summary.setdefault(mode, {})
                 summary[mode][c["verdict"]] = summary[mode].get(c["verdict"], 0) + 1
+        if (r.get("low_baseline") or {}).get("member"):     # a swapped run: the read of the original ids was no issue
+            row["low_baseline"] = cell(r["low_baseline"])
+            members += 1
         if r.get("swap_skipped"):
             row["swap_skipped"] = r["swap_skipped"]
         summary["requests"] += 1
@@ -84,6 +91,8 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         summary["stale_originals"] = stale
     if writes_2xx:
         summary["low_writes_2xx"] = writes_2xx
+    if members:
+        summary["member_reads"] = members
     if "skipped_writes" in job:
         summary["skipped_writes"] = job["skipped_writes"]
     out = {}
@@ -120,6 +129,13 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["skipped_writes_note"] = (f"{job['skipped_writes']} state-changing request(s) (not GET/HEAD/OPTIONS) were "
                                       "not replayed in this host-wide run; pass flow_ids or replay_writes=True to "
                                       "replay them")
+    if members:
+        out["member_note"] = (f"{members} read(s) of something in low_member_of would have been an issue: verdict unknown. "
+                              "Compare each with what that role may see: a secret or another member's private data is "
+                              "still a finding")
+    elif not job.get("low_member_of") and any(f.get("type") == "authz-bypass" for f in job.get("found", [])):
+        out["member_note"] = ("is the low account a member of the tested organisation or project? Then some of these reads may "
+                              "be its right: check its membership on the target and run again with low_member_of={id: role}")
     if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
         out["stale_note"] = (f"{stale} original(s) answered 401/403, a redirect to a login page or a login form: the privileged session they carry is stale, so "
                              "their replays are unknown. Pass priv_from_flow_id=<a fresh flow of the privileged user "
@@ -148,6 +164,7 @@ def run_authz(
     resend_original: bool = False,
     enforce_regex: Optional[str] = None,
     low_header_names: Optional[list[str]] = None,
+    low_member_of: Optional[dict[str, str]] = None,
     csrf_patterns: Optional[list[str]] = None,
     max_requests: int = 50,
     max_wait: float = 120.0,
@@ -202,6 +219,16 @@ def run_authz(
     number, another balance: the low user's own record). When only the viewer's own id seems to differ (in a
     script, the navigation, or one item among many equal ones) it is still "bypassed", as a tentative issue
     that names the item.
+    MEMBERSHIP: two accounts of one organisation see much of the same data by right. Declare what the low account
+    belongs to, low_member_of={"org-7f3a91": "viewer", "project-9c2e": "viewer"}: a read (GET/HEAD/OPTIONS) of it that
+    would be "bypassed" is "unknown", no issue; its `member` names the id, summary.member_reads counts them (low_baseline
+    too). Compare each with what the role may see: a password, a key or a colleague's private data is still a finding
+    (record it yourself). Only a request that is certainly about a declared id counts: /projects/<id>/... or
+    ?project_id=<id>. Judged as before: every state-changing request, another id or name above it, in the query or in a
+    tenant / user / path header, a query parameter Blackwall does not know, a swapped-in id that was not declared.
+    A short or plain id is written with its collection: "orgs/7", "projects/acme". Declare a project next to its
+    organisation. Declare only what you know (your own test accounts, the target's membership page), never to quiet a
+    result.
     Empty responses prove nothing: when the privileged original's JSON body carries no data (every
     value is [], {}, null or "", e.g. {"d_1": []}) and the low/unauth reply is identical, the verdict
     is "unknown" ("empty response, carries no data") and no issue is reported; so is a read (GET/HEAD/
@@ -280,6 +307,8 @@ def run_authz(
             enforce_regex='^\\{"(replaceState":true,")?next":'.
         low_header_names: header names lifted from low_from_flow_id and stripped from the replays
             (default Cookie, Authorization), e.g. ["cookie", "x-api-key"].
+        low_member_of: {id: role} of the organisations / projects the low account is a member of ("" = role unknown),
+            ids exactly as in the URL, a short or plain one as "orgs/7" (see MEMBERSHIP). Needs a low session.
         csrf_patterns: name regexes treated as CSRF/XSRF headers and body fields (default csrf, xsrf).
         max_requests: cap on tested flows (distinct requests). When the selection is larger, the reply
             says so: truncated=true, selected, not_tested and truncated_note. With host, a very long History
@@ -304,7 +333,7 @@ def run_authz(
     engine._check_blackwall_running()
     if not flow_ids and not host:
         raise ValueError("give flow_ids or host (+ path_prefix)")
-    _check_identity_args(low_headers, replace)
+    _check_identity_args(low_headers, replace, low_member_of)
     if host:
         from blackwall.coverage import _split_host_arg
         bare, port = _split_host_arg(host)      # "name:port", as get_coverage and probe_hosts show it
@@ -339,6 +368,8 @@ def run_authz(
             payload["priv_from_flow_id"] = priv_from_flow_id
         if low_header_names is not None:
             payload["low_header_names"] = [str(n) for n in low_header_names]
+        if low_member_of:
+            payload["low_member_of"] = low_member_of
         if csrf_patterns is not None:
             payload["csrf_patterns"] = [str(n) for n in csrf_patterns]
         r = c.post("/api/authz", json=payload)

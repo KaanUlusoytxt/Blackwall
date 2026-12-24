@@ -108,6 +108,12 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
     cost = flows * (6 if repl else 5)
     low_h, priv_h, refused = _authz_sessions(b, bases)
     low = b.get("low_from_flow_id") is not None or bool(low_h)
+    if not refused and b.get("low_member_of"):      # nobody is asked about a call the engine answers with 400
+        try:
+            authz.member_map(b["low_member_of"])
+            refused = None if low else "low_member_of needs the low-privileged session (low_from_flow_id or low_headers)"
+        except ValueError as exc:
+            refused = str(exc)
     # A method override (or Transfer-Encoding) among the session headers makes every replay state-changing, a recorded
     # GET too. The approval and skip_writes go by the recorded requests, so such a call must name its requests.
     session = _fact("", "", "", 0, low_h + priv_h)
