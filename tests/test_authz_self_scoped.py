@@ -1,6 +1,6 @@
 """authz: a self-scoped path (``/api/v2/users/me/mfa``) answering two accounts identically is not a bypass.
 
-Field (neon console): ``/api/v2/users/me/mfa`` and ``/api/v2/users/me/console_banners`` came back "bypassed"
+Field (a cloud console): ``/api/v2/users/me/mfa`` and ``/api/v2/users/me/console_banners`` came back "bypassed"
 (same status and content as the original) because both test accounts happened to have the same MFA state /
 banners. Each caller gets their OWN record there. The existing "own earlier response" rule needs the low user
 to have called the path before; this one does not. Paths that carry an object id keep the old verdict."""

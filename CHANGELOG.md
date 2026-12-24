@@ -5,7 +5,22 @@ Short notes per release; the full text of each is on the
 
 ## Unreleased
 
-Second bug hunt: AI agents searched the whole app again; 289 confirmed bugs, nearly all fixed, with regression tests (`tests/test_hunt2_*.py`).
+## v1.1.0 — 2026-12-24
+A new look with a light theme, your approval before an agent changes or deletes anything over `DELETE`, `PUT` or `PATCH`, an agent cage that keeps your Claude API key outside, LDAP and XPath injection checks, and two bug hunts over the whole code base.
+
+### Before you upgrade
+- Close Blackwall first and keep a copy of its data directory. Reconnect your AI agent afterwards, so that it starts the new `blackwall-mcp`.
+- An agent's `DELETE`, `PUT` and `PATCH` requests now wait for your approval, and so do requests of an unusual form (`Transfer-Encoding`, two `Host` lines, a hand-set `Content-Length`). The agent's browser window and the cage's proxy cannot wait: there `DELETE`, `PUT` and `PATCH` are refused, your own clicks in that window included, and the agent has to use `send_request`. An existing settings file is switched to **Ask** once; you can set it back to Allow on the Agent and approvals screen.
+- `blackwall cage` and `hunt`: the Claude API is reached through a gate outside the cage (with `ANTHROPIC_BASE_URL` set to another service, the command still holds that service's key). WebSearch does not work in the cage any more, `apiKeyHelper` is not used there, and logins of remote MCP servers are not copied.
+- The database, settings, projects and exports are readable by you alone (0600), existing ones too. If you shared one with a group on purpose, set that again on a copy.
+- An empty `BLACKWALL_LISTEN_HOST` now means `127.0.0.1`. Write `0.0.0.0` if other machines must reach Blackwall.
+- Scope entries that can match no host (a URL, a port, a path) are refused. Exclusions of that kind in your settings are repaired; an allowed one must be corrected before the next save.
+- Intruder and `run_intruder`: a target without a scheme means https (it was http). Session rules: a rule with no tool ticked applies to no tool (it applied to all).
+- Scripts that use the API: saving over a project file that the open project did not come from is a 409 unless `overwrite` is true (also the first save of a project last saved by an older version: open it again first), and malformed agent limits are a 400.
+- Project files saved by an older version hold this machine's agent log and proxy status, the upstream password included. Save them again before you share them.
+
+### Second bug hunt
+AI agents searched the whole app again; 289 confirmed bugs, nearly all fixed, with regression tests (`tests/test_hunt2_*.py`).
 
 Security
 - Scope: an entry that can match no host (a URL, a port, a path, an IP range) is refused and named instead of saved; before, a host excluded that way stayed reachable, for agents too. Such exclusions in an existing settings file are repaired on load; such an allowed entry must be corrected before the next save.
@@ -44,7 +59,7 @@ Repeater, Intruder and Raw
 - The method is sent as typed (`get`, `pOST`), also for agents, and `OPTIONS *` works. Ports above 65535 are refused.
 - Send to Repeater from History goes to the server that was contacted; after an edited `Host` header it went, cookies included, to the host named there.
 - CRLF and lone CR in a text body are kept when a request is loaded into Repeater, Intruder or Race, as `{{hex:0d0a}}` markers. A request with `Transfer-Encoding` keeps normal lines in the Repeater.
-- Intruder: a target without a scheme means https, as in Repeater (it was http); write `http://` for a plain target. IPv6 targets work with a scope set.
+- Intruder, `run_intruder` too: a target without a scheme means https, as in Repeater (it was http); write `http://` for a plain target. IPv6 targets work with a scope set.
 - Intruder: payload rules pass bytes on unchanged, search strings keep their spaces, and skip-if in a pitchfork attack drops the whole pair. A payload in the method or HTTP version that is not sent as written is an error row.
 - Intruder: a cancelled attack ends with its last answers and closing Blackwall no longer loses up to 100 rows. Stored responses are limited to 300 MB, oldest attack first, and dropped on a project change.
 - Session rules: a rule with no tool ticked applies to no tool (it applied to all). Uploads with a binary file get the fresh token, and only the named values of a JSON body change.
@@ -105,7 +120,8 @@ Known limits
 - Proofs: three real accounts behind a shared Basic or API-key gate are refused when the session cookie has an unknown name. A page with random text can still pass `state_change` by chance (about 1 in 1000 without a reset flow, 1 in 64 with one).
 - Other tools: the DOM scanner does not prove listeners that check `window.top` or `window.opener`, a non-ASCII host used in Repeater or Intruder can show as a second host in the site map, and `cage --home-from` names linked `CLAUDE.md` files and skills but does not copy them.
 
-Bug hunt on the whole code base: AI agents searched for bugs group by group, others fixed and checked them, with regression tests (`tests/test_hunt_*.py`).
+### New look, model gate, new checks and the first bug hunt
+AI agents searched for bugs group by group, others fixed and checked them, with regression tests (`tests/test_hunt_*.py`).
 
 Security
 - An agent's `DELETE`, `PUT` and `PATCH` requests, and requests of an unusual form that can carry another one (`Transfer-Encoding`, two `Host` lines, a hand-set `Content-Length`), now wait for your approval by default (before: allowed and logged). On the agent browser and in the cage's proxy, which cannot wait, `DELETE`, `PUT` and `PATCH` are refused and the agent is told to use `send_request`; this also holds for what you click in the agent's own browser window. An existing settings file is switched to **Ask** too, because it says `allow` whether you chose that or not; if you set it to Allow on the Agent and approvals screen again, it stays. `blackwall hunt` says at the start that such requests will wait. Such a request to a host outside the scope is refused at once instead of asking you first.
@@ -187,7 +203,7 @@ Agent browser, UI and start-up
 - UI: opening a project clears what was selected in the old one and cancels its authorization test, crawl and content discovery, late answers no longer replace the current selection, unsaved Session and Agent edits survive a tab change, JWTs keep integers above 2^53, and binary bodies load into Repeater, Intruder and Race with their line endings. The Session tab shows what another window saved, unless it has unsaved edits, and follows a language switch, as do the finding names of a job.
 - Closing the terminal or Ctrl-C during start-up no longer leaves the proxy running, in the window as in headless mode. In the cage, answers slower than 10 s are no longer cut off. `ALL_PROXY` is ignored like `HTTP_PROXY`, and two instances can be open in one browser.
 
-Earlier changes
+### Earlier changes
 - Active scanner, three gaps found by running it next to OWASP ZAP on the OWASP Benchmark (`docs/benchmarks/zap-owasp-benchmark-2026-12-22.md`): file content is recognised when the page HTML-encodes it (path traversal, XXE, XInclude); command injection also tries the whole value as the command, for programs started without a shell; SQL syntax errors of Java databases (HSQLDB, H2), SQLite, SQL Server and Firebird are recognised.
 - Fixed: closing a browser could end its reader thread with an `I/O operation on closed file` error when the machine was busy.
 - Tests: the suite runs in parallel (`pytest -n 8`, pytest-xdist in the `dev` extra): about 2 minutes instead of about 15. CI uses it and no longer repeats the whole run for a release tag.

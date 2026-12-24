@@ -13,10 +13,11 @@ from blackwall.mcp_tools.app import mcp
 
 
 def _parse_target(target: str) -> tuple[str, str, int]:
-    """'https://host:port' or 'host:port' -> (scheme, host, port)."""
+    """'https://host:port' or 'host:port' -> (scheme, host, port). Without a scheme: http on port 80, else https, as when the
+    target is taken from the Host header (a session must not go out in clear text because the scheme was left out)."""
     t = (target or "").strip()
     if "://" not in t:
-        t = "http://" + t
+        t = ("http://" if re.search(r":80(?:/|$)", t) else "https://") + t
     try:
         u = httpx.URL(t)
     except httpx.InvalidURL as exc:
@@ -110,9 +111,9 @@ def run_intruder(
             sequential identifier instead of typing a few guesses. Every generated request counts
             against your budget exactly like a listed payload (a range of 500 costs 500 requests).
         attack: "sniper" | "battering" | "pitchfork" | "cluster".
-        target: target "https://host:port" (if omitted, taken from the Host header with its port; scheme
-            http when that port is 80, else https: give target="http://host:port" for plain http on
-            another port; the result's scheme_note says when https was assumed for a custom port). A request whose
+        target: target "https://host:port" (if omitted, taken from the Host header with its port). Without a scheme it
+            is http when the port is 80, else https: give target="http://host:port" for plain http on
+            another port; the result's scheme_note says when https was assumed for a custom port. A request whose
             request line is an absolute URL of another host than the target is not sent (its row says so).
         grep: strings to search in the response body; each is flagged present/absent per result.
         concurrency: number of concurrent requests (default 10).
@@ -136,13 +137,14 @@ def run_intruder(
     scheme_note = None
     if target:
         scheme, host, port = _parse_target(target)
+        guess = "the target has no scheme: assumed https://{}" if "://" not in target else ""
     else:
         host, port = _host_from_request_text(request_text)
         scheme = "http" if port == 80 else "https"
-        if port not in (0, 80, 443):      # a custom port may be plain http: say what was assumed
-            hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-            scheme_note = (f"no target given: assumed https://{hp} from the Host header; "
-                           f"pass target='http://{hp}' if that port serves plain http")
+        guess = "no target given: assumed https://{} from the Host header"
+    if guess and port not in (0, 80, 443):      # a custom port may be plain http: say what was assumed
+        hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        scheme_note = f"{guess.format(hp)}; pass target='http://{hp}' if that port serves plain http"
     engine._require_allowed(host)
     plain_sets, specs = _payload_sources(payload_sets)
 

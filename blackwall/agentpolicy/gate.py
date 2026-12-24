@@ -30,7 +30,7 @@ def _refuse(status_code: int, detail: str, **extra):
 
 def _short(text: str, n: int = 1200) -> str:
     """The message an agent gets back is short; the human sees the whole text in the approvals table."""
-    return text if len(text) <= n else text[:n] + " ... (full text in the Agent tab)"
+    return text if len(text) <= n else text[:n] + " ... (full text in the Agent and approvals screen)"
 
 
 def _out_of_scope(facts) -> Optional[str]:
@@ -52,7 +52,7 @@ def _out_of_scope(facts) -> Optional[str]:
 def _more_budget(key: str, limit: str) -> str:
     """What helps against a used-up budget. It belongs to the token: a new run id on a shared token changes nothing."""
     shared = key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY)
-    return (f"Raise agent_policy.budget.{limit} in Blackwall's Agent tab (0 = unlimited) or "
+    return (f"Raise agent_policy.budget.{limit} in Blackwall's Agent and approvals screen (0 = unlimited) or "
             + ("have a human press Reset budget in the runs table there (a new run id does not reset it)." if shared
                else "start a new agent run."))
 
@@ -109,7 +109,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_concurrent_jobs={bud['max_concurrent_jobs']} jobs are already "
                    f"running for run {run.id}. Wait for one to finish (or cancel it), or raise "
-                   f"agent_policy.budget.max_concurrent_jobs in Blackwall's Agent tab (0 = unlimited).")
+                   f"agent_policy.budget.max_concurrent_jobs in Blackwall's Agent and approvals screen (0 = unlimited).")
             return "blocked-budget", _refuse(429, msg, limit="max_concurrent_jobs"), msg, None
         # 4. approval policy
         modes = {c: appr[CATEGORIES[c][0]] for c in d["categories"]}
@@ -118,7 +118,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             run.blocked += 1
             cats = [c for c, m in modes.items() if m == "deny"]
             msg = (f"Denied by agent policy: {', '.join(CATEGORIES[c][1] for c in cats)}. "
-                   f"A human can change agent_policy.approval in Blackwall's Agent tab.")
+                   f"A human can change agent_policy.approval in Blackwall's Agent and approvals screen.")
             return "denied", _refuse(403, msg, categories=cats), msg, None
         approval_id = None
         if worst == "ask":
@@ -145,14 +145,14 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 approval_id = existing["id"]
             elif existing and existing["status"] == "pending":
                 msg = (f"pending approval {existing['id']}: {_short(existing['what'])}. A human must approve it in "
-                       f"Blackwall's Agent tab; then call the same tool again with the same arguments.")
+                       f"Blackwall's Agent and approvals screen; then call the same tool again with the same arguments.")
                 return "pending", _refuse(428, msg, approval_id=existing["id"], status="pending"), msg, existing["id"]
             else:
                 if sum(1 for a in _approvals.values() if a["key"] == run.id and a["status"] == "pending") \
                         >= MAX_PENDING_PER_TOKEN:
                     run.blocked += 1
                     msg = (f"Too many open approvals ({MAX_PENDING_PER_TOKEN}) for this agent token: a human must "
-                           f"decide some of them in Blackwall's Agent tab first. Nothing was sent.")
+                           f"decide some of them in Blackwall's Agent and approvals screen first. Nothing was sent.")
                     return "denied", _refuse(429, msg, limit="pending_approvals"), msg, None
                 why = "; ".join(CATEGORIES[c][1] for c in cats)
                 aid = uuid.uuid4().hex[:8]
@@ -169,7 +169,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                                    "status": "pending", "what": what, "why": why, "categories": cats,
                                    "created": now, "decided": None, "expires": now + APPROVAL_TTL}
                 msg = (f"pending approval {aid}: {tool} needs human approval ({why}). Ask the user to approve it "
-                       f"in Blackwall's Agent tab; then call the same tool again with the same arguments. "
+                       f"in Blackwall's Agent and approvals screen; then call the same tool again with the same arguments. "
                        f"Nothing was sent.")
                 return "pending", _refuse(428, msg, approval_id=aid, status="pending"), msg, aid
         # allowed: charge

@@ -22,7 +22,7 @@ def get_agent_status() -> dict:
     Shows used/limit for target requests, wall-clock seconds and concurrent jobs (limit null =
     unlimited), your approvals (id, what, status: pending | approved | denied | used) and the
     policy. When a tool answers "pending approval <id>", a human must approve it in Blackwall's
-    Agent tab; then call the same tool again with the same arguments. You cannot approve or
+    Agent and approvals screen; then call the same tool again with the same arguments. You cannot approve or
     change limits yourself; when a limit is reached the engine refuses (HTTP 429) until a human
     raises it.
     """

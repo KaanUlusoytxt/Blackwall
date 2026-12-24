@@ -520,9 +520,9 @@ def _session_row(fid: int, f: dict, prim, in_scope):
     return r
 
 
-# A human retests from the Agent tab, not with the agent's tools: the reasons the proof package writes for an agent
+# A human retests from the Agent and approvals screen, not with the agent's tools: the reasons the proof package writes for an agent
 # ("pass session_from_flow_id", "made with send_request") are told the UI way instead. Text only.
-_HUMAN_FLOW = ("enter in this finding's retest 'flow #' box (Agent tab) the number of a fresh History flow on the "
+_HUMAN_FLOW = ("enter in this finding's retest 'flow #' box (Agent and approvals screen) the number of a fresh History flow on the "
                "finding's origin")
 _FOR_HUMAN = (
     ("pass session_from_flow_id (a fresh GET of the same user made with send_request)",
@@ -545,7 +545,7 @@ def _agent_retests(f: dict) -> int:
 
 def _limit_reached() -> HTTPException:
     return HTTPException(429, f"retest limit reached: an agent may retest a finding at most {proof.MAX_RETESTS} "
-                              f"times; a human can retest it from Blackwall's Agent tab")
+                              f"times; a human can retest it from Blackwall's Agent and approvals screen")
 
 
 def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) -> dict:
@@ -598,7 +598,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                 extra=extra)
             if decision == "pending":
                 return base | _inconclusive(f"the retest needs approval {approval_id}: a human must approve it in "
-                                            f"Blackwall's Agent tab, then call retest_finding again; nothing was "
+                                            f"Blackwall's Agent and approvals screen, then call retest_finding again; nothing was "
                                             f"sent") | {"recorded": False}
             if decision != "allowed":
                 return base | _inconclusive(reason or f"retest refused ({decision}); nothing was sent") | {
@@ -613,7 +613,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                 agentpolicy.audit_replays(key, label, f["id"], p["kind"], bool(res and res["verdict"] == "still_vulnerable"),
                                           sent, approval_id, verdict=res["verdict"] if res else "inconclusive")
         if not agent and isinstance(res.get("reason"), str):
-            res["reason"] = _for_human(res["reason"])      # stored too: the Agent tab shows it
+            res["reason"] = _for_human(res["reason"])      # stored too: the Agent and approvals screen shows it
         if sess_id is not None:
             res["session_from_flow_id"], res["session_headers"] = sess_id, names
         entry = base | res

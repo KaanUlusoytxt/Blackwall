@@ -1,6 +1,6 @@
 """authz: the low account is a member of the tested organisation (``low_member_of``).
 
-Field (neon console): account B was a viewer of A's organisation, so 16 reads it was entitled to came back "Broken access
+Field (a cloud console): account B was a viewer of A's organisation, so 16 reads it was entitled to came back "Broken access
 control". Declared, a read of that organisation is "unknown" and no issue; everything next to it is judged as before."""
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from blackwall.mcp_tools.authz import _authz_compact, _check_identity_args
 
 from test_authz import _flow, _wait
 
-ORG, PROJ, OTHER, BRANCH = "org-weathered-paper-15846184", "delicate-star-46257026", "royal-paper-64836571", "br-fancy-bird-w2x5"
+ORG, PROJ, OTHER, BRANCH = "org-sample-paper-10000001", "sample-star-20000002", "other-paper-30000003", "br-sample-bird-a1b2"
 SAME = json.dumps({"items": [{"name": "production", "size": 32473088}], "note": "the same for both accounts " * 4})
 ROLE = {ORG: "viewer", PROJ: ""}
 
@@ -217,7 +217,7 @@ def test_a_header_that_chooses_someone_else_keeps_the_verdict(header, want):
 
 
 @pytest.mark.parametrize("query, want", [
-    ("order=1200", False), (f"sort={OTHER}", False), ("to=8", False), ("to=64836571", False), ("page[x]=1", False),
+    ("order=1200", False), (f"sort={OTHER}", False), ("to=8", False), ("to=30000003", False), ("page[x]=1", False),
     ("from=1766000000&to=1766000000000", True), ("order=created_at&sort=desc&interval=15m&tz=%2B03:00", True),
     ("offset=20&limit=100&cursor=3", True), ("sort=-created_at&format=json", True),
 ])

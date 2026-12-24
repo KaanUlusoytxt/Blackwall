@@ -325,7 +325,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     ``BLACKWALL_ALLOWED_HOSTS`` allow-list, strict scope, the replays are charged to your budget up front (the unused part is refunded), follow the
     agent policy (state-changing replays may need approval; ``state_change`` replays change state on
     the target again), one verification or retest at a time, audited. At most 3 retests per finding
-    for an agent; a human can retest any finding from Blackwall's Agent tab (there the reason names the
+    for an agent; a human can retest any finding from Blackwall's Agent and approvals screen (there the reason names the
     UI way, a History flow number in the retest's flow # box, not send_request). ``responses`` is a
     short summary (status, size, time per replay); read a replay with ``get_flow`` if needed.
     """

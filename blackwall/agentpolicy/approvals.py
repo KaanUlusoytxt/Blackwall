@@ -23,7 +23,7 @@ def status(key: str) -> dict:
             "duration_s": {"used": elapsed, "limit": p["max_duration_s"] or None},
             "concurrent_jobs": {"used": _running_jobs(run), "limit": p["max_concurrent_jobs"] or None},
             "blocked": run.blocked,
-            "note": "limit null = unlimited. A human raises limits in Blackwall's Agent tab (a token's own "
+            "note": "limit null = unlimited. A human raises limits in Blackwall's Agent and approvals screen (a token's own "
                     "budget can only be tighter than the policy).",
         }
         out["approvals"] = [_public(a) for a in _approvals.values() if a["key"] == key]

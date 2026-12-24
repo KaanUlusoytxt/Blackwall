@@ -18,6 +18,8 @@ blackwall-mcp              # MCP server for Claude / AI agents (see docs/mcp.md)
 
 Options: `--proxy-port 8080`, `--agent-proxy-port` (default proxy port + 1), `--web-port 8000`, `--db PATH`, `--listen-host` (default `127.0.0.1`; IPv4 or a name, IPv6 listen addresses are not supported), `--version`. Installed this way, your data (database, config, token, projects, plugins) lives in the per-user data directory — `~/.local/share/blackwall` on Linux, `~/Library/Application Support/Blackwall` on macOS, `%LOCALAPPDATA%\Blackwall` on Windows — or wherever `BLACKWALL_HOME` / `--db` point.
 
+To upgrade, close Blackwall and run the same `pipx install` command with `--force`; your data directory stays. Read "Before you upgrade" in the [changelog](../CHANGELOG.md) first, and reconnect your AI agent afterwards.
+
 **2. Docker** — headless, with Chromium for the DOM scanner / JS crawl / CSTI checks:
 
 ```bash

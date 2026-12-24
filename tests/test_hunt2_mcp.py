@@ -536,3 +536,14 @@ def test_an_agent_reads_the_page_address_without_the_password(window):
     with pytest.raises(agentbrowser.AgentBrowserError, match="child frames: http://site.test/frame") as err:
         window.text(frame="nomatch")
     assert "FramePw1" not in str(err.value)
+
+
+@pytest.mark.parametrize("target, want", [
+    ("shop.example", ("https", "shop.example", 443)), ("shop.example:8443", ("https", "shop.example", 8443)),
+    ("shop.example:80", ("http", "shop.example", 80)), ("shop.example:80/x", ("http", "shop.example", 80)),
+    ("shop.example:8080", ("https", "shop.example", 8080)), ("http://shop.example", ("http", "shop.example", 80)),
+])
+def test_an_intruder_target_without_a_scheme_is_https(target, want):
+    """As on the Intruder screen: a session does not go out in clear text because the scheme was left out."""
+    from blackwall.mcp_tools.intruder import _parse_target
+    assert _parse_target(target) == want
