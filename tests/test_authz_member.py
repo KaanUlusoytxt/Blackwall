@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -180,6 +181,8 @@ def test_the_baseline_of_a_swapped_run_knows_the_membership(api, scan_scope, sam
 
 def test_an_undeclared_run_asks_about_the_membership(api, scan_scope, same_server):
     assert "low_member_of" in _authz_compact(_run(api, same_server, f"/api/v2/projects/{PROJ}", member={}))["member_note"]
+    row = {"flow_id": 1, "method": "DELETE", "url": "https://t.example/x", "low": {"verdict": "bypassed"}}
+    assert "member_note" not in _authz_compact({"rows": [row], "found": [{"type": "authz-bypass"}]})      # a write: no advice
 
 
 def test_declaring_needs_a_low_session(api, scan_scope, same_server):
@@ -198,11 +201,40 @@ def test_an_agent_call_the_engine_would_refuse_asks_nobody(api, agent_api, scan_
 @pytest.mark.parametrize("header, want", [
     (("X-Tenant-Id", "globex"), False), (("X-Org-Id", OTHER), False), (("X-Original-URL", "/admin/users"), False),
     (("X-TenantId", "9"), False), (("OpenAI-Organization", "globex"), False), (("X-User-Id", "42"), False),
+    (("X-User", "alice"), False), (("X-User-Email", "a@b.example"), False), (("X-Forwarded-User", "alice"), False),
+    (("X-Remote-User", "alice"), False), (("X-Customer-Id", "99"), False), (("X-Client-Id", "99"), False),
+    (("X-Namespace", "globex"), False), (("X-Tenant-Domain", "globex.example"), False), (("XTenantId", "9"), False),
+    (("X-Forwarded-Host", "globex.example"), False), (("X-Original-Path", "/admin"), False), (("X-View-As", "alice"), False),
+    (("X-HTTP-Path", "/admin"), False), (("X-Hasura-Role", "admin"), False), (("X-Goog-AuthUser", "1"), False),
+    (("X-Tenant-Code", ORG), False), (("X-Forwarded-For", "127.0.0.1"), True), (("X-Client-Version", "3"), True),
+    (("Referer", "https://t.example/"), True), (("Origin", "https://t.example"), True), (("X-CSRF-Token", "ab"), True),
+    (("Authorization", "Bearer x"), True), (("Accept-Language", "tr"), True), (("Sec-Fetch-User", "?1"), True),
     (("X-Org-Id", ORG), True), (("Sec-Fetch-Site", "same-origin"), True), (("User-Agent", "x"), True),
     (("X-Requested-With", "XMLHttpRequest"), True), (("X-Request-Id", "9f1c"), True),
 ])
 def test_a_header_that_chooses_someone_else_keeps_the_verdict(header, want):
     assert bool(authz.member_access(_get(f"/api/v2/projects/{PROJ}", headers=[("Host", "t.example"), header]), ROLE)) is want
+
+
+@pytest.mark.parametrize("query, want", [
+    ("order=1200", False), (f"sort={OTHER}", False), ("to=8", False), ("to=64836571", False), ("page[x]=1", False),
+    ("from=1766000000&to=1766000000000", True), ("order=created_at&sort=desc&interval=15m&tz=%2B03:00", True),
+    ("offset=20&limit=100&cursor=3", True), ("sort=-created_at&format=json", True),
+])
+def test_a_layout_choice_is_told_from_an_id(query, want):
+    assert bool(authz.member_access(_get(f"/projects/{PROJ}/x?{query}"), ROLE)) is want
+
+
+def test_a_swapped_in_id_is_declared_only_as_its_collection():
+    seven = authz.member_map({"orgs/7": ""})
+    assert authz.member_access(_get("/orgs/7/users"), seven, ["7"])
+    assert authz.member_access(_get("/orgs/7/users/7"), seven, ["7"]) is None
+
+
+def test_thousands_of_brackets_take_no_time():
+    t0 = time.perf_counter()
+    assert authz.member_access(_get(f"/projects/{PROJ}?{'[]' * 30000}x=1"), ROLE) is None
+    assert time.perf_counter() - t0 < 1
 
 
 def test_a_method_override_of_the_low_session_is_a_write(api, scan_scope, same_server):

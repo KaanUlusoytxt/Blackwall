@@ -600,21 +600,23 @@ _CONTAINER = re.compile("(?i)" + _CONTAINER_NAME)
 _CONTAINER_KEY = re.compile("(?i)" + _CONTAINER_NAME + "([_-]?(id|ids|slug|key|uuid))?")
 _SAME_CONTAINER = {"organisation": "org", "organization": "org", "companie": "company", "repository": "repo", "repositorie": "repo"}
 # query keys that choose a page, a period or a layout, with a value that does; "from=globex" names something
-_NUMBER_KEY = re.compile(r"(?i)limit|offset|page|per_?page|page_?size|size|count|first|last|take|skip|top|cursor|after|before"
-                         r"|from|to|since|until|start|end|(start|end|from|to)_?(date|time|at)|date|month|year|_|ts|timestamp"
-                         r"|timeout")
-_NUMBER_OR_DATE = re.compile(r"(\d+|\d{4}-\d{2}(-\d{2}([T ][\d:.]+(Z|[+-][\d:]+)?)?)?)?", re.A)
+_NUMBER_KEY = re.compile(r"(?i)limit|offset|page|per_?page|page_?size|size|count|first|last|take|skip|top|cursor|start|end"
+                         r"|month|year|_|ts|timestamp|timeout")
+_TIME_KEY = re.compile(r"(?i)from|to|since|until|start|end|after|before|(start|end|from|to)_?(date|time|at)|date")
+_TIME = re.compile(r"(0|\d{10}|\d{13}|\d{4}-\d{2}(-\d{2}([T ][\d:.]+(Z|[+-][\d:]+)?)?)?)?", re.A)     # "to=8" is an id
 _LAYOUT_KEY = re.compile(r"(?i)granularity|interval|period|sort|sort_?(by|order)|order|order_?by|direction|format|locale|lang"
                          r"|tz|timezone")
-_LAYOUT_VALUE = re.compile(r"[\w+\-:./]{0,40}", re.A)
+_LAYOUT_VALUE = re.compile(r"[^\W\d][^\W\d+\-:./]{0,40}|[A-Za-z_+\-:./]{0,40}|\d{1,3}[a-z]{1,7}|[+-]\d\d:?\d\d", re.A)
 _FLAG_KEY = re.compile(r"(?i)(include_?)?(deleted|archived)|recoverable|verbose|pretty")
 # words of a path that name no object: /projects/branches/count, /billing/credit_balance
 _PLAIN_WORDS = frozenset("""count usage usage-status usage_status status summary stats search list shared limits balance
     consumption branches projects members teams settings models credit_balance billing ai_gateway""".split())
 # headers that choose the tenant, the user or the path in place of the URL
-_CHOOSING_HEADER = re.compile(r"(?i)(?!sec-)(.*[-_])?(" + _CONTAINER_NAME + r"([-_]?(id|ids|slug|key|uuid|name))?"
-                              r"|user[-_]?(id|name)|impersonate.*|on[-_]behalf[-_]of|act[-_]as|sudo|original[-_]ur[li]"
-                              r"|rewrite[-_]url|forwarded[-_](uri|path|prefix))")
+_CHOOSING_HEADER = re.compile(r"(?i)^(?!sec-|user-agent$)(?:.*[-_])?(?:" + _CONTAINER_NAME + r"(?![a-z])|role|admin|client[-_]?id"
+                              r"|merchant|partner|member|owner|realm|domain|sudo|path|ur[li]|prefix|(?<=[-_])(?:as|host)$)"
+                              r"|^(?!sec-).*(?:tenant|workspace|organi[sz]ation|customer|namespace|impersonat|behalf|mail"
+                              r"|login|user(?![-_]?agent))")
+_CONTAINER_HEADER = re.compile(r"(?i)(?:x[-_])?(" + _CONTAINER_NAME + r"(?:[-_]?(?:id|ids|slug|key|uuid))?)")
 
 
 def _container_of(m) -> str:
@@ -676,7 +678,8 @@ def member_access(sent: active.Base, declared: dict, swapped_to=()) -> Optional[
     def known(ident: str, m) -> Optional[str]:
         return next((k for k in (ident, f"{_container_of(m)}/{ident}") if k in declared), None) if m else None
     for k, v in sent.headers:
-        if (h := _CHOOSING_HEADER.fullmatch(k)) and not known(v.strip(), _CONTAINER_KEY.fullmatch(h.group(2))):
+        if _CHOOSING_HEADER.search(k) \
+                and not known(v.strip(), (h := _CONTAINER_HEADER.fullmatch(k)) and _CONTAINER_KEY.fullmatch(h.group(1))):
             return None
     sp = urlsplit(sent.url)
     segs = _path_segments(sp.path)
@@ -691,15 +694,18 @@ def member_access(sent: active.Base, declared: dict, swapped_to=()) -> Optional[
     found, inside = [], []
     if len(rest) > 1 and (key := known(rest[1], _CONTAINER.fullmatch(rest[0]))):
         found = [key]
+        if any(unquote(x) in rest[2:] for x in swapped_to):     # orgs/7 is declared, /orgs/7/users/7 swapped in is not
+            return None
         inside = [x for x in rest[2:] if _id_like(x.lower()) and x not in declared]
     elif any(x.lower() not in _PLAIN_WORDS and not (i == 0 and _CONTAINER.fullmatch(x)) for i, x in enumerate(rest)):
         return None
     for k, v in parse_qsl(sp.query, keep_blank_values=True):
-        if _NUMBER_KEY.fullmatch(k) and _NUMBER_OR_DATE.fullmatch(v) or _LAYOUT_KEY.fullmatch(k) and _LAYOUT_VALUE.fullmatch(v) \
+        if _NUMBER_KEY.fullmatch(k) and v.isdecimal() or _TIME_KEY.fullmatch(k) and _TIME.fullmatch(v) or _LAYOUT_KEY.fullmatch(k) and _LAYOUT_VALUE.fullmatch(v) \
                 or _FLAG_KEY.fullmatch(k) and v in ("true", "false", "0", "1", ""):
             continue
+        name = re.fullmatch(r"([^\[\]]*)(?:\[\d*\])*", k)      # org_ids[], project_ids[0]
         for x in v.split(","):
-            if (key := known(x, _CONTAINER_KEY.fullmatch(re.sub(r"(\[\d*\])+$", "", k)))) is None:
+            if (key := known(x, name and _CONTAINER_KEY.fullmatch(name.group(1)))) is None:
                 return None
             found.append(key)
     return (found[0], inside) if found else None

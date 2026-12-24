@@ -133,7 +133,9 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["member_note"] = (f"{members} read(s) of something in low_member_of would have been an issue: verdict unknown. "
                               "Compare each with what that role may see: a secret or another member's private data is "
                               "still a finding")
-    elif not job.get("low_member_of") and any(f.get("type") == "authz-bypass" for f in job.get("found", [])):
+    elif not job.get("low_member_of") and any(
+            (r.get("method") or "").upper() in ("GET", "HEAD", "OPTIONS")
+            and any((r.get(m) or {}).get("verdict") == "bypassed" for m in ("low", "low_baseline")) for r in job.get("rows", [])):
         out["member_note"] = ("is the low account a member of the tested organisation or project? Then some of these reads may "
                               "be its right: check its membership on the target and run again with low_member_of={id: role}")
     if stale:        # the original itself was refused: its rows compare nothing (verdicts "unknown")
@@ -228,7 +230,7 @@ def run_authz(
     tenant / user / path header, a query parameter Blackwall does not know, a swapped-in id that was not declared.
     A short or plain id is written with its collection: "orgs/7", "projects/acme". Declare a project next to its
     organisation. Declare only what you know (your own test accounts, the target's membership page), never to quiet a
-    result.
+    result. It holds for every host of the run: test two tenants' hosts in two runs.
     Empty responses prove nothing: when the privileged original's JSON body carries no data (every
     value is [], {}, null or "", e.g. {"d_1": []}) and the low/unauth reply is identical, the verdict
     is "unknown" ("empty response, carries no data") and no issue is reported; so is a read (GET/HEAD/
