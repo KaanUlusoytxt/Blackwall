@@ -150,7 +150,8 @@ def _log_tail(path: Path, n: int = 1500, start: int = 0) -> str:
 
 # Chromium's message when its Wayland backend cannot use Vulkan. The browser may die
 # right away or stay alive without a usable window; either way an X11 (XWayland)
-# start works on such machines.
+# start works on such machines. The message comes only after the window is up, so waiting for it shows the user a
+# window that closes and opens again: where XWayland is there, the first start uses it.
 WAYLAND_VULKAN_MARK = b"'--ozone-platform=wayland' is not compatible with Vulkan"
 X11_FLAG = "--ozone-platform=x11"
 
@@ -233,10 +234,11 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
 
     The environment is passed through unchanged. Chromium's output goes to
     `browser.log` in the data dir. After the start the process is watched for
-    `settle` seconds. In a Wayland session, if it died or logged Chromium's
+    `settle` seconds. In a Wayland session it starts with `--ozone-platform=x11` when there
+    is an X display (XWayland), otherwise natively. If the native start died or logged Chromium's
     "--ozone-platform=wayland is not compatible with Vulkan" error (the browser can
-    then stay alive without a usable window), it is stopped and started ONCE more with
-    `--ozone-platform=x11` (XWayland) in a fresh profile directory: a second Chromium
+    then stay alive without a usable window), or the X11 one died, it is stopped and started
+    ONCE more the other way in a fresh profile directory: a second Chromium
     on the same profile would hand over to the first process and ignore its own flags.
     If the (last) start died, a BrowserLaunchError carries the log's last lines
     instead of a fake success.
@@ -244,6 +246,7 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
     `url` (optional, absolute http/https only) is opened instead of `about:blank`.
 
     Returns: {browser, pid, cert_method, ca_found, profile, log, url, ozone_x11_retry}
+    (ozone_x11_retry: the native start failed and the X11 one is running)
     Raises BrowserNotFound if no browser is available, ValueError for a bad `url`.
     """
     start_url = check_url(url)
@@ -258,7 +261,7 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
     spki = _ca_spki_hash(ca)
     logf = log_path()
     wayland = is_wayland_session()
-    extra: list[str] = []
+    x11 = wayland and bool(os.environ.get("DISPLAY"))
     retried = False
 
     while True:
@@ -266,15 +269,15 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
         user_data = profile_dir / "chrome"
         user_data.mkdir(parents=True, exist_ok=True)
         args, cert_method = build_args(binary, user_data, proxy_host, proxy_port, spki,
-                                       start_url, extra)
+                                       start_url, [X11_FLAG] if x11 else [])
         proc, start = _launch(args, logf)
         code, mark = _settle(proc, logf, start, settle)
-        if (code is not None or mark) and wayland and not retried:
-            # Wayland backend failed (died, or the Vulkan error that leaves no usable
-            # window): stop this one completely and try XWayland once.
+        if (code is not None or mark and not x11) and wayland and not retried:
+            # This backend failed (died, or the Vulkan error that leaves no usable
+            # window): stop this one completely and try the other once.
             _stop(proc)
             shutil.rmtree(profile_dir, ignore_errors=True)
-            extra = [X11_FLAG]
+            x11 = not x11
             retried = True
             continue
         if code is not None:
@@ -282,7 +285,7 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
             tail = _log_tail(logf, start=start)
             raise BrowserLaunchError(
                 f"{os.path.basename(binary)} exited immediately (code {code})"
-                + (" after a retry with --ozone-platform=x11" if retried else "")
+                + (f" after a retry {'with' if x11 else 'without'} {X11_FLAG}" if retried else "")
                 + f"; see {logf}" + (f" — {tail}" if tail else ""))
         break
 
@@ -297,7 +300,7 @@ def open_browser(proxy_host: str = "127.0.0.1", proxy_port: int = 8080,
         "profile": str(profile_dir),
         "log": str(logf),
         "url": start_url,
-        "ozone_x11_retry": retried,
+        "ozone_x11_retry": retried and x11,
     }
 
 

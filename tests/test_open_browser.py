@@ -122,6 +122,7 @@ def wl(monkeypatch, tmp_path):
     monkeypatch.setattr(browser, "find_browser", lambda: "/usr/bin/chromium")
     monkeypatch.setattr(browser, "log_path", lambda: tmp_path / "browser.log")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    monkeypatch.delenv("DISPLAY", raising=False)
     yield
     browser._procs.clear()
 
@@ -174,6 +175,21 @@ def test_healthy_wayland_start_is_not_retried(wl, monkeypatch):
     seq = _Seq(monkeypatch, [(_Alive(), b"")])
     res = browser.open_browser(settle=0.1)
     assert len(seq.calls) == 1 and res["ozone_x11_retry"] is False
+
+
+def test_with_xwayland_the_first_start_uses_it_and_no_window_opens_twice(wl, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    seq = _Seq(monkeypatch, [(_Alive(), b"")])
+    res = browser.open_browser(settle=0.1)
+    assert len(seq.calls) == 1 and browser.X11_FLAG in seq.calls[0] and res["ozone_x11_retry"] is False
+
+
+def test_an_xwayland_start_that_dies_is_tried_natively(wl, monkeypatch):
+    monkeypatch.setenv("DISPLAY", ":0")
+    seq = _Seq(monkeypatch, [(_Dead(), b"[ERR] cannot open display\n"), (_Alive(), b"")])
+    res = browser.open_browser(settle=0.1)
+    assert browser.X11_FLAG in seq.calls[0] and browser.X11_FLAG not in seq.calls[1]
+    assert res["ozone_x11_retry"] is False and len(browser._procs) == 1
 
 
 def test_start_url_replaces_about_blank(wl, monkeypatch):

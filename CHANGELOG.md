@@ -7,6 +7,7 @@ Short notes per release; the full text of each is on the
 
 - Issues: a "Clear" button that deletes the findings without scanning History again.
 - Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
+- Open browser: on Wayland the window no longer opens, closes and opens again. The browser starts through XWayland at once where that is available, instead of only after the native start has failed.
 
 ### Third bug hunt
 AI agents searched the whole app again: 170 confirmed bugs, 163 of them fixed, with regression tests (`tests/test_hunt3_*.py`).
