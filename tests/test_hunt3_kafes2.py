@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -138,14 +139,41 @@ def tty_cage(cage_proc):  # noqa: F811
 def test_one_ctrl_c_with_tty_is_one_signal(tty_cage):
     p, terminal = tty_cage(sys.executable, "-c", COUNTS, "3")
     until(p.stdout, "ready")
+    time.sleep(0.3)                         # until the command waits in its read: before, Python would keep the signal
     terminal.write(b"\x03")
     until(p.stdout, "INT 1")
+    time.sleep(0.5)
     p.stdin.write(b"a\n")
-    until(p.stdout, "echo a")
+    until(p.stdout, "echo a 1")
     p.send_signal(signal.SIGINT)            # one for the launcher alone: only it can pass it on
     until(p.stdout, "INT 2")
     p.stdin.write(b"b\n")
     until(p.stdout, "echo b 2")
+
+
+@pytest.mark.parametrize("alone", [0, 1])
+def test_either_word_of_a_press_can_come_first(alone):
+    """The launcher's word before the terminal's signal: still one press, and the next one is not swallowed."""
+    code = f"""
+import os, signal, sys, threading, time
+from blackwall import cage
+def later():
+    time.sleep(1.5)
+    me = os.getpid()
+    for relay_first in (True, False):
+        for s in ((cage.INT_RELAY, signal.SIGINT) if relay_first else (signal.SIGINT, cage.INT_RELAY)):
+            os.kill(me, s); time.sleep(0.05)
+        time.sleep(0.6)
+    if {alone}:
+        os.kill(me, cage.INT_RELAY); time.sleep(0.6)
+    os.kill(me, signal.SIGTERM)
+threading.Thread(target=later, daemon=True).start()
+cage._run_as_init([sys.executable, "-c", {COUNTS!r}, "3"], dict(os.environ), "/", False, False)
+"""
+    with subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          start_new_session=True) as p:         # (its input stays open: the command ends by the TERM)
+        out = p.stdout.read()
+    assert out.count("INT") == alone and "TERM" in out, out         # (only the word without a signal of the terminal)
 
 
 # ==== kafes2-3, kafes2-4: loading plugins again ================================================================

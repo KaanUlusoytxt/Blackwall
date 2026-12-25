@@ -7,6 +7,7 @@ Short notes per release; the full text of each is on the
 
 - Issues: a "Clear" button that deletes the findings without scanning History again.
 - Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
+- `blackwall cage --tty`: one Ctrl+C is one, also when the machine is busy. Now and then it reached the command twice and the next one was lost.
 - Open browser: on Wayland the window no longer opens, closes and opens again. The browser starts through XWayland at once where that is available, instead of only after the native start has failed.
 
 ### Third bug hunt

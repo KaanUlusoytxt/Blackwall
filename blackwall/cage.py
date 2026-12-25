@@ -821,6 +821,7 @@ def _tool_paths(cmd: list[str], extra: list[str], home: Path | None = None,
 KILL_GRACE_S = 5.0     # the command was told to end: seconds before the cage is killed
 SAME_PRESS_S = 1.0     # one Ctrl+C can be delivered twice, so close together
 INT_AGAIN_S = 3.0      # so close to the last one, a Ctrl+C means the cage and not what runs in it
+PRESS_PAIR_S = 0.3          # --tty: how long the launcher's word of a Ctrl+C waits for the one the terminal sent
 INT_RELAY = signal.SIGUSR1  # the launcher's word to the helper for "the user pressed Ctrl+C"
 HOME_KEEP = (".claude", ".claude.json", ".gitconfig")
 # Big or per-machine state the agent CLI does not need to start; never copied.
@@ -1752,22 +1753,26 @@ def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: 
     child: subprocess.Popen | None = None
     early: list[int] = []
     last: dict[int, float] = {}
-    had = 0             # presses that the terminal gave to the command itself
+    # --tty: presses the terminal gave to the command itself, and the launcher's word of a press (when to pass it on).
+    # Lists, matched in the loop below: one handler can run in the middle of the other.
+    had: list[int] = []
+    told: list[float] = []
 
     def from_terminal(signum, frame):   # noqa: ANN001
-        nonlocal had
         if child is not None and not new_session:
-            had += 1
+            had.append(signum)
 
     def forward(signum, frame):   # noqa: ANN001
-        nonlocal had
         if child is None:
             early.append(signum)
             return
-        if signum == INT_RELAY and had:
-            had -= 1
-            return
         now = time.monotonic()
+        if signum == INT_RELAY and not new_session:
+            told.append(now + PRESS_PAIR_S)
+            return
+        send(signum, now)
+
+    def send(signum: int, now: float) -> None:
         if signum == INT_RELAY:
             signum = signal.SIGINT          # every press counts: a program may end on the second one
         elif now - last.get(signum, -10.0) < 1.0:
@@ -1778,7 +1783,8 @@ def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: 
                 os.kill(child.pid, signum)
     # The terminal sends a Ctrl+C to the launcher and to this process: only the launcher's word is passed on, so one press
     # is one signal, however close the next one is. With --tty the command is in the terminal's group too, and has it already:
-    # then the launcher's word counts only when this process got nothing itself (a signal sent to the launcher alone).
+    # then the launcher's word counts only when this process got nothing itself (a signal sent to the launcher alone). Either
+    # of the two can be here first, so the word waits a moment for the other.
     for s in (INT_RELAY, signal.SIGTERM, *(() if nohup else (signal.SIGHUP,))):
         signal.signal(s, forward)
     signal.signal(signal.SIGINT, from_terminal)
@@ -1800,7 +1806,14 @@ def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: 
         if pid == child.pid:
             child.returncode = os.waitstatus_to_exitcode(status)
         elif not pid:
-            select.select([wake], [], [])
+            while had and told:
+                had.pop(0)
+                told.pop(0)
+            if told and told[0] <= time.monotonic():
+                told.pop(0)
+                send(INT_RELAY, time.monotonic())
+                continue
+            select.select([wake], [], [], max(0.0, told[0] - time.monotonic()) if told else None)
             with contextlib.suppress(BlockingIOError):
                 os.read(wake, 4096)
     rc = child.returncode

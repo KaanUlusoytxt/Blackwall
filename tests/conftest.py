@@ -388,6 +388,20 @@ def agent_api():
 
 
 @pytest.fixture(autouse=True)
+def _oast_state_isolated():
+    """The OAST session and the scans' payloads end with the test: an error a fake client left behind made a later
+    retest "inconclusive", and a made-up payload of one scan was looked at by the next."""
+    if (routes := sys.modules.get("blackwall.web.oast_routes")) is None:
+        yield
+        return
+    state, payloads = dict(routes.OAST_STATE), dict(routes.SCAN_PAYLOADS)
+    yield
+    for now, before in ((routes.OAST_STATE, state), (routes.SCAN_PAYLOADS, payloads)):
+        now.clear()
+        now.update(before)
+
+
+@pytest.fixture(autouse=True)
 def _own_endpoints_isolated():
     """Blackwall's own listener ports (netguard.own_ports: registered endpoints + WEB_PORT / PROXY_PORT /
     AGENT_PROXY_PORT) must not leak from one test into the next: a later test's local server can be handed the
