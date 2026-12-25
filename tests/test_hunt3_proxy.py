@@ -94,7 +94,18 @@ def network(proxy, conn, settings):  # noqa: F811
             r = conn.execute("SELECT value FROM proxy_status WHERE key='network'").fetchone()
         return json.loads(r[0]) if r else {}
 
+    def ours():
+        """The proxy of another test may have written the row last, in the same database. This one writes it again when
+        its settings change, and only then."""
+        end = time.monotonic() + 20
+        while options().get("listen") != f"127.0.0.1:{proxy}":
+            assert time.monotonic() < end, options()
+            nudge = {**before, "passthrough": [*before["passthrough"], f"n{time.monotonic_ns()}.test"]}
+            settings(scope_enabled=False, match_replace=[], network=netcfg.normalize_settings(nudge))
+            time.sleep(1.5)                 # (it looks at the settings once a second)
+
     def use(**net):
+        ours()
         net = netcfg.normalize_settings({**before, **net})
         settings(scope_enabled=False, match_replace=[], network=net)
         wanted, end = netcfg.mitm_options(net, config.agent_listener_port()), time.monotonic() + 10
