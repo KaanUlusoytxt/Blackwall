@@ -1,6 +1,7 @@
 """The static rules a proof must meet against its stored flows before anything is sent."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -13,7 +14,9 @@ from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
     identity_only_variant, one_param_variant, plain_read, same_host, shared_login, state_param_diff, wire_path,
 )
-from blackwall.proof.markers import _MarkerText, _SENT_BY, marker_in_request, marker_sent, marker_written
+from blackwall.proof.markers import (
+    _MarkerText, _SENT_BY, marker_in_request, marker_sent, marker_written, other_charset,
+)
 from blackwall.proof.boolean import _check_boolean
 
 _PROOF_SOURCES = ("repeater", "intruder", "proof")     # flows an agent's own request tools write
@@ -130,6 +133,10 @@ def _check_one_param(proof: dict, rows: dict) -> None:
         _check_boolean(proof, rows, names.pop())
 
 
+def _resp_headers(r) -> list:
+    return json.loads(_col(r, "resp_headers") or "[]")
+
+
 def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Optional[str] = None) -> None:
     fid, cid, marker = proof["flow_id"], proof.get("control_flow_id"), proof["marker"]
     a, b = rows[fid], (rows[cid] if cid else None)
@@ -217,6 +224,8 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     if stored is None:
         stored = _col(o, "resp_body")
     if stored is None or marker.encode() not in bytes(stored)[:MAX_BODY]:
+        if (why := other_charset(marker, bytes(stored or b"")[:MAX_BODY], _resp_headers(o))):
+            raise ProofError(f"the stored answer of the owner flow {oid} {why}, and text of the owner's")
         raise ProofError(f"the stored answer of the owner flow {oid} does not contain the marker: the owner's own view "
                          f"must show the data the exploit reveals. " + OWNER_HOWTO)
     # The marker was never SENT to this host (by this token / run; for a human, with an identity of this proof):

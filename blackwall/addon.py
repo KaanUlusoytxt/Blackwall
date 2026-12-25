@@ -23,6 +23,7 @@ import time
 from typing import Optional
 
 from mitmproxy import ctx, http
+from mitmproxy.connection import ConnectionState
 from mitmproxy.http import Headers
 from mitmproxy.addons.next_layer import NeedsMoreData, NextLayer
 from mitmproxy.net import encoding
@@ -30,6 +31,7 @@ from mitmproxy.proxy.layer import NextLayer as NextLayer_
 from mitmproxy.net.tls import starts_like_tls_record
 from mitmproxy.proxy import layers
 from mitmproxy.proxy.layers.http import HTTPMode
+from mitmproxy.proxy.mode_specs import ReverseMode
 
 import json
 import re
@@ -44,7 +46,10 @@ DROPPED_REASON = "DROPPED (intercept)"
 # Blackwall's own browser (JS crawler) marks its requests with this header so they are
 # stored under their tool's name; the header is removed before the request goes out.
 SOURCE_HEADER = "x-blackwall-source"
-TOOL_SOURCES = {"crawler-js", "dom-scan"}
+TOOL_SOURCES = {"crawler-js", "dom-scan", "scanner"}
+# Answers that are streams by their type. Without a length they may never end: passed on as they arrive.
+STREAM_TYPES = ("multipart/x-mixed-replace", "application/x-ndjson", "application/ndjson", "application/stream+json",
+                "application/grpc")
 # The agent browser (the AI-driven window) has its own proxy listener (AGENT_PROXY_PORT). Every
 # flow that arrives on it is contained: never loopback or Blackwall's own UI, and only hosts of
 # a defined strict scope (fail closed). No header is involved, so nothing can be missed.
@@ -134,13 +139,13 @@ def _note(flow: http.HTTPFlow, text: str) -> None:
 
 
 class _StreamCopy:
-    """``response.stream`` of an event stream: every chunk goes to the client as it arrives, a bounded copy stays
-    for History."""
+    """``response.stream`` of a stream (server-sent events, camera pictures): every chunk goes to the client as it
+    arrives, a bounded copy stays for History."""
 
     def __init__(self) -> None:
         self.data = bytearray()
         self.cut = False
-        self.project: Optional[str] = None  # the project open when the stream began (db.project_id)
+        self.project: Optional[str] = None  # the project open when the stream began (db.project_load)
         self.skipped: list[str] = []        # what could not act on the body because it was not held back
         self.bodyless = False               # a rule changed the status to one without a body: nothing is passed on
 
@@ -153,9 +158,9 @@ class _StreamCopy:
     def note(self) -> Optional[str]:
         out = []
         if self.skipped:
-            out.append("event stream passed on as it arrived; not applied to its body: " + ", ".join(self.skipped))
+            out.append("stream passed on as it arrived; not applied to its body: " + ", ".join(self.skipped))
         if self.cut:
-            out.append(f"event stream: only the first {db.MAX_DECODED_BODY} bytes are kept")
+            out.append(f"stream: only the first {db.MAX_DECODED_BODY} bytes are kept")
         return "; ".join(out) or None
 
 
@@ -464,9 +469,11 @@ class BlackwallAddon:
             flow.metadata["bw_nostore"] = True      # the human's own UI traffic (token cookie, API answers)
         elif strip_cookie(flow.request.headers):
             ctx.log.info("Blackwall: removed the UI token cookie from a proxied request")
+        if isinstance(getattr(flow.client_conn, "proxy_mode", None), ReverseMode) and not flow.server_conn.connected:
+            flow.server_conn.via = mitmfix.upstream_of(ctx.options)     # as it is set now, not when the client came
         self.__dict__.setdefault("tunnels", {})[flow.client_conn.id] = f"{flow.request.host}:{flow.request.port}"
         try:
-            flow.metadata["bw_project"] = db.project_id(self.conn)
+            flow.metadata["bw_project"] = db.project_load(self.conn)
         except Exception:  # noqa: BLE001 - unknown: treated as the project that is open when the answer comes
             pass
         if tag in TOOL_SOURCES:
@@ -494,8 +501,11 @@ class BlackwallAddon:
         agent_reason = config.agent_block_reason(flow.request.host, cfg) if agent else None
         if agent and not agent_reason:
             agent_reason = self._agent_name_reason(flow, cfg)
+        block = "blocked-out-of-scope"
         if agent and not agent_reason:
             agent_reason = self._agent_unsafe_denied(flow.request, cfg)
+            if agent_reason:
+                block = "blocked-by-agent-policy"           # the host is in scope: agentbrowser.blocked_hosts
         if agent_reason or not config.host_in_scope(flow.request.host, cfg):
             # Out of scope: short-circuit so the request never reaches the target,
             # and mark it so it is stored visibly as BLOCKED (not silently dropped).
@@ -505,7 +515,7 @@ class BlackwallAddon:
                 (f"Blocked by Blackwall: {agent_reason}.\n" if agent_reason
                  else f"Blocked by Blackwall: host is out of scope"
                       f"{config.out_of_scope_note(flow.request.host, cfg)}.\n").encode(),
-                {"Content-Type": "text/plain", "X-Blackwall": "blocked-out-of-scope"},
+                {"Content-Type": "text/plain", "X-Blackwall": block},
             )
             return
         if not agent and flow.metadata.get("bw_nostore"):
@@ -539,14 +549,21 @@ class BlackwallAddon:
             if flow.metadata.get("bw_dropped"):
                 self._store(flow)
 
+    @staticmethod
+    def _is_stream(resp) -> bool:
+        kind = resp.headers.get("content-type", "").strip().lower()
+        return "text/event-stream" in kind or (kind.startswith(STREAM_TYPES) and "content-length" not in resp.headers)
+
     def responseheaders(self, flow: http.HTTPFlow) -> None:
-        """A server-sent event stream may stay open for hours: pass it on as it arrives instead of holding it until
-        the server closes. Header rules act here; what needs the whole body does not act (noted on the row). A
+        """A server-sent event stream (or another of STREAM_TYPES) may stay open for hours: pass it on as it arrives
+        instead of holding it until the server closes. Header rules act here; what needs the whole body does not act (noted on the row). A
         response the user wants to intercept is held in full, as any other."""
         resp = flow.response
         if resp is None or flow.metadata.get("blackwall_blocked"):
             return
-        if "text/event-stream" not in resp.headers.get("content-type", "").lower():
+        for text in resp.__dict__.pop("_bw_notes", ()):     # what mitmfix changed in the head
+            _note(flow, text)
+        if not self._is_stream(resp):
             return
         if flow.metadata.get("bw_own_ui"):
             resp.stream = True
@@ -556,9 +573,9 @@ class BlackwallAddon:
             return
         copy = _StreamCopy()
         try:
-            copy.project = db.project_id(self.conn)
+            copy.project = db.project_load(self.conn)
         except Exception as exc:  # noqa: BLE001 - the stream still goes to the client
-            ctx.log.warn(f"Blackwall: project of an event stream not read: {exc}")
+            ctx.log.warn(f"Blackwall: project of a stream not read: {exc}")
         self._match_replace(flow, "resp", cfg)      # (no body yet: only the first line and the headers)
         copy.bodyless = _bodyless(flow)
         if any(r.get("enabled") and r["type"] == "resp_body" for r in cfg.get("match_replace") or []):
@@ -597,10 +614,17 @@ class BlackwallAddon:
         h = flow.request.headers
         if not dommon.host_enabled(cfg["dom_monitor"], flow.request.host):
             return
-        dest = h.get("sec-fetch-dest")
-        if dest in ("document", "iframe", "frame") if dest else "text/html" in h.get("accept", "").lower():
+        if BlackwallAddon._page_load(h):
             h.pop("if-none-match", None)
             h.pop("if-modified-since", None)
+
+    @staticmethod
+    def _page_load(h) -> bool:
+        """Do the request headers ask for a page (or a frame), not for the answer to a script or a resource? Browsers
+        send Sec-Fetch-Dest only over HTTPS and to loopback."""
+        if dest := h.get("sec-fetch-dest"):
+            return dest in ("document", "iframe", "frame")
+        return "text/html" in h.get("accept", "").lower() and h.get("x-requested-with", "").lower() != "xmlhttprequest"
 
     @staticmethod
     def _dom_inject(flow: http.HTTPFlow) -> None:
@@ -613,10 +637,16 @@ class BlackwallAddon:
             return
         if "text/html" not in resp.headers.get("content-type", "").lower() or flow.request.method == "HEAD":
             return
-        ok, _body, decoded_ok = BlackwallAddon._body_for_edit(flow, resp, "DOM monitor injection")
+        # The answer to a fetch keeps its text: JSON sent as text/html must stay JSON. (Neither header: no browser asked.)
+        h = flow.request.headers
+        if ("accept" in h or "sec-fetch-dest" in h) and not BlackwallAddon._page_load(h):
+            return
+        ok, body, decoded_ok = BlackwallAddon._body_for_edit(flow, resp, "DOM monitor injection")
         if not ok or not decoded_ok:
             return
         try:
+            if "content-encoding" in resp.headers:      # (get_text takes the compressed bytes of a cut-off body)
+                resp.content = body or b""
             html = resp.get_text(strict=False)
             if not html or "__bwdom" in html:
                 return
@@ -630,14 +660,25 @@ class BlackwallAddon:
 
     def error(self, flow: http.HTTPFlow) -> None:
         """The flow ended early: no answer at all, or one that broke off (target or client closed the connection)
-        after its headers. The request reached the target either way, so it is stored."""
+        after its headers. The request reached the target either way, so it is stored, with the part that arrived
+        (see mitmfix); the client gets that part too, unless the user wants to see responses before the client does."""
+        resp = flow.response
+        if resp is not None and resp.raw_content and not isinstance(resp.stream, _StreamCopy) and not (
+                flow.metadata.get("blackwall_blocked") or flow.metadata.get("bw_dropped")):
+            cfg = config.load()
+            if flow.metadata.get("bw_own_ui") or not self._hold_response(flow, cfg):
+                flow.metadata["bw_pass_part"] = True
+                if any(r.get("enabled") and r["type"].startswith("resp") for r in cfg.get("match_replace") or []):
+                    _note(flow, "the answer broke off: match & replace not applied to it")
+                if plugins.has("on_response"):
+                    _note(flow, "the answer broke off: plugins (on_response) not applied to it")
         self._store(flow)
 
     def _same_project(self, flow: http.HTTPFlow) -> bool:
         """Is the project the request was made in still open? (Not known counts as yes.)"""
         began = flow.metadata.get("bw_project")
         try:
-            return began is None or began == db.project_id(self.conn)
+            return began is None or began == db.project_load(self.conn)
         except Exception:  # noqa: BLE001
             return True
 
@@ -661,11 +702,11 @@ class BlackwallAddon:
                 notes.insert(0, text)
             # What came before New project / Open project belongs to the project that was closed (as a held message)
             try:
-                same = resp.stream.project == db.project_id(self.conn)
+                same = resp.stream.project == db.project_load(self.conn)
             except Exception:  # noqa: BLE001
                 same = False
             if not same:
-                ctx.log.warn(f"Blackwall: event stream not stored, another project was opened meanwhile: {req.pretty_url}")
+                ctx.log.warn(f"Blackwall: stream not stored, another project was opened meanwhile: {req.pretty_url}")
                 return
         duration_ms = None
         if resp is not None and req.timestamp_start and resp.timestamp_end:
@@ -679,35 +720,81 @@ class BlackwallAddon:
             if error and resp is not None:
                 error = f"response incomplete: {error}"
         try:
-            flow_id = db.insert_flow(
-                self.conn,
-                source="blocked" if blocked else (AGENT_SOURCE if self.is_agent_flow(flow)
-                                                  else flow.metadata.get("bw_source", "proxy")),
-                method=req.method,
-                scheme=req.scheme,
-                host=req.host,
-                port=req.port,
-                path=req.path,
-                url=req.pretty_url,
-                http_version=req.http_version,
-                req_headers=self._header_text(req),
-                req_body=req.raw_content,
-                status_code=resp.status_code if resp else None,
-                reason=db.header_text(resp.data.reason) if resp else None,
-                resp_headers=self._header_text(resp) if resp else None,
-                resp_body=resp.raw_content if resp else None,
-                duration_ms=duration_ms,
-                error=error,
-                created_at=req.timestamp_start,
-            )
-            if notes:
-                db.annotate_flow(self.conn, flow_id, None, db.wire_text("; ".join(dict.fromkeys(notes)))[:2000])
+            # (asked again under the write lock: a project may be opened right now)
+            with db.write_if(self.conn, lambda: self._same_project(flow)):
+                flow_id = db.insert_flow(
+                    self.conn,
+                    source="blocked" if blocked else (AGENT_SOURCE if self.is_agent_flow(flow)
+                                                      else flow.metadata.get("bw_source", "proxy")),
+                    method=req.method,
+                    scheme=req.scheme,
+                    host=req.host,
+                    port=req.port,
+                    path=req.path,
+                    url=req.pretty_url,
+                    http_version=req.http_version,
+                    req_headers=self._stored_request_headers(req),
+                    req_body=req.raw_content,
+                    status_code=resp.status_code if resp else None,
+                    reason=db.header_text(resp.data.reason) if resp else None,
+                    resp_headers=self._header_text(resp) if resp else None,
+                    resp_body=resp.raw_content if resp else None,
+                    duration_ms=duration_ms,
+                    error=error,
+                    created_at=req.timestamp_start,
+                )
+                if notes:
+                    db.annotate_flow(self.conn, flow_id, None, db.wire_text("; ".join(dict.fromkeys(notes)))[:2000])
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store HTTP flow: {exc}")
+            self._not_stored(exc)
+
+    _lost: Optional[dict] = None        # what could not be stored since this proxy started
+    _lost_told = True
+
+    def _not_stored(self, exc: Exception) -> None:
+        """Nobody reads the proxy's log: History would only stop growing. ``_network_loop`` puts this into the database
+        once it can be written again; until then the engine tells by itself that the disk is full."""
+        now = time.time()
+        try:
+            load = db.project_load(self.conn)
+        except Exception:  # noqa: BLE001
+            load = None
+        if self._lost is None or self._lost["project"] != load:
+            self._lost = {"count": 0, "since": now, "project": load}
+        self._lost = {**self._lost, "count": self._lost["count"] + 1, "error": f"{type(exc).__name__}: {exc}", "until": now}
+        self._lost_told = False
+
+    def _tell_lost(self) -> None:
+        if self._lost_told:
+            return
+        try:
+            self.conn.execute("PRAGMA busy_timeout=0")      # tried again in a second: the proxy must not wait for it
+            try:
+                self.conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
+                self.conn.execute("INSERT OR REPLACE INTO proxy_status (key, value) VALUES ('storage', ?)",
+                                  (json.dumps(self._lost),))
+            finally:
+                self.conn.execute("PRAGMA busy_timeout=15000")
+            self._lost_told = True
+        except sqlite3.Error:
+            pass
 
     @staticmethod
     def _header_text(msg) -> list[tuple[str, str]]:
         return [(db.header_text(k), db.header_text(v)) for k, v in msg.headers.fields]
+
+    @classmethod
+    def _stored_request_headers(cls, req) -> list[tuple[str, str]]:
+        """HTTP/2 and 3 split Cookie into one header per cookie. The tools send a stored row over HTTP/1.1, where there
+        is one Cookie header (a server joins several with a comma, and the session is lost)."""
+        out = cls._header_text(req)
+        cookies = [v for k, v in out if k.lower() == "cookie"]
+        if len(cookies) < 2 or not (req.is_http2 or req.is_http3):
+            return out
+        first = next(i for i, (k, _) in enumerate(out) if k.lower() == "cookie")
+        out[first] = (out[first][0], "; ".join(cookies))
+        return [h for i, h in enumerate(out) if i <= first or h[0].lower() != "cookie"]
 
     # -- WebSocket ----------------------------------------------------------
     def _ws_row(self, flow: http.HTTPFlow) -> None:
@@ -721,11 +808,21 @@ class BlackwallAddon:
             self.live_ws[flow.id] = flow
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store ws_start: {exc}")
+            self._not_stored(exc)
 
     def websocket_message(self, flow: http.HTTPFlow) -> None:
         if flow.websocket is None or not flow.websocket.messages:
             return
         msg = flow.websocket.messages[-1]
+        # The scope may have changed since the handshake: judged for every message, as the WebSocket Repeater does.
+        cfg = config.load()
+        refused = (config.agent_block_reason(flow.request.host, cfg) or self._agent_name_reason(flow, cfg)
+                   if self.is_agent_flow(flow) else not config.host_in_scope(flow.request.host, cfg))
+        if refused:
+            msg.drop()
+            flow.metadata["bw_ws_close"] = "out of scope (closed by Blackwall)"     # see mitmfix
+            ctx.log.warn(f"Blackwall: WebSocket to {flow.request.host} closed: the host is out of scope now")
+            return
         try:
             if not db.ws_flow_known(self.conn, flow.id):
                 self._ws_row(flow)      # another project was opened while the connection stayed open
@@ -740,6 +837,7 @@ class BlackwallAddon:
             )
         except Exception as exc:
             ctx.log.warn(f"Blackwall: failed to store ws message: {exc}")
+            self._not_stored(exc)
 
     def websocket_end(self, flow: http.HTTPFlow) -> None:
         ws = flow.websocket
@@ -959,8 +1057,9 @@ class BlackwallAddon:
         set_cookies = flow.response.headers.get_all("set-cookie")
         if set_cookies and self._same_project(flow):
             try:
-                session.jar_store(self.conn, flow.request.host, flow.request.path,
-                                  [db.wire_text(c) for c in set_cookies])
+                with db.write_if(self.conn, lambda: self._same_project(flow)):
+                    session.jar_store(self.conn, flow.request.host, flow.request.path,
+                                      [db.wire_text(c) for c in set_cookies])
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: cookie jar update failed: {exc}")
 
@@ -989,7 +1088,7 @@ class BlackwallAddon:
                 self.conn, phase=phase, flow_key=flow.id, method=req.method,
                 url=req.pretty_url, host=req.host,
                 status_code=flow.response.status_code if phase == "response" else None,
-                head=head, body=body, encoding=enc,
+                head=head, body=body, encoding=enc, scheme=req.scheme, port=req.port,
             )
         except Exception as exc:  # noqa: BLE001 — never hang a flow on a DB error
             ctx.log.warn(f"Blackwall: intercept queue failed, forwarding: {exc}")
@@ -1045,10 +1144,12 @@ class BlackwallAddon:
             flow.resume()
             if phase == "request" and flow.killable:
                 flow.kill()
-        # Client or server went away while the message was held.
+        # Client or server went away while the message was held. (While a hook waits mitmproxy keeps the news of a closed
+        # client back: the state of the connection has it. It sends nothing for such a client any more.)
         for row_id, entry in list(self.held.items()):
             flow = entry[0]
-            if flow.error is not None or not flow.live:
+            left = not flow.client_conn.state & ConnectionState.CAN_READ
+            if flow.error is not None or not flow.live or left:
                 self.held.pop(row_id, None)
                 flow.resume()
                 db.intercept_finish(self.conn, row_id, "gone", str(flow.error or "connection closed"))
@@ -1087,6 +1188,8 @@ class BlackwallAddon:
         netguard.guard_loop(asyncio.get_running_loop())
         if self._task is None:
             try:
+                self.conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
+                self.conn.execute("DELETE FROM proxy_status WHERE key = 'storage'")      # of the run before
                 db.ws_close_stale(self.conn, before=self._started)
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: WebSocket cleanup failed: {exc}")
@@ -1105,9 +1208,12 @@ class BlackwallAddon:
             try:
                 wanted = netcfg.mitm_options(config.load()["network"], config.agent_listener_port())
                 if wanted != applied:
+                    before = self._way_out(ctx.options)
                     self._apply_network(wanted)
                     if applied is not None:
                         self._drop_tunnels(applied.get("ignore_hosts") or [], wanted.get("ignore_hosts") or [])
+                        if self._way_out(ctx.options) != before:
+                            self._drop_clients()
                     applied, busy = wanted, []
                 failed = self._listen_errors()      # binding is asynchronous: looked at again on every pass
                 if failed != busy or self._loop_error:
@@ -1116,7 +1222,24 @@ class BlackwallAddon:
             except Exception as exc:  # noqa: BLE001
                 ctx.log.warn(f"Blackwall: network settings loop: {exc}")
                 self._loop_failed(exc, busy)
+            self._tell_lost()
             await asyncio.sleep(1.0)
+
+    @staticmethod
+    def _way_out(options) -> tuple:
+        """How a request leaves this machine: the upstream proxy, its login, the client certificate, the TLS check. Read
+        from the options in force: settings that were refused changed nothing, and are not what the next ones replace."""
+        return mitmfix.upstream_of(options), options.upstream_auth, options.client_certs, options.ssl_insecure
+
+    def _drop_clients(self) -> None:
+        """A browser's open connection keeps the way out it began with: after the upstream proxy is set, its next
+        requests would still go to the target directly. Closed, the browser opens a new one."""
+        proxyserver = ctx.master.addons.get("proxyserver")
+        for handler in list(getattr(proxyserver, "connections", {}).values()):
+            try:
+                handler.transports[handler.client].writer.close()
+            except Exception as exc:  # noqa: BLE001
+                ctx.log.warn(f"Blackwall: could not close a client connection: {exc}")
 
     def _drop_tunnels(self, old: list, new: list) -> None:
         """ignore_hosts only decides for NEW connections. A browser that already holds an intercepted

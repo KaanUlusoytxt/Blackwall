@@ -46,10 +46,13 @@ def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
 
 def audit_replays(key: str, label: str, finding_id: int, kind: str, passed: bool, sent: int, approval_id=None,
                   verdict: Optional[str] = None) -> None:
-    """One audit row for the replays a verification (or, with ``verdict``, a retest) actually sent."""
+    """One audit row for the replays a verification (or, with ``verdict``, a retest) actually sent. When another
+    project was opened meanwhile, the row does not name the finding: its number is another finding's there."""
+    from blackwall import project
+    gone = project.changed()
     _audit_insert({"ts": time.time(), "run_id": label or key, "tool": "proof_replay", "method": "POST",
-                   "path": f"/api/agent/findings/{finding_id}/{'retest' if verdict else 'verify'}",
-                   "summary": {"finding": finding_id, "proof_kind": kind, "passed": passed, "token": key,
+                   "path": f"/api/agent/findings/{'-' if gone else finding_id}/{'retest' if verdict else 'verify'}",
+                   "summary": {**({"project_changed": True} if gone else {"finding": finding_id}), "proof_kind": kind, "passed": passed, "token": key,
                                **({"retest": verdict} if verdict else {})},
                    "decision": "allowed", "requests": sent, "approval_id": approval_id, "status": 200})
 

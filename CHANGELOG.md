@@ -8,6 +8,161 @@ Short notes per release; the full text of each is on the
 - Issues: a "Clear" button that deletes the findings without scanning History again.
 - Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
 
+### Third bug hunt
+AI agents searched the whole app again: 170 confirmed bugs, 163 of them fixed, with regression tests (`tests/test_hunt3_*.py`).
+
+- Active scanner: a CRLF injection is found also when the target writes text after the value (`Set-Cookie: lang=<value>; Path=/`). The log says how many of the XML elements were tested for XXE (at most 6 per request).
+- Param Miner: a batch that gets no answer is split until the name behind it is found, instead of losing up to 30 names (at most about 150 extra requests per run; names left untested are counted in the log). A name that drops the connection twice is a tentative finding. Parameters reflected only in a response header are found.
+- `send_request` with `follow_redirects` and the crawler's start page no longer send the `#fragment` of an address to the target.
+- Proofs: a marker with non-ASCII letters on a page that is not UTF-8 is still refused, but the reason now says so and asks for ASCII text, instead of saying that the page does not contain it.
+- Proofs: a finding proven by a callback stays proven while the OAST server cannot be polled, and a new one says why it could not be checked. A retest of a boolean injection no longer gives advice on writing the payload; it says that the value is now taken as plain text or blocked.
+- Projects: nothing that was sent in one project is stored in the next. A request, a proof or a WebSocket still out when another project is opened used to leave its History row, cookies or connection there, and a running proof went on attacking the old target. The answer is still shown, with a note.
+- Projects: agent approvals end when another project is opened or created. A session rule kept into a new project no longer runs another macro that got the old one's number. The addresses, ids and sessions typed on the tool screens are emptied, and late answers no longer appear in the new project.
+- Agents: passwords in nested JSON, form values, GraphQL arguments, NDJSON, XML, unquoted or multi-line multipart fields and in the `;password=` / `#password=` parts of a URL are masked too, also in the site map and coverage.
+- Intercept: "To Repeater" sends to the server the held request was going to, not to the one its Host header names, and keeps a binary body and its line ends byte for byte. An unsent edit is kept while you look at another held message. A held message whose client closed the connection leaves the list, and the page says so.
+- Issues: "Clear" also holds for requests that the passive scan had not reached yet. A late answer no longer brings back cleared findings, an old filter or the old passive-scan setting, and no longer closes the finding you opened since. "Review high findings" on Start clears the old search and host filter.
+- Authorization tester: no false alarm when a project id you declared is swapped in below its own organisation; more header names that pick a user are recognised (`uid`, `sub`, `subject`, `principal`, `actor`, `profile` and others); a swap or membership line that cannot be read is refused and named, in your language.
+- Agent screen: findings, runs and the audit log refresh by themselves and keep what is typed or open.
+- Number fields that cannot be read are refused with the field's name instead of being cut. Running an edited macro asks to save it first. A cancelled job without results says that it was cancelled. Plugin forms keep what was typed. Double clicks act once.
+- MCP screen: the session id goes only to the server that gave it.
+- WebSocket messages and the send status follow a language switch; Comparer's Swap compares again when a result is shown; the note dot appears as soon as a note is saved.
+- Network: the upstream proxy's user name and password go to that proxy only. A reverse listener sent them to the target in place of the client's own `Authorization`, every `http://` request carried them into History, project files and replays, and a connection opened before the upstream was changed gave the new password to the old proxy.
+- Requests captured with an older version still hold the `Proxy-Authorization` header. Repeater, Intruder, Race, the scanner, the authorization test, proofs and the WebSocket Repeater now leave it out when they take a request from History; one you type yourself is sent as written. A request that an older Repeater already sent keeps it. Delete such requests before you share a project.
+- Network: reverse listeners use the upstream proxy as well. They connected to the target directly, without saying so. A WebSocket on an `http://` reverse listener goes through a CONNECT tunnel, which the upstream proxy must allow for that port.
+- Proxy: zstd bodies are decoded in History, search, Intercept, Repeater and the passive scan, and body rules no longer break such a page (Chromium asks for zstd on https). `x-gzip` is read as gzip.
+- Proxy: a page whose answer has both `Content-Length` and `Transfer-Encoding: chunked`, or the same `Content-Length` twice, loads as in a browser instead of giving a 502. Its History row says what was changed.
+- Proxy: camera pictures (`multipart/x-mixed-replace`), NDJSON, `application/stream+json` and gRPC answers without a length reach the client as they arrive. Body rules and `on_response` plugins do not act on them; the History row says so.
+- WebSocket: an open connection is closed at its next message when its host is no longer in scope; that message is not delivered.
+- Proxy: when an answer breaks off, the part that arrived is kept in History and passed on to the client. With Intercept on for that response the client gets an error page instead, as before.
+- Proxy: a folded response header no longer breaks the page for HTTP/2 clients, and a message with one can be edited in Intercept.
+- Proxy: a plain `http://` address with raw non-ASCII bytes in its path is sent and stored instead of being answered with 400.
+- Agents: reading a long hostile answer no longer slows Blackwall down while passwords are masked. Passwords are also masked in socket.io messages, in forms that start with a blank or a quote, and in several `;name=value` parts in a row.
+- Approvals: a request shown for your approval no longer hides text after a made-up "password" field, so an agent cannot conceal the rest of what it sends.
+- `run_authz`: an agent's `replace` no longer touches a request that holds a password. Renaming the field showed the masked password in the replay and in the approval text, and a match confirmed a guess. Such a request is sent unchanged and its row says so (`replace_skipped`).
+- `run_authz`: an agent's `path_prefix` is compared with the masked path, so a password in a URL can no longer be guessed letter by letter.
+- `probe_hosts`: a host that answered and then redirected out of scope is reported as live with its own answer (`redirect_refused` says why the redirect was not followed) instead of as dead.
+- `exploit_server`: a password in the returned Location URL is masked for agents.
+- Agent browser: a state-changing request refused by the agent policy is no longer listed as a host outside the scope.
+- `blackwall cage --home-from ~` starts again when something is mounted below that home (a second disk, an sshfs folder); it stopped with "Invalid argument". With such a mount it needs Linux 5.14, and says so on an older kernel.
+- `blackwall cage --tty`: one Ctrl+C reaches the command once, not twice.
+- Agent browser: an address that does not answer no longer blocks the tab. `browser_nav` says so after 30 seconds and the page that was open before can still be read; after a click on such a link the loading is stopped and the answer carries a `load_note`.
+- Agent browser: a click or key sent right after a window opened is no longer lost; Blackwall waits until the page has drawn.
+- Plugins: a plugin saved twice within one second runs its new code, not the first version.
+- Plugins: editing or switching one plugin no longer restarts the others, which keep what they hold in memory.
+- Opening a project file with a made-up row id (near the end of the number range) no longer stops all recording without a word: the file is refused as damaged and nothing is changed.
+- Opening a project file with a cell of a wrong type, text that is not UTF-8, broken JSON or a broken scan bookmark is refused as damaged, with the table, row and column. Before, it opened as fine, and then History, Issues or the report answered with an error and passive scanning could stop.
+- A project file whose settings are nested without end is refused with a clear message instead of an internal error.
+- The HAR export no longer fails when one request in History has an impossible date.
+- Opening a project saved by an older version in which a plugin had stored bytes as evidence: the bytes are turned into text, so the report and the issue export work again.
+- Scope import: a line that starts with a long dash (as editors and chats write "-") is now an exclusion; the host behind it was put into the allow-list.
+- Projects: a proxied request that is still out when another project is opened is no longer stored in that one when both files were saved from the same project.
+- Repeater, WebSocket Repeater, exploit server, MCP discovery and the MCP tool send_request: when the database cannot be written (full disk, locked) the answer is still given, with a note that the request was sent but not stored in History.
+- Errors of the database or the disk name their reason instead of "Internal Server Error".
+- History and the network status say when the disk is nearly full, and how many requests or messages the proxy could not store and why.
+- HAR import: a form given only as a list of fields keeps its body; entries whose body the file does not hold (multipart) are named.
+- HAR import: ws:// and wss:// entries are stored as http and https with the right port, as the proxy stores them.
+- HAR import no longer stops the whole engine while the database is busy.
+- Opening a project that is damaged or has broken settings, or while the database is locked, no longer stops the running jobs; a switch that fails on a full disk no longer drops the answers that were still out.
+- New project on a full or locked database says why and that nothing was changed; the OAST callbacks stay.
+- Report draft: the curl command sends the original bytes of a header that is not UTF-8.
+- Start: a database that is damaged, read-only or locked is named with the reason instead of the question about a busy port.
+- Authorization tester: another user's request recorded in the same browser is no longer taken for the low-privileged user's own, which hid real access bugs.
+- Authorization tester and active scanner: different GraphQL or JSON-RPC operations on one URL are tested one by one; before, only one of them was.
+- Authorization tester: with the scope off, the screen now also says how many selected requests were not tested on their own.
+- Authorization tester: a refused or empty GraphQL answer to a replaced ID (also in a batch) is no longer reported as an IDOR.
+- Authorization tester: a GraphQL answer that refuses one field but returns the other data is "unclear" with a reason, no longer "enforced".
+- Authorization tester: when the low-privileged session has no CSRF token of its own, a denied write is "unclear" and names the missing token, no longer "enforced".
+- Authorization tester: ID replacements are applied all at once, so a new ID is not replaced again and two IDs can be exchanged.
+- Intruder: a payload in a cookie is no longer overwritten by a session macro's cookie of the same name; cookies without a payload are still renewed.
+- Repeater and Intruder: a note says which of your cookies a session macro replaced or kept.
+- Session macros: a number or true/false in a JSON body keeps its type when a macro updates it.
+- Cookie jar: an expiry date without a time zone is read as UTC, so a fresh cookie is no longer dropped at once east of UTC.
+- Session macros: a value no longer overwrites the content of an uploaded file whose file name equals the value's name.
+- Authorization tester: WordPress users of one browser are told apart by their login cookie.
+- Browser crawl: only the login form (one user name, one password) gets the login. "Close account", "change password" and similar forms are POST forms like any other and stay unsent unless POST forms are switched on; the log names them.
+- Browser crawl: the login and other POST forms are no longer sent to another host than the crawled one (or the login page's); the log names such a form.
+- Browser crawl: the exclusion (logout, delete, ...) also reads a button's value, label, title and icon text, and a form whose button is excluded is not submitted.
+- Browser crawl: a form the browser's own validation refuses no longer counts as submitted; the log names the field.
+- Browser crawl: a form field named "elements" no longer makes a page lose its links.
+- Browser crawl: its links are now shown to an agent in the site map once the page they come from is stored.
+- Content discovery: answers of a rate limit (429, or 503 with Retry-After) are no longer listed as hits. They are named as not tested, and the run stops with a message after ten in a row.
+- DOM monitor: the script is added to pages only, not to answers of fetch / XHR, so JSON labelled text/html keeps working.
+- DOM monitor: a search of several words ("a+b" in the address) is recognised, and a report cut in the middle of an emoji is no longer lost.
+- DOM scanner: clickable elements are also clicked for the page's own parameters, the fragment and window.name; the first 10 instead of 6, and the log says when a page has more. Pages with many clickable elements take longer to scan.
+- Site map and crawler: pages are read in the character set they declare (windows-1254, UTF-16, ...), so links no longer turn into addresses that do not exist.
+- Crawler: the first <base> counts and a backslash in a link is read as a slash, as in browsers; pages in frames and iframes are crawled; a start address without a slash is requested once.
+- Host probe: titles of pages that are not UTF-8 are readable.
+- Subdomain search: a HackerTarget answer whose first host name starts with "error" is no longer taken for an error message.
+- Active scanner: reflected XSS is also found in a script string where the page escapes the quote but not the backslash, and on pages that print the value in capitals.
+- Active scanner: SQL injection inside `LIKE '%value%'` is found when the page hides the SQL error.
+- Active scanner: OS command injection inside single quotes is found (output, time and out-of-band).
+- Active scanner: top-level `null`, `true` and `false` values of a JSON body are tested too.
+- Active scanner: CRLF injection through a JSON, multipart or nested value is found: real line breaks are sent there instead of `%0d%0a`.
+- Active scanner: XXE is tested in elements whose text starts with a space or a line break and in CDATA sections.
+- Active scanner: a cookie no longer adds a false "got no answer" for a payload that can never be sent in a header.
+- Active scanner, Param Miner: a cancelled run no longer counts what it was cut off in as done.
+- Scanning a whole host now says how many requests with other values were not tested on their own because they share the endpoint and the parameter names of another one.
+- Param Miner: a parameter or header that changes one line of a large page is found, when the page is otherwise the same to the byte. A name next to a reflected one in the same batch is asked for alone before it is reported.
+- Passive scan: a cookie that is being deleted (a past date in any spelling, or a negative Max-Age) no longer gives findings about missing flags; `Max-Age` now wins over `Expires`, as in a browser.
+- Passive scan: mixed content reads the attributes as a browser does: `data-src` and commented-out tags are no longer reported, addresses without quotes and frames are.
+- Intruder: grep and extract columns stay under their own headers when only the grep terms change between two attacks.
+- Raw, repeat: a slow stop or check regex no longer freezes Blackwall. It is cut after a time limit, and the round table and the status line say so instead of counting it as "no match".
+- Intruder with HTTP/2 on: a request that HTTP/2 cannot carry as written (two Host headers, Transfer-Encoding, malformed header lines) fails its row with the reason instead of being changed silently, and dropped connection headers are named.
+- Intruder: requests that went out but got no answer (timeout, reset, broken redirect chain) are now in History with their error.
+- Intruder: a request target without a leading slash (such as @host/ or host:80) is refused with a reason instead of being sent with a slash in front of it.
+- Intruder: attacks with thousands of requests no longer block the page. The table draws 1000 rows at a time, while sorting and filtering still work on all results.
+- Race: the status after a 100 or 103 interim response is the one of the final response, so a winner is marked.
+- Raw, repeat: the round table says why a round got no answer.
+- Intruder: when History keeps only the first 200,000 bytes of a response, the flow, the result row and the agent's get_flow say so.
+- Intruder: text with half an emoji is refused with a clear message instead of making the whole result unreadable.
+- Hunt report: sentences such as "Missing authorization: any user reads ..." or "with A's cookie: 200" are no longer cut off as if they were credentials, also in the agent's summary; real credentials stay masked.
+- Report draft: an ordinary cookie value such as /products or orders is no longer cut out of the address, the title and the curl line; it is hidden in the Cookie line only.
+- Report draft: the curl line shows a compressed answer decoded (--compressed).
+- Report draft: a plugin's finding no longer gets the impact text of an information leak; the draft asks you to describe the impact.
+- blackwall hunt has --agent-proxy-port, for an engine whose agent listener is not on the proxy port + 1.
+- blackwall hunt and blackwall cage no longer end with a traceback when PROXY_PORT is not a number; they use 8080.
+- Desktop window: it no longer announces a Qt log file that was never written; Chromium's messages are on the terminal (stderr).
+- A database that cannot be opened or written is reported with its path and the reason before anything is started, not as a busy port.
+- Plugins: a file whose name has a space or a dot says that it must be renamed, instead of "Plugin not found".
+- Hunt: findings.json lists proven findings first, then candidates, then those marked false positive.
+- Several windows: a language chosen in one window is taken over by the others. Before, they showed findings and errors in the new language inside the old interface.
+- History keeps the keyboard focus when the focused row leaves the list or is drawn again, so the arrow keys go on working.
+- Findings in a narrow window: Escape closes the finding that covers the list, also after a click on its text.
+- A language switch says the messages, results and tables of all tool screens again (Comparer, Plugins, MCP, JWT, macros, scope import, DOM monitor, exploit server, WebSocket Repeater, reports, network, agent policy). What was typed into a plugin's form stays.
+- The message "Blackwall cannot be reached" no longer promises that the page goes on by itself after a restart: the page must be reloaded then.
+- Saving after Blackwall was started again says that the session ended, in the language of the page, and no longer names an API token.
+- Turkish interface: the Site map checkbox for addresses that were not opened yet is named after what it shows. The reason for a skipped request in the authorization tester, the MCP line about a missing JSON-RPC answer and the unit in the scan progress are in Turkish.
+- A session that a browser sent over HTTP/2 no longer gets lost in replays. Its cookies were stored as several Cookie headers, and Repeater, Intruder, the scanner and the authorization test sent them like that over HTTP/1.1; many servers then see no session. New captures have one Cookie header.
+- Proxy: a request body sent over HTTP/2 without a Content-Length reaches a target that speaks HTTP/1.1. The target got an empty body while History showed the full one.
+- Proxy: a target that was down (or whose certificate was refused) is tried again on the next request. The browser kept getting the old 502 until it was closed.
+- Network: after the upstream proxy, the client certificate or the certificate check is changed, open browser connections are closed. They went on to the target the old way, without the new upstream proxy.
+- Network: the path of a client certificate that is missing for a moment (an unplugged disk) stays in the settings; the next save of anything erased it.
+- Opening a project no longer undoes an agent policy, rate limit or network setting that was saved while the project was being opened.
+- Project files with a name Blackwall would not give itself, such as "acme (1).bwproj", can be opened, downloaded and deleted. " acme" no longer stands for "acme". Broken links and folders are not listed.
+- Two exports saved in the same second no longer share a file.
+- HAR export works when an imported entry has a date at the edge of the calendar.
+- The HTML report says "[binary body, N bytes]" instead of leaving a binary or non-UTF-8 body out without a word.
+- Scanner: pages it opens in Chromium, and the DOM scanner's own requests, are no longer taken as pages to scan.
+- Scanner: a page of more than 400,000 characters, of which only the start is checked, is reported as not fully tested.
+- Scanner: out-of-band calls that have arrived by the end of the wait are fetched before the scan is judged, also with a long poll interval.
+- DOM scanner: a parameter name that the site answers with an error no longer hides the results of all the others; the polluted name "value" no longer stops the page before the other names are tested; a listener whose code cannot be read (`.bind(this)`) is a tentative finding, not a firm "no origin check".
+- Browser crawler: a page with an open event stream no longer waits for the whole time limit.
+- Session rules: when a login keeps the session cookie it was given, the repeated request goes out with that session instead of the expired one.
+- Raw, repeat: Cancel during a pause or a delay stops before the rest and the next request are sent.
+- Agent: when its time budget is over or its token has ended, the MCP tools say so instead of "scope could not be read". A proof that is still being replayed then stops before its next request.
+- `blackwall hunt` waits for a timing proof that is still running before it writes the report, and no longer sends the model the descriptions of tools it refuses.
+- MCP discovery: a server whose answers have an odd shape is reported; the screen stayed at "discovering".
+- Findings search: "ilginç" finds "İlginç".
+- OAST: the screen shows a session that was started in another window.
+- `BLACKWALL_UI_HOSTS` accepts a name with a port, an IPv6 address without brackets and a name with non-ASCII letters.
+- An agent no longer sees a password in an XML or SOAP body when a later element holds a `=` (a base64 token, for example), in an XML attribute that goes over two lines, or in a GraphQL query or cut-off JSON where an earlier text ends in `pass:`.
+- The approval screen no longer hides the part after a multipart password whose text looks like a part header, nor the form fields after a line that looks like a cookie header.
+- Network: open browser connections are also closed when the new upstream proxy was first refused (for example because of a listener on a taken port) and accepted on the next save.
+- Session rules: after a login that keeps the session cookie it was given, only the session cookie of the repeated request is replaced. Another cookie you typed, such as a changed "role", stays; a login that failed replaces nothing it did not set.
+- Two reports, findings exports or drafts saved in the same second no longer share a file, like the History exports.
+- A proven finding stays proven when the agent's time budget or token ends while its proof is being replayed again.
+- `blackwall hunt`: Ctrl+C ends the wait for a running timing proof; the report is written at once.
+
 ## v1.1.0 — 2026-12-24
 A new look with a light theme, your approval before an agent changes or deletes anything over `DELETE`, `PUT` or `PATCH`, an agent cage that keeps your Claude API key outside, LDAP and XPath injection checks, and two bug hunts over the whole code base.
 

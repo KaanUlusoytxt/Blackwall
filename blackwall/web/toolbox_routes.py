@@ -10,7 +10,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import compare, config, db, mcpclient, payloads, pocgen, tools
+from blackwall import agentpolicy, compare, config, db, mcpclient, netguard, payloads, pocgen, project, tools
 from blackwall.web.common import TwoLanguageError, _require_scope
 
 router = APIRouter()
@@ -29,8 +29,9 @@ def api_mcp_discover(body: McpDiscover):
     if url.scheme not in ("http", "https") or not url.host:
         raise HTTPException(400, "endpoint must be an http(s) URL, e.g. https://target/mcp")
     _require_scope(url.host)
-    return mcpclient.discover(str(url), [(k, v) for k, v in body.headers if k.strip()],
-                              verify_tls=body.verify_tls, timeout=body.timeout)
+    with project.bound():
+        return mcpclient.discover(str(url), [(k, v) for k, v in body.headers if k.strip()],
+                                  verify_tls=body.verify_tls, timeout=body.timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +110,14 @@ def api_poc_exploit_server(body: ExploitIn):
         raise HTTPException(400, "exploit server must be an http(s) URL")
     _require_scope(u.host)
     try:
-        return pocgen.send_to_exploit_server(body.server, html_body=body.html, head=body.head,
-                                             path=body.path, action=body.action, verify_tls=body.verify_tls)
+        with project.bound():
+            out = pocgen.send_to_exploit_server(body.server, html_body=body.html, head=body.head,
+                                                path=body.path, action=body.action, verify_tls=body.verify_tls)
+        if netguard.agent_ctx.get():
+            out["location"], names = agentpolicy.mask_url_fields(out.get("location"))
+            if names:
+                out["masked_fields"] = names
+        return out
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     except config.OutOfScope as exc:

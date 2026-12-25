@@ -5,19 +5,22 @@ same file. WAL mode is used for concurrent cross-process access.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import json
 import logging
 import math
 import os
 import re
+import shutil
 import sqlite3
+import sys
 import time
 import uuid
 import zlib
 from pathlib import Path
 from itertools import islice
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 from blackwall import paths
 
@@ -97,6 +100,8 @@ CREATE TABLE IF NOT EXISTS intercepts (
     method             TEXT,
     url                TEXT,
     host               TEXT,
+    scheme             TEXT,                       -- with host: the server it is dialled to (url names the Host header)
+    port               INTEGER,
     status_code        INTEGER,                    -- response phase
     head               TEXT NOT NULL,              -- original start line + headers (CRLF)
     body               BLOB,                       -- original (decoded) body
@@ -163,10 +168,69 @@ def connect(any_thread: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def init_db() -> None:
-    for suffix in ("", "-wal", "-shm"):         # a database from before 0600 was the rule
+@contextlib.contextmanager
+def write_if(conn: sqlite3.Connection, same: Callable[[], bool]) -> Iterator[bool]:
+    """One transaction for what a request brought: yields ``same()`` (is the project it was sent in still open?), asked
+    under the write lock, so that no project switch comes between the answer and the write. False: everything written
+    in the block is undone."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        ok = same()
+        yield ok
+        conn.execute("COMMIT" if ok else "ROLLBACK")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def scratch() -> sqlite3.Connection:
+    """An empty database in memory: what cannot be stored is brought into the form of a stored row there."""
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    init_db(conn)
+    return conn
+
+
+def try_write(conn: sqlite3.Connection) -> None:
+    """Raises when the database takes no write now (locked, read-only); changes nothing."""
+    conn.execute("BEGIN IMMEDIATE")     # (alone it does not notice a read-only file)
+    try:
+        conn.execute(f"PRAGMA user_version = {conn.execute('PRAGMA user_version').fetchone()[0]}")
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+LOW_DISK = 32 * 1024 * 1024         # below this, new rows may not be stored any more
+
+
+def storage_state(conn: sqlite3.Connection) -> Optional[dict]:
+    """What the user has to know about stored traffic, None when all is well: ``free`` (bytes left on a disk that is
+    nearly full) and ``lost`` (what the proxy could not store in the project that is open: count, error, since, until)."""
+    out: dict = {}
+    try:
+        free = shutil.disk_usage(os.path.dirname(os.path.realpath(DB_PATH))).free
+        if free < LOW_DISK:
+            out["free"] = free
+    except OSError:
+        pass
+    try:
+        row = conn.execute("SELECT value FROM proxy_status WHERE key = 'storage'").fetchone()
+        lost = json.loads(row["value"]) if row else None
+        if lost and lost.get("project") in (None, project_load(conn)):
+            out["lost"] = {k: lost[k] for k in ("count", "error", "since", "until")}
+    except (sqlite3.Error, ValueError, KeyError):
+        pass                    # no proxy has written to this database yet
+    return out or None
+
+
+def init_db(conn: Optional[sqlite3.Connection] = None) -> None:
+    """Create and update the tables of the database (or of ``conn``)."""
+    own = conn is None
+    for suffix in ("", "-wal", "-shm") if own else ():      # a database from before 0600 was the rule
         paths.make_private(Path(os.path.realpath(DB_PATH) + suffix))        # SQLite keeps them next to the real file
-    conn = connect()
+    conn = connect() if own else conn
     try:
         conn.executescript(SCHEMA)
         # Additive migrations for databases created by older versions. The proxy and the web app may both start on such
@@ -192,9 +256,15 @@ def init_db() -> None:
         if "foreign_host" not in cols:
             # names outside the scope an agent addressed with allow_foreign_host (hostguard.flow_marker), one per line
             conn.execute("ALTER TABLE flows ADD COLUMN foreign_host TEXT")
+        icols = {r["name"] for r in conn.execute("PRAGMA table_info(intercepts)")}
+        if "scheme" not in icols:
+            conn.execute("ALTER TABLE intercepts ADD COLUMN scheme TEXT")
+        if "port" not in icols:
+            conn.execute("ALTER TABLE intercepts ADD COLUMN port INTEGER")
         conn.execute("COMMIT")              # (an error: closing the connection rolls back)
     finally:
-        conn.close()
+        if own:
+            conn.close()
 
 
 def jar_flag_legacy_defaults(conn: sqlite3.Connection, schema: str = "main") -> None:
@@ -285,7 +355,7 @@ def _dumps(headers) -> str:
 _FLOW_INSERT = (
     "INSERT INTO flows (created_at, source, method, scheme, host, port, path, url, http_version,"
     " req_headers, req_body, status_code, reason, resp_headers, resp_body, duration_ms, error,"
-    " resp_plain, owner, foreign_host) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    " resp_plain, owner, foreign_host, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 
 
 def _flow_values(r: dict) -> tuple:
@@ -300,7 +370,7 @@ def _flow_values(r: dict) -> tuple:
         r.get("resp_body"), r.get("duration_ms"), _storable(r.get("error")),
         _plain(r.get("resp_body"), resp_headers),
         r["owner"] if r.get("owner") is not None else flow_owner.get(),
-        _foreign_marker(host, path, method, req_headers))
+        _foreign_marker(host, path, method, req_headers), r.get("note"))
 
 
 def insert_flow(
@@ -324,12 +394,13 @@ def insert_flow(
     error: Optional[str] = None,
     created_at: Optional[float] = None,
     owner: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> int:
     cur = conn.execute(_FLOW_INSERT, _flow_values(dict(
         source=source, method=method, scheme=scheme, host=host, port=port, path=path, url=url,
         http_version=http_version, req_headers=req_headers, req_body=req_body, status_code=status_code,
         reason=reason, resp_headers=resp_headers, resp_body=resp_body, duration_ms=duration_ms, error=error,
-        created_at=created_at, owner=owner)))
+        created_at=created_at, owner=owner, note=note)))
     return int(cur.lastrowid)
 
 
@@ -345,6 +416,9 @@ def insert_flows(conn: sqlite3.Connection, rows: list[dict]) -> int:
     if not rows:
         return 0
     data = [_flow_values(r) for r in rows]
+    if conn.in_transaction:             # the caller's (``write_if``)
+        conn.executemany(_FLOW_INSERT, data)
+        return len(data)
     conn.execute("BEGIN")
     try:
         conn.executemany(_FLOW_INSERT, data)
@@ -570,7 +644,6 @@ def annotate_flow(conn: sqlite3.Connection, flow_id: int, highlight: Optional[st
 # A small compressed body can expand to gigabytes (a "compression bomb"). Every decode here is
 # incremental and stops once the output passes MAX_DECODED_BODY.
 MAX_DECODED_BODY = 16 * 1024 * 1024
-_DECODE_STEP = 256 * 1024
 _INFLATE_STEP = 8 * 1024        # input per call: zlib copies what follows a gzip member, so keep that short
 MAX_GZIP_MEMBERS = 10_000       # more (tiny or empty members) is a decoding bomb: cut there, as over the size limit
 
@@ -626,22 +699,40 @@ def _unbrotli(data: bytes, limit: int) -> tuple[bytes, bool]:
 
 
 def _unzstd(data: bytes, limit: int) -> tuple[bytes, bool]:
-    import io
-    import zstandard
+    if sys.version_info >= (3, 14):     # the module mitmproxy uses, so it is always there
+        from compression import zstd
+    else:
+        from backports import zstd
     out = bytearray()
+    view, pos, frames = memoryview(data), 0, 1         # pos: input handed over so far
+    # a frame may ask for a window (memory) of its own choice; 8 MB is the most a web server may use (RFC 9659)
+    window = {zstd.DecompressionParameter.window_log_max: 23}
+    d = zstd.ZstdDecompressor(options=window)
     try:
-        reader = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(data), read_across_frames=True)
-        while len(out) <= limit:
-            chunk = reader.read(min(_DECODE_STEP, limit + 1 - len(out)))
-            if not chunk:
-                break
-            out += chunk
-    except zstandard.ZstdError as exc:
+        while True:
+            buf = b""
+            if d.needs_input:
+                if pos >= len(view):     # input used up before the end of the frame: keep what decoded
+                    return bytes(out), False
+                buf = view[pos:pos + _INFLATE_STEP]
+                pos += len(buf)
+            out += d.decompress(buf, limit + 1 - len(out))
+            if len(out) > limit:
+                return bytes(out[:limit]), True
+            if d.eof:
+                pos -= len(d.unused_data)
+                if not _ZSTD_MAGIC.match(view, pos):
+                    return bytes(out), False
+                frames += 1
+                if frames > MAX_GZIP_MEMBERS:
+                    return bytes(out), True
+                d = zstd.ZstdDecompressor(options=window)
+    except zstd.ZstdError as exc:
         raise ValueError(f"zstd failed: {exc}") from None
-    return (bytes(out[:limit]), True) if len(out) > limit else (bytes(out), False)
 
 
-_DECODERS = {"gzip": _gunzip, "deflate": _deflate, "deflateraw": _deflate, "br": _unbrotli, "zstd": _unzstd}
+_ZSTD_MAGIC = re.compile(rb"\x28\xb5\x2f\xfd|[\x50-\x5f]\x2a\x4d\x18")        # another frame, or one to skip
+_DECODERS = {"gzip": _gunzip, "x-gzip": _gunzip, "deflate": _deflate, "deflateraw": _deflate, "br": _unbrotli, "zstd": _unzstd}
 SUPPORTED_ENCODINGS = frozenset(_DECODERS) | {"identity", "none"}
 
 
@@ -742,10 +833,12 @@ AS_WRITTEN_SOURCES = ("repeater", "proof")
 
 def resend_headers(source: Optional[str], headers: list) -> list:
     """The stored request headers that fit the stored body, for whatever sends a flow again. The proxy stores a chunked
-    body decoded, so its Transfer-Encoding is left out: the sender states the length. (``editorHeaders`` in app.js.)"""
+    body decoded, so its Transfer-Encoding is left out: the sender states the length. Proxy-Authorization was for a proxy
+    on the way (older versions stored the upstream proxy's password here), never for the target. (``editorHeaders`` in
+    app.js.)"""
     if source in AS_WRITTEN_SOURCES:
         return list(headers)
-    return [h for h in headers if str(h[0]).strip().lower() != "transfer-encoding"]
+    return [h for h in headers if str(h[0]).strip().lower() not in ("transfer-encoding", "proxy-authorization")]
 
 
 _CHUNK_SIZE = re.compile(rb"0*([0-9A-Fa-f]{1,8})[ \t]*(?:;[^\r\n]*)?\r\n")
@@ -992,12 +1085,12 @@ def ws_get_inject(conn: sqlite3.Connection, inject_id: int) -> Optional[dict]:
 # -- Intercept queue -----------------------------------------------------------
 def intercept_add(conn: sqlite3.Connection, *, phase: str, flow_key: str, method: str,
                   url: str, host: str, status_code: Optional[int], head: str,
-                  body: bytes, encoding: str) -> int:
+                  body: bytes, encoding: str, scheme: Optional[str] = None, port: Optional[int] = None) -> int:
     cur = conn.execute(
         "INSERT INTO intercepts (created_at, phase, flow_key, method, url, host, status_code,"
-        " head, body, encoding) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        " head, body, encoding, scheme, port) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (time.time(), phase, flow_key, _storable(method), _storable_url(url), _storable(host), status_code,
-         _storable(head), body, encoding),
+         _storable(head), body, encoding, scheme, port),
     )
     return int(cur.lastrowid)
 
@@ -1010,6 +1103,11 @@ def intercept_get(conn: sqlite3.Connection, item_id: int) -> Optional[dict]:
 def intercept_pending(conn: sqlite3.Connection) -> list[dict]:
     rows = conn.execute("SELECT * FROM intercepts WHERE state='pending' ORDER BY id ASC").fetchall()
     return [dict(r) for r in rows]
+
+
+def intercept_gone(conn: sqlite3.Connection) -> list[int]:
+    """The last messages whose connection closed while they were held (the UI says why they left the queue)."""
+    return [r[0] for r in conn.execute("SELECT id FROM intercepts WHERE state='gone' ORDER BY id DESC LIMIT 20")]
 
 
 def intercept_decided(conn: sqlite3.Connection, ids: list[int]) -> list[dict]:
@@ -1144,22 +1242,11 @@ def plugin_log(conn: sqlite3.Connection, process: str, plugin: str, level: str, 
 # ---------------------------------------------------------------------------
 # UI state (Repeater tabs, ...)
 # ---------------------------------------------------------------------------
-def project_id(conn: sqlite3.Connection) -> str:
-    """The id of the project that is open now, made on first use. It is project data: New project clears it, a saved
-    file keeps it, so it tells whether another project was opened in between."""
-    known = get_ui_state(conn, "project_id")        # asked for every proxied message: no write when it is there
-    if known:
-        return known
-    conn.execute("INSERT OR IGNORE INTO ui_state (key, value, updated_at) VALUES ('project_id', ?, ?)",
-                 (json.dumps(uuid.uuid4().hex), time.time()))
-    return get_ui_state(conn, "project_id")
-
-
 def project_load(conn: sqlite3.Connection) -> str:
-    """Tells one opening of a project from the next, the same file opened twice included (``project_id`` does not):
-    a window that shows what was there before must not write into what is there now. Kept in the database, so a restart
-    does not change it."""
-    load = get_ui_state(conn, "project_load")
+    """Tells one opening of a project from the next, the same file opened twice included: a window that shows what was
+    there before, or a request the proxy passed on before, must not write into what is there now. Kept in the database,
+    so a restart does not change it."""
+    load = get_ui_state(conn, "project_load")       # asked for every proxied message: no write when it is there
     if isinstance(load, str):
         return load
     conn.execute("INSERT OR IGNORE INTO ui_state (key, value, updated_at) VALUES ('project_load', ?, ?)",

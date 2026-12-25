@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import active, agentpolicy, authz, config, db, hostguard, netguard
-from blackwall.web.common import _agent_may_read_flow, _require_scope
+from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _require_scope
 from blackwall.web.scan_routes import ScanIn, _scan_bases, nothing_to_scan, selection_cut
 from blackwall.web.tool_routes import _new_tool_job, _record_tool_issue, _run_tool, _sender, _tool_client
 
@@ -102,7 +102,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
             rp = urlsplit(r["url"])
             if (rp.path, rp.query) != (sp.path, sp.query):
                 continue
-            if authz.same_session(low, json.loads(r["req_headers"] or "[]"), names) \
+            if authz.own_record(low, json.loads(r["req_headers"] or "[]"), base.headers, names) \
                     and _same_body(base, r, csrf_rx or authz.csrf_regex()):
                 return stored, _resp_of_row(r)
         return stored, None
@@ -151,7 +151,8 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
                 max_requests=1_000_000)
     # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
     window: dict = {}
-    selected = _scan_bases(conn, sb, window, lambda headers: authz.session_rank(headers, low, names))
+    selected = _scan_bases(conn, sb, window, lambda headers: authz.session_rank(headers, low, names),
+                           agentpolicy.mask_url if agent else None)
     other_host = 0
     if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
@@ -212,10 +213,10 @@ async def api_authz(body: AuthzIn):
         raise HTTPException(400, "Düşük yetkili header'lar ya da kimliksiz test gerekli")
     try:
         members = authz.member_map(body.low_member_of)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    if members and not low:
-        raise HTTPException(400, "low_member_of needs the low-privileged session (low_from_flow_id or low_headers)")
+        if members and not low:
+            raise authz.members_need_session()
+    except authz.MemberError as exc:
+        raise TwoLanguageError(400, exc.tr, str(exc))
     if body.swap_with_privileged and not repl:
         raise HTTPException(400, "swap_with_privileged için replace gerekli")
     if body.enforce_regex:
@@ -262,7 +263,7 @@ async def api_authz(body: AuthzIn):
             raise HTTPException(400, f"priv_from_flow_id host '{priv_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
-                        replace=repl, low_member_of=members, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
+                        replace=repl, agent=bool(netguard.agent_ctx.get()), low_member_of=members, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
                         session_names=[n.lower() for n in body.low_header_names],
                         delay_ms=max(0, body.delay_ms), total=len(bases) + len(skipped_rows), rows=skipped_rows,

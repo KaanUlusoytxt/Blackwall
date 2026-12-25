@@ -217,6 +217,25 @@ _MIN_NAMED = 8
 _JWT_ANY = re.compile(r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{5,})\.eyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?")
 
 
+# A cookie with such a name may hold a credential, whatever its value looks like (sid=opensesame).
+_SECRET_COOKIE = re.compile(r"sess|(?:^|[-_.])sid|sid$|auth|login|remember|passw|(?:^|[-_.])(?:pass|pw|pwd|pin|code|key|id)$|token|secret|"
+                            r"credential|jwt|csrf|xsrf|api[-_]?key", re.I)
+_PLAIN_WORD = re.compile(r"(?:[a-z]+|[A-Z][a-z]+|[A-Z]{1,3})(?:[-_.](?:[a-z]+|[A-Z][a-z]+|[A-Z]{1,3}))*")
+_PLAIN_ORIGIN = re.compile(r"https?://[a-z0-9.-]+(?::[0-9]{1,5})?(?=/|$)")
+
+
+def _plain_cookie(name: str, value: str) -> bool:
+    """Is this cookie a word or a place in the site (view=orders, last_visited=/products), and no credential? Such a value is
+    hidden in the Cookie line only: cut out of the whole text it took the target's own address along."""
+    if _SECRET_COOKIE.search(name.strip()):
+        return False
+    value = unquote_plus(value).strip('"')
+    path = _PLAIN_ORIGIN.sub("", value, count=1)
+    if path == value and not value.startswith("/"):
+        return len(value) < 16 and _PLAIN_WORD.fullmatch(value) is not None
+    return all(not p or len(p) < 16 and (_PLAIN_WORD.fullmatch(p) or p.isdigit() and len(p) < 13) for p in path.split("/"))
+
+
 def _secret_values(flow: Optional[dict]) -> list[str]:
     """The credential values the flow's request / response headers carry (cookie values, Set-Cookie
     values, Authorization credentials, API key headers), longest first."""
@@ -227,10 +246,10 @@ def _secret_values(flow: Optional[dict]) -> list[str]:
             if not is_secret_header(n):
                 continue
             if n == "cookie":
-                vals |= {p.split("=", 1)[1].strip() for p in v.split(";") if "=" in p}
+                vals |= {p.split("=", 1)[1].strip() for p in v.split(";") if "=" in p and not _plain_cookie(*p.split("=", 1))}
             elif n == "set-cookie":
                 first = v.split(";", 1)[0]
-                if "=" in first:
+                if "=" in first and not _plain_cookie(*first.split("=", 1)):
                     vals.add(first.split("=", 1)[1].strip())
             elif n in ("authorization", "proxy-authorization"):
                 vals.add(v.split(" ", 1)[1].strip() if " " in v.strip() else v.strip())
@@ -322,6 +341,15 @@ def _own_host(url: str, value: str) -> bool:
     return value.strip().lower() in ({host, f"{host}:{default}"} if port in (None, default) else {host})
 
 
+def _shell_arg(text: str) -> str:
+    """One shell argument with the bytes a header had on the wire. A byte that is not UTF-8 is a private character in
+    the stored text: it is written as ``\\351`` in ``$'...'`` (bash, zsh)."""
+    raw = db.wire_bytes(text)
+    if raw == text.encode("utf-8", "surrogatepass"):
+        return shlex.quote(text)
+    return "$'" + "".join(chr(b) if 0x20 <= b < 0x7f and b not in b"\\'" else f"\\{b:03o}" for b in raw) + "'"
+
+
 def curl_command(flow: dict, redact: bool = True) -> str:
     """One curl line that sends the same request (headers as sent, body verbatim)."""
     headers, sent, kind = _sent(flow)
@@ -332,7 +360,9 @@ def curl_command(flow: dict, redact: bool = True) -> str:
     for k, v in _headers(headers, redact):
         if k.lower() in _SKIP_CURL or k.startswith(":") or (k.lower() == "host" and _own_host(flow["url"], v)):
             continue
-        parts.append("-H " + shlex.quote(f"{k}: {v}" if v.strip() else f"{k};"))      # "Name:" would remove the header
+        parts.append("-H " + _shell_arg(f"{k}: {v}" if v.strip() else f"{k};"))      # "Name:" would remove the header
+    if any(k.lower() == "accept-encoding" and v.strip() for k, v in headers):
+        parts.append("--compressed")            # the header above stays as sent; curl shows the answer decoded
     if kind and not any(k.lower() == "content-type" for k, _ in headers):
         parts.append("-H 'Content-Type:'")                     # or curl adds its own
     if kind == "text":
@@ -408,7 +438,10 @@ def draft(conn, issue_id: int, *, lang: str = "en", redact: bool = True, limit: 
     point = f" ({_code(issue['detail'])})" if issue.get("detail") else ""
     # the title is plain text (one line): target-controlled host / path cannot add lines to it
     title = " ".join(_visible(f"{issue['name']} — {issue['host']}{_url(issue['path'], redact)}").split())
-    impact = IMPACT.get(_IMPACT_KEY.get(issue["type"], "disclosure"), IMPACT["disclosure"])[li]
+    if issue["type"].startswith("plugin:"):         # what it means only the plugin and the reporter know
+        impact = L("_[Bu bulguyla bir saldırganın ne yapabileceğini yazın.]_", "_[Describe what an attacker can do with this finding.]_")
+    else:
+        impact = IMPACT.get(_IMPACT_KEY.get(issue["type"], "disclosure"), IMPACT["disclosure"])[li]
 
     md = [f"## {L('Özet', 'Summary')}", "",
           f"{issue['description']}".strip(), "",

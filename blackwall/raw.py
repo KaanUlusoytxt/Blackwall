@@ -24,7 +24,7 @@ import ssl
 import threading
 import time
 from collections import Counter
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional
 
 from blackwall import netguard
 
@@ -311,8 +311,24 @@ def split_http_responses(data: bytes, head_requests: Optional[list[bool]] = None
     return responses
 
 
+class Stopped(OSError):
+    """The job was cancelled between two writes: the rest is not sent."""
+
+
+def _rest(ms: int, stopped: Optional[Callable[[], bool]]) -> None:
+    """Wait ``ms``; ``Stopped`` as soon as ``stopped()``."""
+    end = time.monotonic() + ms / 1000.0
+    while True:
+        if stopped is not None and stopped():
+            raise Stopped("cancelled, the rest was not sent")
+        left = end - time.monotonic()
+        if left <= 0:
+            return
+        time.sleep(left if stopped is None else min(left, 0.1))
+
+
 def _write(sock: socket.socket, payload: bytes, pause_after: Optional[bytes], pause_ms: int,
-           entry: dict) -> None:
+           entry: dict, stopped: Optional[Callable[[], bool]] = None) -> None:
     """Write a payload; with ``pause_ms`` it stops after the first ``pause_after``
     (default: the end of the header block), waits, then writes the rest
     (pause-based desync: the server times out waiting for the body)."""
@@ -326,7 +342,7 @@ def _write(sock: socket.socket, payload: bytes, pause_after: Optional[bytes], pa
             sock.sendall(payload[:cut])
             entry["paused_ms"] = pause_ms
             entry["paused_at"] = cut
-            time.sleep(pause_ms / 1000.0)
+            _rest(pause_ms, stopped)
             sock.sendall(payload[cut:])
             return
         entry["pause_note"] = "pause marker not found before the end of the request; sent without pause"
@@ -346,6 +362,7 @@ def send_raw(
     pause_after: Optional[bytes] = None,
     pause_ms: int = 0,
     sequential: bool = False,
+    stopped: Optional[Callable[[], bool]] = None,
 ) -> dict:
     """Open one socket and send the payloads.
 
@@ -357,6 +374,7 @@ def send_raw(
     * ``sequential``: send each request only after the previous response was read
       (same connection) — e.g. pause-based desync, connection-state attacks.
     * ``pause_ms``: the FIRST request is paused after ``pause_after``.
+    * ``stopped`` (a job's "cancelled"): asked during a pause or delay; what was not sent yet then stays unsent.
     """
     result: dict = {"requests": [], "error": None, "tls": use_tls}
     sock: Optional[socket.socket] = None
@@ -376,9 +394,9 @@ def send_raw(
     try:
         pause = (pause_after, pause_ms)
         if len(payloads) >= 2 and not sequential:
-            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause)
+            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped)
         else:
-            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause)
+            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped)
     finally:
         try:
             sock.close()
@@ -405,18 +423,19 @@ def _set_response(entry: dict, resp: bytes) -> None:
     entry["response_size"] = len(resp)
 
 
-def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0)) -> None:
+def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None) -> None:
     """Single-request (and generally sequential) behavior: send -> read the response."""
     for i, payload in enumerate(payloads):
-        if i > 0 and delay_ms > 0:
-            time.sleep(delay_ms / 1000.0)
         entry = _entry(i, payload)
         result["requests"].append(entry)
         started = time.perf_counter()
         got = _Received(b"", None, None)
         try:
+            if i > 0 and delay_ms > 0:
+                _rest(delay_ms, stopped)
+                started = time.perf_counter()
             sock.settimeout(timeout)
-            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entry)
+            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entry, stopped)
         except OSError as exc:
             entry["send_error"] = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, ConnectionError):   # refused early: the answer may be there already
@@ -430,7 +449,7 @@ def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause
             break
 
 
-def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0)) -> None:
+def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None) -> None:
     """Pipeline: write all requests back-to-back, then read all data and split into responses."""
     entries = [_entry(i, payload) for i, payload in enumerate(payloads)]
     result["requests"] += entries
@@ -438,15 +457,17 @@ def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(
     started = time.perf_counter()
     # Write all payloads back-to-back without waiting for the first response.
     for i, payload in enumerate(payloads):
-        if i > 0 and delay_ms > 0:
-            time.sleep(delay_ms / 1000.0)
         try:
+            if i > 0 and delay_ms > 0:
+                _rest(delay_ms, stopped)
             sock.settimeout(timeout)
-            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entries[i])
+            _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entries[i], stopped)
         except OSError as exc:
             entries[i]["send_error"] = f"{type(exc).__name__}: {exc}"
             for later in entries[i + 1:]:
                 later["send_error"] = "not sent: the connection failed before this request"
+            if isinstance(exc, Stopped):
+                return
             break
 
     # Read ALL incoming data (EOF if Connection: close, otherwise stop on read_idle).
@@ -526,7 +547,8 @@ def race_last_byte(
         if got.last_at is not None:          # the last byte of the response, not the end of the idle wait
             entry["arrival_ms"] = (got.last_at - t0) * 1000.0
         entry["response_size"] = len(got.data)
-        entry["status"] = _parse_status(got.data)
+        if _parse_status(got.data) is not None:      # of the final response, not of a 103 / 100 before it
+            entry["status"] = rawrequest.parse_response(got.data)[1]
         entry.update(_stored(got.data))
         error = got.error
         framing = rawrequest._Framing(group[idx].startswith(b"HEAD "))

@@ -469,8 +469,8 @@ def test_30_a_failed_audit_row_costs_nothing_and_keeps_the_approval(agent_api, l
     def broken(*a):
         raise sqlite3.OperationalError("database or disk is full")
     monkeypatch.setattr(agentpolicy.audit, "_insert_row", broken)
-    with pytest.raises(sqlite3.OperationalError):
-        agent_api.post("/api/intruder/start", json=body)
+    r = agent_api.post("/api/intruder/start", json=body)
+    assert r.status_code == 500 and "database or disk is full" in r.json()["detail"]
     monkeypatch.setattr(agentpolicy.audit, "_insert_row", real)
     assert _H.hits == [] and _used(agent_api) == 0
     assert agent_api.post("/api/intruder/start", json=body).status_code == 200

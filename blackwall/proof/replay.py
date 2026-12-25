@@ -25,6 +25,16 @@ class Rewritten(Stop):
     """A session rule or a global header changed the part of a replayed request the proof stands on."""
 
 
+class Ended(Rewritten):
+    """The agent this proof runs for may send no more: that says nothing about the proof."""
+
+
+class Moved(Rewritten):
+    """Another project was opened during the proof: its flows are gone, and nothing may be stored for it any more."""
+
+
+MOVED = "another project was opened while this proof was being replayed; nothing was concluded"
+
 REWRITTEN = ("a session rule or a global header changed the replayed request of flow {fid} ({what}), so the target did not "
              "get the proof's own request and nothing can be concluded. A human can switch that session rule off for "
              "Repeater (or that global header) and run this again")
@@ -83,10 +93,14 @@ def _guard(proof: Optional[dict], rows: dict) -> Callable:
 class Replayer:
     """Re-sends stored flows through the engine's Repeater endpoint, keeps the evidence, enforces the time cap."""
 
+    stopped: Optional[Callable[[], str]] = None      # why the agent this proof runs for may send no more ("" = it may)
+
     def __init__(self, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None, total_cap: float = TOTAL_CAP_S,
-                 costs: Optional[dict[int, int]] = None, proof: Optional[dict] = None):
+                 costs: Optional[dict[int, int]] = None, proof: Optional[dict] = None,
+                 stopped: Optional[Callable[[], str]] = None):
         self.rows = rows
         self.proof = proof
+        self.stopped = stopped
         self._changed: Optional[Callable] = None
         self.send = send or _engine_send
         self.cap = total_cap
@@ -121,6 +135,12 @@ class Replayer:
         return box["detail"]
 
     def replay(self, flow_id: int, timeout: float = REQUEST_TIMEOUT_S, row=None) -> dict:
+        from blackwall import project
+        if project.changed():
+            self.flow_ids.clear()                    # they would name other requests now
+            raise Moved(MOVED)
+        if self.stopped is not None and (why := self.stopped()):
+            raise Ended(f"{why}: stopped before replay {self.sent + 1}, nothing was concluded")
         left = self.remaining()
         if left < 1.0:
             raise Stop(f"time cap of {self.cap:g} s reached before replay {self.sent + 1}")
@@ -138,6 +158,11 @@ class Replayer:
             raise
         self.sent += 1
         self.sent_cost += cost
+        if detail.get("project_changed"):
+            self.flow_ids.clear()
+            raise Moved(MOVED)
+        if detail.get("not_stored"):                # no evidence without its row
+            raise Stop(f"the replay went out, but its answer could not be stored in History: {detail['not_stored']}")
         if detail.get("id"):
             self.flow_ids.append(int(detail["id"]))
         if detail.get("_sent") is not None and detail.get("status_code") is not None:
@@ -152,7 +177,7 @@ def _engine_send(row, timeout: float, swap: Optional[tuple[str, str]] = None) ->
     then relabelled in History (source ``proof``)."""
     from fastapi import HTTPException
     from blackwall.web import app as eng
-    from blackwall import hostguard
+    from blackwall import hostguard, project
     req = request_of(row, timeout, swap)
     try:
         # a stored Host naming a host outside the scope is replayed only for this agent's own allow_foreign_host flow
@@ -163,12 +188,11 @@ def _engine_send(row, timeout: float, swap: Optional[tuple[str, str]] = None) ->
     except Exception as exc:  # noqa: BLE001 — scope refusals etc. must not become a 500
         raise Stop(f"replay of flow {row['id']} failed: {type(exc).__name__}: {exc}")
     if detail.get("id"):
-        conn = db.connect()
-        try:
+        with project.recording() as (conn, same):
             conn.execute("UPDATE flows SET source='proof' WHERE id=?", (detail["id"],))
             detail["_sent"] = db.get_flow_raw(conn, detail["id"])       # as it went out (session rules, global headers)
-        finally:
-            conn.close()
+        if not same:
+            detail |= {"id": None, "_sent": None, "project_changed": True}
         detail["source"] = "proof"
     return detail
 

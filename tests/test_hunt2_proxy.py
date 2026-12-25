@@ -3,6 +3,7 @@ Most tests drive the addon on a flow; the ones about bytes on the wire use the r
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import socket
@@ -479,8 +480,11 @@ def test_an_http2_client_gets_trailers_in_lower_case_and_no_length_with_a_204(pr
     ctx.load_cert_chain(*_self_signed(tmp_path))
     o.tls = ctx
     end = time.monotonic() + 10
-    while ask_h2(proxy, o, "/ready")[0] == "502" and time.monotonic() < end:
-        time.sleep(0.05)            # the proxy looks at the certificate setting once a second
+    while time.monotonic() < end:   # the proxy looks at the certificate setting once a second, and closes what is open then
+        with contextlib.suppress(AssertionError, OSError):
+            if ask_h2(proxy, o, "/ready")[0] != "502":
+                break
+        time.sleep(0.05)
     assert ask_h2(proxy, o, "/up") == ("200", {}, b"ok", {"x-sum": "1"})
     assert ask_h2(proxy, o, "/odd") == ("200", {}, b"ok", None)     # HTTP/2 has no such field
     assert ask_h2(proxy, o, "/none") == ("204", {}, b"", None)

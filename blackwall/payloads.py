@@ -256,6 +256,9 @@ for line in sys.stdin:
         q = json.loads(line)
         if q["op"] == "sub":
             out = {"v": re.sub(q["r"], q["s"], q["t"])}
+        elif q["op"] == "span":
+            m = re.search(q["r"], q["t"])
+            out = {"v": None if m is None else m.span()}
         else:
             m = re.search(q["r"], q["t"])
             out = {"v": None if m is None else [m.group(0), list(m.groups())]}
@@ -347,9 +350,9 @@ _PING = (json.dumps({"op": "search", "r": "", "t": ""}) + "\n").encode("ascii")
 _worker = _RegexWorker()
 
 
-def _run(req: dict) -> Optional[dict]:
+def _run(req: dict, max_text: int = REGEX_MAX_TEXT) -> Optional[dict]:
     re.compile(req["r"])                       # an invalid pattern raises re.error here, as before
-    req["t"] = req["t"][:REGEX_MAX_TEXT]
+    req["t"] = req["t"][:max_text]
     out = _worker.run(req)
     if out is not None and "re" in out:
         raise re.error(out["re"])
@@ -366,6 +369,14 @@ def regex_search(regex: str, text: str) -> tuple[Optional[tuple[str, list]], boo
     (None, True). Only the first REGEX_MAX_TEXT characters of ``text`` are searched.
     Raises re.error for an invalid pattern."""
     out = _run({"op": "search", "r": regex, "t": text})
+    if out is None:
+        return None, True
+    return (tuple(out["v"]) if out["v"] is not None else None), False
+
+
+def regex_span(regex: str, text: str, max_text: int = REGEX_MAX_TEXT) -> tuple[Optional[tuple[int, int]], bool]:
+    """regex_search() for a caller that needs the place of the match: ((start, end) or None, timed_out)."""
+    out = _run({"op": "span", "r": regex, "t": text}, max_text)
     if out is None:
         return None, True
     return (tuple(out["v"]) if out["v"] is not None else None), False

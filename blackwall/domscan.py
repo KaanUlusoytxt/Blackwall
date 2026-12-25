@@ -8,7 +8,8 @@ over a CDP binding — nothing is sent over the network.
 Sources tried, each with its own canary token so a sink hit names its source:
 
 * URL: every query parameter, common extra parameter names, the fragment (on load
-  and as a ``hashchange``), ``window.name``; inline ``onclick`` elements are clicked.
+  and as a ``hashchange``), ``window.name``; each once more per inline ``onclick`` element
+  (the first ``MAX_CLICKS``), which is then clicked (fragment and ``window.name`` together).
 * Web messages: a message from another origin — a string, and JSON objects / strings
   built from the property names and string literals in the recorded listeners.
 * Client-side prototype pollution: ``__proto__`` / ``constructor.prototype`` in the
@@ -215,6 +216,7 @@ CLICK_PAYLOAD_LINKS_JS = r"""
   if (a.getAttribute("href").indexOf("__bwFire") >= 0) { try { a.click(); n++; } catch (e) {} } return n; })()
 """
 
+MAX_CLICKS = 10              # elements clicked per source, one load each
 MAX_OWN_PARAMS = 10          # the page's own query parameters, one load each
 
 EXTRA_PARAMS = ("q", "search", "query", "s", "keyword", "id", "url", "redirect", "redirect_uri", "return",
@@ -254,6 +256,8 @@ _NOT_GADGETS = frozenset({
     "Symbol", "iterator", "default", "exports", "module", "require", "define", "amd", "window", "document",
 })
 PP_BATCH = 45
+MAX_PARAM_LOADS = 16        # page loads for EXTRA_PARAMS (one, unless the site answers them with an error)
+_DESCRIPTOR = frozenset({"value", "writable", "get", "set", "enumerable", "configurable"})
 
 # Confirmation payloads by sink family; "ID" is replaced by the payload's id.
 _FIRE = "top.__bwFire('ID')"
@@ -435,6 +439,8 @@ def gadget_names(scripts: str, limit: int = 300) -> list[str]:
 
 def origin_check(src: str) -> tuple[str, str]:
     """(what a listener's text says about an origin check, confidence that there is none)."""
+    if re.search(r"\{\s*\[native code\]\s*\}\s*$", src):         # fn.bind(...): the browser does not show its text
+        return "the listener's code cannot be read (a bound function); check whether it tests the origin", "tentative"
     if re.search(r"\borigin\b", re.sub(r"\blocation\s*\.\s*origin\b", "", src)):      # e.origin, ({origin, data}) => ...
         return "the listener reads the origin (check how it compares it)", "tentative"
     return "no origin check seen", "tentative" if re.search(r"\borigin\b", src) else "firm"
@@ -710,44 +716,70 @@ class DomScanner:
                         flows.append({**tokens[tok], "sink": "navigation", "value": n, "stack": "", "kind": "nav",
                                       "click": click})
 
+        def clicked(tokens: dict[str, dict], load_url: str, **kw) -> None:
+            """The same source again, once per element that is clicked."""
+            for i in range(min(clickable, MAX_CLICKS)):
+                if not self.running():
+                    return
+                note(self.load(load_url, click=i, **kw), tokens, click=i)
+
         checks = job["checks"]
         # 1. URL sources --------------------------------------------------------------------
         if "url" in checks and self.running():
             job["current"] = f"{url} · URL sources"
+            if clickable > MAX_CLICKS:
+                job["log"].append(f"{url}: only the first {MAX_CLICKS} of {clickable} clickable elements were clicked")
             tokens: dict[str, dict] = {}
             existing = parse_qsl(urlsplit(url).query, keep_blank_values=True)
             # The page's own parameters keep their values here: a page often needs them to
             # render at all (productId=1 → a canary there gives "Invalid product ID" and no
             # script runs). Extra names get canaries alongside; each existing parameter is
             # then tried on its own, the others untouched.
-            pairs = []
-            for n in [p for p in EXTRA_PARAMS if p not in dict(existing)]:
-                t = new_token()
-                tokens[t] = {"source": f"query:{n}", "src": ("query", n)}
-                pairs.append((n, canary_url(t)))
-            qurl = with_params(url, pairs)
-            note(self.load(qurl), tokens)
-            for i in range(min(clickable, 6)):
+            loads_left = [MAX_PARAM_LOADS]
+
+            def extra_params(names: list[str]) -> None:
                 if not self.running():
-                    break
-                note(self.load(qurl, click=i), tokens, click=i)
+                    return
+                if not loads_left[0]:
+                    job["log"].append(f"{url}: not tried, the site refuses unknown parameters: {', '.join(names)}")
+                    return
+                loads_left[0] -= 1
+                found, pairs = {}, []
+                for n in names:
+                    t = new_token()
+                    found[t] = {"source": f"query:{n}", "src": ("query", n)}
+                    pairs.append((n, canary_url(t)))
+                tokens.update(found)
+                qurl = with_params(url, pairs)
+                obs = self.load(qurl)
+                if obs.status and obs.status >= 400 and not (base.status and base.status >= 400) and len(names) > 1:
+                    # the server refuses one of the names (page=... -> 404): the page's scripts did not run
+                    mid = len(names) // 2
+                    extra_params(names[:mid])
+                    extra_params(names[mid:])
+                    return
+                note(obs, found)
+                clicked(found, qurl)
+            extra_params([p for p in EXTRA_PARAMS if p not in dict(existing)])
             for name in list(dict(existing))[:MAX_OWN_PARAMS]:
                 if not self.running():
                     break
                 t = new_token()
                 one = {t: {"source": f"query:{name}", "src": ("query", name)}}
                 tokens.update(one)
-                note(self.load(with_params(url, [(k, canary_url(t) if k == name else v) for k, v in existing],
-                                           keep=False)), one)
+                own = with_params(url, [(k, canary_url(t) if k == name else v) for k, v in existing], keep=False)
+                note(self.load(own), one)
+                clicked(one, own)
             # fragment on load, then a hashchange
             t1, t2 = new_token(), new_token()
             tokens[t1] = {"source": "location.hash", "src": ("hash", None)}
             tokens[t2] = {"source": "location.hash (hashchange)", "src": ("hashchange", None)}
-            note(self.load(url.split("#", 1)[0] + "#" + canary_url(t1),
-                           actions=[f"location.hash = {json.dumps(canary_url(t2))}; 1"]), tokens)
+            hurl = url.split("#", 1)[0] + "#" + canary_url(t1)
+            note(self.load(hurl, actions=[f"location.hash = {json.dumps(canary_url(t2))}; 1"]), tokens)
             t3 = new_token()
             tokens[t3] = {"source": "window.name", "src": ("name", None)}
             note(self.load(url, name=canary_url(t3)), tokens)
+            clicked(tokens, hurl, name=canary_url(t3))          # both at once: each load costs about a second
 
         # 2. web messages ---------------------------------------------------------------------
         if "messages" in checks and self.running() and listeners:
@@ -840,8 +872,11 @@ class DomScanner:
                         return
                     note(obs, tokens)
 
-                for i in range(0, len(names), PP_BATCH):
-                    gadget_batch(names[i:i + PP_BATCH])
+                # apart: with one of these set, every Object.defineProperty with a getter throws ("Invalid property
+                # descriptor") and the page's scripts stop before the gadgets of the same batch
+                for group in ([n for n in names if n not in _DESCRIPTOR], [n for n in names if n in _DESCRIPTOR]):
+                    for i in range(0, len(group), PP_BATCH):
+                        gadget_batch(group[i:i + PP_BATCH])
 
         # 4. DOM clobbering candidates (static) ---------------------------------------------------
         if "clobbering" in checks:
@@ -880,11 +915,11 @@ class DomScanner:
                 pairs.append((arg, value))
             return self.load(with_params(url, pairs, keep=False), click=f.get("click"))
         if kind == "hash":
-            return self.load(url.split("#", 1)[0] + "#" + value)
+            return self.load(url.split("#", 1)[0] + "#" + value, click=f.get("click"))
         if kind == "hashchange":
             return self.load(url.split("#", 1)[0], actions=[f"location.hash = {json.dumps(value)}; 1"])
         if kind == "name":
-            return self.load(url, name=value)
+            return self.load(url, name=value, click=f.get("click"))
         if kind == "msg":
             return self.load(url, actions=[message_js(json.dumps(value), arg) + "; 1"])
         if kind == "msgobj":

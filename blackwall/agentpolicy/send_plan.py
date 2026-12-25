@@ -211,6 +211,8 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     if len(cases) > eng.MAX_REQUESTS:
         raise BadArgs(f"{len(cases)} requests; the limit is {eng.MAX_REQUESTS}")
     from blackwall.web import intruder_routes
+    if intruder_routes._half_character([m.request_text, *m.grep, *m.grep_extract, *(v for c in cases for v in c)]):
+        raise BadArgs(intruder_routes.HALF_CHARACTER)
     in_body = intruder_routes._body_positions(segments)
     rec_why: tuple = ()
     varies = None
@@ -233,7 +235,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     facts = []
     shown: dict = {True: set(), False: set()}
     extras, adds = _Extras("intruder", m.use_jar, m.follow_redirects), {}
-    refused: Optional[list] = None if m.http2 or rec else []
+    refused: Optional[list] = None if rec else []
     for values in cases:
         concrete = intruder_routes._concrete(segments, values, in_body)
         if refused is not None:             # until one request can be sent
@@ -259,7 +261,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         facts.append(fact)
     if refused:         # every row would end in this error: nobody is asked to approve it
         raise BadArgs("Intruder cannot send any of these requests as written (" + "; ".join(map(_reason, refused[:4]))
-                      + "). send_request can send one byte for byte")
+                      + ")" + (" over HTTP/2" if m.http2 else ". send_request can send one byte for byte"))
     per = _hops(m.follow_redirects)
     cost = len(cases) * per
     sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))

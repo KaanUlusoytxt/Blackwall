@@ -152,6 +152,17 @@ async def _oast_loop() -> None:
         await asyncio.sleep(OAST_STATE["interval"])
 
 
+async def _oast_poll_now() -> None:
+    """Fetch what has arrived by now, next to the running session's own polls (none of them is cut off)."""
+    client, poll = OAST_STATE["client"], OAST_STATE.get("poll")
+    if client is None or not OAST_STATE["polling"]:
+        return
+    if poll and not poll.done():
+        await asyncio.wait({poll}, timeout=LAST_POLL_WAIT)
+    poll = OAST_STATE["poll"] = asyncio.create_task(_oast_poll(client))
+    await asyncio.wait({poll}, timeout=LAST_POLL_WAIT)
+
+
 async def _oast_last_poll(client: Any) -> bool:
     """Fetch what arrived since the last poll, before the session ends. False when that failed or took too long."""
     deadline = time.monotonic() + LAST_POLL_WAIT

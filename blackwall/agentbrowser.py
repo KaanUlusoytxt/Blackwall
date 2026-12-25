@@ -46,6 +46,7 @@ MAX_FULL_HEIGHT = 12000    # full-page screenshot height limit (px)
 CLIP = 200                 # page-controlled url/title/dialog text is clipped to this
 LIST_LOCK_WAIT = 2.0       # Manager.list does not wait longer than this behind a running action
 RENDER_WAIT = 3.0          # after the load event: how long nav waits for a scripted page to show its first text
+DRAW_WAIT = 1.0            # how long a click or key waits at most for the page to have drawn
 DIALOG_GRACE = 3.0         # JS dialogs are auto-handled during an agent action and this long after it
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
@@ -425,6 +426,10 @@ def _check_name(name: str) -> str:
 _BLANK_JS = ("!!document.scripts.length && !(document.body && document.body.innerText || '').trim() "
              "&& !document.querySelector('frameset, embed')")
 
+# waits until the page has drawn (two frames), at most half a second; a hidden tab draws nothing
+_DRAWN_JS = ("document.visibilityState === 'hidden' || new Promise(done => { setTimeout(done, 500); "
+             "requestAnimationFrame(() => requestAnimationFrame(() => done(true))); })")
+
 
 class AgentSession:
     def __init__(self, name: str, proxy: str, viewport: tuple[int, int] = DEFAULT_VIEWPORT,
@@ -746,7 +751,8 @@ class AgentSession:
 
     def _leave_stuck_tab(self, exc: Exception) -> tuple[str, Any]:
         """The current tab does not answer: move to another tab that does, so one frozen tab cannot
-        leave the whole session dead. If none answers, name the stuck tab(s) in the error."""
+        leave the whole session dead. If none answers, name the stuck tab(s) in the error. A tab also does not
+        answer while an address it was sent to (a link, a form) does not: that loading is stopped first."""
         stuck = []
         first = self.target
         order = [self.target] + [t["targetId"] for t in reversed(self._pages()) if t["targetId"] != self.target]
@@ -762,6 +768,8 @@ class AgentSession:
                     stuck.append(tid)
                     continue
             try:
+                if tid == first:
+                    self.b.call("Page.stopLoading", {}, self.sid, timeout=3)
                 self.b.call("Runtime.evaluate", {"expression": "1"}, self.sid, timeout=3)
                 return self.sid, self._eval("location.href")
             except cdp.CDPError:
@@ -774,6 +782,7 @@ class AgentSession:
                                           + (f": {self._open_dialog(t)}" if self._open_dialog(t) else "") for t in stuck))
 
     def info(self) -> dict:
+        stopped = False
         try:
             sid = self._ensure_page()
             if self._open_dialog(self.target):
@@ -784,7 +793,9 @@ class AgentSession:
                 except cdp.CDPError as exc:
                     if "timeout" not in str(exc):
                         raise
+                    was = self.target
                     sid, url = self._leave_stuck_tab(exc)   # raises AgentBrowserError if nothing answers
+                    stopped = self.target == was
             title = self._eval("document.title")
         except (cdp.CDPError, AgentBrowserError) as exc:
             return {"name": self.name, "alive": False, "error": str(exc)}
@@ -797,6 +808,9 @@ class AgentSession:
                "target": self.target if sid else None}
         if masked:
             out["masked_fields"] = masked
+        if stopped:
+            out["load_note"] = (f"The tab did not answer for {self.b.timeout:g} s, most likely because the address it was "
+                                "going to did not. That loading was stopped; the tab shows the page named here.")
         dialogs = self.take_dialogs()
         if dialogs:
             out["dialogs"] = dialogs   # JS dialogs that opened and were auto-handled (text is untrusted)
@@ -864,7 +878,19 @@ class AgentSession:
                 net = False
             mark = self.b.mark()
             try:
-                res = self.b.call("Page.navigate", {"url": url}, sid)
+                try:
+                    res = self.b.call("Page.navigate", {"url": url}, sid)
+                except cdp.CDPError as exc:
+                    if "timeout" not in str(exc):
+                        raise
+                    # Until it is stopped, the tab answers nothing else
+                    try:
+                        self.b.call("Page.stopLoading", {}, sid)
+                    except cdp.CDPError:
+                        raise exc from None
+                    why = self._open_dialog(self.target) or f"the server did not answer within {self.b.timeout:g} s"
+                    raise AgentBrowserError(f"Not loaded: {why}. The loading was stopped; the tab still shows the page "
+                                            "it had before.") from exc
                 if not res.get("errorText") and not res.get("isDownload") and res.get("loaderId"):
                     if self.b.wait_event("Page.loadEventFired", sid, mark, timeout):
                         blank = not self._wait_first_text()
@@ -903,6 +929,12 @@ class AgentSession:
                 return False
             time.sleep(0.1)
 
+    def _wait_drawn(self) -> None:
+        """Until a new page has drawn for the first time (for a moment after the window opened), Chromium drops
+        a press of the mouse or a key without a word."""
+        with contextlib.suppress(cdp.CDPError, AgentBrowserError):
+            self._eval(_DRAWN_JS, timeout=DRAW_WAIT)
+
     def evaluate(self, expression: str, frame: Optional[str] = None, timeout: Optional[float] = None) -> Any:
         """``frame``: plain text found in the URL of one child frame (iframe) of the tab; None = the top frame.
         ``timeout``: seconds to wait for the result (None = CDP_TIMEOUT, at most EVAL_TIMEOUT_MAX)."""
@@ -923,6 +955,7 @@ class AgentSession:
               x: Optional[float] = None, y: Optional[float] = None, double: bool = False) -> dict:
         with self.lock, self._acting():
             sid = self._ensure_page()
+            self._wait_drawn()
             on = None
             picked: dict = {}
             covered = ""
@@ -1044,6 +1077,7 @@ class AgentSession:
                 spec = (name, "Key" + name.upper() if name.isascii() and name.isalpha() else "",
                         ord(name.upper()) if plain else 0, name)
             key, code, vk, text = spec
+            self._wait_drawn()
             base = {"key": key, "code": code, "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk}
             self.b.call("Input.dispatchKeyEvent", {"type": "keyDown", **base, **({"text": text} if text else {})}, sid)
             self.b.call("Input.dispatchKeyEvent", {"type": "keyUp", **base}, sid)

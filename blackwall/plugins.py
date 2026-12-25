@@ -40,10 +40,21 @@ PROCESS = "web"
 ERRORS = (Exception, SystemExit)
 
 
+# A plugin file's name without .py: it is stored in the settings and is part of a module's name.
+FILE_NAME = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+BAD_NAME = ("Dosyayı yeniden adlandırın: .py'den önce yalnız harf (a-z), rakam, _ ve - olabilir, en çok 64 karakter",
+            "Rename the file: before .py only letters (a-z), digits, _ and - are allowed, at most 64 characters")
+
+
+def bad_file_name(name: str) -> bool:
+    """Is ``name`` a plugin file that is there but cannot be switched on because of its name?"""
+    return not FILE_NAME.fullmatch(name) and any(sendable(p.stem) == name for p in PLUGIN_DIR.glob("*.py"))
+
+
 def normalize_settings(data) -> dict:
     data = data if isinstance(data, dict) else {}
     en = data.get("enabled") or []
-    return {"enabled": sorted({str(x) for x in en if re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", str(x))})}
+    return {"enabled": sorted({str(x) for x in en if FILE_NAME.fullmatch(str(x))})}
 
 
 def set_sink(fn, process: str) -> None:
@@ -108,6 +119,8 @@ def discover() -> list[dict]:
         if p.name.startswith("_"):
             continue
         info = _static_info(p)
+        if not FILE_NAME.fullmatch(p.stem):
+            info["error"] = BAD_NAME[1]
         info["enabled"] = p.stem in enabled
         info["load_error"] = _state["errors"].get(p.stem)
         out.append(info)
@@ -134,7 +147,9 @@ def _load_file(name: str) -> list[Plugin]:
     spec = importlib.util.spec_from_file_location(modname, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[modname] = module
-    spec.loader.exec_module(module)
+    # Not exec_module: Python's bytecode cache knows a file by its size and the whole second it was saved in, and would
+    # run the old code after a second save.
+    exec(spec.loader.source_to_code(path.read_bytes(), str(path)), module.__dict__)
     found = []
     for _n, obj in inspect.getmembers(module, inspect.isclass):
         if issubclass(obj, Plugin) and obj is not Plugin and obj.__module__ == modname:
@@ -166,7 +181,7 @@ def form_fields(p: Plugin) -> list[dict]:
 
 
 def current() -> list[Plugin]:
-    """Enabled plugin instances (reloaded when the enabled set or a file changes)."""
+    """Enabled plugin instances. One is loaded when it is enabled or its file changes; the others keep their state."""
     now = time.monotonic()
     with _lock:
         if now - _state["checked"] < 1.0 and _state["sig"] is not None:
@@ -178,8 +193,12 @@ def current() -> list[Plugin]:
         sig = _signature(enabled)
         if sig != _state["sig"]:
             loaded, errors = {}, {}
+            same = {name for name, _mtime in set(sig) & set(_state["sig"] or ())}
             for name in enabled:
                 if not (PLUGIN_DIR / f"{name}.py").exists():
+                    continue
+                if name in same and name in _state["loaded"]:       # (one that failed is tried again)
+                    loaded[name] = _state["loaded"][name]
                     continue
                 try:
                     loaded[name] = _load_file(name)

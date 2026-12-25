@@ -77,6 +77,7 @@ HUNT_DROPPED_BLACKWALL_TOOLS = (
     "retest_finding",      # a hunt finds bugs; retesting a fix is a later, separate step
 )
 HUNT_OWN_TOOLS = ("finish",)
+PROOF_WAIT_S, PROOF_POLL_S = 180.0, 2.0       # after ``finish``: a timing proof takes about two minutes at most
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
                  + tuple(f"mcp__hunt__{t}" for t in HUNT_OWN_TOOLS))
 DISALLOWED_BUILTINS = [
@@ -205,6 +206,82 @@ _BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*")
 
 
+# -- the agent's own words (Redactor.prose) --
+# "Missing authorization: any user ..." is a sentence, "Authorization: Bearer 8f3a..." is a credential. What follows the
+# header's name decides; a line (up to a quote or an escaped newline) is looked at from left to right.
+_PROSE_LINE = re.compile(r'(\\[nrt"])?((?:(?!\\[nrt"]|[\r\n"]).)+)')
+_PROSE_HEADER = re.compile(r"(?i)(?<![A-Za-z0-9_-])(" + "|".join(re.escape(k) for k in _HEADER_KEYS) + r")(\s*[:=]\s*)(?=\S)")
+_PROSE_WRAPPED = re.compile(_PROSE_HEADER.pattern.replace(r"\s*)(?=\S)", r"[ \t]*\r?\n\s*)([^\r\n\"]+)"))       # the value on the next line
+_LACKING = re.compile(r"(?i)\b(?:missing|broken|no|without|improper|insufficient|incorrect|weak)[ \t]{1,9}$")
+_COOKIE_PAIR = re.compile(r"[A-Za-z0-9_.$!%*~^+-]{1,256}[ \t]{0,9}=[ \t]{0,9}[^\s=]")
+_AUTH_SCHEME = re.compile(r"(?i)(basic|bearer|digest|token|api-?key|negotiate|ntlm|oauth|hawk|dpop|aws4-hmac-sha256)[ \t]+(\S{1,300})(.?)")
+_AUTH_WORDS = {"authentication", "authorization", "auth", "token", "tokens", "scheme", "header", "headers", "credentials"}
+# In what is kept after such a name: sid=abc (not a parameter of an address), and a word that looks like a token.
+_PROSE_PAIR = re.compile(r"(?<![\w.\-?&/%])([\w.\-]{1,256})=[^\s;\"'`]+")
+_PROSE_WORD = re.compile(r"(?<![^\s\"'`(\[<,;:=])[A-Za-z0-9_~+=.%-][A-Za-z0-9_~+/=.%-]{7,}")
+
+_PROSE_FIRST = re.compile(r"^(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]{6,}(?![\w/-])")      # "cookie: a1b2c3 works"
+
+
+def _opaque(word: str) -> bool:
+    """Does ``word`` look like a token rather than like a word, a path or a number?"""
+    for part in word.rstrip(".").split("/"):
+        digits = sum(c.isdigit() for c in part)
+        if len(part) >= 8 and digits and (digits == len(part) or re.search(r"[A-Za-z]", part)):
+            return True
+        if len(part) >= 16 and re.search(r"[a-z][A-Z]", part) or any(len(p) >= 20 for p in re.split(r"[-_.]", part)):
+            return True
+    return False
+
+
+def _bearer_value(word: str) -> bool:
+    """The same for the word after "Basic" / "Bearer": "Basic authentication" is none, "Basic dXNlcjpwYXNz" is one."""
+    word = word.rstrip(".")
+    return bool(re.search(r"[0-9=]|[a-z][A-Z]", word)) or word.isupper() or _opaque(word)
+
+
+def _credential(name: str, sep: str, value: str, line_start: bool, lacking: bool = False) -> bool:
+    """Is ``value`` (a header's name and ``sep`` stand before it) a credential, and not the rest of a sentence?
+    ``lacking``: "missing" or the like stands before the name."""
+    name, value = name.lower(), value.lstrip("'`<([* \t")
+    if sep == "=" or name.startswith("x-") and name not in ("x-csrf-token", "x-xsrf-token"):
+        return True
+    if "cookie" in name and _COOKIE_PAIR.match(value):
+        return True
+    if m := _AUTH_SCHEME.match(value):
+        scheme, word, last = m.group(1).lower(), m.group(2).rstrip("'`.,;)"), not m.group(3) or m.group(2)[-1] in "'`"
+        if scheme in ("basic", "bearer") and (_bearer_value(word) or (last or len(word) >= 6) and word.lower() not in _AUTH_WORDS):
+            return True
+        if _opaque(word) or "=" in word or last and line_start:
+            return True
+    first = re.match(r"\S{0,300}", value).group()
+    alone = len(first) == len(value.rstrip()) or first.endswith(("'", "`", ";", ")"))
+    if lacking:                 # "Missing authorization: DeleteUser"
+        return len(first) == 300 or alone and _opaque(first)
+    return len(first) == 300 or alone and (line_start or len(first) >= 8 and not first.islower())
+
+
+def _prose_line(m: "re.Match[str]") -> str:
+    before, line = m.group(1) or "", m.group(2)
+    kept = None                 # where the text after the first kept name begins
+    end, tail = len(line), ""
+    for h in _PROSE_HEADER.finditer(line):
+        start = not line[:h.start()].strip(" \t>*-'`.0123456789") if h.start() < 40 else False
+        if _credential(h.group(1), h.group(2), line[h.end():h.end() + 1000], start or line[h.start() - 1:h.start()] in ("'", "`", "("),
+                       _LACKING.search(line, max(0, h.start() - 30), h.start()) is not None):
+            end, tail = h.end(), "[redacted]"
+            break
+        kept = h.end() if kept is None else kept
+    if kept is None:
+        return before + line[:end] + tail
+    rest = line[kept:end]
+    rest = _PROSE_FIRST.sub("[redacted]", rest)
+    rest = _QS_GENERIC.sub(lambda q: f"{q.group(1)}=[redacted]", rest)
+    rest = _PROSE_PAIR.sub(lambda q: f"{q.group(1)}=[redacted]", rest)
+    rest = _PROSE_WORD.sub(lambda w: "[redacted]" if _opaque(w.group(0)) else w.group(0), rest)
+    return before + line[:kept] + rest + tail
+
+
 def _jwt_sub(m: "re.Match[str]") -> str:
     """A signed JWT is a credential: gone. An ``alg: none`` one is no credential (nothing signs it) and is
     usually the very evidence of a finding (forged token accepted): kept as is."""
@@ -262,15 +339,31 @@ class Redactor:
     def prose(self, value: Any) -> str:
         """Light scrub for the agent's OWN words in a finding (title, evidence, impact, reproduction): they
         are the report, so only real credentials go - the exact secrets, credential header lines, bearer
-        values, signed JWTs and API-key shapes. No name-shape rules (they ate titles like "Broken auth: ...")."""
+        values, signed JWTs and API-key shapes. No name-shape rules (they ate titles like "Broken auth: ..."), and a
+        sentence with "authorization:" or "cookie:" in it stays (``_credential``)."""
         s = str(value if value is not None else "")
-        s = _HEADER_LINE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]", s)
-        s = _BEARER.sub(lambda m: f"{m.group(1)} [redacted]", s)
+        s = _PROSE_WRAPPED.sub(lambda m: m.group(1) + m.group(2) + "[redacted]" if _credential(m.group(1), ":", m.group(3), False)
+                               else m.group(0), s)
+        s = _PROSE_LINE.sub(_prose_line, s)
+        s = _BEARER.sub(lambda m: f"{m.group(1)} [redacted]" if _bearer_value(m.group(0).split()[1]) else m.group(0), s)
         s = _JWT.sub(_jwt_sub, s)
         s = _API_KEY_SHAPE.sub("[redacted]", s)
         for sec in self.secrets:
             s = s.replace(sec, "[redacted]")
         return s
+
+    def summary(self, value: Any) -> str:
+        """``prose`` for the agent's closing words, with the name rules of ``text`` as well; after a name like "Session:" at a
+        line start only one single word, or one that looks like a token, is a value and not a sentence."""
+        def generic(m: "re.Match[str]") -> str:
+            words = m.group(0)[len(m.group(1) + m.group(2) + m.group(3)):].split()
+            hide = len(words) == 1 or any(_opaque(w.strip("'`,;()")) or "=" in w for w in words)
+            return f"{m.group(1)}{m.group(2)}{m.group(3)}[redacted]" if hide else m.group(0)
+        s = _HEADER_GENERIC.sub(generic, self.prose(value))
+        s = _QS_SECRET.sub(lambda m: f"{m.group(1)}=[redacted]", s)
+        s = _QS_GENERIC.sub(lambda m: f"{m.group(1)}=[redacted]", s)
+        s = _JSON_SECRET.sub(lambda m: m.group(1) + '"[redacted]"', s)
+        return _JSON_SECRET_ESC.sub(lambda m: m.group(1) + "[redacted]" + m.group(3), s)
 
     def obj(self, value: Any) -> Any:
         if isinstance(value, dict):
@@ -393,7 +486,8 @@ class Findings:
 
     def refresh(self, fetch: Callable[[], list[dict]]) -> None:
         try:
-            self.items = [self._clean(f) for f in fetch()]
+            items = [self._clean(f) for f in fetch()]
+            self.items = sorted(items, key=lambda f: (FINDING_STATUSES.index(f["status"]), f["id"] if isinstance(f["id"], int) else 0))
             self.engine_error = None
         except Exception as exc:  # noqa: BLE001 — never lose the report because the engine is gone
             self.engine_error = self.redactor.text(str(exc) or type(exc).__name__)
@@ -508,7 +602,8 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         cwd=args.out,
         tools=[],                                   # no built-in tools at all
         allowed_tools=list(ALLOWED_TOOLS),
-        disallowed_tools=list(DISALLOWED_BUILTINS),
+        # (the dropped tools would be refused anyway; named here, they do not go to the model with every request)
+        disallowed_tools=[*DISALLOWED_BUILTINS, *(f"mcp__blackwall__{t}" for t in HUNT_DROPPED_BLACKWALL_TOOLS)],
         mcp_servers={
             "blackwall": {"type": "stdio", "command": sys.executable,
                           "args": ["-m", "blackwall.mcp_server"], "env": mcp_env},
@@ -819,8 +914,31 @@ def _ignore_interrupts() -> None:
             signal.signal(sig, signal.SIG_IGN)
 
 
+def _wait_for_proofs(findings: Findings, fetch_fn, end: float) -> None:
+    """A slow proof (timing) runs on in the engine after the agent has finished: its result belongs in the report. Ctrl+C
+    ends the wait, not the report."""
+    end = min(end, time.monotonic() + PROOF_WAIT_S)
+    enough: list[int] = []
+    before = {}
+    for sig in STOP_SIGNALS:
+        with contextlib.suppress(OSError, ValueError):
+            before[sig] = signal.signal(sig, lambda num, _frame: enough.append(num))
+    try:
+        while not enough and not findings.engine_error and time.monotonic() < end and any(
+                (f.get("proof_result") or {}).get("state") == "verifying" for f in findings.items):
+            time.sleep(PROOF_POLL_S)
+            findings.refresh(fetch_fn)
+    finally:
+        for sig, handler in before.items():
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(sig, handler)
+
+
 def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch_fn) -> int:
     findings.refresh(fetch_fn)        # every path (done, budget, interrupted, error): the engine holds the findings
+    if state.finished and not interrupted:
+        limit = getattr(args, "max_minutes", None)
+        _wait_for_proofs(findings, fetch_fn, t0 + float(limit) * 60 if limit else float("inf"))
     if state.error and not state.turns:
         state.turns = counts["assistant"]
     reason = _stop_reason(state, interrupted)
@@ -837,7 +955,7 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         "findings_candidate": findings.count("candidate"),
         "error": redactor.text(state.error) if state.error and reason == "error" else None,
     }
-    _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.text(state.summary),
+    _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(state.summary),
             findings.engine_error)
     _atomic_write(os.path.join(out, "result.json"), json.dumps(result, indent=2))
     return EXIT_CODES[reason]

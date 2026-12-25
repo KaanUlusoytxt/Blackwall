@@ -142,7 +142,7 @@ and records nothing. The replay itself (`proof.run`) refuses an access-mode proo
   approval, a refusal or a busy slot sends nothing and does not count. A human verifying is not limited and is not counted.
 - A proven finding stays proven, with its stored evidence, when a verification says nothing about the proof: the limit,
   approval, budget, policy, scope, another run's flows, a busy slot, proof flows that are gone from History, no running OAST
-  session (or another one than the label's), a request changed by a session rule, an engine that stopped meanwhile (while
+  session (or another one than the label's), an OAST poll that fails, a request changed by a session rule, an engine that stopped meanwhile (while
   a background verification runs the row is a candidate and holds the earlier result under `proof_result.previous`).
 - At most 1 verification at a time per token (per token + run on the shared tokens) and 4 engine-wide: otherwise the
   finding keeps its status with "verification busy, retry". At most 100 findings per agent token (per token + run on

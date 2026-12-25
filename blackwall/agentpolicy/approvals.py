@@ -90,6 +90,18 @@ def decide(approval_id: str, approve: bool) -> Optional[dict]:
         return _public(a)
 
 
+def forget_project() -> None:
+    """Another project is live. A call names requests and findings by id, and the ids start again: what a human allowed
+    (or is still looking at) for request 1 of the old project would send request 1 of the new one. A denial stays."""
+    now = time.time()
+    with _lock:
+        for a in _approvals.values():
+            a["gone"] = True            # a call that is under way must not get it back (gate.gate)
+            if a["status"] in ("pending", "approved"):
+                a.update(status="expired", decided=a["decided"] or now)
+                a.pop("view", None)
+
+
 def _approval_for(key: str, fp: str) -> Optional[dict]:
     """The approval of this TOKEN for this exact call (denied is sticky per token + fingerprint)."""
     with _lock:

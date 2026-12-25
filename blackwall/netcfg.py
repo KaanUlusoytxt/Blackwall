@@ -3,10 +3,10 @@
 Stored in the runtime config (``config["network"]``) and applied by the proxy
 addon while it runs (mitmproxy rebuilds its listeners when ``mode`` changes):
 
-* upstream proxy (``http://host:port``) with optional ``user:pass``;
+* upstream proxy (``http://host:port``) with optional ``user:pass`` (sent to that proxy only, see mitmfix);
 * client TLS certificate (PEM file, or a directory of ``<host>.pem`` files);
 * reverse listeners — a fixed target on an extra local port, for clients that
-  cannot be configured to use a proxy (``https://api.target.com@8081``);
+  cannot be configured to use a proxy (``https://api.target.com@8081``); they use the upstream proxy too;
 * TLS pass-through — hosts whose TLS is not intercepted (certificate pinning; also the way to
   let the agent browser reach captcha / SSO third parties). It covers HTTPS tunnels (CONNECT):
   a tunnelled host is never seen by the addon (no scope check, headers, History or match/replace).
@@ -121,8 +121,6 @@ def normalize_settings(data, strict: bool = False) -> dict:
         if out["upstream"] and not _UPSTREAM.fullmatch(out["upstream"]):
             out["upstream"] = ""
         out["reverse"] = [r for r in out["reverse"] if _reverse_ok(r)]
-        if out["client_cert"] and not os.path.exists(os.path.expanduser(out["client_cert"])):
-            out["client_cert"] = ""
         if bad:     # one broken entry must not keep the proxy from applying the rest (the upstream!)
             logging.getLogger("blackwall.netcfg").warning("ignoring invalid pass-through pattern(s): %s", ", ".join(bad))
             out["passthrough"] = [h for h in out["passthrough"] if h not in bad]
@@ -201,6 +199,9 @@ def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
         m = _REVERSE.fullmatch(r)
         if m:
             modes.append(f"reverse:{m.group(1)}://{m.group(2)}@{m.group(3)}")
+    # a certificate file that is away (an unplugged disk) is not used, but its path stays in the settings: the next save
+    # of anything would write them without it
+    cert = os.path.expanduser(settings["client_cert"]) if settings["client_cert"] else None
     return {
         "mode": modes,
         # Never dial the target before the addon has judged the request: the default ("eager")
@@ -208,7 +209,7 @@ def mitm_options(settings: dict, agent_port: Optional[int] = None) -> dict:
         # get a TCP connection and a TLS ClientHello.
         "connection_strategy": "lazy",
         "upstream_auth": settings["upstream_auth"] or None,
-        "client_certs": os.path.expanduser(settings["client_cert"]) if settings["client_cert"] else None,
+        "client_certs": cert if cert and os.path.exists(cert) else None,
         "ignore_hosts": [host_pattern(h) for h in settings["passthrough"]
                          if not (agent_port and reaches_loopback(h))],
         "ssl_insecure": not settings["verify_upstream_tls"],

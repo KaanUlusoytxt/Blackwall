@@ -2,19 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
+import os
 import sqlite3
 import tempfile
 import time
 from contextlib import closing
+from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response as _RawResponse, StreamingResponse
 from pydantic import BaseModel
 
-from blackwall import cdp, config, db, netcfg, passive, paths, project
-from blackwall.web.common import TwoLanguageError, _csv, req_lang
+from blackwall import agentpolicy, cdp, config, db, netcfg, passive, project
+from blackwall.web.common import TwoLanguageError, _csv, other_project, req_lang
 
 router = APIRouter()
 
@@ -40,13 +43,16 @@ def _name_taken(exc: project.NameTaken) -> TwoLanguageError:
                             f"A saved project named '{exc}' already exists; it was not replaced")
 
 
-def _bad_file(exc: ValueError) -> HTTPException:
+_JOBS_ENDED = (" Çalışan işler durduruldu.", " Running jobs were stopped.")
+
+
+def _bad_file(exc: ValueError, jobs: bool = False) -> HTTPException:
     if isinstance(exc, project.Damaged):
         return TwoLanguageError(400, f"Proje dosyası hasarlı ya da okunamıyor ({exc})",
                                 f"The project file is damaged or cannot be read ({exc})")
     if isinstance(exc, project.NotOpened):
-        return TwoLanguageError(409, f"Proje açılamadı ({exc}). Hiçbir şey değiştirilmedi.",
-                                f"The project could not be opened ({exc}). Nothing was changed.")
+        return TwoLanguageError(409, f"Proje açılamadı ({exc}). Hiçbir şey değiştirilmedi.{_JOBS_ENDED[0] if jobs else ''}",
+                                f"The project could not be opened ({exc}). Nothing was changed.{_JOBS_ENDED[1] if jobs else ''}")
     return HTTPException(400, str(exc))
 
 
@@ -81,28 +87,34 @@ _STOP_WAIT = 15.0        # ... and the ones in _WAITED
 _END_WAIT = 5.0          # ... when Blackwall is being closed
 
 
-def _cancel_jobs() -> None:
+def _cancel_jobs() -> bool:
+    """Returns whether there was one."""
     from blackwall.web import intruder_routes, raw_routes, scan_routes, target_routes, tool_routes
+    found = False
     for jobs in (intruder_routes.INTRUDER_JOBS, raw_routes.RAW_JOBS, scan_routes.SCAN_JOBS, target_routes.TARGET_JOBS,
                  tool_routes.TOOL_JOBS):
         for job in list(jobs.values()):
             if job["state"] == "running":
-                job["state"] = "cancelled"
+                job["state"], found = "cancelled", True
+    return found
 
 
 def _forget_traffic() -> None:
-    from blackwall.web import intruder_routes
+    from blackwall.web import intruder_routes, repeater_routes
     intruder_routes.forget_project()
+    repeater_routes.forget_project()
+    agentpolicy.forget_project()
 
 
 def _job_tasks(names: set) -> set:
     return {t for t in asyncio.all_tasks() if getattr(t.get_coro(), "__name__", "") in names}
 
 
-async def _stop_jobs() -> None:
+async def _stop_jobs() -> bool:
     """Cancel every running job and wait until it has ended, so that a job of one project neither attacks on nor
-    writes into the next. 409, with nothing changed in the project, when one is still ending."""
-    _cancel_jobs()
+    writes into the next. 409, with nothing changed in the project, when one is still ending. Returns whether there
+    was one."""
+    found = _cancel_jobs()
     if tasks := _job_tasks(_FORCED | _WAITED):
         await asyncio.wait(tasks, timeout=_STOP_GRACE)
     if tasks := _job_tasks(_FORCED):        # waiting for a slow answer or for a rate-limit slot
@@ -114,6 +126,7 @@ async def _stop_jobs() -> None:
     if _job_tasks(_FORCED | _WAITED):
         raise HTTPException(409, "Running jobs were cancelled but one is still ending; the project was not changed. "
                                  "Try again in a moment.")
+    return found
 
 
 async def end_jobs() -> None:
@@ -131,9 +144,10 @@ async def end_jobs() -> None:
 
 @router.post("/api/project/open")
 async def api_project_open(body: ProjectName):
+    stopped = False
     try:
-        await asyncio.to_thread(project.check_openable, body.name)      # a refused name stops no job
-        await _stop_jobs()
+        await asyncio.to_thread(project.check_readable, body.name)      # a file that cannot be opened stops no job
+        stopped = await _stop_jobs()
         out = await asyncio.to_thread(project.open_project, body.name)
         _forget_oast()
         _cancel_jobs()                      # started while the data was replaced
@@ -141,7 +155,7 @@ async def api_project_open(body: ProjectName):
     except FileNotFoundError:
         raise HTTPException(404, "Proje bulunamadı")
     except ValueError as exc:
-        raise _bad_file(exc)
+        raise _bad_file(exc, stopped)
     except config.NotSaved as exc:
         raise HTTPException(409, str(exc))
     netcfg.apply_env(config.load()["network"])
@@ -154,14 +168,21 @@ class NewProject(BaseModel):
 
 @router.post("/api/project/new")
 async def api_project_new(body: NewProject = NewProject()):
-    await _stop_jobs()
+    stopped = False
     try:
-        _forget_oast()
+        await asyncio.to_thread(project.check_writable)     # as for an open: no job is stopped for nothing
+        stopped = await _stop_jobs()
         await asyncio.to_thread(project.new_project, body.keep_config)
+    except project.NotOpened as exc:
+        raise TwoLanguageError(409, f"Yeni proje açılamadı ({exc}). Hiçbir şey değiştirilmedi.{_JOBS_ENDED[0] if stopped else ''}",
+                               f"The new project could not be created ({exc}). Nothing was changed."
+                               + (_JOBS_ENDED[1] if stopped else ""))
     except config.NotSaved as exc:          # the data is cleared, the settings are not: no 4xx ("nothing changed")
+        _forget_oast()
         _cancel_jobs()
         _forget_traffic()
         raise HTTPException(500, str(exc))
+    _forget_oast()
     _cancel_jobs()                          # started while the data was replaced
     _forget_traffic()
     netcfg.apply_env(config.load()["network"])
@@ -251,19 +272,29 @@ def api_export_history(fmt: str = "har", flow_ids: Optional[str] = None, q: Opti
 
 @router.post("/api/import/har")
 async def api_import_har(request: Request):
+    since = project.generation()                # a large file takes a while to come in
+    # in a thread: a large file takes long to read, and the write waits while another one holds the database
+    return await asyncio.to_thread(_import_har, await request.body(), since)
+
+
+def _import_har(data: bytes, since: int) -> dict:
     try:
-        har = json.loads(await request.body())
+        har = json.loads(data)
     except ValueError:
         raise HTTPException(400, "Geçersiz HAR (JSON değil)")
     skipped: list = []
+    no_body: list = []
     conn = db.connect()
     try:
-        n = project.import_har(conn, har, skipped)
+        n = project.import_har(conn, har, skipped, since, no_body)
+    except project.Moved:
+        raise other_project()
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     finally:
         conn.close()
-    return {"imported": n, "skipped": len(skipped), "skipped_entries": skipped[:20]}
+    return {"imported": n, "skipped": len(skipped), "skipped_entries": skipped[:20],
+            "without_body": len(no_body), "without_body_entries": no_body[:20]}
 
 
 @router.get("/api/export/issues")
@@ -305,6 +336,25 @@ class ExportSave(BaseModel):
     text: str = ""                # draft: the bug report draft as edited on the screen (Markdown)
 
 
+def _reserve(out_dir: Path, name: str, ext: str) -> tuple[Path, Path]:
+    """(file, its ``.part``) for an export: a failed one leaves no file that looks complete. The part is created here,
+    so two exports of the same second never write into one file."""
+    for n in itertools.count(1):
+        path = out_dir / f"{name}{f'-{n}' if n > 1 else ''}.{ext}"
+        part = path.with_name(path.name + ".part")
+        if path.exists():
+            continue
+        try:
+            os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        except FileExistsError:
+            continue
+        if path.exists():           # finished by another export between the two looks
+            part.unlink(missing_ok=True)
+            continue
+        return path, part
+    raise AssertionError("unreachable")
+
+
 @router.post("/api/export/save")
 def api_export_save(request: Request, body: ExportSave):
     """Write an export to <data dir>/exports/ (works in the desktop window, where
@@ -313,26 +363,25 @@ def api_export_save(request: Request, body: ExportSave):
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     if body.kind == "report":
-        resp = api_report(request, body.min_sev, body.host, body.title, body.requests)
-        path = out_dir / f"blackwall-report-{stamp}.html"
+        parts = iter([api_report(request, body.min_sev, body.host, body.title, body.requests).body])
+        path, part = _reserve(out_dir, f"blackwall-report-{stamp}", "html")
     elif body.kind in ("har", "json"):
-        path = out_dir / f"blackwall-history-{stamp}.{body.kind}"
-        part = path.with_suffix(".part")        # a failed export leaves no file that looks complete
-        try:
-            paths.create_private(part)
-            with open(part, "wb") as f, closing(_export_history(body.kind, host=body.host)) as parts:
-                f.writelines(parts)
-            part.replace(path)
-        finally:
-            part.unlink(missing_ok=True)
-        return {"path": str(path), "size": path.stat().st_size}
+        parts = _export_history(body.kind, host=body.host)
+        path, part = _reserve(out_dir, f"blackwall-history-{stamp}", body.kind)
     elif body.kind == "issues":
-        resp = api_export_issues(request, body.host)
-        path = out_dir / f"blackwall-issues-{stamp}.json"
+        parts = iter([api_export_issues(request, body.host).body])
+        path, part = _reserve(out_dir, f"blackwall-issues-{stamp}", "json")
     elif body.kind == "draft":
-        resp = _RawResponse(body.text.encode("utf-8", "replace"))
-        path = out_dir / f"blackwall-draft-{stamp}.md"
+        parts = iter([body.text.encode("utf-8", "replace")])
+        path, part = _reserve(out_dir, f"blackwall-draft-{stamp}", "md")
     else:
         raise HTTPException(400, "kind report | har | json | issues | draft olmalı")
-    paths.write_private(path, resp.body)
+    try:
+        with open(part, "wb") as f:
+            f.writelines(parts)
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+        if hasattr(parts, "close"):
+            parts.close()
     return {"path": str(path), "size": path.stat().st_size}

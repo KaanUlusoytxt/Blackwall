@@ -24,10 +24,13 @@ def _configure_qtwebengine() -> None:
     responding (no core dump, since the crash is in Chromium's sandboxed GPU/render
     subprocess, not this process). To avoid that we run Qt under XWayland (xcb) and
     disable the Chromium GPU path (the UI is lightweight, so software rendering is
-    smooth), and we write Chromium's logs to a file so any recurrence is captured.
+    smooth). Only on Linux + Wayland + NVIDIA.
 
-    Only applied on Linux + Wayland + NVIDIA; nothing is changed on other setups,
-    and values the user set explicitly are kept. Set BLACKWALL_QT_WORKAROUND=0 to
+    Everywhere on Linux Chromium's messages are switched on, so that a black window can
+    be explained: they go to stderr (start ``blackwall`` from a terminal to see them;
+    QtWebEngine ignores Chromium's --log-file).
+
+    Values the user set explicitly are kept. Set BLACKWALL_QT_WORKAROUND=0 to
     skip it entirely.
     """
     if sys.platform != "linux" or os.environ.get("BLACKWALL_QT_WORKAROUND") == "0":
@@ -54,12 +57,8 @@ def _configure_qtwebengine() -> None:
         _add("--disable-gpu-compositing")
         print("Qt     : Wayland+NVIDIA -> XWayland + software rendering (stability)")
 
-    # Capture Chromium logs so a future black-screen is diagnosable.
-    log_path = paths.data_dir() / "blackwall-qtwebengine.log"
     _add("--enable-logging")
-    _add(f"--log-file={log_path}")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = flags
-    print(f"Qt log : {log_path}")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -76,7 +75,8 @@ def run(args: argparse.Namespace) -> int:
 
     try:
         launch.claim_instance(args.listen_host, args.web_port, args.proxy_port, args.agent_proxy_port)
-    except launch.AlreadyRunning as exc:
+        launch.check_database()
+    except (launch.AlreadyRunning, launch.NoDatabase) as exc:
         print(exc, file=sys.stderr)
         return 1
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import sqlite3
 import time
 from typing import Optional
 from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlsplit, urlunsplit
@@ -299,7 +300,7 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                            path: str = "/exploit", action: str = "STORE",
                            verify_tls: bool = False, timeout: float = 20.0) -> dict:
     """Store (or deliver) the page on the exploit server; the request lands in History."""
-    from blackwall import config, db, session, target
+    from blackwall import config, db, project, session, target
 
     if action not in ACTIONS:
         raise ValueError(f"unknown action: {action}")
@@ -315,8 +316,19 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
     hdrs = [("Content-Type", "application/x-www-form-urlencoded")]
     conn = db.connect()
     flow_ids: list[int] = []
+    unsaved: dict = {}
     location = None
     error = None
+
+    def keep(req: httpx.Request, resp: httpx.Response, started: float) -> None:
+        try:
+            with project.storing(conn) as same:
+                fid = target._store(conn, "exploit", req, resp, started)
+        except sqlite3.Error as exc:        # the server has the request: the action goes on and is told as done
+            unsaved["not_stored"] = str(exc)
+            return
+        if same:
+            flow_ids.append(fid)
     try:
         with httpx.Client(verify=verify_tls, timeout=timeout,
                           event_hooks={"request": [lambda r: config.enforce_scope(r.url.host)]}) as client:
@@ -326,13 +338,13 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                 # one with an empty body would overwrite the stored exploit.
                 view = need if action == "ACCESS_LOG" else path
                 resp, req = _get(client, session, httpx.URL(base).copy_with(path=view), verify_tls)
-                flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+                keep(req, resp, time.time())
             else:
                 started = time.time()
                 resp, req, _raw, _notes = session.send_sync(
                     client, tool="exploit", method="POST", url=base, headers=hdrs, body=body,
                     follow_redirects=False, verify_tls=verify_tls)
-                flow_ids.append(target._store(conn, "exploit", req, resp, started))
+                keep(req, resp, started)
                 location = resp.headers.get("location")
                 post_ok = resp.status_code < 400
                 # PortSwigger's server answers "deliver" / "view" with a 302 and does the
@@ -342,7 +354,8 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                 # endpoint was really requested, so one call always completes the action.
                 hit = False
                 hops = 0
-                while action != "STORE" and resp.is_redirect and resp.headers.get("location") and hops < 3:
+                while action != "STORE" and resp.is_redirect and resp.headers.get("location") and hops < 3 \
+                        and not project.changed():
                     try:
                         nxt = httpx.URL(base).join(resp.headers["location"])
                     except (httpx.InvalidURL, ValueError):      # nothing to follow; the action's own GET is below
@@ -351,21 +364,25 @@ def send_to_exploit_server(server: str, *, html_body: str, head: str = DEFAULT_H
                         break
                     nxt = httpx.URL(base).copy_with(path=nxt.path, query=nxt.query or None)
                     resp, req = _get(client, session, nxt, verify_tls)
-                    flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+                    keep(req, resp, time.time())
                     hit = hit or (need is not None and nxt.path == need)
                     hops += 1
                 if need and not hit:
-                    if post_ok:
+                    if project.changed():
+                        error = f"another project was opened meanwhile; {need} was not requested"
+                    elif post_ok:
                         nxt = httpx.URL(base).copy_with(path=need)
                         resp, req = _get(client, session, nxt, verify_tls)
-                        flow_ids.append(target._store(conn, "exploit", req, resp, time.time()))
+                        keep(req, resp, time.time())
                     else:
                         error = f"exploit server rejected the POST (HTTP {resp.status_code}); {need} was not requested"
     finally:
         conn.close()
     ok = resp.status_code < 400
-    out = {"ok": ok, "status": resp.status_code, "flow_id": flow_ids[-1], "flow_ids": flow_ids,
-           "exploit_url": base.rstrip("/") + path, "action": action, "location": location}
+    out = {"ok": ok, "status": resp.status_code, "flow_id": flow_ids[-1] if flow_ids else None, "flow_ids": flow_ids,
+           "exploit_url": base.rstrip("/") + path, "action": action, "location": location, **unsaved}
+    if project.changed():               # their ids would name other requests now
+        out |= {"flow_id": None, "flow_ids": [], "project_changed": True}
     if error:
         out["error"] = error
     if action == "DELIVER_TO_VICTIM":

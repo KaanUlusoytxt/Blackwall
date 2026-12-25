@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from blackwall import addon, mcp_server, session
+from blackwall import addon, db, mcp_server, session
 from test_agentbrowser_containment import AGENT_PORT, agent_port_env  # noqa: F401
 from test_field_gaps import _scope, engine  # noqa: F401
 from test_tool_options import _cookie_of, _jar
@@ -28,8 +28,9 @@ def test_only_the_normal_listener_feeds_the_jar(agent_port_env, monkeypatch, age
     monkeypatch.setattr(session, "jar_store", lambda conn, host, path, sc: calls.append((host, sc)))
     cfg = {"session": {"cookie_jar": {"enabled": True, "from_proxy": True}}}
     a = addon.BlackwallAddon.__new__(addon.BlackwallAddon)
-    a.conn = None
+    a.conn = db.connect()           # (the check and the write are one transaction)
     a._update_cookie_jar(_flow(agent), cfg)
+    a.conn.close()
     assert bool(calls) is stored
 
 

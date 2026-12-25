@@ -5,7 +5,7 @@ import base64
 import json
 import re
 from typing import Any, Optional
-from urllib.parse import parse_qsl, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote_plus, urlsplit
 
 _SECRET_HEADERS = ("cookie", "set-cookie", "authorization", "proxy-authorization", "x-api-key",
                    "x-auth-token", "x-csrf-token", "x-xsrf-token")
@@ -41,7 +41,35 @@ PASSWORD_FIELDS = frozenset({
 _JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
 _JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200})"\s*:')
 _FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
-_PART_NAME_RE = re.compile(r'\bname="([^"\r\n]{1,64})"')
+_PART_NAME_RE = re.compile(r"""(?i)\bname\*?=(?:"([^"\r\n]{1,64})"|'?([^\s;"']{1,64}(?:''[^\s;"']{1,64})?))""")
+# The text is the target's or the agent's choice: every quantifier below is bounded, possessive or cannot meet its own
+# text again, and what a search has passed over is used up, so that the time stays proportional to the length.
+_FORM_START_RE = re.compile(r"""[\s"']{0,16}+[^\s=&<>"'(){}]{1,256}+=""")
+_FRAME_RE = re.compile(r"\d{1,16}+(?:/[^,\s]{0,64}+,)?\d{0,16}+(?=[\[{])")     # socket.io: 42["event",{...}], 42/chat,7[...]
+_FORM_SPLIT_RE = re.compile(r"([&\r\n])")
+_URL_SPLIT_RE = re.compile(r"([&\s])")
+_PATH_PARAM_RE = re.compile(r";([^=/;]{1,256}+)=([^/;]*+(?:;(?![^=/;]{1,256}+=)[^/;]*+)*+)")
+# A place where a password can begin: <password>, also escaped inside XML; "password": (JSON; in a JSON string the quotes
+# are escaped); password: (a GraphQL argument, a script; not $password: Type) and password=" (an XML attribute); password=
+_KEY_RE = re.compile(r"""
+    (?P<lt><|&lt;)(?P<tag>(?:[\w.\-]{1,64}:)?(?P<elem>[\w.\-]{1,64}+))(?=[\s/>&])
+  | (?<!\\)(?P<esc>\\*+)(?P<q>["'])(?P<key>(?:[^"'\\]|\\.){1,64}?)(?P=esc)(?P=q)\s*+:\s*+
+  | (?<![\w$.\-])(?:[\w.\-]{1,64}:)?(?P<bare>[\w.\-]{1,64}+)\s*+(?::\s*+|(?P<attr>=)\s*+(?=\\*+["']))
+  | (?<![^\s&?;#"'])(?P<form>[^=&\s;?#"']{1,256}+)=
+""", re.X)
+_OPEN_QUOTE_RE = re.compile(r"""(\\*+)(\"{3}|["'])""")
+_NUMBER_RE = re.compile(r"-?\d[\w.+\-]*+")
+_BRACKET_RE = re.compile(r"""\\*+["']|[\[\]{}]""")
+_DISPOSITION_RE = re.compile(r"(?i)form-data\s*+;")
+_CLOSE_RE = {'"': re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+', re.S), "'": re.compile(r"[^'\\]*+(?:\\.[^'\\]*+)*+", re.S)}
+_STOP_RE = {"": re.compile(r"[&\s]|\Z"), '"': re.compile(r'[&\r\n"]|\Z'), "'": re.compile(r"[&\r\n']|\Z")}
+_LINE_END_RE = re.compile(r"[\r\n]|\Z")
+_QUERY_RE = re.compile(r"[?#]")
+_PAIR_SIGN_RE = re.compile(r"[=:<%]|&lt;")
+_PASS_WORD_RE = re.compile(r"(?i)pass|pwd")
+# Without one of these there is no field of that name in a text, however it is written (escaped, URL-encoded)
+_MAYBE_RE = re.compile(r"(?i)p[\s_.\-]*+(?:a[\s_.\-]*+s[\s_.\-]*+s|w[\s_.\-]*+d)|\\u|%")
+MAX_NESTING = 8         # JSON in a string in JSON ...: opened up to this depth
 
 
 def is_password_field(name: str) -> bool:
@@ -50,36 +78,72 @@ def is_password_field(name: str) -> bool:
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
 
 
-def _mask_multipart(text: str, masked: list[str], named=is_password_field) -> str:
-    """The value line of every multipart part named like a password (``named``) replaced by MASK (names added to ``masked``).
+def _part_name(header: str, named) -> Optional[str]:
+    for quoted, bare in _PART_NAME_RE.findall(header):
+        if named(name := quoted or bare.rpartition("''")[2]):
+            return name
+    return None
+
+
+def _mask_multipart(text: str, masked: list[str], named=is_password_field, *, value=None, rest=None,
+                    one_line: bool = False) -> str:
+    """The value of every multipart part named like a password (``named``) replaced by MASK (names added to ``masked``).
+    ``value`` masks the value of another part, each by itself, and ``rest`` what stands around the values.
+    ``one_line``: only the first line of a password is replaced and nothing left out.
     One pass over the lines: the text is the target's choice, and a regex over whole parts can take minutes."""
-    if "form-data;" not in text:
-        return text
-    lines = text.split("\n")
-    in_head, field = False, None        # inside the header lines of a part; the password name seen there
-    value_next = False
-    for i, line in enumerate(lines):
+    if "form-data" not in text.lower():
+        return rest(text) if rest else text
+    out: list[str] = []
+    piece: list[str] = []               # the lines since the last value
+
+    def flush(mask) -> None:
+        if piece:
+            joined = "\n".join(piece)
+            cut = joined[:-1] if joined.endswith("\r") else joined       # (the line end before the boundary)
+            out.append((mask(cut) + joined[len(cut):]) if mask else joined)
+            piece.clear()
+    state, field = "text", None         # "head": the header lines of a part, "value"; the password name seen there
+    dashes = end = ""                   # the last line that can be a boundary; the one before this part
+    for line in text.split("\n"):
         bare = line[:-1] if line.endswith("\r") else line
-        if value_next:
-            value_next = False
-            if bare:
-                masked.append(field)
-                lines[i] = MASK + line[len(bare):]
-                field = None
+        if state == "value":
+            if not (end and bare.startswith(end)):
+                if field is None:
+                    piece.append(line)
+                    continue
+                if bare and field:
+                    masked.append(field)
+                    out.append(MASK + line[len(bare):])
+                    field = ""                      # its other lines are left out
+                elif field:                         # a value that begins with an empty line, or is empty
+                    out.append(line)
+                if not end or one_line:
+                    state, field = "text", None
                 continue
-            field = None
-        _, disposition, rest = bare.partition("form-data;")
-        if disposition:
-            in_head = True
-            field = field or next((n for n in _PART_NAME_RE.findall(rest) if named(n)), None)
-        elif in_head and not bare:
-            in_head, value_next = False, field is not None
-    return "\n".join(lines)
+            flush(value)
+            state, field = "text", None
+        piece.append(line)
+        if bare.startswith("--") and len(bare) > 2:
+            dashes = bare
+            if one_line:                # a new part: what a value or a header before it said is not about this one
+                state, field = "new", None
+        m = _DISPOSITION_RE.search(bare) if state != "text" or not one_line else None
+        if m:
+            state, end = "head", dashes
+            field = field or _part_name(bare[m.end():], named)
+        elif state == "head" and not bare:
+            state = "value" if field or end else "text"
+            if state == "value":
+                flush(rest)
+        elif state == "head" and bare[0] in " \t":            # the header goes on in this line
+            field = field or _part_name(bare, named)
+    flush(value if state == "value" else rest)
+    return "\n".join(out)
 
 
 def _too_deep(text: str) -> tuple[str, list[str]]:
     """JSON nested deeper than the parser goes: its password values cannot be found one by one, so a body with a
-    password key anywhere is masked whole. Without one there is nothing to mask."""
+    password key anywhere is masked whole. Without one only the plain text rules are left (``_mask_plain``)."""
     names = set()
     for m in _JSON_KEY_RE.finditer(text):
         try:
@@ -88,92 +152,329 @@ def _too_deep(text: str) -> tuple[str, list[str]]:
             name = m.group(1)
         if is_password_field(name):
             names.add(name)
-    return (MASK, sorted(names)) if names else (text, [])
+    return (MASK, sorted(names)) if names else _mask_plain(text, MAX_NESTING)
 
 
-def mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
-    """Mask password field values in a request body shown to an agent (``_mask_passwords``). JSON nested too deeply
-    to parse never raises: see ``_too_deep``."""
-    try:
-        return _mask_passwords(text)
-    except RecursionError:
-        return _too_deep(text or "")
-
-
-def _mask_passwords(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+def mask_passwords(text: Optional[str], _depth: int = 0) -> tuple[Optional[str], list[str]]:
     """Mask password field values in a request body shown to an agent.
 
     Returns ``(text, masked_field_names)``. A JSON body is parsed and masked at any depth (a
-    container under a password key is masked entirely) and re-serialized; anything else
-    (form-urlencoded included) gets a conservative regex pass over key=value pairs (keys
-    URL-decoded), "key": "value" pairs and multipart parts (name="password"). With no password
-    field the text is returned unchanged, so the output stays byte-identical."""
-    if not text:
-        return text, []
-    masked: list[str] = []
-    stripped = text.strip()
-    if stripped[:1] in ("{", "["):
-        try:
-            data = json.loads(stripped)
-        except ValueError:
-            data = None
-        if isinstance(data, (dict, list)):
-            def walk(node, field: Optional[str]):
-                """``field``: the password field this node sits under (everything below it is masked)."""
-                if isinstance(node, dict):
-                    return {k: walk(v, field or (k if is_password_field(k) else None)) for k, v in node.items()}
-                if isinstance(node, list):
-                    return [walk(v, field) for v in node]
-                if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) \
-                        and node != "":
-                    masked.append(field)
-                    return MASK
-                return node
+    container under a password key is masked entirely) and re-serialized; its other strings are
+    masked as bodies of their own (``_nested``), NDJSON line by line. Anything else is taken apart first, a
+    multipart body into its parts and a form into its fields, so that nothing in one reaches the next; then
+    see ``_mask_text``. With no password field the text is returned unchanged, so the output stays byte-identical.
+    JSON nested too deeply to parse never raises: see ``_too_deep``.
 
-            out = walk(data, None)
-            if not masked:
-                return text, []
-            compact = '": ' not in text and '", ' not in text
-            return (json.dumps(out, ensure_ascii=False, separators=(",", ":") if compact else None),
-                    sorted(set(masked)))
-    # not JSON: form-urlencoded pairs (key=value split on &, keys URL-decoded), plus JSON-looking
-    # "key": "value" pairs (e.g. inside a socket.io frame) and multipart parts named like a password
-    def json_pair(m: re.Match) -> str:
+    What a human approves is masked by ``mask_named`` instead, which never hides anything else."""
+    if not text or not _MAYBE_RE.search(text):
+        return text, []
+    try:
+        if frame := _FRAME_RE.match(text):
+            if done := _mask_json(text[frame.end():], _depth):
+                return frame.group() + done[0], done[1]
+        return _mask_json(text, _depth) or _mask_json_lines(text, _depth) or _mask_plain(text, _depth)
+    except RecursionError:
+        return _too_deep(text)
+
+
+def _nested(text: str, masked: list[str], depth: int) -> str:
+    """A string found inside a body (a JSON string, a decoded form value), masked as a body of its own: it may hold JSON,
+    a GraphQL query, a form or XML. Deeper than ``MAX_NESTING`` it is masked whole when it speaks of a password."""
+    if not _PAIR_SIGN_RE.search(text):
+        return text
+    if depth >= MAX_NESTING:
+        if not _PASS_WORD_RE.search(text):
+            return text
+        masked.append("password")
+        return MASK
+    out, names = mask_passwords(text, depth + 1)
+    masked += names
+    return out or ""
+
+
+def _mask_json(text: str, depth: Optional[int]) -> Optional[tuple[str, list[str]]]:
+    """A body that is one JSON document. None when it is not. ``depth`` None: its strings are not looked into."""
+    stripped = text.strip()
+    if stripped[:1] not in ("{", "["):
+        return None
+    twice = False
+
+    def pairs(items: list[tuple[str, Any]]) -> dict:
+        nonlocal twice
+        d = dict(items)
+        twice = twice or len(d) != len(items)
+        return d
+    try:
+        data = json.loads(stripped, object_pairs_hook=pairs)
+    except ValueError:
+        return None
+    masked: list[str] = []
+
+    def walk(node, field: Optional[str]):
+        """``field``: the password field this node sits under (everything below it is masked)."""
+        if isinstance(node, dict):
+            return {k: walk(v, field or (k if is_password_field(k) else None)) for k, v in node.items()}
+        if isinstance(node, list):
+            return [walk(v, field) for v in node]
+        if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) and node != "":
+            masked.append(field)
+            return MASK
+        return _nested(node, masked, depth) if depth is not None and isinstance(node, str) else node
+
+    out = walk(data, None)
+    if not masked:              # of two equal keys the parser keeps the last: the first is looked for in the text
+        return _mask_plain(text, depth) if twice and depth is not None else (text, [])
+    compact = '": ' not in text and '", ' not in text
+    return json.dumps(out, ensure_ascii=False, separators=(",", ":") if compact else None), sorted(set(masked))
+
+
+def _mask_json_lines(text: str, depth: int) -> Optional[tuple[str, list[str]]]:
+    """One JSON document per line (NDJSON), each masked on its own. None when it is something else."""
+    lines = text.split("\n")
+    if len(lines) < 2 or text.lstrip()[:1] not in ("{", "["):
+        return None
+    masked: list[str] = []
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        done = _mask_json(line, depth)
+        if done is None:
+            return None
+        if done[1]:
+            masked += done[1]
+            lines[i] = done[0] + ("\r" if line.endswith("\r") else "")
+    return ("\n".join(lines), sorted(set(masked))) if masked else (text, [])
+
+
+def _mask_plain(text: str, depth: int) -> tuple[str, list[str]]:
+    """``mask_passwords`` for what is not JSON."""
+    masked: list[str] = []
+
+    def rest(piece: str) -> str:
+        return (_mask_form(piece, masked, depth) if _FORM_START_RE.match(piece) else _mask_text(piece, masked))
+    out = _mask_multipart(text, masked, value=lambda piece: _nested(piece, masked, depth), rest=rest)
+    return (out, sorted(set(masked))) if masked else (text, [])
+
+
+def _json_pairs(text: str, masked: list[str]) -> str:
+    def pair(m: re.Match) -> str:
         if is_password_field(m.group(1)) and m.group(3):
             masked.append(m.group(1))
             return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
         return m.group(0)
+    return _JSON_PAIR_RE.sub(pair, text)
 
-    def form_pair(m: re.Match) -> str:
-        if is_password_field(unquote_plus(m.group(1))) and m.group(2):
-            masked.append(unquote_plus(m.group(1)))
+
+def _mask_form(text: str, masked: list[str], depth: int, split: re.Pattern = _FORM_SPLIT_RE) -> str:
+    """``name=value`` fields, joined by "&" or one per line. Each is masked by itself: an open quote or bracket in one
+    never reaches the next."""
+    if split is _FORM_SPLIT_RE:
+        text = _json_pairs(text, masked)            # (JSON that was put into a form as it is may hold an "&")
+    out = split.split(text)
+    for i in range(0, len(out), 2):
+        if _MAYBE_RE.search(out[i]):
+            out[i] = _mask_field(out[i], masked, depth)
+    return "".join(out)
+
+
+def _mask_field(field: str, masked: list[str], depth: int) -> str:
+    """One field of a form or a query. Named like a password (the name URL-decoded): its whole value. Another one: what
+    is found in it as it stands, and in its decoded value."""
+    name, _, value = field.partition("=")
+    if is_password_field(plain := unquote_plus(name)):
+        if not value:
+            return field
+        masked.append(plain)
+        return f"{name}={MASK}"
+    field = _mask_text(field, masked)
+    name, eq, value = field.partition("=")
+    if "%" not in value and "+" not in value:
+        return field
+    plain = unquote_plus(value)
+    new = _nested(plain, masked, depth)
+    if new == plain:
+        return field
+    # written as a value again, so that a second pass reads the same
+    return name + eq + (quote_plus if "+" in value else quote)(new, safe="").replace(quote(MASK), MASK)
+
+
+def _value_end(text: str, i: int, lines: bool, line_end) -> Optional[tuple[int, str]]:
+    """Where the literal at ``i`` ends, and its quote ("" for a number, a list or an object). None: no literal (a
+    $variable, true, null). ``lines``: a quoted text may go over several lines. One that is never closed ends with its
+    line, what cannot end there with the text. ``line_end(i)``: where the line of ``i`` ends."""
+    if q := _OPEN_QUOTE_RE.match(text, i):
+        quote_, start = q.group(), q.end()
+        if q.group(1) or len(q.group(2)) == 3:
+            close = text.find(quote_, start)
+            while q.group(1) and close > 0 and text[close - 1] == "\\":     # an escaped quote inside the value
+                close = text.find(quote_, close + len(quote_))
+            return (close + len(quote_) if close >= 0 else len(text)), quote_
+        limit = len(text) if lines else line_end(start)
+        close = _CLOSE_RE[quote_].match(text, start, limit).end()
+        if text[close:close + 1] == quote_ and close < limit:
+            return close + 1, quote_
+        return line_end(start), quote_
+    if n := _NUMBER_RE.match(text, i):
+        return n.end(), ""
+    if text[i:i + 1] not in ("[", "{"):
+        return None
+    opened, pos = [], i
+    while m := _BRACKET_RE.search(text, pos):
+        c = m.group()
+        if c[-1] in "\"'":
+            pos = _value_end(text, m.start(), True, line_end)[0]
+            continue
+        pos = m.end()
+        if c in "[{":
+            opened.append(c)
+        elif opened.pop() + c not in ("[]", "{}"):
+            break                                   # no list or object after all: where it ends is unknown
+        elif not opened:
+            return pos, ""
+    return len(text), ""
+
+
+def _mask_text(text: str, masked: list[str]) -> str:
+    """The passwords in what is neither JSON nor a form (JSON that was cut off or stands in a frame, GraphQL, XML, a
+    script), in one pass from left to right: a masked value is not looked into again. Only the quoted value of a bare
+    name is: its first quote may be the end of a text (user: "pass:", password: "x")."""
+    out: list[str] = []
+    done = pos = again = 0                  # again: the length of the values looked for inside a masked one
+    at: dict[str, int] = {}                 # where each was found last (-1: nowhere any more): not looked for twice
+
+    def find(what: str, start: int) -> int:
+        if what not in at or 0 <= at[what] < start:
+            at[what] = text.find(what, start)
+        return at[what]
+
+    line = [0, -1]                          # the line looked at last: all of it ends at the same place
+
+    def line_end(i: int) -> int:
+        if not line[0] <= i <= line[1]:
+            line[:] = i, _LINE_END_RE.search(text, i).start()
+        return line[1]
+    while m := _KEY_RE.search(text, pos):
+        pos = begin = m.end()
+        inside, look = m.start() < done, 0
+        if again > 4 * len(text):           # (hostile: each value starts in the one before)
+            return "".join(out) + MASK
+        if m["tag"]:                                            # an XML element: its content
+            if not is_password_field(name := m["elem"]):
+                continue
+            lt, gt = m["lt"], ">" if m["lt"] == "<" else "&gt;"
+            if (close := find(gt, begin)) < 0 or text[close - 1] == "/":
+                continue
+            if begin >= done:
+                out += [text[done:begin], _mask_text(text[begin:close], masked)]
+            done = max(done, close)
+            begin = close
+            begin += len(gt)
+            data = max(begin, find("]]>", begin)) if text.startswith("<![CDATA[", begin) else begin
+            end = find(f"{lt}/", data)
+            if end >= 0 and not text.startswith(m["tag"], end + len(lt) + 1) and len(at) < 50:
+                end = max(end, find(f"{lt}/{m['tag']}", end))         # it has elements of its own
+            end = end if end >= 0 else len(text)
+            new = MASK if text[begin:end].strip() else ""
+        elif m["form"] is not None or m["attr"] and m.start() and text[m.start() - 1] in "&?":       # password=value
+            name = unquote_plus(m["form"] or m["bare"])
+            if not is_password_field(name):
+                pos = m.start() + 1                 # what looks like a name can be XML up to the next "="
+                continue
+            begin = text.index("=", m.start()) + 1
+            before = text[m.start() - 1] if m.start() else ""
+            end = _STOP_RE.get(before, _STOP_RE[""]).search(text, begin).start()
+            new = MASK if end > begin else ""
+        else:                                                   # "password": "value", password: "value", password="value"
+            name = m["key"] or m["bare"]
+            if "\\" in name:
+                try:
+                    name = json.loads(f'"{name}"')              # "pass\\u0077ord" is a password key too
+                except ValueError:
+                    pass
+            if not is_password_field(name):
+                if m["key"]:                        # two stray quotes: what is between them counts too
+                    pos = m.start("key")
+                continue
+            if (found := _value_end(text, begin, bool(m["key"] or m["attr"]), line_end)) is None:
+                continue
+            end, q = found
+            if q and not m["key"]:
+                look = begin + len(q)
+            if m["attr"] and text[end:end + 1] not in ("", *" \t\r\n&;,<>/)]}\\\"'"):      # password='a'b: no quoting
+                end = _STOP_RE[""].search(text, end).start()
+                new = MASK
+            else:
+                inner = text[begin + len(q):end]
+                inner = inner[:-len(q)] if q and inner.endswith(q) else inner
+                q = q or ((m["esc"] + m["q"]) if m["key"] else '"')
+                new = q + MASK + q if inner.strip("[]{} \t\r\n") else ""
+        pos = end
+        if new and look:
+            pos = look
+        if inside:
+            again += end - begin
+        if begin < done:                                        # its first part is masked already
+            if new and end > done:
+                done = end
+                masked.append(name)
+        elif new:
+            out += [text[done:begin], new]
+            done = end
+            masked.append(name)
+    return "".join(out) + text[done:] if out else text
+
+
+def mask_named(text: str, multipart: bool = False) -> tuple[str, list[str]]:
+    """The narrow rules, for the human who is asked to approve a request (``approvalview``): the values of JSON keys, form
+    fields and multipart parts named like a password, one field of a form at a time. Whatever else a request says about
+    passwords stays readable, so that an agent cannot hide a part of it behind one: of a password with an "&" outside
+    JSON only the part before it is masked, for a target may read the rest as a field of its own. ``multipart``: the
+    request says it is one, so an "&" separates nothing."""
+    if done := _mask_json(text, None):
+        return done
+    masked: list[str] = []
+    if multipart:
+        return _mask_multipart(text, masked, one_line=True), sorted(set(masked))
+    out = [_mask_multipart(_json_pairs(part, masked), masked, one_line=True) for part in text.split("&")]
+    return _form_pairs("&".join(out), masked), sorted(set(masked))
+
+
+def _form_pairs(text: str, masked: list[str]) -> str:
+    def pair(m: re.Match) -> str:
+        if is_password_field(name := unquote_plus(m.group(1))) and m.group(2):
+            masked.append(name)
             return f"{m.group(1)}={MASK}"
         return m.group(0)
-    out_text = _FORM_PAIR_RE.sub(form_pair, _mask_multipart(_JSON_PAIR_RE.sub(json_pair, text), masked))
-    return (out_text, sorted(set(masked))) if masked else (text, [])
+    return _FORM_PAIR_RE.sub(pair, text)
+
+
+def mask_query(url: str) -> str:
+    """``mask_named`` for a URL: the values of the query's own fields."""
+    head, mark, query = url.partition("?")
+    return head + mark + _form_pairs(query, [])
 
 
 def mask_url(url: Optional[str]) -> Optional[str]:
-    """A URL (or a path with a query) as an agent may read it: password values in the query string
-    are replaced by MASK (same field names as ``mask_passwords``). Unchanged when there is none."""
+    """A URL (or a path with a query) as an agent may read it: password values in the query string, the fragment and
+    the path parameters (";password=") are replaced by MASK (same field names as ``mask_passwords``). Unchanged when
+    there is none."""
     return mask_url_fields(url)[0]
 
 
 def mask_url_fields(url: Optional[str]) -> tuple[Optional[str], list[str]]:
-    """``mask_url`` plus the names of the query fields it masked (URL-decoded). Idempotent: an already
+    """``mask_url`` plus the names of the fields it masked (URL-decoded). Idempotent: an already
     masked value stays MASK and keeps its name, so a second pass (MCP over the engine) lists it too."""
-    if not url or "?" not in url:
+    if not url or not _MAYBE_RE.search(url):
         return url, []
-    head, _, query = url.partition("?")
     masked: list[str] = []
 
-    def form_pair(m: re.Match) -> str:
-        name = unquote_plus(m.group(1))
-        if is_password_field(name) and m.group(2):
+    def param(m: re.Match) -> str:
+        if is_password_field(name := unquote_plus(m.group(1))) and m.group(2):
             masked.append(name)
-            return f"{m.group(1)}={MASK}"
+            return f";{m.group(1)}={MASK}"
         return m.group(0)
-    out = head + "?" + _FORM_PAIR_RE.sub(form_pair, query)
+    cut = m.start() if (m := _QUERY_RE.search(url)) else len(url)
+    out = _PATH_PARAM_RE.sub(param, url[:cut]) + url[cut:cut + 1] + _mask_form(url[cut + 1:], masked, 0, _URL_SPLIT_RE)
     return (out, sorted(set(masked))) if masked else (url, [])
 
 

@@ -1,7 +1,7 @@
 """DOM XSS monitor (like DOM Invader, without a browser extension).
 
 When enabled for a host, the proxy injects a small script at the top of every
-HTML response. The script wraps DOM XSS sinks (innerHTML/outerHTML, document.write,
+HTML page (not into the answer to a fetch or XHR). The script wraps DOM XSS sinks (innerHTML/outerHTML, document.write,
 insertAdjacentHTML, setTimeout/setInterval with strings, Function, script/
 iframe/anchor src/href, setAttribute of on*/src/href, jQuery html/append/... and
 $(html)) and reports a call when the value contains the canary or a piece of a
@@ -68,8 +68,10 @@ var CANARY = %CANARY%, PM = %PM%;
 var EP = location.protocol + "//blackwall.invalid/__dom";
 var seen = {};
 function srcs(){
-  var s = {search: location.search, hash: location.hash, name: window.name || "", referrer: document.referrer || ""};
-  for (var k in s) { try { s[k] = decodeURIComponent(s[k]); } catch(e) {} }
+  var q = location.search;      // twice: a form writes a space as "+", but a "+" may be meant too
+  var s = [["search", q], ["search", q.replace(/\+/g, " ")], ["hash", location.hash], ["name", window.name || ""],
+           ["referrer", document.referrer || ""]];
+  for (var i = 0; i < s.length; i++) { try { s[i][1] = decodeURIComponent(s[i][1]); } catch(e) {} }
   return s;
 }
 function hit(v){
@@ -78,11 +80,10 @@ function hit(v){
   if (v.length < 3) return null;
   if (CANARY && v.indexOf(CANARY) !== -1) return "canary";
   var s = srcs();
-  for (var k in s) {
-    if (!s[k]) continue;
-    var parts = s[k].split(/[?&#=\/;]/);
+  for (var k = 0; k < s.length; k++) {
+    var parts = s[k][1].split(/[?&#=\/;]/);
     for (var i = 0; i < parts.length; i++) {
-      if (parts[i].length >= 5 && v.indexOf(parts[i]) !== -1) return "location." + k;
+      if (parts[i].length >= 5 && v.indexOf(parts[i]) !== -1) return "location." + s[k][0];
     }
   }
   return null;
@@ -239,6 +240,8 @@ def store(conn, raw: Optional[bytes], settings: Optional[dict] = None) -> bool:
         return False
     if not isinstance(ev, dict) or not ev.get("sink"):
         return False
+    # half an emoji (the value is cut at 3000 characters) is no text SQLite can hold
+    ev = {k: str(ev.get(k) or "").encode("utf-8", "replace").decode() for k in ("page", "sink", "source", "value", "stack")}
     page = str(ev.get("page") or "")[:2000]
     if settings is not None:
         page_host = urlsplit(page).hostname or ""

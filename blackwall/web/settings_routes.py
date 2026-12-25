@@ -3,15 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from csv import Error as csv_Error
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, db, h1scope, matchreplace, netcfg, netguard, plugins, ratelimit, session, uiprefs
-from blackwall.web.common import TwoLanguageError, _require_scope
+from blackwall.web.common import TwoLanguageError, _require_scope, req_lang
 
 router = APIRouter()
 
@@ -352,9 +351,10 @@ def api_network_get():
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS proxy_status (key TEXT PRIMARY KEY, value TEXT)")
         r = conn.execute("SELECT value FROM proxy_status WHERE key='network'").fetchone()
+        storage = db.storage_state(conn)
     finally:
         conn.close()
-    return {"settings": config.load()["network"], "status": json.loads(r["value"]) if r else None}
+    return {"settings": config.load()["network"], "status": json.loads(r["value"]) if r else None, "storage": storage}
 
 
 @router.post("/api/network")
@@ -395,8 +395,11 @@ def api_ui_prefs_set(body: UiPrefs):
 # Plugins
 # ---------------------------------------------------------------------------
 @router.get("/api/plugins")
-def api_plugins():
+def api_plugins(request: Request):
     files = plugins.discover()
+    for f in files:
+        if f["error"] == plugins.BAD_NAME[1] and req_lang(request) == "tr":
+            f["error"] = plugins.BAD_NAME[0]
     loaded, bad = [], {}
     for p in plugins.current():
         try:
@@ -419,7 +422,9 @@ class PluginToggle(BaseModel):
 
 @router.post("/api/plugins/enable")
 def api_plugins_enable(body: PluginToggle):
-    if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", body.file) or not (plugins.PLUGIN_DIR / f"{body.file}.py").exists():
+    if plugins.bad_file_name(body.file):
+        raise TwoLanguageError(400, *plugins.BAD_NAME)
+    if not plugins.FILE_NAME.fullmatch(body.file) or not (plugins.PLUGIN_DIR / f"{body.file}.py").exists():
         raise HTTPException(404, "Eklenti bulunamadı")
     def toggle(d: dict) -> dict:
         others = set(d["plugins"]["enabled"]) - {body.file}

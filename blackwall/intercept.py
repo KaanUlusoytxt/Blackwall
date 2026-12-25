@@ -189,6 +189,10 @@ def parse_head(head: str) -> tuple[str, list[tuple[str, str]]]:
     for ln in lines[1:]:
         if not ln.strip(_WS):
             continue
+        if ln[0] in " \t" and headers:      # a folded header goes on here; kept as mitmproxy reads one
+            k, v = headers[-1]
+            headers[-1] = (k, f"{v}\r\n {ln.strip(_WS)}")
+            continue
         if ":" not in ln:
             raise ValueError(f"invalid header line (no ':'): {ln!r}")
         k, v = ln.split(":", 1)

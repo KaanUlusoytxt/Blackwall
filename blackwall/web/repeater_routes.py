@@ -1,16 +1,19 @@
 """Repeater (also the send path of agents and proofs), WebSocket Repeater, stored tabs."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import sqlite3
+import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, raw, rawrequest, session, tools, wsclient
+from blackwall import config, db, hostguard, httpsend, netguard, project, raw, rawrequest, session, tools, wsclient
 from blackwall.web.common import TwoLanguageError, _agent_names_or_403, _require_scope, _scope_hook, other_project
 
 router = APIRouter()
@@ -77,6 +80,33 @@ def _raw_loose_headers(raw_text: str) -> list[tuple[str, str]]:
 _BLANK = re.compile(r"[\x00-\x20\x7f]")       # what no URL can hold
 
 
+def _not_stored(detail: dict) -> None:
+    """The answer to a request whose project was closed while it was out: its History row was undone, so it has no id."""
+    detail["id"] = None
+    detail.pop("redirect_flow_ids", None)
+    detail["project_changed"] = True
+
+
+def _recorded(store: Callable[[sqlite3.Connection], dict]) -> dict:
+    """The row(s) of a request that has gone out: ``store`` writes them and returns the detail. When the database cannot
+    be written the caller still gets the answer, with ``not_stored`` (the reason) and no id: the target has the request,
+    and without its answer it would be sent again."""
+    try:
+        with project.recording() as (conn, same):
+            detail = store(conn)
+        if not same:
+            _not_stored(detail)
+        return detail
+    except sqlite3.Error as exc:
+        with contextlib.closing(db.scratch()) as conn:
+            detail = store(conn)
+        detail["id"] = None
+        detail.pop("redirect_flow_ids", None)
+        if project.changed():
+            _not_stored(detail)
+        return detail | {"not_stored": str(exc)}
+
+
 def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exact_body: Optional[bytes] = None) -> dict:
     """Send the editor text byte for byte (rawrequest) and record it in History. ``exact_body``: the body of a
     structured call, sent as it is (its line endings are data, not an editor's)."""
@@ -125,8 +155,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
                     (h.partition(b":") for h in head.split(b"\r\n")[1:]) if c]
     default = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
     origin = f"{scheme}://{raw.url_host(host)}" + ("" if default else f":{port}")
-    conn = db.connect()
-    try:
+
+    def store(conn: sqlite3.Connection) -> dict:
         flow_id = db.insert_flow(
             conn, source="repeater", method=method, scheme=scheme, host=host, port=port,
             path=target, url=(origin if target.startswith("/") else "") + _BLANK.sub(lambda c: f"%{ord(c.group()):02X}", target),
@@ -134,9 +164,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
             status_code=status, reason=reason, resp_headers=resp_headers if data else None,
             resp_body=resp_body if data else None, duration_ms=duration_ms, error=error,
         )
-        detail = db.get_flow(conn, flow_id)
-    finally:
-        conn.close()
+        return db.get_flow(conn, flow_id)
+    detail = _recorded(store)
     detail["session_notes"] = notes
     try:                                                      # as httpsend.render_sent shows it
         detail["sent_raw"] = wire.decode("utf-8")
@@ -231,7 +260,8 @@ def api_repeater_send(reqdata: RepeaterRequest):
     # an agent's allow_foreign_host for this send; else what the caller set (a proof replay: the replayed flow's names)
     tok = hostguard.permit(True) if reqdata.allow_foreign_host and netguard.agent_ctx.get() else None
     try:
-        return _repeater_send(reqdata)
+        with project.bound():
+            return _repeater_send(reqdata)
     finally:
         if tok is not None:
             hostguard.reset(tok)
@@ -309,8 +339,7 @@ def _repeater_send(reqdata: RepeaterRequest):
         took = getattr(exc, "bw_elapsed", took)
     duration_ms = (time.time() - started if took is None else took) * 1000.0
 
-    conn = db.connect()
-    try:
+    def store(conn: sqlite3.Connection) -> dict:
         if resp is not None and resp.history:
             # One History row per hop, each request with the response it really got. The reply is the first row (the
             # request the user wrote, and its flow id) showing the last hop's response, as "follow redirects" asks.
@@ -341,8 +370,8 @@ def _repeater_send(reqdata: RepeaterRequest):
                 duration_ms=duration_ms,
                 error=error,
             ))
-    finally:
-        conn.close()
+        return detail
+    detail = _recorded(store)
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
     detail.update(_host_info(pre))
@@ -373,8 +402,16 @@ def _wsrep(sid: str) -> "wsclient.WsSession":
     return s
 
 
+def forget_project() -> None:
+    """After a project switch: the connections of the old project are closed, and their messages go with them."""
+    old = [WS_REPEATER.pop(sid) for sid in list(WS_REPEATER)]
+    if old:                         # (each server is told goodbye: not on the event loop)
+        threading.Thread(target=lambda: [s.close() for s in old], name="wsrep-close", daemon=True).start()
+
+
 @router.post("/api/wsrep/open")
 def api_wsrep_open(body: WsRepOpen):
+    since = project.generation()
     try:
         host, port, tls, target_ = wsclient.parse_url(body.url)
     except ValueError as exc:
@@ -388,21 +425,28 @@ def api_wsrep_open(body: WsRepOpen):
     for old in sorted(WS_REPEATER.values(), key=lambda x: x.created)[:-19]:
         old.close()
         WS_REPEATER.pop(old.id, None)
-    WS_REPEATER[sess.id] = sess
     head = [db.header_text(line) for line in sess.handshake_raw.split(b"\r\n")]
-    conn = db.connect()
+    unsaved: dict = {}
     try:
-        db.insert_flow(
-            conn, source="ws-repeater", method="GET", scheme="https" if tls else "http", host=host, port=port,
-            path=target_, url=("https" if tls else "http") + f"://{raw.url_host(host)}:{port}{target_}", http_version="HTTP/1.1",
-            req_headers=[(k.strip(tools.HTTP_WS), v.strip(tools.HTTP_WS))
-                         for k, c, v in (h.partition(":") for h in head[1:]) if c],
-            req_body=None, status_code=sess.status, reason=None,
-            resp_headers=sess.response_headers or None, resp_body=None,
-            duration_ms=(time.time() - started) * 1000.0, error=sess.error)
-    finally:
-        conn.close()
-    return sess.summary()
+        with project.recording(since) as (conn, same):
+            if same:
+                WS_REPEATER[sess.id] = sess
+            db.insert_flow(
+                conn, source="ws-repeater", method="GET", scheme="https" if tls else "http", host=host, port=port,
+                path=target_, url=("https" if tls else "http") + f"://{raw.url_host(host)}:{port}{target_}", http_version="HTTP/1.1",
+                req_headers=[(k.strip(tools.HTTP_WS), v.strip(tools.HTTP_WS))
+                             for k, c, v in (h.partition(":") for h in head[1:]) if c],
+                req_body=None, status_code=sess.status, reason=None,
+                resp_headers=sess.response_headers or None, resp_body=None,
+                duration_ms=(time.time() - started) * 1000.0, error=sess.error)
+    except sqlite3.Error as exc:            # the connection is open all the same
+        same, unsaved = not project.changed(since), {"not_stored": str(exc)}
+        if same:
+            WS_REPEATER[sess.id] = sess
+    if not same:                    # it was opened for the project that is closed now
+        sess.close()
+        return {**sess.summary(), "project_changed": True}
+    return {**sess.summary(), **unsaved}
 
 
 @router.post("/api/wsrep/{sid}/send")

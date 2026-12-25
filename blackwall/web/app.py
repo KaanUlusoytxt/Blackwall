@@ -11,6 +11,9 @@ import asyncio
 import logging
 import os
 import re
+import socket
+import sqlite3
+import ssl
 from pathlib import Path
 from typing import Optional
 
@@ -90,6 +93,37 @@ async def _config_not_saved(request: Request, exc: config.NotSaved):
     return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 
+def _storage_error(request: Request, exc: Exception) -> JSONResponse:
+    """The database or a file could not be read or written (full disk, locked database, no permission): say so."""
+    logging.getLogger("uvicorn.error").error("%s %s failed", request.method, request.url.path, exc_info=exc)
+    why = str(exc)
+    if isinstance(exc, OSError) and netguard.agent_ctx.get():
+        why = exc.strerror or type(exc).__name__        # without the path
+    en = req_lang(request) == "en"
+    if isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLError)):      # these are OSErrors too
+        return JSONResponse(status_code=500, content={"detail": f"The connection failed ({why})." if en else
+                                                      f"Bağlantı kurulamadı ya da koptu ({why})."})
+    if isinstance(exc, (sqlite3.OperationalError, OSError)):
+        help_ = ("Check the free disk space and that no other program holds Blackwall's database." if en else
+                 "Diskte yer olduğuna ve Blackwall'ın veritabanını başka bir programın tutmadığına bak.")
+    else:
+        help_ = ("Blackwall's database may be damaged; its log has the details." if en else
+                 "Blackwall'ın veritabanı hasarlı olabilir; ayrıntı log'da.")
+    detail = (f"Data could not be read or written ({why}). {help_} The action may not be complete." if en else
+              f"Veri okunamadı ya da yazılamadı ({why}). {help_} İşlem tamamlanmamış olabilir.")
+    return JSONResponse(status_code=500, content={"detail": detail})
+
+
+@app.exception_handler(sqlite3.Error)
+async def _database_error(request: Request, exc: sqlite3.Error):
+    return _storage_error(request, exc)
+
+
+@app.exception_handler(OSError)
+async def _os_error(request: Request, exc: OSError):
+    return _storage_error(request, exc)
+
+
 @app.exception_handler(OverflowError)
 async def _int_out_of_range(request: Request, exc: OverflowError):
     # an id past SQLite's 64-bit INTEGER (/api/flows/99999999999999999999999): a bad request, not a crash
@@ -97,6 +131,8 @@ async def _int_out_of_range(request: Request, exc: OverflowError):
 
 
 _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
+# ("name:8000", an IPv6 address without brackets, a name with letters outside ASCII: as the browser writes the host)
+_UI_HOSTS += [f"[{h}]" if ":" in h else h for h in config.ui_hosts() if h]
 
 
 @app.on_event("startup")
@@ -195,7 +231,10 @@ async def _guard(request: Request, call_next):
         # connection they cause is refused when it would reach an internal address (netguard).
         netguard.agent_ctx.set(True)
         db.flow_owner.set(agentpolicy.owner_key(key, label))   # every flow this call writes: token (+ run) is its owner
-        resp = await agentpolicy.handle(request, call_next, key, label)
+        try:
+            resp = await agentpolicy.handle(request, call_next, key, label)
+        except sqlite3.Error as exc:            # its audit row could not be written: nothing was sent
+            resp = _storage_error(request, exc)
     else:
         resp = await call_next(request)
     for k, v in security.SECURITY_HEADERS.items():

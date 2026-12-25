@@ -99,7 +99,8 @@ def exploit_server(
     /deliver-to-victim). ACCESS_LOG returns the log page text and parsed lines.
     VIEW_EXPLOIT with html stores that page, then views it; with an empty html it only
     views the stored page (GET of path). Neither ACCESS_LOG nor an empty-html VIEW_EXPLOIT
-    sends the form, so neither overwrites the stored exploit.
+    sends the form, so neither overwrites the stored exploit. `project_changed`: a human opened another
+    project meanwhile; nothing of this call is in History and later steps were not sent.
     SECURITY: the server host must be in BLACKWALL_ALLOWED_HOSTS.
 
     Args:

@@ -14,9 +14,10 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response as _RawResponse
 from pydantic import BaseModel, Field
 
-from blackwall import active, config, db, h1report, httpsend, passive, session, target
+from blackwall import active, config, db, h1report, httpsend, netguard, passive, session, target
 from blackwall.web.common import TwoLanguageError, req_lang
-from blackwall.web.oast_routes import OAST_STATE, SCAN_PAYLOADS, _oast_add_url, _oast_scan_evidence, _oast_url_record
+from blackwall.web.oast_routes import (OAST_STATE, SCAN_PAYLOADS, _oast_add_url, _oast_poll_now, _oast_scan_evidence,
+                                          _oast_url_record)
 
 router = APIRouter()
 
@@ -79,7 +80,8 @@ def api_issue_status(issue_id: int, body: IssueStatus):
 @router.delete("/api/issues")
 def api_issues_clear(rescan: bool = False):
     """Delete every issue. ``rescan``: only what the passive scan of History brings back; the findings of the active
-    tools and the false-positive marks stay."""
+    tools and the false-positive marks stay. Without it the requests already in History are done with, also those the
+    passive scan had not reached yet (it was off or behind) and a batch it is checking right now."""
     if rescan and not config.load()["scanner"]["passive"]:
         raise TwoLanguageError(409, "Pasif tarama kapalı: yeniden tarama yapılmaz, hiçbir bulgu silinmedi. Önce pasif "
                                     "taramayı açın.",
@@ -93,7 +95,7 @@ def api_issues_clear(rescan: bool = False):
             conn.execute("UPDATE issues SET count = 0 WHERE origin = 'passive'")      # they are counted again
             passive.reset(conn)
         else:
-            n = conn.execute("DELETE FROM issues").rowcount
+            n = passive.clear(conn)
     finally:
         conn.close()
     return {"deleted": n}
@@ -133,25 +135,27 @@ class ScanIn(BaseModel):
     points: list[str] = Field(default_factory=list)   # only these insertion points (labels); empty = all
 
 
-_SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz")   # tool traffic is never a scan base
+_SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz", "dom-scan")   # tool traffic is never a scan base
 _SCAN_CHUNK_ROWS = 2000      # host mode reads History newest-first in chunks of this many rows
 _SCAN_MAX_ROWS = 20000       # ...and examines at most this many (static files and duplicates included)
 MAX_FLOW_IDS = 500           # the first flow_ids of a call that are read
 
 
-def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None) -> list[tuple[int, active.Base]]:
+def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
+                mask_url=None) -> list[tuple[int, active.Base]]:
     """Distinct, non-static, non-tool requests to scan, newest first.
 
     Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
     files cannot fill the window and hide the real requests. When the row cap is hit before
     max_requests is, older rows stay unexamined: their count goes to info["rows_not_examined"]. The flow_ids past
     the first MAX_FLOW_IDS are not read: info["flow_ids_not_read"]. Named flows left out because an earlier one has the
-    same endpoint and parameter names: info["merged_duplicates"] (in-scope hosts only: an agent is not told that a
-    flow on another host exists). ``rank`` (request headers -> number, the authorization tester's): in host mode the
-    request with the highest one stands for its endpoint, the newest among equals, and the requests with other values
-    left out for it are counted as merged_duplicates too."""
+    same endpoint and parameter names (``active.request_key``): info["merged_duplicates"] (an agent is told of
+    in-scope hosts only, not that a flow on another host exists); in host mode those of them that have other values than the requests seen before.
+    ``rank`` (request headers -> number, the authorization tester's): in host mode the request with the highest one
+    stands for its endpoint, the newest among equals. ``mask_url`` (agent callers): path_prefix is
+    compared with the path as the agent reads it, so that it cannot be used to guess a masked password."""
     out: list = []
-    seen: dict[str, list] = {}      # key -> [index in out, rank, digests of the requests seen (ranked host mode)]
+    seen: dict[str, list] = {}      # key -> [index in out, rank, digests of the requests seen (host mode)]
     ranked = rank is not None and not body.flow_ids
 
     def take(r) -> bool:          # False once max_requests is reached
@@ -162,13 +166,14 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None) -> l
         b = active.Base(method=r["method"], url=r["url"], headers=[(k, v) for k, v in headers], body=sent)
         key = active.request_key(b.method, b.url, b.body, b.ctype)
         level = rank(b.headers) if ranked else 0
-        same = hashlib.sha256(repr((b.url, b.body or b"")).encode("utf-8", "surrogatepass")).digest() if ranked else b""
+        same = hashlib.sha256(repr((b.url, b.body or b"")).encode("utf-8", "surrogatepass")).digest() if not body.flow_ids else b""
         if key not in seen:
             seen[key] = [len(out), level, {same}]
             out.append((r["id"], b))
             return len(out) < body.max_requests
-        if (body.flow_ids or ranked and same not in seen[key][2]) and info is not None \
-                and config.host_in_strict_scope(httpx.URL(b.url).host or ""):
+        may_tell = config.host_in_strict_scope if netguard.agent_ctx.get() else config.host_in_scope
+        if (body.flow_ids or same not in seen[key][2]) and info is not None \
+                and may_tell(httpx.URL(b.url).host or ""):
             info["merged_duplicates"] = info.get("merged_duplicates", 0) + 1
         seen[key][2].add(same)
         if level > seen[key][1]:
@@ -186,7 +191,10 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None) -> l
         where = f"host = ? AND source NOT IN ({','.join('?' * len(_SCAN_SKIP_SOURCES))})"
         args: list[Any] = [body.host, *_SCAN_SKIP_SOURCES]
         if body.path_prefix and body.path_prefix != "/":
-            cond, more = db.path_filter("path", body.path_prefix, body.path_segment)
+            if mask_url is not None:
+                conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
+            cond, more = db.path_filter("path" if mask_url is None else "bw_mask_url(path)", body.path_prefix,
+                                        body.path_segment)
             where += f" AND {cond}"
             args += more
         examined, last_id, full = 0, None, False
@@ -293,7 +301,12 @@ async def _run_scan(job: dict, bases: list) -> None:
             took = req.extensions.get("bw_elapsed", time.perf_counter() - started)
             if why := httpsend.part_only(resp):      # (not CANCELLED: that means "never sent", so nothing to undo)
                 return active.Resp(None, "", [], took, why)
-            return active.Resp(resp.status_code, resp.text[:400_000], list(resp.headers.multi_items()),
+            text = resp.text
+            if len(text) > active.MAX_TEXT and not cur.get("cut"):
+                cur["cut"] = True
+                active._not_fully_tested(job, active.Base(cur["method"], cur["url"], [], None),
+                                         f"an answer has {len(text)} characters; only the first {active.MAX_TEXT} are looked at")
+            return active.Resp(resp.status_code, text[:active.MAX_TEXT], list(resp.headers.multi_items()),
                                took, None, req, resp)
         except httpsend.SendCancelled:     # cancelled while it waited for its rate-limit slot
             return not_sent
@@ -352,15 +365,18 @@ async def _run_scan(job: dict, bases: list) -> None:
             for fid, base in bases:
                 if job["state"] != "running":
                     break
-                cur.update(flow_id=fid, url=base.url, method=base.method)
+                cur.update(flow_id=fid, url=base.url, method=base.method, cut=False)
                 await active.scan_request(job, base, send, report, oast_new)
-                job["requests_done"] += 1
+                if job["state"] == "running":      # not the one a cancel cut off
+                    job["requests_done"] += 1
         # Late out-of-band hits: wait, then attribute interactions to their payloads.
         if job["oast"] and job["state"] == "running":
             job["current"] = "waiting for OAST interactions"
             deadline = time.time() + job["oast_wait"]
             while time.time() < deadline and job["state"] == "running":
                 await asyncio.sleep(1.0)
+            if job["state"] == "running":       # the poll interval may be longer than the wait
+                await _oast_poll_now()
         for o in job["oast"]:
             if o["rec"]["hits"] > 0:
                 label = o["note"].split(" ", 1)

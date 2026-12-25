@@ -288,7 +288,8 @@ def test_settings_that_cannot_be_turned_into_options_show_in_the_status(monkeypa
     monkeypatch.setattr(addon, "ctx", types.SimpleNamespace(
         log=types.SimpleNamespace(warn=lambda m: None),
         master=types.SimpleNamespace(addons={}),
-        options=types.SimpleNamespace(listen_host="", listen_port=8080, update=lambda **k: None)))
+        options=types.SimpleNamespace(listen_host="", listen_port=8080, mode=["regular"], upstream_auth=None, client_certs=None,
+                                      ssl_insecure=True, update=lambda **k: None)))
     seen, n = [], [0]
 
     def options(net, port):

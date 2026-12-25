@@ -14,9 +14,12 @@ Per page it waits for the network to settle, then collects:
   that are not links, recording where they lead.
 
 Login: with ``username`` / ``password`` it opens ``login_url`` (or the start page),
-fills the first form with a password field and submits it before crawling; any
-login form met later is filled the same way. The browser keeps its cookies for
-the whole crawl. Links matching ``exclude`` (logout, delete, …) are never opened.
+fills the login form (one user name, one password) and submits it before crawling;
+the same form met later (the session ended) is filled again. Other forms with a
+password field (change password, close account) are POST forms like any other. The
+browser keeps its cookies for the whole crawl. Links and forms matching ``exclude``
+(logout, delete, …; a button by its text, label or title) are never used, and no
+POST form that goes to another host is submitted.
 """
 from __future__ import annotations
 
@@ -44,57 +47,89 @@ HOOK_JS = r"""
 })();
 """
 
-# Collects links, forms and the recorded URLs of the current page.
+# What a control calls itself, for the exclusion: text, value, label, title, also of an icon in it. Twice, the second
+# time with "-" for spaces: the default exclusion knows "log-out".
+NAMES_JS = r"""
+((e) => {
+  const get = Element.prototype.getAttribute, out = [];
+  const add = (x, keys) => { for (const k of keys) out.push(get.call(x, k) || ""); };
+  for (const v of [e.innerText, e.value]) if (typeof v === "string") out.push(v);
+  add(e, ["onclick", "aria-label", "title", "alt", "id", "name"]);
+  for (const c of Element.prototype.querySelectorAll.call(e, "[alt], [title], [aria-label], title")) {
+    add(c, ["alt", "title", "aria-label"]);
+    if (c.tagName.toLowerCase() === "title") out.push(c.textContent);
+  }
+  const s = out.join(" ");
+  return s + " " + s.replace(/\s+/g, "-");
+})
+"""
+
+# The controls of a form. Not form.elements: a field with that name takes its place.
+ELEMENTS_JS = '((f) => [...Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get.call(f)])'
+
+# Does a field ask for the user name?
+USER_JS = """((el) => ["text", "email", "tel"].includes(el.type) &&
+  /user|login|e-?mail|name|account|kullan|e-?posta/i.test([el.name, el.id, el.type, el.autocomplete, el.placeholder].join(" ")))"""
+
+# Collects links, forms and the recorded URLs of the current page. ``login``: one empty user name field, one password.
 EXTRACT_JS = r"""
 (() => {
+  const names = NAMES, elements = ELEMENTS, isUser = USER, get = Element.prototype.getAttribute;
   const abs = (u) => { try { return new URL(u, document.baseURI).href; } catch (e) { return null; } };
   const links = [];
   for (const a of document.querySelectorAll("a[href], area[href]")) links.push(abs(a.getAttribute("href")));
   for (const f of document.querySelectorAll("iframe[src], frame[src]")) links.push(abs(f.getAttribute("src")));
   const forms = [];
   document.querySelectorAll("form").forEach((f, i) => {
-    const fields = [];
-    for (const el of f.elements) {
-      if (!el.name || el.disabled) continue;
+    const fields = [], all = elements(f).filter((e) => !e.disabled);
+    const pw = all.filter((e) => e.type === "password"), who = all.filter(isUser);
+    const buttons = all.filter((e) => e.type === "submit")
+      .concat([...Element.prototype.querySelectorAll.call(f, "input[type=image]")]);
+    for (const el of all) {
+      if (!el.name) continue;
       fields.push({ name: el.name, type: (el.type || el.tagName).toLowerCase(), value: el.value || "",
                     options: el.tagName === "SELECT" ? [...el.options].map((o) => o.value) : null });
     }
-    forms.push({ index: i, action: abs(f.getAttribute("action") || location.href),
-                 method: (f.getAttribute("method") || "GET").toUpperCase(), fields,
-                 login: !!f.querySelector("input[type=password]") });
+    forms.push({ index: i, action: abs(get.call(f, "action") || location.href),
+                 method: (get.call(f, "method") || "GET").toUpperCase(), fields,
+                 passwords: pw.length, buttons: buttons.map(names).join(" "),
+                 login: pw.length === 1 && pw[0].autocomplete !== "new-password" && who.length === 1 && !who[0].value });
   });
   return { title: document.title, url: location.href, links: links.filter(Boolean),
            forms, routed: (window.__bw && window.__bw.urls) || [] };
 })()
-"""
+""".replace("NAMES", NAMES_JS.strip()).replace("ELEMENTS", ELEMENTS_JS).replace("USER", USER_JS)
 
 # Clicks up to N clickable non-link elements; navigation they cause is recorded by HOOK_JS
 # (SPA routes) or by the frame-navigation events (full page loads).
 CLICK_JS = r"""
 (async (max) => {
-  const seen = new Set();
+  const seen = new Set(), names = NAMES;
+  // a click on a submit button, or on an icon in one, sends its form
+  const submits = (e) => { const b = e.closest("button, input"); return b && b.form && ["submit", "image"].includes(b.type); };
   const cands = [...document.querySelectorAll("button, [onclick], [role=button], [role=link], [role=tab]")]
-    .filter((e) => !e.closest("a[href]") && !(e.form && (e.type || "").toLowerCase() === "submit"))
+    .filter((e) => !(e instanceof HTMLFormElement) && !e.closest("a[href]") && !submits(e))
     .filter((e) => { const k = e.outerHTML.slice(0, 200); if (seen.has(k)) return false; seen.add(k); return true; })
     .slice(0, max);
   let n = 0;
   for (const e of cands) {
-    if (EXCLUDE.test((e.innerText || "") + " " + (e.getAttribute("onclick") || ""))) continue;
+    const around = e.closest("button, [role=button]");
+    if (EXCLUDE.test(names(e) + (around && around !== e ? " " + names(around) : ""))) continue;
     try { e.click(); n++; } catch (x) {}
     await new Promise((r) => setTimeout(r, 120));
   }
   return n;
 })
-"""
+""".replace("NAMES", NAMES_JS.strip())
 
 # Where a form of the open page would be sent now: [method, URL].
 FORM_TARGET_JS = r"""
 ((index) => {
-  const f = document.forms[index];
+  const f = document.forms[index], get = Element.prototype.getAttribute;
   if (!f) return null;
   try {
-    return [(f.getAttribute("method") || "GET").toUpperCase(),
-            new URL(f.getAttribute("action") || location.href, document.baseURI).href];
+    return [(get.call(f, "method") || "GET").toUpperCase(),
+            new URL(get.call(f, "action") || location.href, document.baseURI).href];
   } catch (e) { return null; }
 })
 """
@@ -102,11 +137,16 @@ FORM_TARGET_JS = r"""
 # Fills form ``index`` and submits it, if it still goes to ``want`` ([method, URL]); checked in the same script as the
 # submit, because another page may have been opened since the form was read. Values are set the way typing does (the
 # native setter, then input and change events): React and Vue keep what those events tell them, not el.value.
+# True, false (it changed) or the name of the field whose value the browser refuses: then nothing is sent.
 FILL_JS = r"""
 ((index, user, pass, want) => {
   const f = document.forms[index];
   const same = () => JSON.stringify((TARGET)(index)) === JSON.stringify(want);
   if (!f || !same()) return false;
+  const all = (ELEMENTS)(f), isUser = USER;
+  const texts = all.filter((e) => !e.disabled && ["text", "email", "tel"].includes(e.type));
+  // the only text field beside one password asks for the user, whatever its name
+  const only = texts.length === 1 && all.filter((e) => e.type === "password").length === 1 ? texts[0] : null;
   const kinds = { INPUT: HTMLInputElement, TEXTAREA: HTMLTextAreaElement, SELECT: HTMLSelectElement };
   const put = (el, v) => {
     Object.getOwnPropertyDescriptor(kinds[el.tagName].prototype, "value").set.call(el, v);
@@ -114,23 +154,25 @@ FILL_JS = r"""
   };
   const pick = (el) => {
     if (!kinds[el.tagName]) return;
-    const t = (el.type || el.tagName).toLowerCase(), n = (el.name || "").toLowerCase();
+    const t = (el.type || el.tagName).toLowerCase();
     if (t === "hidden" || t === "submit" || t === "button" || t === "file" || el.disabled) return;
     if (t === "password") { put(el, pass); return; }
     if (t === "checkbox" || t === "radio") { if (!el.checked) el.click(); return; }
     if (el.tagName === "SELECT") { const o = [...el.options].find((o) => o.value); if (o) put(el, o.value); return; }
     if (el.value) return;
-    if (user && /user|login|email|name|account/.test(n + " " + t)) { put(el, user); return; }
+    if (user && (el === only || isUser(el))) { put(el, user); return; }
     put(el, t === "email" ? "blackwall@example.com" : t === "number" || t === "range" ? "1"
       : t === "tel" ? "5550000" : t === "url" ? "https://example.com/" : t === "date" ? "2024-01-01"
       : "blackwall");
   };
-  for (const el of [...f.elements]) pick(el);
+  for (const el of all) pick(el);
   if (!same()) return false;            // the page's own handlers sent the form somewhere else
-  if (f.requestSubmit) f.requestSubmit(); else f.submit();
+  const bad = Element.prototype.hasAttribute.call(f, "novalidate") ? null : all.find((e) => e.willValidate && !e.validity.valid);
+  if (bad) return bad.name || bad.id || bad.type;
+  HTMLFormElement.prototype.requestSubmit.call(f);
   return true;
 })
-""".replace("TARGET", FORM_TARGET_JS.strip())
+""".replace("TARGET", FORM_TARGET_JS.strip()).replace("ELEMENTS", ELEMENTS_JS).replace("USER", USER_JS)
 
 
 def _js_regex(rx: Optional["re.Pattern"]) -> str:
@@ -202,7 +244,7 @@ class _Page:
                 elif m in ("Page.frameRequestedNavigation", "Network.requestWillBeSent") and load is None \
                         and p.get("frameId") == self.frame and p.get("type", "Document") == "Document":
                     loading = True
-                if m == "Network.requestWillBeSent":
+                if m == "Network.requestWillBeSent" and p.get("type") != "EventSource":      # (a stream never ends)
                     inflight.add(p.get("requestId"))
                     last = time.monotonic()
                 elif m in ("Network.loadingFinished", "Network.loadingFailed"):
@@ -268,6 +310,9 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
     timeout = float(job.get("timeout") or 15)
     # The password is kept under "_password" so the job status API never returns it.
     user, password = job.get("username") or "", job.get("_password") or ""
+    own_hosts = {host, urlsplit(job.get("login_url") or start).hostname}
+    login_form: Optional[tuple[str, str]] = None      # (method, address) of the login form that was submitted
+    unsent: set[tuple[str, str]] = set()              # password forms named in the log
     seen: set[str] = set()
     queue: list[tuple[str, int]] = []
 
@@ -314,15 +359,42 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             return False
         if not running():
             return False
-        if not page.eval(f"{fill}({form['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, "
-                         f"{json.dumps(now)})"):
-            job["log"].append(f"form {form['action']}: not submitted, the page changed")
+        sent = page.eval(f"{fill}({form['index']}, {json.dumps(user)}, {json.dumps(password or 'Blackwall1!')}, "
+                         f"{json.dumps(now)})")
+        if sent is not True:
+            job["log"].append(f"form {form['action']}: not submitted, " +
+                              (f"the browser refuses the value of the field {sent!r}" if sent else "the page changed"))
             return False
         page.settle(mark, timeout, load=None)
         return True
 
+    def refused(form: dict) -> bool:
+        """Does the exclusion match the form's address or one of its buttons?"""
+        return excluded(form["action"] or "") or bool(exclude and exclude.search(form["buttons"]))
+
+    def address(form: dict) -> tuple[str, str]:
+        return form["method"], _no_query(form["action"])
+
+    def leaves(form: dict) -> bool:
+        """Does the form go to another host than the crawl's (and the login page's)?"""
+        sp = urlsplit(form["action"] or "")
+        return sp.scheme in ("http", "https") and sp.hostname not in own_hosts and address(form) != login_form
+
+    def submittable(form: dict) -> bool:
+        """May this POST form be submitted? One with a password field that stays unsent is named in the log, once."""
+        is_login = bool(form["login"] and user and password and login_form in (None, address(form)))
+        why = "it goes to another host" if leaves(form) else "it is not the login form, and POST forms are off"
+        if (is_login or job.get("submit_post_forms")) and not leaves(form):
+            return True
+        if (is_login or job.get("submit_post_forms") or (form["passwords"] and user and password)) \
+                and address(form) not in unsent:
+            unsent.add(address(form))
+            job["log"].append(f"form {form['action']}: not submitted, {why}")
+        return False
+
     def follow(b, page: _Page, info: dict, clicked: list[str], mark: int, rec: dict) -> None:
         """Queue what the open page leads to: links, routes, navigations and forms."""
+        nonlocal login_form
         url, depth = rec["url"], rec["depth"]
         found: list[tuple[str, str]] = [(u, "link") for u in info.get("links", [])]
         found += [(u, "route") for u in info.get("routed", []) + clicked]
@@ -330,13 +402,14 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
         for f in info.get("forms", []):
             if job["state"] != "running":
                 return
-            if excluded(f["action"] or ""):
+            if refused(f):
+                job["skipped"] += 1
                 continue
             if f["method"] == "GET":
                 gu = get_form_url(f)
                 if gu:
                     found.append((gu, "form"))
-            elif job.get("submit_post_forms") or (f["login"] and user and password):
+            elif submittable(f):
                 # back to the page first: a click or the form before this one may have opened another
                 if "#" in url:                # else only the fragment "changes" and the page stays as it is; not a
                     page.goto("about:blank", timeout)       # reload: that could send the form before this one again
@@ -346,6 +419,8 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                     continue
                 try:
                     if submit(b, page, f):
+                        if f["login"] and user and password:
+                            login_form = login_form or address(f)
                         job["forms_submitted"] = job.get("forms_submitted", 0) + 1
                         found.append((page.eval("location.href"), "form-post"))
                 except cdp.CDPError as exc:
@@ -371,18 +446,27 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                 login_url = job.get("login_url") or start
                 _, err = page.goto(login_url, timeout)
                 info = page.eval(EXTRACT_JS) if not err and running() else None
-                form = next((f for f in (info or {}).get("forms", []) if f["login"]), None)
+                forms = (info or {}).get("forms", [])
+                # the page the user names is taken as it is; on the start page the exclusion counts
+                form = next((f for f in forms if f["login"] and (job.get("login_url") or not refused(f))), None)
+                if form is None and job.get("login_url"):      # the user says it is the login page
+                    form = next((f for f in forms if f["passwords"] == 1), None)
                 if not running():            # cancelled while the login page loaded: the credentials stay here
                     pass
                 elif form is None:
-                    job["log"].append(f"login: no form with a password field at {login_url}")
+                    job["log"].append(f"login: no login form (a user name and one password) at {login_url}" +
+                                      ("" if job.get("login_url") else "; enter the address of the login page"))
+                elif not job.get("login_url") and leaves(form):
+                    job["log"].append(f"login: the form at {login_url} goes to another host ({form['action']}); to send "
+                                      "the login there, enter this address as the login page")
                 elif submit(b, page, form, guard=False):
+                    login_form = address(form)
                     job["logged_in_at"] = page.eval("location.href")
                     job["log"].append(f"login submitted at {login_url} → {job['logged_in_at']}")
 
             if not exclude:
                 job["log"].append("no exclusion pattern: logout / delete links are followed too")
-            push(start, 0, "start")
+            push(target.with_path(start), 0, "start")
             while queue and job["state"] == "running" and job["done"] < job["max_pages"]:
                 url, depth = queue.pop(0)
                 job["queued"] = len(queue)

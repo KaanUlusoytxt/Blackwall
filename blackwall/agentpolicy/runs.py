@@ -111,6 +111,19 @@ def _mark_ended(key: str) -> None:
             _ended.pop(next(iter(_ended)))
 
 
+def over(key: str) -> str:
+    """Why nothing more may be sent for this token's running work ("" = it may): it was revoked or expired, or its time
+    budget is over."""
+    with _lock:
+        if key in _ended:
+            return "the agent token has ended (revoked or expired)"
+        run = _runs.get(key)
+        limit = effective_budget(key)["max_duration_s"]
+        if run and limit and time.time() - run.started > limit:
+            return f"the agent's time budget is over (max_duration_s={limit})"
+    return ""
+
+
 def cancel_jobs(key: str) -> int:
     """Stop every job the token started (its token was revoked or expired). Returns how many were running. A job that
     is just being started is not known here yet: ``handle`` cancels it as soon as it is (``_ended``)."""

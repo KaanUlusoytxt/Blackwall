@@ -557,7 +557,7 @@ window.bwUi = (() => {
     if (waiting.length) wait(t("home.wAp", { n: waiting.length }), t("home.cApD"), "agent");
     if (ic.pending.length) wait(t("home.wIc", { n: ic.pending.length }), t("home.wIcD"), "intercept");
     if (cfg && !scoped()) wait(t("home.wScope"), t("home.wScopeD"), "scope");
-    if (c.high) wait(t("home.wHigh", { n: c.high }), t("nav.issues"), "issues", () => { go("issues"); $("#is-sev").value = "high"; issRender(); });
+    if (c.high) wait(t("home.wHigh", { n: c.high }), t("nav.issues"), "issues", () => { go("issues"); $("#is-host").value = $("#is-q").value = ""; $("#is-sev").value = "high"; issRender(); });
     // status of the latest answers
     const cls = [["home.st2", (f) => f.status_code >= 200 && f.status_code < 300], ["home.st3", (f) => f.status_code >= 300 && f.status_code < 400], ["home.st4", (f) => f.status_code >= 400 && f.status_code < 500 && f.source !== "blocked"],
       ["home.st5", (f) => f.status_code >= 500], ["home.stE", (f) => !(f.status_code >= 200) && f.source !== "blocked"], ["home.stB", (f) => f.source === "blocked"]];
@@ -690,8 +690,11 @@ window.bwUi = (() => {
     const p = $("details.pop[open]");
     if (p) { p.open = false; p.querySelector("summary").focus(); }
     else if (app.classList.contains("drawer")) { drawer(false); $("#nav-toggle").focus(); }
-    else if ($("#his-detail").classList.contains("open") && window.innerWidth <= 700) $("#his-close").click();
-    else if (isBox.contains(document.activeElement)) $("#is-close").click();
+    else {
+      const over = sheets.find((s) => s.open() && s.small.matches);      // it covers its list: closed wherever the focus is
+      if (over) $(over.x).click();
+      else if (isBox.contains(document.activeElement)) $("#is-close").click();
+    }
   });
 
   function lang() {

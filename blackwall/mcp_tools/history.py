@@ -1,6 +1,7 @@
 """Tools that read the run's status and the stored traffic."""
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from blackwall import db
@@ -223,6 +224,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     decoding = {k: v for k, v in (("request_body", req_dec), ("response_body", resp_dec)) if v}
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers") or [])
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers") or [])
+    # Intruder stores a long body only in part: said here, or the part is taken for the whole answer
+    cut = re.match(r"response body cut in History: first \d+ of \d+ bytes", f.get("note") or "") if f.get("source") == "intruder" else None
     if parts is not None:
         out: dict[str, Any] = {"id": f["id"], "url": f["url"], "method": f["method"], "status": f.get("status_code")}
         if f.get("error"):
@@ -239,6 +242,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         shown_masked = sorted(shown_masked)
         if shown_masked:
             out["masked_fields"] = shown_masked
+        if cut and "response_body" in out:
+            out["response_note"] = cut[0]
         shown = {k: v for k, v in decoding.items() if k in out}
         if shown:
             out["body_decoding"] = shown
@@ -255,6 +260,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     return {
         "id": f["id"], "url": f["url"], "status": f.get("status_code"),
         "request": req, "response": resp,
+        **({"response_note": cut[0]} if cut else {}),
         **({"masked_fields": masked} if masked else {}),
         **({"body_decoding": decoding} if decoding else {}),
     }

@@ -17,8 +17,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, proof, security
-from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_host
+from blackwall import agentpolicy, config, project, proof, security
+from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_host, other_project
 
 router = APIRouter()
 
@@ -191,6 +191,9 @@ def _eng():
 
 
 def _result(finding_id: int, status: str, res: dict) -> dict:
+    if project.changed():               # nothing was stored, and the id and the replays' ids name something else now
+        return {"id": None, "status": "candidate", "project_changed": True,
+                "proof_result": _candidate("another project was opened meanwhile: the finding and its result are not in it")}
     return {"id": finding_id, "status": status, "proof_result": res}
 
 
@@ -383,7 +386,7 @@ def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: li
             return _candidate(reason or f"verification refused ({decision})") | NOT_RUN
     sent, res = cost, None                             # a run that breaks off: how much it sent is unknown
     try:
-        res = proof.run(p, rows, costs=pl["costs"])
+        res = proof.run(p, rows, costs=pl["costs"], **({"stopped": lambda: agentpolicy.over(key)} if agent else {}))
         sent = res.get("requests_sent", 0)             # stays in res: the callers count the attempt by it
     finally:
         if agent:                                      # pay for what was sent, give the rest back
@@ -396,6 +399,11 @@ def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: li
 def api_finding_record(body: dict, request: Request):
     """Record a finding. It is ``proven`` only when its proof was reproduced by the engine, else ``candidate``
     (reason in ``proof_result``). Invalid input -> 400 with the reason."""
+    with project.bound():
+        return _record(body, request)
+
+
+def _record(body: dict, request: Request) -> dict:
     try:
         m = FindingIn.model_validate(body)
     except Exception as exc:  # noqa: BLE001 — pydantic.ValidationError
@@ -425,8 +433,11 @@ def api_finding_record(body: dict, request: Request):
         except proof.ProofError as exc:
             raise HTTPException(400, str(exc))
     f = {**m.model_dump(), "host": host, "proof": p}
-    fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"))
-    stored = proof.get(fid)
+    fid = proof.insert(key, label, f, "candidate", _candidate("no proof given" if not p else "not verified yet"),
+                       since=project.begun())
+    stored = proof.get(fid) if fid is not None else None
+    if stored is None or project.changed():             # the flows it names were checked in the project before
+        raise other_project()
     res = _verify_counted(stored, agent, key, label)
     res.pop("not_run", None)
     if res.get("state") == VERIFYING:                  # the background thread owns the stored result now
@@ -467,6 +478,11 @@ def _own(finding_id: int, agent: bool, key: str) -> dict:
 def api_finding_verify(finding_id: int, request: Request):
     """Re-run the proof (e.g. after an approval, or after the agent fixed the flows). Agents: own findings only. A
     proven finding whose verification could not start or says nothing (``NOT_RUN``) keeps its status and evidence."""
+    with project.bound():
+        return _verify_again(finding_id, request)
+
+
+def _verify_again(finding_id: int, request: Request) -> dict:
     agent, key, label = _caller(request)
     f = _own(finding_id, agent, key)
     if f["status"] == "false_positive":
@@ -629,6 +645,11 @@ def api_finding_retest(finding_id: int, request: Request, body: Optional[RetestI
     """Retest a PROVEN finding after a fix: replay its proof and answer ``{id, status, verdict, reason, ...}``
     (verdict still_vulnerable | fixed | inconclusive). The finding's status and proof result stay as proven; a retest
     that sent requests is appended to ``retests``. Agents: own findings only, at most ``proof.MAX_RETESTS`` per finding."""
+    with project.bound():
+        return _retest_again(finding_id, request, body)
+
+
+def _retest_again(finding_id: int, request: Request, body: Optional[RetestIn]) -> dict:
     agent, key, label = _caller(request)
     f = _own(finding_id, agent, key)
     if f["status"] != "proven":
@@ -639,6 +660,9 @@ def api_finding_retest(finding_id: int, request: Request, body: Optional[RetestI
     entry = _retest(f, agent, key, label if agent else "human", body.session_from_flow_id if body else None)
     if not agent and isinstance(entry.get("reason"), str):
         entry["reason"] = _for_human(entry["reason"])
+    if project.changed():                               # the ids name other requests now
+        return {"id": None, "status": f["status"], **entry, "recorded": False, "replay_flow_ids": [], "responses": [],
+                "project_changed": True}
     return {"id": finding_id, "status": f["status"], **entry}
 
 

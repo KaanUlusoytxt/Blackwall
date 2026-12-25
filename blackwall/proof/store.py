@@ -73,18 +73,23 @@ def _row(r: sqlite3.Row) -> dict:
     return d
 
 
-def insert(token_id: str, run_label: str, f: dict, status: str, proof_result: dict) -> int:
+def insert(token_id: str, run_label: str, f: dict, status: str, proof_result: dict,
+           since: Optional[int] = None) -> Optional[int]:
+    """The new finding's id. None: not stored, another project was opened after ``since`` (``project.begun()`` of the
+    call that checked its flows; not given: nothing to compare)."""
+    from blackwall import project
     now = time.time()
     conn = _connect()
     try:
-        cur = conn.execute(
-            "INSERT INTO agent_findings (token_id, run_label, title, vuln_class, host, url, flow_ids, evidence,"
-            " impact, reproduction, confidence, status, proof, proof_result, created_at, updated_at)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (token_id, run_label, f["title"], f["vuln_class"], f["host"], f["url"], json.dumps(f["flow_ids"]),
-             f["evidence"], f.get("impact") or "", f.get("reproduction") or "", f["confidence"], status,
-             json.dumps(f["proof"]) if f.get("proof") else None, json.dumps(proof_result), now, now))
-        return cur.lastrowid
+        with project.storing(conn, project.generation() if since is None else since) as same:
+            cur = conn.execute(
+                "INSERT INTO agent_findings (token_id, run_label, title, vuln_class, host, url, flow_ids, evidence,"
+                " impact, reproduction, confidence, status, proof, proof_result, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (token_id, run_label, f["title"], f["vuln_class"], f["host"], f["url"], json.dumps(f["flow_ids"]),
+                 f["evidence"], f.get("impact") or "", f.get("reproduction") or "", f["confidence"], status,
+                 json.dumps(f["proof"]) if f.get("proof") else None, json.dumps(proof_result), now, now))
+        return cur.lastrowid if same else None
     finally:
         conn.close()
 
@@ -141,15 +146,18 @@ def _identity(f: dict) -> tuple:
 
 
 def update_result(f: dict, status: str, proof_result: dict) -> bool:
-    """Store the result for finding ``f`` (as ``get`` gave it). False when it is no longer in the database."""
+    """Store the result for finding ``f`` (as ``get`` gave it). False when it is no longer in the database, or another
+    project was opened meanwhile (``project.bound``): the same file opened again has the same row."""
+    from blackwall import project
     conn = _connect()
     try:
         # a human's false_positive is never overwritten (a background verification may finish after it); the result is
         # stored all the same: reopening the finding restores its status from it
-        cur = conn.execute("UPDATE agent_findings SET status=CASE WHEN status='false_positive' THEN status ELSE ? END, "
-                           f"proof_result=?, updated_at=? WHERE {_SAME}",
-                           (status, json.dumps(proof_result), time.time(), *_identity(f)))
-        return cur.rowcount == 1
+        with project.storing(conn) as same:
+            cur = conn.execute("UPDATE agent_findings SET status=CASE WHEN status='false_positive' THEN status ELSE ? END, "
+                               f"proof_result=?, updated_at=? WHERE {_SAME}",
+                               (status, json.dumps(proof_result), time.time(), *_identity(f)))
+        return same and cur.rowcount == 1
     finally:
         conn.close()
 
@@ -190,13 +198,14 @@ def fail_stale_verifying(conn: Optional[sqlite3.Connection] = None) -> int:
 def add_retest(f: dict, entry: dict) -> bool:
     """Append one retest to the history of finding ``f`` (as ``get`` gave it; the newest ``MAX_RETEST_HISTORY`` are
     kept). Touches nothing else: the status, the proof result and ``updated_at`` stay those of the proof. False when
-    the finding is no longer in the database."""
+    the finding is no longer in the database, or another project was opened meanwhile."""
+    from blackwall import project
     conn = _connect()
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
             r = conn.execute(f"SELECT retests FROM agent_findings WHERE {_SAME}", _identity(f)).fetchone()
-            if r is None:
+            if r is None or project.changed():
                 conn.execute("ROLLBACK")
                 return False
             try:

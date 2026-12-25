@@ -14,7 +14,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, raw, rawrequest, session, tools
+from blackwall import config, db, hostguard, httpsend, netguard, payloads as payloads_mod, raw, rawrequest, session, tools
 from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope
 from blackwall.web.intruder_routes import _body_positions, _concrete
 
@@ -61,6 +61,7 @@ class RawSendRequest(BaseModel):
 
 RAW_MAX_REPEAT = 500
 RAW_MAX_MATCHES = 20                 # matched rounds whose full responses are kept
+RAW_MAX_SEARCH = 8_000_000           # bytes of one response the stop / check regex is run against
 RAW_JOBS: dict[str, dict] = {}
 
 
@@ -85,13 +86,24 @@ def _raw_response_info(resp: bytes) -> dict:
     return {"status_line": lines[0][:200], "size": len(resp), "content_type": ctype[:200]}
 
 
-def _match_window(resp: bytes, rx: "re.Pattern[str]") -> int:
+def _regex_span(rx: str, text: str) -> tuple[Optional[tuple[int, int]], Optional[str]]:
+    """(place of the first match or None, why the answer is not certain or None). In the time-limited worker
+    (``payloads.regex_span``): a slow pattern would freeze the engine. Blocks: not on the event loop."""
+    span, slow = payloads_mod.regex_span(rx, text, RAW_MAX_SEARCH)
+    if slow:
+        return None, "the regex hit the time limit (not a no-match; simplify the pattern)"
+    if span is None and len(text) > RAW_MAX_SEARCH:
+        return None, f"no match in the first {RAW_MAX_SEARCH} bytes; the rest was not searched"
+    return span, None
+
+
+def _match_window(resp: bytes, rx: str) -> int:
     """Where the kept part (``raw.RACE_BODY_CAP`` bytes) of a matched round's response starts: 0, or shortly before
     the match when that lies further on."""
     if len(resp) <= raw.RACE_BODY_CAP:
         return 0
-    m = rx.search(resp.decode("latin-1"))
-    return 0 if m is None or m.end() <= raw.RACE_BODY_CAP else max(0, m.start() - 1024)
+    span, _ = _regex_span(rx, resp.decode("latin-1"))
+    return 0 if span is None or span[1] <= raw.RACE_BODY_CAP else max(0, span[0] - 1024)
 
 
 async def _raw_sleep(job: dict, seconds: float) -> None:
@@ -115,7 +127,8 @@ async def _raw_check(job: dict) -> None:
             follow_redirects=True, verify_tls=False, jar=False, should_send=lambda: job["state"] == "running")
     text = session.response_text(resp)
     job["check_status"] = resp.status_code
-    job["check_matched"] = bool(job["check_rx"].search(text))
+    span, why = await asyncio.to_thread(_regex_span, job["check_rx"], text)
+    job["check_matched"], job["check_error"] = None if why else span is not None, why and f"check regex: {why}"
 
 
 async def _run_raw_repeat(job_id: str) -> None:
@@ -131,15 +144,16 @@ async def _run_raw_repeat(job_id: str) -> None:
                 job["stopped"] = "max_seconds"
                 break
             job["round"] = rnd
-            result = await asyncio.to_thread(raw.send_raw, **prm)
+            result = await asyncio.to_thread(raw.send_raw, **prm, stopped=lambda: job["state"] != "running")
             entries = result.get("requests", [])
             resps = [base64.b64decode(e.get("response_base64") or "") for e in entries]
             info = [_raw_response_info(r) | {"index": i + 1, "duration_ms": round(e.get("duration_ms", 0))}
                     for i, (r, e) in enumerate(zip(resps, entries))]
             row = {"round": rnd, "error": result.get("error"), "responses": info, "matched": False}
-            for e in entries:
+            for e, i in zip(entries, info):
                 if e.get("send_error") or e.get("recv_error"):
-                    row["error"] = row["error"] or e.get("send_error") or e.get("recv_error")
+                    i["error"] = e.get("send_error") or e.get("recv_error")
+                    row["error"] = row["error"] or i["error"]
             trigger = False
             if rx is not None:
                 on = job["stop_on"]
@@ -153,15 +167,20 @@ async def _run_raw_repeat(job_id: str) -> None:
                     pool = resps[-1:]
                 # no response to test (timeout, reset, no second answer): a negated pattern must not "match" on nothing
                 pool = [r for r in pool if r]
-                found = [bool(rx.search(r.decode("latin-1"))) for r in pool]
-                trigger = bool(pool) and ((not any(found)) if job["stop_negate"] else any(found))
+                looked = await asyncio.to_thread(lambda: [_regex_span(rx, r.decode("latin-1")) for r in pool])
+                found = [span is not None for span, _ in looked]
+                unsure = next((why for _, why in looked if why), None)
+                trigger = bool(pool) and ((not any(found) and not unsure) if job["stop_negate"] else any(found))
+                if unsure and not any(found):
+                    row["stop_note"] = f"stop regex: {unsure}"
+                    job["stop_unsure"] += 1
             row["matched"] = trigger
             job["rows"].append(row)
             job["last_responses"] = info
             if trigger:
                 job["matches"] += 1
                 if len(job["match_results"]) < RAW_MAX_MATCHES:
-                    starts = [_match_window(r, rx) for r in resps]
+                    starts = await asyncio.to_thread(lambda: [_match_window(r, rx) for r in resps])
                     kept = [r[s:s + raw.RACE_BODY_CAP] for r, s in zip(resps, starts)]
                     job["match_results"].append({
                         "round": rnd, "responses": info,
@@ -209,7 +228,7 @@ async def _run_raw_repeat(job_id: str) -> None:
 def _raw_job_view(job: dict, full: bool = False) -> dict:
     out = {k: job[k] for k in (
         "job_id", "state", "stopped", "repeat", "round", "matches", "solved", "error", "waiting",
-        "check_url", "check_matched", "check_status", "check_error")}
+        "check_url", "check_matched", "check_status", "check_error", "stop_unsure")}
     out["elapsed"] = job["elapsed"] if job["elapsed"] is not None else time.monotonic() - job["t0"]
     out["last_responses"] = job["last_responses"]
     out["rows"] = job["rows"] if full else job["rows"][-10:]
@@ -326,10 +345,12 @@ async def api_raw_send(reqdata: RawSendRequest):
         raise HTTPException(400, "stop_on response1 | response2 | any | last olmalı")
     flags = re.IGNORECASE if reqdata.stop_ignore_case else 0
     try:
-        stop_rx = re.compile(reqdata.stop_regex, flags) if reqdata.stop_regex else None
-        check_rx = re.compile(reqdata.check_regex, re.IGNORECASE) if reqdata.check_regex else None
+        re.compile(reqdata.stop_regex, flags)
+        re.compile(reqdata.check_regex, re.IGNORECASE)
     except re.error as exc:
         raise HTTPException(400, f"geçersiz regex: {exc}")
+    stop_rx = ("(?i)" if flags else "") + reqdata.stop_regex if reqdata.stop_regex else None
+    check_rx = "(?i)" + reqdata.check_regex if reqdata.check_regex else None
     check_url = reqdata.check_url.strip()
     if check_url:
         cu = httpx.URL(check_url) if check_url.startswith(("http://", "https://")) else None
@@ -349,7 +370,7 @@ async def api_raw_send(reqdata: RawSendRequest):
         "continue_after_match": reqdata.continue_after_match,
         "max_seconds": max(0.0, reqdata.max_seconds),
         "check_url": check_url, "check_rx": check_rx,
-        "check_matched": None, "check_status": None, "check_error": None,
+        "check_matched": None, "check_status": None, "check_error": None, "stop_unsure": 0,
         "params": send_args, "rows": [], "last_responses": [], "match_results": [],
     }
     _raw_prune_jobs()

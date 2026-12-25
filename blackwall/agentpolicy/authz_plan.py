@@ -111,7 +111,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
     if not refused and b.get("low_member_of"):      # nobody is asked about a call the engine answers with 400
         try:
             authz.member_map(b["low_member_of"])
-            refused = None if low else "low_member_of needs the low-privileged session (low_from_flow_id or low_headers)"
+            refused = None if low else str(authz.members_need_session())
         except ValueError as exc:
             refused = str(exc)
     # A method override (or Transfer-Encoding) among the session headers makes every replay state-changing, a recorded
@@ -123,7 +123,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
     facts, unsafe = [], bool(b.get("resend_original")) or session["unsafe"]
     for _fid, base in bases:
         write = authz.is_write(base.method, base.headers)
-        swapped, changed = authz.apply_replacements(base, repl)
+        swapped, changed = authz.apply_replacements(base, repl, True)
         plain = _authz_fact(base)
         unsafe = unsafe or plain["unsafe"]
         resent = not write or bool(b.get("resend_original"))

@@ -16,7 +16,8 @@ from blackwall.proof.flows import (
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import replay
 from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
-from blackwall.proof.kinds import _RUN, _same_answer
+from blackwall.proof.boolean import TRUE_ADDS_NOTHING
+from blackwall.proof.kinds import _RUN, _oast_unpolled, _same_answer
 
 # -- retest: replay a PROVEN finding's proof after a fix ------------------------------------------------------------
 # Three verdicts. ``still_vulnerable``: the proof passes again. ``fixed`` needs all three of: (1) every replay answered
@@ -36,6 +37,9 @@ _NOTE_SESSION = ("the stored requests carry the session of the day the finding w
                  "(a fresh flow of the same origin whose Cookie / Authorization / CSRF headers replace the finding's "
                  "own session) and retest again")
 _AUTH = ("cookie", "authorization")
+_TRUE_READS_OTHERWISE = ("When the finding was proven it did match. Either the whole value is taken as plain text now (what a "
+                         "parameterised query does: that is a fix) or a filter blocks the payload: the answers do not tell "
+                         "which, so look at the code or at the page")
 
 
 # Names that are always a token bound to a session (an anti-CSRF token, ViewState), matched against the words of the
@@ -424,18 +428,6 @@ def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]
     return pre + "; ".join(whys) if whys else None
 
 
-def _oast_unpolled(since: float) -> Optional[str]:
-    """Why no interaction could have been seen after ``since`` (the poll failed or did not run), else None."""
-    from blackwall.web import app as eng
-    st = eng.OAST_STATE
-    if st.get("error"):
-        return (f"the OAST session's poll reports an error ({_scrub(str(st['error']))}): an interaction could not have "
-                f"been seen, so no interaction proves nothing")
-    if (st.get("last_ok") or 0.0) < since:
-        return "the OAST session has not polled successfully since the replay: no interaction proves nothing"
-    return None
-
-
 def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
     """The evidence was gone in the proof run: confirm it with a second observation of the same kind.
     -> (verdict, reason)."""
@@ -547,7 +539,9 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
         elif (why := _answer_problem(seen, look, fresh_session)):
             verdict, reason = "inconclusive", why
         elif not res.get("gone"):
-            verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
+            # (how to write a payload is no advice for one that has passed)
+            why = res["reason"].replace(TRUE_ADDS_NOTHING, _TRUE_READS_OTHERWISE)
+            verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {why}"
         else:
             verdict, reason = _confirm(proof, rp, seen, res)
             if verdict == "fixed" and fresh_session and (tok := _stale_token(proof, rows)) \

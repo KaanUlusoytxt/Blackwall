@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import sqlite3
 import time
 import uuid
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from blackwall import config, security
+from blackwall import config, project, security
 from blackwall.agentpolicy.approvals import _approval_for, _prune_approvals, _sweep, fingerprint
 from blackwall.agentpolicy.audit import _audit_insert, _audit_update
 from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, RuleRefused, clean_text, policy
@@ -131,6 +133,9 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             if out:                     # the engine would refuse it anyway: do not have a human approve it first
                 run.blocked += 1
                 return "blocked-scope", _refuse(403, out), out, None
+            if existing and existing["status"] == "approved" and existing.get("project") != project.generation():
+                existing["status"] = "expired"          # another project is being opened right now: see forget_project
+                existing = _approval_for(run.id, fp)
             if existing and existing["status"] == "approved" and not set(cats) <= set(existing.get("categories", ())):
                 # granted for a call that needed fewer approvals (e.g. host-mode authz, History has since gained
                 # DELETE flows): it does not cover this one
@@ -167,7 +172,8 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 _approvals[aid] = {"id": aid, "key": run.id, "run_id": label or run.label, "tool": tool, "fp": fp,
                                    "view": approvalview.view(d["shown"], d["count"], cost),
                                    "status": "pending", "what": what, "why": why, "categories": cats,
-                                   "created": now, "decided": None, "expires": now + APPROVAL_TTL}
+                                   "created": now, "decided": None, "expires": now + APPROVAL_TTL,
+                                   "project": project.generation()}
                 msg = (f"pending approval {aid}: {tool} needs human approval ({why}). Ask the user to approve it "
                        f"in Blackwall's Agent and approvals screen; then call the same tool again with the same arguments. "
                        f"Nothing was sent.")
@@ -270,7 +276,7 @@ async def handle(request, call_next, key: str, label: str = ""):
             if d["job"]:
                 run.starting -= 1
             used = _approvals.get(approval_id or "")
-            if used and used["status"] == "used":
+            if used and used["status"] == "used" and not used.get("gone"):
                 used["status"] = "approved"
         raise
     authz_judged.set(d.get("authz_judged"))
@@ -313,15 +319,18 @@ async def handle(request, call_next, key: str, label: str = ""):
         row["requests"] = 0
         with _lock:                 # nor was the approval used: the same call is refused again without a new question
             used = _approvals.get(approval_id or "")
-            if used and used["status"] == "used" and key not in _ended:
+            if used and used["status"] == "used" and key not in _ended and not used.get("gone"):
                 used["status"] = "approved"
     if resp.status_code == 403:
         final = "blocked-scope"
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)
     elif resp.status_code >= 400:
         why = redact(_json(data).get("detail", f"HTTP {resp.status_code}"), 300)
-    if row_id is None and final != "allowed":
-        row_id = await asyncio.to_thread(_audit_insert, row)
-    if row_id is not None:
-        await asyncio.to_thread(_audit_update, row_id, final, why, resp.status_code, row["requests"])
+    try:
+        if row_id is None and final != "allowed":
+            row_id = await asyncio.to_thread(_audit_insert, row)
+        if row_id is not None:
+            await asyncio.to_thread(_audit_update, row_id, final, why, resp.status_code, row["requests"])
+    except sqlite3.Error as exc:    # (its row was written before anything went out) the answer must not be lost
+        logging.getLogger("blackwall.agentpolicy").warning("audit row %s: the outcome was not written: %s", row_id, exc)
     return resp

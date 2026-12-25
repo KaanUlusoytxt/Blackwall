@@ -61,6 +61,8 @@ def _agent_sitemap(out: dict, host: Optional[str]) -> dict:
         nodes = out.get("nodes") if out.get("host") == host else []
         out["host"] = host
         out["nodes"] = [n for n in nodes or [] if not _oast_is_hidden(hidden, n.get("path"), *n.get("params", []))]
+        for n in out["nodes"]:                  # a site map path may keep ";password=" or "#password="
+            n["path"] = agentpolicy.mask_url(n.get("path"))
     return out
 
 

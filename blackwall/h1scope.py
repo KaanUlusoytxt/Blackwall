@@ -130,6 +130,10 @@ def _truthy(v: Any) -> bool:
     return str(v).strip().lower() in ("true", "1", "yes", "y")
 
 
+# What marks a line as out of scope. An editor, a chat or a web page turns the "-" at its start into another dash.
+_OUT = "-!\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"
+
+
 def _rows(text: str) -> tuple[str, list[dict]]:
     """Detect the format; rows of {identifier, type, eligible, instruction}."""
     t = text.strip().lstrip("﻿")
@@ -159,9 +163,9 @@ def _rows(text: str) -> tuple[str, list[dict]]:
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
-        out = line[0] in "-!"
+        out = line[0] in _OUT
         line = _SPACED_RANGE.sub(lambda m, out=out: _join_range(m, out), line)
-        for ident in re.split(r"[\s,]+", line.lstrip("-! ").strip()):
+        for ident in re.split(r"[\s,]+", line.lstrip(_OUT + " \t").strip()):
             if ident:
                 rows.append({"identifier": ident, "type": "", "eligible": not out, "instruction": ""})
     return "text", rows

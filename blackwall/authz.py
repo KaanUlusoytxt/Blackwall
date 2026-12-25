@@ -77,9 +77,9 @@ _URL_CREDENTIAL = re.compile(r"(?i)^((access|auth|session)?[_-]?token|api[_-]?ke
 _BODY_CREDENTIAL = re.compile(r"(?i)^((access|auth|session)[_-]?token|api[_-]?key)$")
 # analytics / bot-check / consent / load-balancer cookies: no session, and they change by themselves
 _TRACKING_COOKIE = re.compile(r"(?i)^(_ga|_gid$|_gat|_gcl_|_fbp$|_fbc$|_hj|_pk_|_clck$|_clsk$|__utm|__cf_bm$"
-                              r"|Optanon|CookieConsent|cookieyes|euconsent|AWSALB|AWSELB)")
+                              r"|Optanon|CookieConsent|cookieyes|euconsent|forterToken$|AWSALB|AWSELB)")
 # cookies that say who the caller is: by name, else a long random value
-_SESSION_COOKIE = re.compile(r"(?i)sess|sid$|auth|token|jwt|identity|remember")
+_SESSION_COOKIE = re.compile(r"(?i)sess|sid$|auth|token|jwt|identity|remember|^wordpress_(logged_in|sec)_")
 _RANDOM_COOKIE = re.compile(r"(?=[^=%]*\d)(?=[^=%]*[A-Za-z])[A-Za-z0-9_\-.]{16,}(%3D|=)*")
 CSRF_PATTERNS = ("csrf", "xsrf")
 # json.loads (and a walk over its result) of a deeply nested body raises RecursionError, which is no ValueError
@@ -127,7 +127,8 @@ DENY_STATUS = ("error", "denied", "forbidden", "unauthorized", "unauthorised", "
 def negative_body(text: str) -> Optional[str]:
     """Why a 2xx JSON body is really a refusal (``{"deleted": false}``, ``{"success": false}``,
     ``{"error": "..."}``, ``{"status": "denied"}``), or None. Top level only (plus one ``data`` /
-    ``result`` / ``response`` object); a falsy ``error`` (null, "", [], {}) never counts."""
+    ``result`` / ``response`` object); a falsy ``error`` (null, "", [], {}) never counts, nor do GraphQL ``errors``
+    next to data that did come (:func:`partial_answer`)."""
     try:
         data = json.loads((text or "").strip())
     except _BAD_JSON:
@@ -140,7 +141,7 @@ def negative_body(text: str) -> Optional[str]:
             if low.get(k) is False:
                 return f'"{k}": false'
         for k in ("error", "errors"):
-            if low.get(k):
+            if low.get(k) and not (k == "errors" and _partial(obj)):
                 return f'"{k}" is set'
         st = low.get("status")
         if isinstance(st, str) and st.strip().lower() in DENY_STATUS:
@@ -148,6 +149,66 @@ def negative_body(text: str) -> Optional[str]:
     return None
 
 
+def _empty(x) -> bool:
+    if isinstance(x, dict):
+        return all(_empty(v) for v in x.values())
+    if isinstance(x, list):
+        return all(_empty(v) for v in x)
+    return x is None or x == ""
+
+
+# members of a GraphQL result that describe the answer, not the object
+_RESULT_NOTES = {"success", "ok", "error", "errors", "userErrors", "message", "code", "status", "clientMutationId", "__typename",
+                 "pageInfo"}
+_REFUSAL_NAME = re.compile(r"(?i)error|denied|forbidden|unauthori[sz]ed|not_?(found|allowed|permitted)")
+
+
+def _operation_refused(x) -> bool:
+    """The result of one operation below a GraphQL ``data`` that hands nothing over: empty, false, an empty connection
+    (``{"totalCount": 0, "edges": []}``), or a refusal (``{"success": false}``, errors, ``"code": "FORBIDDEN"``, a
+    ``NotFoundError`` type) with no other data next to it. A leaked object may have a ``"success": false`` of its own."""
+    if x is False or _empty(x):
+        return True
+    if not isinstance(x, dict):
+        return False
+    rest = {k: v for k, v in x.items() if k not in _RESULT_NOTES}
+    if not all(_empty(v) or isinstance(v, dict) and _operation_refused(v)
+               or k in ("total", "totalCount", "count") and v == 0 for k, v in rest.items()):
+        return False
+    if x.get("success") is False or x.get("ok") is False or any(x.get(k) for k in ("error", "errors", "userErrors")) \
+            or any(isinstance(x.get(k), str) and _REFUSAL_NAME.search(x[k]) for k in ("code", "status", "__typename")):
+        return True
+    return bool(rest) and not any(x.get(k) for k in ("message", "code", "status"))
+
+
+def _data_refused(data) -> bool:
+    """No operation of a GraphQL ``data`` member handed anything over."""
+    try:
+        if isinstance(data, dict):
+            return all(_operation_refused(v) for k, v in data.items() if k != "__typename")
+        return _empty(data)
+    except RecursionError:      # nested too deep to look through: it holds something
+        return False
+
+
+def _partial(obj: dict) -> bool:
+    """A GraphQL answer with an ``errors`` list and data all the same: one field was refused, the rest came."""
+    return isinstance(obj.get("errors"), list) and bool(obj["errors"]) and not _data_refused(obj.get("data"))
+
+
+def partial_answer(text: str) -> bool:
+    """A GraphQL body (or batch) that refuses a part and returns the rest."""
+    try:
+        data = json.loads((text or "").strip())
+        items = [x for x in (data if isinstance(data, list) else [data]) if isinstance(x, dict)]
+        return any(x.get("errors") and isinstance(x["errors"], list) for x in items) \
+            and any(not _data_refused(x.get("data")) for x in items)
+    except _BAD_JSON:
+        return False
+
+
+PARTIAL_WHY = ("the answer refuses a part (GraphQL errors) but returns other data: check by hand whether this user may see "
+               "that data")
 REDIRECTS = (301, 302, 303, 307, 308)
 
 
@@ -273,6 +334,8 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
         return "unknown"        # two empty redirect bodies are not "the same content"
     if active.similar(orig, rep):
         return "bypassed"
+    if partial_answer(rep.text):
+        return "unknown"        # shorter, but data came: neither refused nor the same
     if len(orig.text) and abs(len(rep.text) - len(orig.text)) / max(len(orig.text), 1) > 0.3:
         return "enforced"
     return "unknown"
@@ -435,24 +498,48 @@ def swap_body_csrf(base: active.Base, fields) -> tuple[active.Base, list[str]]:
     return active.Base(base.method, base.url, headers, body), done
 
 
-def _swap(text: str, repl: list[tuple[str, str]]) -> str:
+def _swap(text, repl):
+    """``text`` (str or bytes) with every pair replaced in one pass, so a new value is never replaced again (101 -> 202 next
+    to 202 -> 303, or two ids exchanged). Where two old values start at the same place the longer one counts."""
+    to: dict = {}
     for a, b in repl:
         if a:
-            text = text.replace(a, b)
-    return text
+            to.setdefault(a, b)
+    out, pos = [], 0
+    at = {a: text.find(a) for a in to}          # the next place of each old value
+    while at := {a: i for a, i in at.items() if i >= 0}:
+        a = min(at, key=lambda x: (at[x], -len(x)))
+        out += [text[pos:at[a]], to[a]]
+        pos = at[a] + len(a)
+        at = {x: i if i >= pos else text.find(x, pos) for x, i in at.items()}
+    return text[:0].join([*out, text[pos:]])
 
 
-def apply_replacements(base: active.Base, repl: list[tuple[str, str]]) -> tuple[active.Base, int]:
-    """``base`` with the literal substitutions applied to path, query and body (host untouched).
-    Returns (new base, number of places changed). Content-Length is recomputed."""
-    if not repl:
+HOLDS_PASSWORD_WHY = "the request holds a password, which an agent may not rewrite: sent without the replacements"
+
+
+def holds_password(base: active.Base) -> bool:
+    """Is a value of this request masked for an agent (its URL or its body)?"""
+    from blackwall.agentpolicy import masking
+    if masking.mask_url_fields(base.url)[1]:
+        return True
+    try:
+        text = (base.body or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        text = (base.body or b"").decode("latin-1")
+    return bool(masking.mask_passwords(text)[1])
+
+
+def apply_replacements(base: active.Base, repl: list[tuple[str, str]], agent: bool = False) -> tuple[active.Base, int]:
+    """``base`` with the literal substitutions applied, all at once (``_swap``), to path, query and body (host untouched).
+    Returns (new base, number of places changed). Content-Length is recomputed.
+    ``agent``: the caller reads passwords masked. A request that holds one is left as it is, whatever the
+    substitutions are: with its field renamed the password would be shown, and a match would confirm a guess."""
+    if not repl or agent and holds_password(base):
         return base, 0
     sp = urlsplit(base.url)
     path, query = _swap(sp.path, repl), _swap(sp.query, repl)
-    body = base.body or b""
-    for a, b in repl:
-        if a:
-            body = body.replace(a.encode(), b.encode())
+    body = _swap(base.body or b"", [(a.encode(), b.encode()) for a, b in repl])
     changed = (path != sp.path) + (query != sp.query) + (body != (base.body or b""))
     headers = list(base.headers)
     if body != (base.body or b"") or any(k.lower() == "content-length" for k, _ in headers):
@@ -613,7 +700,8 @@ _PLAIN_WORDS = frozenset("""count usage usage-status usage_status status summary
     consumption branches projects members teams settings models credit_balance billing ai_gateway""".split())
 # headers that choose the tenant, the user or the path in place of the URL
 _CHOOSING_HEADER = re.compile(r"(?i)^(?!sec-|user-agent$)(?:.*[-_])?(?:" + _CONTAINER_NAME + r"(?![a-z])|role|admin|client[-_]?id"
-                              r"|merchant|partner|member|owner|realm|domain|sudo|path|ur[li]|prefix|(?<=[-_])(?:as|host)$)"
+                              r"|merchant|partner|member|owner|realm|domain|sudo|path|ur[li]|prefix"
+                              r"|(?:uid|sub|subject|principal|actor|identity|persona|profile|acct)(?![a-z])|(?<=[-_])(?:as|host)$)"
                               r"|^(?!sec-).*(?:tenant|workspace|organi[sz]ation|customer|namespace|impersonat|behalf|mail"
                               r"|login|user(?![-_]?agent))")
 _CONTAINER_HEADER = re.compile(r"(?i)(?:x[-_])?(" + _CONTAINER_NAME + r"(?:[-_]?(?:id|ids|slug|key|uuid))?)")
@@ -624,13 +712,32 @@ def _container_of(m) -> str:
     return _SAME_CONTAINER.get(name, name)
 
 
+class MemberError(ValueError):
+    """A ``low_member_of`` that cannot be used, in both UI languages (``str``: English, for the tools)."""
+
+    def __init__(self, tr: str, en: str) -> None:
+        super().__init__(en)
+        self.tr = tr
+
+    @classmethod
+    def entry(cls, n: int, entry: str, tr: str, en: str) -> MemberError:
+        shown = entry if len(entry) <= 80 else entry[:80] + "…"
+        return cls(f"Üyelik (low_member_of), {n}. satır ({shown!r}): {tr}", f"low_member_of entry {n} ({shown!r}): {en}")
+
+
+def members_need_session() -> MemberError:
+    return MemberError("Üyelik bilgisi (low_member_of) için düşük yetkili oturum gerekli: header'larını yapıştırın ya da bir "
+                       "akış numarası verin",
+                       "low_member_of needs the low-privileged session (low_from_flow_id or low_headers)")
+
+
 def member_map(raw: dict) -> dict[str, str]:
     """``low_member_of`` checked and tidied: {id: role}, the id percent-decoded; one that may name several things
     (``_plain_id``) is given with its collection, ``orgs/7``, and kept as ``org/7``. ValueError names the bad entry
     (nothing is dropped silently)."""
     most, id_len, role_len = MEMBER_LIMITS
     if len(raw) > most:
-        raise ValueError(f"low_member_of: at most {most} ids")
+        raise MemberError(f"Üyelik (low_member_of): en çok {most} ID yazılabilir", f"low_member_of: at most {most} ids")
     out = {}
     for n, (k, v) in enumerate(raw.items(), 1):
         k, v = str(k).strip().strip("/"), " ".join(str(v or "").split())
@@ -638,12 +745,17 @@ def member_map(raw: dict) -> dict[str, str]:
         ident, box = unquote(typed), _CONTAINER.fullmatch(kind)
         if not typed or len(k) > id_len or len(v) > role_len or any(c.isspace() or c in "?&,;" for c in k) or sep and not box \
                 or any(c in "/\\" or not c.isprintable() for c in ident) or ident in (".", ".."):
-            raise ValueError(f"low_member_of entry {n}: give one id exactly as it stands in the URL (no spaces, '?', '&', ',' "
-                             f"or ';'; at most {id_len} characters), alone or as orgs/<id>, projects/<id> ..., and a role of "
-                             f"at most {role_len} characters")
+            raise MemberError.entry(n, k, f"ID'yi URL'de geçtiği gibi yazın (boşluk, '?', '&', ',' ve ';' olmaz; en çok {id_len} "
+                                    "karakter), tek başına ya da orgs/<id>, projects/<id> biçiminde; rol en çok "
+                                    f"{role_len} karakter",
+                                    f"give one id exactly as it stands in the URL (no spaces, '?', '&', ',' or ';'; at most "
+                                    f"{id_len} characters), alone or as orgs/<id>, projects/<id> ..., and a role of at most "
+                                    f"{role_len} characters")
         if _plain_id(ident) and not box:
-            raise ValueError(f"low_member_of entry {n}: another object may have such a short or plain id too; write what it "
-                             "is in front of it, e.g. orgs/7 or projects/acme")
+            raise MemberError.entry(n, k, "bu kadar kısa ya da sade bir ID başka bir şeyin de olabilir; önüne ne olduğunu yazın, "
+                                    "ör. orgs/7 ya da projects/acme",
+                                    "another object may have such a short or plain id too; write what it is in front of it, "
+                                    "e.g. orgs/7 or projects/acme")
         out[f"{_container_of(box)}/{ident}" if box else ident] = v
     return out
 
@@ -694,7 +806,9 @@ def member_access(sent: active.Base, declared: dict, swapped_to=()) -> Optional[
     found, inside = [], []
     if len(rest) > 1 and (key := known(rest[1], _CONTAINER.fullmatch(rest[0]))):
         found = [key]
-        if any(unquote(x) in rest[2:] for x in swapped_to):     # orgs/7 is declared, /orgs/7/users/7 swapped in is not
+        # further down a swapped-in id must be declared for what it stands behind: orgs/7 is, /orgs/7/users/7 is not
+        new = {unquote(x) for x in swapped_to}
+        if any(x in new and not known(x, _CONTAINER.fullmatch(rest[i - 1])) for i, x in enumerate(rest) if i > 1):
             return None
         inside = [x for x in rest[2:] if _id_like(x.lower()) and x not in declared]
     elif any(x.lower() not in _PLAIN_WORDS and not (i == 0 and _CONTAINER.fullmatch(x)) for i, x in enumerate(rest)):
@@ -827,6 +941,27 @@ def probably_own_request(low, rec, names=None) -> bool:
     return random if random is not None else same_session(list(low), rec, names)
 
 
+def own_record(low, rec, priv, names=None) -> bool:
+    """A History record is the low user's own: ``same_session``, and what sets the low session apart from the privileged
+    one (``priv``: the tested request's headers) is the low user's in it. Two users of one browser share its theme, language
+    and consent cookies, which alone make up the ratio; an analytics cookie with a session-like name changes by itself. Nor
+    is it a record without the session cookie the low session has (a visit before the login)."""
+    if not same_session(low, rec, names):
+        return False
+    lh, rh, ph = (_session_headers(h, names) for h in (low, rec, priv))
+    if any(rh.get(k) == v != ph.get(k) for k, v in lh.items()):
+        return True
+    lc, rc, pc = _own_cookies(low), _own_cookies(rec), _own_cookies(priv)
+    mark = {n for n, v in lc.items() if pc.get(n) != v}
+    mark = {n for n in mark if _SESSION_COOKIE.search(n) and not re.search("|".join(CSRF_PATTERNS), n, re.I)} or mark
+    if mark and not mark & rc.keys():
+        return False
+    as_low, as_priv = any(rc.get(n) == lc[n] for n in mark), any(n in rc and rc[n] == pc.get(n) for n in mark)
+    if as_low != as_priv:
+        return as_low
+    return own_request(low, rec, names) or probably_own_request(low, rec, names)
+
+
 def session_rank(headers, low=(), names=None) -> int:
     """Which of several recorded requests of one endpoint a host-wide run tests (the highest, then the newest): 4 = made
     with a session (a session cookie, Authorization, a header in ``names``), 3 = with some other cookie or only a
@@ -881,7 +1016,8 @@ def same_shape_list(a: str, b: str) -> bool:
 
 def error_shaped(text: str) -> bool:
     """A 2xx body that is really an error / empty result: ``{"error": ...}``, ``[]``, ``{}``,
-    ``{"success": false}``, or a short page saying "not found"."""
+    ``{"success": false}``, or a short page saying "not found". Of a GraphQL answer: every operation below ``data`` was
+    refused; of a GraphQL / JSON-RPC batch: every item is such an answer."""
     t = (text or "").strip()
     try:
         data = json.loads(t)
@@ -889,9 +1025,15 @@ def error_shaped(text: str) -> bool:
         return len(t) < 1000 and bool(ERROR_TEXT.search(t))
     if data in (None, [], {}, "", 0, False):
         return True
+    if isinstance(data, list):
+        try:
+            return all(isinstance(x, dict) and ("jsonrpc" in x or x.keys() <= {"data", "errors", "extensions"})
+                       and error_shaped(json.dumps(x)) for x in data)
+        except RecursionError:
+            return False
     if isinstance(data, dict):
         low = {str(k).lower(): v for k, v in data.items()}
-        errs = [k for k in ERROR_KEYS if low.get(k)]
+        errs = [k for k in ERROR_KEYS if low.get(k) and not (k == "errors" and _partial(data))]
         if errs:
             # A real object may carry a "detail"/"error" field ({"id": 7, "name": ..., "detail":
             # "VIP customer"}): it is an error body only when it is small, or the error text is
@@ -906,6 +1048,10 @@ def error_shaped(text: str) -> bool:
         # a wrapper around nothing: {"data": [], "total": 0}
         payload = [v for k, v in low.items() if k in ("data", "result", "results", "items", "records", "rows")]
         if payload and all(v in (None, [], {}, "") for v in payload):
+            return True
+        ops = data.get("data")          # {"data": {"deleted": false}} is a plain refusal (negative_body), no operation
+        if isinstance(ops, dict) and data.keys() <= {"data", "errors", "extensions"} \
+                and not any(ops.get(k) is False for k in DENY_FLAGS) and _data_refused(ops):
             return True
     return False
 
@@ -1007,15 +1153,8 @@ def carries_no_data(text: str) -> bool:
         data = json.loads((text or "").strip())
     except _BAD_JSON:
         return False
-
-    def empty(x) -> bool:
-        if isinstance(x, dict):
-            return all(empty(v) for v in x.values())
-        if isinstance(x, list):
-            return all(empty(v) for v in x)
-        return x is None or x == ""
     try:
-        return isinstance(data, (dict, list)) and empty(data)
+        return isinstance(data, (dict, list)) and _empty(data)
     except RecursionError:
         return False
 
@@ -1136,6 +1275,8 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
             return v, f"status {orig.status} -> {rep.status}: {unclear_status(rep.status)}, check manually"
         if v == "unknown" and rep.status != orig.status:
             return v, f"status {orig.status} -> {rep.status}, check manually"
+        if v == "unknown" and rep.status == orig.status and partial_answer(rep.text):
+            return v, PARTIAL_WHY
         if v == "unknown" and _other_location(orig, rep, url):
             return v, (f"both redirect ({rep.status}), but to different places: {snippet(orig.header('location'), 80) or '-'} "
                        f"/ {snippet(rep.header('location'), 80) or '-'}, check manually")
@@ -1167,6 +1308,10 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         body = rep.text.strip()
         if len(body) < MIN_BODY:
             return "unknown", "2xx with an empty/tiny body: no evidence of another object's data"
+        if carries_no_data(rep.text):
+            return "unknown", "2xx, but the answer carries no data: no evidence of another object's data"
+        if partial_answer(rep.text) and not partial_answer(orig.text):
+            return "unknown", PARTIAL_WHY
         if len(orig.text) and len(rep.text) < MIN_RATIO * len(orig.text) and not same_shape_list(orig.text, rep.text):
             return "unknown", "2xx body much smaller than the original: probably empty or error content"
         if error_shaped(rep.text) and not error_shaped(orig.text):
@@ -1195,7 +1340,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     base = unconditional(base)
     enforce_rx = TimedRegex(job["enforce_regex"]) if job["enforce_regex"] else None
     low_headers = job["low_headers"]
-    repl = [tuple(x) for x in job.get("replace") or []]
+    repl, agent = [tuple(x) for x in job.get("replace") or []], bool(job.get("agent"))
     payloads = [v for a, b in repl for v in (a, b) if v]
     # every replay drops the privileged credentials: Cookie/Authorization, the configured names,
     # the names the low session sets, and anything matching the CSRF patterns
@@ -1210,6 +1355,8 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
 
     row = {"method": base.method, "url": base.url, "orig_status": None, "orig_len": None,
            "low": None, "unauth": None, "swap": None}
+    if repl and agent and holds_password(base):
+        row["replace_skipped"] = HOLDS_PASSWORD_WHY
     # a session is Cookie/Authorization or a configured session header (low_header_names, e.g. X-Api-Key)
     session_names = {*AUTH_HEADERS, *(n.lower() for n in job.get("low_strip") or ()),
                      *(n.lower() for n in job.get("priv_strip") or ())}
@@ -1233,6 +1380,15 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
     # API key every client sends), not that the low user is refused
     missing = [k for k in removed if k.lower() not in {*low_now, *named}]
     creds = other_credentials(base)
+    # CSRF tokens of a state-changing request the low session has no value for: the header is removed, a field in the body
+    # or query still holds the privileged user's token. A denial may only mean that
+    no_csrf: list[str] = []
+    if is_write(base.method, base.headers):
+        if not any(strip_rx.search(k) for k, _ in low_headers):
+            no_csrf = [k for k, _ in base.headers if k.lower() not in AUTH_HEADERS and strip_rx.search(k)]
+        have = {n for n, _ in job.get("low_body_csrf") or ()}
+        no_csrf += [f"body {n}" for n, v in body_csrf_fields(base.body, base.headers, strip_rx) if v and n not in have]
+        no_csrf += [f"query {k}" for k, v in parse_qsl(urlsplit(base.url).query) if v and strip_rx.search(k)]
 
     def carried(sent: active.Base) -> list[str]:
         """Credentials in the URL or body that a replay still sends with the original's value."""
@@ -1246,7 +1402,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         mine, maybe_mine, own = False, False, own or stored
     if not no_object:
         own = None
-    if mine and not job["unauth"] and not apply_replacements(base, repl)[1]:
+    if mine and not job["unauth"] and not apply_replacements(base, repl, agent)[1]:
         row.update(skipped=OWN_REQUEST_WHY, skip_code="own_request")
         return row
     not_fresh: list[str] = []
@@ -1295,14 +1451,14 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             row["stale_original"] = True
         modes = (["low"] if low_headers else []) + (["unauth"] if job["unauth"] else [])
         if job.get("swap"):
-            if apply_replacements(base, repl)[1]:
+            if apply_replacements(base, repl, agent)[1]:
                 modes.append("swap")
             else:
-                row["swap_skipped"] = "no replacement matched this request"
+                row["swap_skipped"] = row.get("replace_skipped") or "no replacement matched this request"
         for mode in modes:
             row[mode] = {"status": None, "len": None, "verdict": "unknown", "reason": why, "snippet": ""}
         return row
-    rbase, changed = apply_replacements(base, repl)
+    rbase, changed = apply_replacements(base, repl, agent)
 
     def judged(*args, **kw):
         # the pattern that says "denied" gave up: a "bypassed" verdict would rest on a check that never ran
@@ -1341,13 +1497,18 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             return v, f"{OTHER_VALUES_WHY}: {item}"
         return "unknown", f"same page, but the low user got other values (probably their own record): {item}"
 
-    def as_sent(v, why, sent, low):
+    def as_sent(v, why, sent, low, r):
         # what the low / unauthenticated replay really carried decides what its answer can show
         if v == "bypassed" and (left := carried(sent)):
             return "unknown", f"the replay still carried a credential of the original ({', '.join(left)}): proves nothing"
         if v == "enforced" and low and missing:
             return "unknown", (f"{why}; but {', '.join(missing)} was removed and the low-privileged session has none: the "
                                "denial may only mean that this header is missing (add the low user's value)")
+        to_login = r.status in REDIRECTS and LOGIN_HINT.search(r.header("location"))
+        if v == "enforced" and low and no_csrf and r.status != 401 and not to_login:
+            return "unknown", (f"{why}; but the low-privileged session has no CSRF token of its own for {', '.join(no_csrf)}: the "
+                               "denial may only mean that (add the low user's token, or take the session from a request that "
+                               "carries it)")
         if v == "enforced" and not low and (keys := [k for k in missing if _CLIENT_KEY.search(k)]):
             return "unknown", (f"{why}; but {', '.join(keys)} was removed too: if every client sends this key, the denial says "
                                "nothing about the login (name the header in low_header_names if it is a personal credential)")
@@ -1375,7 +1536,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         v, why = judged(orig, r, enforce_rx, swapped, payloads, baseline, own, base.url, orig2=second,
                         self_scope=self_scope)
         if sent is not None:        # None: the privileged session's own replay
-            v, why = as_sent(v, why, sent, low)
+            v, why = as_sent(v, why, sent, low, r)
         if low and not swapped:
             v, why = await with_own_values(r, *not_mine(v, why))
         v, why, member = as_member(v, why, sent, swapped) if low else (v, why, {})
@@ -1406,7 +1567,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             elif (base.method.upper() in SAFE_METHODS and not write) or job.get("baseline_unsafe"):
                 lbase, swapped_csrf = swap_body_csrf(base, csrf_body)
                 baseline = await send(lbase.url, cleaned(lbase.headers) + low_headers, lbase.body)
-                bv, bwhy = as_sent(*judged(orig, baseline, enforce_rx, url=base.url), lbase, True)
+                bv, bwhy = as_sent(*judged(orig, baseline, enforce_rx, url=base.url), lbase, True, baseline)
                 bv, bwhy = await with_own_values(baseline, *not_mine(bv, bwhy))
                 bv, bwhy, member = as_member(bv, bwhy, lbase)
                 row["low_baseline"] = {"status": baseline.status, "len": len(baseline.text), "verdict": bv, "reason": bwhy, **member,
@@ -1448,10 +1609,10 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                "tentative" if (public and not changed) or why.startswith((SMALL_DIFF_WHY, OTHER_VALUES_WHY)) else "firm")
     if job.get("swap"):
         if not changed:
-            row["swap_skipped"] = "no replacement matched this request"
+            row["swap_skipped"] = row.get("replace_skipped") or "no replacement matched this request"
         else:
             # the original's session, or the fresh one: also when the original itself was judged from History
-            sbase = swap_body_csrf(apply_replacements(pbase, repl)[0], priv_csrf)[0]
+            sbase = swap_body_csrf(apply_replacements(pbase, repl, agent)[0], priv_csrf)[0]
             if priv_headers:
                 row["priv_session"] = fresh_names
             r = await send(sbase.url, sbase.headers, sbase.body)

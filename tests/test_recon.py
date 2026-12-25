@@ -288,7 +288,7 @@ def test_probe_redirect_hop_outside_the_allow_list_is_not_followed(api, wire):
         host = f"127.0.0.1:{wire.port}"
         st = _probe(api, [host], follow_redirects=True, schemes=["http"], allowed_hosts=["127.0.0.1"])
         row = st["rows"][0]
-        assert row["status"] is None and "allow-list" in row["error"]
+        assert row["status"] == 302 and "allow-list" in row["redirect_refused"]
         assert not any(b"GET /secret" in q for q in wire.requests)       # the hop was never requested
         st = _probe(api, [host], follow_redirects=True, schemes=["http"], allowed_hosts=["127.0.0.1", "localhost"])
         assert st["rows"][0]["status"] == 200                              # allowed: followed
@@ -311,7 +311,7 @@ def test_mcp_probe_hosts_passes_the_allow_list_to_the_job(api, wire, monkeypatch
         wire.responses[b"GET / "] = _resp(b"", "302 Found", f"Location: http://localhost:{wire.port}/secret\r\n")
         wire.responses[b"GET /secret"] = _resp(b"<title>Secret</title>")
         out = mcp_server.probe_hosts(hosts=[f"127.0.0.1:{wire.port}"], rps=0, schemes=["http"], follow_redirects=True)
-        assert out["live"] == 0 and "allow-list" in out["rows"][0]["error"]
+        assert out["live"] == 1 and "allow-list" in out["rows"][0]["redirect_refused"]
         assert not any(b"GET /secret" in q for q in wire.requests)
     finally:
         config.save(before)
@@ -324,7 +324,7 @@ def test_refused_redirect_hop_keeps_the_hops_that_were_sent(api, wire, probe_sco
     before = {f["id"] for f in _history(api)}
     st = _probe(api, [host], schemes=["http"], follow_redirects=True)
     row = st["rows"][0]
-    assert row["status"] is None and row["error"]            # the chain failed at the refused hop
+    assert row["status"] == 302 and row["redirect_refused"]  # the last answer before the refused hop
     assert not any(b"localhost" in q or b"/out" in q for q in wire.requests)
     new = [f for f in _history(api) if f["id"] not in before]
     by_path = {f["path"]: f for f in new}

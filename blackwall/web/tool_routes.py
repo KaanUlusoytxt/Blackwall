@@ -401,8 +401,8 @@ async def api_paramminer(body: MinerIn):
                         batch=max(1, min(body.batch, 100)), delay_ms=max(0, body.delay_ms),
                         extra_params=[p.strip() for p in body.extra_params if p.strip()], url=base.url)
 
-    def report(itype, point, payload, evidence, r):
-        _record_tool_issue(job, itype, base.url, point, f"{payload}\n{evidence}", r, fid)
+    def report(itype, point, payload, evidence, r, confidence="firm"):
+        _record_tool_issue(job, itype, base.url, point, f"{payload}\n{evidence}", r, fid, confidence)
 
     async def run():
         async with _tool_client() as client:

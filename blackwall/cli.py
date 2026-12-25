@@ -101,7 +101,8 @@ def run_headless(args: argparse.Namespace) -> int:
     host = args.listen_host
     try:
         launch.claim_instance(host, args.web_port, args.proxy_port, args.agent_proxy_port)
-    except launch.AlreadyRunning as exc:
+        launch.check_database()
+    except (launch.AlreadyRunning, launch.NoDatabase) as exc:
         print(exc, file=sys.stderr)
         return 1
 

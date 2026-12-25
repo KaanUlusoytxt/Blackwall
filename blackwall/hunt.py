@@ -34,7 +34,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from blackwall import cage
+from blackwall import cage, cli
 from blackwall.hunt_agent import DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV
 
 EXIT_REFUSED = cage.EXIT_REFUSED
@@ -115,8 +115,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", metavar="DIR",
                    help="run directory; must not exist yet or be empty (default ~/blackwall-hunts/<time>-<host>-<id>/)")
     p.add_argument("--engine", help=f"engine API URL (default env BLACKWALL_URL or {cage.DEFAULT_ENGINE})")
-    p.add_argument("--proxy-port", type=int, default=int(os.environ.get("PROXY_PORT", "8080") or 8080),
+    p.add_argument("--proxy-port", type=int, default=cli._env_int("PROXY_PORT", 8080),
                    help="Blackwall's proxy port (default 8080, env PROXY_PORT)")
+    p.add_argument("--agent-proxy-port", type=int, default=None, metavar="N",
+                   help="agent listener port (default: proxy port + 1, env AGENT_PROXY_PORT)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
     return p
 
@@ -394,6 +396,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     # the cage itself; PYTHONPATH lets the caged python find `blackwall` through the bound package directory.
     cage_args = cage.build_parser().parse_args([
         "--engine", engine, "--proxy-port", str(args.proxy_port),
+        *(["--agent-proxy-port", str(args.agent_proxy_port)] if args.agent_proxy_port else []),
         "--workdir", str(work_dir), "--clean-env", "--env-keep", "PYTHONPATH",
         *(["--env-keep", "ANTHROPIC_API_KEY"] if auth == "api-key"
           # (dev) a long-lived `claude setup-token` token needs no refresh; else the login file only

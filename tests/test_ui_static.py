@@ -93,7 +93,7 @@ def test_retest_button_can_send_a_session_flow_and_shows_the_verdict():
     body = _fn(app, 'const b = agBtn(t("ag.retest")', "agLoadFindings();")
     assert "session_from_flow_id: n" in body             # a human can give the fresh session an IDOR proof needs
     assert 'body: "{}"' not in body
-    assert '$("#ag-state").textContent' in body and "d.reason" in body and "agDetail(d)" in body
+    assert 'stateLine("#ag-state"' in body and "d.reason" in body and "agDetail(d)" in body
     dec = _fn(app, "async function agDecide(id, verb) {", "\n}\n")
     assert "res.ok" in dec and "agDetail(d)" in dec        # a second "approve" (409) says why
 

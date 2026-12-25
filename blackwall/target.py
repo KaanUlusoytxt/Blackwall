@@ -21,7 +21,7 @@ import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
-from urllib.parse import quote, unquote, urldefrag, urlencode, urljoin, urlsplit
+from urllib.parse import quote, unquote, urldefrag, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -91,13 +91,15 @@ class _Extractor(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
-        if tag == "base" and a.get("href"):
+        if tag == "base" and "href" in a and self.base is None:        # the first one counts
             self.base = a["href"]
         if tag in ("a", "area") and a.get("href"):
             self.links.append((a["href"], "link"))
         elif tag == "link" and a.get("href"):
             self.links.append((a["href"], "resource"))
-        elif tag in ("img", "iframe", "frame", "source", "embed") and a.get("src"):
+        elif tag in ("iframe", "frame") and a.get("src"):       # a page of its own, as for the browser crawl
+            self.links.append((a["src"], "link"))
+        elif tag in ("img", "source", "embed") and a.get("src"):
             self.links.append((a["src"], "resource"))
         elif tag == "script":
             self._in_script = True
@@ -197,11 +199,17 @@ def _path_of(url: str) -> str:
         return ""
 
 
+def with_path(url: str) -> str:
+    """``http://h`` as ``http://h/``: the same request, so it must be the same address."""
+    sp = urlsplit(url)
+    return url if sp.path or not sp.netloc else urlunsplit(sp._replace(path="/"))
+
+
 def wire_url(url: str) -> str:
     """``url`` in the spelling httpx (and a browser) requests it: letters outside ASCII and spaces percent-encoded,
-    the host in its ``xn--`` form. A URL httpx refuses stays as it is."""
+    the host in its ``xn--`` form, never without a path. A URL httpx refuses stays as it is."""
     try:
-        return str(httpx.URL(url))
+        return with_path(str(httpx.URL(url)))
     except (httpx.InvalidURL, ValueError):
         return url
 
@@ -212,8 +220,9 @@ def resolve(base: str, raw: str) -> Optional[str]:
     raw = (raw or "").strip()
     if not raw or raw.startswith(("javascript:", "mailto:", "tel:", "data:", "#")):
         return None
+    head = re.split(r"[?#]", raw, maxsplit=1)[0]
     try:
-        u = urldefrag(urljoin(base, raw))[0]
+        u = urldefrag(urljoin(base, head.replace("\\", "/") + raw[len(head):]))[0]      # as a browser reads "\\"
         urlsplit(u)
     except ValueError:
         return None
@@ -221,22 +230,25 @@ def resolve(base: str, raw: str) -> Optional[str]:
 
 
 # -- site map --------------------------------------------------------------------
+def _decoded(body: bytes, ctype: str) -> str:
+    """The body as text, read in the charset the answer declares."""
+    from blackwall import passive
+    return passive.shown_text(body, ctype, MAX_PARSE)
+
+
 def _flow_text(row) -> tuple[str, str]:
     from blackwall import db
     headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
     ctype = next((str(v).lower() for k, v in headers if str(k).lower() == "content-type"), "")
     body, _ = db.decode_content(row["resp_body"], headers)
-    if not body:
-        return ctype, ""
-    try:
-        return ctype, body[:MAX_PARSE].decode("utf-8")
-    except UnicodeDecodeError:
-        return ctype, body[:MAX_PARSE].decode("latin-1")
+    return ctype, _decoded(body, ctype) if body else ""
 
 
 def analyze_new(conn, batch: int = 500) -> int:
     """Parse responses not analysed yet; record discovered links. Returns how many."""
+    from blackwall import project
     init(conn)
+    since = project.generation()
     row = conn.execute("SELECT value FROM target_meta WHERE key='analyzed_upto'").fetchone()
     upto = int(row["value"]) if row else 0
     rows = conn.execute(
@@ -245,11 +257,16 @@ def analyze_new(conn, batch: int = 500) -> int:
     for r in rows:
         # Progress is saved before each flow is parsed, so one bad flow (an error, or a
         # process killed mid-parse) is skipped next time instead of redoing the batch.
-        conn.execute("INSERT INTO target_meta (key, value) VALUES ('analyzed_upto', ?)"
-                     " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(r["id"]),))
+        with project.storing(conn, since) as same:
+            conn.execute("INSERT INTO target_meta (key, value) VALUES ('analyzed_upto', ?)"
+                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(r["id"]),))
+        if not same:                # another project was opened: these flows are not its own
+            return 0
         ctype, text = _flow_text(r)
         if text:
-            record_links(conn, parse_response(r["url"], ctype, text)["links"], r["id"])
+            links = parse_response(r["url"], ctype, text)["links"]
+            with project.storing(conn, since):
+                record_links(conn, links, r["id"])
     return len(rows)
 
 
@@ -281,8 +298,12 @@ def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int])
         path = sp.path or "/"
         if sp.query:
             path += "?" + sp.query
-        conn.execute("INSERT OR IGNORE INTO discovered (url, host, path, kind, source_flow, created_at)"
-                     " VALUES (?,?,?,?,?,?)", (url, sp.hostname.lower(), path, kind, source_flow, now))
+        # A link without a source (the browser crawl's) gets the flow it is found in later: an agent is shown only
+        # links whose source it may read.
+        conn.execute("INSERT INTO discovered (url, host, path, kind, source_flow, created_at) VALUES (?,?,?,?,?,?)"
+                     " ON CONFLICT(url) DO UPDATE SET source_flow=excluded.source_flow"
+                     " WHERE discovered.source_flow IS NULL AND excluded.source_flow IS NOT NULL",
+                     (url, sp.hostname.lower(), path, kind, source_flow, now))
 
 
 def _default_port(scheme: Optional[str]) -> int:
@@ -555,7 +576,8 @@ def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> li
         to = resolve(url, resp.headers.get("location", ""))
         if to:
             nexts.append((to, "link"))
-    parsed = parse_response(url, resp.headers.get("content-type", "").lower(), _text(resp))
+    ctype = resp.headers.get("content-type", "").lower()
+    parsed = parse_response(url, ctype, _decoded(resp.content, ctype))
     record_links(conn, parsed["links"], fid)
     nexts += parsed["links"]
     if job["submit_get_forms"]:
@@ -569,7 +591,7 @@ def _page_links(conn, job: dict, url: str, resp: httpx.Response, fid: int) -> li
 async def crawl(job: dict) -> None:
     """BFS crawl. ``job`` holds the settings and receives progress/results."""
     from blackwall import db, httpsend
-    start = job["start_url"]
+    start = with_path(urldefrag(job["start_url"])[0])        # the fragment is never sent to a server
     host = urlsplit(start).hostname
     excluded = exclude_matcher(job["exclude"], whole_url=bool(job.get("agent")))
     seen = {start}
@@ -696,6 +718,14 @@ def _length_without(body: bytes, names: list[str]) -> int:
     return len(body)
 
 
+LIMITED_STOP = 10            # answers of a rate limit in a row that end a content discovery
+
+
+def _limited(resp: httpx.Response, base_status: Optional[int] = None) -> bool:
+    """Did the target refuse to answer for now? That says nothing about the path."""
+    return resp.status_code == 429 or (resp.status_code == 503 != base_status and "retry-after" in resp.headers)
+
+
 async def discover(job: dict) -> None:
     from blackwall import db, httpsend
     lock = asyncio.Lock()
@@ -705,6 +735,21 @@ async def discover(job: dict) -> None:
     exts = job["extensions"] or [""]
 
     scanned: set[str] = set()
+    in_a_row = 0
+
+    def untested(resp: httpx.Response, base_status: Optional[int], url: str) -> bool:
+        """Is ``resp`` the target's rate limit? Then the path was not tested, and after several the run ends."""
+        nonlocal in_a_row
+        if not _limited(resp, base_status):
+            in_a_row = 0
+            return False
+        in_a_row += 1
+        job["errors"].append(f"{url}: not tested, the target limits the rate ({resp.status_code})")
+        if in_a_row >= LIMITED_STOP and job["state"] == "running":
+            job["state"] = "error"
+            job["error"] = (f"stopped at {url}: the target limits the rate ({resp.status_code}). Words after it were not "
+                            "tried. Start again later, with a delay between the requests.")
+        return True
 
     async def baseline(client, base: str, ext: str, tail: str = "") -> _Fingerprint:
         """What a random path with this extension answers. ``tail``: "/" for a directory."""
@@ -712,6 +757,8 @@ async def discover(job: dict) -> None:
         name = token + (("." + ext) if ext else "")
         await _pace(job, lock)
         resp, _ = await _fetch(client, "discovery", base + name + tail, job)
+        if resp.status_code == 429:
+            raise RuntimeError("the target limits the rate (429)")
         body = resp.content
         for n in _spellings(name):
             body = body.replace(n.encode(), b"")
@@ -773,6 +820,8 @@ async def discover(job: dict) -> None:
                     job["errors"].append(f"{url}: {type(exc).__name__}")
                     return
                 job["done"] += 1
+                if untested(resp, fps[ext][0], url):
+                    return
                 why = _cut(resp) if resp.status_code != 404 else None
                 if why:
                     job["errors"].append(f"{url}: {why}")
@@ -831,6 +880,8 @@ async def discover(job: dict) -> None:
                     break
                 except Exception as exc:  # noqa: BLE001
                     job["errors"].append(f"{ru}: {type(exc).__name__}")
+                    continue
+                if untested(resp, None, ru):
                     continue
                 try:
                     if any(h["url"] == ru for h in job["hits"]) or not await listed_is_hit(resp, ru):

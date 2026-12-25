@@ -83,6 +83,8 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         if (r.get("low_baseline") or {}).get("member"):     # a swapped run: the read of the original ids was no issue
             row["low_baseline"] = cell(r["low_baseline"])
             members += 1
+        if r.get("replace_skipped"):
+            row["replace_skipped"] = r["replace_skipped"]
         if r.get("swap_skipped"):
             row["swap_skipped"] = r["swap_skipped"]
         summary["requests"] += 1
@@ -242,6 +244,9 @@ def run_authz(
     client sends). A key that both sessions send with the same value stays in the unauth replay (the reason says so). A credential in
     the URL or body (access_token, api_key, ...) cannot be removed: a "same content" replay that still
     carried it is "unknown".
+    A state-changing request with a CSRF token (header, body or query) for which the low session has none of its own: a
+    denied low replay is "unknown" and names the field (add the low user's token in low_headers, or take
+    low_from_flow_id from a request that carries it). A GraphQL answer with "errors" and data is "unknown" too.
     The original is re-sent (as the privileged user) only for GET/HEAD/OPTIONS. For POST/PUT/PATCH/
     DELETE the response recorded in History is used instead (a re-send would change the target's
     state and skew the comparison); without a recorded response the flow is "skipped". Row
@@ -300,7 +305,9 @@ def run_authz(
             bot-check cookies (cf_clearance, datadome, ...): the verdict compares whole sessions, so the
             session is replayed as recorded.
         unauth: also replay without Cookie/Authorization.
-        replace: list of {"from": str, "to": str} literal substitutions (exactly these keys; "to" may be "").
+        replace: list of {"from": str, "to": str} literal substitutions (exactly these keys; "to" may be ""), all
+            applied at once: a new value is not replaced again, so two ids can be exchanged.
+            A request that holds a password is sent without them (`replace_skipped` in its row).
         swap_with_privileged: third replay: original session + replaced ids (needs replace).
         resend_original: also re-send state-changing originals (POST/PUT/PATCH/DELETE) instead of
             using History's response. DANGEROUS: it repeats the privileged action on the target.
@@ -317,7 +324,7 @@ def run_authz(
             (over 20000 rows of that host) is not read to its end: truncated=true and rows_not_examined.
             Requests stored under host whose URL names another host are left out and counted in
             other_host_not_tested; name them in flow_ids to test them. Requests with the same endpoint and
-            parameter names are tested once: merged_duplicates counts the others (with host: those with other
+            parameter names (and, for GraphQL and JSON-RPC, the same operation) are tested once: merged_duplicates counts the others (with host: those with other
             values).
         max_wait: max seconds to wait for the job (it keeps running; poll with get_authz_job).
         enforced_snippets: also show the body snippet of "enforced" replays (default False: status, len,

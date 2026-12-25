@@ -14,6 +14,7 @@ interesting HTML comments, JWTs, missing Content-Type.
 """
 from __future__ import annotations
 
+import calendar
 import codecs
 import hashlib
 import json
@@ -21,6 +22,7 @@ import logging
 import re
 import sqlite3
 import time
+from email.utils import parsedate_tz
 from itertools import islice
 from typing import Callable, Iterator, Optional
 from urllib.parse import parse_qsl, urljoin, urlsplit
@@ -122,7 +124,7 @@ CATALOG: dict[str, dict] = {
         "fix": ("Yönlendirme hedefini izin listesine göre doğrulayın; Repeater'da dış bir alan adıyla test edin.",
                 "Validate redirect targets against an allow-list; test with an external domain in Repeater.")},
     "mixed-content": {"sev": "low", "name": ("Karışık içerik", "Mixed content"),
-        "desc": ("HTTPS sayfa HTTP üzerinden script/stil yüklüyor.", "An HTTPS page loads scripts/styles over HTTP."),
+        "desc": ("HTTPS sayfa HTTP üzerinden script, stil ya da çerçeve yüklüyor.", "An HTTPS page loads scripts, styles or frames over HTTP."),
         "fix": ("Tüm kaynakları HTTPS'ten yükleyin.", "Load every resource over HTTPS.")},
     "directory-listing": {"sev": "low", "name": ("Dizin listeleme açık", "Directory listing enabled"),
         "desc": ("Sunucu dizin içeriğini listeliyor.", "The server lists directory contents."), "fix": ("Dizin listelemeyi kapatın.", "Disable directory listing.")},
@@ -243,9 +245,7 @@ _FORM_OPEN = re.compile(r"(?i)<form\b")
 _FORM_CLOSE = re.compile(r"(?i)</form>")
 _INPUT_OPEN = re.compile(r"(?i)<input")
 _PASSWORD_TYPE = re.compile(r"(?i)type\s*=\s*[\"']?password")
-_SCRIPT_LINK_OPEN = re.compile(r"(?i)<(script|link)\b")
-_HTTP_SRC = re.compile(r"(?i)(src|href)\s*=\s*[\"']http://[^\"']+")
-_REL = re.compile(r"(?i)(?<![\w-])rel\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]*))")
+_HTTP_SRC = re.compile(r"(?i)(?:src|href)\s*=[\s\"']*http:")       # cheap: is there anything to read the tags for
 # <link rel> values the browser does not fetch (navigation / metadata, or only a connection is opened)
 _REL_NOT_FETCHED = {"alternate", "author", "bookmark", "canonical", "dns-prefetch", "external", "help", "license",
                     "me", "next", "nofollow", "noopener", "noreferrer", "pingback", "preconnect", "prev",
@@ -253,13 +253,50 @@ _REL_NOT_FETCHED = {"alternate", "author", "bookmark", "canonical", "dns-prefetc
                     "openid.delegate", "openid2.provider", "openid2.local_id", "hub", "webmention", "home"}
 
 
-def _fetched(tag: str) -> bool:
+def _fetched(rel: str) -> bool:
     """False for a <link> whose rel values are all ones the browser does not load."""
-    if not tag[1:5].lower() == "link":
-        return True
-    m = _REL.search(tag)
-    rels = (m.group(1) or m.group(2) or m.group(3) or "").lower().split() if m else []
+    rels = rel.lower().split()
     return not rels or not set(rels) <= _REL_NOT_FETCHED
+
+
+def _mixed_content(text: str) -> Optional[str]:
+    """The first <script>, <iframe> or fetched <link> of an https page with an http address: its text up to the end of the address."""
+    if not _HTTP_SRC.search(text):
+        return None
+    for name, attrs in _start_tags(text):
+        attr = {"script": "src", "iframe": "src", "link": "href"}.get(name)
+        url = unescape(attrs.get(attr, "")).strip() if attr else ""
+        if url[:7].lower() == "http://" and (name != "link" or _fetched(attrs.get("rel", ""))) \
+                and not (name == "iframe" and "srcdoc" in attrs):
+            at = text.find(attrs[attr])
+            tag = text[text.rfind("<", 0, at):at] + attrs[attr]
+            # (the address may stand in another tag first, or after a "<" or ">" in an earlier value)
+            return tag if re.match(rf"(?i)<{name}\b[^>]*\Z", tag) else f'<{name} {attr}="{url}'
+    return None
+
+
+def _cookie_deleted(attrs: list[str], sent_at: float) -> bool:
+    """Whether a Set-Cookie removes the cookie: Max-Age (it wins over Expires, the last one counts) of 0 or less, or an
+    Expires that had passed when the answer was sent. Values no browser understands say nothing."""
+    age = until = None
+    for a in attrs:
+        name, _, value = (x.strip() for x in a.partition("="))
+        if name == "max-age" and re.fullmatch(r"-?[0-9]+", value):
+            age = value
+        elif name == "expires" and (when := _http_date(value)) is not None:
+            until = when
+    if age is not None:
+        return age.startswith("-") or not age.strip("0")
+    return until is not None and until <= sent_at
+
+
+def _http_date(value: str) -> Optional[float]:
+    """An HTTP date (also ``Thu, 01-Jan-1970``) as seconds, None if it is none. It is always GMT."""
+    try:
+        t = parsedate_tz(value)
+        return calendar.timegm((*t[:6], 0, 0, 0)) if t else None
+    except (ValueError, OverflowError, IndexError, TypeError):
+        return None
 
 
 def _is_session_cookie(name: str) -> bool:
@@ -482,11 +519,11 @@ def check_flow(f: dict) -> list[dict]:
             add("nosniff-missing", "", "", url, where="/")
 
     # cookies
+    sent_at = _http_date(_h1(rh, "date")) or f.get("created_at") or time.time()
     for sc in _h(rh, "set-cookie"):
         name = sc.split("=", 1)[0].strip()
         attrs = [a.strip().lower() for a in sc.split(";")[1:]]
-        deleting = any(a.startswith("max-age=0") or a.startswith("expires=thu, 01 jan 1970") for a in attrs)
-        if deleting or not name:
+        if not name or _cookie_deleted(attrs, sent_at):
             continue
         if scheme == "https" and "secure" not in attrs:
             add("cookie-secure", name, sc[:200], f"cookie: {name}", where="/")
@@ -628,8 +665,7 @@ def check_flow(f: dict) -> list[dict]:
                 if pw and not re.search(r"(?i)autocomplete\s*=\s*[\"']?(off|new-password)", pw + attrs):
                     add("password-autocomplete", path, pw[:200])
             if scheme == "https":
-                m = _tag_with(sample, _SCRIPT_LINK_OPEN, _HTTP_SRC, closed=False, accept=_fetched)
-                if m:
+                if m := _mixed_content(sample):
                     add("mixed-content", path, m[:200])
     return out
 
@@ -701,15 +737,47 @@ def _utf16(body: bytes, declared: str) -> Optional[str]:
         return None
 
 
-def _other_charset(body: bytes, declared: str) -> tuple[str, str]:
+def _other_charset(body: bytes, declared: str, was_cut: bool = False) -> tuple[str, str]:
     """(text, charset) of a body that is no UTF-8: the declared charset if it can read the body, else latin-1."""
     try:
         name = codecs.lookup(declared).name
         if name not in ("idna", "punycode", "utf-8") and not name.startswith("utf-16"):
-            return body.decode(name), name      # refuses codecs that are no charset ("hex", ...)
+            try:
+                return body.decode(name), name      # refuses codecs that are no charset ("hex", ...)
+            except UnicodeDecodeError as exc:
+                if not was_cut or exc.start < len(body) - 4:
+                    raise
+                return body[:exc.start].decode(name), name          # only the character at the cut is broken
     except Exception:  # noqa: BLE001 - the target chose the name
         pass
     return body.decode("latin-1"), "latin-1"
+
+
+def page_text(body: Optional[bytes], content_type: str, limit: int = 1_000_000) -> tuple[str, bytes, str]:
+    """(text, bytes, charset) of the first ``limit`` bytes of a body, without half a character at the cut. The charset
+    is "" for UTF-8 and UTF-16, else the declared one if it can read the body, else latin-1."""
+    cut = (body or b"")[:limit]
+    m = re.search(r"(?i)charset\s*=\s*[\"']?([^\s;\"']+)", content_type)
+    declared = m[1] if m else ""
+    if (wide := _utf16(cut, declared)) is not None:
+        return wide, cut, ""
+    try:
+        # a character split by the cut is left out; it does not make the page "not UTF-8"
+        dec = codecs.getincrementaldecoder("utf-8")()
+        text = dec.decode(cut, final=len(body or b"") <= limit)
+        return text, cut[:len(cut) - len(dec.getstate()[0])], ""        # nor for a plugin, which reads the bytes
+    except UnicodeDecodeError:
+        text, charset = _other_charset(cut, declared, len(body or b"") > limit)
+        return text, cut, charset
+
+
+def shown_text(body: bytes, content_type: str, limit: int) -> str:
+    """``page_text`` for links and titles: a page declared as UTF-8 keeps its other letters when one byte is broken, as
+    in a browser, and no half surrogate pair (utf-7 can hold them) is left, which SQLite refuses."""
+    text, cut, charset = page_text(body, content_type, limit)
+    if charset == "latin-1" and re.search(r"(?i)charset\s*=\s*[\"']?utf-?8\b", content_type):
+        text = cut.decode("utf-8", "replace")
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 def flow_for_check(row) -> dict:
@@ -717,20 +785,9 @@ def flow_for_check(row) -> dict:
     resp_headers = json.loads(row["resp_headers"]) if row["resp_headers"] else []
     plain = row["resp_plain"] if "resp_plain" in row.keys() else None
     body = plain if plain is not None else db.decode_content(row["resp_body"], resp_headers)[0]
-    text, cut, charset = "", (body or b"")[:1_000_000], ""
-    declared = re.search(r"(?i)charset\s*=\s*[\"']?([^\s;\"']+)", _h1(resp_headers, "content-type"))
-    if (wide := _utf16(cut, declared[1] if declared else "")) is not None:
-        text = wide
-    elif body:
-        try:
-            # a character split by the cut is left out; it does not make the page "not UTF-8"
-            dec = codecs.getincrementaldecoder("utf-8")()
-            text = dec.decode(cut, final=len(body) <= 1_000_000)
-            cut = cut[:len(cut) - len(dec.getstate()[0])]        # nor for a plugin, which reads the bytes
-        except UnicodeDecodeError:
-            text, charset = _other_charset(cut, declared[1] if declared else "")
+    text, cut, charset = page_text(body, _h1(resp_headers, "content-type"))
     return {"id": row["id"], "url": row["url"], "scheme": row["scheme"], "host": row["host"],
-            "path": row["path"], "method": row["method"], "source": row["source"],
+            "path": row["path"], "method": row["method"], "source": row["source"], "created_at": row["created_at"],
             "req_headers": json.loads(row["req_headers"]) if row["req_headers"] else [],
             "req_body": row["req_body"], "status_code": row["status_code"],
             "resp_headers": resp_headers, "resp_text": text, "resp_bytes": cut,
@@ -834,6 +891,24 @@ def scan_new(conn, batch: int = 300) -> int:
 def reset(conn) -> None:
     init(conn)
     conn.execute("DELETE FROM scan_meta WHERE key='passive_upto'")
+
+
+def clear(conn) -> int:
+    """Delete every issue and count every stored flow as scanned, together: a batch that is running notices the moved
+    bookmark and records nothing. Returns how many issues there were."""
+    init(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        n = conn.execute("DELETE FROM issues").rowcount
+        last = conn.execute("SELECT MAX(id) FROM flows").fetchone()[0] or 0
+        if last > int(_bookmark(conn) or 0):
+            conn.execute("INSERT INTO scan_meta (key, value) VALUES ('passive_upto', ?)"
+                         " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(last),))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return n
 
 
 def list_issues(conn, lang: str = "tr", host: Optional[str] = None,

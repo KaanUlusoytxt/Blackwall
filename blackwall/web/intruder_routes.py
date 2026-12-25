@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, raw, rawrequest, session, tools
-from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, _agent_names_or_403, _ascope_hook, _require_scope
+from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, TwoLanguageError, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
 
@@ -67,8 +67,8 @@ INTRUDER_HISTORY_EVERY = 1.0   # seconds after which fewer are written too
 def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> dict:
     """History row (db.insert_flows kwargs) for one Intruder request, as really sent."""
     u = req.url
-    body = resp.content
-    if len(body) > MAX_STORED_BODY:
+    body, note = resp.content, _cut_note(resp)
+    if note:
         body = body[:MAX_STORED_BODY]
     return dict(
         source="intruder", method=req.method, scheme=u.scheme, host=u.host,
@@ -77,7 +77,25 @@ def _intruder_flow(req: httpx.Request, resp: httpx.Response, started: float, dur
         req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
         req_body=req.content or None, status_code=resp.status_code, reason=resp.reason_phrase,
         resp_headers=list(resp.headers.multi_items()), resp_body=body, duration_ms=duration_ms,
-        error=resp.extensions.get("bw_cut"), created_at=started)
+        error=resp.extensions.get("bw_cut"), created_at=started, note=note)
+
+
+def _cut_note(resp: httpx.Response) -> Optional[str]:
+    """What the History row (and the result row) says when only the first part of the body is stored."""
+    size = len(resp.content)
+    return f"response body cut in History: first {MAX_STORED_BODY} of {size} bytes" if size > MAX_STORED_BODY else None
+
+
+def _failed_flow(req: httpx.Request, error: str, duration_ms: Optional[float]) -> dict:
+    """History row of a request that went out and got no (whole) answer, as Repeater stores it."""
+    u = req.url
+    return dict(
+        source="intruder", method=req.method, scheme=u.scheme, host=u.host,
+        port=u.port or (443 if u.scheme == "https" else 80),
+        path=httpsend.raw_target(str(u)).decode("ascii"), url=str(u), http_version=None,
+        req_headers=[(db.header_text(k), db.header_text(v)) for k, v in req.headers.raw],
+        req_body=req.content or None, duration_ms=duration_ms, error=error,
+        created_at=time.time() - (duration_ms or 0.0) / 1000.0)
 
 
 def _intruder_flows(req: httpx.Request, resp: httpx.Response, started: float, duration_ms: float) -> list[dict]:
@@ -94,7 +112,7 @@ def _intruder_flows(req: httpx.Request, resp: httpx.Response, started: float, du
 
 
 def _not_as_written(concrete: str) -> list[str]:
-    """Why the headers of this HTTP/1.1 request cannot go out as written (``rawrequest.raw_reasons``: two Host
+    """Why the headers of this request cannot go out as written (``rawrequest.raw_reasons``: two Host
     headers, Transfer-Encoding, a malformed header line). Repeater sends such a request byte for byte; here it would
     be changed silently, so the row fails with the reason instead. The request line is not judged: Intruder reads
     it more freely (a payload with spaces, no version, an absolute URL)."""
@@ -128,9 +146,39 @@ def _concrete(segments: list[str], values: list[str], in_body: list[bool]) -> st
     return tools.build_request(segments, [_keep_cr(v) if b else v for v, b in zip(values, in_body)])
 
 
+def _payload_cookies(segments: list[str], values: list[str], only: Optional[int] = None) -> frozenset:
+    """Names of the request's cookies that a payload is in (its value or its name): a session macro's cookie of that
+    name must not take the payload's place. ``only``: the one position that has a payload (sniper); the others hold
+    their own text, and a login macro may renew a session cookie there."""
+    start, end = "\ue000", "\ue001"         # around each payload; private use characters, in no real request
+    text = tools.build_request(segments, [v if only not in (None, i) else start + v + end for i, v in enumerate(values)])
+    text = "GET / HTTP/1.1\n" + text.replace("\r\n", "\n").lstrip("\n").partition("\n")[2]      # only the headers matter
+    names, inside = set(), False
+    for k, v in tools.parse_request(text)[2]:
+        for part in v.split(";") if k.strip(start + end).lower() == "cookie" else ():
+            if inside or start in part:
+                names.add(part.replace(start, "").replace(end, "").strip(tools.HTTP_WS).partition("=")[0])
+            inside = part.rfind(start) > part.rfind(end) or inside and end not in part
+    return frozenset(names)
+
+
 _HTTP2 = ("HTTP/2", "HTTP/2.0")
 # There was no connection to the target the request could have gone out on.
 _NOT_CONNECTED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
+# ... or it was refused on this side before its first byte.
+_NOT_SENT = (*_NOT_CONNECTED, httpx.LocalProtocolError, netguard.AgentBlocked)
+
+
+def _half_character(values: list[str]) -> bool:
+    """Is there half an emoji (a lone surrogate) in one of these texts? No request and no answer can carry it."""
+    try:
+        "\0".join(values).encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+HALF_CHARACTER = "the request, a payload or a search text holds half a character (a lone surrogate); nothing was sent"
 
 
 def _marked_line(segments: list[str]) -> bool:
@@ -196,10 +244,12 @@ def _not_kept(job: dict, index: int) -> str:
     return "(no longer kept, to save memory)"
 
 
-def _intruder_flush(rows: list[dict]) -> Optional[list[int]]:
-    """Write one batch; returns the new flow ids in row order, or None when they cannot be told for sure."""
-    conn = db.connect()
-    try:
+def _intruder_flush(rows: list[dict], since: int) -> Optional[list[int]]:
+    """Write one batch, unless another project was opened after ``since`` (``project.generation``); returns the new
+    flow ids in row order, or None when they cannot be told for sure."""
+    with project.recording(since) as (conn, same):
+        if not same:
+            return None
         n = db.insert_flows(conn, rows)
         # One transaction holds the write lock for the whole batch, so its AUTOINCREMENT ids are consecutive
         # and end at last_insert_rowid(); checked against the table before they are handed out.
@@ -210,8 +260,6 @@ def _intruder_flush(rows: list[dict]) -> Optional[list[int]]:
         got = conn.execute("SELECT count(*) FROM flows WHERE id BETWEEN ? AND ? AND source = 'intruder'",
                            (first, last)).fetchone()[0]
         return list(range(first, last + 1)) if got == n else None
-    finally:
-        conn.close()
 
 
 def _prune_jobs() -> None:
@@ -279,11 +327,11 @@ async def _attack(job_id: str) -> None:
             flows = [flow for _, flow in batch]
             try:
                 try:
-                    ids = await asyncio.to_thread(_intruder_flush, flows)
+                    ids = await asyncio.to_thread(_intruder_flush, flows, generation)
                 except RuntimeError as exc:
                     if "cannot schedule new futures" not in str(exc):
                         raise
-                    ids = _intruder_flush(flows)          # Blackwall is closing: no worker thread any more
+                    ids = _intruder_flush(flows, generation)          # Blackwall is closing: no worker thread any more
                 for (res, _), fid in zip(batch, ids or ()):
                     res["flow_id"] = fid
             except Exception as exc:  # noqa: BLE001 — History is a convenience; the attack results stand
@@ -301,13 +349,13 @@ async def _attack(job_id: str) -> None:
             except asyncio.TimeoutError:
                 await flush_history()
 
-    async def went_out(_request: httpx.Request) -> None:
+    async def went_out(request: httpx.Request) -> None:
         row = _on_wire.get()
         if row is None:
             return
         row["tries"] += 1
         if not row["sent"]:
-            row["sent"] = True
+            row["sent"], row["request"] = True, request
             job["sent"] += 1
             job["in_flight"] += 1
 
@@ -360,16 +408,20 @@ async def _attack(job_id: str) -> None:
                             raise PermissionError("agent policy: a recursive grep payload contains a line break; "
                                                   "request not sent")
                     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
+                    why = _not_as_written(concrete)
+                    if why and job["http2"]:
+                        raise ValueError("HTTP/2 cannot carry this request as written (" + "; ".join(why)
+                                         + "); request not sent. Raw can (HTTP/2, malformed)")
+                    if why:
+                        raise ValueError("Intruder cannot send this request as written (" + "; ".join(why)
+                                         + "); request not sent. Repeater can send it byte for byte")
                     if job["http2"]:
-                        headers, _ = httpsend.strip_h2_headers(headers)
-                    else:
-                        why = _not_as_written(concrete)
-                        if why:
-                            raise ValueError("Intruder cannot send this request as written (" + "; ".join(why)
-                                             + "); request not sent. Repeater can send it byte for byte")
-                    if path == "*":
-                        raise ValueError("Intruder cannot send the request target '*' as written; request not sent. "
-                                         "Repeater can send it byte for byte")
+                        headers, dropped = httpsend.strip_h2_headers(headers)
+                        if dropped:
+                            result["session"] = ["HTTP/2: dropped connection-specific headers: " + ", ".join(dropped)]
+                    if not path.startswith(("/", "http://", "https://")):       # "/" would be put in front of it
+                        raise ValueError(f"Intruder cannot send the request target {path[:80]!r} as written; request "
+                                         "not sent. Repeater can send it byte for byte")
                     version = _line_version(concrete) if version_marked else None
                     if version and version not in (("HTTP/1.1", *_HTTP2) if job["http2"] else ("HTTP/1.1",)):
                         raise ValueError(f"Intruder cannot send the HTTP version {version[:40]!r}; request not sent. "
@@ -382,11 +434,13 @@ async def _attack(job_id: str) -> None:
                         body=body, follow_redirects=job["follow_redirects"],
                         verify_tls=job["verify_tls"], jar=job["use_jar"],
                         should_send=lambda: job["state"] != "cancelled",
+                        payload_cookies=_payload_cookies(
+                            segments, values, index * len(values) // len(cases) if job["attack"] == "sniper" else None),
                     )
                     if resp.extensions.get("bw_stream_note"):       # e.g. only part of the body was read
                         notes = [*notes, resp.extensions["bw_stream_note"]]
                     if notes:
-                        result["session"] = notes
+                        result["session"] = [*result.get("session", ()), *notes]
                     dur = _req.extensions.get("bw_elapsed", 0.0) * 1000.0
                     went = (resp.history or [resp])[0].http_version        # HTTP/2 is negotiated with the target
                     if version and (version in _HTTP2) != (went in _HTTP2):
@@ -429,6 +483,8 @@ async def _attack(job_id: str) -> None:
                         # the result row links to the request that carried the payload, not to a later hop
                         flows = _intruder_flows(_req, resp, time.time() - dur / 1000.0, dur)
                         history.extend(zip([result] + [{} for _ in flows[1:]], flows))
+                        if cut := _cut_note(resp):
+                            result["session"] = [*result.get("session", ()), cut]
                         if len(history) >= INTRUDER_HISTORY_BATCH:
                             await flush_history()
                 except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot
@@ -442,6 +498,8 @@ async def _attack(job_id: str) -> None:
                         result["duration_ms"] = took * 1000.0
                     if wire["tries"] == 1 and isinstance(exc, _NOT_CONNECTED):
                         job["sent"] -= 1
+                    if job["save_history"] and wire["sent"] and not (wire["tries"] == 1 and isinstance(exc, _NOT_SENT)):
+                        history.append((result, _failed_flow(wire["request"], result["error"], result["duration_ms"])))
                     _keep_exchange(job, index, sent_raw, f"ERROR: {result['error']}")
                 finally:
                     if wire["sent"]:
@@ -463,6 +521,8 @@ async def _attack(job_id: str) -> None:
                     try:
                         vals = [payloads.process_one(value, job["recursive"].get("processing") or [],
                                                      binary=in_body == [True]) or ""]
+                        if _half_character(vals):
+                            raise ValueError("the payload holds half a character (a lone surrogate)")
                     except Exception as exc:  # noqa: BLE001 - e.g. hex-decode of a value that is not hex
                         job["stopped"] = (f"payload processing failed for request {i} (value {value[:80]!r}): "
                                           f"{type(exc).__name__}: {exc}")
@@ -575,6 +635,10 @@ async def api_intruder_start(cfg: IntruderStart):
             f"Toplam istek sayısı {len(cases)}, üst sınır {MAX_REQUESTS}. "
             "Payload listelerini küçültün.",
         )
+
+    if _half_character([cfg.request_text, *cfg.grep, *cfg.grep_extract, *(v for c in cases for v in c)]):
+        raise TwoLanguageError(400, "İstekte, bir payload'da ya da arama metninde yarım bir karakter var (eşi olmayan "
+                                    "surrogate); hiçbir şey gönderilmedi", HALF_CHARACTER)
 
     if cfg.host:
         _require_scope(cfg.host)

@@ -313,7 +313,7 @@ def test_a_lost_dom_scan_does_not_come_back_over_the_next_one():
 
 def test_the_notes_of_the_forms_follow_the_language_and_still_go_away():
     out = _page(_SCOPE + """const see = () => state(); $("#scope-hosts").value = "typed.test"; await loadScope(); const en = see(); setLang("tr"); const tr = see();
-      $("#scope-hosts").value = "a.test"; await loadScope(); const gone = see(); $("#scope-hosts").value = "typed.test"; $("#rl-rps").value = "abc"; await saveScope(); const bad = see(); setLang("en"); done([en, tr, gone, see() === bad]);""")
+      $("#scope-hosts").value = "a.test"; await loadScope(); const gone = see(); $("#scope-hosts").value = "typed.test"; $("#rl-rps").value = "abc"; await saveScope(); const bad = see() === "⚠ " + t("rl.badRps", { v: "abc" }); setLang("en"); done([en, tr, gone, bad && see() === "⚠ " + t("rl.badRps", { v: "abc" })]);""")
     assert out == ["There are unsaved changes", "Kaydedilmemiş değişiklikler var", "", True]      # another message is not overwritten
 
 

@@ -51,6 +51,29 @@ def marker_in_request(r, marker: str) -> bool:
     return any(e.decode().rstrip("=") in raw for e in enc)
 
 
+_CHARSET_HEADER = re.compile(r"charset\s*=[\s\"']*([^\s\"';]+)", re.I)
+_CHARSET_PAGE = re.compile(rb"""<(?:meta|\?xml)\b[^>]*?(?:charset|encoding)\s*=\s*["']?\s*([\w.:-]+)""", re.I)
+
+
+def other_charset(marker: str, body: bytes, headers) -> str:
+    """Why a marker that a reader of the page sees is not found in ``body``: it is not ASCII and the page is in another
+    charset than UTF-8 (the one its Content-Type header or its own markup names). "" when that is not the reason. Only
+    the reason: matching in that charset would also need every rule about what the tester sent to read it."""
+    if marker.isascii():
+        return ""
+    names = [m[1] for k, v in headers or [] if str(k).lower() == "content-type" for m in [_CHARSET_HEADER.search(str(v))] if m]
+    names += [m[1].decode("ascii") for m in [_CHARSET_PAGE.search(body[:4096])] if m and m[1].isascii()]
+    for name in names[:1]:
+        try:
+            if codecs.lookup(name).name != "utf-8" and marker in body.decode(name, "replace"):
+                return (f"holds the marker in the charset {name[:40]}, but a proof compares UTF-8 text, and there a character "
+                        f"outside ASCII is other bytes: pick ASCII text (no accented letters) from the "
+                        f"same page")
+        except (LookupError, ValueError, UnicodeError):      # no such charset, or no text encoding ("hex")
+            pass
+    return ""
+
+
 _SENT_BY = "by this agent token / run (or by a listener that stores no owner: the agent browser, the proxy)"
 
 

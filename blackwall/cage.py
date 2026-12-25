@@ -1225,7 +1225,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
             # (the inner helper), which hands it to the command so it can wrap up (hunt writes result.json)
             for cpid in _child_pids(proc.pid):
                 with contextlib.suppress(OSError):
-                    os.kill(cpid, signum)       # (SIGINT: only ends a helper that is still setting up)
+                    if signum != signal.SIGINT or not plan["tty"]:      # (--tty: the helper counts those of the terminal)
+                        os.kill(cpid, signum)       # (SIGINT: only ends a helper that is still setting up)
                     if signum == signal.SIGINT:
                         os.kill(cpid, INT_RELAY)
 
@@ -1277,12 +1278,13 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from blackwall.cli import _env_int
     p = argparse.ArgumentParser(
         prog="blackwall cage",
         description="Run a command (an AI agent, a shell) with Blackwall as its only way to the network.",
         usage="blackwall cage [options] -- <command...>")
     p.add_argument("--engine", help=f"engine API URL (default env BLACKWALL_URL or {DEFAULT_ENGINE})")
-    p.add_argument("--proxy-port", type=int, default=int(os.environ.get("PROXY_PORT", "8080") or 8080),
+    p.add_argument("--proxy-port", type=int, default=_env_int("PROXY_PORT", 8080),
                    help="Blackwall's proxy port (default 8080, env PROXY_PORT); the agent listener is this + 1")
     p.add_argument("--agent-proxy-port", type=int, default=None,
                    help="agent listener port (default: proxy port + 1, env AGENT_PROXY_PORT)")
@@ -1391,6 +1393,27 @@ def _remount_ro(path: str, more: int = 0) -> None:
         if flags & st_flag:
             keep |= ms_flag
     _mount(None, path, None, MS_REMOUNT | MS_BIND | MS_RDONLY | keep | more)
+
+
+_SYS_MOUNT_SETATTR = 442            # (the same on every architecture that has a number for keyctl below)
+_ATTR_RDONLY, _ATTR_NOSYMFOLLOW = 0x1, 0x200000
+
+
+def _seal_tree(top: str, real: str) -> None:
+    """Make ``top``, a bind of ``real``, and every mount below it read-only, and let nothing follow a link there. The
+    mounts below in one call that looks none of them up: one may be a network disk that does not answer. Fails closed."""
+    _remount_ro(top, MS_NOSYMFOLLOW)
+    below = [mp for mp, _fs in _mountinfo() if mp != top and _within(mp, top)]
+    if not below:
+        return
+    import struct
+    attr = struct.pack("=4Q", _ATTR_RDONLY | _ATTR_NOSYMFOLLOW, 0, 0, 0)        # struct mount_attr: set, clear, ...
+    if _libc.syscall(ctypes.c_long(_SYS_MOUNT_SETATTR), ctypes.c_int(-100), ctypes.c_char_p(os.fsencode(top)),   # AT_FDCWD
+                     ctypes.c_uint(0x8000), ctypes.c_char_p(attr), ctypes.c_size_t(len(attr))) != 0:             # AT_RECURSIVE
+        err = ctypes.get_errno()
+        raise OSError(err, f"--home-from: something is mounted at {os.path.join(real, os.path.relpath(below[0], top))}, and the "
+                           f"mounts below {real} cannot be sealed for the copy (this needs Linux 5.14): {os.strerror(err)}. "
+                           "Unmount it, or name a home directory without a mount in it")
 
 
 def _umount_lazy(path: str) -> None:
@@ -1580,12 +1603,12 @@ def _build_filesystem(spec: dict) -> None:
     for src, fd in held.items():
         _is_still(spec["ro_links"].get(src, src), fd)
 
-    def bind_held(src: str, target: str, flags: int = MS_BIND | MS_REC) -> None:
+    def bind_held(src: str, target: str) -> None:
         if stat.S_ISDIR(os.fstat(held[src]).st_mode):
             os.makedirs(target)
         else:
             Path(target).touch()
-        _mount(f"/proc/self/fd/{held[src]}", target, None, flags)
+        _mount(f"/proc/self/fd/{held[src]}", target, None, MS_BIND | MS_REC)
     _mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=755")
 
     # 1. Stage what must survive the tmpfs mounts below (the work dir, the cage's socket dir, tools and
@@ -1601,13 +1624,13 @@ def _build_filesystem(spec: dict) -> None:
     home_links = dict.fromkeys(spec.get("home_links") or {}, "")
     if spec["home_from"]:
         home_stage = f"{stage_root}/home-src"
-        bind_held(spec["home_from"], home_stage, MS_BIND)
+        bind_held(spec["home_from"], home_stage)        # (with the mounts below it: the kernel refuses a bind without them)
         for i, (name, src) in enumerate(links.items()):
             home_links[name] = f"{stage_root}/home-link-{i}"
             bind_held(src, home_links[name])
         # Nothing is copied through a link: one swapped in now could lead to the rest of the real home, staged here.
-        for st in (home_stage, *filter(None, home_links.values())):
-            _remount_ro(st, MS_NOSYMFOLLOW)
+        for st, src in ((home_stage, spec["home_from"]), *((home_links[name], src) for name, src in links.items())):
+            _seal_tree(st, src)
     for fd in held.values():
         os.close(fd)
 
@@ -1729,10 +1752,20 @@ def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: 
     child: subprocess.Popen | None = None
     early: list[int] = []
     last: dict[int, float] = {}
+    had = 0             # presses that the terminal gave to the command itself
+
+    def from_terminal(signum, frame):   # noqa: ANN001
+        nonlocal had
+        if child is not None and not new_session:
+            had += 1
 
     def forward(signum, frame):   # noqa: ANN001
+        nonlocal had
         if child is None:
             early.append(signum)
+            return
+        if signum == INT_RELAY and had:
+            had -= 1
             return
         now = time.monotonic()
         if signum == INT_RELAY:
@@ -1744,11 +1777,12 @@ def _run_as_init(cmd: list[str], env: dict, cwd: str, new_session: bool, nohup: 
             with contextlib.suppress(OSError):
                 os.kill(child.pid, signum)
     # The terminal sends a Ctrl+C to the launcher and to this process: only the launcher's word is passed on, so one press
-    # is one signal, however close the next one is.
+    # is one signal, however close the next one is. With --tty the command is in the terminal's group too, and has it already:
+    # then the launcher's word counts only when this process got nothing itself (a signal sent to the launcher alone).
     for s in (INT_RELAY, signal.SIGTERM, *(() if nohup else (signal.SIGHUP,))):
         signal.signal(s, forward)
-    for s in (signal.SIGINT, signal.SIGCHLD):
-        signal.signal(s, lambda signum, frame: None)
+    signal.signal(signal.SIGINT, from_terminal)
+    signal.signal(signal.SIGCHLD, lambda signum, frame: None)
     # The kernel may hand a signal to any thread here, and then a ``waitpid`` in this one sleeps on and the handler never
     # runs. So each signal also writes a byte to a pipe, and this thread waits for that.
     wake, wake_w = os.pipe()
@@ -1779,6 +1813,8 @@ def inner_main() -> int:
         with open(spec_file, encoding="utf-8") as fh:
             spec = json.load(fh)
         os.unlink(spec_file)            # (the socket directory is visible to the command)
+        if spec.get("tty"):             # the launcher then sends no SIGINT: its word ends the setup as well
+            signal.signal(INT_RELAY, signal.default_int_handler)
         _loopback_up()
         _build_filesystem(spec)
         # The relays: loopback ports -> the UNIX sockets (listeners opened while we still hold caps).

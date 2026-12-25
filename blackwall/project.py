@@ -14,6 +14,8 @@ and the evidence request/response).
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import functools
 import html
 import json
@@ -25,7 +27,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Optional
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from blackwall import config, db, passive, paths
 
@@ -54,6 +56,10 @@ def _ensure_tables(conn) -> None:
 
 
 def _path(name: str) -> Path:
+    # a file put there by hand ("acme (1).bwproj") is listed, so it can be opened and deleted under its own name
+    for p in PROJECT_DIR.glob("*.bwproj"):
+        if p.stem == name and p.is_file():
+            return p
     name = name.strip()
     if name.endswith(".bwproj"):
         name = name[:-7]
@@ -100,11 +106,13 @@ class NameTaken(Exception):
 
 
 class Damaged(ValueError):
-    """The project file cannot be read to its end. The text is SQLite's own."""
+    """The project file cannot be read to its end, or a cell in it holds what no version of Blackwall writes there. The
+    text is SQLite's own, or names the table, the row and the column."""
 
 
 class NotOpened(ValueError):
-    """Opening failed for a reason outside the project file (full disk, locked database); nothing was changed."""
+    """Opening (or New project) failed for a reason outside the project file (full disk, locked database); nothing was
+    changed."""
 
 
 _NOT_THE_FILE = {sqlite3.SQLITE_FULL, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_NOMEM,
@@ -151,7 +159,7 @@ def _drop_temp(tmp: Path) -> None:
 def list_projects() -> list[dict]:
     PROJECT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     out = []
-    for p in sorted(PROJECT_DIR.glob("*.bwproj"), key=lambda x: -x.stat().st_mtime):
+    for p in sorted((p for p in PROJECT_DIR.glob("*.bwproj") if p.is_file()), key=lambda x: -x.stat().st_mtime):
         out.append({"name": p.stem, "size": p.stat().st_size, "modified": p.stat().st_mtime})
     return out
 
@@ -228,22 +236,66 @@ def _check_project_file(path: Path) -> None:
         raise ValueError("not a Blackwall project file (flows/project_meta tables missing)")
 
 
-def clear_all(conn) -> None:
+def clear_all(conn, keep_macro_ids: bool = False) -> None:
     """Delete every project row. Call _ensure_tables() first, outside any transaction:
-    executescript() (used to create tables) commits an open transaction."""
+    executescript() (used to create tables) commits an open transaction. ``keep_macro_ids``: the session rules stay,
+    and they name their macro by id; no new macro may get the id of one that is gone."""
     for t in TABLES + ["ws_inject", "intercepts"]:
         conn.execute(f"DELETE FROM {t}")
     # Ids start at 1 again, except in the intercept queue: the proxy may still hold a message under an old id.
-    conn.execute("DELETE FROM sqlite_sequence WHERE name <> 'intercepts'")
+    conn.execute("DELETE FROM sqlite_sequence WHERE name NOT IN ('intercepts', ?)", ("macros" if keep_macro_ids else "",))
 
 
-_switches = 0
+_switches = 0           # the generation that counts now
+_last_switch = 0        # the highest one ever given
 
 
 def generation() -> int:
     """Changes when this process starts to open or create a project: what began before that must not write into the
     data any more."""
     return _switches
+
+
+_bound: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("blackwall_project_generation", default=None)
+
+
+@contextlib.contextmanager
+def bound() -> Iterator[None]:
+    """What is sent and stored in this block (threads that copy the context included) belongs to the project that is
+    open when the outermost such block begins."""
+    if _bound.get() is not None:
+        yield
+        return
+    tok = _bound.set(_switches)
+    try:
+        yield
+    finally:
+        _bound.reset(tok)
+
+
+def begun() -> int:
+    """The generation the current work belongs to: the one of its ``bound`` block, else the one of now."""
+    g = _bound.get()
+    return _switches if g is None else g
+
+
+def changed(since: Optional[int] = None) -> bool:
+    """Was another project opened or created since ``since`` (default: ``begun()``)?"""
+    return _switches != (begun() if since is None else since)
+
+
+def storing(conn, since: Optional[int] = None):
+    """``db.write_if`` for work that began at generation ``since`` (default: ``begun()``). Every write of what a request
+    brought goes through it: nothing sent in one project is stored in the next."""
+    since = begun() if since is None else since
+    return db.write_if(conn, lambda: not changed(since))
+
+
+@contextlib.contextmanager
+def recording(since: Optional[int] = None) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    """``storing`` on a connection of its own: yields (connection, is the project still open)."""
+    with contextlib.closing(db.connect()) as conn, storing(conn, since) as same:
+        yield conn, same
 
 
 _switch_lock = threading.Lock()
@@ -265,9 +317,55 @@ def settle(timeout: float) -> None:
         _switch_lock.release()
 
 
-def _switch() -> None:
+def _switch() -> int:
+    """A new generation; returns the one before."""
+    global _switches, _last_switch
+    before = _switches
+    _switches = _last_switch = _last_switch + 1
+    return before
+
+
+def _commit_switch(conn) -> None:
+    """COMMIT of a project switch. Under the write lock, and only here: an open that is refused is no switch. When even
+    the COMMIT fails (full disk) the old project stays, and so does its generation; the number is not given again."""
     global _switches
-    _switches += 1
+    before = _switch()
+    try:
+        conn.execute("COMMIT")
+    except Exception:
+        _switches = before
+        raise
+
+
+def check_readable(name: str) -> None:
+    """Before the running jobs are ended for it: can this project be opened? Its rows are read to the end, its settings
+    are parsed, and the live data must take a write. Raises what ``open_project`` would."""
+    path = check_openable(name)
+    try:
+        with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as c:
+            c.text_factory = bytes
+            names = {r[0].decode("utf-8", "replace") for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for t in TABLES:
+                if t in names:
+                    for _ in c.execute(f"SELECT * FROM {t}"):
+                        pass
+            c.text_factory = str
+            meta = dict(c.execute("SELECT key, value FROM project_meta").fetchall())
+    except sqlite3.Error as exc:
+        raise _open_error(exc) from exc
+    if "config" in meta:
+        _project_config(meta, config.load())
+    check_writable()
+
+
+@_alone
+def check_writable() -> None:
+    """``NotOpened`` when the live data takes no write now (locked by another program, read-only)."""
+    try:
+        with contextlib.closing(db.connect()) as conn:
+            db.try_write(conn)
+    except sqlite3.Error as exc:
+        raise NotOpened(str(exc)) from exc
 
 
 def check_openable(name: str) -> Path:
@@ -306,11 +404,101 @@ def _keep_ids(conn, src_tables: set) -> None:
             except (TypeError, ValueError, RecursionError):
                 pass
     for (value,) in conn.execute("SELECT value FROM main.scan_meta WHERE key IN ('passive_upto', 'plain_upto')"):
-        flows.append(int(value) if str(value).isdecimal() else None)
+        flows.append(int(value))            # (_check_rows has read them)
+    for (value,) in conn.execute("SELECT value FROM main.target_meta WHERE key = 'analyzed_upto'"):
+        flows.append(int(value))
     for t, ids in used.items():
         top = max((i for i in ids if type(i) is int and 0 < i <= _MAX_ID), default=0)
         if top and not conn.execute("UPDATE main.sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?", (top, t)).rowcount:
             conn.execute("INSERT INTO main.sqlite_sequence (name, seq) VALUES (?, ?)", (t, top))
+
+
+_CELL = {"TEXT": str, "INTEGER": int, "REAL": float}
+_BOOKMARKS = {("scan_meta", "passive_upto"), ("scan_meta", "plain_upto"), ("target_meta", "analyzed_upto")}
+
+
+def _finite_number(text: str) -> float:
+    if not math.isfinite(v := float(text)):         # NaN, Infinity, 1e999: Python reads them, no JSON answer can carry them
+        raise ValueError(text)
+    return v
+
+
+_STORED_JSON = json.JSONDecoder(parse_float=_finite_number, parse_constant=_finite_number)
+
+
+def _deep(v, levels: int = 50) -> bool:
+    """Is ``v`` nested deeper than anything Blackwall stores? The JSON answers cannot be written from such a value."""
+    if not isinstance(v, (list, dict)):
+        return False
+    return levels == 0 or any(_deep(x, levels - 1) for x in (v.values() if isinstance(v, dict) else v))
+
+
+def _odd_json(t: str, col: str, text: Optional[str]) -> bool:
+    """Is this cell not the JSON that ``col`` of ``t`` always holds?"""
+    if not text:
+        return t in ("macros", "ui_state")
+    try:
+        v = _STORED_JSON.decode(text)
+        if t != "agent_findings" and "\\u" in text:
+            json.dumps(v, ensure_ascii=False).encode()      # half of a surrogate pair: no answer can carry it
+    except (ValueError, RecursionError):
+        return True
+    if t == "flows":
+        return not (isinstance(v, list) and all(isinstance(h, list) and len(h) == 2 and not isinstance(h[0], (list, dict))
+                                                and not isinstance(h[1], (list, dict)) for h in v))
+    if t == "macros" and not (isinstance(v, list) and all(isinstance(s, dict) for s in v)):
+        return True
+    if t == "agent_findings" and v is not None and not isinstance(v, list if col in ("flow_ids", "retests") else dict):
+        return True
+    return _deep(v)
+
+
+_JSON_COLS = {"flows": ("req_headers", "resp_headers"), "macros": ("steps",), "ui_state": ("value",),
+              "agent_findings": ("flow_ids", "proof", "proof_result", "retests")}
+
+
+def _check_rows(conn, t: str) -> None:
+    """``Damaged`` when a copied row of ``t`` holds what Blackwall never writes: one cell of a wrong type stops whole
+    screens and the passive scan, and after an id near 2**63 no row can be added any more. SQLite itself reports text
+    that is not UTF-8 while it is read here."""
+    info = [(r[1], str(r[2]).upper()) for r in conn.execute(f"PRAGMA main.table_info({t})")]
+    names = [c for c, _ in info]
+    json_cols = [(names.index(c), c) for c in _JSON_COLS.get(t, ())]
+    cells = ", ".join(f"typeof({c})" if kind == "BLOB" else c for c, kind in info)
+    not_numbers: dict[str, list] = {"status_code": [], "duration_ms": []}
+    as_bytes: list[tuple] = []
+
+    def odd(row: int, col: str, what: str) -> Damaged:
+        return Damaged(f"{t}, row {row}, {col}: {what}")
+    for rowid, *row in conn.execute(f"SELECT rowid, {cells} FROM main.{t}"):
+        for (col, kind), v in zip(info, row):
+            if kind == "BLOB":
+                if v not in ("blob", "null"):
+                    raise odd(rowid, col, f"{v} instead of bytes")
+            elif v is None or kind not in _CELL:
+                continue
+            elif not isinstance(v, _CELL[kind]):
+                if (t == "issues" and col in ("evidence", "detail") and isinstance(v, bytes)
+                        and str(row[names.index("type")]).startswith("plugin:")):
+                    as_bytes.append((col, v.decode("utf-8", "replace"), rowid))      # older versions stored a plugin's bytes as they were
+                    continue
+                if t == "flows" and col in not_numbers and row[names.index("source")] == "import":
+                    not_numbers[col].append(rowid)      # older versions stored what a HAR said, text too
+                    continue
+                raise odd(rowid, col, f"not {kind}")
+            elif kind == "REAL" and t != "flows" and not math.isfinite(v):      # (History shows such a flow without it)
+                raise odd(rowid, col, "not a finite number")
+            elif col == "id" and not 0 < v <= _MAX_ID:
+                raise odd(rowid, col, "out of range")
+        for i, col in json_cols:
+            if _odd_json(t, col, row[i]):
+                raise odd(rowid, col, "not the expected JSON")
+        if (t, row[0]) in _BOOKMARKS and not (re.fullmatch("[0-9]{1,16}", row[1] or "") and int(row[1]) <= _MAX_ID):
+            raise odd(rowid, row[0], "not a flow id")
+    for col, text, row_id in as_bytes:
+        conn.execute(f"UPDATE main.issues SET {col} = ? WHERE id = ?", (text, row_id))
+    for col, ids in not_numbers.items():
+        conn.executemany(f"UPDATE main.flows SET {col} = NULL WHERE id = ?", [(i,) for i in ids])
 
 
 @_alone
@@ -320,7 +508,6 @@ def open_project(name: str) -> dict:
     from blackwall import proof
     path = check_openable(name)
     mark = _file_mark(path)
-    _switch()
     conn = db.connect()
     counts, committed = {}, False
     try:
@@ -344,17 +531,18 @@ def open_project(name: str) -> dict:
                 conn.execute(f"INSERT INTO main.{t} ({cl}) SELECT {cl} FROM p.{t}")
                 if t == "cookie_jar" and "path_default" not in src_cols:
                     db.jar_flag_legacy_defaults(conn, "main")   # project saved before path_default existed
+                _check_rows(conn, t)
                 counts[t] = conn.execute(f"SELECT COUNT(*) FROM main.{t}").fetchone()[0]
             proof.fail_stale_verifying(conn)    # saved during a verification: nothing runs for these rows
             db.ws_close_saved(conn)
             _keep_ids(conn, src_tables)
             conn.execute("DELETE FROM ui_state WHERE key = 'project_load'")     # a new one is made on first use
             db.set_ui_state(conn, "project_file", mark)
-            old_cfg = config.load()
-            if new_cfg is not None:
-                config.save(new_cfg)        # before COMMIT: a failed write rolls the tables back too
+            if new_cfg is not None:         # before COMMIT: a failed write rolls the tables back too
+                # this machine's settings as they are now: one saved while the rows were copied stays
+                old_cfg = _restore_config(new_cfg)
             try:
-                conn.execute("COMMIT")
+                _commit_switch(conn)
             except Exception:
                 if new_cfg is not None:
                     config.save(old_cfg)
@@ -374,12 +562,23 @@ def open_project(name: str) -> dict:
     return {"name": path.stem, "rows": counts}
 
 
+def _restore_config(cfg: dict) -> dict:
+    """Save ``cfg`` with this machine's ``MACHINE_KEYS`` as they are at this moment. Returns the config before."""
+    before: list[dict] = []
+
+    def change(live: dict) -> dict:
+        before.append(live)
+        return {**cfg, **{k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS}}
+    config.update(change)
+    return before[0]
+
+
 def _project_config(meta: dict, live: dict) -> dict:
     """The config a project restores (its own settings + this machine's ``MACHINE_KEYS``), parsed and normalized
     without writing anything. ValueError when it is not a JSON object or does not normalize."""
     try:
         cfg = json.loads(meta["config"])
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, RecursionError) as exc:
         raise ValueError(f"project config is not valid JSON: {exc}") from None
     if not isinstance(cfg, dict):
         raise ValueError("project config is not a JSON object")
@@ -395,19 +594,17 @@ def _project_config(meta: dict, live: dict) -> dict:
 def new_project(keep_config: bool = True) -> None:
     """Clear every project row. ``keep_config=False`` also resets the project's settings to the defaults; this
     machine's settings (``MACHINE_KEYS``: agent policy, rate limit, network / upstream proxy, agent cage, plugins)
-    stay as they are live, as when a project is opened."""
-    _switch()
-    conn = db.connect()
+    stay as they are live, as when a project is opened. ``NotOpened``: nothing was changed."""
     try:
-        _ensure_tables(conn)
-        conn.execute("BEGIN")
-        clear_all(conn)
-        conn.execute("COMMIT")
-    finally:
-        conn.close()
+        with contextlib.closing(db.connect()) as conn:      # (closing it undoes what was not committed)
+            _ensure_tables(conn)
+            conn.execute("BEGIN")
+            clear_all(conn, keep_macro_ids=keep_config)
+            _commit_switch(conn)
+    except sqlite3.Error as exc:
+        raise NotOpened(str(exc)) from exc
     if not keep_config:
-        live = config.load()
-        config.save({k: json.loads(json.dumps(live[k])) for k in MACHINE_KEYS})
+        _restore_config({})
 
 
 @_alone
@@ -434,7 +631,11 @@ def delete(name: str) -> None:
 
 # -- HAR -------------------------------------------------------------------------
 def _iso(ts: float) -> str:
-    return datetime.fromtimestamp(ts or 0, timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        when = datetime.fromtimestamp(ts or 0, timezone.utc)
+    except (ValueError, OverflowError, OSError):        # no year from 1 to 9999: one such flow stopped the export
+        when = datetime.fromtimestamp(0, timezone.utc)
+    return when.isoformat().replace("+00:00", "Z")
 
 
 # HAR content field (custom, "_"-prefixed as HAR 1.2 allows) naming the Content-Encoding the text still has: a body
@@ -554,6 +755,20 @@ def _har_body(part: dict) -> Optional[bytes]:
     return re.sub("[\ud800-\udfff]", "\ufffd", text).encode("utf-8")
 
 
+def _har_post(req: dict, headers: list) -> tuple[Optional[bytes], bool]:
+    """(request body, is one missing). HAR allows ``postData.params`` instead of ``text``: a urlencoded form is built
+    from them; of another type (multipart) its bytes are not known."""
+    post = req.get("postData") or {}
+    body, params = _har_body(post), post.get("params")
+    if body or not isinstance(params, list) or not (params := [p for p in params if isinstance(p, dict)]):
+        return body, False
+    ctype = str(post.get("mimeType") or next((v for k, v in headers if k.lower() == "content-type"), ""))
+    if ctype.partition(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+        return None, True
+    return urlencode([(str(p.get("name") or ""), "" if p.get("value") is None else str(p["value"])) for p in params],
+                     errors="replace").encode("ascii"), False
+
+
 def _har_headers(part: dict) -> list[tuple[str, str]]:
     """Without the pseudo-headers (``:path``) browsers list for HTTP/2: they are no header lines, and a request with one
     cannot be sent again."""
@@ -580,7 +795,8 @@ def _har_text(v) -> Optional[str]:
 def _har_row(e: dict) -> dict:
     """insert_flow's arguments for one HAR entry. Any exception: the entry cannot be imported."""
     req, resp = e.get("request") or {}, e.get("response") or {}
-    url = str(req.get("url") or "")
+    # a browser lists a WebSocket handshake as wss://; the proxy stores the same request as https
+    url = re.sub(r"(?i)^ws(s?)://", lambda m: f"http{m[1].lower()}://", str(req.get("url") or ""))
     sp = urlsplit(url)
     if not sp.hostname:
         raise ValueError("no host in the URL")
@@ -593,8 +809,9 @@ def _har_row(e: dict) -> dict:
     except (ValueError, OverflowError):
         ts = time.time()
     took = e.get("time")
+    headers = _har_request_headers(req)
     # a HAR body is decoded; Blackwall's own export of a body chunked by hand (Repeater) is not
-    req_headers, req_body = db.resend_decoded("repeater", _har_request_headers(req), _har_body(req.get("postData") or {}))
+    req_headers, req_body = db.resend_decoded("repeater", headers, _har_post(req, headers)[0])
     path = sp.path or "/"
     if sp.query:
         path += "?" + sp.query
@@ -609,9 +826,17 @@ def _har_row(e: dict) -> dict:
         created_at=ts)
 
 
-def import_har(conn, har: dict, skipped: Optional[list] = None) -> int:
+class Moved(Exception):
+    """Another project was opened meanwhile: nothing was stored."""
+
+
+def import_har(conn, har: dict, skipped: Optional[list] = None, since: Optional[int] = None,
+               no_body: Optional[list] = None) -> int:
     """Add the entries of a HAR to History, all in one transaction. Returns how many were added; an entry that
-    cannot be read is left out and described in ``skipped`` ({"entry": position from 1, "reason"})."""
+    cannot be read is left out and described in ``skipped`` ({"entry": position from 1, "reason"}). ``Moved`` when
+    another project was opened after ``since`` (a generation; default: now). ``no_body`` gets the positions of the
+    entries whose request had a body the file does not hold."""
+    since = begun() if since is None else since
     log = har.get("log", {}) if isinstance(har, dict) else None
     entries = log.get("entries", []) if isinstance(log, dict) else None
     if not isinstance(entries, list):
@@ -620,10 +845,16 @@ def import_har(conn, har: dict, skipped: Optional[list] = None) -> int:
     for n, e in enumerate(entries, 1):
         try:
             rows.append(_har_row(e))
+            if no_body is not None and _har_post(e["request"], _har_request_headers(e["request"]))[1]:
+                no_body.append(n)
         except Exception as exc:  # noqa: BLE001 - any malformed entry: the others are still imported
             if skipped is not None:
                 skipped.append({"entry": n, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"})
-    return db.insert_flows(conn, rows)
+    with storing(conn, since) as same:
+        db.insert_flows(conn, rows)
+    if not same:
+        raise Moved("another project was opened meanwhile")
+    return len(rows)
 
 
 # -- HTML report -------------------------------------------------------------------
@@ -645,6 +876,11 @@ def _lines(text) -> str:
     return re.sub(r"[^\n\t]+", lambda m: _one_line(m.group()), str(text).replace("\r\n", "\n"))
 
 
+def _body_text(body: Optional[dict]) -> str:
+    body = body or {}
+    return body.get("text") or (f"[binary body, {body.get('size')} bytes]" if body.get("base64") else "")
+
+
 def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str, str]:
     if not flow_id:
         return "", ""
@@ -652,11 +888,11 @@ def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str,
     if not f:
         return "", ""
     req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n" + \
-          "\n".join(f"{k}: {v}" for k, v in db.resend_headers(f["source"], f["req_headers"])) + "\n\n" + ((f["req_body"] or {}).get("text") or "")
+          "\n".join(f"{k}: {v}" for k, v in db.resend_headers(f["source"], f["req_headers"])) + "\n\n" + _body_text(f["req_body"])
     resp = ""
     if f.get("status_code") is not None:
         resp = f"{f.get('http_version') or 'HTTP/1.1'} {f['status_code']} {f.get('reason') or ''}\n" + \
-               "\n".join(f"{k}: {v}" for k, v in f["resp_headers"]) + "\n\n" + ((f["resp_body"] or {}).get("text") or "")
+               "\n".join(f"{k}: {v}" for k, v in f["resp_headers"]) + "\n\n" + _body_text(f["resp_body"])
     cut = lambda s: s if len(s) <= limit else s[:limit] + f"\n… [{len(s) - limit} more characters]"  # noqa: E731
     return cut(req), cut(resp)
 

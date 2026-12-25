@@ -732,6 +732,7 @@ def fake_oast(monkeypatch):
     eng.OAST_STATE["urls"].append(eng._oast_url_record(client))
     monkeypatch.setitem(proof._RUN, "oast", functools.partial(proof._oast, wait_s=2.0, poll_s=0.1))
     st = eng.OAST_STATE
+    st.update(error=None, last_ok=time.time() + 3600)         # its polls succeed
     st["mine"] = client.issued[0]             # the label a human-started session gave the agent (check_oast)
     st["fake"] = client
     yield st
@@ -851,6 +852,7 @@ def fake_collab(monkeypatch):
     eng.OAST_STATE["urls"].append(eng._oast_url_record(client))
     monkeypatch.setitem(proof._RUN, "oast", functools.partial(proof._oast, wait_s=2.0, poll_s=0.1))
     st = eng.OAST_STATE
+    st.update(error=None, last_ok=time.time() + 3600)         # its polls succeed
     st["mine"] = st["urls"][0]["label"]
     st["polled"] = polled
     yield st

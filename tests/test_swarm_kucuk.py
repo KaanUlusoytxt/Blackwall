@@ -74,7 +74,7 @@ def test_nested_json_points_are_capped():
 def test_flat_json_unchanged():
     base = _json_base({"a": "1", "b": 2, "c": True, "d": None})
     pts = insertion_points(base, ("body",))
-    assert [p.label for p in pts] == ["json:a", "json:b"]          # top-level bool/null: as before
+    assert [p.label for p in pts] == ["json:a", "json:b", "json:c", "json:d"]
     assert all(p.path == () for p in pts)
     _, _, body = build(base, pts[1], "X")
     assert json.loads(body) == {"a": "1", "b": "X", "c": True, "d": None}

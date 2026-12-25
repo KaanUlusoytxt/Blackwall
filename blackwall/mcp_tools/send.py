@@ -102,6 +102,8 @@ def send_request(
     Password values in the query of the response's Location / Content-Location / Refresh headers and of
     the `redirects` hops are shown as "«masked»" and named in `masked_fields` (the hop itself is sent
     as the target answered it).
+    `flow_id` is null, with a `project_changed` note, when a human opened another project meanwhile,
+    or with a `not_stored` note when Blackwall's database could not be written (the request was sent).
     Cookie VALUES in the response's Set-Cookie / Set-Cookie2 headers are shown as "«N chars»" (N = the
     value's length; name and attributes such as Path, Domain, Max-Age, Expires, HttpOnly, Secure,
     SameSite are kept; an empty value, i.e. a cookie being deleted, stays empty) and each is named
@@ -235,6 +237,8 @@ def send_request(
                 not_followed = {"url": redirects.pop(), "reason": str(answer["error"])}
                 break
             f = answer
+            if f.get("project_changed"):        # the rest of the chain would go out in, and be stored in, another project
+                break
             if not same_origin and (borrowed or typed_session):
                 dropped.append(cur_url)
                 dropped_typed |= typed_session
@@ -242,7 +246,7 @@ def send_request(
             if not (follow_redirects and loc and f.get("status_code") in (301, 302, 303, 307, 308)):
                 break
             try:
-                next_url = str(httpx.URL(cur_url).join(loc))
+                next_url = str(httpx.URL(cur_url).join(loc).copy_with(fragment=None))      # never sent to a server
             except (httpx.InvalidURL, ValueError) as exc:
                 not_followed = {"url": loc, "reason": f"the Location is not a valid URL: {exc}"}
                 break
@@ -264,6 +268,13 @@ def send_request(
         if not _header(header_pairs, "content-type"):
             extra["body_note"] = ("the JSON body was sent without a Content-Type header; add "
                                   "{\"Content-Type\": \"application/json\"} if the target needs it")
+    if f.get("project_changed"):
+        extra["project_changed"] = ("another project was opened in Blackwall while this request was out: the response is "
+                                    "returned, but it is not in History, so there is no flow_id (and no evidence)")
+    if f.get("not_stored"):
+        extra["not_stored"] = ("the request WAS sent and this is its response, but it could not be stored in History, so "
+                               f"there is no flow_id (and no evidence): {f['not_stored']}. Do not repeat a state-changing "
+                               "request because of this")
     if session_from_flow_id is not None:
         extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
         extra["cookies_skipped_bot_check"] = bot_skipped

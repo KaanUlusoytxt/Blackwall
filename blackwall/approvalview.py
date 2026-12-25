@@ -2,7 +2,7 @@
 
 Built from the same concrete requests as the approval text (``agentpolicy._fact``) when the approval is created, kept
 in memory while it is pending, and served only by the human's ``GET /api/agent/approvals``. Secrets follow the rules of
-``agentpolicy`` (``redact``, ``mask_passwords``); whatever is masked, cut or escaped is marked as such, so a request
+``agentpolicy`` (``redact``, ``mask_named``); whatever is masked, cut or escaped is marked as such, so a request
 cannot hide a part of itself from the person who approves it.
 """
 from __future__ import annotations
@@ -30,8 +30,8 @@ _NUMBER_PAIR = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)(-?\d[\d.eE+-]*)')
 # user:password@ of a URL. Anchored on "://", not on the scheme: a scheme scan is quadratic on a long "a.a.a." header.
 _USERINFO = re.compile(r"(?i)([a-z0-9+.-]://)[^/?#\s]*@")
 # a credential header line of a request inside the body: whole lines only, or `{"a":"cookie: ","role":"admin"}` would
-# hide the rest of its line
-_SECRET_LINE = re.compile(r"(?im)^[ \t]*(" + "|".join(re.escape(h) for h in ap._SECRET_HEADERS) + r")[ \t]*:[^\r\n]*")
+# hide the rest of its line; and only up to an "&": in a form, another field follows it
+_SECRET_LINE = re.compile(r"(?im)^[ \t]*(" + "|".join(re.escape(h) for h in ap._SECRET_HEADERS) + r")[ \t]*:[^\r\n&]*")
 
 
 def digest(fact: dict) -> str:
@@ -58,7 +58,7 @@ def _visible(text: str, keep: str = "") -> str:
 
 
 def _mask_line(text: str) -> str:
-    return _tokens(ap.mask_url(_USERINFO.sub(rf"\1{REDACTED}@", text)) or "")
+    return _tokens(ap.mask_query(_USERINFO.sub(rf"\1{REDACTED}@", text)))
 
 
 def _tokens(text: str) -> str:
@@ -66,11 +66,11 @@ def _tokens(text: str) -> str:
     return ap._SECRET_QS.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
 
 
-def _passwords(text: str) -> tuple[str, bool]:
-    """(text with password values masked, was it written anew). ``mask_passwords`` parses JSON and writes it anew: of
+def _passwords(text: str, multipart: bool = False) -> tuple[str, bool]:
+    """(text with password values masked, was it written anew). ``mask_named`` parses JSON and writes it anew: of
     two equal keys only the last is left, and the target may read the first. So the values are masked in place where
     that finds all of them."""
-    out, names = ap.mask_passwords(text)
+    out, names = ap.mask_named(text, multipart)
     if not names:
         return text, False
 
@@ -90,9 +90,9 @@ def _passwords(text: str) -> tuple[str, bool]:
     return out, True
 
 
-def _mask_body(text: str) -> tuple[str, bool, bool]:
+def _mask_body(text: str, multipart: bool = False) -> tuple[str, bool, bool]:
     """(text, masked, written anew)."""
-    out, anew = _passwords(text)
+    out, anew = _passwords(text, multipart)
     out = _SECRET_LINE.sub(lambda m: f"{m.group(1)}: {REDACTED}", out)
     out = _tokens(out)
     return out, out != text, anew
@@ -104,7 +104,7 @@ def _field(text: str, masked: str, limit: int) -> dict:
             "truncated": len(masked) > limit or len(shown) > limit, "text": shown[:limit]}
 
 
-def _body(body: bytes, limit: int) -> dict:
+def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
     part = body[:_WINDOW]
     try:
         text = part.decode("utf-8")
@@ -112,11 +112,11 @@ def _body(body: bytes, limit: int) -> dict:
         # a character cut by the window is no reason to call the body binary
         text = part[:exc.start].decode("utf-8") if len(body) > _WINDOW and exc.start > len(part) - 4 else None
     if text is not None:
-        out, masked, anew = _mask_body(text)
+        out, masked, anew = _mask_body(text, multipart)
         shown = _visible(out[:limit], "\r\n\t")
         return {"encoding": "text", "text": shown[:limit], "size": len(body), "masked": masked, "rewritten": anew,
                 "truncated": len(body) > _WINDOW or len(out) > limit or len(shown) > limit}
-    out, masked, anew = _mask_body(part.decode("latin-1"))
+    out, masked, anew = _mask_body(part.decode("latin-1"), multipart)
     raw = out.replace(ap.MASK, ap.MASK.encode().decode("latin-1")).encode("latin-1", "backslashreplace")
     return {"encoding": "base64", "base64": base64.b64encode(raw[:limit]).decode("ascii"), "size": len(body),
             "masked": masked, "rewritten": anew, "truncated": len(body) > _WINDOW or len(raw) > limit}
@@ -142,7 +142,9 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         rows.append({"name": shown[:200], "value": f.pop("text"), **f, "masked": f["masked"] or label != name,
                      "truncated": f["truncated"] or len(shown) > 200})
         used += len(rows[-1]["name"]) + len(rows[-1]["value"])
-    b = _body(body, max(0, min(MAX_BODY, room - used)))
+    types = [str(v).strip().lower() for k, v in headers if str(k).strip().lower() == "content-type"]
+    multipart = len(types) == 1 and types[0].startswith("multipart/form-data")
+    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart)
     used += len(b.get("text") or b.get("base64") or "")
     return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
             "state_changing": fact["unsafe"], "notes": [*fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,

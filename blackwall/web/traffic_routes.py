@@ -53,7 +53,7 @@ def api_flows(
                                  and (ui_filter is None or ui_filter(h)))
     conn = db.connect()
     try:
-        load = None if agent else db.project_load(conn)
+        load, storage = (None, None) if agent else (db.project_load(conn), db.storage_state(conn))
         # an agent searches what it is shown (password values masked), never the stored value:
         # otherwise body_q / q would be an oracle for a masked password
         flows = db.list_flows(
@@ -74,7 +74,7 @@ def api_flows(
     if agent:          # password values in a URL query are masked for an agent (History keeps them)
         flows = [agentpolicy.mask_flow_url(f) for f in flows]
         return {"flows": flows}
-    return {"flows": flows, "project": load}       # a window sees here that another one opened a project
+    return {"flows": flows, "project": load, "storage": storage}       # a window sees here that another one opened a project
 
 
 @router.get("/api/coverage")
@@ -88,10 +88,13 @@ def api_coverage(host: Optional[str] = None, untested_only: bool = False,
     hidden = _oast_hidden_for_caller()
     conn = db.connect()
     try:
-        return coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
-                              include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
-                              row_filter=_agent_may_read_flow if agent else None,
-                              hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
+        out = coverage.build(conn, host=host, untested_only=untested_only, limit=limit,
+                             include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
+                             row_filter=_agent_may_read_flow if agent else None,
+                             hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
+        for e in out["endpoints"] if agent else ():
+            e["path"] = agentpolicy.mask_url(e["path"])         # ";password=" is part of the path
+        return out
     finally:
         conn.close()
 
@@ -173,6 +176,7 @@ def _intercept_item(row: dict) -> dict:
     return {
         "id": row["id"], "phase": row["phase"], "created_at": row["created_at"],
         "method": row["method"], "url": row["url"], "host": row["host"],
+        "scheme": row["scheme"], "port": row["port"],        # None: held by an older version
         "status_code": row["status_code"], "text": text, "encoding": row["encoding"],
     }
 
@@ -182,9 +186,10 @@ def api_intercept_state():
     conn = db.connect()
     try:
         pending = [_intercept_item(r) for r in db.intercept_pending(conn)]
+        gone = db.intercept_gone(conn)
     finally:
         conn.close()
-    return {"settings": config.load()["intercept"], "pending": pending}
+    return {"settings": config.load()["intercept"], "pending": pending, "gone": gone}
 
 
 @router.post("/api/intercept/settings")

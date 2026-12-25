@@ -40,13 +40,16 @@ def _scope_mode() -> bool:
 
 
 def _engine_scope() -> Optional[dict]:
-    """The running engine's scope config (GET /api/scope), or None when it cannot be read."""
+    """The running engine's scope config (GET /api/scope), or None when it cannot be read. RuntimeError with the
+    engine's own reason when it refuses the agent (token revoked, time or request budget used up)."""
     try:
         with _client() as c:
             r = c.get("/api/scope")
         d = r.json() if r.is_success else None
     except Exception:  # noqa: BLE001 — unreachable / bad answer: the caller fails closed
         return None
+    if r.status_code in (401, 429):
+        _raise_for(r)
     return d if isinstance(d, dict) else None
 
 

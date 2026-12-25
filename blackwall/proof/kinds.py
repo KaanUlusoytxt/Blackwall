@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote, quote_plus, unquote_plus
 
 from blackwall import active
-from blackwall.proof.base import OAST_WAIT_S, ProofError, Stop
+from blackwall.proof.base import MAX_BODY, OAST_WAIT_S, ProofError, Stop
 from blackwall.proof.spec import _STATE_KEYS, STATE_READS, cap_for
 from blackwall.proof.flows import (
     _body_params, _headers_of, _inserted, _params_of, _plain_value, _scrub, _session_identity, _shown, describe_diff,
@@ -19,6 +19,7 @@ from blackwall.proof.flows import (
 )
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
+from blackwall.proof.markers import other_charset
 from blackwall.proof.planning import _owner_rows
 from blackwall.proof.replay import (
     GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
@@ -89,6 +90,10 @@ def _no_breakout(text: str, marker: str) -> str:
             f"in{url}")
 
 
+def _in_other_charset(marker: str, d: dict) -> str:
+    return other_charset(marker, _body(d)[:MAX_BODY], d.get("resp_headers"))
+
+
 def _replay_marker(p: dict, rp: Replayer) -> dict:
     fid, cid, marker = p["flow_id"], p.get("control_flow_id"), p["marker"]
     oid = None if p["reflection"] else p.get("owner_flow_id")
@@ -109,6 +114,8 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         if (err := _failed(d)):
             return _fail(f"replay {n} of flow {fid} got no complete response: {err}", rp) | extra
         if marker not in _text(d):
+            if (why := _in_other_charset(marker, d)):          # it is there: not GONE
+                return _fail(f"the response of replay {n} of flow {fid} {why}", rp) | extra
             return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra | GONE
         if refl and active.not_rendered(d.get("status_code"), d.get("resp_headers")):
             return _fail(f"the response of flow {fid} is a redirect (3xx with Location), a download (a Content-Disposition "
@@ -143,6 +150,8 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             if (err := _failed(o)):
                 return _fail(f"owner replay {n} of flow {oid} got no complete response: {err}", rp) | extra
             if marker not in _text(o):
+                if (why := _in_other_charset(marker, o)):
+                    return _fail(f"replay {n} of the owner flow {oid} {why}", rp) | extra
                 return _fail(f"marker not found in replay {n} of the owner flow {oid}: the owner's own view must show "
                              f"the data the exploit reveals. " + OWNER_HOWTO, rp) | extra
             oa = rp.replay(oid, row=built[1])
@@ -221,6 +230,18 @@ def _oast_hit(fresh: str, since: float) -> Optional[dict]:
     return None
 
 
+def _oast_unpolled(since: float) -> Optional[str]:
+    """Why no interaction could have been seen after ``since`` (the poll failed or did not run), else None."""
+    from blackwall.web import app as eng
+    st = eng.OAST_STATE
+    if st.get("error"):
+        return (f"the OAST session's poll reports an error ({_scrub(str(st['error']))}): an interaction could not have "
+                f"been seen, so no interaction proves nothing")
+    if (st.get("last_ok") or 0.0) < since:
+        return "the OAST session has not polled successfully since the replay: no interaction proves nothing"
+    return None
+
+
 def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.5, any_label: bool = False) -> dict:
     """``any_label`` (retest only): the stored label may come from an earlier OAST session; it is swapped for a
     fresh label of the running session all the same (the proof was proven with it)."""
@@ -265,6 +286,8 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
             if time.monotonic() >= end:
                 break
             time.sleep(poll_s)
+        if (why := _oast_unpolled(since)):
+            return _fail(f"{why}. Verify again once the OAST tab shows no poll error", rp) | NOT_RUN
         return _fail(f"no OAST interaction for the fresh label within {wait_s:g} s of re-sending flow {fid}{note}",
                      rp) | ({} if note else GONE)
     finally:
@@ -566,6 +589,8 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         if bad:
             return bad
         if marker not in _text(d):
+            if (why := _in_other_charset(marker, d)):
+                return _fail(f"check {n} (flow {kid}) {why}", rp) | extra
             return _fail(f"marker not found in check {n} (flow {kid}) after the exploit action (flow {aid})"
                          + ("" if n == late else f": the change is not stable (check {late} showed it)"), rp) | extra | (
                 GONE if n == late else {})
@@ -611,11 +636,12 @@ _RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "diff
 
 
 def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None,
-        total_cap: Optional[float] = None, costs: Optional[dict[int, int]] = None) -> dict:
+        total_cap: Optional[float] = None, costs: Optional[dict[int, int]] = None,
+        stopped: Optional[Callable[[], str]] = None) -> dict:
     """Execute a normalized proof against flows that were already checked. Returns
     {passed, reason, replay_flow_ids, requests_sent}; never raises for an expected failure (it is a candidate with a
     reason). An unexpected error is a failed proof too, with the requests it already cost counted."""
-    rp = Replayer(rows, send, total_cap if total_cap is not None else cap_for(proof), costs, proof)
+    rp = Replayer(rows, send, total_cap if total_cap is not None else cap_for(proof), costs, proof, stopped)
     try:
         res = _RUN[proof["kind"]](proof, rp)
     except Rewritten as exc:

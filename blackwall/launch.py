@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -151,6 +152,27 @@ def end_process(status: int) -> NoReturn:
 
 class AlreadyRunning(RuntimeError):
     """Another engine uses the same token files or ports; starting would break it."""
+
+
+class NoDatabase(RuntimeError):
+    """The database cannot be opened or written; the text names the file and the reason."""
+
+
+def check_database() -> None:
+    """Before the proxy and the web server are started: their failure would look like a busy port."""
+    from blackwall import db, project
+    try:
+        db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        db.init_db()          # also a file that can be read but not written
+        with contextlib.closing(db.connect()) as conn:
+            project._ensure_tables(conn)
+            db.try_write(conn)
+    except (sqlite3.Error, OSError) as exc:
+        release_instance()
+        outside = isinstance(exc, (sqlite3.OperationalError, OSError))      # else the file itself is damaged
+        raise NoDatabase(f"The database {db.DB_PATH} cannot be opened: {exc}. Nothing was started. "
+                         + ("Check the path (--db), its permissions, the free disk space and that no other program holds it." if outside else
+                            "Move the file away to start with an empty one, or give another one with --db.")) from None
 
 
 _instance_lock = None     # open file holding this process's lock; released by the OS when the process ends

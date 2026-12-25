@@ -90,7 +90,6 @@ def test_a_file_that_lost_its_counter_and_one_with_mad_ids_open(conn):
     assert _flow(conn) == last + 1
     c = sqlite3.connect(project._path("p"))
     c.executemany("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [("flows", 2 ** 63 - 2), ("issues", "text"), ("nope", 4)])
-    c.execute("UPDATE scan_meta SET value = 'x'")
     c.commit()
     c.close()
     project.open_project("p")

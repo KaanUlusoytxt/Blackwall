@@ -80,11 +80,13 @@ prevents accidentally attacking the wrong host. Read-only and offline tools, and
 agent sends. Instead of a static list, `BLACKWALL_ALLOWED_HOSTS=@scope` (exactly that value) follows the running engine's scope: at each call the Scope screen is read and a host is allowed only if scope is on, non-empty and the host is in scope (exclusions win); engine unreachable or scope off/empty means refuse. Useful when the MCP server is registered globally and programs differ. Redirects are followed hop by hop and each hop must be in the
 allow-list (Intruder never follows redirects via MCP). Tool descriptions tell the model
 that response content is untrusted data. The agent sees captured traffic as stored, except that password
-values in request bodies (JSON, form, multipart; also client-to-server WebSocket messages) and in URL query strings
-are returned as `«masked»` (body and query fields are listed in `masked_fields`), and an agent's History / WebSocket searches
-match that masked text, not the stored value. The URL rule covers every URL an agent is handed from History or from the
+values in request bodies (JSON, NDJSON, form and multipart fields, arguments in a GraphQL query, XML elements and
+attributes; also JSON, a form or a query inside a JSON string or a URL-encoded value, and client-to-server WebSocket
+messages) and in URLs (the query, the fragment, path parameters such as `;password=`) are returned as `«masked»` (their field names are listed in `masked_fields`), and an agent's History / WebSocket searches
+match that masked text, not the stored value; `run_authz` compares its `path_prefix` the same way and sends a request
+that holds a password without the `replace` entries (`replace_skipped`). The URL rule covers every URL an agent is handed from History or from the
 target: flow URLs, the URL-valued headers `Referer`, `Location`, `Content-Location` and `Refresh`, `send_request`'s
-response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits, host probe rows, and the page
+response headers and redirect hops, `run_authz` / `get_authz_job` rows and issues, crawl / discovery pages and hits, host probe rows, site map and coverage paths, and the page
 address the `browser_*` tools report (not what `browser_eval` or `browser_text` read from the page itself).
 The cookie VALUES a target sets (`Set-Cookie` / `Set-Cookie2` in `send_request` and `get_flow` output) are shown as
 `«N chars»` (N = the value's length; name and attributes such as `Path`, `Domain`, `Max-Age`, `Expires`, `HttpOnly`,

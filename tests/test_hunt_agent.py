@@ -224,7 +224,7 @@ def test_end_of_run_writes_findings_report_and_result_counts(env):
     assert code == 1                                  # no finish(): still an error, but the findings are kept
     r = load(a, "result.json")
     assert (r["findings"], r["findings_proven"], r["findings_candidate"]) == (2, 1, 1)
-    assert [f["status"] for f in load(a, "findings.json")] == ["candidate", "proven"]
+    assert [f["status"] for f in load(a, "findings.json")] == ["proven", "candidate"]
     rep = open(os.path.join(a.out, "report.md")).read()
     assert rep.index("## Proven findings") < rep.index("Proven one") < rep.index("## Candidate findings (unverified)") < rep.index("Cand one")
     assert "Proof: ` replay_marker ` (replay flow ids: ` 11, 12, 13 `)" in rep

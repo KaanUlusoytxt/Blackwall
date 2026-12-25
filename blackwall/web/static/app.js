@@ -33,9 +33,10 @@ function keepFocus(box, draw, lost) {
   else if (id && box.querySelector("#" + id) ? focusOn(box.querySelector("#" + id)) : focusOn(inside(box)[at])) return;
   focusOn(lost ? lost() : null);
 }
-// A status line written by a script: kept as a function, so a language switch can say it again.
+// A status line written by a script: kept as a function, so a language switch can say it again. Only while it still stands
+// there: what was written over it, or cleared, is not undone.
 const stateLines = {};
-function stateLine(sel, say) { stateLines[sel] = say; $(sel).textContent = say(); }
+function stateLine(sel, say) { $(sel).textContent = say(); stateLines[sel] = { say, text: $(sel).textContent }; }
 // A status poll that failed says nothing about the job: Cancel stays usable and the poll goes on. Two answers end it: 404
 // (the engine does not know the job) and 401 (the engine was started again, and its jobs ended with it).
 const POLL_RETRY_MS = 3000;
@@ -48,16 +49,35 @@ function numText(v, dec) {
   const s = String(v).trim();
   return (dec ? /^\d+([.,]\d+)?$/ : /^\d+$/).test(s) ? Number(s.replace(",", ".")) : null;
 }
-// The first of these fields that holds something else gets the focus, and what to say about it is returned (a function,
-// for stateLine); null when all can be read. An empty field means its default.
-function badNum(ids, dec) {
+// A whole number that may be below zero.
+function intText(v) { const s = String(v).trim(), n = numText(s.replace(/^-/, "")); return n != null && s[0] === "-" ? -n : n; }
+function fieldName(n) {
+  const l = n.closest && n.closest("label"), s = l && l.querySelector("span");
+  return ((s && s.textContent) || n.getAttribute("aria-label") || n.placeholder || "").trim();
+}
+// The first of these fields (selectors or elements) that holds something else gets the focus, and what to say about it is
+// returned (a function, for stateLine); null when all can be read. An empty field means its default. `neg`: also below zero.
+function badNum(ids, dec, neg) {
   for (const id of ids) {
-    const v = String($(id).value).trim();
-    if (v === "" || numText(v, dec) != null) continue;
-    $(id).focus();
-    return () => "⚠ " + t(dec ? "js.badDec" : "js.badInt", { v: vis(v) });
+    const f = typeof id === "string" ? $(id) : id, v = String(f.value).trim();
+    const broken = !!(f.validity && f.validity.badInput);      // a number field shows "2e" and gives "": not an empty one
+    if (!broken && (v === "" || (neg ? intText(v) : numText(v, dec)) != null)) continue;
+    f.focus();
+    return () => "⚠ " + (fieldName(f) ? fieldName(f) + ": " : "") + t(dec ? "js.badDec" : "js.badInt", { v: broken ? "…" : vis(v) });
   }
   return null;
+}
+const sayBad = (bad, go) => say(bad().replace(/^⚠ /, ""), go);
+// For a message that goes by itself: it takes only its own text away, never a newer one. `then` runs when it did.
+const sayTurn = {};
+function sayFor(sel, text, ms, then) {
+  const n = sayTurn[sel] = (sayTurn[sel] || 0) + 1;
+  $(sel).textContent = text;
+  setTimeout(() => {
+    if (sayTurn[sel] !== n || $(sel).textContent !== text) return;
+    $(sel).textContent = "";
+    if (then) then();
+  }, ms);
 }
 // A text with a number in it; "<key>1" is the text for exactly one.
 function many(k, n, shown) { return t(n === 1 ? k + "1" : k, { n: shown ?? n }); }
@@ -116,6 +136,8 @@ function noRows(sel, cols, key) {
   $(sel).innerHTML = "";
   $(sel).appendChild(el("tr", { class: "none", "data-why": key }, el("td", { colspan: String(cols), class: "empty", text: t(key) })));
 }
+// Why a job has no row: it still runs, broke off, was cancelled before its end, or found nothing.
+const noneWhy = (state) => ({ running: "tg.looking", error: "az.failed", cancelled: "js.cancelledNone" })[state] || "is.none";
 // Characters of the target that cannot be seen or that turn the reading direction are written out (\u202e) where a value
 // stands on one line of the page: they could make it read as another address. Copied and sent text is never changed.
 const UNSEEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g;
@@ -173,7 +195,22 @@ async function loadFlows() {
   flowErr = "";
   if (!projectSame(data.project)) return;      // the rows of the project that was open before
   renderFlows(data.flows || []);
+  $("#flows-store").textContent = storageText(data.storage);
+  $("#flows-store").hidden = !data.storage;
   $("#flows-cap").hidden = (data.flows || []).length < HIST_LIMIT;   // older rows exist but are not listed
+}
+
+// What the engine says about an answer that is not in History: another project was opened, or the database took no write.
+const notStoredTail = (d) => d.project_changed ? " — " + t("js.notStored")
+  : d.not_stored ? " — " + t("js.notWritten", { why: d.not_stored }) : "";
+
+// The disk is nearly full, or the proxy could not store something: History would only stop growing.
+function storageText(s) {
+  if (!s) return "";
+  const out = [];
+  if (s.lost) out.push(t("hist.lost", { n: s.lost.count, from: fmtTime(s.lost.since), to: fmtTime(s.lost.until), why: s.lost.error }));
+  if (s.free != null) out.push(t("hist.lowDisk", { size: fmtSize(s.free) }));
+  return "⚠ " + out.join(" ");
 }
 
 function fmtTime(ts) {
@@ -228,7 +265,7 @@ function renderFlows(flows) {
     rows.set(f.id, r);
   }
   flowRows = rows;
-  placeRows(body, [...rows.values()].map((r) => r.tr));
+  keepFocus(body, () => placeRows(body, [...rows.values()].map((r) => r.tr)), () => (rows.get(selectedId) || {}).tr || body.lastElementChild);
   if (top > (bwLastFlowId || 0)) bwLastFlowId = top;
   else if (bwLastFlowId == null) bwLastFlowId = top;
   if (window.bwUi) window.bwUi.flows(flows);
@@ -340,12 +377,12 @@ async function repSave() {
   let msg = "";
   do {
     rep.again = false;
-    try { msg = await repSaveNow(); } catch (e) { msg = "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : ""); }
+    try { msg = await repSaveNow(); } catch (e) { msg = () => "⚠ " + t("js.repSaveFail") + " " + (e && e.message ? e.message : ""); }
   } while (rep.again && !rep.switching && rep.loaded);
   rep.saving = false;
-  if (rep.loaded) $("#rep-save-state").textContent = msg;
+  if (rep.loaded) stateLine("#rep-save-state", msg || (() => ""));
 }
-// Returns the message to show, "" when all is well. The engine refuses (409) tabs of another project, and a list another
+// Returns the message to show (for stateLine), "" when all is well. The engine refuses (409) tabs of another project, and a list another
 // window has saved since: that one is merged and saved again.
 async function repSaveNow() {
   for (let n = 0; n < 5; n++) {
@@ -359,14 +396,14 @@ async function repSaveNow() {
     const data = await res.json().catch(() => ({}));
     if (loads !== rep.loads) return "";      // other tabs were loaded meanwhile
     if (res.ok) { rep.rev = data.rev ?? rep.rev; rep.base = base; return ""; }
-    if (res.status !== 409) return "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    if (res.status !== 409) return () => "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
     const st = await repRead();
     if (loads !== rep.loads || rep.switching) return "";
-    if (!st) return "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
+    if (!st) return () => "⚠ " + t("js.repSaveFail") + " " + (data.detail || "HTTP " + res.status);
     if (st.project !== rep.project) { projectElsewhere(st.project); return ""; }
     repMerge(st);
   }
-  return "⚠ " + t("js.repSaveFail") + " " + t("js.repSaveBusy");
+  return () => "⚠ " + t("js.repSaveFail") + " " + t("js.repSaveBusy");
 }
 
 // What a tab holds, to tell whether it changed. Not its number, nor a name the page gave it: each window has its own.
@@ -433,7 +470,7 @@ async function repLoadTabs() {
   if (st) { repShowStored(st); return; }
   // Not "no tabs": nothing is saved until they were read, or one empty tab would replace them all.
   repNewTab(null);
-  $("#rep-save-state").textContent = "⚠ " + t("js.repLoadFail");
+  stateLine("#rep-save-state", () => "⚠ " + t("js.repLoadFail"));
   rep.retry = setTimeout(() => repReadAgain(load), 2000);
 }
 async function repReadAgain(load) {
@@ -639,9 +676,10 @@ function bodyForEditor(b, headers, verbatim) {
 }
 
 // The proxy stores a chunked request body decoded: its Transfer-Encoding no longer fits (Content-Length is computed).
+// Proxy-Authorization is a password of a proxy on the way, not for the target (an older version stored the upstream's).
 // A request of the Repeater (a proof's replay too) is stored as it was written, a chunked body included, and keeps the header.
 function editorHeaders(f) {
-  return ["repeater", "proof"].includes(f.source) ? f.req_headers : f.req_headers.filter(([k]) => k.toLowerCase() !== "transfer-encoding");
+  return ["repeater", "proof"].includes(f.source) ? f.req_headers : f.req_headers.filter(([k]) => !["transfer-encoding", "proxy-authorization"].includes(k.trim().toLowerCase()));
 }
 
 // Initial fields for a new tab from a History/flow record.
@@ -703,6 +741,7 @@ async function sendRepeater() {
       resp = (notes ? notes + "\n\n" : "") +
         statusLine + "\n" + headersToText(f.resp_headers) + "\n\n" + bodyToText(f.resp_body);
     }
+    if (notStoredTail(f)) resp = "# " + notStoredTail(f).slice(3) + "\n" + resp;
     loadFlows();
   } catch (e) {
     resp = t("js.requestFailed") + (e && e.message ? e.message : String(e));
@@ -760,6 +799,7 @@ for (const tab of document.querySelectorAll(".tab")) {
     if (tab.dataset.pane === "websocket") { wsLoadFlows(); startWsPolling(); }
     else stopWsPolling();
     if (tab.dataset.pane === "scope") loadScope();
+    if (tab.dataset.pane === "oast") oastShow();      // another window may have started or ended the session
     if (tab.dataset.pane === "agent") agLoad();
     if (tab.dataset.pane === "report") rpHosts();
   };
@@ -782,7 +822,6 @@ $("#clear").onclick = async () => {
 
 $("#open-browser").onclick = async () => {
   const btn = $("#open-browser");
-  const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = t("js.opening");
   try {
@@ -802,7 +841,7 @@ $("#open-browser").onclick = async () => {
     say(t("js.browserFailedPrefix") + e);
   } finally {
     btn.disabled = false;
-    btn.textContent = label;
+    btn.textContent = t("topbar.openBrowser");
   }
 };
 
@@ -895,14 +934,14 @@ async function runDecoder() {
   const data = res ? await res.json().catch(() => ({})) : {};
   if (seq !== decSeq) return;      // the input or the layers changed meanwhile: a newer request shows its own result
   if (!res || !res.ok || !Array.isArray(data.steps)) {
-    $("#dec-result").textContent = t("js.errPrefix") + (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
-                                                                   : res ? "HTTP " + res.status : t("js.errorWord"));
+    stateLine("#dec-result", () => t("js.errPrefix") + (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+                                                                    : res ? "HTTP " + res.status : t("js.errorWord")));
     return;
   }
   renderPipeline(data.steps);
   const last = data.steps[data.steps.length - 1];
-  $("#dec-result").textContent =
-    data.result != null ? data.result : (last && last.error ? t("js.errPrefix") + last.error : "");
+  stateLine("#dec-result", () =>
+    data.result != null ? data.result : (last && last.error ? t("js.errPrefix") + last.error : ""));
 }
 
 $("#dec-add").onclick = () => { decPipeline.push($("#dec-op").value); runDecoder(); };
@@ -924,17 +963,17 @@ async function jwtDecode() {
   }).catch(() => null);
   const data = res ? await res.json().catch(() => ({})) : {};
   if (token !== $("#jwt-token").value.replace(/\s+/g, "")) return;      // another token was entered meanwhile
-  if (!res || !res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || (res ? "HTTP " + res.status : t("js.errorWord"))); return; }
+  if (!res || !res.ok) { stateLine("#jwt-out", () => t("js.errPrefix") + (agDetail(data) || (res ? "HTTP " + res.status : t("js.errorWord")))); return; }
   // Shown from the token's own text: a number above 2^53 changes when JavaScript parses it.
   const [h, p] = token.split(".");
   $("#jwt-header").value = jwtSegmentText(h) ?? pretty(data.header);
   $("#jwt-payload").value = jwtSegmentText(p) ?? pretty(data.payload);
   for (const id of ["#jwt-header", "#jwt-payload"]) jwtShown[id] = $(id).value;
-  $("#jwt-out").textContent = t("js.jwtOut", {
+  stateLine("#jwt-out", () => t("js.jwtOut", {
     alg: data.alg,
     parts: data.parts,
     sig: data.signature || t("js.noneParen"),
-  });
+  }));
 }
 
 function pretty(v) {
@@ -977,8 +1016,12 @@ function jwtSegmentText(seg) {
 function jsonField(sel, label, empty) {
   const txt = $(sel).value.trim() || empty || "";
   try { JSON.parse(txt); return txt; }
-  catch (e) { throw new Error(t("js.invalidJson", { label, msg: e.message })); }
+  catch (e) {
+    const say = () => t("js.invalidJson", { label, msg: e.message });
+    throw Object.assign(new Error(say()), { say });
+  }
 }
+const errSay = (e) => e.say ? e.say() : e.message;
 
 // A request body whose payload and header are the JSON texts as typed. payload_text is what the engine signs.
 function jwtBody(fields, payload, header) {
@@ -996,7 +1039,7 @@ async function jwtSign(alg, opts = {}) {
       body.private_key_pem = $("#jwt-privkey").value.trim();
       if (opts.jku) {
         const jku = $("#jwt-jku").value.trim();
-        if (!jku) { $("#jwt-out").textContent = t("js.errPrefix") + t("js.jwtJkuNeeded"); return; }
+        if (!jku) { stateLine("#jwt-out", () => t("js.errPrefix") + t("js.jwtJkuNeeded")); return; }
         body.jku = jku;
       }
     }
@@ -1005,13 +1048,13 @@ async function jwtSign(alg, opts = {}) {
       body: jwtBody(body, payload, header),
     });
     const data = await res.json();
-    if (!res.ok) { $("#jwt-out").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
+    if (!res.ok) { stateLine("#jwt-out", () => t("js.errPrefix") + (agDetail(data) || JSON.stringify(data))); return; }
     $("#jwt-out").textContent = data.token;
     $("#jwt-token").value = data.token;
     if (data.private_key) $("#jwt-privkey").value = data.private_key;
     if (data.jwks) $("#jwt-jwks").value = JSON.stringify(data.jwks, null, 2);
   } catch (e) {
-    $("#jwt-out").textContent = t("js.errPrefix") + e.message;
+    stateLine("#jwt-out", () => t("js.errPrefix") + errSay(e));
   }
 }
 
@@ -1073,14 +1116,20 @@ function mrCandidateBlock(cand, index) {
   return wrap;
 }
 
+let mrShown = [];
+function mrDraw(cands) {
+  mrShown = cands;
+  $("#jwt-mr-results").innerHTML = "";
+  cands.forEach((c, i) => $("#jwt-mr-results").appendChild(mrCandidateBlock(c, i)));
+}
 async function recoverModulus() {
   const t1 = $("#jwt-mr-1").value.trim(), t2 = $("#jwt-mr-2").value.trim();
-  if (!t1 || !t2) { $("#jwt-mr-state").textContent = t("js.mrNeedTwo"); return; }
+  if (!t1 || !t2) { stateLine("#jwt-mr-state", () => t("js.mrNeedTwo")); return; }
   let payload, header;
   try { payload = jsonField("#jwt-payload", "Payload", "{}"); header = jsonField("#jwt-header", "Header", "{}"); }
-  catch (e) { $("#jwt-mr-state").textContent = t("js.errPrefix") + e.message; return; }
-  $("#jwt-mr-results").innerHTML = "";
-  $("#jwt-mr-state").textContent = t("js.mrComputing");
+  catch (e) { stateLine("#jwt-mr-state", () => t("js.errPrefix") + errSay(e)); return; }
+  mrDraw([]);
+  stateLine("#jwt-mr-state", () => t("js.mrComputing"));
   const btn = $("#jwt-mr-go"); btn.disabled = true;
   try {
     const res = await fetch("/api/jwt/recover-modulus", {
@@ -1088,12 +1137,12 @@ async function recoverModulus() {
       body: jwtBody({ token1: t1, token2: t2 }, payload, header),
     });
     const data = await res.json();
-    if (!res.ok) { $("#jwt-mr-state").textContent = t("js.errPrefix") + (agDetail(data) || JSON.stringify(data)); return; }
-    if (!data.candidates || !data.candidates.length) { $("#jwt-mr-state").textContent = t("js.mrNone"); return; }
-    $("#jwt-mr-state").textContent = t("js.mrFound", { count: data.candidates.length, e: data.e });
-    data.candidates.forEach((c, i) => $("#jwt-mr-results").appendChild(mrCandidateBlock(c, i)));
+    if (!res.ok) { stateLine("#jwt-mr-state", () => t("js.errPrefix") + (agDetail(data) || JSON.stringify(data))); return; }
+    if (!data.candidates || !data.candidates.length) { stateLine("#jwt-mr-state", () => t("js.mrNone")); return; }
+    stateLine("#jwt-mr-state", () => t("js.mrFound", { count: data.candidates.length, e: data.e }));
+    mrDraw(data.candidates);
   } catch (e) {
-    $("#jwt-mr-state").textContent = t("js.errPrefix") + e.message;
+    stateLine("#jwt-mr-state", () => t("js.errPrefix") + errSay(e));
   } finally {
     btn.disabled = false;
   }
@@ -1179,35 +1228,34 @@ function collectScope() {
     global_headers: headers, rate_limit };
 }
 
-// What in the rate limit cannot be read, in words: a line left out or cut would let a host run at another rate than typed.
+// What in the rate limit cannot be read, in words (a function, for stateLine), null when all can: a line left out or cut would let a host run at another rate than typed.
 // An empty general rate stays as it is saved.
 function rateProblem() {
   const rps = $("#rl-rps").value.trim();
   const outside = (v) => numText(v, true) < 0.1 || numText(v, true) > 1000;      // ratelimit.MIN_RPS, MAX_RPS: the engine would change it
-  if (rps && numText(rps, true) == null) { $("#rl-rps").focus(); return t("rl.badRps", { v: vis(rps) }); }
-  if (rps && outside(rps)) { $("#rl-rps").focus(); return t("rl.badRange", { v: vis(rps) }); }
+  if (rps && numText(rps, true) == null) { $("#rl-rps").focus(); return () => t("rl.badRps", { v: vis(rps) }); }
+  if (rps && outside(rps)) { $("#rl-rps").focus(); return () => t("rl.badRange", { v: vis(rps) }); }
   for (const line of $("#rl-perhost").value.split("\n").map((x) => x.trim()).filter(Boolean)) {
     const [h, r, more] = line.split(/\s+/);
     const noHost = /[/:]/.test(h) && !ipBits(h.split("/")[0]);      // a scheme, port or path; an IP network is fine
-    if (noHost || more !== undefined || numText(r ?? "", true) == null) { $("#rl-perhost").focus(); return t("rl.badLine", { line: vis(line) }); }
-    if (outside(r)) { $("#rl-perhost").focus(); return t("rl.badRange", { v: vis(line) }); }
+    if (noHost || more !== undefined || numText(r ?? "", true) == null) { $("#rl-perhost").focus(); return () => t("rl.badLine", { line: vis(line) }); }
+    if (outside(r)) { $("#rl-perhost").focus(); return () => t("rl.badRange", { v: vis(line) }); }
   }
-  return "";
+  return null;
 }
 
 // True when it was saved.
 async function saveScope() {
   if (!formBase.scope) { formNote("scope", "#scope-state"); return false; }
   const bad = rateProblem();
-  if (bad) { $("#scope-state").textContent = "⚠ " + bad; return false; }
+  if (bad) { stateLine("#scope-state", () => "⚠ " + bad()); return false; }
   const sent = formNow("scope");
-  $("#scope-state").textContent = t("js.scopeSaving");
+  stateLine("#scope-state", () => t("js.scopeSaving"));
   const { ok, data } = await ssJson("/api/scope", "POST", collectScope());
   if (!ok) { ssMsg("#scope-state", ok, data); return false; }
   formBase.scope = sent;      // what was typed while it was saved stays, as an unsaved edit
   applyScope(data);
-  $("#scope-state").textContent = t("js.scopeSaved");
-  setTimeout(() => { $("#scope-state").textContent = ""; formNote("scope", "#scope-state"); }, 2500);
+  sayFor("#scope-state", t("js.scopeSaved"), 2500, () => formNote("scope", "#scope-state"));
   return true;
 }
 
@@ -1218,30 +1266,38 @@ $("#scope-import-file").onchange = async (e) => {
   if (f) $("#scope-import-text").value = await f.text();
   e.target.value = "";
 };
+// The rate the imported program names, with a button that takes it; null: none.
+let rlSuggested = null;
+function rlSuggest(rps) {
+  rlSuggested = rps || null;
+  $("#rl-suggest").textContent = "";
+  if (!rlSuggested) return;
+  const use = el("button", { class: "mini", text: t("rl.use", { n: rps }) });
+  use.onclick = async () => { $("#rl-rps").value = rps; $("#rl-enabled").checked = true; if (await saveScope()) rlSuggest(null); };
+  $("#rl-suggest").append(t("rl.programSays", { n: rps }) + " ", use);
+}
 async function scopeImport(apply, replace) {
   const text = $("#scope-import-text").value;
-  if (!text.trim()) { $("#scope-import-state").textContent = t("scope.needText"); return; }
+  if (!text.trim()) { stateLine("#scope-import-state", () => t("scope.needText")); return; }
   const { ok, data } = await ssJson("/api/scope/import", "POST", { text, apply, replace });
-  if (!ok) { $("#scope-import-state").textContent = "⚠ " + (data.detail || ""); return; }
-  const lines = [`format: ${data.format}`, "", `${t("scope.inScope")} (${data.allowed.length})`, ...data.allowed.map((h) => "  " + h),
-    "", `${t("scope.outScope")} (${data.excluded.length})`, ...data.excluded.map((h) => "  " + h)];
-  if ((data.conflicts || []).length) lines.push("", `${t("scope.conflicts")} (${data.conflicts.length})`,
-    ...data.conflicts.map((c) => `  ${c.host} — ${c.rule}`));
-  if ((data.paths || []).length) lines.push("", t("scope.paths"), ...data.paths.map((p) => `  ${p.identifier} → ${p.host}`));
-  if (data.skipped.length) lines.push("", `${t("scope.skipped")} (${data.skipped.length})`,
-    ...data.skipped.map((x) => `  ${x.identifier}${x.type ? " [" + x.type + "]" : ""} — ${x.reason}`));
-  if (data.instructions.length) lines.push("", t("scope.instructions"),
-    ...data.instructions.map((x) => `  ${x.identifier}: ${x.instruction.replace(/\s+/g, " ")}`));
-  $("#rl-suggest").textContent = "";
-  if (data.suggested_rps) {
-    const use = el("button", { class: "mini", text: t("rl.use", { n: data.suggested_rps }) });
-    use.onclick = async () => { $("#rl-rps").value = data.suggested_rps; $("#rl-enabled").checked = true; if (await saveScope()) $("#rl-suggest").textContent = ""; };
-    $("#rl-suggest").append(t("rl.programSays", { n: data.suggested_rps }) + " ", use);
-  }
+  if (!ok) { stateLine("#scope-import-state", () => "⚠ " + (data.detail || "")); return; }
+  const said = () => {
+    const lines = [`format: ${data.format}`, "", `${t("scope.inScope")} (${data.allowed.length})`, ...data.allowed.map((h) => "  " + h),
+      "", `${t("scope.outScope")} (${data.excluded.length})`, ...data.excluded.map((h) => "  " + h)];
+    if ((data.conflicts || []).length) lines.push("", `${t("scope.conflicts")} (${data.conflicts.length})`,
+      ...data.conflicts.map((c) => `  ${c.host} — ${c.rule}`));
+    if ((data.paths || []).length) lines.push("", t("scope.paths"), ...data.paths.map((p) => `  ${p.identifier} → ${p.host}`));
+    if (data.skipped.length) lines.push("", `${t("scope.skipped")} (${data.skipped.length})`,
+      ...data.skipped.map((x) => `  ${x.identifier}${x.type ? " [" + x.type + "]" : ""} — ${x.reason}`));
+    if (data.instructions.length) lines.push("", t("scope.instructions"),
+      ...data.instructions.map((x) => `  ${x.identifier}: ${x.instruction.replace(/\s+/g, " ")}`));
+    return lines.join("\n");
+  };
+  rlSuggest(data.suggested_rps);
   $("#scope-import-out").hidden = false;
-  $("#scope-import-out").textContent = lines.join("\n");
-  if (apply && data.config) { applyScope(data.config); $("#scope-import-state").textContent = t("js.scopeSaved"); }
-  else $("#scope-import-state").textContent = t("scope.previewed", { a: data.allowed.length, x: data.excluded.length, s: data.skipped.length });
+  stateLine("#scope-import-out", said);
+  if (apply && data.config) { applyScope(data.config); stateLine("#scope-import-state", () => t("js.scopeSaved")); }
+  else stateLine("#scope-import-state", () => t("scope.previewed", { a: data.allowed.length, x: data.excluded.length, s: data.skipped.length }));
 }
 $("#scope-import-preview").onclick = () => scopeImport(false, false);
 $("#scope-import-add").onclick = () => scopeImport(true, false);
@@ -1255,7 +1311,8 @@ $("#jwt-privkey-copy").onclick = () => copyText($("#jwt-privkey").value);
 $("#jwt-jwks-copy").onclick = () => copyText($("#jwt-jwks").value);
 
 // ---- Intruder ----------------------------------------------------------
-const intr = { jobId: null, results: [], poll: null, sort: { key: "index", dir: 1 }, selIdx: null, grepTerms: [], grepFilter: {}, extract: [], detail: null };
+const INTR_ROWS = 1000;      // drawn at once: the layout of a longer table blocks the page at every change
+const intr = { jobId: null, results: [], poll: null, sort: { key: "index", dir: 1 }, selIdx: null, trs: new Map(), selTr: null, shown: INTR_ROWS, grepTerms: [], grepFilter: {}, extract: [], detail: null };
 const psetCache = [];
 
 function rawFromFlow(f) {
@@ -1375,17 +1432,17 @@ function rebuildPayloadEditors() {
         <select class="pset-builtin"><option value="">${escapeHtml(t("pt.builtin"))}</option></select>
       </div>
       <div class="spec-params" hidden>
-        <span class="sp sp-numbers">${escapeHtml(t("js.intrFrom"))} <input type="number" class="n-from" value="0" />
-          ${escapeHtml(t("js.intrTo"))} <input type="number" class="n-to" value="99" />
-          ${escapeHtml(t("js.intrStep"))} <input type="number" class="n-step" value="1" />
-          ${escapeHtml(t("pt.pad"))} <input type="number" class="n-pad" value="0" min="0" />
+        <span class="sp sp-numbers">${escapeHtml(t("js.intrFrom"))} <input type="number" aria-label="${escapeHtml(t("js.intrFrom"))}" class="n-from" value="0" />
+          ${escapeHtml(t("js.intrTo"))} <input type="number" aria-label="${escapeHtml(t("js.intrTo"))}" class="n-to" value="99" />
+          ${escapeHtml(t("js.intrStep"))} <input type="number" aria-label="${escapeHtml(t("js.intrStep"))}" class="n-step" value="1" />
+          ${escapeHtml(t("pt.pad"))} <input type="number" aria-label="${escapeHtml(t("pt.pad"))}" class="n-pad" value="0" min="0" />
           <select class="n-base"><option value="dec">dec</option><option value="hex">hex</option></select></span>
         <span class="sp sp-brute">${escapeHtml(t("pt.charset"))} <input type="text" class="wide b-cs" value="abcdefghijklmnopqrstuvwxyz0123456789" />
-          min <input type="number" class="b-min" value="1" min="0" /> max <input type="number" class="b-max" value="2" min="0" /></span>
-        <span class="sp sp-null">${escapeHtml(t("pt.count"))} <input type="number" class="z-count" value="20" min="1" /></span>
+          min <input type="number" aria-label="min" class="b-min" value="1" min="0" /> max <input type="number" aria-label="max" class="b-max" value="2" min="0" /></span>
+        <span class="sp sp-null">${escapeHtml(t("pt.count"))} <input type="number" aria-label="${escapeHtml(t("pt.count"))}" class="z-count" value="20" min="1" /></span>
         <span class="sp sp-recursive">regex <input type="text" class="wide r-regex" placeholder="token=(\\w+)" />
           ${escapeHtml(t("pt.initial"))} <input type="text" class="r-init" />
-          ${escapeHtml(t("pt.count"))} <input type="number" class="r-count" value="20" min="1" /></span>
+          ${escapeHtml(t("pt.count"))} <input type="number" aria-label="${escapeHtml(t("pt.count"))}" class="r-count" value="20" min="1" /></span>
       </div>
       <textarea data-i="${i}" rows="4" spellcheck="false" placeholder="${escapeHtml(t("js.intrPayloadPh"))}"></textarea>
       <div class="gen">
@@ -1419,11 +1476,10 @@ function rebuildPayloadEditors() {
     psetRestore(div, psetState[i]);
     ta.oninput = () => { psetCache[i] = ta.value; updateCount(div, ta); updateEstimate(); };
     div.querySelector(".g-num").onclick = () => {
-      const a = parseInt(div.querySelector(".g-from").value, 10);
-      const b = parseInt(div.querySelector(".g-to").value, 10);
-      let s = parseInt(div.querySelector(".g-step").value, 10) || 1;
-      if (Number.isNaN(a) || Number.isNaN(b)) return;
-      if (s === 0) s = 1;
+      const f = [".g-from", ".g-to", ".g-step"].map((c) => div.querySelector(c)), bad = badNum(f, false, true);
+      if (bad) { sayBad(bad); return; }
+      const [a, b, s] = [intText(f[0].value), intText(f[1].value), intText(f[2].value) || 1];
+      if (a == null || b == null) return;
       const out = [];
       if (a <= b) for (let v = a; v <= b; v += Math.abs(s)) out.push(v);
       else for (let v = a; v >= b; v -= Math.abs(s)) out.push(v);
@@ -1520,9 +1576,18 @@ function psetRestore(div, st) {
   psetApplyType(div);
 }
 
+const PSET_NUMS = { numbers: [".n-from", ".n-to", ".n-step", ".n-pad"], brute: [".b-min", ".b-max"], null: [".z-count"], recursive: [".r-count"] };
+function psetBad() {
+  for (const div of $("#intr-payloads").querySelectorAll(".pset")) {
+    const type = div.querySelector(".pset-type").value;
+    const bad = badNum((PSET_NUMS[type] || []).map((c) => div.querySelector(c)), false, type === "numbers");
+    if (bad) return bad;
+  }
+  return null;
+}
 function psetSpec(div) {
   const st = psetRead(div);
-  const num = (v, d) => { const n = parseInt(v, 10); return Number.isNaN(n) ? d : n; };
+  const num = (v, d) => intText(v) ?? d;
   let spec;
   if (st.type === "numbers") spec = { type: "numbers", from: num(st.numbers.from, 0), to: num(st.numbers.to, 0), step: num(st.numbers.step, 1), pad: num(st.numbers.pad, 0), base: st.numbers.base };
   else if (st.type === "brute") spec = { type: "brute", charset: st.brute.charset, min_len: num(st.brute.min_len, 1), max_len: num(st.brute.max_len, 1) };
@@ -1612,6 +1677,9 @@ async function intruderStart() {
   if (pos === 0) { say(t("js.intrNeedPosition")); return; }
   const tgt = parseTarget($("#intr-target").value);
   if (!tgt.host) { say(t("js.intrTargetEmpty")); return; }
+  const bad = badNum(["#intr-delay", "#intr-jitter", "#intr-conc"]) || badNum(["#intr-timeout"], true) || psetBad();
+  if (bad) { sayBad(bad); return; }
+  const { gen } = project;
   const payload = {
     request_text: $("#intr-req").value,
     scheme: tgt.scheme,
@@ -1621,10 +1689,10 @@ async function intruderStart() {
     payload_sets: getPayloadSets(),
     payload_specs: getPayloadSpecs(),
     grep_extract: linesOf($("#intr-extract").value),
-    delay_ms: parseInt($("#intr-delay").value, 10) || 0,
-    jitter_ms: parseInt($("#intr-jitter").value, 10) || 0,
-    concurrency: parseInt($("#intr-conc").value, 10) || 10,
-    timeout: parseFloat($("#intr-timeout").value) || 15,
+    delay_ms: numText($("#intr-delay").value) || 0,
+    jitter_ms: numText($("#intr-jitter").value) || 0,
+    concurrency: numText($("#intr-conc").value) || 10,
+    timeout: numText($("#intr-timeout").value, true) || 15,
     verify_tls: $("#intr-verify").checked,
     follow_redirects: $("#intr-follow").checked,
     http2: $("#intr-h2").checked,
@@ -1637,6 +1705,7 @@ async function intruderStart() {
     body: JSON.stringify(payload),
   });
   const data = await res.json();
+  if (startedElsewhere(gen)) return;
   if (!res.ok) { say(t("js.startFailedPrefix") + (agDetail(data) || JSON.stringify(data))); return; }
   intrFollow(data.job_id);
 }
@@ -1646,6 +1715,7 @@ function intrFollow(id) {
   intr.jobId = id;
   intr.results = [];
   intr.selIdx = null;
+  intr.shown = INTR_ROWS;
   $("#intr-detail").textContent = "";
   $("#intr-start").disabled = true;
   $("#intr-cancel").disabled = false;
@@ -1731,7 +1801,7 @@ function ensureGrepUI(terms) {
       else intr.sort = { key, dir: 1 };
       renderIntrTable();
     };
-    headRow.appendChild(th);
+    headRow.insertBefore(th, headRow.querySelector("th.ex-col"));      // the cells: grep first, then extract
   });
 
   const fc = $("#intr-grep-filters");
@@ -1778,8 +1848,8 @@ function passFilter(r) {
     const s = r.status != null ? String(r.status) : "";
     if (!prefixes.some((p) => s.startsWith(p))) return false;
   }
-  const mn = parseInt($("#intr-f-min").value, 10);
-  const mx = parseInt($("#intr-f-max").value, 10);
+  const len = (sel) => ($(sel).value === "" ? NaN : Number($(sel).value));      // a number field: "1e3" is 1000
+  const mn = len("#intr-f-min"), mx = len("#intr-f-max");
   if (!Number.isNaN(mn) && (r.length == null || r.length < mn)) return false;
   if (!Number.isNaN(mx) && (r.length == null || r.length > mx)) return false;
   // grep column filters
@@ -1816,15 +1886,25 @@ function renderIntrTable() {
     if (x > y) return 1 * dir;
     return 0;
   });
-  if (!rows.length) { if (intr.results.length) noRows("#intr-tbody", 6, "intr.noMatch"); else tbody.innerHTML = ""; return; }
-  keepFocus(tbody, () => intrDrawRows(tbody, rows));
+  if (!rows.length) { if (intr.results.length) noRows("#intr-tbody", 6, "intr.noMatch"); else { tbody.innerHTML = ""; intr.trs = new Map(); } return; }
+  keepFocus(tbody, () => intrDrawRows(tbody, rows), () => tbody.lastElementChild);
+  intrMark();
+}
+// A click changes the marked row only, and a poll adds the new rows: drawing thousands again each time blocked the page.
+function intrMark() {
+  const row = intr.trs.get(intr.selIdx), tr = row ? row.tr : null;
+  if (intr.selTr === tr) return;
+  if (intr.selTr) markRow(intr.selTr, false);
+  if (tr) markRow(tr, true);
+  intr.selTr = tr;
 }
 function intrDrawRows(tbody, rows) {
-  tbody.innerHTML = "";
-  for (const r of rows) {
+  const had = intr.trs, trs = intr.trs = new Map(), cols = JSON.stringify([intr.grepTerms, intr.extract]);
+  for (const r of rows.slice(0, intr.shown)) {      // a row that says the same keeps its node
+    const was = had.get(r.index), sig = cols + JSON.stringify([r.payloads, r.status, r.length, r.duration_ms, r.error, r.grep, r.extract]);
+    if (was && was.sig === sig) { trs.set(r.index, was); continue; }
     const tr = document.createElement("tr");
     tr.dataset.key = "r:" + r.index;
-    if (r.index === intr.selIdx) markRow(tr, true);
     const pl = (r.payloads || []).join(" | ");
     let grepCells = "";
     for (let i = 0; i < intr.grepTerms.length; i++) {
@@ -1843,13 +1923,20 @@ function intrDrawRows(tbody, rows) {
           return `<td class="ex-cell" title="${escapeHtml(v ?? "")}">${escapeHtml(v ?? "—")}</td>`;
         }).join("")}`;
     tr.onclick = () => showIntrDetail(r.index);
-    tbody.appendChild(tr);
+    trs.set(r.index, { sig, tr });
   }
+  const nodes = [...trs.values()].map((x) => x.tr), left = rows.length - nodes.length;
+  if (left > 0) {      // sorting and filtering work on all results, only the drawing stops here
+    const more = el("button", { type: "button", text: t("js.intrMore", { n: Math.min(left, INTR_ROWS), left }) });
+    more.onclick = () => { intr.shown += INTR_ROWS; renderIntrTable(); };
+    nodes.push(el("tr", { "data-key": "more" }, el("td", { colspan: String(6 + intr.grepTerms.length + intr.extract.length) }, more)));
+  }
+  placeRows(tbody, nodes);
 }
 
 async function showIntrDetail(index) {
   intr.selIdx = index;
-  renderIntrTable();
+  intrMark();
   const job = intr.jobId;
   const res = await fetch(`/api/intruder/result/${job}/${index}`);
   if (!res.ok) return;
@@ -1954,15 +2041,20 @@ async function oastStatus() {
   if (res.ok) applyOastStatus(await res.json());
 }
 
+async function oastShow() {
+  await oastStatus();
+  if ($("#oast-stop").disabled === false) startOastPolling();
+}
+
 $("#oast-start").onclick = async () => {
   $("#oast-start").disabled = true;
-  $("#oast-state").textContent = t("js.oastRegistering");
+  stateLine("#oast-state", () => t("js.oastRegistering"));
   const res = await fetch("/api/oast/start", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ backend: $("#oast-backend").value, server: $("#oast-server").value.trim(), token: $("#oast-token").value.trim() }),
-  });
-  const data = await res.json();
-  if (!res.ok) { $("#oast-state").textContent = "⚠ " + (agDetail(data) || t("js.startFailed")); $("#oast-start").disabled = false; return; }
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : DOWN;
+  if (!res || !res.ok) { stateLine("#oast-state", () => "⚠ " + (agDetail(data) || t("js.startFailed"))); $("#oast-start").disabled = false; return; }
   oast.selIdx = null; $("#oast-detail").textContent = "";
   applyOastStatus(data);
   startOastPolling();
@@ -1971,10 +2063,10 @@ $("#oast-start").onclick = async () => {
 $("#oast-stop").onclick = async () => {
   stopOastPolling();
   $("#oast-stop").disabled = true;
-  $("#oast-state").textContent = t("js.oastStopping");
+  stateLine("#oast-state", () => t("js.oastStopping"));
   const { data } = await ssJson("/api/oast/stop", "POST");
   await oastStatus();
-  if (data.last_poll === false) $("#oast-state").textContent = t("js.oastClosed") + " · ⚠ " + t("js.oastLastPollFailed");
+  if (data.last_poll === false) stateLine("#oast-state", () => t("js.oastClosed") + " · ⚠ " + t("js.oastLastPollFailed"));
 };
 
 $("#oast-gen").onclick = async () => {
@@ -2002,6 +2094,7 @@ async function showOastDetail(index) {
   const res = await fetch("/api/oast/interaction/" + index);
   if (!res.ok) return;
   const d = await res.json();
+  if (oast.selIdx !== index) return;      // another row was chosen meanwhile
   $("#oast-detail-idx").textContent = `#${index} · ${d.protocol}`;
   let out = t("js.oastDProtocol") + `${d.protocol}\n`;
   if (d.q_type) out += t("js.oastDType") + `${d.q_type}\n`;
@@ -2039,16 +2132,14 @@ $("#rep-oob").onclick = async () => {
   });
   const data = await res.json();
   if (!res.ok) {
-    $("#rep-oob-state").textContent = "⚠ " + t("js.oastNoSession");
-    setTimeout(() => { $("#rep-oob-state").textContent = ""; }, 5000);
+    sayFor("#rep-oob-state", "⚠ " + t("js.oastNoSession"), 5000);
     return;
   }
   const target = $("#rep-raw");
   insertAtCursor(target, data.url);
   repSaveActive();
   copyText(data.url);
-  $("#rep-oob-state").textContent = t("js.oastInserted") + " · " + data.url;
-  setTimeout(() => { $("#rep-oob-state").textContent = ""; }, 4000);
+  sayFor("#rep-oob-state", t("js.oastInserted") + " · " + data.url, 4000);
   if (oast.last) oastStatus();   // refresh the OAST payload list if it is open
 };
 
@@ -2091,38 +2182,42 @@ function renderBytes(b64) {
 
 async function rawSend() {
   const h2 = $("#raw-httpver").value === "2";      // the HTTP/2 boxes are hidden, not cleared, in HTTP/1.1 mode
-  const btn = $("#raw-send");
+  const rounds = h2 && $("#raw-smuggle").checked, again = !h2 && numText($("#raw-repeat").value) !== 1;
+  const bad = badNum(["#raw-port", "#raw-delay", ...(rounds ? ["#raw-rounds"] : []), ...(h2 ? [] : ["#raw-pause", "#raw-repeat"]),
+    ...(again ? ["#raw-repeat-delay", "#raw-after-wait"] : [])]) || badNum(["#raw-timeout", "#raw-idle", ...(again ? ["#raw-max-seconds"] : [])], true);
+  if (bad) { stateLine("#raw-state", bad); return; }
+  const btn = $("#raw-send"), { gen } = project;
   btn.disabled = true; stateLine("#raw-state", () => t("js.sending"));
   const payload = {
     host: $("#raw-host").value.trim(),
-    port: parseInt($("#raw-port").value, 10) || 80,
+    port: numText($("#raw-port").value) || 80,
     tls: $("#raw-tls").checked,
     http_version: $("#raw-httpver").value,
     h2_malformed: h2 && $("#raw-malformed").checked,
     smuggle: h2 && $("#raw-smuggle").checked,
-    rounds: parseInt($("#raw-rounds").value, 10) || 1,
+    rounds: numText($("#raw-rounds").value) || 1,
     mode: $("#raw-mode").value,
     request1: $("#raw-req1").value,
     request2: $("#raw-req2").value,
-    timeout: parseFloat($("#raw-timeout").value) || 10,
-    read_idle: parseFloat($("#raw-idle").value) || 1,
-    delay_ms: parseInt($("#raw-delay").value, 10) || 0,
+    timeout: numText($("#raw-timeout").value, true) || 10,
+    read_idle: numText($("#raw-idle").value, true) || 1,
+    delay_ms: numText($("#raw-delay").value) || 0,
     sni: $("#raw-sni").value.trim() || null,
     sequential: $("#raw-seq").checked,
-    pause_ms: parseInt($("#raw-pause").value, 10) || 0,
+    pause_ms: numText($("#raw-pause").value) || 0,
     pause_marker: $("#raw-pause-marker").value,
   };
-  const repeat = h2 ? 1 : Math.max(1, parseInt($("#raw-repeat").value, 10) || 1);
+  const repeat = h2 ? 1 : numText($("#raw-repeat").value) || 1;
   if (repeat > 1) {
     Object.assign(payload, {
       repeat,
-      repeat_delay_ms: parseInt($("#raw-repeat-delay").value, 10) || 0,
-      max_seconds: parseFloat($("#raw-max-seconds").value) || 0,
+      repeat_delay_ms: numText($("#raw-repeat-delay").value) || 0,
+      max_seconds: numText($("#raw-max-seconds").value, true) || 0,
       stop_regex: $("#raw-stop-regex").value,
       stop_on: $("#raw-stop-on").value,
       stop_ignore_case: $("#raw-stop-icase").checked,
       stop_negate: $("#raw-stop-negate").checked,
-      after_match_wait_ms: parseInt($("#raw-after-wait").value, 10) || 0,
+      after_match_wait_ms: numText($("#raw-after-wait").value) || 0,
       continue_after_match: $("#raw-continue").checked,
       check_url: $("#raw-check-url").value.trim(),
       check_regex: $("#raw-check-regex").value,
@@ -2132,28 +2227,31 @@ async function rawSend() {
     const res = await fetch("/api/raw/send", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    });
-    const data = await res.json();
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => ({})) : DOWN;
+    if (startedElsewhere(gen)) return;
+    if (!res) { stateLine("#raw-state", () => "⚠ " + t("js.down")); return; }
     if (!res.ok) { stateLine("#raw-state", () => "⚠ " + (agDetail(data) || t("js.errorWord"))); return; }
     if (data.job_id) { await rawFollowJob(data.job_id); return; }
     renderRawResult(data);
     stateLine("#raw-state", () => data.error ? "⚠ " + data.error
       : t("js.rawConnOk", { tls: data.tls_version ? " · " + data.tls_version : "", n: data.requests.length }));
   } finally {
-    btn.disabled = false;
+    if (gen === project.gen) btn.disabled = false;      // else projectChanged freed it, and it may be in use again
   }
 }
 
 let rawJobId = null;
 async function rawFollowJob(jobId) {
   rawJobId = jobId;
-  const cancel = $("#raw-cancel");
+  const cancel = $("#raw-cancel"), { gen } = project;
   cancel.hidden = false; cancel.disabled = false;
   let j = null;
   try {
     for (;;) {
       const res = await fetch("/api/raw/jobs/" + encodeURIComponent(jobId)).catch(() => null);
       const got = res ? await res.json().catch(() => null) : null;
+      if (gen !== project.gen) return;      // another project: its screen does not show this job
       if (res && jobOver(res.status)) { stateLine("#raw-state", () => jobGone(res.status, got)); return; }
       if (!res || !res.ok || !got) {
         stateLine("#raw-state", () => jobRetry(got));
@@ -2169,17 +2267,17 @@ async function rawFollowJob(jobId) {
       await new Promise((r) => setTimeout(r, 700));
     }
   } finally {
-    cancel.hidden = true; rawJobId = null;
+    if (rawJobId === jobId) { cancel.hidden = true; rawJobId = null; }
   }
   const key = j.error ? "js.rawDoneError" : j.solved ? "js.rawDoneSolved"
     : j.stopped === "matched" ? "js.rawDoneMatched" : j.stopped === "cancelled" ? "js.rawDoneCancelled"
     : j.stopped === "max_seconds" ? "js.rawDoneMax" : "js.rawDoneExhausted";
   stateLine("#raw-state", () => (j.error ? "⚠ " : "") + t(key, { round: j.round, matches: j.matches }) + (j.error ? ": " + j.error : "")
-    + (j.check_url && j.check_matched === false ? " · " + t("js.rawCheckNo") : "") + (j.check_error ? " · " + t("js.rawCheckErr") + ": " + j.check_error : ""));
+    + (j.stop_unsure ? " · ⚠ " + t("js.rawStopUnsure", { n: j.stop_unsure }) : "") + (j.check_url && j.check_matched === false ? " · " + t("js.rawCheckNo") : "") + (j.check_error ? " · " + t("js.rawCheckErr") + ": " + j.check_error : ""));
   // final: full round table
   try {
     const full = await (await fetch("/api/raw/jobs/" + encodeURIComponent(jobId) + "?full=true")).json();
-    renderRawJob(full);
+    if (gen === project.gen) renderRawJob(full);
   } catch (e) { /* keep the last render */ }
 }
 
@@ -2198,11 +2296,12 @@ function renderRawJob(j) {
     const infos = row.responses.length ? row.responses : [null];
     for (const r of infos) {
       const tr = tbl.insertRow();
-      const cells = [row.round, r ? r.index : "", r ? r.status_line : (row.error || ""), r ? r.content_type : "",
-        r ? r.size : "", r ? r.duration_ms : "", row.matched ? "✓" : ""];
+      const cells = [row.round, r ? r.index : "", (r && (r.status_line || r.error)) || row.error || "", r ? r.content_type : "",
+        r ? r.size : "", r ? r.duration_ms : "", row.matched ? "✓" : row.stop_note ? "?" : ""];
       for (const c of cells) { const td = tr.insertCell(); td.textContent = String(c); }
       const code = r && /^HTTP\/[\d.]+ (\d{3})\b/.exec(r.status_line);
       if (code) tr.cells[2].className = statusClass(code[1]);
+      if (row.stop_note) tr.cells[6].title = row.stop_note;
       if (row.matched) tr.className = "hit";
     }
   }
@@ -2330,19 +2429,21 @@ $("#race-load").onclick = () => {
 };
 
 async function raceRun() {
-  const btn = $("#race-run");
+  const bad = badNum(["#race-port", "#race-count", "#race-prefix"]) || badNum(["#race-timeout", "#race-idle"], true);
+  if (bad) { stateLine("#race-state", bad); return; }
+  const btn = $("#race-run"), { gen } = project;
   btn.disabled = true; stateLine("#race-state", () => t("js.raceRunning"));
   const payload = {
     host: $("#race-host").value.trim(),
-    port: parseInt($("#race-port").value, 10) || (($("#race-tls").checked) ? 443 : 80),
+    port: numText($("#race-port").value) || (($("#race-tls").checked) ? 443 : 80),
     tls: $("#race-tls").checked,
     sync_mode: $("#race-sync").value,
     request: $("#race-req").value,
-    count: parseInt($("#race-count").value, 10) || 20,
+    count: numText($("#race-count").value) || 20,
     payloads: $("#race-payloads").value.split("\n").map((x) => x.replace(/\r$/, "")).filter((x) => x !== ""),
-    timeout: parseFloat($("#race-timeout").value) || 10,
-    read_idle: parseFloat($("#race-idle").value) || 1,
-    prefix_delay_ms: parseInt($("#race-prefix").value, 10) || 0,
+    timeout: numText($("#race-timeout").value, true) || 10,
+    read_idle: numText($("#race-idle").value, true) || 1,
+    prefix_delay_ms: numText($("#race-prefix").value) || 0,
     sni: $("#race-sni").value.trim() || null,
     use_jar: $("#race-jar").checked,
   };
@@ -2350,8 +2451,10 @@ async function raceRun() {
     const res = await fetch("/api/race/run", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    });
-    const data = await res.json();
+    }).catch(() => null);
+    const data = res ? await res.json().catch(() => ({})) : {};
+    if (gen !== project.gen) return;      // the run belongs to the project before
+    if (!res) { stateLine("#race-state", () => "⚠ " + t("js.down")); return; }
     if (!res.ok) { stateLine("#race-state", () => "⚠ " + (agDetail(data) || t("js.errorWord"))); return; }
     lastRaceData = data;
     raceSel.idx = null;      // the open row belongs to the run before
@@ -2359,7 +2462,7 @@ async function raceRun() {
     renderRaceTable(data);
     raceSummary();
   } finally {
-    btn.disabled = false;
+    if (gen === project.gen) btn.disabled = false;
   }
 }
 function raceSummary() {
@@ -2499,16 +2602,20 @@ async function wsLoadMessages(reset) {
     ws.lastId = m.id;
     const div = document.createElement("div");
     div.className = "ws-msg " + m.direction + (m.injected ? " injected" : "");
-    const arrow = m.direction === "c2s" ? "▲" : "▼";
-    const when = fmtTime(m.created_at);
-    const bodyTxt = m.type === "text" && m.content.text != null
-      ? m.content.text
-      : t("js.wsBinary", { type: m.type, size: m.content.size, b64: m.content.base64 || "" });
-    div.innerHTML = `<span class="dir">${arrow}</span>${escapeHtml(bodyTxt)}` +
-      `<span class="t">${when}</span>` + (m.injected ? `<span class="inj">${escapeHtml(t("js.wsInjected"))}</span>` : "");
+    div.say = () => wsDrawMessage(div, m);      // a language switch says it again
+    div.say();
     box.appendChild(div);
   }
   if (atBottom) sc.scrollTop = sc.scrollHeight;
+}
+function wsDrawMessage(div, m) {
+  const arrow = m.direction === "c2s" ? "▲" : "▼";
+  const when = fmtTime(m.created_at);
+  const bodyTxt = m.type === "text" && m.content.text != null
+    ? m.content.text
+    : t("js.wsBinary", { type: m.type, size: m.content.size, b64: m.content.base64 || "" });
+  div.innerHTML = `<span class="dir">${arrow}</span>${escapeHtml(bodyTxt)}` +
+    `<span class="t">${when}</span>` + (m.injected ? `<span class="inj">${escapeHtml(t("js.wsInjected"))}</span>` : "");
 }
 
 function isBase64(s) {
@@ -2524,16 +2631,16 @@ $("#ws-send").onclick = async () => {
   const payload = { flow_id: ws.flowId, direction: $("#ws-dir").value, type };
   const bodyVal = $("#ws-inject-body").value;
   // the engine drops what is not base64 and would send the rest: such a text is refused here
-  if (type === "binary" && !isBase64(bodyVal)) { $("#ws-inject-state").textContent = "⚠ " + t("js.badBase64"); return; }
+  if (type === "binary" && !isBase64(bodyVal)) { stateLine("#ws-inject-state", () => "⚠ " + t("js.badBase64")); return; }
   if (type === "binary") payload.content_base64 = bodyVal.replace(/\s+/g, "");
   else payload.content_text = bodyVal;
-  $("#ws-inject-state").textContent = t("js.sending");
+  stateLine("#ws-inject-state", () => t("js.sending"));
   const res = await fetch("/api/ws/inject", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   }).catch(() => null);
   const data = res ? await res.json().catch(() => ({})) : {};
-  if (!res || !res.ok) { $("#ws-inject-state").textContent = "⚠ " + (agDetail(data) || t("js.errorWord")); return; }
+  if (!res || !res.ok) { stateLine("#ws-inject-state", () => "⚠ " + (agDetail(data) || t("js.errorWord"))); return; }
   // enjeksiyon durumunu yokla
   const id = data.inject_id;
   let tries = 0;
@@ -2541,13 +2648,12 @@ $("#ws-send").onclick = async () => {
     const r = await fetch("/api/ws/inject/" + id).catch(() => null);
     const s = r && r.ok ? await r.json().catch(() => ({ status: "error" })) : { status: "error", error: r ? "HTTP " + r.status : "" };
     if (s.status === "pending" && tries++ < 15) { setTimeout(check, 300); return; }
-    const map = {
+    stateLine("#ws-inject-state", () => ({
       done: t("js.wsSent"),
       gone: t("js.wsGone"),
       error: "⚠ " + (s.error || t("js.errorWord")),
       pending: t("js.wsTimeout"),
-    };
-    $("#ws-inject-state").textContent = map[s.status] || s.status;
+    }[s.status] || s.status));
     wsLoadMessages(false);
   };
   check();
@@ -2581,6 +2687,7 @@ async function copyText(text) {
 
 // ---- Language switch: re-render the visible dynamic parts ---------------
 window.onLangChange = () => {
+  const lines = Object.entries(stateLines).filter(([sel, l]) => $(sel).textContent === l.text);      // first: what is drawn again below must not bring its status back over a newer message
   rawHint();
   renderRepTabs();
   if (current) { renderDetail(current); renderInspector(current); }
@@ -2589,12 +2696,15 @@ window.onLangChange = () => {
   intrDetail();
   if (oast.last) applyOastStatus(oast.last);
   if (rawRedraw) rawRedraw();
-  const lines = { ...stateLines };      // drawing a job again must not bring its status back over a newer message
   for (const again of Object.values(tl.last)) if (again) again();
-  Object.assign(stateLines, lines);
   if (rc.rows.length) rcRender();
-  if ($("#pane-project").classList.contains("active")) { pjLoad(); nwLoad(); }
-  for (const [sel, say] of Object.entries(stateLines)) $(sel).textContent = say();
+  if ($("#pane-project").classList.contains("active")) { pjLoad(); nwLoad(); rpHosts(); }
+  if ($("#pane-plugins").classList.contains("active")) plLoad();
+  if ($("#pane-tools").classList.contains("active")) dmLoad();
+  mrDraw(mrShown);
+  rlSuggest(rlSuggested);
+  for (const b of $("#h1-fields").querySelectorAll("button")) b.textContent = t("h1.copyOne");
+  for (const [sel, l] of lines) stateLine(sel, l.say);
   if (lastRaceData) { renderRaceTable(lastRaceData); if (raceSel.idx != null) showRaceDetail(raceSel.idx); }
   loadFlows();
   icRenderToggles();
@@ -2603,6 +2713,7 @@ window.onLangChange = () => {
   tgLang();
   if (typeof agLoadTables === "function") agLoadTables();
   if (ws.flowId && ws.state) wsShowState();
+  for (const div of $("#ws-messages").children) if (div.say) div.say();
   ssRedraw();
   notesAgain();
   scPoll();
@@ -2615,7 +2726,7 @@ setInterval(() => { if ($("#autorefresh").checked && !flowBusy) loadFlows(); }, 
 loadFlows();
 
 // On load, if there is an active OAST session, load it and resume polling
-oastStatus().then(() => { if ($("#oast-stop").disabled === false) startOastPolling(); });
+oastShow();
 
 // Repeater: restore the saved tabs (one empty tab if there are none)
 repLoadTabs();
@@ -2632,7 +2743,8 @@ loadScope();
 // ---- Intercept ----------------------------------------------------------
 // Polls the held-message queue; the editor only reloads when the selected item
 // changes, so in-progress edits are never overwritten by a refresh.
-const ic = { settings: null, pending: [], selId: null, original: "" };
+// edits: held id -> { text, resp } of a message that was left with an unsent edit.
+const ic = { settings: null, pending: [], selId: null, original: "", edits: new Map() };
 
 async function icPost(url, body) {
   const res = await fetch(url, {
@@ -2642,7 +2754,7 @@ async function icPost(url, body) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
-  return { ok: res.ok, data };
+  return { ok: res.ok, data: res.status === 401 ? ENDED : data };
 }
 
 function icRenderToggles() {
@@ -2671,7 +2783,7 @@ function icItemLabel(it) {
 
 function icRenderList() {
   const ul = $("#ic-list");
-  const sig = getLang() + ic.selId + JSON.stringify(ic.pending.map((it) => [it.id, it.phase, icItemLabel(it)]));
+  const sig = getLang() + ic.selId + JSON.stringify(ic.pending.map((it) => [it.id, it.phase, icItemLabel(it), ic.edits.has(it.id)]));
   if (sig === ic.sig) return;      // polled every 600 ms: an unchanged queue is left alone
   ic.sig = sig;
   keepFocus(ul, icDrawList, () => ul.querySelector(".sel") || $("#ic-toggle-req"));
@@ -2687,7 +2799,7 @@ function icDrawList() {
       <div class="host">${escapeHtml(vis(icItemLabel(it)))}</div>
       <div class="meta"><span class="ic-phase-${escapeHtml(it.phase)}">●</span>
         ${escapeHtml(t(it.phase === "request" ? "ic.phaseReq" : "ic.phaseResp"))} · #${escapeHtml(it.id)} ·
-        ${escapeHtml(fmtTime(it.created_at))}</div>`;
+        ${escapeHtml(fmtTime(it.created_at))}${ic.edits.has(it.id) ? " · ✎ " + escapeHtml(t("ic.unsent")) : ""}</div>`;
     li.onclick = () => icSelect(it.id);
     ul.appendChild(li);
   }
@@ -2702,14 +2814,16 @@ function icDrawList() {
 function icSelected() { return ic.pending.find((x) => x.id === ic.selId) || null; }
 
 function icSelect(id) {
+  const ed = $("#ic-editor"), left = icSelected();
+  if (left && (ed.value !== ic.original || $("#ic-catch-resp").checked)) ic.edits.set(left.id, { text: ed.value, resp: $("#ic-catch-resp").checked });
   ic.selId = id;
-  const it = icSelected();
-  const ed = $("#ic-editor");
+  const it = icSelected(), edit = ic.edits.get(id);
+  ic.edits.delete(id);      // it is in the editor again
   const on = !!it;
   for (const b of ["#ic-forward", "#ic-drop", "#ic-to-repeater", "#ic-revert"]) $(b).disabled = !on;
   ed.disabled = !on;
   $("#ic-catch-resp").disabled = !on || it.phase !== "request";
-  $("#ic-catch-resp").checked = false;
+  $("#ic-catch-resp").checked = !!(edit && edit.resp);
   $("#ic-msg").textContent = "";
   if (!it) {
     ed.value = "";
@@ -2718,6 +2832,7 @@ function icSelect(id) {
     // textarea normalises CRLF to LF; keep the normalised form as the baseline.
     ed.value = it.text.replace(/\r\n/g, "\n");
     ic.original = ed.value;
+    if (edit) ed.value = edit.text;
   }
   icRenderHead();
   icRenderList();
@@ -2741,6 +2856,12 @@ async function icRefresh() {
   ic.settings = data.settings;
   ic.pending = data.pending || [];
   icRenderToggles();
+  const held = new Set(ic.pending.map((x) => x.id));
+  for (const id of new Set([ic.selId, ...ic.edits.keys()])) {
+    if (id == null || held.has(id)) continue;
+    if ((data.gone || []).includes(id)) say(t("ic.gone", { id }));      // else: decided, here or in another window
+    ic.edits.delete(id);
+  }
   if (ic.selId != null && !icSelected()) ic.selId = null;   // decided elsewhere / connection gone
   if (ic.selId == null && ic.pending.length) icSelect(ic.pending[0].id);
   else if (ic.selId == null) icSelect(null);
@@ -2749,7 +2870,7 @@ async function icRefresh() {
 
 async function icSetSettings(patch) {
   const { ok, data } = await icPost("/api/intercept/settings", patch);
-  if (!ok) { $("#ic-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return null; }
+  if (!ok) { stateLine("#ic-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return null; }
   $("#ic-state").textContent = "";
   ic.settings = data;
   icRenderToggles();
@@ -2770,8 +2891,8 @@ async function icDecide(action) {
   const { ok, data } = await icPost(`/api/intercept/${it.id}/${action}`, body);
   const moved = ic.selId !== it.id;      // a slow answer: another message is open by now, its editor is left alone
   if (!ok) {
-    const why = "⚠ " + (data.detail || t("js.errorWord"));
-    if (moved) say(`#${it.id}: ${why}`); else $("#ic-msg").textContent = why;
+    const why = () => "⚠ " + (data.detail || t("js.errorWord"));
+    if (moved) say(`#${it.id}: ${why()}`); else stateLine("#ic-msg", why);
     return;
   }
   if (moved) { icRefresh(); return; }
@@ -2783,17 +2904,42 @@ async function icDecide(action) {
   icRefresh();
 }
 
+// The textarea made every line end of the body \n: give an edited body its own back (intercept._restore_line_ends).
+function icLineEnds(original, edited, multipart) {
+  const old = original.split(/(\r\n|\r|\n)/), now = edited.split("\n"), text = old.filter((x, i) => i % 2 === 0), end = old.filter((x, i) => i % 2);
+  const crlf = multipart || (end.length > 0 && end.every((x) => x === "\r\n")) ? "\r\n" : "\n";
+  const common = Math.min(text.length, now.length), shift = text.length - now.length;
+  let head = 0, tail = 0;
+  while (head < common && text[head] === now[head]) head++;
+  while (tail < common - head && text[text.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+  return now.map((x, i) => x + (i === now.length - 1 ? "" : i < head || !shift ? end[i] ?? crlf : i >= now.length - tail ? end[i + shift] : crlf)).join("");
+}
+// The body of a held request as History -> Repeater writes it. `encoding` latin-1: one character is one byte, and a
+// character latin-1 lacks was typed and goes as UTF-8 (intercept.encode_body).
+function icBodyForEditor(it, text, headers) {
+  const all = it.text || "", was = all.slice(all.indexOf("\r\n\r\n") + 4);
+  const body = icLineEnds(was, text, headers.some(([k, v]) => k.toLowerCase() === "content-type" && /multipart\//i.test(v)));
+  const verbatim = headers.some(([k]) => k.toLowerCase() === "transfer-encoding");
+  if (it.encoding !== "latin-1") return bodyForEditor({ text: body, size: body.length }, headers, verbatim);
+  const bytes = body.replace(/[^\x00-\xff]+/g, (s) => String.fromCharCode(...new TextEncoder().encode(s)));
+  return bodyForEditor({ base64: btoa(bytes), size: bytes.length }, headers, verbatim);
+}
+
 function icToRepeater() {
   const it = icSelected();
-  if (!it || it.phase !== "request") { $("#ic-msg").textContent = t("ic.onlyRequests"); return; }
-  const text = $("#ic-editor").value;
-  const [head, ...rest] = text.split("\n\n");
-  const lines = head.split("\n");
-  const parts = (lines[0] || "").split(/\s+/);
+  if (!it || it.phase !== "request") { stateLine("#ic-msg", () => t("ic.onlyRequests")); return; }
+  const [head, ...rest] = $("#ic-editor").value.split("\n\n");
+  const chunked = /^transfer-encoding[ \t]*:/im;      // typed into the edit it stays: a request to be sent as written
+  const pair = (l) => { const i = l.indexOf(":"); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; };
+  const [first, ...all] = head.split("\n");
+  const lines = all.filter((l) => !chunked.test(ic.original.split("\n\n")[0]) || pair(l)[0].toLowerCase() !== "transfer-encoding");
+  const parts = first.split(/\s+/), h2 = /\sHTTP\/2(\.0)?\s*$/i;
   repNewTab({
     name: `${parts[0] || it.method} ${(parts[1] || "").slice(0, 18)}`,
-    target: repSplitUrl(it.url).origin,
-    raw: text,
+    // the server it goes to, as from History; the URL names the Host header (all an older version stored)
+    target: it.scheme && it.port ? flowTargetUrl(it) : repSplitUrl(it.url).origin,
+    raw: [first.replace(h2, " HTTP/1.1"), ...lines].join("\n") + "\n\n" + icBodyForEditor(it, rest.join("\n\n"), lines.map(pair)),
+    http2: h2.test(first),
   });
   const tab = document.querySelector('.tab[data-pane="repeater"]');
   if (tab) tab.click();
@@ -2807,7 +2953,7 @@ $("#ic-to-repeater").onclick = icToRepeater;
 $("#ic-revert").onclick = () => { $("#ic-editor").value = ic.original; };
 $("#ic-forward-all").onclick = async () => {
   const { ok, data } = await icPost("/api/intercept/forward-all");
-  $("#ic-state").textContent = ok ? t("ic.released", { n: data.released }) : "⚠ " + (data.detail || "");
+  stateLine("#ic-state", () => ok ? t("ic.released", { n: data.released }) : "⚠ " + (data.detail || ""));
   ic.selId = null;
   icRefresh();
 };
@@ -2818,8 +2964,8 @@ $("#ic-rules-save").onclick = async () => {
     methods: $("#ic-methods").value,
     skip_ext: $("#ic-skip").value,
   });
-  if (s) { icRenderRules(); $("#ic-rules-state").textContent = t("ic.rulesSaved"); }
-  else $("#ic-rules-state").textContent = $("#ic-state").textContent;       // next to the button: the top may be out of view
+  if (s) { icRenderRules(); stateLine("#ic-rules-state", () => t("ic.rulesSaved")); }
+  else stateLine("#ic-rules-state", stateLines["#ic-state"].say);       // next to the button: the top may be out of view
 };
 $("#ic-editor").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); icDecide("forward"); }
@@ -2848,6 +2994,9 @@ function elSelect(options, value, cls) {
   s.value = value;
   return s;
 }
+// The `data` of an answer that never came, and of a 401 (the engine was started again: its own words name a token no user
+// knows). Read when it is shown, so in the language of then.
+const DOWN = { get detail() { return t("js.down"); } }, ENDED = { get detail() { return t("js.sessionEnded"); } };
 async function ssJson(url, method, body) {
   const res = await fetch(url, {
     method: method || "GET",
@@ -2857,10 +3006,13 @@ async function ssJson(url, method, body) {
   let data = {};
   try { data = await res.json(); } catch {}
   if (!res.ok && data && Array.isArray(data.detail)) data.detail = agDetail(data);      // a value the engine refused (422): a list
+  if (res.status === 401) data = ENDED;
   return { ok: res.ok, status: res.status, data };
 }
-function ssMsg(id, ok, data, okText) {
-  $(id).textContent = ok ? (okText || t("ic.rulesSaved")) : "⚠ " + (data.detail || t("js.errorWord"));
+// The same for a request whose screen says "running" meanwhile: an engine that cannot be reached is an answer too.
+const tryJson = (...a) => ssJson(...a).catch(() => ({ ok: false, status: 0, data: DOWN }));
+function ssMsg(id, ok, data) {
+  stateLine(id, () => ok ? t("ic.rulesSaved") : "⚠ " + (data.detail || t("js.errorWord")));
 }
 
 // -- Match & Replace
@@ -3001,6 +3153,7 @@ function macroRenumber() {
     s.querySelector(".ss-step-head").textContent = t("ss.step", { n: i + 1 });
   });
 }
+let macroBase = "";      // what the editor held when the macro was drawn: Run runs the saved one
 function macroShow(m) {
   macroCur = m;
   $("#macro-editor").hidden = !m;
@@ -3011,14 +3164,16 @@ function macroShow(m) {
   const box = $("#macro-steps");
   box.innerHTML = "";
   m.steps.forEach((s, i) => box.appendChild(macroStepBox(s, i)));
+  macroBase = JSON.stringify(macroFromDom(true));
 }
+const macroBadPort = () => badNum(document.querySelectorAll("#macro-steps .st-port"));
 function macroFromDom(incomplete) {      // incomplete: keep half-filled extract rows (a redraw, not a save)
   return {
     name: $("#macro-name").value,
     steps: [...document.querySelectorAll("#macro-steps .ss-step")].map((s) => ({
       scheme: s.querySelector(".st-scheme").value,
       host: s.querySelector(".st-host").value.trim(),
-      port: parseInt(s.querySelector(".st-port").value, 10) || 0,
+      port: numText(s.querySelector(".st-port").value) ?? (incomplete ? s.querySelector(".st-port").value : 0),
       request_text: s.querySelector(".st-req").value.replace(/\n/g, "\r\n"),
       follow_redirects: s.querySelector(".st-follow").checked,
       json_fallback: s.querySelector(".st-jsonfb").checked,
@@ -3054,42 +3209,57 @@ $("#macro-add-step").onclick = () => {
   $("#macro-steps").appendChild(macroStepBox(null, n));
 };
 $("#macro-add-flow").onclick = async () => {
-  if (selectedId == null) { $("#macro-state").textContent = t("js.selectFlowFirst"); return; }
+  if (selectedId == null) { stateLine("#macro-state", () => t("js.selectFlowFirst")); return; }
   const { ok, data } = await ssJson(`/api/flows/${selectedId}/as-step`);
   if (!ok) { ssMsg("#macro-state", ok, data); return; }
   const n = document.querySelectorAll("#macro-steps .ss-step").length;
   $("#macro-steps").appendChild(macroStepBox(data, n));
 };
-$("#macro-save").onclick = async () => {
-  if (!macroCur) return;
-  const body = macroFromDom();
-  const r = macroCur.id
-    ? await ssJson(`/api/macros/${macroCur.id}`, "PUT", body)
-    : await ssJson("/api/macros", "POST", body);
-  if (r.ok) await macroLoad(r.data.id);   // macroShow empties the status line: show the result after it
+const macroBusy = new Set();      // macros being saved or run: a double click acts once, another macro is not held up
+async function macroOnce(key, act) {
+  if (macroBusy.has(key)) return;
+  macroBusy.add(key);
+  try { await act(); } finally { macroBusy.delete(key); }
+}
+$("#macro-save").onclick = () => macroCur && macroOnce(macroCur, macroSave);
+async function macroSave() {
+  const bad = macroBadPort();
+  if (bad) { stateLine("#macro-state", () => bad()); return; }
+  const body = macroFromDom(), cur = macroCur, held = JSON.stringify(macroFromDom(true)), { gen } = project;
+  const r = await tryJson(...(cur.id ? [`/api/macros/${cur.id}`, "PUT", body] : ["/api/macros", "POST", body]));
+  if (gen !== project.gen) return;
+  if (macroCur !== cur) { if (r.ok) await macroLoad(); return; }      // another macro was opened meanwhile: it stays open
+  if (r.ok && JSON.stringify(macroFromDom(true)) !== held) {      // typed on while it was saved: that stays, as an unsaved edit
+    macroCur = r.data; macroBase = held;
+    await macroLoad();
+  } else if (r.ok) await macroLoad(r.data.id);   // macroShow empties the status line: show the result after it
   ssMsg("#macro-state", r.ok, r.data);
-};
+}
 $("#macro-delete").onclick = async () => {
   if (!macroCur || !macroCur.id || !confirm(t("ss.deleteMacroConfirm"))) return;
   await ssJson(`/api/macros/${macroCur.id}`, "DELETE");
   macroShow(null);
   macroLoad();
 };
-$("#macro-run").onclick = async () => {
-  if (!macroCur || !macroCur.id) { $("#macro-state").textContent = t("ss.saveFirst"); return; }
-  $("#macro-state").textContent = t("ss.running");
+$("#macro-run").onclick = () => macroOnce(`${project.gen}:${macroCur && macroCur.id}`, macroRun);
+async function macroRun() {
+  if (!macroCur || !macroCur.id) { stateLine("#macro-state", () => t("ss.saveFirst")); return; }
+  if (JSON.stringify(macroFromDom(true)) !== macroBase) { stateLine("#macro-state", () => "⚠ " + t("ss.saveEdits")); return; }
+  const { id } = macroCur, { gen } = project;
+  stateLine("#macro-state", () => t("ss.running"));
   const tgt = $("#macro-target").value.trim();
-  const { ok, data } = await ssJson(`/api/macros/${macroCur.id}/run` + (tgt ? `?target=${encodeURIComponent(tgt)}` : ""), "POST", {});
+  const { ok, data } = await tryJson(`/api/macros/${id}/run` + (tgt ? `?target=${encodeURIComponent(tgt)}` : ""), "POST", {});
+  if (gen !== project.gen) return;
+  if (!macroCur || macroCur.id !== id) { jarLoad(); return; }      // another macro is open now: this is not its result
   if (!ok) { ssMsg("#macro-state", ok, data); return; }
-  $("#macro-state").textContent = data.ok ? "✓" : "⚠ " + t("ss.macroIncomplete");
-  const lines = data.steps.map((s) =>
+  stateLine("#macro-state", () => data.ok ? "✓" : "⚠ " + t("ss.macroIncomplete"));
+  stateLine("#macro-result", () => [...data.steps.map((s) =>
     `#${s.index + 1} ${s.status ?? "ERR"} ${s.url || ""}` + (s.error ? `\n   ${s.error}` : "") +
-    Object.entries(s.extracted).map(([k, v]) => `\n   ${k} = ${v === null ? "✗ " + t("ss.noMatch") : v}`).join(""));
-  lines.push("", "cookies: " + (Object.keys(data.cookies).join(", ") || "—"));
-  $("#macro-result").textContent = lines.join("\n");
+    Object.entries(s.extracted).map(([k, v]) => `\n   ${k} = ${v === null ? "✗ " + t("ss.noMatch") : v}`).join("")),
+    "", "cookies: " + (Object.keys(data.cookies).join(", ") || "—")].join("\n"));
   $("#macro-result").hidden = false;
   jarLoad();
-};
+}
 
 // -- Session rules
 function srRow(r) {
@@ -3187,7 +3357,7 @@ function ssRedraw() {
 // ---- Comparer ----------------------------------------------------------
 function cmpSet(side, text) {
   $("#cmp-" + side).value = text || "";
-  $("#cmp-state").textContent = t("cmp.loaded", { side: side.toUpperCase() });
+  stateLine("#cmp-state", () => t("cmp.loaded", { side: side.toUpperCase() }));
   if (window.bwUi) window.bwUi.notice(t("cmp.loaded", { side: side.toUpperCase() }), "comparer", { short: true });
 }
 function cmpRender(target, segs) {
@@ -3206,16 +3376,16 @@ async function cmpRun() {
     a: $("#cmp-a").value, b: $("#cmp-b").value, mode: $("#cmp-mode").value,
   }).catch(() => ({ ok: false, data: {} }));
   btn.disabled = false;
-  if (!ok) { $("#cmp-state").textContent = "⚠ " + (data.detail || t("js.errorWord")); return; }
+  if (!ok) { stateLine("#cmp-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   cmpRender("#cmp-out-a", data.a);
   cmpRender("#cmp-out-b", data.b);
   $("#cmp-result").hidden = false;
-  $("#cmp-state").textContent = (data.identical ? t("cmp.identical")
+  stateLine("#cmp-state", () => (data.identical ? t("cmp.identical")
     : t("cmp.summary", { n: data.changes, a: data.len_a, b: data.len_b, r: Math.round(data.ratio * 100) })) +
-    (data.fallback_from ? " · " + t("cmp.fellBack", { mode: t("cmp." + data.fallback_from), n: data.fallback_limit }) : "");
+    (data.fallback_from ? " · " + t("cmp.fellBack", { mode: t("cmp." + data.fallback_from), n: data.fallback_limit }) : ""));
 }
 $("#cmp-run").onclick = cmpRun;
-$("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; };
+$("#cmp-swap").onclick = () => { const a = $("#cmp-a").value; $("#cmp-a").value = $("#cmp-b").value; $("#cmp-b").value = a; if (!$("#cmp-result").hidden) return cmpRun(); };
 $("#cmp-clear").onclick = () => { $("#cmp-a").value = ""; $("#cmp-b").value = ""; $("#cmp-result").hidden = true; $("#cmp-state").textContent = ""; };
 function cmpFromFlow(side, part) {
   if (!current) { say(t("js.selectFlowFirst")); return; }
@@ -3291,11 +3461,11 @@ bwPrefs.onFill(HF_KEY, () => { histFilterLoad(); loadFlows(); });
 
 $("#ann-save").onclick = async () => {
   if (!current) { say(t("js.selectFlowFirst")); return; }
-  const { ok, data } = await ssJson(`/api/flows/${current.id}/annotate`, "POST",
-    { highlight: $("#ann-hl").value || null, note: $("#ann-note").value, project: project.id });
+  const f = current, highlight = $("#ann-hl").value || null, note = $("#ann-note").value;
+  const { ok, data } = await ssJson(`/api/flows/${f.id}/annotate`, "POST", { highlight, note, project: project.id });
   if (!ok) { say(data.detail || t("js.errorWord")); loadFlows(); return; }
-  current.highlight = $("#ann-hl").value || null;
-  current.note = $("#ann-note").value;
+  Object.assign(f, { highlight, note });
+  if (current === f) $("#his-note-dot").hidden = !(note || highlight);
   loadFlows();
 };
 
@@ -3393,11 +3563,11 @@ async function tgLoadHost(host) {
   }
   tgButtons();
   if (!host) { $("#tg-nodes").innerHTML = ""; return; }
-  const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host)).catch(() => ({ ok: false, data: { detail: t("js.down") } }));
+  const { ok, data } = await ssJson("/api/sitemap?host=" + encodeURIComponent(host)).catch(() => ({ ok: false, data: DOWN }));
   if (tg.host !== host) return;      // another host was chosen meanwhile
   if (!ok) {
-    const why = "⚠ " + t("tg.loadFailed", { host: vis(host) }) + (agDetail(data) || t("js.errorWord"));
-    if (tg.node) $("#tg-state").textContent = why; else headLine("#tg-node-head", why, true);
+    const why = () => "⚠ " + t("tg.loadFailed", { host: vis(host) }) + (agDetail(data) || t("js.errorWord"));
+    if (tg.node) stateLine("#tg-state", why); else headLine("#tg-node-head", why(), true);
     return;
   }
   tg.nodes = data.nodes || [];
@@ -3538,9 +3708,9 @@ $("#tg-show-disc").onchange = tgRenderTree;
 $("#tg-scope-add").onclick = async () => {
   if (!tg.host) return;
   const host = tg.host;
-  const { ok, data } = await ssJson("/api/scope/hosts", "POST", { host }).catch(() => ({ data: { detail: t("js.down") } }));
+  const { ok, data } = await ssJson("/api/scope/hosts", "POST", { host }).catch(() => ({ data: DOWN }));
   if (ok) applyScope(data.config);
-  $("#tg-state").textContent = ok ? t(data.added ? "tg.scopeAdded" : "tg.scopeHad", { host: vis(host), by: vis(data.covered_by) }) : "⚠ " + (agDetail(data) || t("js.errorWord"));
+  stateLine("#tg-state", () => ok ? t(data.added ? "tg.scopeAdded" : "tg.scopeHad", { host: vis(host), by: vis(data.covered_by) }) : "⚠ " + (agDetail(data) || t("js.errorWord")));
 };
 $("#tg-use-crawl").onclick = () => { if (tg.host) $("#cr-url").value = tgNodeUrl(tg.sel || "/"); };
 $("#tg-use-disc").onclick = () => {
@@ -3549,7 +3719,7 @@ $("#tg-use-disc").onclick = () => {
   $("#ds-url").value = u.endsWith("/") ? u : u + "/";
 };
 
-function tgNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
+function tgNum(sel, d) { return numText($(sel).value) ?? d; }      // badNum let it pass
 
 function tgGone(p, status, data) {
   $(p + "-start").disabled = false; $(p + "-cancel").disabled = true;
@@ -3583,7 +3753,7 @@ async function tgPoll() {
       stateLine("#ds-state", () => `${t("istate." + data.state, null, data.state)} — ${data.done}/${data.total} · ${t("tg.hits")}: ${data.hits.length}` +
         (data.error_count ? ` · ${t("intr.th.error")}: ${data.error_count}` : "") + (data.error ? " · ⚠ " + data.error : ""));
       const tb = $("#ds-hits");
-      if (!data.hits.length) noRows("#ds-hits", 4, data.state === "running" ? "tg.looking" : "is.none");
+      if (!data.hits.length) noRows("#ds-hits", 4, noneWhy(data.state));
       else keepFocus(tb, () => {
         tb.innerHTML = "";
         for (const h of data.hits) {
@@ -3605,6 +3775,7 @@ async function tgPoll() {
 $("#cr-start").onclick = async () => {
   const bad = badNum(["#cr-max", "#cr-depth", "#cr-conc", "#cr-delay"]);
   if (bad) { stateLine("#cr-state", bad); return; }
+  const { gen } = project;
   const { ok, data } = await ssJson("/api/target/crawl", "POST", {
     start_url: $("#cr-url").value.trim(), max_pages: tgNum("#cr-max", 200), max_depth: tgNum("#cr-depth", 5),
     concurrency: tgNum("#cr-conc", 4), delay_ms: tgNum("#cr-delay", 0), exclude: $("#cr-exclude").value,
@@ -3612,6 +3783,7 @@ $("#cr-start").onclick = async () => {
     js: $("#cr-js").checked, click: $("#cr-click").checked, submit_post_forms: $("#cr-post").checked,
     login_url: $("#cr-login-url").value.trim() || null, username: $("#cr-user").value, password: $("#cr-pass").value,
   });
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#cr-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   tg.crawlJob = data.job_id;
   tgPoll();
@@ -3619,11 +3791,13 @@ $("#cr-start").onclick = async () => {
 $("#ds-start").onclick = async () => {
   const bad = badNum(["#ds-rec", "#ds-conc", "#ds-delay"]);
   if (bad) { stateLine("#ds-state", bad); return; }
+  const { gen } = project;
   const { ok, data } = await ssJson("/api/target/discover", "POST", {
     base_url: $("#ds-url").value.trim(), wordlist: $("#ds-wordlist").value || null,
     words: linesOf($("#ds-words").value), extensions: $("#ds-ext").value.split(/[\s,]+/).filter(Boolean),
     recursion: tgNum("#ds-rec", 0), concurrency: tgNum("#ds-conc", 10), delay_ms: tgNum("#ds-delay", 0),
   });
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#ds-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   tg.discJob = data.job_id;
   tgPoll();
@@ -3638,7 +3812,9 @@ $("#ds-cancel").onclick = () => tg.discJob && ssJson(`/api/target/job/${tg.discJ
 
 $("#fd-run").onclick = async () => {
   if (!tg.host) { stateLine("#fd-state", () => t("tg.pickHost")); return; }
-  const { ok, data } = await ssJson(`/api/target/find?host=${encodeURIComponent(tg.host)}&kind=${$("#fd-kind").value}`);
+  const host = tg.host, n = tg.find = (tg.find || 0) + 1;
+  const { ok, data } = await ssJson(`/api/target/find?host=${encodeURIComponent(host)}&kind=${$("#fd-kind").value}`);
+  if (n !== tg.find || host !== tg.host) return;      // asked again, or another host was chosen, meanwhile
   const tb = $("#fd-items");
   tb.innerHTML = "";
   if (!ok) { stateLine("#fd-state", () => "⚠ " + (data.detail || "")); return; }
@@ -3652,18 +3828,19 @@ $("#fd-run").onclick = async () => {
 };
 
 // -- Recon: subdomains + host probe
-const rc = { rows: [], poll: null, job: null };
+const rc = { rows: [], poll: null, job: null, find: null };
 function rcRender() {
   const tb = $("#rc-rows");
   tb.innerHTML = "";
   const rows = rc.rows.filter((r) => !$("#rc-live").checked || r.status != null);
   for (const r of rows) {
-    const err = r.skipped ? t("rc.skipped") : r.error;
+    const err = r.skipped ? t("rc.skipped") : r.error || r.redirect_refused;
     tb.appendChild(el("tr", {}, el("td", { text: r.host }), el("td", { class: r.status == null ? "" : statusClass(r.status), text: r.status == null ? "" : String(r.status) }),
       el("td", { text: r.server || "" }), el("td", { text: r.title || "" }), el("td", { text: r.location || "" }),
       el("td", { text: err || "" })));
   }
   if (!rows.length && rc.rows.length) noRows("#rc-rows", 6, "rc.noLive");
+  else if (!rows.length && rc.state) noRows("#rc-rows", 6, noneWhy(rc.state));
 }
 function rcCsvCell(v) {
   let s = v == null ? "" : String(v);
@@ -3679,6 +3856,7 @@ function rcCsv() {
 }
 async function rcPollFind(id) {
   const { ok, status, data } = await ssJson("/api/recon/subdomains/" + id).catch(() => ({ ok: false }));
+  if (rc.find !== id) return;      // the project changed meanwhile
   if (!ok) {
     const gone = jobOver(status);
     stateLine("#rc-find-state", () => gone ? jobGone(status, data) : jobRetry(data));
@@ -3688,7 +3866,9 @@ async function rcPollFind(id) {
   if (data.state === "running") { setTimeout(() => rcPollFind(id), 800); return; }
   $("#rc-find").disabled = false;
   if (data.state === "error") { stateLine("#rc-find-state", () => "⚠ " + (data.log.slice(-1)[0] || t("js.errorWord"))); return; }
-  $("#rc-hosts").value = data.hosts.join("\n");
+  // the list it replaces is the one that stood there at the start: what was typed since stays
+  const now = linesOf($("#rc-hosts").value).map((x) => x.trim()).filter(Boolean);
+  $("#rc-hosts").value = ($("#rc-hosts").value === rc.had ? data.hosts : [...now, ...data.hosts.filter((h) => !now.includes(h))]).join("\n");
   stateLine("#rc-find-state", () => many("rc.found", data.hosts.length));
 }
 async function rcPollProbe() {
@@ -3703,7 +3883,7 @@ async function rcPollProbe() {
     else rc.poll = setTimeout(rcPollProbe, POLL_RETRY_MS);
     return;
   }
-  rc.rows = data.rows;
+  rc.rows = data.rows; rc.state = data.state;
   stateLine("#rc-state", () => `${t("istate." + data.state, null, data.state)} — ` +
     t("rc.progress", { done: data.done, total: data.total, live: data.rows.filter((r) => r.status != null).length, skipped: data.skipped.length }) +
     (data.truncated ? " " + t("rc.truncated", { n: data.truncated }) : "") + (data.state === "error" ? " ⚠ " + (data.log.slice(-1)[0] || "") : ""));
@@ -3712,9 +3892,12 @@ async function rcPollProbe() {
   else { $("#rc-probe").disabled = false; $("#rc-cancel").disabled = true; tgLoadHosts(); }
 }
 $("#rc-find").onclick = async () => {
+  const { gen } = project, had = $("#rc-hosts").value;
   const { ok, data } = await ssJson("/api/recon/subdomains", "POST", { domain: $("#rc-domain").value.trim() });
+  if (gen !== project.gen) return;
   if (!ok) { stateLine("#rc-find-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   $("#rc-find").disabled = true; stateLine("#rc-find-state", () => t("rc.running"));
+  rc.find = data.job_id; rc.had = had;
   rcPollFind(data.job_id);
 };
 $("#rc-probe").onclick = async () => {
@@ -3723,11 +3906,13 @@ $("#rc-probe").onclick = async () => {
   if (!hosts.length && !domain) { stateLine("#rc-state", () => t("rc.noHosts")); return; }
   const bad = badNum(["#rc-max"]) || badNum(["#rc-rps"], true);
   if (bad) { stateLine("#rc-state", bad); return; }
+  const { gen } = project;
   const schemes = [$("#rc-https").checked && "https", $("#rc-http").checked && "http"].filter(Boolean);
   const { ok, data } = await ssJson("/api/recon/probe", "POST", {
     hosts, domain: hosts.length ? null : domain, schemes, follow_redirects: $("#rc-follow").checked,
     max_hosts: tgNum("#rc-max", 500), rps: numText($("#rc-rps").value, true) || 0,
   });
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#rc-state", () => "⚠ " + (data.detail || t("js.errorWord"))); return; }
   rcFollow(data.job_id);
 };
@@ -3754,7 +3939,8 @@ document.querySelector('.tab[data-pane="target"]').addEventListener("click", tgI
 
 
 // ---- Issues (scanner findings) ------------------------------------------
-const iss = { items: [], sel: null, poll: null };
+// seq: an answer that is not the newest one's is dropped; changing: a change is on its way, an answer may be from before it.
+const iss = { items: [], sel: null, poll: null, seq: 0, loading: false, changing: 0 };
 const SEVS = ["high", "medium", "low", "info"];
 
 // Severity and confidence are always shown as a sign and a word, never by colour alone.
@@ -3786,11 +3972,18 @@ function issCounts() {
   });
 }
 
+// A change of the findings: a list asked for before it, or while it runs, would bring the old state back.
+async function issChange(url, method, body) {
+  iss.seq++; iss.changing++;
+  try { return await ssJson(url, method, body); } finally { iss.seq++; iss.changing--; iss.loading = false; }
+}
 async function issLoad() {
   const q = new URLSearchParams();
   if ($("#is-fp").checked) q.set("include_fp", "true");
-  const { ok, data } = await ssJson("/api/issues?" + q.toString());
-  if (!ok) return;
+  const n = ++iss.seq;
+  iss.loading = true;
+  const { ok, data } = await ssJson("/api/issues?" + q.toString()).finally(() => { if (n === iss.seq) iss.loading = false; });
+  if (!ok || n !== iss.seq || iss.changing) return;
   iss.items = data.issues;
   $("#is-passive").checked = data.passive;
   iss.counts = data.counts;
@@ -3821,12 +4014,15 @@ async function issLoad() {
   issRender();
 }
 
+// Upper and lower case of both languages: "ilginç" finds "İlginç", "kapali" finds "Kapalı"
+function searchFold(s) { return s.toLowerCase().replace(/\u0307/g, "").replace(/ı/g, "i"); }
+
 function issRender() {
   issCounts();
-  const sev = $("#is-sev").value, host = $("#is-host").value, q = $("#is-q").value.trim().toLowerCase();
+  const sev = $("#is-sev").value, host = $("#is-host").value, q = searchFold($("#is-q").value.trim());
   const tb = $("#is-list");
   const rows = iss.items.filter((i) => (!sev || i.severity === sev) && (!host || i.host === host)
-    && (!q || `${i.name} ${i.host} ${i.path}`.toLowerCase().includes(q)));
+    && (!q || searchFold(`${i.name} ${i.host} ${i.path}`).includes(q)));
   $("#is-shown").textContent = many("is.shown", rows.length);
   if (window.bwUi) window.bwUi.issues(iss);
   const lang = getLang(), sig = lang + iss.items.length + JSON.stringify(rows);
@@ -3883,8 +4079,9 @@ function issShow(it, again) {
   $("#is-d-fix").textContent = it.remediation;
   $("#is-fp-toggle").textContent = t(it.status === "false_positive" ? "is.reopen" : "is.markFp");
   $("#is-fp-toggle").onclick = async () => {
-    await ssJson(`/api/issues/${it.id}/status`, "POST", { status: it.status === "false_positive" ? "open" : "false_positive" });
+    await issChange(`/api/issues/${it.id}/status`, "POST", { status: it.status === "false_positive" ? "open" : "false_positive" });
     await issLoad();
+    if (iss.shown !== it.id || $("#is-detail").hidden) return;      // another finding was opened, or this one closed, meanwhile
     const again = iss.items.find((x) => x.id === it.id);
     if (again) issShow(again); else $("#is-detail").hidden = true;
   };
@@ -3908,10 +4105,10 @@ $("#is-close").onclick = () => { iss.sel = null; $("#is-detail").hidden = true; 
 $("#is-to-report").onclick = () => document.querySelector('.tab[data-pane="report"]').click();
 $("#is-host").onchange = issRender;
 $("#is-fp").onchange = issLoad;
-$("#is-passive").onchange = async () => { await ssJson("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
+$("#is-passive").onchange = async () => { await issChange("/api/scanner/settings", "POST", { passive: $("#is-passive").checked }); issLoad(); };
 async function issClear(ask, url) {
   if (!confirm(t(ask))) return;
-  const { ok, data } = await ssJson(url, "DELETE");
+  const { ok, data } = await issChange(url, "DELETE");
   if (!ok) { say(agDetail(data)); return; }
   iss.sel = null;
   $("#is-detail").hidden = true;
@@ -3920,7 +4117,7 @@ async function issClear(ask, url) {
 $("#is-clear").onclick = () => issClear("is.clearConfirm", "/api/issues");
 $("#is-rescan").onclick = () => issClear("is.rescanConfirm", "/api/issues?rescan=true");
 // Keep the badge fresh; refresh the list only while the tab is visible.
-setInterval(() => { if (!document.hidden) issLoad(); }, 4000);
+setInterval(() => { if (!document.hidden && !iss.loading && !iss.changing) issLoad(); }, 4000);
 issLoad();
 
 // ---- Active scanner -----------------------------------------------------
@@ -3928,19 +4125,25 @@ const SC_KEY = "bw-scan-settings";
 const SC_OAST_CHECKS = ["ssrf", "bxss", "sqli", "cmdi", "xxe"];      // checks with an out-of-band part (active.py)
 const sc = { poll: null, running: false, starting: false };      // running: a job was, at the last answer
 
+const SC_NUMS = { concurrency: ["#sc-conc", 4], delay_ms: ["#sc-delay", 0], sleep_s: ["#sc-sleep", 5], oast_wait: ["#sc-oast", 20] };
+
 function scSettings() {
-  const num = (sel, d) => { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; };
   return {
     checks: [...document.querySelectorAll(".sc-chk:checked")].map((x) => x.value),
     check_kinds: [...document.querySelectorAll(".sc-chk")].map((x) => x.value),
     insertion_points: [...document.querySelectorAll(".sc-ip:checked")].map((x) => x.value),
     ip_kinds: [...document.querySelectorAll(".sc-ip")].map((x) => x.value),
     headers: $("#sc-headers").value.split(/[\s,]+/).filter(Boolean),
-    concurrency: num("#sc-conc", 4), delay_ms: num("#sc-delay", 0),
-    time_checks: $("#sc-time").checked, sleep_s: num("#sc-sleep", 5), oast_wait: num("#sc-oast", 20),
+    time_checks: $("#sc-time").checked,
+    ...Object.fromEntries(Object.entries(SC_NUMS).map(([k, [sel, d]]) => [k, numText($(sel).value) ?? d])),
   };
 }
-function scSave() { bwPrefs.set(SC_KEY, scSettings()); }
+// A number that cannot be read is not stored: the one before it stays.
+function scSave() {
+  const s = scSettings(), old = bwPrefs.get(SC_KEY) || {};
+  for (const [k, [sel, d]] of Object.entries(SC_NUMS)) if (String($(sel).value).trim() && numText($(sel).value) == null) s[k] = numText(old[k]) ?? d;
+  bwPrefs.set(SC_KEY, s);
+}
 function scLoad() {
   const s = bwPrefs.get(SC_KEY);
   if (!s || !Array.isArray(s.checks) || !Array.isArray(s.insertion_points)) return;
@@ -3954,8 +4157,8 @@ function scLoad() {
   document.querySelectorAll(".sc-ip").forEach((x) => {
     x.checked = known.includes(x.value) ? s.insertion_points.includes(x.value) : x.checked;
   });
-  $("#sc-conc").value = s.concurrency; $("#sc-delay").value = s.delay_ms; $("#sc-time").checked = s.time_checks;
-  $("#sc-sleep").value = s.sleep_s; $("#sc-oast").value = s.oast_wait;
+  if (typeof s.time_checks === "boolean") $("#sc-time").checked = s.time_checks;
+  for (const [k, [sel, d]] of Object.entries(SC_NUMS)) $(sel).value = numText(s[k]) ?? d;      // stored before the field existed, or damaged
   $("#sc-headers").value = (s.headers || []).join(", ");
 }
 scLoad();
@@ -3968,6 +4171,8 @@ async function scStart(target) {
   try { await scRequest(target); } finally { sc.starting = false; }
 }
 async function scRequest(target) {
+  const bad = badNum(Object.values(SC_NUMS).map(([sel]) => sel));
+  if (bad) { sayBad(bad, "scanner"); return; }
   const settings = scSettings();
   delete settings.ip_kinds;   // UI bookkeeping only
   const { ok, status, data } = await ssJson("/api/scan", "POST", Object.assign(settings, target)).catch(() => ({ status: 0, data: {} }));
@@ -4015,7 +4220,7 @@ async function scPoll() {
       const tr = el("tr", { "data-key": "job:" + j.id },
         el("td", { text: j.id }),
         el("td", { text: t("istate." + j.state, null, j.state) }),
-        el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} req · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}${scLost(j)}` })),
+        el("td", {}, scTiles(j), el("div", { class: "hint", text: `${j.requests_done}/${j.requests_total} ${t("sc.reqShort")} · ${j.points_done}/${j.points_total} ${t("sc.pointsShort")} (${pct}%) · ${j.requests} ${t("sc.sent")}${j.blocked ? ` · ${j.blocked} ${t("sc.blocked")}` : ""}${j.timing_skipped ? ` · ${t("sc.timingSkipped")}` : ""}${scLost(j)}` })),
         el("td", { class: j.found.length ? "sev-high" : "", text: String(j.found.length) }),
         el("td", { text: j.current || "" }),
         el("td", {}, j.state === "running"
@@ -4046,7 +4251,13 @@ document.querySelector('.tab[data-pane="scanner"]').addEventListener("click", sc
 // ---- Tools: Param Miner, authorization tester, DOM monitor ----
 const tl = { pmJob: null, azJob: null, poll: {}, last: {} };      // last: draws a job's newest answer again (language switch)
 
-function tlNum(sel, d) { const n = parseInt($(sel).value, 10); return Number.isNaN(n) ? d : n; }
+function tlNum(sel, d) { return numText($(sel).value) ?? d; }      // badNum let it pass
+// The answer to a start that comes when another project is open already: that screen shows only what still runs.
+function startedElsewhere(gen) {
+  if (gen === project.gen) return false;
+  resumeJobs();
+  return true;
+}
 
 // Start / cancel / status of each tool job: freed when the engine does not know the job any more (jobOver). After any
 // other failure the job may still run, so Cancel stays and the poll goes on.
@@ -4083,9 +4294,11 @@ $("#pm-start").onclick = async () => {
   if (selectedId == null) { stateLine("#pm-state", () => t("js.selectFlowFirst")); return; }
   const bad = badNum(["#pm-batch"]);
   if (bad) { stateLine("#pm-state", bad); return; }
+  const { gen } = project;
   const { ok, data } = await ssJson("/api/paramminer", "POST", {
     flow_id: selectedId, params: $("#pm-params").checked, headers: $("#pm-headers").checked,
     batch: tlNum("#pm-batch", 30), extra_params: $("#pm-extra").value.split(/[\s,]+/).filter(Boolean) });
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#pm-state", () => "⚠ " + (data.detail || "")); return; }
   tlFollow("pm", data.job_id);
 };
@@ -4095,7 +4308,7 @@ function pmShow(j, again) {
   const tb = $("#pm-found");
   tb.innerHTML = "";
   for (const f of j.found) tb.appendChild(el("tr", {}, el("td", { text: f.name }), el("td", { text: f.point }), el("td", { text: f.evidence })));
-  if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "3", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+  if (!j.found.length) noRows("#pm-found", 3, noneWhy(j.state));
   if (!again && j.state !== "running") { $("#pm-start").disabled = false; $("#pm-cancel").disabled = true; issLoad(); }
 }
 $("#pm-cancel").onclick = () => tl.pmJob && ssJson(`/api/tools/job/${tl.pmJob}/cancel`, "POST", {});
@@ -4105,8 +4318,9 @@ $("#dsc-start").onclick = async () => {
   let urls = $("#ds-urls").value.split("\n").map((x) => x.trim()).filter(Boolean);
   if (!urls.length && current && current.url) urls = [current.url];
   if (!urls.length) { stateLine("#dsc-state", () => t("js.selectFlowFirst")); return; }
-  const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value);
+  const checks = [...document.querySelectorAll(".ds-chk:checked")].map((x) => x.value), { gen } = project;
   const { ok, data } = await ssJson("/api/tools/domscan", "POST", { urls, checks });
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#dsc-state", () => "⚠ " + (data.detail || "")); return; }
   $("#ds-detail").hidden = true;
   tlFollow("ds", data.job_id);
@@ -4124,7 +4338,7 @@ function dsShow(j, again) {
     tr.onclick = () => { $("#ds-detail").hidden = false; $("#ds-detail").textContent = (f.payload ? "payload: " + f.payload + "\n" : "") + f.evidence; };
     tb.appendChild(tr);
   }
-  if (!j.found.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: j.state === "running" ? "…" : t("is.none") })));
+  if (!j.found.length) noRows("#ds-found", 5, noneWhy(j.state));
   if (!again && j.state !== "running") { $("#dsc-start").disabled = false; $("#dsc-cancel").disabled = true; issLoad(); }
 }
 $("#dsc-cancel").onclick = () => tl.dsJob && ssJson(`/api/tools/job/${tl.dsJob}/cancel`, "POST", {});
@@ -4153,19 +4367,36 @@ function azRow(r) {
   const url = el("td", {}, el("span", { class: "m-" + r.method, text: r.method }), ` ${r.url}`);
   if (r.state_changed_as_low)
     url.appendChild(el("div", { class: "az-write", title: r.state_change_note || "", text: "⚠ " + t("az.stateChanged") }));
+  const skipped = r.skipped && (AZ_SKIP[r.skip_code] ? t(AZ_SKIP[r.skip_code]) : r.skipped);
   return el("tr", {}, el("td", { text: String(r.flow_id) }), url,
-    r.skipped ? el("td", { title: r.skipped, text: AZ_SKIP[r.skip_code] ? t(AZ_SKIP[r.skip_code]) : r.skipped })
+    r.skipped ? el("td", { title: skipped, text: skipped })
       : r.error ? el("td", { title: r.error, text: `${t("az.v.error")}: ${r.error}` }) : el("td", {}, el("span", { class: statusClass(r.orig_status), text: String(r.orig_status ?? "ERR") }), ` · ${r.orig_len} B`), azCell(r.low, r.low_baseline), azCell(r.unauth), azCell(r.swap));
 }
+// Lines of "id => value". [pairs, the first line that is none]; `alone`: a line may also be an id without a value.
+function azPairs(sel, alone) {
+  const out = [];
+  for (const line of $(sel).value.split("\n").map((x) => x.trim()).filter(Boolean)) {
+    const at = line.indexOf("=>"), id = (at < 0 ? line : line.slice(0, at)).trim();
+    if (!id || (at < 0 && !alone) || (alone && /\s/.test(id))) return [out, line];
+    out.push([id, at < 0 ? "" : line.slice(at + 2).trim()]);
+  }
+  return [out, null];
+}
 $("#az-start").onclick = async () => {
+  const [repl, badRepl] = azPairs("#az-repl"), [members, badMember] = azPairs("#az-member", true);
+  for (const [line, sel, key] of [[badMember, "#az-member", "az.badMember"], [badRepl, "#az-repl", "az.badRepl"]]) {
+    if (line === null) continue;
+    $(sel).focus();
+    stateLine("#az-state", () => "⚠ " + t(key, { line: vis(line) }));
+    return;
+  }
   const body = { low_headers: $("#az-low").value, unauth: $("#az-unauth").checked, enforce_regex: $("#az-rx").value.trim(),
     swap_with_privileged: $("#az-swap").checked,
-    replace: $("#az-repl").value.split("\n").map((l) => l.split("=>")).filter((p) => p.length >= 2 && p[0].trim())
-      .map((p) => ({ from: p[0].trim(), to: p.slice(1).join("=>").trim() })) };
-  const members = $("#az-member").value.split("\n").filter((l) => l.trim()).map((l) => l.split("=>").map((x) => x.trim()));
-  if (members.length) body.low_member_of = Object.fromEntries(members.map((p) => [p[0], p.slice(1).join(" ")]));
-  const lf = $("#az-lowflow").value.trim();
-  if (lf) { body.low_from_flow_id = parseInt(lf, 10); if (!(body.low_from_flow_id > 0)) { stateLine("#az-state", () => t("az.needFlow")); return; } }
+    replace: repl.map(([from, to]) => ({ from, to })) };
+  if (members.length) body.low_member_of = Object.fromEntries(members);
+  const lf = $("#az-lowflow").value.trim(), badFlow = badNum(["#az-lowflow"]), { gen } = project;
+  if (badFlow) { stateLine("#az-state", badFlow); return; }
+  if (lf) { body.low_from_flow_id = numText(lf); if (!(body.low_from_flow_id > 0)) { stateLine("#az-state", () => t("az.needFlow")); return; } }
   if ($("#az-target").value === "flow") {
     if (selectedId == null) { stateLine("#az-state", () => t("js.selectFlowFirst")); return; }
     body.flow_ids = [selectedId];
@@ -4174,6 +4405,7 @@ $("#az-start").onclick = async () => {
     body.host = tg.host; body.path_prefix = tg.sel || "/"; body.path_segment = true;
   }
   const { ok, data } = await ssJson("/api/authz", "POST", body);
+  if (startedElsewhere(gen)) return;
   if (!ok) { stateLine("#az-state", () => "⚠ " + (data.detail || "")); return; }
   tlFollow("az", data.job_id);
 };
@@ -4188,13 +4420,13 @@ function azShow(j, again) {
     tr.onclick = () => tgOpenFlow(r.flow_id);
     tb.appendChild(tr);
   }
-  if (!j.rows.length) noRows("#az-rows", 6, j.state === "running" ? "tg.looking" : j.state === "error" ? "az.failed" : "is.none");
+  if (!j.rows.length) noRows("#az-rows", 6, noneWhy(j.state));
   if (!again && j.state !== "running") { $("#az-start").disabled = false; $("#az-cancel").disabled = true; issLoad(); }
 }
 $("#az-cancel").onclick = () => tl.azJob && ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {});
 
 // A start button does nothing while its own request is under way: a double click is one job.
-for (const s of ["#intr-start", "#pm-start", "#dsc-start", "#az-start", "#cr-start", "#ds-start", "#rc-probe"]) {
+function oneClick(...buttons) { for (const s of buttons) {
   const run = $(s).onclick;
   let busy = false;
   $(s).onclick = async () => {
@@ -4202,7 +4434,8 @@ for (const s of ["#intr-start", "#pm-start", "#dsc-start", "#az-start", "#cr-sta
     busy = true;
     try { await run(); } finally { busy = false; }
   };
-}
+} }
+oneClick("#intr-start", "#pm-start", "#dsc-start", "#az-start", "#cr-start", "#ds-start", "#rc-probe", "#rc-find", "#rep-oob");
 
 // The user's jobs that run while this page is loaded (a reload, a window that was closed): each screen follows its job
 // again and can cancel it. The scanner lists its own jobs.
@@ -4272,8 +4505,30 @@ async function projectChanged() {
   Object.assign(h1, { id: null, loaded: null, seq: h1.seq + 1, title: "", text: $("#h1-md").value = "" });      // the draft goes too
   $("#is-detail").hidden = true;
   poc.flow = null;
-  $("#csrf-state").textContent = "";
-  $("#az-lowflow").value = "";
+  // ids, addresses and sessions of the old target typed on the tool screens: a new target must not get them
+  for (const id of ["#az-lowflow", "#az-low", "#az-member", "#az-repl", "#ds-urls", "#csrf-fields", "#csrf-action", "#csrf-prestep", "#csrf-refq",
+    "#cj-url", "#ex-server", "#ex-html", "#ex-head", "#mcp-endpoint", "#mcp-headers", "#cr-url", "#cr-login-url", "#cr-user", "#cr-pass", "#ds-url",
+    "#rc-domain", "#rc-hosts", "#macro-target", "#wsr-url", "#wsr-headers", "#intr-req", "#intr-target", "#raw-host", "#raw-port", "#raw-sni",
+    "#raw-req1", "#raw-req2", "#raw-check-url", "#race-host", "#race-port", "#race-sni", "#race-req", "#jwt-token", "#jwt-secret", "#jwt-header",
+    "#jwt-payload"]) $(id).value = $(id).defaultValue || "";
+  rebuildPayloadEditors();
+  for (const id of ["#csrf-state", "#cj-state", "#exs-state", "#ex-notes", "#mcp-state", "#jwt-out", "#raw-results", "#race-detail", "#race-detail-idx"])
+    $(id).textContent = "";
+  for (const id of ["#ds-detail", "#mcp-result", "#ex-log", "#sc-log", "#raw-cancel"]) $(id).hidden = true;
+  for (const id of ["#pm-state", "#dsc-state", "#rc-state", "#rc-find-state", "#fd-state", "#jwt-crack-state", "#raw-state", "#race-state"]) stateLine(id, () => "");
+  mcp.last = null;
+  rawRedraw = rawJobId = lastRaceData = raceSel.idx = null;
+  $("#raw-send").disabled = $("#race-run").disabled = false;
+  // the engine ended the jobs of the old project
+  for (const kind of ["pm", "ds"]) {
+    clearTimeout(tl.poll[kind]);
+    tl[kind + "Job"] = tl.last[kind] = null;
+    $(TL_CTRL[kind] + "-start").disabled = false; $(TL_CTRL[kind] + "-cancel").disabled = true;
+  }
+  clearTimeout(rc.poll);
+  Object.assign(rc, { rows: [], job: null, find: null, state: null });
+  $("#rc-find").disabled = $("#rc-probe").disabled = false; $("#rc-cancel").disabled = true;
+  delete agRows.findings;      // finding ids start again: nothing typed for the old ones may stay
   // its rows name requests of the old project: they go, and so does a job nobody could see or stop any more
   if (tl.azJob && !$("#az-cancel").disabled) ssJson(`/api/tools/job/${tl.azJob}/cancel`, "POST", {}).catch(() => {});
   clearTimeout(tl.poll.az);
@@ -4297,8 +4552,9 @@ async function projectChanged() {
   if (window.bwUi) window.bwUi.projectChanged();
   $("#tg-host").value = "";
   headLine("#tg-node-head", t("tg.pickNode"), true);
-  for (const id of ["#tg-nodes", "#tg-flows", "#fd-items", "#ds-hits", "#az-rows"]) $(id).innerHTML = "";
+  for (const id of ["#tg-nodes", "#tg-flows", "#fd-items", "#ds-hits", "#az-rows", "#pm-found", "#ds-found", "#rc-rows", "#race-tbody", "#ag-findings"]) $(id).innerHTML = "";
   Object.assign(ws, { flowId: null, state: null, lastId: 0, gen: ws.gen + 1, url: null });
+  if (wsr.id) { wsr.id = null; wsrSetState({ state: "closed" }); $("#wsr-messages").innerHTML = ""; }      // closed by the switch
   $("#ws-messages").innerHTML = "";
   $("#ws-send").disabled = true;
   headLine("#ws-msg-head", t("ws.headEmpty"), true);
@@ -4394,13 +4650,13 @@ $("#pj-upload").onchange = async (e) => {
   let res = await send("");
   if (res.status === 409 && confirm(t("pj.overwriteConfirm", { name }))) res = await send("&overwrite=true");
   const data = await res.json().catch(() => ({}));
-  stateLine("#pj-state", () => res.ok ? t("pj.uploaded", { name }) : "⚠ " + (data.detail || t("js.errorWord")));
+  stateLine("#pj-state", () => res.ok ? t("pj.uploaded", { name }) : "⚠ " + (agDetail(data) || t("js.errorWord")));
   e.target.value = "";
   pjLoad();
 };
 async function exSave(body, stateSel) {
   const { ok, data } = await ssJson("/api/export/save", "POST", body);
-  $(stateSel).textContent = ok ? t("pj.written", { path: data.path }) : "⚠ " + (data.detail || "");
+  stateLine(stateSel, () => ok ? t("pj.written", { path: data.path }) : "⚠ " + (data.detail || ""));
 }
 document.querySelectorAll(".ex-save").forEach((b) => { b.onclick = () => exSave({ kind: b.dataset.kind }, "#ex-state"); });
 $("#ex-har-in").onchange = async (e) => {
@@ -4408,10 +4664,12 @@ $("#ex-har-in").onchange = async (e) => {
   if (!f) return;
   const res = await fetch("/api/import/har", { method: "POST", body: await f.text() });
   const data = await res.json().catch(() => ({}));
-  $("#ex-state").textContent = res.ok
+  stateLine("#ex-state", () => res.ok
     ? t("pj.imported", { n: data.imported }) + (data.skipped ? " · ⚠ " + t("pj.importSkipped", {
       n: data.skipped, why: (data.skipped_entries || []).slice(0, 3).map((s) => `#${s.entry}: ${s.reason}`).join("; ") }) : "")
-    : "⚠ " + (data.detail || "");
+      + (data.without_body ? " · ⚠ " + t("pj.importNoBody", { n: data.without_body,
+        which: data.without_body_entries.map((n) => "#" + n).join(", ") }) : "")
+    : "⚠ " + agDetail(data));
   e.target.value = "";
   loadFlows();
 };
@@ -4435,17 +4693,17 @@ async function rpHosts() {
   for (const h of [...new Set(data.issues.map((i) => i.host))].sort()) sel.appendChild(el("option", { value: h, text: vis(h) }));
   sel.value = cur;
 }
-async function nwLoad() {
+async function nwLoad(quiet) {      // quiet: a newer message stands in #nw-state
   const { ok, data } = await ssJson("/api/network");
   if (!ok) { if (!formBase.nw) formNote("nw", "#nw-state"); return; }
   const s = data.settings;
   formFill("nw", { "#nw-up": String(s.upstream ?? ""), "#nw-auth": String(s.upstream_auth ?? ""), "#nw-verify": !!s.verify_upstream_tls,
     "#nw-cert": String(s.client_cert ?? ""), "#nw-reverse": s.reverse.join("\n"), "#nw-pass": s.passthrough.join("\n") });
-  formNote("nw", "#nw-state");
+  if (quiet !== true) formNote("nw", "#nw-state");
   const st = data.status;
-  $("#nw-status").textContent = st
+  $("#nw-status").textContent = (data.storage ? storageText(data.storage) + "\n" : "") + (st
     ? (st.error ? "⚠ " + st.error + "\n" : "✓ " + t("nw.applied") + "\n") + `listen: ${st.listen}\n` + JSON.stringify(st.options, null, 1)
-    : t("nw.noProxy");
+    : t("nw.noProxy"));
 }
 $("#nw-save").onclick = async () => {
   if (!formBase.nw) { formNote("nw", "#nw-state"); return; }
@@ -4453,14 +4711,16 @@ $("#nw-save").onclick = async () => {
   const { ok, data } = await ssJson("/api/network", "POST", {
     upstream: $("#nw-up").value.trim(), upstream_auth: $("#nw-auth").value.trim(), verify_upstream_tls: $("#nw-verify").checked,
     client_cert: $("#nw-cert").value.trim(), reverse: linesOf($("#nw-reverse").value), passthrough: linesOf($("#nw-pass").value) });
-  $("#nw-state").textContent = ok ? t("ic.rulesSaved") : "⚠ " + (data.detail || "");
+  stateLine("#nw-state", () => ok ? t("ic.rulesSaved") : "⚠ " + (data.detail || ""));
   if (!ok) return;
   formBase.nw = sent;
-  setTimeout(nwLoad, 1600);      // by then the proxy has said whether it took them
+  const said = $("#nw-state").textContent;
+  setTimeout(() => nwLoad($("#nw-state").textContent !== said), 1600);      // by then the proxy has said whether it took them
 };
 document.querySelector('.tab[data-pane="project"]').addEventListener("click", () => { pjLoad(); rpHosts(); nwLoad(); });
 
 // ---- Plugins -------------------------------------------------------------
+const plForms = {};      // plugin id -> its form on the page
 async function plLoad() {
   const { ok, data } = await ssJson("/api/plugins");
   const tb = $("#pl-files");
@@ -4478,7 +4738,7 @@ async function plLoad() {
     const status = f.error ? "⚠ " + f.error : (f.load_error ? "⚠ " + f.load_error : (f.enabled ? t("pl.loaded") : t("pl.off")));
     const cb = el("input", { type: "checkbox", checked: f.enabled, onchange: async (e) => {
       const r = await ssJson("/api/plugins/enable", "POST", { file: f.file, enabled: e.target.checked });
-      $("#pl-state").textContent = r.ok ? (r.data.error ? "⚠ " + r.data.error : t("ic.rulesSaved")) : "⚠ " + (r.data.detail || "");
+      stateLine("#pl-state", () => r.ok ? (r.data.error ? "⚠ " + r.data.error : t("ic.rulesSaved")) : "⚠ " + (r.data.detail || ""));
       plLoad();
     } });
     if (f.error) cb.disabled = true;
@@ -4487,10 +4747,12 @@ async function plLoad() {
       el("td", { class: (f.error || f.load_error) ? "pl-err" : "", text: status })));
   }
   if (!data.files.length) tb.appendChild(el("tr", {}, el("td", { colspan: "5", class: "empty", text: t("pl.none") })));
-  const forms = $("#pl-forms");
-  forms.innerHTML = "";
+  const forms = [];
   for (const p of data.loaded) {
     if (!p.fields.length) continue;
+    // the form of a plugin that did not change stays, with what was typed in it and its last answer
+    const sig = JSON.stringify([p.name, p.fields]);
+    if (plForms[p.id] && plForms[p.id].sig === sig) { plForms[p.id].run.textContent = t("pl.run"); forms.push(plForms[p.id].box); continue; }
     const box = el("div", { class: "pl-form" }, el("div", { class: "pl-title", text: p.name }));
     const inputs = {};
     for (const fd of p.fields) {
@@ -4503,17 +4765,22 @@ async function plLoad() {
       box.appendChild(inp);
     }
     const out = el("pre", { class: "raw", hidden: true });
-    box.appendChild(el("div", { class: "rep-row" }, el("button", { text: t("pl.run"), onclick: async () => {
+    const run = el("button", { text: t("pl.run"), onclick: async () => {
       const params = {};
       for (const [k, inp] of Object.entries(inputs)) params[k] = inp.type === "checkbox" ? inp.checked : inp.value;
-      const r = await ssJson(`/api/plugins/${encodeURIComponent(p.id)}/run`, "POST", { params });
+      run.disabled = true;
+      const r = await tryJson(`/api/plugins/${encodeURIComponent(p.id)}/run`, "POST", { params });
+      run.disabled = false;
       out.hidden = false;
       out.textContent = r.ok ? (typeof r.data.result === "string" ? r.data.result : JSON.stringify(r.data.result, null, 2)) : "⚠ " + (r.data.detail || "");
       plLog();
-    } })));
+    } });
+    box.appendChild(el("div", { class: "rep-row" }, run));
     box.appendChild(out);
-    forms.appendChild(box);
+    plForms[p.id] = { sig, box, run };
+    forms.push(box);
   }
+  placeRows($("#pl-forms"), forms);
   plLog();
 }
 async function plLog() {
@@ -4525,7 +4792,7 @@ async function plLog() {
 $("#pl-refresh").onclick = plLoad;
 $("#pl-examples").onclick = async () => {
   const { ok, data } = await ssJson("/api/plugins/install-examples", "POST", {});
-  $("#pl-state").textContent = ok ? t("pl.copied", { n: data.copied.length }) : "⚠ " + (data.detail || "");
+  stateLine("#pl-state", () => ok ? t("pl.copied", { n: data.copied.length }) : "⚠ " + (data.detail || ""));
   plLoad();
 };
 $("#pl-log-clear").onclick = async () => { await ssJson("/api/plugins/log", "DELETE"); plLog(); };
@@ -4559,7 +4826,7 @@ function scTiles(j) {
 
 // ---- MCP discovery -------------------------------------------------------
 // Everything shown here comes from the target server: only textContent is used.
-const mcp = { last: null };
+const mcp = { last: null, at: "" };      // at: the endpoint that gave `last`, and with it the session id
 
 function mcpHeaderLines() {
   return $("#mcp-headers").value.split("\n").map((l) => l.trim()).filter((l) => l.includes(":"));
@@ -4571,7 +4838,8 @@ function mcpToRepeater(name, message) {
   const { origin, path } = repSplitUrl(endpoint);
   const lines = [`POST ${path} HTTP/1.1`, "Host: " + origin.replace(/^[a-z]+:\/\//i, ""),
     "Content-Type: application/json", "Accept: application/json, text/event-stream"];
-  if (mcp.last && mcp.last.session_id) lines.push("Mcp-Session-Id: " + mcp.last.session_id);
+  // a session belongs to the server that opened it, and "initialize" opens a new one
+  if (mcp.last && mcp.last.session_id && mcp.at === endpoint && message.method !== "initialize") lines.push("Mcp-Session-Id: " + mcp.last.session_id);
   lines.push(...mcpHeaderLines());
   repNewTab({ target: origin, raw: lines.join("\n") + "\n\n" + JSON.stringify(message, null, 0) }, name);
   const tab = document.querySelector('.tab[data-pane="repeater"]');
@@ -4581,7 +4849,8 @@ function mcpToRepeater(name, message) {
 // Argument skeleton from a JSON schema (optional arguments included: they are attack surface).
 function mcpSkeleton(schema) {
   const out = {};
-  for (const [k, p] of Object.entries((schema && schema.properties) || {})) {
+  for (const [k, v] of Object.entries((schema && schema.properties) || {})) {
+    const p = v || {};
     const t = Array.isArray(p.type) ? p.type[0] : p.type;
     out[k] = p.default !== undefined ? p.default
       : t === "number" || t === "integer" ? 0 : t === "boolean" ? false
@@ -4603,14 +4872,21 @@ function mcpList(title, items, toMessage, describe) {
   return box;
 }
 
+// the server writes what it likes there
+function mcpArgs(x) { return Array.isArray(x.arguments) ? x.arguments.filter((a) => a && typeof a === "object") : []; }
+
 function mcpRender(d) {
   mcp.last = d;
   $("#mcp-result").hidden = false;
   const info = d.server_info ? `${d.server_info.name || "?"} ${d.server_info.version || ""}` : "—";
-  $("#mcp-server").textContent = `${info} · protocol ${d.protocol_version || "?"} · ${t("mcp.session")}: ${d.session_id || t("mcp.none")}`;
+  stateLine("#mcp-server", () => `${info} · protocol ${d.protocol_version || "?"} · ${t("mcp.session")}: ${d.session_id || t("mcp.none")}`);
   $("#mcp-instructions").hidden = !d.instructions;
   $("#mcp-instructions").textContent = d.instructions || "";
-  $("#mcp-errors").textContent = (d.errors || []).join(" · ") + (d.www_authenticate ? " · WWW-Authenticate: " + d.www_authenticate : "");
+  // "<method>: no JSON-RPC response (HTTP <status>)" is the engine's own sentence (mcpclient.discover); other errors are the server's
+  stateLine("#mcp-errors", () => (d.errors || []).map((x) => {
+    const m = /^([\w/]+): no JSON-RPC response \(HTTP (\d+)\)$/.exec(x);
+    return m ? t("mcp.noJsonRpc", { method: m[1], status: m[2] }) : x;
+  }).join(" · ") + (d.www_authenticate ? " · WWW-Authenticate: " + d.www_authenticate : ""));
   const lists = $("#mcp-lists");
   lists.innerHTML = "";
   lists.appendChild(mcpList("tools", d.tools || [],
@@ -4624,22 +4900,26 @@ function mcpRender(d) {
     (x) => [x.name, x.description].filter(Boolean).join(" · ")));
   lists.appendChild(mcpList("prompts", d.prompts || [],
     (x) => ({ jsonrpc: "2.0", id: ++mcpSeq, method: "prompts/get",
-              params: { name: x.name, arguments: Object.fromEntries((x.arguments || []).map((a) => [a.name, ""])) } }),
-    (x) => [x.description, (x.arguments || []).length ? "(" + x.arguments.map((a) => a.name).join(", ") + ")" : ""].filter(Boolean).join(" ")));
+              params: { name: x.name, arguments: Object.fromEntries(mcpArgs(x).map((a) => [a.name, ""])) } }),
+    (x) => [x.description, mcpArgs(x).length ? "(" + mcpArgs(x).map((a) => a.name).join(", ") + ")" : ""].filter(Boolean).join(" ")));
 }
 
 $("#mcp-discover").onclick = async () => {
   const endpoint = $("#mcp-endpoint").value.trim();
-  if (!endpoint) { $("#mcp-state").textContent = t("mcp.needEndpoint"); return; }
+  if (!endpoint) { stateLine("#mcp-state", () => t("mcp.needEndpoint")); return; }
   const headers = mcpHeaderLines().map((l) => { const i = l.indexOf(":"); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+  const { gen } = project;
   $("#mcp-discover").disabled = true;
-  $("#mcp-state").textContent = t("mcp.running");
+  stateLine("#mcp-state", () => t("mcp.running"));
   try {
-    const { ok, data } = await ssJson("/api/mcp/discover", "POST", { endpoint, headers });
-    if (!ok) { $("#mcp-state").textContent = "⚠ " + (data.detail || ""); return; }
+    const { ok, data } = await tryJson("/api/mcp/discover", "POST", { endpoint, headers });
+    if (gen !== project.gen) return;
+    if (!ok) { stateLine("#mcp-state", () => "⚠ " + (data.detail || "")); return; }
+    mcp.at = endpoint;
     mcpRender(data);
-    $("#mcp-state").textContent = t("mcp.done", { tools: data.tools.length, resources: data.resources.length,
-      templates: data.resource_templates.length, prompts: data.prompts.length });
+    stateLine("#mcp-state", () => t("mcp.done", { tools: data.tools.length, resources: data.resources.length,
+      templates: data.resource_templates.length, prompts: data.prompts.length })
+      + notStoredTail(data));
     loadFlows();
   } finally {
     $("#mcp-discover").disabled = false;
@@ -4647,7 +4927,7 @@ $("#mcp-discover").onclick = async () => {
 };
 
 $("#mcp-init").onclick = () => {
-  if (!$("#mcp-endpoint").value.trim()) { $("#mcp-state").textContent = t("mcp.needEndpoint"); return; }
+  if (!$("#mcp-endpoint").value.trim()) { stateLine("#mcp-state", () => t("mcp.needEndpoint")); return; }
   mcpToRepeater("initialize", { jsonrpc: "2.0", id: 1, method: "initialize",
     params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "repeater", version: "1.0" } } });
 };
@@ -4663,15 +4943,16 @@ $("#jwt-crack-file").onchange = async (e) => {
 };
 $("#jwt-crack").onclick = async () => {
   const token = $("#jwt-token").value.trim();
-  const words = $("#jwt-crack-words").value.split("\n").filter((w) => w !== "");
+  const words = $("#jwt-crack-words").value.split("\n").filter((w) => w !== ""), { gen } = project;
   $("#jwt-crack").disabled = true;
   stateLine("#jwt-crack-state", () => t("jwt.cracking"));
   try {
-    const { ok, data } = await ssJson("/api/jwt/crack", "POST",
+    const { ok, data } = await tryJson("/api/jwt/crack", "POST",
       { token, wordlist: words, builtin: $("#jwt-crack-builtin").checked });
+    if (gen !== project.gen) return;
     if (!ok) { stateLine("#jwt-crack-state", () => "⚠ " + (data.detail || "")); return; }
     if (data.secret !== null) {
-      $("#jwt-secret").value = data.secret;
+      if ($("#jwt-token").value.trim() === token) $("#jwt-secret").value = data.secret;      // else it is not this token's
       stateLine("#jwt-crack-state", () => t("jwt.cracked", { alg: data.alg, secret: data.secret === "" ? "(empty)" : data.secret, tried: data.tried }));
     } else {
       stateLine("#jwt-crack-state", () => t("jwt.notCracked", { alg: data.alg, tried: data.tried }));
@@ -4702,7 +4983,7 @@ const WSR_SKIP = /^(upgrade|connection|sec-websocket-key|sec-websocket-version|s
 
 function wsrSetState(d) {
   const st = d.state + (d.status ? ` (${d.status})` : "") + (d.error ? " — " + d.error : "");
-  $("#wsr-state").textContent = t("wsr.state", { state: st, status: "" });
+  stateLine("#wsr-state", () => t("wsr.state", { state: st, status: "" }));
   const open = d.state === "open";
   $("#wsr-send").disabled = !open;
   $("#wsr-close").disabled = !open;
@@ -4728,6 +5009,7 @@ async function wsrPoll() {
   if (!wsr.id) return;
   const id = wsr.id;
   const r = await fetch(`/api/wsrep/${id}?since=${wsr.seen}`);
+  if (r.status === 404 && id === wsr.id) wsrSetState({ state: "closed" });      // another project was opened: it is gone
   if (!r.ok) return;
   const d = await r.json();
   if (id !== wsr.id) return;
@@ -4742,7 +5024,7 @@ $("#wsr-from-history").onclick = () => {
   const scheme = current.scheme === "https" ? "wss" : "ws";
   const def = (current.scheme === "https" && current.port === 443) || (current.scheme === "http" && current.port === 80);
   $("#wsr-url").value = `${scheme}://${urlHost(current.host)}${def ? "" : ":" + current.port}${current.path}`;
-  $("#wsr-headers").value = (current.req_headers || [])
+  $("#wsr-headers").value = editorHeaders(current)
     .filter(([k]) => !WSR_SKIP.test(k)).map(([k, v]) => `${k}: ${v}`).join("\n");
 };
 $("#wsr-from-conn").onclick = () => {
@@ -4750,17 +5032,18 @@ $("#wsr-from-conn").onclick = () => {
 };
 $("#wsr-open").onclick = async () => {
   const url = $("#wsr-url").value.trim();
-  if (!url) { $("#wsr-state").textContent = t("wsr.needUrl"); return; }
+  if (!url) { stateLine("#wsr-state", () => t("wsr.needUrl")); return; }
   const headers = $("#wsr-headers").value.split("\n").map((l) => l.trim()).filter((l) => l.includes(":"))
     .map((l) => { const i = l.indexOf(":"); return [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
   $("#wsr-open").disabled = true;
-  $("#wsr-state").textContent = t("wsr.connecting");
+  stateLine("#wsr-state", () => t("wsr.connecting"));
   const { ok, data } = await ssJson("/api/wsrep/open", "POST", { url, headers });
-  if (!ok) { $("#wsr-state").textContent = "⚠ " + (data.detail || ""); $("#wsr-open").disabled = false; return; }
+  if (!ok) { stateLine("#wsr-state", () => "⚠ " + (data.detail || "")); $("#wsr-open").disabled = false; return; }
   wsr.id = data.id; wsr.seen = data.total;
   $("#wsr-messages").innerHTML = "";
   wsrAppend(data.messages);
   wsrSetState(data);
+  if (notStoredTail(data)) { const { say } = stateLines["#wsr-state"]; stateLine("#wsr-state", () => say() + notStoredTail(data)); }
   if (data.state === "open" && !wsr.timer) wsr.timer = setInterval(wsrPoll, 700);
   loadFlows();
 };
@@ -4768,7 +5051,7 @@ $("#wsr-send").onclick = async () => {
   const binary = $("#wsr-type").value === "binary";
   const val = $("#wsr-body").value;
   const { ok, data } = await ssJson(`/api/wsrep/${wsr.id}/send`, "POST", binary ? { base64: val.trim() } : { text: val });
-  if (!ok) $("#wsr-state").textContent = "⚠ " + (data.detail || "");
+  if (!ok) stateLine("#wsr-state", () => "⚠ " + (data.detail || ""));
   wsrPoll();
 };
 $("#wsr-close").onclick = async () => {
@@ -4796,55 +5079,67 @@ function csrfFieldLines() {
   });
 }
 async function csrfGenerate(fields) {
-  if (poc.flow == null) { $("#csrf-state").textContent = t("js.selectFlowFirst"); return; }
+  if (poc.flow == null) { stateLine("#csrf-state", () => t("js.selectFlowFirst")); return; }
+  const flow = poc.flow, { gen } = project;
   const { ok, data } = await ssJson("/api/poc/csrf", "POST", {
-    flow_id: poc.flow, fields, method: $("#csrf-method").value, encoding: $("#csrf-encoding").value,
+    flow_id: flow, fields, method: $("#csrf-method").value, encoding: $("#csrf-encoding").value,
     delivery: $("#csrf-delivery").value, auto_submit: $("#csrf-auto").checked,
     action: $("#csrf-action").value.trim(), prestep_url: $("#csrf-prestep").value.trim(),
     referrer: $("#csrf-referrer").value, referrer_query: $("#csrf-refq").value.trim() });
-  if (!ok) { $("#csrf-state").textContent = "⚠ " + (data.detail || ""); return; }
+  if (poc.flow !== flow || gen !== project.gen) return;      // another request was chosen meanwhile
+  if (!ok) { stateLine("#csrf-state", () => "⚠ " + (data.detail || "")); return; }
   $("#csrf-fields").value = data.fields.map(([n, v]) => csrfEsc(n).replace(/=/g, "\\=") + "=" + csrfEsc(v)).join("\n");
   $("#csrf-state").textContent = `#${poc.flow} · ${data.method} · ${data.encoding}`;
   pocShow(data);
 }
 $("#csrf-gen").onclick = () => {
-  if (selectedId == null) { $("#csrf-state").textContent = t("js.selectFlowFirst"); return; }
+  if (selectedId == null) { stateLine("#csrf-state", () => t("js.selectFlowFirst")); return; }
   poc.flow = selectedId;
   csrfGenerate(null);
 };
 $("#csrf-regen").onclick = () => csrfGenerate(csrfFieldLines());
 
 $("#cj-from-sel").onclick = async () => {
-  if (selectedId == null) { $("#cj-state").textContent = t("js.selectFlowFirst"); return; }
-  const { ok, data } = await ssJson(`/api/flows/${selectedId}`);
-  if (ok) $("#cj-url").value = data.url;
+  if (selectedId == null) { stateLine("#cj-state", () => t("js.selectFlowFirst")); return; }
+  const id = selectedId, { ok, data } = await ssJson(`/api/flows/${id}`);
+  if (ok && id === selectedId) $("#cj-url").value = data.url;
 };
 $("#cj-gen").onclick = async () => {
-  const decoys = $("#cj-decoys").value.split("\n").filter((l) => l.trim()).map((l) => {
-    const [top, left, ...text] = l.split(",");
-    return { top: parseInt(top, 10) || 0, left: parseInt(left, 10) || 0, text: text.join(",").trim() || "Click me" };
-  });
+  const decoys = [], { gen } = project;
+  for (const line of $("#cj-decoys").value.split("\n").filter((l) => l.trim())) {
+    const [top, left, ...text] = line.split(",");
+    if (intText(top) == null || (left ?? "").trim() && intText(left) == null) {
+      $("#cj-decoys").focus();
+      stateLine("#cj-state", () => "⚠ " + t("cj.badDecoy", { line: vis(line) }));
+      return;
+    }
+    decoys.push({ top: intText(top), left: intText(left ?? "") || 0, text: text.join(",").trim() || "Click me" });
+  }
   const bad = badNum(["#cj-w", "#cj-h"]) || badNum(["#cj-op"], true);
-  if (bad) { $("#cj-state").textContent = bad(); return; }
+  if (bad) { stateLine("#cj-state", () => bad()); return; }
   const op = numText($("#cj-op").value, true);
   const { ok, data } = await ssJson("/api/poc/clickjacking", "POST", {
     url: $("#cj-url").value.trim(), decoys, width: tlNum("#cj-w", 1000), height: tlNum("#cj-h", 700),
     opacity: op ?? 0.1, sandbox: $("#cj-sandbox").checked });
-  $("#cj-state").textContent = ok ? t("cj.done", { n: decoys.length }) : "⚠ " + (data.detail || "");
+  if (gen !== project.gen) return;
+  stateLine("#cj-state", () => ok ? t("cj.done", { n: decoys.length }) : "⚠ " + (data.detail || ""));
   if (ok) pocShow(data);
 };
 
 async function exSend(action) {
   const server = $("#ex-server").value.trim();
-  if (!server) { $("#exs-state").textContent = t("ex.needServer"); return; }
+  if (!server) { stateLine("#exs-state", () => t("ex.needServer")); return; }
   $("#exs-state").textContent = "…";
-  const { ok, data } = await ssJson("/api/poc/exploit-server", "POST", {
+  const { gen } = project;
+  const { ok, data } = await tryJson("/api/poc/exploit-server", "POST", {
     server, html: $("#ex-html").value, head: $("#ex-head").value, path: $("#ex-path").value.trim() || "/exploit", action });
-  if (!ok) { $("#exs-state").textContent = "⚠ " + (data.detail || ""); return null; }
-  $("#exs-state").textContent = `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`;
+  if (gen !== project.gen) return null;
+  if (!ok) { stateLine("#exs-state", () => "⚠ " + (data.detail || "")); return null; }
+  stateLine("#exs-state", () => `${data.ok ? "✓" : "⚠"} ${t("ex.act." + action)} · HTTP ${data.status} · ${data.exploit_url}`
+    + notStoredTail(data));
   const logBox = $("#ex-log");
   logBox.hidden = action !== "ACCESS_LOG";
-  if (action === "ACCESS_LOG") logBox.textContent = data.log_text || t("ex.logEmpty");
+  if (action === "ACCESS_LOG") stateLine("#ex-log", () => data.log_text || t("ex.logEmpty"));
   loadFlows();
   return data;
 }
@@ -4855,7 +5150,8 @@ $("#ex-view").onclick = async () => {
 };
 $("#ex-deliver").onclick = () => exSend("DELIVER_TO_VICTIM");   // the POST carries the page; the server hop is followed in one call
 $("#ex-log-btn").onclick = () => exSend("ACCESS_LOG");
-$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); $("#exs-state").textContent = t("ex.copied"); };
+oneClick("#ex-store", "#ex-view", "#ex-deliver");
+$("#ex-copy").onclick = async () => { await copyText($("#ex-html").value); stateLine("#exs-state", () => t("ex.copied")); };
 
 // ---- Bug bounty report draft (HackerOne form) ------------------------------
 // text: the draft as loaded, to notice edits; loaded (issue), title, lang, redact: what it was loaded with.
@@ -4878,14 +5174,14 @@ async function h1Load(id) {
   $("#h1-box").hidden = false;
   if (!ok) {
     $("#h1-md").value = h1.text = "";      // not the draft of the issue before
-    $("#h1-state").textContent = "⚠ " + (data.detail || ""); return;
+    stateLine("#h1-state", () => "⚠ " + (data.detail || "")); return;
   }
   $("#h1-state").textContent = "";
   const tb = $("#h1-fields");
   tb.innerHTML = "";
   for (const [k, v] of [["Title", data.title], ["Asset", data.asset], ["Weakness", data.weakness || "—"], ["Severity", data.severity]]) {
     const copy = el("button", { class: "mini", text: t("h1.copyOne") });
-    copy.onclick = async () => { await copyText(v); $("#h1-state").textContent = t("ex.copied"); };
+    copy.onclick = async () => { await copyText(v); stateLine("#h1-state", () => t("ex.copied")); };
     const tr = el("tr", {});
     tr.append(el("td", { class: "hint", text: k }), el("td", { class: "mono", text: v }), el("td", {}));
     tr.lastChild.appendChild(copy);
@@ -4896,7 +5192,7 @@ async function h1Load(id) {
 }
 $("#h1-lang").onchange = () => h1.id != null && h1Load(h1.id);
 $("#h1-redact").onchange = () => h1.id != null && h1Load(h1.id);
-$("#h1-copy").onclick = async () => { await copyText($("#h1-md").value); $("#h1-state").textContent = t("ex.copied"); };
+$("#h1-copy").onclick = async () => { await copyText($("#h1-md").value); stateLine("#h1-state", () => t("ex.copied")); };
 $("#h1-download").onclick = () => {
   if (h1.id == null) return;
   const text = `# ${h1.title}\n\n` + $("#h1-md").value;      // the box, with the user's edits
@@ -4938,6 +5234,7 @@ function agWrong(e) {
 function agDetail(d) {
   const x = d && d.detail;
   if (!x) return "";
+  if (x === "Missing or invalid Blackwall API token") return ENDED.detail;      // security.check_request, in an answer read without ssJson
   return typeof x === "string" ? x : Array.isArray(x) ? x.map(agWrong).join("; ") : JSON.stringify(x);
 }
 
@@ -4945,7 +5242,7 @@ async function agDecide(id, verb) {
   const res = await fetch(`/api/agent/approvals/${id}/${verb}`, { method: "POST" }).catch(() => null);
   if (!res || !res.ok) {
     const d = res ? await res.json().catch(() => ({})) : {};
-    $("#ag-state").textContent = `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
+    stateLine("#ag-state", () => `⚠ ${id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`);
   }
   return agLoadTables();
 }
@@ -5250,18 +5547,40 @@ async function agSetFinding(id, status) {
   agLoadTables();
 }
 
+// The tables of this screen are read again every few seconds. A row whose data did not change stays the same element, so
+// what is open, typed or marked in it stays. agRows: table -> (row key -> { sig, tr, more the next row of that key takes over }).
+const agRows = {};
+function agPlace(tb, name, list, keyOf, make, none) {
+  const old = agRows[name] || new Map(), now = new Map(), lang = getLang();
+  const put = (key, sig, row) => { const was = old.get(key); now.set(key, was && was.sig === sig ? was : { ...row(was), sig }); };
+  for (const x of list) {
+    let key = keyOf(x);
+    while (now.has(key)) key += "'";
+    put(key, lang + JSON.stringify(x), (was) => make(x, was));
+  }
+  if (!list.length) put("", lang, () => ({ tr: el("tr", {}, el("td", { colspan: none[0], class: "empty", text: t(none[1]) })) }));
+  agRows[name] = now;
+  placeRows(tb, [...now.values()].map((r) => r.tr));
+}
+let agFindSeq = 0;
 async function agLoadFindings() {
-  const res = await fetch("/api/agent/findings");
+  const n0 = ++agFindSeq, res = await fetch("/api/agent/findings");
   if (!res.ok) return;
   const list = (await res.json()).findings || [];
+  if (n0 !== agFindSeq) return;      // asked again meanwhile: that answer is newer
   const n = (s) => list.filter((f) => f.status === s).length;
   $("#ag-find-count").textContent = list.length ? t("ag.count", { p: n("proven"), c: n("candidate") }) : "";
   const tb = $("#ag-findings");
   keepFocus(tb, () => agDrawFindings(tb, list), () => $("#ag-findings-h"));
 }
+// The retest of a finding: its field and button go from row to row, with what was typed and whether it runs.
+function agRetestShow(kept) {
+  kept.b.disabled = kept.busy;
+  kept.b.textContent = t(kept.busy ? "ag.retesting" : "ag.retest");
+}
 function agDrawFindings(tb, list) {
-  tb.innerHTML = "";
-  for (const f of list.slice(0, 200)) {
+  agPlace(tb, "findings", list.slice(0, 200), (f) => "found:" + f.id, (f, was) => {
+    const kept = (was && was.kept) || { open: false, busy: false, sess: null, b: null };
     const tr = document.createElement("tr");
     tr.dataset.key = "found:" + f.id;
     agCell(tr, t("ag.st." + f.status, null, f.status), f.status === "proven" ? "bad" : "hint");
@@ -5276,7 +5595,8 @@ function agDrawFindings(tb, list) {
     pc.title = proofText;
     if (proofShort !== proofText) {
       pc.classList.add("ag-toggle");
-      pc.onclick = () => { pc.textContent = pc.textContent === proofText ? proofShort : proofText; };
+      if (kept.open) pc.textContent = proofText;
+      pc.onclick = () => { kept.open = !kept.open; pc.textContent = kept.open ? proofText : proofShort; };
     }
     const rp = document.createElement("td");
     for (const id of pr.replay_flow_ids || []) {
@@ -5298,21 +5618,26 @@ function agDrawFindings(tb, list) {
     }
     if (f.status === "proven") {
       // optional fresh session: an access (IDOR) or OAST proof that carries a session needs one for "fixed"
-      const sess = document.createElement("input");
+      const sess = kept.sess = kept.sess || document.createElement("input");
       sess.type = "text"; sess.className = "ag-rt-sess"; sess.inputMode = "numeric";
       sess.placeholder = t("ag.rtSessPh"); sess.title = t("ag.rtSessTitle");
       const b = agBtn(t("ag.retest"), "", async () => {
-        const n = parseInt(sess.value.replace(/^#/, ""), 10);
-        b.disabled = true; b.textContent = t("ag.retesting");
+        const typed = sess.value.trim().replace(/^#/, ""), n = numText(typed), { gen } = project;
+        // without it the retest would run with the old session, and say so about another question than the one asked
+        if (typed && !(n > 0)) { sess.focus(); stateLine("#ag-state", () => "⚠ " + t("ag.badSess", { v: vis(typed) })); return; }
+        kept.busy = true; agRetestShow(kept);
         const res = await fetch(`/api/agent/findings/${f.id}/retest`, { method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(n > 0 ? { session_from_flow_id: n } : {}) }).catch(() => null);
         const d = res ? await res.json().catch(() => ({})) : {};
-        $("#ag-state").textContent = res && res.ok
-          ? `#${f.id}: ${t("ag.rt." + d.verdict, null, d.verdict || "")}${d.recorded ? "" : " (" + t("ag.rtNotRecorded") + ")"} — ${d.reason || ""}`
-          : `⚠ #${f.id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`;
+        kept.busy = false; agRetestShow(kept);
+        if (gen !== project.gen) return;      // the same number is another finding there
+        stateLine("#ag-state", () => res && res.ok
+          ? `#${f.id}: ${t("ag.rt." + d.verdict, null, d.verdict || "")}${d.project_changed ? " — " + t("js.notStored") : (d.recorded ? "" : " (" + t("ag.rtNotRecorded") + ")") + " — " + (d.reason || "")}`
+          : `⚠ #${f.id}: ${agDetail(d) || t("ag.error", { n: res ? res.status : "—" })}`);
         agLoadFindings();
       });
+      kept.b = b; agRetestShow(kept);
       rt.append(sess, b);
     }
     tr.appendChild(rt);
@@ -5320,9 +5645,8 @@ function agDrawFindings(tb, list) {
     if (f.status === "false_positive") td.appendChild(agBtn(t("ag.reopen"), "", () => agSetFinding(f.id, "open")));
     else td.appendChild(agBtn(t("ag.fp"), "", () => agSetFinding(f.id, "false_positive")));
     tr.appendChild(td);
-    tb.appendChild(tr);
-  }
-  if (!list.length) tb.appendChild(el("tr", {}, el("td", { colspan: "8", class: "empty", text: t("ag.noFind") })));
+    return { tr, kept };
+  }, ["8", "ag.noFind"]);
 }
 
 async function agLoad() {
@@ -5342,45 +5666,50 @@ async function agLoad() {
 // Tables only: what an action in them or a language change redraws, so unsaved policy fields are left alone.
 async function agLoadTables() {
   await agLoadApprovals();
+  await agReadTables();
+}
+let agTabSeq = 0;
+async function agReadTables() {
+  const n = ++agTabSeq;
   await agLoadFindings();
   const rr = await fetch("/api/agent/runs");
   if (rr.ok) {
     const tb = $("#ag-runs"), runs = (await rr.json()).runs;
-    keepFocus(tb, () => agDrawRuns(tb, runs));
+    if (n === agTabSeq) keepFocus(tb, () => agDrawRuns(tb, runs));
   }
   const ar = await fetch("/api/agent/audit?limit=200");
   if (ar.ok) {
-    const tb = $("#ag-audit");
-    tb.innerHTML = "";
-    for (const a of (await ar.json()).audit) {
+    const tb = $("#ag-audit"), rows = (await ar.json()).audit;
+    if (n === agTabSeq) agPlace(tb, "audit", rows, (a) => JSON.stringify(a), (a) => {
       const tr = document.createElement("tr");
       agCell(tr, fmtTime(a.ts));
       agCell(tr, a.run_id); agCell(tr, a.tool);
       agCell(tr, JSON.stringify(a.summary) + (a.reason ? " - " + a.reason : ""));
       agCell(tr, a.decision, a.decision === "allowed" ? "" : a.decision === "pending" ? "sev-medium" : "bad");
       agCell(tr, a.requests, "num");
-      tb.appendChild(tr);
-    }
-    if (!tb.children.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("ag.noAudit") })));
+      return { tr };
+    }, ["6", "ag.noAudit"]);
   }
 }
 function agDrawRuns(tb, runs) {
-  tb.innerHTML = "";
-  for (const r of runs) {
-    const lim = (x) => `${x.used}/${x.limit ?? t("ag.unlimited")}`;
+  agPlace(tb, "runs", runs, (r) => "run:" + r.run_id, (r, was) => {
+    const lim = (x) => `${x.used}/${x.limit ?? t("ag.unlimited")}`, lang = getLang();
+    const cells = [r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id, lim(r.requests), lim(r.duration_s), lim(r.concurrent_jobs), r.blocked];
+    if (was && was.lang === lang) {      // its seconds go on: the same row with new numbers, so a click on its button is not lost
+      cells.forEach((v, i) => { const td = was.tr.children[i]; if (td.textContent !== String(v)) td.textContent = v; });
+      return { tr: was.tr, lang };
+    }
     const tr = document.createElement("tr");
     tr.dataset.key = "run:" + r.run_id;
-    agCell(tr, r.label && r.label !== r.run_id ? `${r.run_id} (${r.label})` : r.run_id); agCell(tr, lim(r.requests), "num"); agCell(tr, lim(r.duration_s), "num");
-    agCell(tr, lim(r.concurrent_jobs), "num"); agCell(tr, r.blocked, "num");
+    cells.forEach((v, i) => agCell(tr, v, i ? "num" : ""));
     const td = document.createElement("td");
     td.appendChild(agBtn(t("ag.resetBudget"), "", async () => {
       await fetch(`/api/agent/runs/${encodeURIComponent(r.run_id)}/reset`, { method: "POST" });
       agLoadTables();
     }));
     tr.appendChild(td);
-    tb.appendChild(tr);
-  }
-  if (!tb.children.length) tb.appendChild(el("tr", {}, el("td", { colspan: "6", class: "empty", text: t("ag.noRuns") })));
+    return { tr, lang };
+  }, ["6", "ag.noRuns"]);
 }
 
 $("#ag-save").disabled = true;      // until the policy was read: the lists start on "Allow", the budget fields empty
@@ -5389,7 +5718,7 @@ $("#ag-save").onclick = async () => {
   // 0 is "unlimited", so only a typed 0 may become one
   for (const [id, name] of [["#ag-max-requests", "ag.maxReq"], ["#ag-max-duration", "ag.seconds"], ["#ag-max-jobs", "ag.maxJobs"], ["#ag-thr", "ag.largeJob"]]) {
     if (numText($(id).value) != null) continue;
-    $("#ag-state").textContent = "⚠ " + t("ag.badNum", { name: t(name) });
+    stateLine("#ag-state", () => "⚠ " + t("ag.badNum", { name: t(name) }));
     $(id).focus();
     return;
   }
@@ -5403,13 +5732,21 @@ $("#ag-save").onclick = async () => {
   const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
                                                   body: JSON.stringify(body) }).catch(() => null);
   if (!res || !res.ok) {
-    $("#ag-state").textContent = "⚠ " + (res ? agDetail(await res.json().catch(() => ({}))) || t("ag.error", { n: res.status }) : t("js.down"));
+    const data = res ? await res.json().catch(() => ({})) : {};
+    stateLine("#ag-state", () => "⚠ " + (res ? agDetail(data) || t("ag.error", { n: res.status }) : t("js.down")));
     return;
   }
   formBase.ag = sent;
-  $("#ag-state").textContent = t("ag.saved");
+  stateLine("#ag-state", () => t("ag.saved"));
   agLoad();
 };
 $("#ag-refresh").onclick = agLoad;
 setInterval(() => { if (!document.hidden) agLoadApprovals(); }, 4000);
+// The tables too, while they are on screen. (Not while an answer is on its way: with slow answers none would be shown.)
+let agReading = false;
+setInterval(async () => {
+  if (document.hidden || agReading || !$("#pane-agent").classList.contains("active")) return;
+  agReading = true;
+  try { await agReadTables(); } catch { /* the bar on top says that the engine is away */ } finally { agReading = false; }
+}, 4000);
 tgButtons();
