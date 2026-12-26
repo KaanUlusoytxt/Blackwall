@@ -153,7 +153,7 @@ Paths are under `blackwall/`.
 |---|---|
 | `httpsend.py`, `session.py`, `ratelimit.py` | Shared send path; cookie jar, macros, session rules; per-host rate |
 | `raw.py`, `rawrequest.py`, `wsclient.py` | Raw sockets, HTTP/2 frames and race; verbatim HTTP/1.1; WebSocket Repeater |
-| `payloads.py`, `tools.py`, `compare.py`, `pocgen.py`, `mcpclient.py` | Payload lists; decoder and JWT; diff; PoC pages; MCP discovery |
+| `payloads.py`, `regexcost.py`, `tools.py`, `compare.py`, `pocgen.py`, `mcpclient.py` | Payload lists and time-limited regex matching; what a regex costs to compile; decoder and JWT; diff; PoC pages; MCP discovery |
 | `addon.py`, `mitmfix.py`, `intercept.py`, `matchreplace.py`, `netcfg.py`, `dommon.py` | mitmproxy hooks; corrections to mitmproxy itself; Intercept; rewrite rules; proxy network settings; DOM monitor |
 | `active.py`, `passive.py`, `domscan.py`, `paramminer.py`, `authz.py` | The scanners and the authorization tester |
 | `htmlread.py` | Where in a page an echo lands (HTML tokenizer states, JS strings); for the active scanner and the reflection proof |

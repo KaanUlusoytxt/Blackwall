@@ -192,7 +192,7 @@ MAX_TARGET_ROWS = 200          # crawled pages / discovery hits returned per cal
 
 @mcp.tool()
 def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
-                max_nodes: int = MAX_SITEMAP_NODES) -> dict:
+                max_nodes: int = MAX_SITEMAP_NODES, offset: int = 0) -> dict:
     """Blackwall's site map (Target tab): without ``host`` the hosts with request / discovered-link counts;
     with ``host`` its paths: requested ones (methods, statuses, parameter names, last History flow id) and
     links seen in responses but not requested yet (requested=false). Every row carries its origin's ``scheme``
@@ -209,7 +209,8 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     Args:
         host: a host from the list (exact name, as listed); "name:port" shows only the paths of that port.
         path_prefix: only paths starting with this (e.g. "/api/").
-        max_nodes: most paths returned (default 200); the result says how many more there are.
+        max_nodes: most paths returned (default 200, at most 2000); the result says how many more there are.
+        offset: paths to skip (paging; the hint gives the next value).
     """
     from blackwall.coverage import _split_host_arg
     engine._check_blackwall_running()
@@ -224,15 +225,16 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     nodes = [n for n in data.get("nodes") or [] if not path_prefix or str(n.get("path", "")).startswith(path_prefix)]
     if port is not None:
         nodes = [n for n in nodes if n.get("port") == port]
-    limit = max(1, min(int(max_nodes), 2000))
+    limit, offset = max(1, min(int(max_nodes), 2000)), max(0, int(offset))
     rows = [{k: n.get(k) for k in ("path", "scheme", "port", "requested", "methods", "statuses", "count", "last_id",
                                    "kind")
              if n.get(k) not in (None, [], "")} | ({"params": n["params"][:20]} if n.get("params") else {})
-            for n in nodes[:limit]]
+            for n in nodes[offset:offset + limit]]
     out: dict[str, Any] = {"host": data.get("host"), "nodes": rows, "total": len(nodes), **unread}
-    if len(nodes) > limit:
-        out["more"] = len(nodes) - limit
-        out["hint"] = f"{len(nodes) - limit} more path(s): narrow with path_prefix or raise max_nodes"
+    more = len(nodes) - offset - limit
+    if more > 0:
+        out["more"] = more
+        out["hint"] = f"{more} more path(s): narrow with path_prefix, raise max_nodes or go on with offset={offset + limit}"
     return out
 
 

@@ -11,7 +11,8 @@ Per page it waits for the network to settle, then collects:
 * forms — GET forms are always followed with filled-in values; POST forms are
   submitted only when ``submit_post_forms`` is on (they can change state),
 * a limited click pass over buttons / ``[onclick]`` / ``[role=button]`` elements
-  that are not links, recording where they lead.
+  that are not links, recording where they lead. After a click that opens another page
+  the page is loaded again (a few times at most) for the ones not clicked yet.
 
 Login: with ``username`` / ``password`` it opens ``login_url`` (or the start page),
 fills the login form (one user name, one password) and submits it before crawling;
@@ -100,27 +101,50 @@ EXTRACT_JS = r"""
 })()
 """.replace("NAMES", NAMES_JS.strip()).replace("ELEMENTS", ELEMENTS_JS).replace("USER", USER_JS)
 
-# Clicks up to N clickable non-link elements; navigation they cause is recorded by HOOK_JS
-# (SPA routes) or by the frame-navigation events (full page loads).
-CLICK_JS = r"""
-(async (max) => {
-  const seen = new Set(), names = NAMES;
+# Finds up to ``max`` clickable non-link elements and keeps them in the page for CLICK_JS. Returns what tells each of
+# them again after the page was loaded anew: its HTML, its place among all of them, its id. ``left``: only these, as an
+# earlier call gave them. One that changed or moved is left out: it could be one that was clicked already. So is one
+# that has the same name as another (``alone``): numbered ids and attributes go to other elements when the page has one more.
+CONTROLS_JS = r"""
+((max, left) => {
+  const seen = new Set(), get = Element.prototype.getAttribute, out = [], found = [];
   // a click on a submit button, or on an icon in one, sends its form
   const submits = (e) => { const b = e.closest("button, input"); return b && b.form && ["submit", "image"].includes(b.type); };
-  const cands = [...document.querySelectorAll("button, [onclick], [role=button], [role=link], [role=tab]")]
-    .filter((e) => !(e instanceof HTMLFormElement) && !e.closest("a[href]") && !submits(e))
-    .filter((e) => { const k = e.outerHTML.slice(0, 200); if (seen.has(k)) return false; seen.add(k); return true; })
-    .slice(0, max);
-  let n = 0;
-  for (const e of cands) {
-    const around = e.closest("button, [role=button]");
-    if (EXCLUDE.test(names(e) + (around && around !== e ? " " + names(around) : ""))) continue;
-    try { e.click(); n++; } catch (x) {}
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  return n;
+  const all = [...document.querySelectorAll("button, [onclick], [role=button], [role=link], [role=tab]")], alike = new Map();
+  const bare = (e) => JSON.stringify([e.tagName, e.textContent, get.call(e, "aria-label"), get.call(e, "title"), get.call(e, "value"),
+                                      (get.call(e, "onclick") || "").replace(/\d+/g, "")]);
+  for (const e of all) alike.set(bare(e), (alike.get(bare(e)) || 0) + 1);
+  all.forEach((e, place) => {
+    if (e instanceof HTMLFormElement || e.closest("a[href]") || submits(e)) return;
+    const html = e.outerHTML.slice(0, 200), id = get.call(e, "id") || "", alone = alike.get(bare(e)) === 1;
+    if (seen.has(html) || out.length >= max) return;
+    seen.add(html);
+    if (left && !left.some((c) => c.html === html && c.id === id && alone && c.alone && (id || c.place === place))) return;
+    out.push({ html, place, id, alone });
+    found.push(e);
+  });
+  window.__bw = window.__bw || { urls: [] };
+  window.__bw.controls = found;
+  return out;
+})
+"""
+
+# Clicks control ``i`` of CONTROLS_JS. False: the exclusion matches it; null: another page is open by now.
+CLICK_JS = r"""
+((i) => {
+  const names = NAMES, e = window.__bw && window.__bw.controls && window.__bw.controls[i];
+  if (!e) return null;
+  const around = e.closest("button, [role=button]");
+  if (EXCLUDE.test(names(e) + (around && around !== e ? " " + names(around) : ""))) return false;
+  try { e.click(); } catch (x) {}
+  return true;
 })
 """.replace("NAMES", NAMES_JS.strip())
+
+# [is it still the page CONTROLS_JS ran in, the URLs recorded by HOOK_JS]
+CLICKED_JS = "[!!(window.__bw && window.__bw.controls), (window.__bw && window.__bw.urls) || []]"
+CLICK_WAIT = 0.12             # s a click gets to have its effect
+MAX_RELOADS = 5               # times a page is loaded again because a click left it, for the controls not clicked yet
 
 # Where a form of the open page would be sent now: [method, URL].
 FORM_TARGET_JS = r"""
@@ -284,6 +308,27 @@ class _Page:
             raise cdp.CDPError(res["exceptionDetails"].get("text", "script error"))
         return res.get("result", {}).get("value")
 
+    def leaves(self, mark: int, deadline: float) -> int:
+        """If the page began to load another one since ``mark``, wait until that is open (or did not come: a download,
+        an answer without a page). Returns the new mark."""
+        going = False
+        while True:
+            evs, mark = self.b.events_since(mark, self.s)
+            for e in evs:
+                m, p = e.get("method"), e.get("params", {})
+                if m == "Page.frameNavigated" and p.get("frame", {}).get("id") == self.frame:
+                    going = False
+                elif m == "Page.navigatedWithinDocument" and p.get("frameId") == self.frame:
+                    going = False
+                elif m == "Network.loadingFailed" and p.get("type") == "Document":
+                    going = False
+                elif m in ("Page.frameRequestedNavigation", "Network.requestWillBeSent") \
+                        and p.get("frameId") == self.frame and p.get("type", "Document") == "Document":
+                    going = True
+            if not going or time.monotonic() >= deadline:
+                return mark
+            time.sleep(0.02)
+
     def navigated_urls(self, mark: int) -> list[str]:
         evs, _ = self.b.events_since(mark, self.s)
         out = []
@@ -392,13 +437,76 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             job["log"].append(f"form {form['action']}: not submitted, {why}")
         return False
 
+    def click_all(b, page: _Page, url: str) -> list[str]:
+        """Click the controls of the open page, each at most once; returns the URLs its scripts led to. A click that
+        opens another page ends the page: it is loaded again for the rest, at most MAX_RELOADS times."""
+        deadline = time.monotonic() + timeout
+        urls: dict[str, None] = {}
+
+        def left() -> float:
+            return max(0.5, deadline - time.monotonic())
+
+        def look() -> bool:
+            """Note the recorded URLs. Is the page still open?"""
+            try:
+                here, found = page.eval(CLICKED_JS, timeout=left())
+            except cdp.CDPError:            # it is just being replaced
+                return False
+            if isinstance(found, list):     # (the page can put anything there)
+                urls.update(dict.fromkeys(u for u in found if isinstance(u, str)))
+            return bool(here)
+
+        mark = b.mark()
+        todo = page.eval(f"({CONTROLS_JS.strip()})({int(job.get('max_clicks', 15))}, null)", timeout=left()) or []
+        address = _no_query(page.eval("location.href", timeout=left()))
+        for reloads in range(MAX_RELOADS + 1):
+            here = True
+            for i, control in enumerate(list(todo)):
+                if not running() or time.monotonic() >= deadline:
+                    return list(urls)
+                todo.remove(control)        # before the click: whatever comes of it, there is no second one
+                try:
+                    did = page.eval(f"({click_fn.strip()})({i})", timeout=left())
+                except cdp.CDPError:
+                    did = True              # unknown
+                if did is False:
+                    continue
+                if did is None:             # a click before this one opened another page late
+                    todo.insert(0, control)
+                    here = False
+                    break
+                time.sleep(CLICK_WAIT)
+                look()
+                mark = page.leaves(mark, deadline)
+                here = look()
+                if not here:
+                    break
+            if here or not todo or reloads == MAX_RELOADS or not running() or time.monotonic() >= deadline:
+                break
+            if job.get("delay_ms"):
+                time.sleep(job["delay_ms"] / 1000.0)
+                if not running():
+                    break
+            try:
+                if "#" in url:              # (see follow)
+                    page.goto("about:blank", left())
+                _, err = page.goto(url, left())
+                # another page now (the session ended, say): its controls are not these
+                if err or not running() or _no_query(page.eval("location.href", timeout=left())) != address:
+                    break
+                mark = b.mark()
+                todo = page.eval(f"({CONTROLS_JS.strip()})({len(todo)}, {json.dumps(todo)})", timeout=left()) or []
+            except cdp.CDPError:
+                break
+        return list(urls)
+
     def follow(b, page: _Page, info: dict, clicked: list[str], mark: int, rec: dict) -> None:
         """Queue what the open page leads to: links, routes, navigations and forms."""
         nonlocal login_form
         url, depth = rec["url"], rec["depth"]
         found: list[tuple[str, str]] = [(u, "link") for u in info.get("links", [])]
         found += [(u, "route") for u in info.get("routed", []) + clicked]
-        found += [(u, "navigation") for u in page.navigated_urls(mark)]
+        found += [(u, "navigation") for u in dict.fromkeys(page.navigated_urls(mark))]
         for f in info.get("forms", []):
             if job["state"] != "running":
                 return
@@ -440,7 +548,6 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
             b.call("Page.addScriptToEvaluateOnNewDocument", {"source": HOOK_JS}, s)
             page = _Page(b, s)
             click_fn = CLICK_JS.replace("EXCLUDE", _js_regex(exclude))
-            clicks = f"({click_fn.strip()})({int(job.get('max_clicks', 15))})"
 
             if user and password:
                 login_url = job.get("login_url") or start
@@ -490,10 +597,11 @@ def crawl(job: dict, proxy: Optional[str]) -> None:
                 clicked: list[str] = []
                 if job.get("click", True) and running():
                     try:
-                        page.eval(clicks, await_promise=True, timeout=timeout)
-                        clicked = page.eval("(window.__bw && window.__bw.urls) || []") or []
+                        clicked = click_all(b, page, url)
                     except cdp.CDPError:
-                        pass                          # a click loaded another page: seen below as a navigation
+                        pass                          # the page did not answer: what it opened is seen below
+                    except Exception as exc:  # noqa: BLE001 - (see follow below)
+                        job["log"].append(f"{url}: controls not clicked: {type(exc).__name__}: {exc}")
                 rec["title"] = info.get("title")
                 if job["state"] != "running":     # cancelled while the page was open: nothing more is sent or recorded
                     break

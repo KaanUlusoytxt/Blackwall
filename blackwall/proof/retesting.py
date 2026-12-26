@@ -508,9 +508,10 @@ def _summary(seen: list[tuple[int, dict]]) -> list[dict]:
 
 
 def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Optional[dict[int, int]] = None,
-           fresh_session: bool = False, sess_row=None) -> dict:
+           fresh_session: bool = False, sess_row=None, stopped: Optional[Callable[[], str]] = None) -> dict:
     """Replay a proven finding's proof (``rows``: already checked, a fresh session already in them) and judge it.
     ``sess_row``: the session_from_flow_id flow (replayed once as the witness when the proof needs it).
+    ``stopped``: why the agent it runs for may send no more ("" = it may), asked before every replay.
     -> {verdict, reason, replay_flow_ids, responses, requests_sent}. Never raises for an expected failure."""
     seen: list[tuple[int, dict]] = []
     inner = send or replay._engine_send
@@ -528,7 +529,7 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
     if sess_row is not None:
         look.setdefault(int(sess_row["id"]), sess_row)
     cap = cap_for(proof) + (OAST_WAIT_S + REQUEST_TIMEOUT_S if proof["kind"] == "oast" else 0)
-    rp = Replayer(rows, rec, cap, costs, proof)
+    rp = Replayer(rows, rec, cap, costs, proof, stopped)
     if (why := _still_one_param(proof, rows)):           # never replay a proof whose payload is gone: false "fixed"
         return {"verdict": "inconclusive", "reason": f"the proof's flows no longer carry its payload: {why}",
                 "replay_flow_ids": [], "responses": [], "requests_sent": 0}

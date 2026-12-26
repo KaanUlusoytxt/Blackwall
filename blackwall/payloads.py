@@ -30,7 +30,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from blackwall import tools
+from blackwall import regexcost, tools
 
 TYPES = ("list", "numbers", "brute", "null", "recursive")
 
@@ -151,7 +151,7 @@ def validate_rules(rules: list) -> list[dict]:
             raise ValueError(f"unknown transform: {r.get('name')!r}")
         if (r["op"] == "replace" and r.get("regex")) or r["op"] == "skip-if":
             try:
-                re.compile(r.get("match") if r["op"] == "replace" else r.get("regex") or "")
+                regexcost.compile(r.get("match") if r["op"] == "replace" else r.get("regex") or "")
             except re.error as exc:
                 raise ValueError(f"invalid regex in processing rule: {exc}")
         clean.append(r)
@@ -262,7 +262,7 @@ for line in sys.stdin:
         else:
             m = re.search(q["r"], q["t"])
             out = {"v": None if m is None else [m.group(0), list(m.groups())]}
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         out = {"re": str(exc)}
     except Exception as exc:
         out = {"err": f"{type(exc).__name__}: {exc}"}
@@ -351,7 +351,7 @@ _worker = _RegexWorker()
 
 
 def _run(req: dict, max_text: int = REGEX_MAX_TEXT) -> Optional[dict]:
-    re.compile(req["r"])                       # an invalid pattern raises re.error here, as before
+    regexcost.check(req["r"])                  # the worker compiles it, inside the time limit
     req["t"] = req["t"][:max_text]
     out = _worker.run(req)
     if out is not None and "re" in out:

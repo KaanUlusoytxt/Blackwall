@@ -14,7 +14,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, raw, rawrequest, session, tools
+from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, raw, rawrequest, regexcost, session, tools
 from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, TwoLanguageError, _agent_names_or_403, _ascope_hook, _require_scope
 
 router = APIRouter()
@@ -588,7 +588,7 @@ def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optiona
     segments, defaults = tools.parse_positions(cfg.request_text)
     recursive = None
     for rx in cfg.grep_extract:
-        re.compile(rx)
+        regexcost.compile(rx)
     sets = cfg.payload_sets
     paired = cfg.attack == "pitchfork"       # a skipped payload takes its whole row with it
     in_body = _body_positions(segments)
@@ -603,7 +603,7 @@ def _intruder_cases(cfg: "IntruderStart") -> tuple[list[str], list[str], Optiona
             recursive = dict(rec[0])
             if not recursive.get("regex"):
                 raise ValueError("recursive grep needs a regex")
-            re.compile(recursive["regex"])
+            regexcost.compile(recursive["regex"])
             recursive["processing"] = payloads.validate_rules(recursive.get("processing"))
             sets = [[""] * min(payloads.count(recursive), MAX_REQUESTS)]
         else:

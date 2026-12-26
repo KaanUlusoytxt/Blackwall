@@ -1050,9 +1050,10 @@ class BlackwallAddon:
         jar = cfg.get("session", {}).get("cookie_jar", {})
         if not (jar.get("enabled") and jar.get("from_proxy")) or flow.response is None:
             return
-        if self.is_agent_flow(flow):
+        if self.is_agent_flow(flow) or flow.metadata.get("bw_source") in TOOL_SOURCES:
             # Agent browser profiles keep their own cookies; several personas feeding one
-            # shared jar would mix their sessions (newest wins per name).
+            # shared jar would mix their sessions (newest wins per name). So does the browser of a crawl or a scan
+            # (session.own_cookies).
             return
         set_cookies = flow.response.headers.get_all("set-cookie")
         if set_cookies and self._same_project(flow):

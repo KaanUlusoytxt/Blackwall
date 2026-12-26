@@ -24,6 +24,8 @@ import ssl
 from typing import Optional
 from urllib.parse import quote
 
+from blackwall import regexcost
+
 _UPSTREAM = re.compile(r"^(https?)://([A-Za-z0-9.\-\[\]:]+):(\d{1,5})/?$")
 _REVERSE = re.compile(r"^(https?)://([A-Za-z0-9.\-]+(?::\d{1,5})?)@(\d{1,5})$")
 
@@ -129,9 +131,9 @@ def normalize_settings(data, strict: bool = False) -> dict:
 
 def _compiles(entry: str) -> bool:
     try:
-        re.compile(host_pattern(entry), re.IGNORECASE)
+        regexcost.compile(host_pattern(entry), re.IGNORECASE)
         return True
-    except (re.error, OverflowError, RecursionError):
+    except re.error:
         return False
 
 

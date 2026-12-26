@@ -361,8 +361,9 @@ async def probe(job: dict) -> None:
                 await asyncio.sleep(wait)
             pace["next"] = max(time.monotonic(), pace["next"]) + 1.0 / job["rps"]
 
-    async with httpx.AsyncClient(verify=False, timeout=job["timeout"], max_redirects=netguard.max_redirects(),
-                                 event_hooks={"request": [scope_hook], "response": [record_hop]}) as client:
+    async with session.own_cookies(httpx.AsyncClient(
+            verify=False, timeout=job["timeout"], max_redirects=netguard.max_redirects(),
+            event_hooks={"request": [scope_hook], "response": [record_hop]})) as client:
         async def one(entry: str) -> None:
             host, port = split_host(entry)
             row = {"host": entry, "status": None, "skipped": "", "error": "", "server": "", "location": "",

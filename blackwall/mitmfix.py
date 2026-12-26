@@ -21,9 +21,13 @@
 * ``GET http://host/<bytes that are not ASCII>`` was refused, although the same path inside a tunnel works.
 * An open WebSocket could not be closed by an addon (``flow.metadata["bw_ws_close"]``: the reason).
 * ``Content-Encoding: x-gzip`` is gzip (RFC 9110 8.4.1.3).
+* The sixth ``http://`` host asked for over one client connection waited for ever when an upstream proxy is set: five
+  connections per address are allowed, and all of them go to the proxy's. The oldest idle one makes room.
+* A server that ends an HTTP/2 connection in good order (GOAWAY without an error) took every open request with it. The
+  ones it accepted are finished, the ones it says it never looked at are sent again on a new connection.
 
-These are mitmproxy internals: tests/test_hunt2_proxy.py and tests/test_hunt3_proxy.py drive each of them and fail when
-an update changes them.
+These are mitmproxy internals: tests/test_hunt2_proxy.py, tests/test_hunt3_proxy.py and tests/test_kalan_ag.py drive each
+of them and fail when an update changes them.
 """
 from __future__ import annotations
 
@@ -31,8 +35,11 @@ import re
 
 import h11
 from h11._readers import ChunkedReader
+from h2.events import Event
+from hyperframe.frame import GoAwayFrame
 from mitmproxy import ctx as mitm_ctx
 from mitmproxy.addons import upstream_auth
+from mitmproxy.connection import ConnectionState
 from mitmproxy.http import Headers
 from mitmproxy.net import encoding
 from mitmproxy.net.http import http1, validate
@@ -41,8 +48,8 @@ from mitmproxy.proxy.layers import http as http_layers, modes, websocket
 from mitmproxy.proxy.layers.http import _http1, _http2, _http3, _upstream_proxy
 from mitmproxy.proxy.layers.http._base import ReceiveHttp
 from mitmproxy.proxy.layers.http._events import (
-    RequestEndOfMessage, RequestHeaders, RequestTrailers, ResponseData, ResponseEndOfMessage, ResponseHeaders,
-    ResponseProtocolError, ResponseTrailers,
+    RequestData, RequestEndOfMessage, RequestHeaders, RequestProtocolError, RequestTrailers, ResponseData, ResponseEndOfMessage,
+    ResponseHeaders, ResponseProtocolError, ResponseTrailers,
 )
 from mitmproxy.proxy.mode_specs import ProxyMode, ReverseMode, UpstreamMode
 from wsproto.events import CloseConnection
@@ -401,6 +408,116 @@ def _patch_ws_close() -> None:
     websocket.WebsocketLayer.relay_messages = relay_messages
 
 
+PER_ADDRESS = 5         # connections one client may have to one address (mitmproxy: ConnectionHandler.max_conns)
+
+
+def _patch_upstream_room() -> None:
+    connect = http_layers.HttpLayer.get_connection
+
+    def get_connection(self, event, *, reuse=True):
+        # An HTTP/1 client has one request at a time, so none of the other connections is in use. (An HTTP/2 client
+        # is inside a tunnel to one host.)
+        if event.via and self.context.client.alpn not in (b"h2", b"h3") \
+                and not any(c.connected and event.connection_spec_matches(c) for c in self.connections):
+            # (the connections to the proxy itself; the ones they carry have the target's address)
+            opened = [c for c in self.connections
+                      if c.address == event.via[1] and c.state is not ConnectionState.CLOSED]
+            for c in opened[:max(0, len(opened) - PER_ADDRESS + 1)]:
+                yield commands.CloseConnection(c)
+        yield from connect(self, event, reuse=reuse)
+
+    http_layers.HttpLayer.get_connection = get_connection
+
+
+# -- HTTP/2 GOAWAY -----------------------------------------------------------------------------------------------------
+RESENDS = 5             # times one request is sent again
+
+
+class _GoAway(Event):
+    """The server takes no new streams on this connection. Not h2's own event: with that one h2 is closed, and refuses
+    the answers that are still to come."""
+
+    def __init__(self, last: int) -> None:
+        self.last = last
+
+
+def _patch_goaway() -> None:
+    client, stream = _http2.Http2Client, http_layers.HttpStream
+    init, handle, handle_h2 = client.__init__, client._handle_event, client.handle_h2_event
+    matches, fail = http_layers.GetHttpConnection.connection_spec_matches, stream.handle_protocol_error
+
+    def __init__(self, context):
+        init(self, context)
+        self._bw_leaving, self._bw_unsent = False, []
+        frames = self.h2_conn._frame_dispatch_table
+        broken = frames[GoAwayFrame]
+        # With an error code a request may be the reason for it: nothing is sent again, the connection ends at once.
+        frames[GoAwayFrame] = lambda f: broken(f) if f.error_code else ([], [_GoAway(f.last_stream_id)])
+
+    def unprocessed(stream_id):
+        event = ResponseProtocolError(
+            stream_id, "HTTP/2 connection closed by the server (GOAWAY), request not processed", ResponseProtocolError.code)
+        event._bw_unprocessed = True
+        return ReceiveHttp(event)
+
+    def handle_h2_event(self, event):
+        if not isinstance(event, _GoAway):
+            return (yield from handle_h2(self, event))
+        self._bw_leaving = self.conn._bw_leaving = True
+        self._bw_unsent += self.stream_queue        # waiting for a free stream: never sent
+        self.stream_queue.clear()
+        # RFC 9113 6.8: the server has not acted on streams above this one, and will not. It may have on the others.
+        for stream_id in [i for i in self.streams if i > event.last]:
+            del self.streams[stream_id]
+            self.h2_conn.stream_buffers.pop(stream_id, None)
+            self.h2_conn.stream_trailers.pop(stream_id, None)
+            yield unprocessed(stream_id)
+        return False
+
+    def handle_event(self, event):
+        # Given up by the client: no answer to wait for any more. (The number here is the client's; a request that still
+        # waits for a free stream has none of its own, and the same number may be another one's.)
+        given_up = self.our_stream_id.get(event.stream_id) if isinstance(event, RequestProtocolError) else None
+        yield from handle(self, event)
+        self.streams.pop(given_up, None)
+        if self._bw_leaving:
+            unsent, self._bw_unsent = self._bw_unsent, []
+            for stream_id in unsent:                # (the client's numbers: these have none here yet)
+                yield unprocessed(stream_id)
+            if not self.streams and self._handle_event != self.done:        # the last answer is complete
+                yield commands.CloseConnection(self.conn)
+                self._handle_event = self.done
+
+    def connection_spec_matches(self, connection):
+        return matches(self, connection) and not getattr(connection, "_bw_leaving", False)
+
+    def handle_protocol_error(self, event):
+        again = self.__dict__.get("_bw_resent", 0)
+        if not (getattr(event, "_bw_unprocessed", False) and again < RESENDS and self.client_state == self.state_done
+                and self.server_state == self.state_wait_for_response_headers
+                and not self.flow.request.stream and not self.flow.error):   # (a streamed body is not kept)
+            yield from fail(self, event)
+            return
+        self._bw_resent = again + 1
+        yield commands.Log(f"{self.flow.request.host}: HTTP/2 connection closed before the request was processed, "
+                           "sending it on a new one")
+        if not (yield from self.make_server_connection()):
+            return
+        # as at the end of state_consume_request_body
+        request, server = self.flow.request, self.context.server
+        content = request.raw_content
+        yield http_layers.SendHttp(RequestHeaders(self.stream_id, request, not (content or request.trailers)), server)
+        if content:
+            yield http_layers.SendHttp(RequestData(self.stream_id, content), server)
+        if request.trailers:
+            yield http_layers.SendHttp(RequestTrailers(self.stream_id, request.trailers), server)
+        yield http_layers.SendHttp(RequestEndOfMessage(self.stream_id), server)
+
+    client.__init__, client._handle_event, client.handle_h2_event = __init__, handle_event, handle_h2_event
+    http_layers.GetHttpConnection.connection_spec_matches = connection_spec_matches
+    stream.handle_protocol_error = handle_protocol_error
+
+
 def apply() -> None:
     """Once per process."""
     if getattr(_http1, "_blackwall_fixed", False):
@@ -416,4 +533,6 @@ def apply() -> None:
     _patch_broken_off()
     _patch_folds()
     _patch_ws_close()
+    _patch_upstream_room()
+    _patch_goaway()
     encoding.custom_decode["x-gzip"], encoding.custom_encode["x-gzip"] = encoding.decode_gzip, encoding.encode_gzip

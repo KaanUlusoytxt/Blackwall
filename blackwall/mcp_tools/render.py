@@ -9,11 +9,16 @@ from typing import Any, Optional
 MAX_BODY_CHARS = int(os.environ.get("BLACKWALL_MCP_MAX_BODY_CHARS", "3000"))
 
 
-def _clip(text, limit, hint="increase max_body_chars or use get_flow for the full body"):
+def _clip(text, limit, hint="increase max_body_chars or use get_flow for the full body", offset: int = 0):
     """Clip a body to protect the LLM context window. limit<=0 returns it in full. ``hint``: how the caller of
-    this tool gets the rest."""
+    this tool gets the rest. ``offset``: characters left out at the start (the notes count from there)."""
     if text is None:
         return ""
+    if offset > 0:
+        head = f"[from character {offset} of {len(text)}]\n"
+        rest = text[offset:]
+        cut = 0 < limit < len(rest)
+        return head + (rest[:limit] + f"\n\n...[{len(rest) - limit}/{len(text)} chars truncated; {hint}]" if cut else rest)
     if limit <= 0 or len(text) <= limit:
         return text
     return (text[:limit] +

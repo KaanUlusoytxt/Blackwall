@@ -184,8 +184,8 @@ def api_mr_get():
 def api_mr_set(body: RuleList):
     try:
         rules = matchreplace.normalize_rules(body.rules, strict=True)
-    except ValueError as exc:
-        raise HTTPException(400, f"Geçersiz kural: {exc}")
+    except matchreplace.RuleError as exc:
+        raise TwoLanguageError(400, f"Geçersiz kural: {exc.tr}", f"Invalid rule: {exc}")
     return {"rules": _update(lambda d: dict(d, match_replace=rules))["match_replace"]}
 
 

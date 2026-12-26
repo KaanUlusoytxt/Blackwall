@@ -12,9 +12,9 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, browser, db, jscrawl, launch, netguard, target
+from blackwall import agentpolicy, browser, db, jscrawl, launch, netguard, regexcost, target
 from blackwall.web.common import (
-    MAX_REQUESTS, _agent_may_read, _agent_may_read_flow, _proxy_listening, _require_scope, _target_url,
+    MAX_REQUESTS, _agent_may_read, _agent_may_read_flow, _proxy_listening, _require_scope, _target_url, bad_regex,
 )
 from blackwall.web.oast_routes import _oast_hidden_for_caller, _oast_is_hidden
 
@@ -152,9 +152,9 @@ async def api_crawl(c: CrawlIn):
     u = _target_url(c.start_url)
     if c.exclude:
         try:
-            re.compile(c.exclude)
+            regexcost.compile(c.exclude)
         except re.error as exc:
-            raise HTTPException(400, f"Geçersiz regex: {exc}")
+            raise bad_regex(exc)
     agent = bool(netguard.agent_ctx.get())
     exclude = c.exclude
     if agent:    # the agent rules (agentpolicy.crawl_refusal), again here: no browser crawl, no POST forms, page cap

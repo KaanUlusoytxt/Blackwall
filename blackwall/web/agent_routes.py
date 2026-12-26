@@ -621,7 +621,8 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                     "recorded": False}
         res = None
         try:
-            res = proof.retest(p, rows, costs=costs, fresh_session=sess_id is not None, sess_row=sess)
+            res = proof.retest(p, rows, costs=costs, fresh_session=sess_id is not None, sess_row=sess,
+                               stopped=(lambda: agentpolicy.over(key)) if agent else None)
         finally:
             if agent:
                 sent = res["requests_sent"] if res else cost

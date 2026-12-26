@@ -219,7 +219,17 @@ class Browser:
         # Chromium's own output goes to a file in the profile: its tail explains a failed start.
         self._log_path = os.path.join(self.profile, "chromium.log")
         self._log = open(self._log_path, "wb")
-        self.proc = subprocess.Popen(args, close_fds=False, preexec_fn=child_fds,
+        env = dict(os.environ)
+        if headless and (nothing := shutil.which("true")):
+            # A page's mailto: or other link of an outside program makes Chromium run xdg-open, headless without asking:
+            # it would open on the user's desktop. (A link, not a script: the profile may be on a noexec file system.)
+            tools = os.path.join(self.profile, "no-programs")
+            os.makedirs(tools, exist_ok=True)
+            for name in ("xdg-open", "xdg-email"):
+                if not os.path.lexists(os.path.join(tools, name)):
+                    os.symlink(nothing, os.path.join(tools, name))
+            env["PATH"] = tools + os.pathsep + env.get("PATH", os.defpath)
+        self.proc = subprocess.Popen(args, env=env, close_fds=False, preexec_fn=child_fds,
                                      stdin=subprocess.DEVNULL, stdout=self._log, stderr=self._log)
         _running.add(self)
         os.close(to_child_r)

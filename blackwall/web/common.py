@@ -1,6 +1,7 @@
 """Helpers of several route modules: the scope gates, what an agent may read, URL and parameter checks."""
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import httpx
@@ -20,6 +21,10 @@ class TwoLanguageError(HTTPException):
     def __init__(self, status_code: int, tr: str, en: str) -> None:
         super().__init__(status_code, tr)
         self.detail_en = en
+
+
+def bad_regex(exc: re.error, tr: str = "Geçersiz regex", en: str = "Invalid regex") -> TwoLanguageError:
+    return TwoLanguageError(400, f"{tr}: {getattr(exc, 'tr', exc)}", f"{en}: {exc}")
 
 
 def refuse_bad_hosts(value) -> None:

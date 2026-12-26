@@ -53,7 +53,7 @@ From a checkout, the database, config and token stay in the repo directory.
 ## Requirements
 
 - **Linux** (developed/tested there; the desktop window needs a display — X11 or Wayland). Headless mode works anywhere Python + mitmproxy run.
-- **Python 3.12+** (mitmproxy 12 needs it)
+- **Python 3.12+** (mitmproxy 12.3 or later needs it)
 - Optional: a Chromium-based browser (`chromium`, `google-chrome`, `brave`, …) for the one-click browser.
 
 ## Running, ports and data directory
@@ -89,7 +89,7 @@ The web UI's HTTP API listens on `127.0.0.1` (`--listen-host`; the Docker image 
 the container, so publish its ports on `127.0.0.1`), and it also refuses requests other web pages in your
 browser could forge:
 
-- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` (blocks DNS rebinding). Add names with `BLACKWALL_UI_HOSTS`.
+- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` and the one address or name you give with `--listen-host` (blocks DNS rebinding). `0.0.0.0` means every interface and adds nothing to the list. Add other names with `BLACKWALL_UI_HOSTS`. An agent cannot use the `--listen-host` address or name, on any port.
 - **CSRF check:** state-changing calls from another origin are refused.
 - **Private files:** the database (captured traffic holds sessions and passwords), settings, saved projects and exports are
   created with mode 0600, and older ones are set to it when Blackwall starts. They are not encrypted.

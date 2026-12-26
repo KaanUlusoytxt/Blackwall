@@ -2,7 +2,8 @@
 
 * **Cookie jar** — Set-Cookie headers seen by the proxy (and by Repeater/Intruder/
   macro responses) are recorded per domain/path. For the tools selected in the
-  settings, matching jar cookies are merged into the outgoing Cookie header.
+  settings, matching jar cookies are merged into the outgoing Cookie header. Scans and
+  other jobs read the jar and keep what they are given to themselves (``own_cookies``).
 * **Macros** — a sequence of requests (e.g. GET /login → POST /login). Each step can
   extract values from its response with a regex (``csrf`` = ``name="csrf" value="([^"]+)"``);
   later steps may use them as ``{{csrf}}``. A macro keeps its own cookies (seeded
@@ -25,13 +26,15 @@ import email.utils
 import json
 import logging
 import re
+import threading
 import time
 from datetime import timezone
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qsl, quote, unquote_plus
+from urllib.parse import parse_qsl, unquote_to_bytes, quote, unquote_plus
 
 import httpx
 
+from blackwall import regexcost
 from blackwall.tools import HTTP_WS
 
 TOOLS = ("repeater", "intruder", "race", "crawler", "discovery", "scanner")
@@ -52,7 +55,9 @@ def _norm_list(value, lower: bool = True) -> list[str]:
     return out
 
 
-def normalize_rule(r: dict, strict: bool = False) -> Optional[dict]:
+def normalize_rule(r: dict, strict: bool = False, spent: Optional[list[int]] = None) -> Optional[dict]:
+    """``spent``: what the regexes of the rules before this one cost. Over the limit in sum (a project file with many
+    costly ones) a stored regex is not compiled here, only by the regex worker, which has a time limit."""
     if not isinstance(r, dict):
         return None
     rule = {
@@ -68,7 +73,11 @@ def normalize_rule(r: dict, strict: bool = False) -> Optional[dict]:
     }
     if rule["invalid_regex"]:
         try:
-            re.compile(rule["invalid_regex"])
+            regexcost.check(rule["invalid_regex"])
+            if spent is not None:
+                spent[0] += regexcost.cost(rule["invalid_regex"])
+            if strict or spent is None or spent[0] <= regexcost.MAX_COST:
+                regexcost.compile(rule["invalid_regex"])
         except re.error as exc:
             if strict:
                 raise ValueError(f"invalid regex {rule['invalid_regex']!r}: {exc}")
@@ -81,7 +90,8 @@ def normalize_rule(r: dict, strict: bool = False) -> Optional[dict]:
 def normalize_settings(data, strict: bool = False) -> dict:
     data = data if isinstance(data, dict) else {}
     jar = data.get("cookie_jar") if isinstance(data.get("cookie_jar"), dict) else {}
-    rules = [normalize_rule(r, strict) for r in data.get("rules") or []]
+    spent = [0]
+    rules = [normalize_rule(r, strict, spent) for r in data.get("rules") or []]
     return {
         "cookie_jar": {
             "enabled": bool(jar.get("enabled", True)),      # record cookies
@@ -214,6 +224,34 @@ def pick_cookies(rows: list[dict], host: str, path: str) -> dict[str, dict]:
         if c["name"] not in picked or key > picked[c["name"]][0]:
             picked[c["name"]] = (key, c)
     return {n: c for n, (_, c) in picked.items()}
+
+
+_own_lock = threading.Lock()
+_OWN_MAX = 300          # a target can make up a new name in every answer
+
+
+def own_cookies(client: httpx.AsyncClient) -> httpx.AsyncClient:
+    """The requests of this client (one scan, crawl, discovery or probe job) leave the jar as it is: a target that hands
+    out an anonymous session or logs out on some probe would replace the user's. What they are given is kept with the client
+    and fills in what neither the request nor the jar has, where the job's tool uses the jar. The price: on a site that
+    renews the session with every answer the job goes on with the old one (a session rule can log it in again)."""
+    client._bw_own_cookies = []        # type: ignore[attr-defined]
+    return client
+
+
+_FORM_COOKIE = re.compile(r"(?i)csrf|xsrf|requestverification|antiforgery")
+
+
+def _own_ranked(own: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The job's own cookies as (all of them, the CSRF ones). All rank below every cookie of the jar (``pick_cookies``: the
+    newest wins), so they go only where the jar has none of that name for the URL. A CSRF cookie goes before the jar's: it
+    belongs to the form the job was just given and says nothing about who is logged in."""
+    return ([{**c, "updated_at": (c.get("updated_at") or 0.0) * 1e-12} for c in own],
+            [c for c in own if _FORM_COOKIE.search(c["name"])])
+
+
+def _own_rows(client) -> Optional[list[dict]]:
+    return getattr(client, "_bw_own_cookies", None)
 
 
 def takes_secure(url: httpx.URL) -> bool:
@@ -506,7 +544,12 @@ def is_invalid(rule: dict, resp: httpx.Response, notes: Optional[list] = None) -
             subject = r.text
         else:
             subject = response_text(r)
-        match, timed_out = payloads.regex_search(rx, subject)
+        try:
+            match, timed_out = payloads.regex_search(rx, subject)
+        except re.error as exc:             # a stored one that was not compiled before (``normalize_rule``)
+            if notes is not None:
+                notes.append(f"rule '{rule.get('name', '?')}': invalid_regex is not a valid regex ({exc}); session treated as valid")
+            return False
         if match is not None:
             return True
         if timed_out:
@@ -526,7 +569,7 @@ def normalize_macro(m: dict) -> dict:
         for e in s.get("extracts") or []:
             if isinstance(e, dict) and str(e.get("name") or "").strip() and e.get("regex"):
                 try:
-                    re.compile(e["regex"])
+                    regexcost.compile(e["regex"])
                 except re.error as exc:
                     raise ValueError(f"invalid extract regex {e['regex']!r}: {exc}")
                 extracts.append({"name": str(e["name"]).strip(), "regex": str(e["regex"])})
@@ -544,6 +587,23 @@ def normalize_macro(m: dict) -> dict:
     return {"name": str((m or {}).get("name") or "macro").strip() or "macro", "steps": steps}
 
 
+# A field for a password, by name: form (also a[b]), JSON (also inside a string), multipart, XML; Turkish and a few other languages.
+_PASSWORD_FIELD = re.compile(
+    rb"(?:(?i:passw|passphrase|passcode|mot_?de_?passe|pwd|parola|sifre|\xc5\x9fifre|contrase|senha|kennwort"
+    rb"|(?:\b|(?:user|usr|login|account|admin|my|new)_)pass\b)|(?:user|login|account|admin|my|new)Pass\b)"
+    rb"[\w\].\x80-\xff-]{0,64}\\?[\"']?\s*(?:[=:>]|\r?\n)")
+_PASSWORD_INPUT = re.compile(r"(?i)<input\b[^>]{0,500}?\btype\s*=\s*[\"']?password")
+
+
+def _sends_password(body) -> bool:
+    return bool(_PASSWORD_FIELD.search(unquote_to_bytes(body or b"")))
+
+
+def _refused(resp: httpx.Response) -> bool:
+    """A login that was refused, as far as one can see: an error status, or a page with a password field again."""
+    return resp.status_code >= 400 or bool(_PASSWORD_INPUT.search(resp.text))
+
+
 def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
               target: Optional[str] = None, should_send: Optional[Callable[[], bool]] = None) -> dict:
     """Run every step; returns {"values", "cookies", "cookie_rows", "steps", "ok"}.
@@ -551,7 +611,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     Cookies are kept per run (seeded from the jar) and also written back to the jar while it records cookies. Each goes only to the steps
     (and later to the tool's request) its domain, path and Secure allow; ``cookie_rows`` are the cookies the run
     set with those attributes, ``cookies`` their plain name -> value view. ``session_rows`` adds the jar's cookies the
-    steps were sent with: a login may keep the session id it was given, without setting it again.
+    steps were sent with: a login may keep the session id it was given, without setting it again. ``login``: a step sent a
+    password and was not refused (``_refused``), so the run is a login and not, say, a request for a CSRF token.
     ``target`` is the host (``host[:port]``) of the request that triggered the macro:
     ``{{host}}`` in a step's host field or Host header becomes it, so one login macro
     serves every host a rule matches (e.g. each new ``*.web-security-academy.net`` lab).
@@ -590,6 +651,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     builtins = {"host": target} if target else {}
     cookies: list[dict] = []          # rows this run set
     sent: set[tuple] = set()          # keys of the jar's rows the steps sent
+    login = False                     # a step sent a password and was not refused
     steps_out: list[dict] = []
     conn = db.connect()
     asks = ratelimit.should_send.set(should_send)      # a cancelled job's step does not wait for its slot either
@@ -643,6 +705,8 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
                         remember_cookies(cookies, r)
                     client.cookies.clear()  # cookies are managed explicitly above
                     info["status"] = resp.status_code
+                    if _sends_password(body):
+                        login = not _refused(resp)
                     told = [n for n in (httpsend.redirect_note(resp), resp.extensions.get("bw_stream_note")) if n]
                     if told:
                         info["note"] = "; ".join(told)
@@ -673,7 +737,7 @@ def run_macro(macro: dict, *, verify_tls: bool = False, timeout: float = 20.0,
     ok = all(s["error"] is None for s in steps_out) and all(
         v is not None for s in steps_out for v in s["extracted"].values())
     return {"values": values, "cookies": {c["name"]: c["value"] for c in cookies}, "cookie_rows": cookies,
-            "session_rows": _session_rows(known, sent, cookies),
+            "session_rows": _session_rows(known, sent, cookies), "login": login,
             "steps": steps_out, "ok": ok}
 
 
@@ -724,8 +788,9 @@ def _attempt_notes(notes: list[str], attempt: int, got: list[str]) -> None:
 
 def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: list[str],
              keep: frozenset = frozenset(), jar: Optional[bool] = None, known: Optional[list] = None,
-             payload_cookies: frozenset = frozenset()):
-    """The tool's request with macro values, jar cookies and macro cookies applied: (url, headers, body). ``known``
+             payload_cookies: frozenset = frozenset(), own: Optional[list] = None):
+    """The tool's request with macro values, jar cookies and macro cookies applied: (url, headers, body). ``own``: the
+    cookies the job itself was given (``own_cookies``). ``known``
     (a list) receives the cookie rows a redirect hop of this request may need (``HopCookies``). ``payload_cookies``: names
     a macro's cookie does not replace (an Intruder payload is in them)."""
     from blackwall import db
@@ -752,6 +817,17 @@ def _prepare(cfg, tool, url, headers, body, macro_results: list[dict], notes: li
             macro_secure = withheld      # an older plain row of the jar does not stand in for a fresh login's cookie
             withheld = {n for n, c in pick_cookies(rows + macro_rows, u.host, u.path).items() if c.get("secure")}
             cookies = [(n, c["value"]) for n, c in pick_for_url(rows, u).items() if n not in macro_secure]
+        if own:
+            low, forms = _own_ranked(own)
+            picked = dict(cookies)
+            for name, c in pick_for_url(low, u).items():
+                if name not in withheld and name not in written:
+                    picked.setdefault(name, c["value"])
+            for name, c in pick_for_url(forms, u).items():
+                if name not in withheld and name not in written:
+                    picked[name] = c["value"]
+            cookies = list(picked.items())
+            rows = rows + low           # all of them: a redirect may lead to where the others belong
         if known is not None:
             known += rows
         if cookies:
@@ -823,15 +899,22 @@ def _run_rule_macros(rules: list[dict], notes: list[str], verify_tls: bool, targ
     return results
 
 
-def _observe(resp: httpx.Response, cfg: dict) -> None:
-    """Record the response's cookies in the jar, unless another project was opened since the request
-    began (its generation is in ``resp.extensions["bw_since"]``). A failure here is logged; it never
-    costs the user the response."""
+def _observe(resp: httpx.Response, cfg: dict, own: Optional[list] = None) -> None:
+    """Record the response's cookies in the jar (in ``own`` for a job that keeps its cookies to itself), unless another
+    project was opened since the request began (its generation is in ``resp.extensions["bw_since"]``). A failure here is
+    logged; it never costs the user the response."""
     from blackwall import project
     if not cfg["session"]["cookie_jar"]["enabled"]:
         return
     found = [(r, sc) for r in [*resp.history, resp] if (sc := set_cookies_of(r))]
     if not found:
+        return
+    if own is not None:
+        with _own_lock:
+            rows = list(own)
+            for r, _ in found:
+                remember_cookies(rows, r)
+            own[:] = rows[-_OWN_MAX:]
         return
     try:
         with project.recording(resp.extensions.get("bw_since")) as (conn, _):
@@ -930,17 +1013,30 @@ def _login_macros(rules: list[dict], notes: list[str], verify_tls: bool, target:
     now, so it replaces the expired one of the request also when the login set no new cookie. A login that failed logged
     nothing in."""
     results = _run_rule_macros(rules, notes, verify_tls, target, should_send)
-    return [{**res, "cookie_rows": res["session_rows"]} if res["ok"] and res.get("session_rows") else res for res in results]
+    return _with_session(results)
+
+
+def _with_session(results: list[dict], which: Callable[[dict], bool] = lambda res: True) -> list[dict]:
+    """The results, after one more with the session each login (``which``) went out with but did not set again: what a
+    macro of the same turn did set is newer than that, what an earlier turn set is older."""
+    kept = []
+    for res in results:
+        if res.get("ok") and res.get("session_rows") and which(res):
+            new = {_row_key(c) for c in res["cookie_rows"]}
+            kept += [c for c in res["session_rows"] if _row_key(c) not in new]
+    return [{"ok": True, "values": {}, "cookies": {}, "cookie_rows": kept, "steps": []}, *results] if kept else results
 
 
 def _always_macros(rules: list[dict], notes: list[str], verify_tls: bool, target: Optional[str],
                    should_send: Optional[Callable[[], bool]] = None) -> list[dict]:
     """The "always" rules' macros, run before the tool's request. When the agent budget refuses a macro step,
     the tool's request is not sent either: the one request its call was charged for up front is given back
-    (``agentpolicy.refund_unsent``) and the refusal goes on to the tool."""
+    (``agentpolicy.refund_unsent``) and the refusal goes on to the tool.
+    A login that kept its session id counts like one that set it again (``_login_macros``). A macro that sends no password
+    (it fetches a CSRF token) or was refused is no login: the session the user typed stays."""
     from blackwall import agentpolicy
     try:
-        return _run_rule_macros(rules, notes, verify_tls, target, should_send)
+        return _with_session(_run_rule_macros(rules, notes, verify_tls, target, should_send), lambda res: bool(res.get("login")))
     except agentpolicy.BudgetExceeded:
         agentpolicy.refund_unsent()
         raise
@@ -984,6 +1080,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     # the token and break every later probe of the same scan, so no macros run.
     rules = [] if keep else active_rules(cfg, tool, host)
     notes: list[str] = []
+    own = _own_rows(client)
     if not rules and not jar_applies(cfg, tool, jar):
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)
         if req.extensions.get("bw_plugins_changed"):
@@ -992,7 +1089,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
             resp = await httpsend.send_async(client, req, follow_redirects, should_send)
         if cfg["session"]["cookie_jar"]["enabled"] and not keep and tool not in NO_JAR_TOOLS:
             resp.extensions["bw_since"] = since
-            await asyncio.to_thread(_observe, resp, cfg)
+            await asyncio.to_thread(_observe, resp, cfg, own)
         _plugin_response(tool, req, resp)
         _add_redirect_note(notes, resp)
         return resp, req, sent_raw, notes
@@ -1004,7 +1101,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
         known: list[dict] = []
         told: list[str] = []
         u, h, b = await asyncio.to_thread(_prepare, cfg, tool, url, headers, body, results, told, keep, jar, known,
-                                          payload_cookies)
+                                          payload_cookies, own)
         _attempt_notes(notes, attempt, told)
         req, sent_raw = httpsend.build_request(client, method=method, url=u, headers=h, body=b, tool=tool)
         req.extensions["bw_cookies"] = known
@@ -1019,7 +1116,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
             break
         if not keep:
             resp.extensions["bw_since"] = since
-            await asyncio.to_thread(_observe, resp, cfg)
+            await asyncio.to_thread(_observe, resp, cfg, own)
         _plugin_response(tool, req, resp)
         bad = [] if resp.extensions.get("bw_cut") else [r for r in on_invalid if is_invalid(r, resp, notes)]
         if attempt == 0 and bad and not project.changed(since) and (should_send is None or should_send()):

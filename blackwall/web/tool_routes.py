@@ -97,7 +97,7 @@ def _sender(job: dict, client: httpx.AsyncClient, tool: str, method: str, histor
 def _tool_client(timeout: float = 20.0) -> httpx.AsyncClient:
     async def hook(request: httpx.Request) -> None:
         _enforce_scope(request.url.host)
-    return httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]})
+    return session.own_cookies(httpx.AsyncClient(verify=False, timeout=timeout, event_hooks={"request": [hook]}))
 
 
 def _record_tool_issue(job: dict, itype: str, base_url: str, point: str, evidence: str, r, flow_id: int,

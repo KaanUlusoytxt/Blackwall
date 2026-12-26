@@ -135,6 +135,12 @@ _UI_HOSTS = [h.strip() for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split("
 _UI_HOSTS += [f"[{h}]" if ":" in h else h for h in config.ui_hosts() if h]
 
 
+def _allowed_ui_hosts() -> list[str]:
+    """... and the address of ``--listen-host``, read per request: it may be set after this module is imported."""
+    h = config.listen_host()
+    return _UI_HOSTS + [f"[{h}]" if ":" in h else h] if h else _UI_HOSTS
+
+
 @app.on_event("startup")
 def _startup() -> None:
     db.init_db()
@@ -217,7 +223,7 @@ async def _guard(request: Request, call_next):
     """Host allow-list + CSRF check + API token (see blackwall/security.py)."""
     headers = {k.lower(): v for k, v in request.headers.items()}
     refused = security.check_request(request.method, request.url.path, headers,
-                                     dict(request.cookies), _UI_HOSTS)
+                                     dict(request.cookies), _allowed_ui_hosts())
     who, key, label = ("", "", "") if refused else agentpolicy.classify(headers, dict(request.cookies))
     if not refused and security.is_caged(request.client.host if request.client else None) \
             and request.url.path.startswith("/api") and who != "agent":

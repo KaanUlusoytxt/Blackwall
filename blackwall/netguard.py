@@ -39,6 +39,7 @@ import contextvars
 import ipaddress
 import os
 import socket
+import time
 from typing import Any, Optional
 
 agent_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("blackwall_agent_ctx", default=False)
@@ -150,19 +151,32 @@ def _listens_on_wildcard() -> bool:
     env = os.environ.get("BLACKWALL_LISTEN_HOST", "").strip()
     if env:
         hosts.add(env)
-    return any(h in _WILDCARDS for h in hosts)
+    return any(h in _WILDCARDS or ((ip := parse_ip(h)) is not None and ip.is_unspecified) for h in hosts)      # "0", "0x0"
+
+
+_NAMES_S = 30.0          # asked in the proxy's event loop: a slow DNS server must not be waited for at every connection
+_names: dict[str, tuple[float, set]] = {}
+
+
+def _addresses_of(name: str) -> set:
+    at, got = _names.get(name, (0.0, set()))
+    if not at or time.monotonic() - at > _NAMES_S:
+        try:
+            got = {i[4][0] for i in socket.getaddrinfo(name, None)}
+        except (OSError, UnicodeError):
+            pass                # (what it was before)
+        _names[name] = (time.monotonic(), got)
+    return got
 
 
 def _own_addresses() -> set:
     """Addresses that reach this process: loopback and wildcard are matched by type; these are the listen
     hosts and this machine's own interface addresses."""
     out = set()
-    hosts = {h for h, _p in _own_registered} | {os.environ.get("BLACKWALL_LISTEN_HOST", "")}
-    try:
-        hosts.add(socket.gethostname())
-        hosts.update(i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None))
-    except OSError:
-        pass
+    hosts = {h for h, _p in _own_registered} | {os.environ.get("BLACKWALL_LISTEN_HOST", "").strip()}
+    names = [h for h in hosts if h not in _WILDCARDS and parse_ip(h) is None]      # --listen-host may be a name
+    for name in {socket.gethostname(), *names}:
+        hosts |= _addresses_of(name)
     for h in hosts:
         try:
             out.add(unwrap(ipaddress.ip_address(h.split("%", 1)[0])))

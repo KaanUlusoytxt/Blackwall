@@ -47,7 +47,7 @@ import re
 from urllib.parse import parse_qsl, quote_plus, unquote, unquote_plus, urljoin, urlsplit, urlunsplit
 from typing import Awaitable, Callable, Optional
 
-from blackwall import active, agentpolicy, passive
+from blackwall import active, agentpolicy, passive, regexcost
 from blackwall.payloads import regex_search
 
 passive.CATALOG.update({
@@ -96,7 +96,7 @@ class TimedRegex:
     applied) and is counted in ``timeouts`` so the caller can say so. Raises re.error for an invalid pattern."""
 
     def __init__(self, pattern: str, ignorecase: bool = False, on_timeout=None) -> None:
-        re.compile(pattern, re.I if ignorecase else 0)
+        regexcost.compile(pattern, re.I if ignorecase else 0)
         self.pattern = pattern
         self._rx = "(?i)" + pattern if ignorecase else pattern
         self._on_timeout = on_timeout

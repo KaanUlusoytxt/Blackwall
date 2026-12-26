@@ -42,7 +42,7 @@ import stat
 import threading
 from pathlib import Path
 
-from blackwall import paths
+from blackwall import paths, regexcost
 
 # Shown in history (as the flow's `error`) for an out-of-scope request.
 BLOCKED_REASON = "BLOCKED (out of scope)"
@@ -202,7 +202,9 @@ def _checked_hosts(value, exclusion: bool = False) -> list[str]:
         try:
             scope_entry(e, exclusion)
         except ValueError:
-            if exclusion:
+            if exclusion and regexcost.cost(e) > regexcost.MAX_COST:
+                read = ["*"]            # not known what it names: nothing stays open
+            elif exclusion:
                 try:
                     read = ip_range(e) or [scope_entry(host_part(e), True)]
                 except ValueError:
@@ -612,9 +614,22 @@ def is_loopback_host(host: str) -> bool:
     return ip is not None and (ip.is_loopback or ip.is_unspecified)
 
 
+def listen_host() -> str:
+    """The ONE address or name given with ``--listen-host`` (BLACKWALL_LISTEN_HOST), as a browser writes it; "" for
+    "every interface" in any spelling: that names no host, and the UI's host allow-list must not grow by it."""
+    from blackwall import netguard
+    h = bare_host(os.environ.get("BLACKWALL_LISTEN_HOST", ""))
+    ip = netguard.parse_ip(h) if h else None
+    if ip is None:
+        return h
+    return "" if ip.is_unspecified else str(ip)
+
+
 def ui_hosts() -> list[str]:
-    """Extra host names Blackwall's own UI/API is reachable under (BLACKWALL_UI_HOSTS)."""
-    return [bare_host(h) for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
+    """Host names Blackwall's own UI/API is reachable under besides loopback: BLACKWALL_UI_HOSTS and ``listen_host``.
+    The UI answers to them, and everything that keeps an agent away from the UI refuses them."""
+    named = [bare_host(h) for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
+    return named + [h for h in [listen_host()] if h]
 
 
 def agent_block_reason(host: str, data: dict | None = None) -> str | None:
@@ -673,8 +688,8 @@ def host_matches(host: str, entry: str, unicode_names: bool = False) -> bool:
             host, entry = _loose(host), _loose(entry)
         if entry == host:
             return True
-    if _is_glob(entry):
-        return fnmatch.fnmatchcase(host, entry)
+    if _is_glob(entry):         # (a glob becomes a regex)
+        return regexcost.cost(entry) <= regexcost.MAX_COST and fnmatch.fnmatchcase(host, entry)
     if entry.startswith("*."):
         suffix = entry[1:]                    # ".example.com"
         return host == suffix[1:] or host.endswith(suffix)
@@ -706,7 +721,7 @@ def scope_entry(text: str, exclusion: bool = False) -> str:
         except ValueError:
             raise ValueError(text) from None
     if _is_glob(e):
-        if _spelled(e, r"[\w.*?\[\]!-]"):
+        if regexcost.cost(e) <= regexcost.MAX_COST and _spelled(e, r"[\w.*?\[\]!-]"):
             return e
         raise ValueError(text)
     head, name = ("*.", e[2:]) if e.startswith("*.") else ("", e)

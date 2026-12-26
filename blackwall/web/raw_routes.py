@@ -14,8 +14,8 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, payloads as payloads_mod, raw, rawrequest, session, tools
-from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope
+from blackwall import config, db, hostguard, httpsend, netguard, payloads as payloads_mod, raw, rawrequest, regexcost, session, tools
+from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope, bad_regex
 from blackwall.web.intruder_routes import _body_positions, _concrete
 
 router = APIRouter()
@@ -345,10 +345,10 @@ async def api_raw_send(reqdata: RawSendRequest):
         raise HTTPException(400, "stop_on response1 | response2 | any | last olmalı")
     flags = re.IGNORECASE if reqdata.stop_ignore_case else 0
     try:
-        re.compile(reqdata.stop_regex, flags)
-        re.compile(reqdata.check_regex, re.IGNORECASE)
+        regexcost.compile(reqdata.stop_regex, flags)
+        regexcost.compile(reqdata.check_regex, re.IGNORECASE)
     except re.error as exc:
-        raise HTTPException(400, f"geçersiz regex: {exc}")
+        raise bad_regex(exc, "geçersiz regex", "invalid regex")
     stop_rx = ("(?i)" if flags else "") + reqdata.stop_regex if reqdata.stop_regex else None
     check_rx = "(?i)" + reqdata.check_regex if reqdata.check_regex else None
     check_url = reqdata.check_url.strip()

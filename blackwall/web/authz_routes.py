@@ -11,8 +11,8 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import active, agentpolicy, authz, config, db, hostguard, netguard
-from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _require_scope
+from blackwall import active, agentpolicy, authz, config, db, hostguard, netguard, regexcost
+from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _require_scope, bad_regex
 from blackwall.web.scan_routes import ScanIn, _scan_bases, nothing_to_scan, selection_cut
 from blackwall.web.tool_routes import _new_tool_job, _record_tool_issue, _run_tool, _sender, _tool_client
 
@@ -181,7 +181,7 @@ async def api_authz(body: AuthzIn):
     try:
         csrf_rx = authz.csrf_regex(body.csrf_patterns)
     except re.error as exc:
-        raise HTTPException(400, f"Geçersiz CSRF deseni: {exc}")
+        raise bad_regex(exc, "Geçersiz CSRF deseni", "Invalid CSRF pattern")
     if body.low_from_flow_id is not None:
         r, low_host, fh, got = _authz_session_flow(body.low_from_flow_id, body)
         if not got and not low:
@@ -221,9 +221,9 @@ async def api_authz(body: AuthzIn):
         raise HTTPException(400, "swap_with_privileged için replace gerekli")
     if body.enforce_regex:
         try:
-            re.compile(body.enforce_regex)
+            regexcost.compile(body.enforce_regex)
         except re.error as exc:
-            raise HTTPException(400, f"Geçersiz regex: {exc}")
+            raise bad_regex(exc)
     conn = db.connect()
     try:
         sel = authz_selection(conn, body.flow_ids, body.host, body.path_prefix, body.skip_writes, body.max_requests,

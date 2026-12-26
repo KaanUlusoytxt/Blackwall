@@ -39,11 +39,11 @@ def changes_allowed():
     from blackwall import agentpolicy, config
     mp = pytest.MonkeyPatch()
     mp.setitem(agentpolicy.DEFAULT_POLICY["approval"], "unsafe_methods", "allow")
-    mp.setattr(config, "_cache", {"mtime": None, "data": None})
-    config.CONFIG_PATH.unlink(missing_ok=True)
+    # Saved, not deleted: a job of an earlier module that reads the settings at that moment would write the old ones back.
+    config.save(config._seed())
     yield
     mp.undo()
-    config.CONFIG_PATH.unlink(missing_ok=True)
+    config.save(config._seed())
 
 
 class WireServer:

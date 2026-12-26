@@ -495,8 +495,9 @@ def _client(job: dict) -> httpx.AsyncClient:
             return
         config.enforce_scope(request.url.host)
 
-    return httpx.AsyncClient(verify=job["verify_tls"], timeout=job["timeout"],
-                             event_hooks={"request": [hook]})
+    from blackwall import session
+    return session.own_cookies(httpx.AsyncClient(verify=job["verify_tls"], timeout=job["timeout"],
+                                                 event_hooks={"request": [hook]}))
 
 
 async def _pace(job: dict, lock: asyncio.Lock) -> None:

@@ -10,6 +10,18 @@ Short notes per release; the full text of each is on the
 - `blackwall cage --tty`: one Ctrl+C is one, also when the machine is busy. Now and then it reached the command twice and the next one was lost.
 - Open browser: on Wayland the window no longer opens, closes and opens again. The browser starts through XWayland at once where that is available, instead of only after the native start has failed.
 
+- Cookie jar: a scan, crawl, discovery or probe no longer changes your session in the jar. A target that hands out an anonymous session used to log the rest of the scan out (findings were missed) and replace your own login. What the target gives the job stays with the job, so on a site that renews the session with every answer a session rule has to log it in again.
+- Session rules: an "always" login macro also replaces an expired cookie you typed when the login keeps the session id. A macro that sends no password (it fetches a CSRF token) or whose login is visibly refused (an error status, the login form again) still leaves it.
+- `--listen-host <address>`: the printed login link works; it answered 421 "Host not allowed". Only that one address is let in, `0.0.0.0` still adds none. Agents cannot use that address on any port, like the other addresses of Blackwall itself.
+- Security: a regex that is slow to compile (a 30,000 character rule in a project file) no longer stops the proxy for seconds. It is refused on save; a stored Match & Replace rule is noted as not applied, a stored session rule loses the regex.
+- Agents: a retest stops when the agent's time is over or its token is revoked, with the result "inconclusive".
+- MCP: `get_flow(body_offset=)` and `get_sitemap(offset=)` read a long answer in parts.
+- mitmproxy 12.3 or newer is required; older 12.x versions were never tried.
+- Upstream proxy: the sixth `http://` host asked for over one client connection never got an answer. The oldest idle connection to the proxy now makes room.
+- Proxy: when a server ended an HTTP/2 connection in good order (GOAWAY), every open request became a 502. Requests it accepted are finished, and those it says it never processed are sent again on a new connection (at most 5 times). A request the server may have processed is never sent twice. After a GOAWAY with an error code, or for a request whose body is streamed, the answer is still 502.
+- Browser crawl: a click that opened another page ended the clicking on that page. The page is loaded again (at most 5 times) for the remaining controls; none is clicked twice, and one that changed, moved or has the same name as another one is skipped. A page that does something when it is opened does it again with each load.
+- Browser crawl and scans: a `mailto:` or similar link of a page no longer starts a program on your desktop.
+
 ### Third bug hunt
 AI agents searched the whole app again: 170 confirmed bugs, 163 of them fixed, with regression tests (`tests/test_hunt3_*.py`).
 

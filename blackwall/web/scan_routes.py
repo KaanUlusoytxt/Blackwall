@@ -360,8 +360,8 @@ async def _run_scan(job: dict, bases: list) -> None:
                 raise config.OutOfScope(f"{config.BLOCKED_REASON}: {config.bare_host(h) or h}")
 
     try:
-        async with httpx.AsyncClient(verify=job["verify_tls"], timeout=job["sleep_s"] + 20,
-                                     event_hooks={"request": [scope_hook]}) as client:
+        async with session.own_cookies(httpx.AsyncClient(verify=job["verify_tls"], timeout=job["sleep_s"] + 20,
+                                                         event_hooks={"request": [scope_hook]})) as client:
             for fid, base in bases:
                 if job["state"] != "running":
                     break
