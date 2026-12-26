@@ -3,13 +3,24 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## v1.1.1 — 2026-12-26
+
+### Before you upgrade
+- Close Blackwall first and keep a copy of its data directory. Reconnect your AI agent afterwards, so that it starts the new `blackwall-mcp`.
+- A scan, crawl, discovery or probe no longer writes to your cookie jar. If you relied on a crawl to renew your session there, add a session rule.
+- Opening a project file that is damaged (a wrong type, broken JSON, a made-up row id) is now refused. The file itself stays as it is.
+
+### Known limits
+- After a GOAWAY with an error code, or for a request whose body is streamed, the client still gets a 502.
+- On a site that renews the session with every answer, a scan needs a session rule to stay logged in.
+- Behind an upstream proxy, a CONNECT over a client connection that already asked for five `http://` hosts can get no answer. Browsers open a new connection for it.
+
+### Fixed
 
 - Issues: a "Clear" button that deletes the findings without scanning History again.
 - Issues: opening another finding is fast in a long list too. Every click used to draw the whole list again.
 - `blackwall cage --tty`: one Ctrl+C is one, also when the machine is busy. Now and then it reached the command twice and the next one was lost.
 - Open browser: on Wayland the window no longer opens, closes and opens again. The browser starts through XWayland at once where that is available, instead of only after the native start has failed.
-
 - Cookie jar: a scan, crawl, discovery or probe no longer changes your session in the jar. A target that hands out an anonymous session used to log the rest of the scan out (findings were missed) and replace your own login. What the target gives the job stays with the job, so on a site that renews the session with every answer a session rule has to log it in again.
 - Session rules: an "always" login macro also replaces an expired cookie you typed when the login keeps the session id. A macro that sends no password (it fetches a CSRF token) or whose login is visibly refused (an error status, the login form again) still leaves it.
 - `--listen-host <address>`: the printed login link works; it answered 421 "Host not allowed". Only that one address is let in, `0.0.0.0` still adds none. Agents cannot use that address on any port, like the other addresses of Blackwall itself.
@@ -23,7 +34,7 @@ Short notes per release; the full text of each is on the
 - Browser crawl and scans: a `mailto:` or similar link of a page no longer starts a program on your desktop.
 
 ### Third bug hunt
-AI agents searched the whole app again: 170 confirmed bugs, 163 of them fixed, with regression tests (`tests/test_hunt3_*.py`).
+AI agents searched the whole app again: 170 confirmed bugs, 163 of them fixed here and the other seven by the entries above, with regression tests (`tests/test_hunt3_*.py`, `tests/test_kalan_*.py`).
 
 - Active scanner: a CRLF injection is found also when the target writes text after the value (`Set-Cookie: lang=<value>; Path=/`). The log says how many of the XML elements were tested for XXE (at most 6 per request).
 - Param Miner: a batch that gets no answer is split until the name behind it is found, instead of losing up to 30 names (at most about 150 extra requests per run; names left untested are counted in the log). A name that drops the connection twice is a tentative finding. Parameters reflected only in a response header are found.
