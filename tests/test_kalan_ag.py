@@ -155,7 +155,8 @@ def ask_many(port, site, requests):
         while ended < len(requests):
             s.sendall(c.data_to_send())
             data = s.recv(65536)
-            assert data, got
+            if not data:
+                raise ConnectionError(got)
             for ev in c.receive_data(data):
                 if isinstance(ev, h2.events.ResponseReceived):
                     got[ev.stream_id][0] = dict(ev.headers)[":status"]
@@ -184,7 +185,8 @@ def ready(port, site):
     """Until the proxy has the settings (it looks once a second)."""
     end = time.monotonic() + 10
     while True:
-        with contextlib.suppress(ConnectionError):
+        # With the settings of the test before the tunnel is refused; while the proxy takes the new ones it is cut off.
+        with contextlib.suppress(OSError):
             if ask_many(port, site, [("/ready", b"")]) == [("200", b"ok")]:
                 break
         assert time.monotonic() < end
