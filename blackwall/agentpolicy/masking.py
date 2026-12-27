@@ -500,12 +500,15 @@ def mask_header_urls(headers) -> tuple[Any, list[str]]:
     return (out, sorted(set(masked))) if masked else (headers, [])
 
 
+_HEAD_END_RE = re.compile(r"\r?\n\r?\n")       # the blank line, also with mixed line ends
+
+
 def mask_raw_head_urls(text: Optional[str]) -> tuple[Optional[str], list[str]]:
     """A raw HTTP message as text (status / request line, ``Name: value`` lines, a blank line, the body) with
     ``mask_header_urls`` applied to its header lines; the body is left as is. Unchanged when there is none."""
     if not text:
         return text, []
-    cut = min((i for i in (text.find("\r\n\r\n"), text.find("\n\n")) if i >= 0), default=len(text))
+    cut = m.start() if (m := _HEAD_END_RE.search(text)) else len(text)
     head, rest = text[:cut], text[cut:]
     lines = head.split("\n")
     masked: list[str] = []
@@ -518,6 +521,24 @@ def mask_raw_head_urls(text: Optional[str]) -> tuple[Optional[str], list[str]]:
                 masked += names
                 lines[i] = name + colon + out + end
     return ("\n".join(lines) + rest, sorted(set(masked))) if masked else (text, [])
+
+
+def mask_raw_request(text: Optional[str]) -> tuple[Optional[str], list[str]]:
+    """A raw HTTP request as text, as an agent may read it: password values masked in the request line's query, the
+    URL-valued headers and the body; plus the masked field names. Text that is no HTTP request (an SMTP conversation)
+    is masked as a body. Unchanged when there is none."""
+    if not text:
+        return text, []
+    line, nl, rest = text.partition("\n")
+    parts = line.split(" ")
+    if len(parts) < 3 or not parts[-1].strip().upper().startswith("HTTP/"):
+        return mask_passwords(text)
+    target, masked = mask_url_fields(" ".join(parts[1:-1]))
+    text, names = mask_raw_head_urls(f"{parts[0]} {target} {parts[-1]}{nl}{rest}")
+    start = m.end() if (m := _HEAD_END_RE.search(text)) else text.find("\n") + 1 or len(text)     # no blank line: all of it
+    body, body_names = mask_passwords(text[start:])
+    text, names = text[:start] + (body or ""), names + body_names
+    return text, sorted(set(masked) | set(names))
 
 
 def mask_rows_url(rows: Any, key: str = "url") -> tuple[Any, list[str]]:

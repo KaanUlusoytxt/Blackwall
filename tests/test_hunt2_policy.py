@@ -440,7 +440,9 @@ def test_an_agent_reads_no_oast_note_and_a_new_project_keeps_none(lab, fake_oast
     mine, his = lab.api.get("/api/oast/status"), lab.api.human.get("/api/oast/status")
     assert mine.status_code == his.status_code == 200, mine.text
     assert "SECRETNOTE" not in mine.text and his.text.count("SECRETNOTE") == 2
-    assert lab.api.get("/api/oast/interaction/0").status_code == 403
+    one = lab.api.get("/api/oast/interaction/0")
+    assert one.status_code == 403 and "SECRETNOTE" not in one.text
+    assert lab.api.human.get("/api/oast/interaction/0").json()["note"] == note
     monkeypatch.setattr(project, "new_project", lambda keep: None)
     assert lab.api.human.post("/api/project/new", json={}).status_code == 200
     left = lab.api.human.get("/api/oast/status").json()

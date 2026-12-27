@@ -258,10 +258,10 @@ def _oast(p: dict, rp: Replayer, wait_s: float = OAST_WAIT_S, poll_s: float = 0.
         return _fail(f"oast_id {mine} is not a payload label issued by the running OAST session (take the first DNS "
                      f"label of a URL from check_oast)", rp) | NOT_RUN
     rec = eng._oast_url_record(client, f"proof verification (flow {fid})", secret=True)
-    eng._oast_add_url(rec)
     fresh = str(rec["label"]).lower()
     st.setdefault("hidden", set()).add(fresh)          # the agent cannot read the label off check_oast meanwhile
     try:
+        eng._oast_add_url(rec)                         # after it is hidden
         row = dict(rp.rows[fid])
         if not _swap_label(row, mine, fresh):
             return _fail(f"oast_id {mine} does not appear in the request of flow {fid}", rp)

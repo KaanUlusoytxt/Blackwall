@@ -2125,7 +2125,7 @@ function insertAtCursor(ta, text) {
 }
 
 $("#rep-oob").onclick = async () => {
-  const note = `${$("#rep-target").value.trim()} ${($("#rep-raw").value.split("\n")[0] || "").trim()}`.trim();
+  const note = `${$("#rep-target").value.trim()} ${($("#rep-raw").value.split("\n")[0] || "").trim()}`.trim() || "Repeater";
   const res = await fetch("/api/oast/generate", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ note }),

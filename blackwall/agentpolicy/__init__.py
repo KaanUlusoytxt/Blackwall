@@ -55,6 +55,7 @@ from blackwall.agentpolicy.masking import (
     _SECRET_HEADERS, _SECRET_LINE, _SECRET_QS, _BEARER, redact, MASK, PASSWORD_FIELDS, _JSON_PAIR_RE,
     _JSON_KEY_RE, _PART_NAME_RE, is_password_field, _mask_multipart, _too_deep, mask_passwords,
     mask_named, mask_query, mask_url, mask_url_fields, URL_HEADERS, mask_header_urls, mask_raw_head_urls,
+    mask_raw_request,
     mask_rows_url, search_headers, search_text, _mask_body, mask_flow, mask_flow_url, mask_ws_message,
     _url_summary,
 )

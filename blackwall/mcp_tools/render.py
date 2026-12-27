@@ -193,6 +193,7 @@ from blackwall.agentpolicy import is_password_field as _is_password_field  # noq
 from blackwall.agentpolicy import mask_passwords as _mask_passwords  # noqa: E402,F401
 from blackwall.agentpolicy import mask_url_fields as _mask_url_fields  # noqa: E402,F401
 from blackwall.agentpolicy import mask_header_urls as _mask_header_urls  # noqa: E402,F401
+from blackwall.agentpolicy import mask_raw_request as _mask_raw_request  # noqa: E402,F401
 from blackwall.agentpolicy import mask_rows_url as _mask_rows_url  # noqa: E402,F401
 
 

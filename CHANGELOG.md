@@ -3,6 +3,16 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+
+### Added
+
+- MCP: `check_oast(interaction=<index>)` shows an agent the request a target sent to an OAST payload (request line, headers and body), for example a webhook's payload. Until now it saw only that something had arrived. It works for payloads made with "Generate new subdomain" in the OAST tab, not for those you, a scan or a proof put into a request. Passwords in named fields are masked; cookies and tokens are not.
+
+### Fixed
+
+- Agents: while an `oast` proof is being verified, `check_oast` no longer lists what arrived since it began. A target could repeat the proof's fresh label there in another encoding.
+
 ## v1.1.1 — 2026-12-26
 
 ### Before you upgrade

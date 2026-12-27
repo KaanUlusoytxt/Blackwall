@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from blackwall import collaborator, netguard, oast
+from blackwall import agentpolicy, collaborator, netguard, oast, rawrequest
 
 router = APIRouter()
 
@@ -89,9 +90,20 @@ def _oast_url_record(client: Any, note: str = "", secret: bool = False) -> dict:
         "label": label,
         "nonce": nonce,
         "note": (note or "").strip(),
+        "plain": not (note or "").strip(),      # put into no request by the engine or its screen (_oast_agent_view)
         "created_at": time.time(),
         "hits": 0,
     }
+
+
+def _oast_match(full_id: str, unique_id: str = "") -> Optional[dict]:
+    """The payload whose label is in the interaction's id (see ``_oast_attribute``)."""
+    hay = [x.lower() for x in (full_id, unique_id) if x]
+    for u in [*OAST_STATE["urls"], *(o["rec"] for payloads in list(SCAN_PAYLOADS.values()) for o in payloads)]:
+        label = u["label"].lower()
+        if label and any(label in h for h in hay):
+            return u
+    return None
 
 
 def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "tuple[str, str, bool]":
@@ -102,16 +114,14 @@ def _oast_attribute(full_id: str, unique_id: str = "", protocol: str = "") -> "t
     resolvers may randomise case (0x20), so both sides are lower-cased. Labels are 26-33
     random characters, hence a containment test cannot collide in practice. The hit's protocol
     is kept per URL (``protocols``): a DNS-only hit does not prove the target fetched it."""
-    hay = [x.lower() for x in (full_id, unique_id) if x]
-    for u in [*OAST_STATE["urls"], *(o["rec"] for payloads in list(SCAN_PAYLOADS.values()) for o in payloads)]:
-        label = u["label"].lower()
-        if label and any(label in h for h in hay):
-            u["hits"] += 1
-            proto = str(protocol or "").lower()
-            if proto and proto not in u.setdefault("protocols", []):
-                u["protocols"].append(proto)
-            return u["nonce"], u["note"], True
-    return "", "", False
+    u = _oast_match(full_id, unique_id)
+    if u is None:
+        return "", "", False
+    u["hits"] += 1
+    proto = str(protocol or "").lower()
+    if proto and proto not in u.setdefault("protocols", []):
+        u["protocols"].append(proto)
+    return u["nonce"], u["note"], True
 
 
 async def _oast_poll(client: Any) -> bool:
@@ -130,6 +140,8 @@ async def _oast_poll(client: Any) -> bool:
             n["token"] = token
             n["note"] = note
             n["matched"] = matched
+            # by the whole label, here: the token is a display id that two Collaborator payloads can share
+            n["plain"] = bool((_oast_match(n["full_id"], n.get("unique_id", "")) or {}).get("plain"))
             OAST_STATE["interactions"].append(n)
         if len(OAST_STATE["interactions"]) > MAX_OAST_INTERACTIONS:      # bounded: oldest drop out
             del OAST_STATE["interactions"][:len(OAST_STATE["interactions"]) - MAX_OAST_INTERACTIONS]
@@ -229,9 +241,40 @@ def _oast_note(rec: dict) -> str:
     return "" if netguard.agent_ctx.get() else rec.get("note", "")
 
 
+def _oast_dechunked(text: str) -> str:
+    """A raw request with its chunked body put together, so that no field is split by the framing. As it came when it is
+    not well formed."""
+    m = re.search(r"\r?\n\r?\n", text)
+    if not m or not re.search(r"(?im)^transfer-encoding[ \t]*:[ \t]*chunked[ \t]*\r?$", text[:m.start()]):
+        return text
+    data = rawrequest.dechunk(text[m.end():].encode("utf-8", "surrogatepass"))
+    return text if data is None else text[:m.end()] + data[0].decode("utf-8", "replace")
+
+
+def _oast_agent_view(it: dict) -> dict:
+    """One interaction with the request that came in, as an agent may read it: password values masked, no note. Only
+    for a payload made without a note: one with a note went into a request of the human's or a scan's, to any host,
+    and what comes back may carry the cookies and tokens of a site outside the scope (see ``_oast_note``). Refused
+    while a proof is being verified: a target may repeat the proof's fresh label, in any encoding, in a request to an
+    older payload, and its interaction would then give the label away."""
+    if not it.get("plain"):
+        raise HTTPException(403, "The content is shown to an agent only for a payload made with \"Generate new subdomain\" in "
+                                 "the OAST tab, not for one put into a request by the user, a scan or a proof")
+    if OAST_STATE.get("hidden"):
+        raise HTTPException(409, "A proof is being verified with this OAST session; read the request again in up to a minute")
+    request, masked = agentpolicy.mask_raw_request(_oast_dechunked(it.get("raw_request") or ""))
+    keys = ("index", "protocol", "q_type", "remote_address", "timestamp", "full_id", "token", "matched", "received_at")
+    return {k: it.get(k) for k in keys} | {"raw_request": request, "masked_fields": masked}
+
+
 def _oast_status() -> dict:
     client = OAST_STATE["client"]
+    # the labels are read last: a proof that starts meanwhile hides its own before it adds the URL
+    interactions, payloads = OAST_STATE["interactions"][-MAX_OAST_STATUS_INTERACTIONS:], list(OAST_STATE["urls"])
     hidden = _oast_hidden_for_caller()
+    if hidden:      # what arrived since the proof began may repeat its label in another encoding (a name looked up): not yet
+        since = min((u["created_at"] for u in payloads if _oast_is_hidden(hidden, u["label"])), default=float("inf"))
+        interactions = [i for i in interactions if i["received_at"] < since]
     summary = [
         {
             "index": i["index"],
@@ -245,12 +288,12 @@ def _oast_status() -> dict:
             "matched": i.get("matched", False),
             "received_at": i["received_at"],
         }
-        for i in OAST_STATE["interactions"][-MAX_OAST_STATUS_INTERACTIONS:]
+        for i in interactions
         if not _oast_is_hidden(hidden, i.get("full_id"), i.get("unique_id"))
     ]
     urls = [
-        {"url": u["url"], "note": _oast_note(u), "hits": u["hits"]}
-        for u in OAST_STATE["urls"]
+        {"url": u["url"], "note": _oast_note(u), "hits": u["hits"], "readable": bool(u.get("plain"))}
+        for u in payloads
         if not _oast_is_hidden(hidden, u["label"])
     ]
     return {
@@ -349,5 +392,5 @@ def api_oast_interaction(index: int):
     hidden = _oast_hidden_for_caller()
     for it in OAST_STATE["interactions"]:
         if it.get("index") == index and not _oast_is_hidden(hidden, it.get("full_id"), it.get("unique_id")):
-            return it
+            return _oast_agent_view(it) if netguard.agent_ctx.get() else it
     raise HTTPException(404, "Etkileşim bulunamadı")
