@@ -270,6 +270,36 @@ def _norm_headers(value) -> list[dict]:
     return out
 
 
+MAX_HOST_NAME_GRANTS = 20
+
+
+def host_name_grant(entry) -> dict:
+    """One ``host_name_grants`` entry a person gives, ``{"name": "localhost", "to": "172.17.0.1:8080"}``, in the stored
+    spelling. ``name`` is one exact host; ``to`` an IP address with its port (no name: DNS must not decide where the grant
+    holds). ValueError for anything else."""
+    name, to = (str(entry.get(k) or "").strip() for k in ("name", "to")) if isinstance(entry, dict) else ("", "")
+    host, _, port = to.rpartition(":")
+    if host.startswith("[") != (":" in host) or host.startswith("[") != host.endswith("]"):
+        raise ValueError(str(entry))
+    ip = ipaddress.ip_address(host.strip("[]"))
+    canon = canon_host(name)
+    if not canon or not re.fullmatch(r"[a-z0-9._:-]+", canon) or not re.fullmatch(r"[0-9]{1,5}", port) or not 0 < int(port) < 65536:
+        raise ValueError(str(entry))
+    return {"name": canon, "to": f"[{ip}]:{int(port)}" if ip.version == 6 else f"{ip}:{int(port)}"}
+
+
+def _norm_host_name_grants(value) -> list[dict]:
+    out: list[dict] = []
+    for entry in value if isinstance(value, list) else ():
+        try:
+            g = host_name_grant(entry)
+        except ValueError:
+            continue
+        if g not in out:
+            out.append(g)
+    return out[:MAX_HOST_NAME_GRANTS]
+
+
 def _normalize(data: dict) -> dict:
     data = data if isinstance(data, dict) else {}
     hosts = _checked_hosts(data.get("allowed_hosts"))
@@ -285,6 +315,8 @@ def _normalize(data: dict) -> dict:
         "excluded_hosts": excluded,
         # Hosts the agent cage lets through as a plain CONNECT tunnel; never in scope, never the model API.
         "cage_allow_hosts": _norm_cage_hosts(data.get("cage_allow_hosts", DEFAULT_CAGE_ALLOW_HOSTS)),
+        # Host header values an agent may send to one ip:port only (hostguard); they open no connection.
+        "host_name_grants": _norm_host_name_grants(data.get("host_name_grants")),
         "global_headers": _norm_headers(data.get("global_headers")),
         "intercept": intercept.normalize_settings(data.get("intercept")),
         "match_replace": matchreplace.normalize_rules(data.get("match_replace")),

@@ -78,9 +78,10 @@ def _names(fact: dict, m, extra=()) -> Optional[str]:
     """Why ``hostguard`` will refuse this request of a call for a name it addresses, or None. Known before a human is
     asked: no approval changes it."""
     from blackwall import hostguard
-    host = urlsplit(fact["connect"]).hostname or "" if "://" in fact["connect"] else ""
+    to = urlsplit(fact["connect"] if "://" in fact["connect"] else "")
+    host = to.hostname or ""
     with hostguard.permitted(bool(m.allow_foreign_host)):
-        v = hostguard.check([*fact.get("names", ()), *extra], host, audit=False) if host else None
+        v = hostguard.check([*fact.get("names", ()), *extra], host, to.port or (443 if to.scheme == "https" else 80), audit=False) if host else None
     return redact(v.refused, 600) if v is not None and v.refused else None
 
 

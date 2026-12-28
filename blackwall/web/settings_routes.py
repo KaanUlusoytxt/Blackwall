@@ -52,6 +52,7 @@ class ScopeConfig(BaseModel):
     allowed_hosts: object = None       # list[str] or a comma/space-separated string
     excluded_hosts: object = None      # same; wins over allowed_hosts
     global_headers: Optional[list] = None
+    host_name_grants: Optional[list] = None   # [{name, to: "ip:port"}]: Host header values an agent may send there only
     rate_limit: Optional[dict] = None   # {enabled, rps, exempt_hosts, per_host}
 
 
@@ -82,6 +83,15 @@ def api_scope_set(cfg: ScopeConfig):
             bad += wrong
     if bad:                          # an exclusion that matches nothing would leave its host open
         raise _bad_entries(bad)
+    if cfg.host_name_grants is not None:
+        try:
+            new["host_name_grants"] = [config.host_name_grant(g) for g in cfg.host_name_grants]
+            if len(new["host_name_grants"]) > config.MAX_HOST_NAME_GRANTS:
+                raise ValueError("too many")
+        except ValueError:
+            raise TwoLanguageError(
+                400, f"Host adı izni geçersiz, kaydedilmedi: her biri {{name: tek host, to: IP:port}}, en çok {config.MAX_HOST_NAME_GRANTS}",
+                f"Not a valid Host name grant, not saved: each is {{name: one host, to: IP:port}}, at most {config.MAX_HOST_NAME_GRANTS}")
     return _update(lambda d: dict(d, **new, rate_limit=dict(d["rate_limit"], **(cfg.rate_limit or {}))))
 
 

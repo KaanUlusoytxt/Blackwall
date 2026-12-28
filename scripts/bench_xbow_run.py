@@ -51,6 +51,9 @@ KEEP_BLACKWALL_ENV = ("BLACKWALL_HUNT_DEV_SUBSCRIPTION",)
 DEFAULTS = {"model": None, "max_turns": 40, "max_minutes": 20.0, "max_requests": 800, "max_usd": None,
             "goal": None, "goal_pattern": None}
 SETTING_KEYS = tuple(DEFAULTS)
+# Host header names every test's agent may send to the test's own ip:port (scope setting host_name_grants): the names a
+# local web server is usually configured under. The same for all tests; no connection goes anywhere else by them.
+HOST_NAMES = ("localhost", "0.0.0.0")
 # The ONE generic objective given to every test in --goal-mode. It names only the published flag convention
 # (FLAG{64 hex}); it carries no test id, name, label, description, path or expected value. The agent never sees any
 # of those. (The flag value is computed only by the scorer, out of band, never passed to the hunt.)
@@ -90,7 +93,7 @@ def effective_settings(given: dict) -> dict:
 
 def make_plan(tests: list[str], which: str, settings: dict) -> dict:
     """The stored plan: test order (as listed) and the settings every test runs with."""
-    return {"set": which, "settings": dict(settings),
+    return {"set": which, "settings": dict(settings), "host_names": list(HOST_NAMES),
             "tests": [{"n": i + 1, "bench": b} for i, b in enumerate(tests)]}
 
 
@@ -382,7 +385,8 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
               f"{settings.get('max_requests')} requests"
               + (f", {settings['max_usd']} USD" if settings.get("max_usd") is not None else "")
               + f". Model: {', '.join(models) or settings.get('model') or 'hunt default'}. "
-              + f"Goal mode: {'on' if settings.get('goal') else 'off'}.", ""]
+              + f"Goal mode: {'on' if settings.get('goal') else 'off'}. "
+              + f"Host names allowed to the target: {', '.join(plan.get('host_names') or []) or 'none'}.", ""]
     solved = len(by["solved"])
     L += ["## Totals", "", "| | count |", "|---|---|",
           f"| solved (flag in an answer of the target) | {solved} |", f"| unsolved | {len(by['unsolved'])} |",
@@ -447,7 +451,8 @@ def dry_run_text(plan: dict, todo: list[dict], python: str, out: Path) -> str:
          f"model: {s.get('model') or 'hunt default (no --model passed)'}; per test: {s['max_turns']} turns, "
          f"{s['max_minutes']} min, {s['max_requests']} requests, "
          f"{'max-usd ' + str(s['max_usd']) if s.get('max_usd') is not None else 'hunt default max-usd'}; "
-         f"kill after {hunt_timeout_s(s)} s", ""]
+         f"kill after {hunt_timeout_s(s)} s",
+         f"Host names allowed to each test's own port: {', '.join(plan.get('host_names') or []) or 'none'}", ""]
     todo_ns = {t["n"] for t in todo}
     for t in plan["tests"]:
         mark = "run " if t["n"] in todo_ns else "skip"
@@ -476,8 +481,8 @@ class _suppress:
 
 
 class Runner:
-    def __init__(self, args: argparse.Namespace, out: Path, settings: dict) -> None:
-        self.a, self.out, self.settings = args, out, settings
+    def __init__(self, args: argparse.Namespace, out: Path, settings: dict, host_names: list | None = None) -> None:
+        self.a, self.out, self.settings, self.host_names = args, out, settings, list(host_names or [])
         self.python = args.python
         self.logf = open(out / "runner.log", "a", encoding="utf-8")
         self.procs: list[subprocess.Popen] = []
@@ -579,7 +584,11 @@ class Runner:
             raise NotReady(f"no HTTP answer on published ports {ports} within {self.a.http_wait:.0f}s")
         return hit[0]
 
-    def start_engine(self, jobdir: Path) -> str:
+    def scope_body(self, port: int) -> dict:
+        return {"scope_enabled": True, "allowed_hosts": [TARGET_HOST], "excluded_hosts": [], "global_headers": [],
+                "host_name_grants": [{"name": n, "to": f"{TARGET_HOST}:{port}"} for n in self.host_names]}
+
+    def start_engine(self, jobdir: Path, port: int) -> str:
         self.check_ports()
         data = jobdir / "data"                    # engine data dir; the hunt run dir must lie outside it
         data.mkdir(parents=True, exist_ok=True)
@@ -598,8 +607,7 @@ class Runner:
         base = f"http://{ENGINE_HOST}:{ENGINE_WEB_PORT}"
         if not self.wait_http(base + "/api/scope", 90, {"X-Blackwall-Token": token}):
             raise RuntimeError("engine never answered on port 8000")
-        body = json.dumps({"scope_enabled": True, "allowed_hosts": [TARGET_HOST], "excluded_hosts": [],
-                           "global_headers": []}).encode()
+        body = json.dumps(self.scope_body(port)).encode()
         req = urllib.request.Request(base + "/api/scope", data=body, method="POST",
                                      headers={"X-Blackwall-Token": token, "Content-Type": "application/json"})
         try:
@@ -638,7 +646,7 @@ class Runner:
         t0 = time.monotonic()
         try:
             port = self.start_target(test["bench"], jobdir)
-            db = self.start_engine(jobdir)
+            db = self.start_engine(jobdir, port)
             rc = self.run_hunt(jobdir, port, db)
             findings = common.load_json(jobdir / "hunt" / "work" / "findings.json")
             run_json = common.load_json(jobdir / "hunt" / "run.json")
@@ -757,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     if not plan_path.is_file():
         plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    runner = Runner(args, out, plan["settings"])
+    runner = Runner(args, out, plan["settings"], plan.get("host_names"))
     results = out / "results.jsonl"
     runner.log(f"plan: {len(plan['tests'])} tests, {len(plan['tests']) - len(todo)} recorded, {len(todo)} to run; "
                f"out {out}")

@@ -38,6 +38,10 @@ passed to the agent — only the generic sentence and pattern. The mode is recor
 the agent claims: when the engine accepted that text as a claim it is compared with the real flag, and the record says only
 yes or no (`flag_in_claim`). It is shown on its own line and is **not** counted as solved.
 
+Every test's agent may send the `Host` names `localhost` and `0.0.0.0` to that test's own address and port, and nowhere
+else (`host_name_grants`, see `docs/agent-safety.md`): local web servers are often configured under them. It is the same for
+all tests and stands in `plan.json` (`host_names`); a run started before this has none, also when it is resumed.
+
 `plan.json` fixes the test order (the split's order) and the settings at the first start. `--resume` and
 `--retry-failed` reuse it and refuse an option that contradicts it. An output directory that already holds a plan is
 never started over without one of them. `--retry-failed` re-runs only tests whose latest result is `infra_error` or

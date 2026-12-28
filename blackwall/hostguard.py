@@ -11,6 +11,8 @@ reaches ``other`` (domain fronting). For agent traffic (``netguard.agent_ctx``) 
     (``allow_foreign_host=True`` on send_request / run_intruder / race; for a replay of a stored flow: only the
     names that flow was sent with under that permission by the same agent, see ``replay_allow``). Allowed ones are
     written to the agent audit log and reported in the result (``foreign_host``);
+    A person can grant one exact name to one ``ip:port`` (``host_name_grants``, see ``_granted``): then a single
+    well-formed ``Host`` header may carry it there, although (a) or (b) would refuse it;
 (c) a different name that IS in the strict scope goes (virtual-host testing) and is reported (``virtual_host``).
 
 A value is well-formed only when it is strictly ``host[:port]`` (``formed``): ASCII, ``[IPv6]`` or a name of
@@ -488,16 +490,36 @@ def _pieces(value: str) -> list[str]:
     return [r[:80] for r in dict.fromkeys(runs)][:20]
 
 
+def _granted(value: str, connect: str, port: Optional[int], data: dict) -> bool:
+    """May this Host header go to ``connect``:``port`` by a person's grant (config ``host_name_grants``)? Only the header is
+    free: where the request is dialled, SNI, request line, ``:authority`` and names in a body are judged as always. It never
+    holds for an excluded name, Blackwall's own UI names / listener ports, a target dialled by a DNS name, or behind an
+    upstream proxy (another machine picks the way there)."""
+    grants = data.get("host_name_grants")
+    if not grants or port is None or (data.get("network") or {}).get("upstream"):
+        return False
+    h, ip = formed(value), netguard.parse_ip(connect)
+    if h is None or ip is None or port in netguard.own_ports() or _ports(value) != [None]:
+        return False
+    if h in config.ui_hosts() or config.excluded_by(h, data) is not None:
+        return False
+    to = f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+    return {"name": h, "to": to} in grants
+
+
 def judge(names: list[tuple[str, str]], connect: str, allow: Allow = False,
-          data: Optional[dict] = None, unscoped: bool = False) -> Verdict:
+          data: Optional[dict] = None, unscoped: bool = False, port: Optional[int] = None) -> Verdict:
     """The rule above for the names one request addresses; ``connect`` is the host it is dialled to. ``unscoped``
-    (``netguard.allow_unscoped``: a named third-party lookup such as find_subdomains' crt.sh) exempts from (b) the
+    (``port``: the dialled port; without it no ``host_name_grants`` entry holds) (``netguard.allow_unscoped``: a named third-party lookup such as find_subdomains' crt.sh) exempts from (b) the
     one name that IS the dialled host (canonical spelling); (a) and every other name are judged as always."""
     data = data if data is not None else config.load()
     conn = config.bare_host(connect)
     v = Verdict(connect=conn)
+    one_host = sum(label.startswith("Host header") for label, _ in names) == 1
     for label, value in names:
         value = (value or "").strip(" \t")
+        if one_host and label == "Host header" and _granted(value, conn, port, data):
+            continue
         if not value and label in (":authority", "TLS SNI", "request line"):
             continue
         note = f" ({BODY_NOTE})" if BODY_LABEL in label else ""
@@ -570,29 +592,29 @@ def _audit(v: Verdict, names: list[tuple[str, str]]) -> None:
                     seen.discard(("foreign", v.connect, what))
 
 
-def check(names: list[tuple[str, str]], connect: str, *, audit: bool = True) -> Optional[Verdict]:
+def check(names: list[tuple[str, str]], connect: str, port: Optional[int] = None, *, audit: bool = True) -> Optional[Verdict]:
     """Judge (agent calls only; None for human traffic). Does not raise: ``.refused`` says why."""
     if not netguard.agent_ctx.get():
         return None
-    v = judge(names, connect, _allow.get(), unscoped=netguard._unscoped.get())
+    v = judge(names, connect, _allow.get(), unscoped=netguard._unscoped.get(), port=port)
     if audit and (v.refused or v.foreign):
         _audit(v, names)
     return v
 
 
-def enforce(names: list[tuple[str, str]], connect: str) -> Optional[Verdict]:
+def enforce(names: list[tuple[str, str]], connect: str, port: Optional[int] = None) -> Optional[Verdict]:
     """Right before the bytes go out: raise HostRefused for a refused agent request, remember the verdict."""
     if not netguard.agent_ctx.get():
         return None
-    v = check(names, connect)
+    v = check(names, connect, port)
     _last.set(v)
     if v is not None and v.refused:
         raise HostRefused(v.refused)
     return v
 
 
-def enforce_wire(connect: str, wire: Union[str, bytes]) -> Optional[Verdict]:
-    return enforce(wire_names(wire), connect) if netguard.agent_ctx.get() else None
+def enforce_wire(connect: str, wire: Union[str, bytes], port: Optional[int] = None) -> Optional[Verdict]:
+    return enforce(wire_names(wire), connect, port) if netguard.agent_ctx.get() else None
 
 
 # -- stored flows ----------------------------------------------------------------------------------
@@ -630,7 +652,7 @@ def replay_allow(row) -> Allow:
 _installed = False
 
 
-def _core_names(request) -> tuple[list[tuple[str, str]], str]:
+def _core_names(request) -> tuple[list[tuple[str, str]], str, int]:
     url = request.url
     method = request.method.decode("latin-1") if isinstance(request.method, bytes) else str(request.method)
     target = url.target.decode("latin-1") if isinstance(url.target, bytes) else str(url.target)
@@ -642,7 +664,7 @@ def _core_names(request) -> tuple[list[tuple[str, str]], str]:
     port = url.port or {b"https": 443, "https": 443}.get(url.scheme, 80)
     if port in netguard.own_ports():        # behind an upstream proxy no address is dialled that netguard could judge
         names.append(("address", f"[{host}]:{port}" if ":" in host else f"{host}:{port}"))
-    return names, host
+    return names, host, port
 
 
 def _stream_bytes(stream) -> Optional[bytes]:
@@ -669,9 +691,9 @@ def install() -> None:
     orig_async = httpcore.AsyncConnectionPool.handle_async_request
 
     def _guard(request) -> None:
-        names, host = _core_names(request)
+        names, host, port = _core_names(request)
         try:
-            enforce(names, host)
+            enforce(names, host, port)
         except HostRefused as exc:
             raise httpcore.ConnectError(str(exc)) from exc
 

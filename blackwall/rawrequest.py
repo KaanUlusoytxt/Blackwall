@@ -264,7 +264,7 @@ def send(host: str, port: int, use_tls: bool, wire: bytes, *, timeout: float = 3
     """Open a connection, write ``wire``, return the response bytes. An agent's request must pass ``hostguard``
     (Host headers, absolute-form request line) first: refused, nothing is dialled (``HostRefused``, an OSError)."""
     from blackwall import hostguard
-    hostguard.enforce_wire(host, wire)
+    hostguard.enforce_wire(host, wire, port)
     sock, _ = raw.open_connection(host, port, use_tls, timeout, sni)
     try:
         sock.settimeout(timeout)

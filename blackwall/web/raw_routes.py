@@ -501,7 +501,7 @@ async def api_race_run(reqdata: RaceRequest):
                 names.append((":authority", tools.host_header(headers) or raw.url_host(host)))
             if sni:
                 names.append(("TLS SNI", sni))
-            v = _agent_names_or_403(names, host)
+            v = _agent_names_or_403(names, host, port)
             pre.foreign += [n for n in v.foreign if n not in pre.foreign]
             pre.vhost += [n for n in v.vhost if n not in pre.vhost]
     # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).

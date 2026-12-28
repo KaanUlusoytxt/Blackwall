@@ -533,7 +533,7 @@ def race_last_byte(
         from blackwall import hostguard
         try:
             for p in dict.fromkeys(group):
-                hostguard.enforce_wire(host, p)
+                hostguard.enforce_wire(host, p, port)
         except hostguard.HostRefused as exc:
             return {"error": str(exc), "results": [], "count": 0}
     count = len(group)
@@ -894,7 +894,7 @@ def race_single_packet(
                 names = hostguard.header_names(r.get("method") or "GET", r.get("path") or "/", r.get("headers") or [])
                 names.append((":authority", r.get("authority") or url_host(host)))
                 names += hostguard.body_names(r.get("body") or b"")      # H2 downgrade: a request in the body
-                hostguard.enforce(names, host)
+                hostguard.enforce(names, host, port)
         except hostguard.HostRefused as exc:
             return _finalize_race([], error=str(exc))
 

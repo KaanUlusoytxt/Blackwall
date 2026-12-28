@@ -43,7 +43,7 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
 # verification, ``passthrough`` (uninspected TLS tunnels the agent listener opens out of scope), ``reverse``
 # (listeners on this machine) and ``client_cert`` (a file path on this machine). Scope, global headers, Match &
 # Replace, session rules, intercept, scanner and DOM monitor settings belong to the project.
-MACHINE_KEYS = ("cage_allow_hosts", "agent_policy", "plugins", "rate_limit", "network")
+MACHINE_KEYS = ("cage_allow_hosts", "host_name_grants", "agent_policy", "plugins", "rate_limit", "network")
 
 
 def _ensure_tables(conn) -> None:

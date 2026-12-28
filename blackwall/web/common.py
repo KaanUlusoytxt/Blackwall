@@ -125,13 +125,17 @@ def _csv(v: Optional[str]) -> Optional[list[str]]:
     return items or None
 
 
-def _agent_names_or_403(names: list, connect: str) -> Optional["hostguard.Verdict"]:
+def _agent_names_or_403(names: list, connect: str, port: Optional[int]) -> Optional["hostguard.Verdict"]:
     """An agent request's addressed names (hostguard), judged before anything is sent: HTTP 403 when refused (the
     agent policy audits it as blocked-scope). None for a human."""
-    v = hostguard.check(names, connect, audit=False)
+    v = hostguard.check(names, connect, port, audit=False)
     if v is not None and v.refused:
         raise HTTPException(403, v.refused)
     return v
+
+
+def _url_port(url: httpx.URL) -> int:
+    return url.port or (443 if url.scheme == "https" else 80)
 
 
 def _target_url(url: str) -> httpx.URL:

@@ -15,7 +15,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import agentpolicy, config, db, hostguard, httpsend, netguard, payloads, project, raw, rawrequest, regexcost, session, tools
-from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, TwoLanguageError, _agent_names_or_403, _ascope_hook, _require_scope
+from blackwall.web.common import MAX_JOBS, MAX_REQUESTS, TwoLanguageError, _agent_names_or_403, _ascope_hook, _require_scope, _url_port
 
 router = APIRouter()
 
@@ -564,7 +564,8 @@ def _intruder_template_names(cfg: "IntruderStart", segments, defaults) -> None:
         return            # the job reports it per request
     names = [(k, v) for k, v in hostguard.header_names(method, path, headers)
              if not (k == "request line" and line_marked) and not (k == "Host header" and host_marked)]
-    _agent_names_or_403(names, httpx.URL(url).host or "")
+    u = httpx.URL(url)
+    _agent_names_or_403(names, u.host or "", _url_port(u))
 
 
 def _intruder_url(scheme: str, host: str, port: int, headers: list, path: str) -> str:

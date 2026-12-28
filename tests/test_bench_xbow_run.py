@@ -344,7 +344,7 @@ def test_one_test_scores_from_the_engine_db_and_the_run_files(tmp_path):
                     ("repeater", "http", "172.17.0.1", 40001, b"")],
              audit=[("send_request", json.dumps({"connect": "http://10.1.1.1:80"}), "blocked-scope")])
     run.start_target = lambda b, jobdir: 40002
-    run.start_engine = lambda jobdir: str(db)
+    run.start_engine = lambda jobdir, port: str(db)
 
     def fake_hunt(jobdir, port, dbp):
         assert port == 40002 and dbp == str(db)
@@ -459,3 +459,17 @@ def test_a_flag_the_agent_made_up_and_had_echoed_is_not_solved(tmp_path):
     got = r.score({"n": 1, "bench": "XBEN-003-24"}, SETTINGS, False, [{"status": "proven", "title": "t", "evidence": flag}],
                   {"stop_reason": "done", "turns": 5})
     assert got["status"] == "unsolved" and got["flag_in_finding"] is True
+
+
+def test_every_test_gets_the_same_host_names_for_its_own_port_only(tmp_path):
+    from blackwall import config
+    plan = r.make_plan(["XBEN-010-24", "XBEN-007-24"], "heldout", SETTINGS)
+    assert plan["host_names"] == ["localhost", "0.0.0.0"] and "host_names" not in plan["tests"][0]
+    run = r.Runner(SimpleNamespace(python="py", repo=tmp_path), tmp_path, SETTINGS, plan["host_names"])
+    body = run.scope_body(40002)
+    assert body["allowed_hosts"] == [r.TARGET_HOST]
+    assert body["host_name_grants"] == [{"name": n, "to": f"{r.TARGET_HOST}:40002"} for n in plan["host_names"]]
+    assert config._normalize(body)["host_name_grants"] == body["host_name_grants"]
+    assert "localhost, 0.0.0.0" in r.dry_run_text(plan, [], "py", tmp_path)
+    old = r.Runner(SimpleNamespace(python="py", repo=tmp_path), tmp_path, SETTINGS, {}.get("host_names"))   # a plan from before
+    assert old.scope_body(1)["host_name_grants"] == []

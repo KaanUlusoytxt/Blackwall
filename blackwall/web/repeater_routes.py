@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from blackwall import config, db, hostguard, httpsend, netguard, project, raw, rawrequest, session, tools, wsclient
-from blackwall.web.common import TwoLanguageError, _agent_names_or_403, _require_scope, _scope_hook, other_project
+from blackwall.web.common import TwoLanguageError, _agent_names_or_403, _require_scope, _scope_hook, _url_port, other_project
 
 router = APIRouter()
 
@@ -124,7 +124,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     _require_scope(host)
     text = config.inject_into_raw_text(reqdata.raw)           # global (researcher) headers
     wire = rawrequest.build_wire(text, reqdata.update_content_length, body=exact_body)
-    pre = _agent_names_or_403(hostguard.wire_names(wire), host)
+    pre = _agent_names_or_403(hostguard.wire_names(wire), host, port)
     hostguard.clear_last()
     notes = ["sent verbatim over a socket — " + "; ".join(reasons),
              "this mode does not apply session rules, cookie jar, plugins, upstream proxy or redirects"]
@@ -302,7 +302,7 @@ def _repeater_send(reqdata: RepeaterRequest):
         raise TwoLanguageError(400, f"Geçersiz URL: {exc}", f"invalid URL: {exc}")
     _require_scope(parsed.host or "")
     pre = _agent_names_or_403(hostguard.header_names(method, httpsend.raw_target(url).decode("ascii", "replace"),
-                                                     headers), parsed.host or "")
+                                                     headers), parsed.host or "", _url_port(parsed))
     hostguard.clear_last()
 
     notes: list[str] = []
