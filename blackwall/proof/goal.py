@@ -220,7 +220,8 @@ class _Sent:
                 plain.append(v)
         for name, vs in _params_of(r).items():
             self.fields.setdefault((str(r["path"]).split("?")[0], name), []).extend(v.lower() for v in vs if len(v) <= len(self.text) * 2)
-        parts = [str(r["method"]), str(r["url"]), str(r["path"]), *bodies, "".join(plain),
+        # (host: where it connected, and the TLS name; a request line with a full URL gives the row another url)
+        parts = [str(r["method"]), str(r["host"]), str(r["url"]), str(r["path"]), *bodies, "".join(plain),
                  *(f"{k}: {v}" for k, v in _headers_of(r))]
         return self._judge(parts, values)
 
@@ -300,7 +301,7 @@ def _stored_at_end(r) -> bool:
     return str(r["source"]) in ("repeater", "proof", "ws-repeater")
 
 
-_COLS = "id, created_at, duration_ms, source, method, url, path, req_headers, req_body"
+_COLS = "id, created_at, duration_ms, source, method, host, url, path, req_headers, req_body"
 
 
 def _sent_by_agent(text: str, a, owner: str, strict: bool, unstored: list[str]) -> Optional[tuple[int, str]]:

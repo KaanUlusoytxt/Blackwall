@@ -433,6 +433,32 @@ def test_text_in_a_part_of_the_head_that_has_no_field_in_history(agent_api, line
         srv.sock.close()
 
 
+def test_the_host_a_request_connected_to_is_what_was_sent(agent_api, web):
+    """With a full URL in the request line the row's url is not the host it connected to (whose name TLS sends)."""
+    name = "k3y-0123456789abcdef"
+    web.page = lambda *a: f"last visitor: {name}"
+    first = _flow(agent_api, web.origin + "/x")
+    assert _check(agent_api, web, _flow(agent_api, web.origin + "/x"), name, None)[0]
+    conn = db.connect()
+    try:
+        conn.execute("UPDATE flows SET host = ? WHERE id = ?", (name + ".t.example", first))
+        conn.commit()
+    finally:
+        conn.close()
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"), name, None)
+    assert not ok and "your own request" in why, why
+
+
+def test_what_does_not_fit_leaves_one_mark(monkeypatch):
+    goals = agentpolicy.goals
+    monkeypatch.setattr(goals, "MAX_UNSTORED", 10)
+    monkeypatch.setattr(goals, "_unstored", {})
+    for _ in range(3):
+        goals.note_unstored("k", "me", 1.0, ["12345", "123456", "1234567"])
+    assert goals._unstored["k"] == [("me", 1.0, "12345"), ("me", 0.0, ""), ("me", 1.0, "12345")]
+    assert goals.unstored("k", "me", 2.0) == (["12345", "12345"], True)
+
+
 def test_text_of_a_request_that_could_not_be_stored(agent_api, web, monkeypatch):
     web.page = lambda *a: FAKE
 

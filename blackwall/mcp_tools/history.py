@@ -230,7 +230,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers") or [])
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers") or [])
     # Intruder and Race store a long body only in part: said here, or the part is taken for the whole answer
-    cut = re.match(r"response body cut in History: first \d+ of \d+ bytes", f.get("note") or "") if f.get("source") in ("intruder", "race") else None
+    cut = re.match(r"response body cut in History: first \d+ of (?:at least )?\d+ bytes", f.get("note") or "") if f.get("source") in ("intruder", "race") else None
     if parts is not None:
         out: dict[str, Any] = {"id": f["id"], "url": f["url"], "method": f["method"], "status": f.get("status_code")}
         if f.get("error"):

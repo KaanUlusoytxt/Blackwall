@@ -84,11 +84,15 @@ def note_unstored(key: str, owner: str, when: float, texts: list[str]) -> None:
     """Keep the text of requests begun at ``when`` that have no row in History."""
     with _lock:
         kept = _unstored.setdefault(key, [])
+        size, lost = sum(len(t) for _o, _w, t in kept), (owner, 0.0, "")      # (a marker: not everything is known)
+        full = lost in kept
         for text in texts:
-            if sum(len(t) for _o, _w, t in kept) + len(text) > MAX_UNSTORED:
-                kept.append((owner, 0.0, ""))            # (a marker: not everything is known)
-            else:
+            if size + len(text) <= MAX_UNSTORED:
                 kept.append((owner, when, text))
+                size += len(text)
+            elif not full:
+                kept.append(lost)
+                full = True
 
 
 def note_sent(texts: Iterable[str], when: float) -> None:

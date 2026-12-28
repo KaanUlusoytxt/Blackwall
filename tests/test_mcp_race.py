@@ -287,6 +287,7 @@ def test_a_long_chunked_answer_is_shown_without_its_framing(agent, monkeypatch):
     assert 15_000 < group["length"] < 20_000 and all(r["length_at_least"] for r in out["results"])
     for r, f in zip(out["results"], _flows(r["flow_id"] for r in out["results"])):
         assert f["resp_body"][1:] == same[1:5000] and "of at least" in f["note"], r
+    assert "of at least" in mcp_server.get_flow(out["results"][0]["flow_id"])["response_note"]
 
 
 def test_a_long_plain_answer_does_not_differ_by_its_headers(agent, monkeypatch):
