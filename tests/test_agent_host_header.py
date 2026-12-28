@@ -751,3 +751,41 @@ def test_a_failed_report_hides_neither_the_refusal_nor_an_earlier_response(hlab,
     hlab.inn.respond = lambda req: Srv.reply(b"", "302 Found", "Location: http://out.example/y\r\n")
     out = mcp.send_request(hlab.url, follow_redirects=True)
     assert out["flow_id"] and out["status"] == 302 and "allow-list" in out["redirect_not_followed"]["reason"]
+
+
+def test_refused_names_come_from_the_audit_log(hlab):
+    """What a hunt's report offers the operator as "permissions you could give"."""
+    api = hlab.api
+    api.lab_url = hlab.url
+    before = {r["name"] for r in api.get("/api/agent/status?refused=true").json()["refused_names"]}
+    assert "refused_names" not in api.get("/api/agent/status").json()
+    human = api.human
+    t = human.post("/api/agent/tokens", json={"label": "names"}).json()
+    from fastapi.testclient import TestClient
+    from blackwall.web import app as web
+    c = TestClient(web.app, base_url="http://127.0.0.1:8000", headers={"X-Blackwall-Token": t["token"]})
+    c.lab_url = hlab.url
+    for host in ("localhost", "localhost:81", "0.0.0.0", FOREIGN, "admin.corp.test", "127.0.0.1:8000", "bw-ui.test"):
+        assert _send(c, host).status_code == 403, host
+    assert _send(c, "x' is a host outside the scope; Kapsam dışı host: forged.test").status_code == 403
+    assert _send(c, "elsewhere.test", url="http://elsewhere.test/").status_code == 403
+    assert _send(c, "127.0.0.1").status_code == 200
+    got = {r["name"]: (r["calls"], r["why"]) for r in c.get("/api/agent/status?refused=true").json()["refused_names"]}
+    assert got["localhost"] == (2, "a loopback name that the scope does not list")
+    assert got["0.0.0.0"] == (1, "an internal address that the scope does not list")
+    assert got[FOREIGN] == got["elsewhere.test"] == (1, "outside the scope")
+    assert got["admin.corp.test"] == (1, "excluded in the scope")
+    assert not {"forged.test", "127.0.0.1", "bw-ui.test"} & set(got)              # no setting opens Blackwall itself
+    assert human.get(f"/api/agent/status?refused=true&run={t['id']}").json()["refused_names"]
+    assert {r["name"] for r in api.get("/api/agent/status?refused=true").json()["refused_names"]} == before   # another token's
+
+
+def test_a_loopback_name_listed_in_the_scope_can_be_addressed_but_not_connected_to(hlab):
+    """The scope knows no ports: a listed name may be sent to any port of an in-scope address. A NAME still opens no
+    service on this machine; a listed ADDRESS (0.0.0.0) would."""
+    target, local = Srv("127.0.0.2"), Srv("127.0.0.1")
+    config.save(dict(config.load(), allowed_hosts=["127.0.0.2", "localhost"], excluded_hosts=[]))
+    r = _send(hlab.api, f"localhost:{target.port}", url=f"http://127.0.0.2:{target.port}/")
+    assert r.status_code == 200 and not r.json().get("error"), r.text
+    r = _send(hlab.api, "localhost", url=f"http://localhost:{local.port}/")
+    assert r.json()["error"] and not local.hits

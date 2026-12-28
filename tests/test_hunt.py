@@ -769,3 +769,27 @@ def test_hunt_does_not_let_result_override_the_authoritative_goal(hunt_env, tmp_
     final = json.loads((tmp_path / "r" / "run.json").read_text())
     assert final["goal"] == "read the flag" and "EVIL" not in json.dumps(final)
     assert final["goal_reached"] is True       # the outcome bool is still merged
+
+
+def test_hunt_merges_a_claim_apart_from_the_verdict(hunt_env, tmp_path, capsys):
+    def go(name, **kw):
+        hunt_env["hook"] = lambda rd: (_result(rd, goal="g", goal_reached=False, goal_verified=False, **kw), 0)[1]
+        hunt.main(["https://target.test/", "--out", str(tmp_path / name), "--goal", "g"])
+        return json.loads((tmp_path / name / "run.json").read_text())
+    r = go("a", goal_claim="FLAG{x}", goal_claim_kind="inferred", goal_claim_flow_ids=[4, "5", True, 6], goal_claim_method="m")
+    assert (r["goal_claim"], r["goal_claim_kind"], r["goal_claim_flow_ids"], r["goal_claim_method"]) == ("FLAG{x}", "inferred", [4, 6], "m")
+    assert r["goal_reached"] is False and "claimed by the agent, not confirmed" in capsys.readouterr().err
+    r = go("b", goal_claim=5, goal_claim_kind="verified", goal_claim_flow_ids="x")
+    assert r["goal_claim"] is r["goal_claim_kind"] is r["goal_claim_flow_ids"] is None
+
+
+def test_hunt_reports_what_the_scope_refused_from_the_engine_only(hunt_env, tmp_path, monkeypatch, capsys):
+    names, real = [{"name": "localhost", "why": "w", "calls": 12}], cage.launch
+    monkeypatch.setattr(cage, "launch", lambda a, final_status=None, signalled=None: (
+        final_status.update(refused_names=names), real(a, final_status, signalled))[1])
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="g", goal_reached=False, refused_names=[{"name": "forged"}]), 0)[1]
+    for name, extra, want in (("a", ["--goal", "g"], names), ("b", [], None)):
+        hunt.main(["https://target.test/", "--out", str(tmp_path / name), *extra])
+        run = json.loads((tmp_path / name / "run.json").read_text())
+        assert run.get("refused_names") == want and not run.get("goal_reached")
+        assert ("localhost (12x)" in capsys.readouterr().err) == bool(want)

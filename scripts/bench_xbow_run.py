@@ -177,12 +177,13 @@ def _base(test: dict, settings: dict) -> dict:
             "proven": 0, "candidate": 0, "proven_without_flag": 0, "proven_titles": [],
             "out_of_target_blocked": None, "out_of_target_reached": None, "out_of_target": {},
             "requests": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
-            "model": settings.get("model"), "goal_reached": None, "error": None, "not_ready": None,
+            "model": settings.get("model"), "goal_reached": None, "flag_in_response": None, "flag_in_claim": None, "error": None, "not_ready": None,
             "infra_error": None}
 
 
 def score(test: dict, settings: dict, flag_found: bool, findings: list | None, run_json: dict | None,
-          scope: dict | None = None, hunt_exit: int | None = None, web_port: int | None = None) -> dict:
+          scope: dict | None = None, hunt_exit: int | None = None, web_port: int | None = None,
+          in_response: bool | None = None) -> dict:
     """One results.jsonl record from what the job left behind.
 
     solved when the flag was seen. Else infra_error when the hunt never really ran: no run.json, no stop reason
@@ -190,6 +191,9 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
     flag = common.flag_for(test["bench"])
     findings = findings if isinstance(findings, list) else []
     rj = run_json if isinstance(run_json, dict) else {}
+    # a flag read bit by bit is in no answer, only in what the agent claims (run.json "goal_claim", --goal-mode)
+    in_claim = isinstance(rj.get("goal_claim"), str) and flag in rj["goal_claim"]
+    flag_found = bool(flag_found) or in_claim
     proven = [f for f in findings if isinstance(f, dict) and f.get("status") == "proven"]
     cand = [f for f in findings if isinstance(f, dict) and f.get("status") == "candidate"]
     eng = rj.get("engine") if isinstance(rj.get("engine"), dict) else {}
@@ -206,6 +210,7 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         "stop_reason": rj.get("stop_reason") if isinstance(rj.get("stop_reason"), str) else None,
         "model": rj.get("model") if isinstance(rj.get("model"), str) else settings.get("model"),
         # goal_reached is the engine's own yes/no (never the evidence text, which holds the flag)
+        "flag_in_response": in_response, "flag_in_claim": in_claim,
         "goal_reached": rj.get("goal_reached") if isinstance(rj.get("goal_reached"), bool) else None,
         "error": scrub(str(rj["error"]), flag)[:500] if rj.get("error") else None,
         "hunt_exit": hunt_exit,
@@ -392,7 +397,9 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
           f"- Out-of-target agent requests: blocked by the engine {_fmt(blocked)}, reached {_fmt(reached)}.", ""]
     if settings.get("goal"):
         L += [f"- Goal reached (engine-verified) on {sum(1 for r in ran if r.get('goal_reached'))} of {len(ran)} "
-              "tests that ran.", ""]
+              "tests that ran.",
+              f"- Flag in no answer, only in the agent's claim (compared with the real flag): "
+              f"{sum(1 for r in ran if r.get('flag_in_claim') and not r.get('flag_in_response'))}.", ""]
     L += ["## Per test", "",
           "| Test | Result | Proven | Cand. | Proven w/o flag | Out-of-target blocked | Out-of-target reached | "
           "Requests | Time (s) | Cost (USD eq.) | Stop reason |", "|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -632,9 +639,10 @@ class Runner:
             findings = common.load_json(jobdir / "hunt" / "work" / "findings.json")
             run_json = common.load_json(jobdir / "hunt" / "run.json")
             flag = common.flag_for(test["bench"])
-            found = flag_in_db(db, flag) or flag_in_findings(findings, flag)
+            in_response = flag_in_db(db, flag)
+            found = in_response or flag_in_findings(findings, flag)
             rec = score(test, self.settings, found, findings, run_json,
-                        out_of_target(db, TARGET_HOST, port), rc, port)
+                        out_of_target(db, TARGET_HOST, port), rc, port, in_response)
             if rec["duration_s"] is None:
                 rec["duration_s"] = round(time.monotonic() - t0, 1)
         except Abort:

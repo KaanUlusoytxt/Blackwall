@@ -653,81 +653,136 @@ def _flow(resp_text="", resp_headers=(), req_text="", req_headers=(), url="https
             "resp_headers": [list(h) for h in resp_headers], "resp_body": {"text": resp_text}}
 
 
-def test_verify_goal_evidence_needs_response_not_reflection():
-    flag = "FLAG{" + "a" * 64 + "}"
-    flows = {7: _flow(resp_text=f"<li>{flag}</li>")}
-    ok, note = ha.verify_goal_evidence(7, flag, r"FLAG\{[0-9a-f]{64}\}", flows.get,
-                                       matcher=lambda p, t: (bool(__import__("re").search(p, t)), False))
-    assert ok and "flow 7" in note
-    # not in the response of that flow
-    ok, note = ha.verify_goal_evidence(7, "FLAG{" + "b" * 64 + "}", None, flows.get)
-    assert not ok and "not in the recorded response" in note
-    # reflected from the agent's own request: refused
-    refl = {9: _flow(resp_text=f"you sent {flag}", req_text=f"q={flag}")}
-    ok, note = ha.verify_goal_evidence(9, flag, None, refl.get)
-    assert not ok and "reflected" in note
-    # pattern mismatch
-    ok, note = ha.verify_goal_evidence(7, flag, r"FLAG\{[0-9]{64}\}", flows.get, matcher=lambda p, t: (False, False))
-    assert not ok and "pattern" in note
-    # a slow/timed-out pattern fails, never hangs
-    ok, note = ha.verify_goal_evidence(7, flag, "x", flows.get, matcher=lambda p, t: (False, True))
-    assert not ok and "in time" in note
-    # missing flow / bad flow id
-    assert ha.verify_goal_evidence(99, flag, None, lambda i: None)[0] is False
-    assert ha.verify_goal_evidence(-1, flag, None, flows.get)[0] is False
-    assert ha.verify_goal_evidence(7, "", None, flows.get)[0] is False
-
-
-def _finish_tool(tmp_path, goal="read the flag", pattern=None, verify_fn=None, status_fn=lambda: {}):
+def _finish_tool(tmp_path, monkeypatch, check=lambda *a: (False, "no"), status=None, goal="read the flag", pattern=None,
+                 **limits):
     import claude_agent_sdk as sdk
-    captured = {}
-    st = ha.RunState()
-    srv = SimpleNamespace(tool=sdk.tool,
-                          create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools}))
-    import blackwall.hunt_agent as _ha
-    orig = _ha._import_sdk
-    _ha._import_sdk = lambda: srv
-    try:
-        ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), st, goal=goal, goal_pattern=pattern,
-                            verify_fn=verify_fn, status_fn=status_fn)
-    finally:
-        _ha._import_sdk = orig
-    return captured["finish"], st
+    captured, st = {}, ha.RunState()
+    monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
+        tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools})))
+    ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), st, goal=goal, goal_pattern=pattern,
+                        target="https://app.example.com/", limits=limits, check_fn=check, status_fn=lambda: status or {})
+
+    def call(**a):
+        r = asyncio.run(captured["finish"].handler({"summary": "s", **a}))
+        return bool(r.get("is_error")), r["content"][0]["text"]
+    return call, st
 
 
-def test_finish_without_goal_ends_immediately(tmp_path):
-    fin, st = _finish_tool(tmp_path, goal=None)
-    r = asyncio.run(fin.handler({"summary": "done"}))
-    assert st.finished and "finished" in r["content"][0]["text"]
+REACHED = {"goal_reached": True, "evidence_flow_id": 5, "evidence_text": "FLAG{x}"}
+INFERRED = {"goal_inferred": True, "evidence_flow_ids": [5, 6], "evidence_text": "FLAG{x}",
+            "inference_method": "one character at a time by the delay of the answer"}
 
 
-def test_finish_with_goal_verified_ends(tmp_path):
-    fin, st = _finish_tool(tmp_path, verify_fn=lambda fid, ev: (True, f"confirmed in the recorded response of flow {fid}"))
-    r = asyncio.run(fin.handler({"summary": "got it", "goal_reached": True, "evidence_flow_id": 5,
-                                 "evidence_text": "FLAG{x}"}))
-    assert st.finished and st.goal_reached and st.goal_evidence_flow_id == 5
-    assert "confirmed" in r["content"][0]["text"].lower()
+def test_finish_without_goal_ends_immediately(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, goal=None)
+    assert call() == (False, "run marked finished; stop now") and st.finished
 
 
-def test_finish_pushes_back_on_unproven_claim_then_gives_up(tmp_path):
-    fin, st = _finish_tool(tmp_path, verify_fn=lambda fid, ev: (False, "that exact text is not in the recorded response of flow 5."))
+def test_finish_with_goal_confirmed_by_the_engine(tmp_path, monkeypatch):
+    asked = []
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: asked.append(a) or (True, "ok"), pattern="FLAG")
+    assert not call(**REACHED)[0] and st.finished and st.goal_reached and st.goal_evidence_flow_id == 5
+    assert asked == [("https://app.example.com/", [5], "FLAG{x}", "FLAG", False)]
+    call(summary="again")
+    assert st.goal_reached and st.goal_rejects == 0             # a second finish changes nothing
+
+
+def test_finish_is_refused_a_bounded_number_of_times_and_the_claim_is_kept(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (False, "flow 5 has no answer"), max_turns=100)
     for _ in range(ha.MAX_GOAL_REJECTS - 1):
-        r = asyncio.run(fin.handler({"summary": "s", "goal_reached": True, "evidence_flow_id": 5, "evidence_text": "x"}))
-        assert not st.finished and r.get("is_error") and "did not check out" in r["content"][0]["text"]
-    r = asyncio.run(fin.handler({"summary": "s", "goal_reached": True, "evidence_flow_id": 5, "evidence_text": "x"}))
-    assert st.finished and not st.goal_reached and "unconfirmed" in r["content"][0]["text"]
+        err, text = call(**REACHED)
+        assert err and not st.finished and "flow 5 has no answer" in text and "100 of 100 turns" in text
+    assert not call(**REACHED)[0] and st.finished and not st.goal_reached
+    assert st.goal_claim["text"] == "FLAG{x}" and st.goal_claim["kind"] == "unconfirmed"
 
 
-def test_finish_refuses_early_giveup_until_cap(tmp_path):
-    fin, st = _finish_tool(tmp_path, status_fn=lambda: {"requests": {"used": 3, "limit": 800}})
-    r = asyncio.run(fin.handler({"summary": "giving up"}))
-    assert not st.finished and r.get("is_error")
-    assert "not reached" in r["content"][0]["text"] and "3/800" in r["content"][0]["text"]
-    for _ in range(ha.MAX_GOAL_REJECTS - 2):
-        asyncio.run(fin.handler({"summary": "still stuck"}))
-    assert not st.finished
-    r = asyncio.run(fin.handler({"summary": "out of ideas", "approaches_tried": "tried A, B, C"}))
-    assert st.finished and st.goal_tried == "tried A, B, C"
+def test_an_inferred_text_ends_the_run_as_a_claim_only(tmp_path, monkeypatch):
+    asked = []
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: asked.append(a) or (True, "claim"))
+    assert call(**INFERRED | {"inference_method": "blind"})[0] and not asked and not st.finished
+    assert not call(**INFERRED)[0] and st.finished and not st.goal_reached
+    assert asked[0][1] == [5, 6] and asked[0][4] is True
+    assert st.goal_claim["kind"] == "inferred" and "delay" in st.goal_claim["method"]
+
+
+def test_a_refused_inference_does_not_end_the_run(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (False, "not your flows"))
+    assert call(**INFERRED)[0] and not st.finished and st.goal_claim["kind"] == "unconfirmed"
+
+
+def test_a_claim_that_fits_the_pattern_is_not_replaced_by_one_that_does_not(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, pattern=r"FLAG\{.\}")
+    call(**REACHED | {"evidence_text": "nothing much"})
+    call(**REACHED)
+    call(**REACHED | {"evidence_text": "a guess"})
+    assert st.goal_claim["text"] == "FLAG{x}"
+
+
+TRIED = {"approaches_tried": "SQL injection in every parameter, path traversal, default logins"}
+
+
+@pytest.mark.parametrize("turns,status", [(30, {}), (1, {"requests": {"used": 600, "limit": 800}}),
+                                          (1, {"duration_s": {"used": 900, "limit": 1200}})])
+def test_a_reasoned_giveup_is_taken_at_once_when_most_of_the_budget_is_gone(tmp_path, monkeypatch, turns, status):
+    call, st = _finish_tool(tmp_path, monkeypatch, status=status, max_turns=40)
+    st.live_turns = turns
+    assert call()[0] and not st.finished                        # without a reason: refused
+    assert not call(**TRIED)[0] and st.finished and st.goal_tried == TRIED["approaches_tried"]
+
+
+def test_a_reasoned_giveup_with_budget_left_is_refused_up_to_the_limit(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, status={"requests": {"used": 3, "limit": 800}}, max_turns=40, max_minutes=20)
+    for _ in range(ha.MAX_GOAL_REJECTS - 1):
+        err, text = call(**TRIED)
+        assert err and "797 of 800 requests" in text
+    assert not call(**TRIED)[0] and st.finished
+
+
+def test_a_finish_on_the_last_turns_is_taken(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, max_turns=40)
+    st.live_turns = 38
+    assert not call()[0] and st.finished
+
+
+def test_time_counts_as_budget(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, max_turns=40, max_minutes=20)
+    st.started -= 16 * 60
+    assert not call(**TRIED)[0] and st.finished
+
+
+def test_turns_are_counted_by_model_answer_not_by_message():
+    st, counts = ha.RunState(), {"assistant": 0}
+    for mid in ("a", "a", "b", None):
+        ha._observe(AssistantMessage(content=[], model="m", message_id=mid), st, counts)
+    assert st.live_turns == 3 and counts["assistant"] == 4
+
+
+def test_check_goal_never_raises(env):
+    e = {"BLACKWALL_URL": "http://127.0.0.1:1", "BLACKWALL_TOKEN_FILE": str(env / "tok")}
+    assert ha.check_goal("http://t/", [1], "text", None, env=e)[0] is False
+    assert ha.check_goal("http://t/", [1], "lone \ud83d", None, env=e)[0] is False
+
+
+def test_a_claim_is_reported_apart_from_a_confirmed_goal(env, monkeypatch):
+    a = args_for(env)
+    a.goal, holder, orig = "read the flag", {}, ha.build_options
+    monkeypatch.setattr(ha, "fetch_engine_status", lambda env=None, refused=False: {"refused_names": [
+        {"name": "localhost", "why": "a loopback name that the scope does not list", "calls": 12}]} if refused else {})
+    monkeypatch.setattr(ha, "build_options", lambda args, f, st, env=None: holder.update(st=st) or orig(args, f, st, env=env))
+
+    async def q(*, prompt, options):
+        holder["st"].finished = True
+        holder["st"].goal_claim = {"text": f"FLAG{{x}} {KEY}", "kind": "inferred", "flow_ids": [5, 6], "method": "by delay",
+                                   "matches": True}
+        yield result_msg()
+    assert ha.run(a, query_fn=q) == 0
+    r = load(a, "result.json")
+    assert r["goal_reached"] is r["goal_verified"] is False and r["goal_evidence"] is None
+    assert r["goal_claim"].startswith("FLAG{x}") and KEY not in r["goal_claim"]
+    assert r["goal_claim_kind"] == "inferred" and r["goal_claim_flow_ids"] == [5, 6] and r["goal_claim_method"] == "by delay"
+    rep = open(os.path.join(a.out, "report.md")).read()
+    assert "Permissions you could give" in rep and "` localhost `: ` a loopback name that the scope does not list `, refused in ` 12 `" in rep
+    assert "NOT confirmed by the engine" in rep and "FLAG{x}" in rep and "**no**" in rep
 
 
 def test_goal_prompt_has_mastery_and_safety_and_no_bench_hints():

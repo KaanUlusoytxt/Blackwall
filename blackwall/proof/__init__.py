@@ -82,6 +82,7 @@ from blackwall.proof.kinds import (
     _is_html, _no_breakout, _replay_marker, CONTROL_NOT_LOGGED_IN, _same_answer, _oast_hit, _oast, _swap_label,
     _timing, _echo_forms, _uninject, _differs, _differential, _state_change, _RUN, run,
 )
+from blackwall.proof import goal
 from blackwall.proof.retesting import (
     VERDICTS, WITNESS_TOL, _NOTE_SESSION, _AUTH, retest_schedule, needs_session_witness, _changed_param,
     _still_one_param, with_session, _cls, _location, _answer_problem, _like_stored, _stale_token, _witness_flows,

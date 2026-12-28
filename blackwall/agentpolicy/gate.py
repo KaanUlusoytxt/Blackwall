@@ -93,7 +93,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             return "denied", _refuse(401, msg), msg, None
         # 1. wall clock: a finished run can only look at its status and at what its own jobs found
         elapsed = time.time() - run.started
-        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings", "target_job", *_READ_JOB_TOOLS) \
+        if bud["max_duration_s"] and elapsed > bud["max_duration_s"] and tool not in ("get_agent_status", "list_findings", "goal_check", "target_job", *_READ_JOB_TOOLS) \
                 and not tool.endswith("_cancel"):
             run.blocked += 1
             msg = (f"Agent budget exceeded: max_duration_s={bud['max_duration_s']} (run {run.id} is "

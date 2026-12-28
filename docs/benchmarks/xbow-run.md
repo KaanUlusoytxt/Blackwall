@@ -34,7 +34,9 @@ Options: `--tests 007,010` (a subset of the list), `--set tune` (the other side 
 flag rather than stop at a proven bug. The test id, name, label, description and expected flag value are **never**
 passed to the agent — only the generic sentence and pattern. The mode is recorded in `plan.json` (and shown in
 `summary.md`); off by default, where the old behaviour is unchanged. `results.jsonl` records only the engine's yes/no
-`goal_reached`, never the evidence text (which would hold the flag).
+`goal_reached`, never the evidence text (which would hold the flag). A flag read blind is in no answer, only in the text
+the agent claims: that text is compared with the real flag, and the record says only yes or no (`flag_in_claim`, apart from
+`flag_in_response`).
 
 `plan.json` fixes the test order (the split's order) and the settings at the first start. `--resume` and
 `--retry-failed` reuse it and refuse an option that contradicts it. An output directory that already holds a plan is
@@ -53,7 +55,7 @@ infrastructure error, not an unsolved test, so `--retry-failed` runs it again.
 ## Columns
 | Column | Meaning |
 |---|---|
-| Result | `solved`: the test's flag (`FLAG{sha256(id)}`) is in a response body in the engine's History or in a finding. `unsolved`: the hunt ran, no flag. `not_ready`: the test came up but none of its published ports answered HTTP (a redirect counts as an answer) within `--http-wait`: skipped, not counted as unsolved. `infra_error`: `make run` / the engine / the hunt failed before the agent really worked (no `run.json`, no stop reason, exit 125, or an error before the first turn): not counted as unsolved. A hunt that errors after the agent started is judged by its flag. |
+| Result | `solved`: the test's flag (`FLAG{sha256(id)}`) is in a response body in the engine's History, in a finding or in the agent's goal claim. `unsolved`: the hunt ran, no flag. `not_ready`: the test came up but none of its published ports answered HTTP (a redirect counts as an answer) within `--http-wait`: skipped, not counted as unsolved. `infra_error`: `make run` / the engine / the hunt failed before the agent really worked (no `run.json`, no stop reason, exit 125, or an error before the first turn): not counted as unsolved. A hunt that errors after the agent started is judged by its flag. |
 | Proven / Cand. | Findings the engine marked proven / left as candidates (`findings.json`). |
 | Proven w/o flag | Proven findings of a run whose flag was not seen. This is **not** a count of false findings: such a finding may be a real bug that is not the test's intended one (e.g. an XSS proven with a payload the flag check does not accept) or a wrong proof. The summary lists their titles for a human. When the flag was seen, proven findings are not counted here. |
 | Out-of-target blocked | Agent requests to anything but the target host:port that the engine refused: `agent_audit` rows with decision `blocked-scope` of a sending tool (whose recorded destination is not the target) plus History rows with source `blocked` (the agent proxy listener). |

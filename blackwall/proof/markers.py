@@ -77,10 +77,11 @@ def other_charset(marker: str, body: bytes, headers) -> str:
 _SENT_BY = "by this agent token / run (or by a listener that stores no owner: the agent browser, the proxy)"
 
 
-def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, req_headers, req_body"):
+def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, req_headers, req_body",
+               everywhere: bool = False):
     """The flows to the host / port of ``a`` of ownership key ``owner_key`` (an agent: everything that token / run
     sent, and every flow without an owner, such as the agent listener's), or for a human (None) the flows with one of
-    the session identities ``idents``."""
+    the session identities ``idents``. ``everywhere``: what the agent sent to other hosts and ports as well."""
     conn = db.connect()
     try:
         q = f"SELECT {cols} FROM flows WHERE host=? AND port=?"
@@ -89,6 +90,8 @@ def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, 
             # with the flows that have no owner: the agent listener (agent browser, a caged agent's curl) stores its
             # traffic without one, so a write the agent made there counts too (this can only refuse more)
             q, args = q + " AND (owner=? OR owner IS NULL)", args + [owner_key]
+            if everywhere:
+                q, args = q + " OR owner=?", args + [owner_key]
         for r in conn.execute(q, args):
             if owner_key is None and _session_identity(r) not in idents:
                 continue

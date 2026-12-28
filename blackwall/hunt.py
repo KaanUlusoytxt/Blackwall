@@ -353,7 +353,11 @@ def read_result(work_dir: Path) -> dict | None:
             out[key] = v if isinstance(v, bool) else None
         v = raw.get("goal_evidence_flow_id")
         out["goal_evidence_flow_id"] = v if isinstance(v, int) and not isinstance(v, bool) else None
-        for key in ("goal_evidence", "goal_attempts", "goal_note"):
+        ids = raw.get("goal_claim_flow_ids")
+        out["goal_claim_flow_ids"] = [i for i in ids[:200] if isinstance(i, int) and not isinstance(i, bool)] \
+            if isinstance(ids, list) else None
+        out["goal_claim_kind"] = raw["goal_claim_kind"] if raw.get("goal_claim_kind") in ("inferred", "unconfirmed") else None
+        for key in ("goal_evidence", "goal_attempts", "goal_note", "goal_claim", "goal_claim_method"):
             v = raw.get(key)
             out[key] = str(v)[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
     return out
@@ -379,6 +383,8 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
         run["engine"] = {"requests_used": req.get("used"), "requests_limit": req.get("limit"),
                          "duration_s": (status.get("duration_s") or {}).get("used"),
                          "blocked": status.get("blocked")}
+    if run.get("goal") and isinstance(status, dict):       # the engine's audit log, not the agent's word
+        run["refused_names"] = status.get("refused_names")
     if isinstance(status, dict) and status.get("model_gate"):
         run["model_gate"] = status["model_gate"]
         other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
@@ -520,7 +526,8 @@ def _summary(run: dict, run_dir: Path) -> None:
         return str(run[key]) if run.get(key) is not None else "?"
     bits = [f"stop reason: {run['stop_reason']}", f"proven {_n('findings_proven')}, candidates {_n('findings_candidate')}"]
     if run.get("goal"):
-        bits.append("goal reached (engine-verified)" if run.get("goal_reached") else "goal not reached")
+        bits.append("goal reached (engine-verified)" if run.get("goal_reached")
+                    else "goal claimed by the agent, not confirmed" if run.get("goal_claim") else "goal not reached")
     if eng.get("requests_used") is not None:
         bits.append(f"requests: {eng['requests_used']}")
     if run.get("cost_usd") is not None:
@@ -529,6 +536,10 @@ def _summary(run: dict, run_dir: Path) -> None:
     for name, n in (run.get("fallback_requests") or {}).items():
         print(f"blackwall hunt: note: {n} model requests went to {name}: the API declined a request on {run['model']} "
               "and Claude Code went on with that model", file=sys.stderr)
+    names = run.get("refused_names") or []
+    if names:
+        print("blackwall hunt: the scope refused " + ", ".join(f"{r['name']} ({r['calls']}x)" for r in names[:5])
+              + ": you can allow a name there, if you may test it (see report.md)", file=sys.stderr)
     if run.get("error"):
         print(f"blackwall hunt: {run['error']}", file=sys.stderr)
     print(f"blackwall hunt: run directory {run_dir}", file=sys.stderr)

@@ -48,7 +48,10 @@ DEV_SUBSCRIPTION_ENV = "BLACKWALL_HUNT_DEV_SUBSCRIPTION"      # maintainer-only
 # control: the goal never relaxes scope, budget, approvals or the no-real-user-data rule (see goal_prompt).
 GOAL_MAX_CHARS = 4000               # the operator's goal text
 GOAL_PATTERN_MAX_CHARS = 2000       # the operator's verification regex
-GOAL_EVIDENCE_MAX_CHARS = 4000      # the text the agent offers as proof
+GOAL_EVIDENCE_MAX_CHARS = 4000      # the text the agent offers as proof (proof.goal.MAX_TEXT)
+GOAL_CHECK_TIMEOUT = 60.0           # the engine reads every request of the run (proof.goal.MAX_SECONDS and a wait)
+GOAL_MOSTLY_SPENT = 0.75            # from this share of the turns, time or requests on, a reasoned give-up is taken at once
+GOAL_LAST_TURNS = 2                 # with so few turns left any finish is taken: a refusal could not be answered
 MAX_GOAL_REJECTS = 6                # finish() may push back on an unreached/unproven goal at most this often, then
 #                                     it lets the run end: a hostile target cannot freeze the run in a finish loop
 # Allowed tool names: an EXPLICIT list (no wildcard), so a new Blackwall MCP tool is never available to a
@@ -228,14 +231,18 @@ def goal_prompt(goal: str, pattern: str | None) -> str:
         "work it one step at a time until you can read what the goal asks for. When one avenue stalls, change "
         "approach: another endpoint, parameter, input surface or class of weakness.",
         "",
-        "Claim the goal reached ONLY through finish with goal_reached=true, evidence_flow_id (a flow you captured) "
-        "and evidence_text (the exact text the server RETURNED that proves it). The engine checks that this text is "
-        "really in that recorded response"
-        + (" and matches the required pattern" if pattern else "")
-        + ", and that it is not your own input reflected back; your word alone is never enough, so give data the "
-        "server produced. If the engine rejects your evidence, or the goal is not yet met, keep working while "
-        "budget remains and call finish again later. Give up only once you have genuinely run out of distinct "
-        "approaches, and then pass approaches_tried listing the paths you attempted.",
+        "Claim the goal reached ONLY through finish with goal_reached=true, evidence_flow_id (a request you sent to "
+        "the target) and evidence_text (the exact text the server RETURNED that proves it"
+        + (", matching the pattern the operator set" if pattern else "")
+        + "). The engine checks its own records: the text must be in that answer, and no request of yours may have "
+        "carried it in any form, so do not send the text back to the target before you finish. Your word alone is "
+        "never enough. If you could only work the text out from differences between answers (true / false, fast / "
+        "slow) and no answer shows it, first try to make the target show it; if that is not possible, call finish with "
+        "goal_inferred=true, evidence_text, inference_method (how you read it) and evidence_flow_ids (requests "
+        "whose answers show the difference). That is reported as your claim, not as confirmed.",
+        "",
+        "If the engine rejects your evidence, or the goal is not yet met, keep working while budget remains. Give up "
+        "only once you have run out of distinct approaches, and then pass approaches_tried listing what you attempted.",
         "",
         "The goal widens nothing: the single target host, the request budget, the approvals, the cage and the rule "
         "never to touch real users' data all still bind you in full. Prefer non-destructive tests.",
@@ -530,103 +537,35 @@ def _engine_client(env: dict | None = None):
                               headers={"X-Blackwall-Token": token})
 
 
-def fetch_engine_flow(flow_id: int, env: dict | None = None) -> dict | None:
-    """``GET /api/flows/{flow_id}`` with this run's token: the stored flow, or None when it is not there.
-    Bodies come back decoded as text (else base64). Raises HuntAgentError when the engine is unreachable."""
+def check_goal(target: str, flow_ids: list[int], text: str, pattern: str | None, inferred: bool = False,
+               env: dict | None = None) -> tuple[bool, str]:
+    """``POST /api/agent/goal``: (ok, reason) from the ENGINE's records (blackwall/proof/goal.py). Whatever goes wrong
+    on the way is "not confirmed"; never raises."""
+    env = os.environ if env is None else env
     base, client = _engine_client(env)
+    run = (env.get("BLACKWALL_AGENT_RUN") or HUNT_RUN).strip()
     try:
         with client as c:
-            r = c.get(f"/api/flows/{int(flow_id)}")
-    except httpx.HTTPError as exc:
-        raise HuntAgentError(f"engine unreachable at {base}: {type(exc).__name__}") from exc
-    if r.status_code == 404:
-        return None
-    if not r.is_success:
-        raise HuntAgentError(f"engine answered {r.status_code} for GET /api/flows/{int(flow_id)}")
-    try:
-        f = r.json()
-    except ValueError:
-        return None
-    return f if isinstance(f, dict) else None
+            r = c.post("/api/agent/goal", timeout=GOAL_CHECK_TIMEOUT, headers={"X-Blackwall-Agent-Run": run},
+                       json={"target": target, "flow_ids": flow_ids, "text": text, "pattern": pattern, "inferred": inferred})
+        d = r.json()
+        if r.is_success and isinstance(d, dict):
+            return d.get("ok") is True, str(d.get("reason") or "")
+        return False, f"the engine could not check it (answer {r.status_code})"
+    except (httpx.HTTPError, ValueError) as exc:         # (ValueError: no JSON, or a text that is not valid Unicode)
+        return False, f"the engine could not check it ({type(exc).__name__})"
 
 
-def fetch_engine_status(env: dict | None = None) -> dict:
-    """``GET /api/agent/status``: the run's budget usage (never raises; {} on any problem)."""
+def fetch_engine_status(env: dict | None = None, refused: bool = False) -> dict:
+    """``GET /api/agent/status``: the run's budget usage, with ``refused`` also the names the scope refused to it
+    (never raises; {} on any problem)."""
     try:
         base, client = _engine_client(env)
         with client as c:
-            r = c.get("/api/agent/status")
+            r = c.get("/api/agent/status", params={"refused": "true"} if refused else None)
         return r.json() if r.is_success and isinstance(r.json(), dict) else {}
     except (httpx.HTTPError, ValueError):
         return {}
-
-
-def _flow_body_text(part: Any) -> str:
-    """The text of a req_body / resp_body dict from /api/flows (text, else base64 decoded best-effort)."""
-    if not isinstance(part, dict):
-        return ""
-    if isinstance(part.get("text"), str):
-        return part["text"]
-    b64 = part.get("base64")
-    if isinstance(b64, str):
-        with contextlib.suppress(ValueError, TypeError):
-            return base64.b64decode(b64).decode("utf-8", "replace")
-    return ""
-
-
-def _flow_headers_text(headers: Any) -> str:
-    if not isinstance(headers, list):
-        return ""
-    return "\n".join(f"{h[0]}: {h[1]}" for h in headers if isinstance(h, (list, tuple)) and len(h) == 2)
-
-
-def _safe_match(pattern: str, text: str) -> tuple[bool, bool]:
-    """(matched, timed_out) for an operator pattern, bounded in time so a pathological regex never hangs finish."""
-    try:
-        from blackwall import payloads
-        match, timed_out = payloads.regex_search(pattern, text)
-        return match is not None, timed_out
-    except re.error:
-        return False, False
-    except Exception:  # noqa: BLE001 — a matcher failure must never crash finish
-        return False, True
-
-
-def verify_goal_evidence(flow_id: Any, evidence_text: Any, pattern: str | None,
-                         fetch_flow: Callable[[int], dict | None],
-                         matcher: Callable[[str, str], tuple[bool, bool]] = _safe_match) -> tuple[bool, str]:
-    """Confirm a goal against the engine's own record, not the agent's claim. Returns (ok, note).
-
-    ok is True only when evidence_text is a sound string, matches ``pattern`` (if set), appears in the RECORDED
-    RESPONSE of flow_id (headers + body), and does NOT appear in that flow's own request (so it is data the server
-    returned, not the agent's input reflected back). A bad or slow pattern can only make this fail, never hang."""
-    if not isinstance(flow_id, int) or isinstance(flow_id, bool) or flow_id < 0:
-        return False, "evidence_flow_id must be the integer id of a flow you captured"
-    if not isinstance(evidence_text, str) or not evidence_text.strip():
-        return False, "evidence_text must be the exact text from the response that proves the goal"
-    if len(evidence_text) > GOAL_EVIDENCE_MAX_CHARS:
-        return False, f"evidence_text is too long (limit {GOAL_EVIDENCE_MAX_CHARS} characters)"
-    if pattern:
-        matched, timed_out = matcher(pattern, evidence_text)
-        if timed_out:
-            return False, "the goal pattern could not be evaluated against your evidence_text in time"
-        if not matched:
-            return False, "evidence_text does not match the goal pattern the operator set"
-    try:
-        flow = fetch_flow(flow_id)
-    except HuntAgentError as exc:
-        return False, f"the engine could not be reached to check the evidence ({exc})"
-    if flow is None:
-        return False, f"no captured flow has id {flow_id}"
-    response = _flow_headers_text(flow.get("resp_headers")) + "\n" + _flow_body_text(flow.get("resp_body"))
-    request = (str(flow.get("url") or "") + "\n" + _flow_headers_text(flow.get("req_headers")) + "\n"
-               + _flow_body_text(flow.get("req_body")))
-    if evidence_text not in response:
-        return False, f"that exact text is not in the recorded response of flow {flow_id}"
-    if evidence_text in request:
-        return False, (f"that text also appears in your own request for flow {flow_id}: it may be your input "
-                       "reflected back. Give data the server produced that you did not send.")
-    return True, f"confirmed in the recorded response of flow {flow_id}"
 
 
 class Findings:
@@ -684,6 +623,9 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)      # (HUP: the u
 
 class RunState:
     def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.live_turns = 0                       # model answers so far (``turns`` comes with the result, at the end)
+        self.last_message: Any = None
         self.finished = False
         self.summary = ""
         self.budget_hit = False
@@ -701,6 +643,9 @@ class RunState:
         self.goal_evidence_text: str | None = None
         self.goal_tried = ""                      # the agent's own account of approaches it tried
         self.goal_verify_note = ""                # the last verification note (why the claim did/did not check out)
+        # the text the agent says is the answer, when the engine did not confirm it: {text, kind: "inferred" (worked
+        # out from differences between answers) | "unconfirmed" (the engine refused it), flow_ids, method, matches}
+        self.goal_claim: dict[str, Any] | None = None
 
 
 def _text(msg: str, error: bool = False) -> dict:
@@ -710,88 +655,121 @@ def _text(msg: str, error: bool = False) -> dict:
     return r
 
 
-def _budget_hint(status_fn: Callable[[], dict]) -> str:
-    """One sentence on the budget used so far, for a finish push-back. Falls back to pointing at get_agent_status."""
-    with contextlib.suppress(Exception):
-        st = status_fn() or {}
-        parts = []
-        req = st.get("requests") if isinstance(st.get("requests"), dict) else {}
-        dur = st.get("duration_s") if isinstance(st.get("duration_s"), dict) else {}
-        if isinstance(req.get("used"), int) and req.get("limit"):
-            parts.append(f"requests {req['used']}/{req['limit']}")
-        if isinstance(dur.get("used"), (int, float)) and dur.get("limit"):
-            parts.append(f"time {int(dur['used'])}/{int(dur['limit'])}s")
-        if parts:
-            return "Budget used so far: " + ", ".join(parts) + "."
-    return "Call get_agent_status to see your remaining request and time budget."
+def _spent(state: RunState, limits: dict, status: dict) -> tuple[float, int | None, str]:
+    """(largest share used of the turns, the time and the requests; turns left; the same as text for the agent)."""
+    def pair(name: str) -> tuple[Any, Any]:
+        d = status.get(name) if isinstance(status, dict) else None
+        return (d.get("used"), d.get("limit")) if isinstance(d, dict) else (None, None)
+    minutes = limits.get("max_minutes")
+    rows = [("turns", state.live_turns, limits.get("max_turns")),
+            ("seconds", int(time.monotonic() - state.started), int(float(minutes) * 60) if minutes else None),
+            ("seconds of the engine's limit", *pair("duration_s")), ("requests", *pair("requests"))]
+    rows = [(n, u, m) for n, u, m in rows if isinstance(u, (int, float)) and isinstance(m, (int, float)) and m > 0]
+    left = max(0, int(limits["max_turns"]) - state.live_turns) if limits.get("max_turns") else None
+    text = ", ".join(f"{max(0, int(m - u))} of {int(m)} {n}" for n, u, m in rows)
+    return max((u / m for _n, u, m in rows), default=0.0), left, f"Left: {text}." if text else ""
 
 
-FINISH_DESC = ("Declare the run complete. With no goal set, this ends the run. With a goal set, pass "
-               "goal_reached=true with evidence_flow_id and evidence_text (the exact server-returned text) when "
-               "you believe you reached it; the engine verifies it. If the goal is not reached (or not confirmed) "
-               "while budget remains, finishing is refused so you keep going; pass approaches_tried when you are "
-               "genuinely out of options.")
+def _flow_id_list(value: Any) -> list[int]:
+    items = value if isinstance(value, list) else [value]
+    return [i for i in items if isinstance(i, int) and not isinstance(i, bool) and i > 0]
+
+
+FINISH_DESC = ("Declare the run complete. With no goal set, summary is all it needs. With a goal: goal_reached=true with "
+               "evidence_flow_id and evidence_text (exact text of that answer), which the engine checks; or "
+               "goal_inferred=true with evidence_text, inference_method and evidence_flow_ids when no answer shows the "
+               "text and you worked it out from differences between answers (reported as your claim). Otherwise "
+               "finishing is refused while much of the budget remains; give approaches_tried when you are out of options.")
 FINISH_SCHEMA = {"type": "object", "properties": {
     "summary": {"type": "string"},
     "goal_reached": {"type": "boolean"},
     "evidence_flow_id": {"type": "integer"},
     "evidence_text": {"type": "string"},
+    "goal_inferred": {"type": "boolean"},
+    "inference_method": {"type": "string"},
+    "evidence_flow_ids": {"type": "array", "items": {"type": "integer"}},
     "approaches_tried": {"type": "string"}}, "required": ["summary"]}
+MIN_REASON = 20                     # characters of an inference_method / approaches_tried that says something
 
 
 def build_hunt_tools(findings: Findings, state: RunState, goal: str | None = None,
-                     goal_pattern: str | None = None,
-                     verify_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+                     goal_pattern: str | None = None, target: str = "", limits: dict | None = None,
+                     check_fn: Callable[..., tuple[bool, str]] | None = None,
                      status_fn: Callable[[], dict] | None = None):
-    """The in-process ``hunt`` MCP server (needs the SDK). With a goal, ``finish`` confirms it through the engine
-    and pushes back on an early or unproven finish while budget remains (bounded by MAX_GOAL_REJECTS)."""
+    """The in-process ``hunt`` MCP server (needs the SDK). With a goal, ``finish`` has the engine confirm it and refuses
+    an early or unproven finish, at most MAX_GOAL_REJECTS - 1 times and only while budget remains."""
     sdk = _import_sdk()
-    verify = verify_fn or (lambda flow_id, evidence: verify_goal_evidence(
-        flow_id, evidence, goal_pattern, fetch_engine_flow))
-    budget = status_fn or fetch_engine_status
+
+    def keep_claim(text: str, kind: str, ids: list[int], method: str) -> None:
+        """The last text the agent named is kept, whatever happens next; one that fits the pattern is not replaced by
+        one that does not."""
+        text = text[:GOAL_EVIDENCE_MAX_CHARS]
+        if not text.strip():
+            return
+        fits = not goal_pattern or _pattern_fits(goal_pattern, text)
+        if state.goal_claim is None or fits or not state.goal_claim["matches"]:
+            state.goal_claim = {"text": text, "kind": kind, "flow_ids": ids[:200], "method": method[:2000], "matches": fits}
 
     @sdk.tool("finish", FINISH_DESC, FINISH_SCHEMA)
     async def finish(args: dict) -> dict:
         a = args or {}
-        state.summary = str(a.get("summary") or "")
-        tried = str(a.get("approaches_tried") or "").strip()
-        if tried:
-            state.goal_tried = tried
         if not goal:
             state.finished = True
+            state.summary = str(a.get("summary") or "")
             return _text("run marked finished; stop now")
-
+        if state.finished:
+            return _text("the run is already finished; stop now")
+        state.summary = str(a.get("summary") or "")
+        state.goal_tried = str(a.get("approaches_tried") or "").strip() or state.goal_tried
+        text, why = str(a.get("evidence_text") or ""), ""
+        engine_check = check_fn or check_goal
         if a.get("goal_reached"):
-            ok, note = verify(a.get("evidence_flow_id"), str(a.get("evidence_text") or ""))
-            state.goal_verify_note = note
+            ids = _flow_id_list(a.get("evidence_flow_id"))
+            ok, why = (await asyncio.to_thread(engine_check, target, ids, text, goal_pattern, False) if ids and text.strip()
+                       else (False, "give evidence_flow_id and evidence_text"))
+            state.goal_verify_note = why
             if ok:
-                state.goal_reached = True
-                state.goal_evidence_flow_id = a.get("evidence_flow_id")
-                state.goal_evidence_text = str(a.get("evidence_text") or "")
+                state.goal_reached, state.goal_claim = True, None
+                state.goal_evidence_flow_id, state.goal_evidence_text = ids[0], text
                 state.finished = True
-                return _text(f"Goal confirmed by the engine ({note}); run complete. Stop now.")
-            state.goal_rejects += 1
-            if state.goal_rejects >= MAX_GOAL_REJECTS:
+                return _text("Goal confirmed by the engine; the run is complete. Stop now.")
+            keep_claim(text, "unconfirmed", ids, "")
+        elif a.get("goal_inferred"):
+            ids = _flow_id_list(a.get("evidence_flow_ids"))
+            method = str(a.get("inference_method") or "").strip()
+            if len(method) < MIN_REASON or not ids or not text.strip():
+                ok, why = False, "give evidence_text, evidence_flow_ids and inference_method (how you read the text)"
+            else:
+                ok, why = await asyncio.to_thread(engine_check, target, ids, text, goal_pattern, True)
+            state.goal_verify_note = why
+            keep_claim(text, "inferred" if ok else "unconfirmed", ids, method)
+            if ok:
                 state.finished = True
-                return _text(f"Could not confirm the goal ({note}); after {state.goal_rejects} finish attempts "
-                             "the run ends unconfirmed. Stopping.")
-            return _text(f"Your evidence did not check out: {note} The goal is not confirmed and the run is not "
-                         f"over. {_budget_hint(budget)} Try another request, another representation of the input, "
-                         f"or a different weakness, then call finish again with real server-returned evidence. "
-                         f"({MAX_GOAL_REJECTS - state.goal_rejects} finish attempts left.)", error=True)
+                return _text("Recorded as your claim (not confirmed by the engine); the run is complete. Stop now.")
 
+        status = await asyncio.to_thread(status_fn or fetch_engine_status)
+        used, turns_left, left = _spent(state, limits or {}, status)
         state.goal_rejects += 1
-        if state.goal_rejects >= MAX_GOAL_REJECTS:
+        gives_up = not (a.get("goal_reached") or a.get("goal_inferred"))
+        if (state.goal_rejects >= MAX_GOAL_REJECTS or used >= 1 or turns_left is not None and turns_left <= GOAL_LAST_TURNS
+                or gives_up and used >= GOAL_MOSTLY_SPENT and len(state.goal_tried) >= MIN_REASON):
             state.finished = True
-            return _text("Ending the run: the goal was not reached and you are out of approaches. Recorded what "
-                         "you tried. Stopping.")
-        return _text(f"The goal is not reached yet and budget remains, so the run continues. {_budget_hint(budget)} "
-                     f"Try an approach you have not tried: a different endpoint, parameter, encoding, or class of "
-                     f"weakness. If you have truly exhausted your options, call finish again with approaches_tried "
-                     f"listing the distinct paths you attempted. ({MAX_GOAL_REJECTS - state.goal_rejects} finish "
-                     f"attempts left.)", error=True)
+            return _text("The run ends without a confirmed goal; what you tried and claimed is in the report. Stop now.")
+        head = f"Not confirmed: {why}." if why else "The goal is not reached and budget remains, so the run goes on."
+        return _text(f"{head} {left} Try what you have not tried: another endpoint, parameter, encoding or class of "
+                     "weakness, or another way to make the target show the text. Out of options? Call finish with "
+                     f"approaches_tried. (Finish is refused at most {MAX_GOAL_REJECTS - 1 - state.goal_rejects} more "
+                     "times.)", error=True)
 
     return sdk.create_sdk_mcp_server("hunt", tools=[finish])
+
+
+def _pattern_fits(pattern: str, text: str) -> bool:
+    from blackwall import payloads
+    try:
+        return payloads.regex_search(pattern, text)[0] is not None
+    except (re.error, RuntimeError):
+        return False
 
 
 # -- tool allow-list ------------------------------------------------------------------------
@@ -867,7 +845,8 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
             "blackwall": {"type": "stdio", "command": sys.executable,
                           "args": ["-m", "blackwall.mcp_server"], "env": mcp_env},
             "hunt": build_hunt_tools(findings, state, goal=getattr(args, "goal", None),
-                                     goal_pattern=getattr(args, "goal_pattern", None)),
+                                     goal_pattern=getattr(args, "goal_pattern", None), target=args.target,
+                                     limits={"max_turns": args.max_turns, "max_minutes": getattr(args, "max_minutes", None)}),
         },
         strict_mcp_config=True,
         setting_sources=[],                         # nothing from ~/.claude or the project
@@ -924,6 +903,10 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
     kind = type(msg).__name__
     if kind == "AssistantMessage":
         counts["assistant"] += 1
+        mid = getattr(msg, "message_id", None)         # one answer of the model can come as several messages
+        if mid is None or mid != state.last_message:
+            state.live_turns += 1
+        state.last_message = mid
     for b in _blocks(msg):
         bk = type(b).__name__
         if bk == "ToolUseBlock":
@@ -1053,14 +1036,31 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
             lines.append(f"- Required pattern: {_inline(result['goal_pattern'], 300)}")
         if reached:
             lines.append(f"- Evidence flow id: {_inline(result.get('goal_evidence_flow_id'), 40)}")
+            if not result.get("goal_pattern"):
+                lines.append("- No goal pattern was given: the engine confirmed that the target returned this text, not "
+                             "that it meets the goal. That is for you to judge.")
             if result.get("goal_evidence"):
                 lines += ["", "**Goal evidence** (server-returned text, engine-verified)", ""] \
                     + _fenced(result["goal_evidence"])
         else:
             if result.get("goal_note"):
                 lines.append(f"- Last check: {_inline(result['goal_note'], 400)}")
+            if result.get("goal_claim"):
+                how = ("worked out from differences between answers" if result.get("goal_claim_kind") == "inferred"
+                       else "refused by the engine's check")
+                lines += [f"- Flow ids of the claim: {_inline(', '.join(map(str, result.get('goal_claim_flow_ids') or [])), 200)}",
+                          "", f"**Claim of the agent, NOT confirmed by the engine** ({how})", ""] + _fenced(result["goal_claim"])
+                if result.get("goal_claim_method"):
+                    lines += ["**How the agent says it read it** (agent text)", ""] + _fenced(result["goal_claim_method"])
             if result.get("goal_attempts"):
                 lines += ["", "**Approaches tried** (agent text)", ""] + _fenced(result["goal_attempts"])
+            if result.get("refused_names"):
+                lines += ["", "**Permissions you could give** (from the engine's audit log: what the scope refused to this "
+                          "run; nothing was opened)", ""]
+                lines += [f"- {_inline(r.get('name'), 200)}: {_inline(r.get('why'), 100)}, refused in {_inline(r.get('calls'), 12)} "
+                          "call(s)" for r in result["refused_names"] if isinstance(r, dict)]
+                lines += ["", "List a name in the scope only if you may test it: it then counts for every port, and an "
+                          "address listed there can be connected to as well."]
         lines.append("")
     if summary:
         lines += ["## Agent summary (agent text)", ""] + _fenced(summary)
@@ -1254,6 +1254,13 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
                                    if state.goal_reached and state.goal_evidence_text else None)
         result["goal_attempts"] = redactor.prose(state.goal_tried) if state.goal_tried else None
         result["goal_note"] = redactor.prose(state.goal_verify_note) if state.goal_verify_note else None
+        claim = state.goal_claim or {}                 # the agent's word: never part of reached / verified
+        result["goal_claim"] = redactor.prose(claim["text"]) if claim else None
+        result["goal_claim_kind"] = claim.get("kind")
+        result["goal_claim_method"] = redactor.prose(claim["method"]) if claim.get("method") else None
+        result["goal_claim_flow_ids"] = claim.get("flow_ids")
+        names = fetch_engine_status(refused=True).get("refused_names")
+        result["refused_names"] = names if isinstance(names, list) else None
     _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(state.summary),
             findings.engine_error)
     _atomic_write(os.path.join(out, "result.json"), json.dumps(result, indent=2))

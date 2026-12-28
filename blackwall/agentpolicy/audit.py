@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from typing import Optional
 
-from blackwall import db
+from blackwall import config, db
 from blackwall.agentpolicy.base import clean_text
 from blackwall.agentpolicy.masking import redact
 from blackwall.agentpolicy.runs import current
@@ -142,3 +143,42 @@ def audit_rows(limit: int = 200, run_id: Optional[str] = None, decision: Optiona
         except ValueError:
             pass
     return rows
+
+
+# How the engine's scope refusals name what they refused. Each is matched from the start of the reason, which the
+# engine wrote, so text an agent put into a request cannot pose as one.
+_REFUSED = (
+    re.compile(r"Blocked by Blackwall: an agent request may not address (?P<name>\S+) \(.*?(?P<why>"
+               r"loopback name|internal address|excluded by|Blackwall's own)", re.S),
+    re.compile(r"Blocked by Blackwall: [^']*'(?P<name>[^'\s]+)' is (?P<why>a host outside the scope)"),
+    re.compile(r"(?:Kapsam dışı host|" + re.escape(config.BLOCKED_REASON) + r"): (?P<name>\S+)(?: \((?P<why>excluded by))?"),
+)
+_WHY = {"loopback name": "a loopback name that the scope does not list",
+        "internal address": "an internal address that the scope does not list",
+        "excluded by": "excluded in the scope"}
+MAX_REFUSED_ROWS, MAX_REFUSED_NAMES = 10000, 50
+
+
+def refused_names(key: str) -> list[dict]:
+    """The names / addresses the scope refused to the token ``key``, from the audit log: ``[{"name", "why", "calls"}]``,
+    most refused first. Blackwall's own UI and ports are left out: no setting opens those to an agent."""
+    conn = db.connect()
+    try:
+        _ensure_schema(conn)
+        rows = conn.execute("SELECT summary, reason FROM agent_audit WHERE decision='blocked-scope' AND instr(summary, ?) > 0"
+                            " ORDER BY id DESC LIMIT ?", (key, MAX_REFUSED_ROWS)).fetchall()
+    finally:
+        conn.close()
+    got: dict[tuple[str, str], int] = {}
+    for summary, reason in rows:
+        try:
+            if json.loads(summary).get("token") != key:
+                continue
+        except (ValueError, AttributeError):
+            continue
+        m = next((m for m in (rx.match(reason or "") for rx in _REFUSED) if m), None)
+        if m is None or m["why"] == "Blackwall's own":
+            continue
+        k = (clean_text(m["name"], 200), _WHY.get(m["why"] or "", "outside the scope"))
+        got[k] = got.get(k, 0) + 1
+    return [{"name": n, "why": w, "calls": c} for (n, w), c in sorted(got.items(), key=lambda x: -x[1])][:MAX_REFUSED_NAMES]

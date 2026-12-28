@@ -254,16 +254,25 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
   `get_history` / `get_flow` can still show the model captured flows of other hosts.
 - **Goal (optional).** `--goal "TEXT"` gives the agent an objective for the run, as a trusted instruction: it is
-  pushed to drive a finding through to that objective rather than stop at the first proven bug, and `finish` is
-  refused while turn, request and time budget remain and the goal is not met (bounded, so a hostile page cannot
-  freeze the run in a finish loop; the agent may give up once it has recorded the distinct approaches it tried).
-  The goal **relaxes nothing** — the single host, request budget, approvals, cage and the rule never to touch real
-  users' data all still bind. With `--goal-pattern REGEX` the **engine** confirms the goal: when the agent claims it,
-  it must cite a flow id and the exact text, and the engine checks that text is really in that recorded response (not
-  the agent's own input reflected back) and matches the pattern — the agent's word alone never counts. A malformed or
-  too-costly pattern is refused at the start, never mid-run. Without `--goal`, the run behaves exactly as before.
-  `run.json`, `result.json` and `report.md` record the goal, whether it was reached and engine-verified, the evidence
-  flow id, and, when not reached, what the agent tried (evidence masked by the usual redaction rules).
+  pushed to drive a finding through to that objective rather than stop at the first proven bug. The goal **relaxes
+  nothing**: the single host, request budget, approvals, cage and the rule never to touch real users' data all still
+  bind. Without `--goal`, the run behaves exactly as before.
+  - **The engine decides whether it is reached**, from its own records. The agent cites a flow and the exact text; the
+    flow must be this run's own request, answered by the target's host and port, the text must be in that answer (and
+    match `--goal-pattern REGEX`, when given), and no request of the run, to any host, may have carried it, as sent or
+    URL-, JSON-, HTML-, base64- or hex-encoded, in other letter case, reversed or in pieces. When the run sent more than
+    the check can read in its limits (64 MB, 20 seconds), the answer is "not confirmed". Without a pattern the engine
+    confirms only that the target returned the text, not that it meets the goal. It cannot tell a text the target
+    computed on the agent's order from one it held.
+  - **Text read blind** (from true / false or fast / slow answers) is in no answer, so it is never "reached". The agent
+    can report it with its method and the flows that show a difference; the run then ends and the text stands apart as
+    the agent's claim (`goal_claim`, `goal_claim_kind: "inferred"`). A text the engine refused is kept there too
+    (`"unconfirmed"`).
+  - **Giving up.** `finish` is refused at most 5 times while the goal is not met. A give-up that lists what was tried is
+    taken at once when 75 % of the turns, time or requests are used, and any `finish` on the last two turns.
+  - `run.json`, `result.json` and `report.md` record all this, secrets masked by the usual rules. When the goal was not
+    reached they also list the names and addresses the scope refused to the run, with how often, from the engine's
+    audit log (`refused_names`): permissions you could give. Nothing is opened by itself.
 - **Approvals:** with the default policy, requests that change data (`DELETE` / `PUT` / `PATCH`, `state_change` proofs) or have an unusual form (request smuggling and
   some Host header tests) wait for you on the Agent and approvals screen, and the agent goes on with other tests; hunt says so at the start. For a run
   without you, set DELETE / PUT / PATCH to **Allow** there first, on a target where that is acceptable.

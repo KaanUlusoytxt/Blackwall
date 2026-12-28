@@ -41,6 +41,7 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("GET", r"/api/agent/findings", "list_findings", True),
         ("POST", r"/api/agent/findings/\d+/verify", "verify_finding", False),
         ("POST", r"/api/agent/findings/\d+/retest", "retest_finding", False),
+        ("POST", r"/api/agent/goal", "goal_check", False),
         ("GET", r"/api/sitemap", "get_sitemap", False),
         ("GET", r"/api/target/wordlists", "target_wordlists", True),
         ("POST", r"/api/target/crawl", "crawl", False),

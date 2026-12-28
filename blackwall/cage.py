@@ -1267,7 +1267,7 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
                     with contextlib.suppress(OSError, ValueError):
                         final_status.update(_engine_call(
                             f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
-                            f"/api/agent/status?run={plan['minted_token_id']}", security.read_token_file()))
+                            f"/api/agent/status?run={plan['minted_token_id']}&refused=true", security.read_token_file()))
             finally:
                 try:
                     revoke_agent_token(plan)

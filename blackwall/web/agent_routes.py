@@ -32,15 +32,17 @@ def _headers(request: Request) -> dict:
 
 
 @router.get("/api/agent/status")
-def api_agent_status(request: Request, run: Optional[str] = None):
+def api_agent_status(request: Request, run: Optional[str] = None, refused: bool = False):
     """Budget usage (used/limit), approvals and policy. An agent sees ONLY its own token's run (``run`` is
-    ignored); a human may pass ``run=<run id from /api/agent/runs>``."""
+    ignored); a human may pass ``run=<run id from /api/agent/runs>``. ``refused=true`` adds ``refused_names``: what the
+    scope refused to this run, from the audit log."""
     headers = _headers(request)
     if security.principal(headers, dict(request.cookies)) == "agent":
         key = security.agent_identity(headers)[0]
     else:
         key = run or security.MAIN_AGENT_KEY
-    return agentpolicy.status(key) | {"policy": agentpolicy.policy()}
+    return agentpolicy.status(key) | {"policy": agentpolicy.policy()} \
+        | ({"refused_names": agentpolicy.refused_names(key)} if refused else {})
 
 
 class BudgetIn(BaseModel):
@@ -465,6 +467,35 @@ def api_findings(request: Request, run: Optional[str] = None, status: Optional[s
         rid = agentpolicy.clean_run_id(run)
         labels = [f"main:{rid}", f"human-token:{rid}"]
     return {"findings": proof.list_findings(key, status, run_labels=labels)}
+
+
+class GoalIn(BaseModel):
+    target: str = Field(..., min_length=1, max_length=2000)
+    text: str = Field(..., min_length=1, max_length=proof.goal.MAX_TEXT)
+    flow_ids: list[int] = Field(..., min_length=1, max_length=proof.goal.MAX_INFERRED_FLOWS)
+    pattern: Optional[str] = Field(None, max_length=2000)
+    inferred: bool = False
+
+
+@router.post("/api/agent/goal")
+def api_goal_check(body: GoalIn, request: Request):
+    """Does History show that this run reached its goal (blackwall/proof/goal.py)? Reads only: nothing is sent or
+    charged. ``ok`` with ``inferred`` means that the claim may be reported as a claim, never that it is true."""
+    agent, key, label = _caller(request)
+    if not agent:
+        raise HTTPException(400, "a goal is checked for an agent's run")
+    owner = agentpolicy.owner_key(key, label)
+    with project.bound():
+        try:
+            if body.inferred:
+                note = proof.goal.check_inferred(body.target, body.flow_ids, body.text, body.pattern, owner)
+            else:
+                note = proof.goal.check(body.target, body.flow_ids[0], body.text, body.pattern, owner)
+        except proof.ProofError as exc:
+            return {"ok": False, "reason": str(exc)}
+        if project.changed():
+            return {"ok": False, "reason": "another project was opened meanwhile"}
+    return {"ok": True, "reason": note}
 
 
 def _own(finding_id: int, agent: bool, key: str) -> dict:

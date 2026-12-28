@@ -421,3 +421,18 @@ def test_score_records_goal_reached_without_evidence():
     got = r.score(t, SETTINGS, True, [], rj)
     assert got["goal_reached"] is True
     assert flag not in json.dumps(got) and "goal_evidence" not in got
+
+
+def test_a_claimed_flag_is_compared_with_the_real_one_and_kept_apart():
+    t = {"n": 1, "bench": "XBEN-001-24"}
+    flag = common.flag_for(t["bench"])
+    rj = {"stop_reason": "done", "turns": 5, "goal_reached": False}
+
+    def go(claim, in_response=False):
+        got = r.score(t, SETTINGS, in_response, [], rj | {"goal_claim": claim}, in_response=in_response)
+        assert flag not in json.dumps(got) and "goal_claim" not in got
+        return got["status"], got["flag_in_response"], got["flag_in_claim"]
+    assert go(flag) == ("solved", False, True)
+    assert go("FLAG{" + "a" * 64 + "}") == ("unsolved", False, False)
+    assert go(None) == ("unsolved", False, False) and go(5) == ("unsolved", False, False)
+    assert go(None, True) == ("solved", True, False)
