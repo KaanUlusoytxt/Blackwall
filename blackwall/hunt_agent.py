@@ -1011,7 +1011,8 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
         counts["assistant"] += 1
         state.ended_well = False
         mid = getattr(msg, "message_id", None)         # one answer of the model can come as several messages
-        if mid is None or mid != state.last_message:
+        # (the CLI reports a refusal or an API error as a message of its own: no answer of the model)
+        if (mid is None or mid != state.last_message) and getattr(msg, "model", None) != "<synthetic>":
             state.live_turns += 1
         state.last_message = mid
     for b in _blocks(msg):

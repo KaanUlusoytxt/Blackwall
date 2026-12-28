@@ -1275,6 +1275,12 @@ def test_turns_are_answers_and_not_tool_results(tries):
     assert g.code == 2 and g.result["turns"] == 3
 
 
+def test_a_message_the_cli_made_itself_is_no_turn(tries):
+    own = AssistantMessage(content=[TextBlock(text="API Error")], model="<synthetic>")
+    g = tries([[*answer("a"), own, *answer("b"), gives_up(), result_msg()]], attempts=1)
+    assert g.result["turns"] == 2
+
+
 def test_a_budget_refusal_in_the_second_attempt_ends_the_run(tries):
     refused = UserMessage(content=[ToolResultBlock(tool_use_id="t0", is_error=True, content=
                                    "Agent budget exceeded: max_requests=50 (used 50, this call needs 1).")])
