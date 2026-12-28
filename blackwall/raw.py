@@ -502,6 +502,15 @@ def _parse_status(resp: bytes) -> Optional[int]:
     return None
 
 
+def _send_marked(sock: socket.socket, data: bytes, entry: dict) -> None:
+    """``sendall`` that sets ``entry["sent"]`` once the first bytes are really written."""
+    if data:
+        n = sock.send(data)
+        entry["sent"] = True
+        if n < len(data):
+            sock.sendall(memoryview(data)[n:])
+
+
 def race_last_byte(
     *,
     host: str,
@@ -515,6 +524,7 @@ def race_last_byte(
     prefix_delay_ms: int = 100,
     sni: Optional[str] = None,
     keep: int = RACE_BODY_CAP,
+    stopped: Callable[[], str] = lambda: "",
 ) -> dict:
     """Race-condition attack via last-byte synchronization.
 
@@ -525,8 +535,10 @@ def race_last_byte(
     ``payloads`` sends a group of *different* requests (one connection each, in
     one burst); otherwise ``payload`` is sent ``count`` times. ``keep``: the most bytes of a response that are returned.
 
+    ``stopped`` is asked once more when everything but the last bytes is out: a reason keeps those back.
+
     The result also has ``started_at`` (wall clock; the rows' times count from it) and, per row, ``sent``: did any byte
-    of the request go out?
+    of the request go out? A row that has it but no ``sent_offset_ms`` went out in part only.
     """
     group = list(payloads) if payloads else [payload] * max(1, min(count, MAX_RACE))
     group = group[:MAX_RACE]
@@ -542,7 +554,9 @@ def race_last_byte(
             return {"error": str(exc), "results": [], "count": 0}
     count = len(group)
     results: list[Optional[dict]] = [None] * count
-    barrier = threading.Barrier(count)
+    halt = {"why": ""}
+    # (asked by the last thread to arrive, while the others still wait: it costs them no time against each other)
+    barrier = threading.Barrier(count, action=lambda: halt.update(why=stopped()))
     started_at, t0 = time.time(), time.perf_counter()
 
     def receive(sock: socket.socket, entry: dict, idx: int) -> None:
@@ -576,8 +590,7 @@ def race_last_byte(
         prefix, last = group[idx][:-1], group[idx][-1:]
         try:
             sock, entry["tls_version"] = open_connection(host, port, use_tls, timeout, sni)
-            entry["sent"] = True
-            sock.sendall(prefix)
+            _send_marked(sock, prefix, entry)
             time.sleep(prefix_delay_ms / 1000.0)
         except Exception as exc:
             entry["error"] = f"{type(exc).__name__}: {exc}"
@@ -598,13 +611,19 @@ def race_last_byte(
         # Sync point: all connections ready -> flush the last bytes together
         try:
             barrier.wait(timeout=max(5.0, timeout))
+            why = halt["why"]
         except threading.BrokenBarrierError:
-            pass  # a connection dropped; send the last byte anyway
+            why = stopped()  # a connection dropped; send the last byte anyway
+        if why:
+            entry["error"] = f"stopped before the last byte: {why}"
+            sock.close()
+            results[idx] = entry
+            return
 
         entry["sent_offset_ms"] = (time.perf_counter() - t0) * 1000.0
         try:
             try:
-                sock.sendall(last)
+                _send_marked(sock, last, entry)
             except ConnectionError as exc:       # refused early: the answer may be there already
                 entry["error"] = f"{type(exc).__name__}: {exc}"
             receive(sock, entry, idx)
@@ -855,6 +874,40 @@ def _h2_send_body(conn, tsock, sid: int, body: bytes, end_stream: bool, on_event
         conn.end_stream(sid)
 
 
+def _h2_race_headers(r: dict, host: str) -> list[tuple]:
+    """The header list of one request of a single-packet race: pseudo-headers first, without the connection-specific
+    ones, Host and Content-Length."""
+    hdrs = r.get("headers") or []
+    return [
+        (":method", r.get("method") or "GET"),
+        (":path", r.get("path") or "/"),
+        (":scheme", "https"),
+        (":authority", r.get("authority") or tools_host_header(hdrs) or url_host(host)),
+    ] + [(k.lower(), v if v.isascii() else _as_bytes(v)) for k, v in hdrs if k.lower() not in _H2_FORBIDDEN]
+
+
+def _h2_race_connection():
+    import h2.config
+    import h2.connection
+    # an odd response header of one stream must not end the connection for all the others
+    conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True, validate_inbound_headers=False))
+    conn.initiate_connection()
+    return conn
+
+
+def h2_race_refusal(group: list[dict], host: str) -> str:
+    """Why the h2 library will not send this group ("": it will). The whole group is written into a connection that leads
+    nowhere, so a header it refuses in the last request is known before the first one has left."""
+    conn = _h2_race_connection()
+    for i, r in enumerate(group):
+        try:
+            conn.send_headers(conn.get_next_available_stream_id(), _h2_race_headers(r, host), end_stream=False)
+        except Exception as exc:  # noqa: BLE001 - whatever it is, it would come up again in mid-race
+            return (f"request {i + 1} of {len(group)} cannot be sent over HTTP/2: {type(exc).__name__}: {exc}; "
+                    f"nothing was sent")
+    return ""
+
+
 def race_single_packet(
     *,
     host: str,
@@ -871,6 +924,7 @@ def race_single_packet(
     sni: Optional[str] = None,
     authority: Optional[str] = None,
     keep: int = RACE_BODY_CAP,
+    stopped: Callable[[], str] = lambda: "",
 ) -> dict:
     """HTTP/2 single-packet attack.
 
@@ -880,13 +934,14 @@ def race_single_packet(
     server in one TCP packet, simultaneously.
 
     ``requests`` ([{method, path, headers, body, authority}]) sends a group of
-    *different* requests; otherwise the one request is sent ``count`` times. ``keep``: as in ``race_last_byte``.
+    *different* requests; otherwise the one request is sent ``count`` times. ``keep``, ``stopped``: as in
+    ``race_last_byte``.
 
-    Once a request may have left, the result has ``started_at`` (wall clock) also when there are no rows; the rows' times
-    count from the salvo, ``lead_ms`` after it.
+    Either the whole group can go out or nothing is sent: with ``refused`` in the result, the h2 library does not take one
+    of the requests, or the server does not take that many at once. Later on the result has ``started_at`` (wall clock) and
+    a row for every request; the rows' times count from the salvo, ``lead_ms`` after it. Per row, ``sent``: did any byte of
+    it go out? Without a ``sent_offset_ms`` it went out in part only.
     """
-    import h2.config
-    import h2.connection
     import h2.exceptions
 
     if requests:
@@ -907,6 +962,9 @@ def race_single_packet(
         except hostguard.HostRefused as exc:
             return _finalize_race([], error=str(exc))
 
+    if why := h2_race_refusal(group, host):
+        return _finalize_race([], error=why) | {"refused": True}
+
     # Connection (ALPN h2 required)
     try:
         tsock = _tls_connect(host, port, timeout, ["h2"], sni)
@@ -921,57 +979,69 @@ def race_single_packet(
         return _finalize_race([], error="Server does not support HTTP/2 (ALPN h2)")
 
     clock: dict = {}
+    conn = _h2_race_connection()
+    got = _H2Responses(conn, tsock)
+    stream_ids: list[int] = []
+    marks: list[dict] = [{"sent": False} for _ in group]
+
+    def rows(broke: Optional[str] = None) -> list[dict]:
+        """One row per request (stream order = index). ``broke``: why the salvo never went out."""
+        out: list[dict] = []
+        for i, mark in enumerate(marks):
+            sid = stream_ids[i] if i < len(stream_ids) else None
+            a = got.streams[sid] if sid is not None else {"status": None, "headers": [], "body": b"", "arrival": None}
+            answered = a["status"] is not None or not broke
+            full = _reconstruct_h2_response(a["status"], a["headers"], a["body"]) if answered else b""
+            out.append({
+                "index": i,
+                "status": a["status"],
+                "response_size": len(full),
+                "sent_offset_ms": None if broke else 0.0,        # single packet -> all at once
+                "arrival_ms": a["arrival"],
+                "error": got.problem(sid) if mark["sent"] and answered else broke if mark["sent"] else f"not sent: {broke}",
+                **mark,
+                **_stored(full, keep),
+            })
+        return out
+
     try:
-        conn = h2.connection.H2Connection(
-            # an odd response header of one stream must not end the connection for all the others
-            config=h2.config.H2Configuration(client_side=True, validate_inbound_headers=False)
-        )
-        conn.initiate_connection()
         tsock.sendall(conn.data_to_send())
-
-        # h2 headers: pseudo-headers first; drop connection-specific + Host/CL.
-        forbidden = {
-            "host", "connection", "keep-alive", "proxy-connection",
-            "transfer-encoding", "upgrade", "content-length",
-        }
-
-        stream_ids: list[int] = []
-        got = _H2Responses(conn, tsock)
 
         # the server's SETTINGS first: its max frame size and initial window decide how bodies are framed
         _h2_await_settings(conn, tsock, got.on_event, min(H2_SETTINGS_WAIT, timeout))
+        tsock.settimeout(timeout)
+        most = conn.remote_settings.max_concurrent_streams
+        if most < count:
+            return _finalize_race([], error=(
+                f"the server takes at most {most} HTTP/2 requests at once (MAX_CONCURRENT_STREAMS) and this race has "
+                f"{count}; nothing was sent. Send fewer, or use the last-byte sync mode (HTTP/1.1)")) | {"refused": True}
 
         # Prime: HEADERS (NO END_STREAM) + the whole body if any (NO END_STREAM), split into frames that fit
         # the peer's frame size and flow-control window. So every request gets its END_STREAM in the salvo
         # (an empty DATA frame, which needs no window) -> single-packet whatever the body size.
         clock["started_at"], began = time.time(), time.perf_counter()
-        for r in group:
-            hdrs = r.get("headers") or []
-            auth = r.get("authority") or tools_host_header(hdrs) or url_host(host)
-            h2_headers = [
-                (":method", r.get("method") or "GET"),
-                (":path", r.get("path") or "/"),
-                (":scheme", "https"),
-                (":authority", auth),
-            ] + [(k.lower(), v if v.isascii() else _as_bytes(v)) for k, v in hdrs if k.lower() not in forbidden]
+        for r, mark in zip(group, marks):
             sid = conn.get_next_available_stream_id()
             stream_ids.append(sid)
             got.add(sid)
-            conn.send_headers(sid, h2_headers, end_stream=False)
+            conn.send_headers(sid, _h2_race_headers(r, host), end_stream=False)
+            _send_marked(tsock, conn.data_to_send(), mark)        # (each on its own: so it is known which ones left)
             if r.get("body"):
                 try:
                     _h2_send_body(conn, tsock, sid, r["body"], False, got.on_event, timeout)
                 except H2WindowError as exc:
-                    return _finalize_race([], error=(
+                    why = (
                         f"single-packet prime not sent: {exc}. Every request body must reach the server before "
                         f"the final END_STREAM frames go out together; use smaller or fewer bodies, or the "
-                        f"last-byte sync mode.")) | clock
-        prime = conn.data_to_send()
-        if prime:
-            tsock.sendall(prime)
+                        f"last-byte sync mode.")
+                    return _finalize_race(rows(why), error=why) | clock
 
         # Short wait so the server buffers the prime.
         time.sleep(max(0, prefix_delay_ms) / 1000.0)
+
+        if why := stopped():
+            why = f"stopped before the final frames: {why}"
+            return _finalize_race(rows(why), error=why) | clock
 
         # Salvo: every stream's END_STREAM frame in a SINGLE write().
         for sid in stream_ids:
@@ -991,24 +1061,11 @@ def race_single_packet(
                 salvo_error = f"{type(exc).__name__}: {exc}"
         got.read(timeout, read_idle)
 
-        # Result rows (stream order = index); a failure while reading is told next to the answers that came
-        results: list[dict] = []
-        for i, sid in enumerate(stream_ids):
-            a = got.streams[sid]
-            full = _reconstruct_h2_response(a["status"], a["headers"], a["body"])
-            results.append({
-                "index": i,
-                "status": a["status"],
-                "response_size": len(full),
-                "sent_offset_ms": 0.0,                  # single packet -> all at once
-                "arrival_ms": a["arrival"],
-                "error": got.problem(sid),
-                "sent": True,
-                **_stored(full, keep),
-            })
-        return _finalize_race(results, error=salvo_error or got.error) | clock
+        # a failure while reading is told next to the answers that came
+        return _finalize_race(rows(), error=salvo_error or got.error) | clock
     except Exception as exc:
-        return _finalize_race([], error=f"{type(exc).__name__}: {exc}") | clock
+        why = f"{type(exc).__name__}: {exc}"
+        return _finalize_race(rows(why) if "started_at" in clock else [], error=why) | clock
     finally:
         try:
             tsock.close()

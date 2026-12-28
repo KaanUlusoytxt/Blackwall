@@ -54,7 +54,7 @@ from blackwall.web.oast_routes import (  # noqa: F401
     MAX_OAST_INTERACTIONS, MAX_OAST_STATUS_INTERACTIONS, MAX_OAST_URLS, OAST_STATE, _oast_add_url, _oast_attribute,
     _oast_scan_evidence, _oast_url_record,
 )
-from blackwall.web.raw_routes import _race_plan, race_requests  # noqa: F401
+from blackwall.web.raw_routes import _race_plan, _race_target, race_requests  # noqa: F401
 from blackwall.web.repeater_routes import (  # noqa: F401
     REPEATER_TABS_MAX, _raw_loose_headers, _repeater_plan, _repeater_target, _structured_as_raw, api_repeater_send,
 )

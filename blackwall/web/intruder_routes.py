@@ -336,6 +336,7 @@ async def _attack(job_id: str) -> None:
                     res["flow_id"] = fid
             except Exception as exc:  # noqa: BLE001 — History is a convenience; the attack results stand
                 job["history_lost"] = job.get("history_lost", 0) + len(batch)
+                agentpolicy.goals.note_lost(flows, min(f["created_at"] for f in flows))
                 logging.getLogger("blackwall.intruder").warning(
                     "intruder %s: %d History rows lost: %s: %s", job_id, len(batch), type(exc).__name__, exc)
 

@@ -314,6 +314,25 @@ def parse_response(data: bytes) -> tuple[Optional[str], Optional[int], Optional[
     return version, status, reason, headers, body
 
 
+def dechunk_start(body: bytes) -> Optional[bytes]:
+    """The data in the first part of a chunked body that was cut somewhere, or None when that is not what this is: odd
+    framing must be seen as it arrived."""
+    out, pos = bytearray(), 0
+    while pos < len(body):
+        le = body.find(b"\r\n", pos)
+        if le == -1:                                     # cut in a size line
+            return bytes(out) if pos and len(body) - pos < 1024 else None
+        size = raw._chunk_size(body[pos:le])
+        if not size:                                     # (0: the end, so not cut here)
+            return None
+        out += body[le + 2:le + 2 + size]
+        pos = le + 2 + size
+        if not b"\r\n".startswith(body[pos:pos + 2]):
+            return None
+        pos += 2
+    return bytes(out)
+
+
 def dechunk(body: bytes) -> Optional[tuple[bytes, list[str]]]:
     """(data, what else the framing carried: extensions and trailers) of a chunked body, or None unless it is
     complete, well formed and the last thing on the connection: anything else must be seen as it arrived."""

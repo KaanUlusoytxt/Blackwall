@@ -5,16 +5,18 @@ Also what a run sent that History does not store (``UNSTORED``): ``proof.goal`` 
 from __future__ import annotations
 
 import json
+import re
 import time
-from typing import Optional
+from typing import Iterable, Optional
 
-from blackwall.agentpolicy.runs import _lock, _runs, _running_jobs
+from blackwall.agentpolicy.runs import _lock, _runs, _running_jobs, current, owner_key
 
 MAX_GOALS = 256
 MAX_CHECKS = 25                         # goal checks of one token: each may read the whole History of the run
 MAX_UNSTORED = 2 * 1024 * 1024          # characters of call bodies kept per token
 # Calls whose requests (or served content) leave no row, or not every row, in History. A race is not one of them: an
-# agent's race stores every request that left, and hands over the text itself when it cannot (``note_unstored``).
+# agent's race stores every request that left. What a sender puts on the wire beside its rows it hands over itself:
+# ``note_sent`` (a TLS name, a part of the head no row has a place for), ``note_lost`` (rows that could not be written).
 UNSTORED = frozenset({"exploit_server", "crawl", "discover_content", "probe_hosts"})
 _goals: dict[str, dict] = {}
 _unstored: dict[str, list[tuple[str, float, str]]] = {}      # key -> (owner, when, call body)
@@ -87,6 +89,29 @@ def note_unstored(key: str, owner: str, when: float, texts: list[str]) -> None:
                 kept.append((owner, 0.0, ""))            # (a marker: not everything is known)
             else:
                 kept.append((owner, when, text))
+
+
+def note_sent(texts: Iterable[str], when: float) -> None:
+    """``note_unstored`` for the agent call in progress; nothing for a person's."""
+    if (who := current.get()) and (texts := [t for t in dict.fromkeys(texts) if t]):
+        note_unstored(who[0], owner_key(*who), when, texts)
+
+
+def note_lost(flows: Iterable[dict], when: float) -> None:
+    """The requests of ``flows`` (``db.insert_flow`` arguments), sent by the agent call in progress but not in History."""
+    note_sent(("\n".join([f"{f['method']} {f['url']}", *(f"{k}: {v}" for k, v in f["req_headers"]), "",
+                          (f["req_body"] or b"").decode("utf-8", "replace")]) for f in {id(f): f for f in flows}.values()), when)
+
+
+_PLAIN_LINE = re.compile(rb"\S+ \S+ HTTP/1\.[0-9]")
+
+
+def beside_row(wire: bytes) -> list[str]:
+    """What of an HTTP/1.1 request sent as written its History row has no field for: a request line that is more than
+    method, target and version, and header lines without a colon."""
+    line, *headers = wire.partition(b"\r\n\r\n")[0].split(b"\r\n")
+    rest = ([] if _PLAIN_LINE.fullmatch(line) else [line]) + [h for h in headers if b":" not in h]
+    return [r.decode("utf-8", "replace") for r in rest]
 
 
 def unstored(key: str, owner: str, before: float) -> tuple[list[str], bool]:

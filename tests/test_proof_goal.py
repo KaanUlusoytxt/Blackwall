@@ -407,6 +407,66 @@ def test_text_sent_without_a_history_row_counts(agent_api, web):
 
 
 # ---- text worked out from differences between answers
+@pytest.mark.parametrize("line, header", [("GET / HTTP/" + FAKE, ""), ("GET / HTTP/1.1", FAKE + "\n")])
+def test_text_in_a_part_of_the_head_that_has_no_field_in_history(agent_api, line, header):
+    """Repeater sends the head as written; a row has no place for the version, nor for a line without a colon."""
+    from test_agent_containment import Srv
+    seen = []
+
+    def respond(req):
+        seen.append(req)
+        return Srv.reply(seen[0])                                             # a page that shows an earlier request
+    srv = Srv("127.0.0.1", respond)
+    srv.origin = f"http://127.0.0.1:{srv.port}"
+    agent_api.headers["X-Blackwall-Agent-Run"] = f"test-{time.time_ns()}"
+    config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["127.0.0.1"]))
+    policy = config.load().get("agent_policy")
+    config.save(dict(config.load(), agent_policy={"agent_policy_rev": 2, "approval": {"unsafe_methods": "allow"}}))
+    try:
+        r = agent_api.post("/api/repeater/send", json={"target": srv.origin, "raw": f"{line}\nHost: 127.0.0.1\n{header}\n"})
+        assert r.status_code == 200 and FAKE.encode() in seen[0], r.text
+        assert FAKE not in json.dumps([r.json()["url"], r.json()["req_headers"]])
+        ok, why = _check(agent_api, srv, _flow(agent_api, srv.origin + "/x"))
+        assert not ok and "History does not hold" in why
+    finally:
+        config.save(dict(config.load(), agent_policy=policy))
+        srv.sock.close()
+
+
+def test_text_of_a_request_that_could_not_be_stored(agent_api, web, monkeypatch):
+    web.page = lambda *a: FAKE
+
+    def full(*a, **k):
+        raise __import__("sqlite3").OperationalError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr("blackwall.web.repeater_routes.project.recording", full)
+        r = agent_api.post("/api/repeater/send", json={"method": "GET", "url": web.origin + "/?q=" + quote(FAKE)})
+    assert r.json()["id"] is None
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"))
+    assert not ok and "History does not hold" in why
+
+
+def test_text_of_intruder_rows_that_could_not_be_stored(agent_api, web, monkeypatch):
+    web.page = lambda *a: FAKE
+
+    def full(*a, **k):
+        raise OSError("disk full")
+    with monkeypatch.context() as m:
+        m.setattr("blackwall.web.intruder_routes._intruder_flush", full)
+        r = agent_api.post("/api/intruder/start", json={
+            "request_text": "GET /?q=§a§ HTTP/1.1\nHost: 127.0.0.1\n\n", "scheme": "http", "host": "127.0.0.1",
+            "port": web.server_address[1], "payload_sets": [[quote(FAKE)]]})
+        assert r.status_code == 200, r.text
+        for _ in range(100):
+            job = agent_api.get(f"/api/intruder/status/{r.json()['job_id']}").json()
+            if job["state"] != "running":
+                break
+            time.sleep(0.05)
+    assert job["state"] != "running"
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"))
+    assert not ok and "History does not hold" in why
+
+
 def test_an_inferred_text_is_only_ever_a_claim(agent_api, web):
     web.page = lambda path, *a: "yes" if "1%3D1" in path else "no"
     a, b = (_flow(agent_api, web.origin + "/?q=" + quote(x)) for x in ("1=1", "1=2"))

@@ -73,7 +73,7 @@ def get_history(
         source: only flows recorded by this source (optional), e.g. "proxy" for the human's browser traffic.
         exclude_sources: drop flows of these sources (optional), e.g. ["authz", "intruder"].
             Sources: proxy (the human's browser / proxy traffic), agent-proxy (the agent listener: your
-            browser_* window, a caged agent's own client), blocked, repeater, intruder, authz, scanner,
+            browser_* window, a caged agent's own client), blocked, repeater, intruder, race, authz, scanner,
             crawler, crawler-js, discovery, dom-scan, probe, exploit, proof, mcp, import, ws-repeater.
     """
     engine._check_blackwall_running()

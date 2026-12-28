@@ -13,7 +13,9 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, project, raw, rawrequest, session, tools, wsclient
+from blackwall import (
+    agentpolicy, config, db, hostguard, httpsend, netguard, project, raw, rawrequest, session, tools, wsclient,
+)
 from blackwall.web.common import TwoLanguageError, _agent_names_or_403, _require_scope, _scope_hook, _url_port, other_project
 
 router = APIRouter()
@@ -129,6 +131,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     notes = ["sent verbatim over a socket — " + "; ".join(reasons),
              "this mode does not apply session rules, cookie jar, plugins, upstream proxy or redirects"]
     started = time.time()
+    agentpolicy.goals.note_sent(agentpolicy.goals.beside_row(wire), started)
     error: Optional[str] = None
     data = b""
     try:
@@ -166,6 +169,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
         )
         return db.get_flow(conn, flow_id)
     detail = _recorded(store)
+    if detail["id"] is None:
+        agentpolicy.goals.note_lost([dict(method=method, url=target, req_headers=sent_headers, req_body=body)], started)
     detail["session_notes"] = notes
     try:                                                      # as httpsend.render_sent shows it
         detail["sent_raw"] = wire.decode("utf-8")
@@ -381,6 +386,10 @@ def _repeater_send(reqdata: RepeaterRequest):
             ))
         return detail
     detail = _recorded(store)
+    if detail["id"] is None:
+        agentpolicy.goals.note_lost(
+            [dict(method=method, url=sent_url, req_headers=headers, req_body=body)] if resp is None or not resp.history
+            else _hop_flows([*resp.history, resp], started), started)
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
     detail.update(_host_info(pre))

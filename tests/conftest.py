@@ -161,12 +161,14 @@ class H2Server:
         self.requests: list[list[tuple[bytes, bytes]]] = []
         self.bodies: dict[bytes, bytes] = {}          # :path -> request body
         self.end_stream_reads: list[int] = []         # which recv() delivered each END_STREAM
+        self.max_streams: int | None = None           # MAX_CONCURRENT_STREAMS of its SETTINGS
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self) -> None:
         import h2.config
         import h2.connection
         import h2.events
+        import h2.settings
 
         while True:
             try:
@@ -181,6 +183,9 @@ class H2Server:
             # Inbound validation off: tests send deliberately malformed headers.
             h2c = h2.connection.H2Connection(h2.config.H2Configuration(
                 client_side=False, validate_inbound_headers=False, normalize_inbound_headers=False))
+            if self.max_streams is not None:
+                h2c.local_settings = h2.settings.Settings(client=False, initial_values={
+                    h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: self.max_streams})
             h2c.initiate_connection()
             conn_sock.sendall(h2c.data_to_send())
             paths: dict[int, bytes] = {}

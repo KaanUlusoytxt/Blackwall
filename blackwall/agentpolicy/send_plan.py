@@ -272,19 +272,19 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
+AGENT_MAX_RACE_TIMEOUT = 30.0  # seconds an agent's race may wait for a connection, and for an answer
+AGENT_MAX_RACE_IDLE = 10.0    # ... and for more of an answer that has begun
 AGENT_MAX_RACE = 30           # most requests an agent's race sends at once, copies counted
 
 
 def _plan_race(m) -> tuple[int, list[dict], dict]:
-    from blackwall import tools
     eng = _engine()
     try:
         texts, _parsed, single, copies = eng._race_plan(m)
     except (ValueError, TypeError, AttributeError) as exc:
         raise BadArgs(str(exc))
-    host, port = tools.clean_host(m.host, m.port)
-    scheme = "https" if (m.tls or m.sync_mode == "single-packet") else "http"
-    connect = _connect(scheme, host or "?", port or (443 if scheme == "https" else 80))
+    scheme, host, port = eng._race_target(m)
+    connect = _connect(scheme, host or "?", port)
     single_packet, sni = m.sync_mode == "single-packet", (m.sni or "").strip()
     extras = _Extras("race", m.use_jar, plugins_run=not single_packet)
     facts = [_fact_from_text(t, connect, cfg=extras.cfg) for t in texts]
@@ -298,6 +298,11 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
     cost = len(texts) * copies
     if cost > AGENT_MAX_RACE:
         raise RuleRefused(f"{cost} requests at once; an agent's race may send at most {AGENT_MAX_RACE}")
+    for name, value, least, most in (("timeout", m.timeout, 0.1, AGENT_MAX_RACE_TIMEOUT),
+                                     ("read_idle", m.read_idle, 0.01, AGENT_MAX_RACE_IDLE),
+                                     ("prefix_delay_ms", m.prefix_delay_ms, 0, AGENT_MAX_DELAY_MS)):
+        if not least <= value <= most:                  # (NaN is refused too)
+            raise RuleRefused(f"{name}={value:g}: an agent's race takes {least:g} to {most:g}")
     if copies > 1:                                      # the single request is sent ``copies`` times
         facts = [dict(f) for f in facts for _ in range(copies)]
     summ = {"connect": connect, "groups": len(texts), "copies": copies, "sync_mode": m.sync_mode,

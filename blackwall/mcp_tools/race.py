@@ -15,7 +15,6 @@ from blackwall.mcp_tools.render import _agent_body, _binary_label, _clip, _mask_
 from blackwall.mcp_tools.send import _header_pairs, _jar_added, _response_header_filter, _session_from_flow
 
 RACE_MAX_BODY_CHARS = 10_000        # per answer shown; get_flow has the rest
-RACE_MAX_TIMEOUT = 30.0
 _REQUEST_KEYS = {"url", "method", "headers", "body", "body_base64", "session_from_flow_id"}
 
 
@@ -63,13 +62,15 @@ def run_race(
 
     Either one request `copies` times, or the different requests in `requests` once each; at most 30
     requests in one call. All go to the same scheme, host and port, which must be in
-    BLACKWALL_ALLOWED_HOSTS; when one of them is refused, none is sent. Every request counts against your
-    budget. A human must approve a race by default ("pending approval": nothing was sent). On a host with a
-    rate limit the call first waits until all its requests fit. Redirects are not followed.
+    BLACKWALL_ALLOWED_HOSTS; when one of them is refused, none is sent or charged. Otherwise every request
+    counts against your budget, also when the connection fails. A human must approve a race by default
+    ("pending approval": nothing was sent). On a host with a rate limit the call first waits until all its
+    requests fit. Redirects are not followed.
 
     The result: `groups` counts the answers by status and body length (`different_bodies`: how many
     different bodies those have), `answers` shows up to 5 of them, one of each group first, `results` has one
-    row per request with its History `flow_id` (get_flow, a finding's flow_ids and proof). `timing` says how
+    row per request with its History `flow_id` (get_flow, a finding's flow_ids and proof; none for a request that
+    never left). `length_at_least`: the answer was too long to be read whole. `timing` says how
     close together the requests were released, measured in Blackwall: the network and the target can still
     spread them.
 
@@ -91,7 +92,7 @@ def run_race(
         session_from_flow_id: History flow whose session headers (Cookie, Authorization, CSRF/XSRF) are used,
             by send_request's rules: same origin only, your own headers win, bot-check cookies left out.
         use_jar: True = add missing cookies from Blackwall's shared cookie jar (default False).
-        timeout: seconds to wait for connecting and for each answer (at most 30).
+        timeout: seconds to wait for connecting and for each answer (0.1 to 30).
         max_body_chars: clip each body in `answers` (1 to 10000; get_flow has the whole one).
         response_headers: which headers `answers` carry: "all" (default), "none" or a list of names.
         reveal_set_cookie: True = show the real Set-Cookie values (default «N chars»), see send_request.
@@ -100,10 +101,10 @@ def run_race(
     keep_headers = _response_header_filter(response_headers)
     if http_version not in ("1.1", "2"):
         raise ValueError('http_version must be "1.1" or "2"')
-    if not 0 < timeout <= RACE_MAX_TIMEOUT:
-        raise ValueError(f"timeout must be more than 0 and at most {RACE_MAX_TIMEOUT:g} seconds")
     from blackwall import httpsend
-    from blackwall.agentpolicy import AGENT_MAX_RACE      # the one limit (the engine enforces it too)
+    from blackwall.agentpolicy import AGENT_MAX_RACE, AGENT_MAX_RACE_TIMEOUT      # (the engine enforces both too)
+    if not 0.1 <= timeout <= AGENT_MAX_RACE_TIMEOUT:
+        raise ValueError(f"timeout must be 0.1 to {AGENT_MAX_RACE_TIMEOUT:g} seconds")
     shared = {"url": url, "method": method, "headers": headers, "session_from_flow_id": session_from_flow_id}
     if requests is None:
         if not 1 <= copies <= AGENT_MAX_RACE:
@@ -188,14 +189,18 @@ def _race_result(data: dict, http_version: str, asked: int, max_body_chars: int,
     kinds: dict = {}
     for r in answered:
         kinds.setdefault((r["status"], r.get("length")), []).append(r)
-    groups = [{"status": s, "length": n, "count": len(g), "different_bodies": len({r.get("body_id") for r in g})}
+    groups = [{"status": s, "length": n, **({"length_at_least": True} if any(r.get("at_least") for r in g) else {}),
+               "count": len(g), "different_bodies": len({r.get("body_id") for r in g})}
               for (s, n), g in sorted(kinds.items(), key=lambda kv: -len(kv[1]))]
     warnings = []
     if data.get("error"):
         warnings.append(str(data["error"]))
     if len(sent) < asked:
         warnings.append(f"{asked - len(sent)} of {asked} requests were not sent" + (
-            ": the others did not wait for them and may have gone out one after the other" if sent else ""))
+            ": the others did not wait for them and may have gone out one after the other" if released and http_version != "2"
+            else ""))
+    if part := sum(r.get("sent_offset_ms") is None for r in sent):
+        warnings.append(f"{part} of {asked} requests were sent only in part")
     failed = Counter(str(r["error"]) for r in rows if r.get("error") and r["error"] != data.get("error"))
     warnings += [f"{n} x {e}" for e, n in failed.most_common(5)]
     if data.get("not_stored"):
@@ -236,6 +241,7 @@ def _race_result(data: dict, http_version: str, asked: int, max_body_chars: int,
         "answers": answers,
         "results": [{
             "index": r["index"], "request": r.get("label"), "status": r.get("status"), "length": r.get("length"),
+            **({"length_at_least": True} if r.get("at_least") else {}),
             "answer_ms": (round(r["arrival_ms"] - r["sent_offset_ms"], 1)
                           if r.get("arrival_ms") is not None and r.get("sent_offset_ms") is not None else None),
             "flow_id": r.get("flow_id"), **({"error": r["error"]} if r.get("error") else {}),
