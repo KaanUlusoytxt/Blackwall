@@ -56,7 +56,7 @@ def test_the_agents_summary_stays_whole_too():
                  "Cookie: sid=opensesame"):
         out = r.summary(text)
         assert "[redacted]" in out and "opensesame" not in out and "9f8e" not in out
-    assert "redactor.summary(state.summary)" in Path(hunt_agent.__file__).read_text(encoding="utf-8")
+    assert "redactor.summary(_attempt_text(state, 1))" in Path(hunt_agent.__file__).read_text(encoding="utf-8")
 
 
 def test_findings_json_lists_proven_findings_first(tmp_path):

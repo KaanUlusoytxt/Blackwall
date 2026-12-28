@@ -1038,3 +1038,235 @@ def test_the_tool_checks_hold_in_a_continued_turn(chat):
                          (await options.can_use_tool(name, {}, None)).behavior))
     chat([probe, *tool_msgs(), said(), result_msg()], [probe, finish_now, result_msg()])
     assert seen == [(True, "deny"), (True, "deny"), (False, "allow")] * 2
+
+
+# ===== a second attempt at the goal =========================================================================
+ROOM = {"requests": {"used": 10, "limit": 100}, "duration_s": {"used": 5, "limit": 3600}}
+
+
+@pytest.fixture
+def tries(env, monkeypatch):
+    """Like ``chat``, for a run with a goal: one script (a list of messages per prompt) per conversation."""
+    orig = ha.build_options
+
+    def go(*scripts, status=ROOM, **kw):
+        a = args_for(env, max_turns=kw.pop("max_turns", 100))
+        vars(a).update({"goal": "read the note of the second account", "max_usd": 5.0} | kw)
+        got = SimpleNamespace(prompts=[], options=[], closed=0, a=a, state=None)
+        monkeypatch.setattr(ha, "fetch_engine_status", lambda env=None, report=False: status)
+
+        def spy(args, findings, state, env=None):
+            got.state = state
+            return orig(args, findings, state, env=env)
+        monkeypatch.setattr(ha, "build_options", spy)
+
+        async def q(*, prompt, options):
+            assert got.closed == len(got.options)          # the conversation before is closed
+            turns = iter(scripts[len(got.options)])
+            got.options.append(options)
+            got.prompts.append([])
+            try:
+                async for p in prompt:
+                    got.prompts[-1].append(p["message"]["content"])
+                    for m in next(turns):
+                        if callable(m):
+                            m = await m(got.state, options)
+                            if m is None:
+                                continue
+                        yield m
+            finally:
+                await asyncio.sleep(0)
+                got.closed += 1
+        got.code = ha.run(a, query_fn=q)
+        got.result = load(a, "result.json")
+        got.report = open(os.path.join(a.out, "report.md")).read()
+        got.lines = [json.loads(x) for x in open(os.path.join(a.out, "transcript.jsonl"))]
+        return got
+    return go
+
+
+def gives_up(summary="nothing worked", tried="looked at every form"):
+    async def f(state, options):
+        state.finished, state.summary, state.goal_tried = True, summary, tried
+    return f
+
+
+async def reaches(state, options):
+    state.finished = state.goal_reached = True
+    state.goal_evidence_flow_id, state.goal_evidence_text = 7, "the note"
+
+
+FIRST = [[*tool_msgs(2), gives_up(), said(), result_msg(num_turns=3, total_cost_usd=1.0)]]
+
+
+def test_a_second_attempt_starts_clean_and_adds_up(tries):
+    g = tries(FIRST, [[*tool_msgs(1), reaches, said(), result_msg(num_turns=2, total_cost_usd=0.5)]])
+    r = g.result
+    assert g.code == 0 and r["stop_reason"] == "done" and r["goal_reached"] is True and r["attempts"] == 2
+    assert len(g.prompts) == 2 and g.prompts[0] == g.prompts[1] and len(g.prompts[0]) == 1        # the same first prompt, no more
+    assert "nothing worked" not in g.prompts[1][0] and not getattr(g.options[1], "resume", None)
+    assert r["turns"] == 5 and r["cost_usd"] == 1.5 and r["usage"]["input_tokens"] == 20 and "cost_incomplete" not in r
+    assert (g.options[0].max_turns, g.options[1].max_turns) == (100, 97)
+    assert (g.options[0].max_budget_usd, g.options[1].max_budget_usd) == (5.0, 4.0)
+    one, two = r["attempt_log"]
+    assert (one["attempt"], one["stop_reason"], one["turns"], one["cost_usd"], one["goal_reached"]) == (1, "done", 3, 1.0, False)
+    assert (two["attempt"], two["stop_reason"], two["turns"], two["cost_usd"], two["goal_reached"]) == (2, "done", 2, 0.5, True)
+    assert "- Attempts, each in a new conversation: 2" in g.report and "Attempt 1: done, 3 turns, $1.0000" in g.report
+    assert "nothing worked" in g.report                         # what the first one said is kept
+    assert [x["attempt"] for x in g.lines if x["_type"] == "AttemptStart"] == [1, 2]
+
+
+def test_a_stop_without_finish_leads_to_a_second_attempt_and_the_state_is_new(tries):
+    seen = []
+
+    async def look(state, options):
+        guard = options.hooks["PreToolUse"][0].hooks[0]
+        seen.append((state.finished, state.continuations, state.goal_rejects, state.declined, state.goal_claim_pushed, state.goal_tried,
+                     await guard({"tool_name": "mcp__blackwall__send_request"}, "i", None) == {},
+                     bool(await guard({"tool_name": "Bash"}, "i", None)), (await options.can_use_tool("Bash", {}, None)).behavior))
+
+    async def claims(state, options):
+        state.goal_rejects, state.goal_claim_pushed = 4, True
+        state.goal_claim = {"text": "maybe", "kind": "inferred", "flow_ids": [1], "method": "", "matches": True}
+        state.goal_verify_note = "in no answer"
+    g = tries([[look, *tool_msgs(), claims, said(), result_msg()]] + [[said(), result_msg()]] * 2,
+              [[look, *tool_msgs(), said(), result_msg()], [gives_up("two", ""), result_msg()]])
+    assert seen == [(False, 0, 0, "", False, "", True, True, "deny")] * 2
+    r = g.result
+    assert g.code == 0 and r["continuations"] == 3 and [e["continuations"] for e in r["attempt_log"]] == [2, 1]
+    assert r["attempt_log"][0]["stop_reason"] == "error" and "without a tool call" in r["attempt_log"][0]["note"]
+    assert r["goal_claim"] == "maybe" and r["goal_note"] == "in no answer"           # of the run: kept
+
+
+def test_attempts_are_bounded_and_one_is_the_old_behaviour(tries):
+    g = tries(FIRST, attempts=1)
+    assert g.code == 0 and g.result["attempts"] == 1 and g.result["no_new_attempt"] is None and "Attempt" not in g.report
+    assert g.result["goal_attempts"] == "looked at every form"
+    g = tries(*[FIRST] * 9)
+    assert g.result["attempts"] == ha.DEFAULT_ATTEMPTS == 2
+    g = tries(*[FIRST] * 9, attempts=3, max_usd=50.0)
+    assert g.result["attempts"] == 3 and g.result["turns"] == 9 and g.result["cost_usd"] == 3.0
+    assert g.result["goal_attempts"].count("looked at every form") == 3
+
+
+@pytest.mark.parametrize("attempts, goal, ok", [(0, "g", False), (4, "g", False), (2, None, False), (1, None, False), (3, "g", True)])
+def test_the_number_of_attempts_is_checked(attempts, goal, ok):
+    if ok:
+        assert ha.resolve_attempts(attempts, goal) == attempts
+    else:
+        with pytest.raises(ValueError, match="--attempts"):
+            ha.resolve_attempts(attempts, goal)
+    assert (ha.resolve_attempts(None, None), ha.resolve_attempts(None, "g")) == (1, 2)
+
+
+def test_without_a_goal_nothing_changes(tries):
+    g = tries(FIRST, goal=None)
+    assert g.code == 0 and len(g.prompts) == 1 and not {"attempts", "attempt_log", "no_new_attempt"} & set(g.result)
+    assert not [x for x in g.lines if x["_type"] == "AttemptStart"]
+
+
+def test_a_reached_goal_ends_the_run(tries):
+    g = tries([[*tool_msgs(), reaches, result_msg()]])
+    assert g.result["attempts"] == 1 and g.result["goal_reached"] and g.result["no_new_attempt"] is None
+
+
+@pytest.mark.parametrize("kw, why", [
+    ({"max_turns": 4}, "75 %"), ({"max_usd": 1.3}, "76 %"),
+    ({"status": {"requests": {"used": 75, "limit": 100}}}, "75 %"), ({"status": {"duration_s": {"used": 80, "limit": 100}}}, "80 %"),
+    ({"status": {}}, "did not say"), ({"status": ROOM | {"goal": {"reached": True}}}, "holds the goal"),
+])
+def test_no_second_attempt_without_room(tries, kw, why):
+    g = tries(FIRST, **kw)
+    assert g.code == 0 and g.result["attempts"] == 1 and why in g.result["no_new_attempt"] and why in g.report
+
+
+def test_no_second_attempt_when_the_cost_is_unknown_or_nothing_was_tried(tries):
+    g = tries([[*tool_msgs(), gives_up(), result_msg(total_cost_usd=None)]])
+    assert g.result["attempts"] == 1 and "cost" in g.result["no_new_attempt"]
+    g = tries([[*tool_msgs(), said(), result_msg()], [*tool_msgs(), gives_up(), result_msg(total_cost_usd=None)]])
+    assert g.result["attempts"] == 1 and "cost" in g.result["no_new_attempt"] and g.result["cost_incomplete"] is True
+    g = tries([[*tool_msgs(1, "mcp__hunt__finish"), gives_up("I will not do this"), result_msg()]])
+    assert g.result["attempts"] == 1 and "did not use the target tools" in g.result["no_new_attempt"]
+
+
+@pytest.mark.parametrize("script", [
+    [*tool_msgs(), result_msg(stop_reason="refusal", result="API Error: safeguards flagged this message")],
+    [*tool_msgs(), note("informational", content=STOPPED), said("I stop."), result_msg()],
+    [*tool_msgs(), note("informational", content=STOPPED), *tool_msgs(1, "mcp__hunt__finish"), gives_up(), result_msg()],
+    [note("model_refusal_fallback", content="safeguards flagged this session"), *tool_msgs(3), gives_up(), result_msg()],
+], ids=["refusal", "cli-retry", "then-finish", "then-work"])
+def test_a_refusal_is_never_answered_with_a_new_conversation(tries, script):
+    g = tries([script])
+    assert g.result["attempts"] == 1 and "declined for safety reasons" in g.result["no_new_attempt"]
+
+
+@pytest.mark.parametrize("last, code", [
+    (result_msg(subtype="error_max_turns", is_error=True), 3), (result_msg(subtype="error_max_budget_usd", is_error=True), 2),
+    (result_msg(is_error=True, api_error_status=500, result="overloaded"), 1), (result_msg(is_error=True), 1),
+    (result_msg(terminal_reason="aborted_streaming"), 1), (result_msg(subtype="error_during_execution", is_error=True, errors=["x"]), 1)])
+def test_a_limit_or_an_error_ends_the_run(tries, last, code):
+    g = tries([[*tool_msgs(), last]])
+    assert g.code == code and g.result["attempts"] == 1
+
+
+def test_an_exception_an_interrupt_and_the_time_limit_end_the_run(tries):
+    async def boom(state, options):
+        raise RuntimeError("the CLI is gone")
+
+    async def ctrl_c(state, options):
+        os.kill(os.getpid(), signal.SIGINT)
+        await asyncio.sleep(5)
+
+    async def swallowed(state, options):            # a library that eats the cancellation
+        os.kill(os.getpid(), signal.SIGINT)
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            pass
+
+    async def slow(state, options):
+        await asyncio.sleep(20)
+    for item, code in ((boom, 1), (ctrl_c, 4), (swallowed, 4)):
+        g = tries([[*tool_msgs(), item, gives_up(), result_msg()]])
+        assert g.code == code and g.result["attempts"] == 1
+    t0 = time.monotonic()
+    g = tries(FIRST, [[*tool_msgs(), slow]], max_minutes=3 / 60)           # one clock for both
+    assert g.code == 2 and g.result["attempts"] == 2 and time.monotonic() - t0 < 8
+    assert g.result["cost_usd"] == 1.0 and g.result["cost_incomplete"] is True and g.result["attempt_log"][1]["cost_usd"] is None
+
+
+def test_the_turn_limit_holds_across_attempts(tries):
+    asked = []
+
+    async def limit(state, options):
+        hook = options.hooks["PostToolBatch"][0].hooks[0]
+        asked.append((await hook({"hook_event_name": "PostToolBatch"}, None, None)).get("continue_"))
+    g = tries(FIRST, [[*tool_msgs(2), limit, *tool_msgs(1), limit, result_msg(num_turns=3, terminal_reason="hook_stopped")]], max_turns=6)
+    assert asked == [None, False] and g.code == 3 and g.result["turns"] == 6
+    g = tries(FIRST, [[*tool_msgs(30), result_msg()]], max_turns=6)        # a CLI that knows neither limit
+    assert g.code == 3 and g.state.live_turns == 7
+
+
+def test_a_budget_refusal_in_the_second_attempt_ends_the_run(tries):
+    refused = UserMessage(content=[ToolResultBlock(tool_use_id="t0", is_error=True, content=
+                                   "Agent budget exceeded: max_requests=50 (used 50, this call needs 1).")])
+    g = tries(FIRST, [[tool_msgs()[0], refused, gives_up(), result_msg()]], attempts=3)
+    assert g.code == 2 and g.result["attempts"] == 2
+
+
+def test_the_goal_rejects_of_finish_start_anew_but_the_turns_do_not(tries, monkeypatch):
+    """The real finish tool: the second attempt has its own push-backs, and sees what is left of the whole run."""
+    import claude_agent_sdk as sdk
+    tools = {}
+    monkeypatch.setattr(sdk, "create_sdk_mcp_server", lambda name, tools_=tools, **kw: (
+        tools_.update({t.name: t for t in kw["tools"]}), {"type": "sdk", "name": name})[1])
+    said_back = []
+
+    async def quit_(state, options):
+        while not state.finished:
+            r = await tools["finish"].handler({"summary": "s", "approaches_tried": "x" * 30})
+            said_back.append(r["content"][0]["text"])
+    script = [[*tool_msgs(2), quit_, result_msg(num_turns=2)]]
+    g = tries(script, script, max_turns=100)
+    assert g.result["attempts"] == 2 and len(said_back) == 2 * ha.MAX_GOAL_REJECTS
+    assert "98 of 100 turns" in said_back[0] and "96 of 100 turns" in said_back[ha.MAX_GOAL_REJECTS]

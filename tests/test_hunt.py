@@ -799,3 +799,35 @@ def test_hunt_reports_what_the_scope_refused_from_the_engine_only(hunt_env, tmp_
         run = json.loads((tmp_path / name / "run.json").read_text())
         assert run.get("refused_names") == want and not run.get("goal_reached")
         assert ("localhost (12x)" in capsys.readouterr().err) == bool(want)
+
+
+def test_attempts_go_to_the_agent_and_come_back_checked(hunt_env, tmp_path, monkeypatch, capsys):
+    row = {"stop_reason": "done", "turns": 4, "continuations": 0, "cost_usd": 0.1, "duration_s": 3.5, "goal_reached": True, "note": None}
+    forged = [row, {"stop_reason": ["x"], "turns": "9", "cost_usd": 10 ** 400, "note": "n" * 9000, "extra": 1}, row, row, row]
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="g", attempts=77, attempt_log=forged, no_new_attempt="w" * 9000), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "a"), "--goal", "g"]) == 0
+    cmd = hunt_env["args"].cmd
+    assert hunt_agent.parse_args(cmd[cmd.index("blackwall.hunt_agent") + 1:]).attempts == 2 == hunt_env["run_json_at_start"]["limits"]["attempts"]
+    run = json.loads((tmp_path / "a" / "run.json").read_text())
+    assert run["attempts"] == 3 and len(run["no_new_attempt"]) == 500 and "attempts: 3" in capsys.readouterr().err
+    assert not any(e["goal_reached"] for e in run["attempt_log"])                  # (only the engine says that)
+    assert run["attempt_log"][1] == {"attempt": 2, "stop_reason": "error", "turns": None, "continuations": None, "cost_usd": None,
+                                     "duration_s": None, "goal_reached": False, "note": "n" * 500}
+    _engine_says(monkeypatch, goal=GOAL | {"reached": True, "flow_id": 4, "text": "t", "note": "n"})
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="g", attempt_log=[row | {"goal_reached": False}] * 2), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "b"), "--goal", "g", "--attempts", "3"]) == 0
+    assert hunt_env["args"].cmd[hunt_env["args"].cmd.index("--attempts") + 1] == "3"
+    assert [e["goal_reached"] for e in json.loads((tmp_path / "b" / "run.json").read_text())["attempt_log"]] == [False, True]
+
+
+def test_attempts_need_a_goal_and_a_small_number(hunt_env, tmp_path, capsys):
+    assert hunt.main(["https://target.test/", "--attempts", "2"]) == 125
+    assert "--attempts needs --goal" in capsys.readouterr().err
+    for n in ("0", "4"):
+        assert hunt.main(["https://target.test/", "--goal", "g", "--attempts", n]) == 125
+        assert "between 1 and 3" in capsys.readouterr().err
+    assert "args" not in hunt_env
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="x", attempt_log=[{}]), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(tmp_path / "n")]) == 0
+    run = json.loads((tmp_path / "n" / "run.json").read_text())
+    assert "--attempts" not in hunt_env["args"].cmd and not [k for k in (*run, *run["limits"]) if "attempt" in k and not k.startswith("goal")]

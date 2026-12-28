@@ -237,8 +237,8 @@ trusted as written; names there still go through the internal-address guard).
 ```bash
 export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
 blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
-              [--max-minutes 60] [--max-usd 5] [--goal "TEXT"] [--goal-pattern REGEX] [--out DIR] [--engine URL]
-              [--proxy-port N] [--agent-proxy-port N] [--db PATH]
+              [--max-minutes 60] [--max-usd 5] [--goal "TEXT"] [--goal-pattern REGEX] [--attempts N]
+              [--out DIR] [--engine URL] [--proxy-port N] [--agent-proxy-port N] [--db PATH]
 ```
 
 - It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
@@ -277,6 +277,22 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
     `goal_claim_kind: "inferred"`). A text the engine refused is kept there too (`"unconfirmed"`).
   - **Giving up.** `finish` is refused at most 5 times while the goal is not met. A give-up that lists what was tried is
     taken at once when 75 % of the turns, time or requests are used, and any `finish` on the last two turns.
+  - **Attempts.** When the agent ends without reaching the goal, the run starts again in a new conversation, in a new
+    Claude Code process, with the same first prompt: at most `--attempts N` in all (1 to 3, default 2; 1 turns it off;
+    without `--goal` the option is refused). It is told nothing about the attempt before, but its tools still show the run's
+    own History and findings. **No limit starts anew:** turns, cost, time and requests are for all attempts together, and so
+    are the 25 goal checks, the scope, the approvals and every tool check. New for each attempt are only the refused
+    `finish` calls and the "go on" messages (below).
+    There is **no** new attempt when the goal is reached; after an interrupt, an error or a limit; when 75 % of the turns,
+    cost, time or requests are used, or at most two turns are left; when the cost so far is not known or the engine does
+    not say what is left; when the agent used no Blackwall tool; and when a request was **declined for safety reasons** at
+    any time in the run, even if the agent went on after it: a refusal is not worked around with a conversation that does
+    not know of it. (Only refusals the API or Claude Code reports are recognised, not one the model writes in its own words
+    after it has begun to work.)
+    `attempts`, `attempt_log` (stop reason, turns, cost, duration, goal reached, per attempt) and `no_new_attempt` (why one
+    that was left was not used) are in `run.json` and `result.json`; the other fields are of the whole run, and
+    `stop_reason` is how its last attempt ended. In `transcript.jsonl` a line `{"_type": "AttemptStart", "attempt": 2, ...}`
+    begins each attempt.
   - `run.json`, `result.json` and `report.md` record all this, the goal included, secrets masked by the usual rules. When
     the goal was not reached they also list the names and addresses the scope refused to the run, with how often, from the
     engine's audit log (`refused_names`): permissions you could give. Nothing is opened by itself.
@@ -290,7 +306,7 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   request for safety reasons (then `run.json` has `fallback_requests` and the run says so), and at
   most 4 model requests per turn plus 100, 4 GiB of input in all; `model-gate.log` in the run directory lists them. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
 - When the agent stops without calling `finish` and nothing else ended the run, the same conversation goes on with a short
-  general message: at most 3 times, and not after two answers in a row without a tool call. No limit starts anew, and every
+  general message: at most 3 times (in each attempt), and not after two answers in a row without a tool call. No limit starts anew, and every
   tool check stays in force. After a refusal for safety reasons the run is not continued; it ends with that reason.
   `continuations` in `run.json` and `result.json` says how often it happened.
 - The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /

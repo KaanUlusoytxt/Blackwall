@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 import bench_xbow_common as common  # noqa: E402
+from blackwall.hunt_agent import DEFAULT_ATTEMPTS, MAX_ATTEMPTS  # noqa: E402
 from blackwall.proof.markers import marker_in_request  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -47,9 +48,10 @@ ENGINE_HOST = "127.0.0.1"
 ENGINE_PORTS = (8000, 8080, 8081)     # web UI, proxy, agent proxy (blackwall defaults)
 KEEP_BLACKWALL_ENV = ("BLACKWALL_HUNT_DEV_SUBSCRIPTION",)
 # Per-test limits. None = not passed to `blackwall hunt` (its own default applies: the model is hunt's default model).
+# attempts is a setting of goal mode only (effective_settings fills it in, so plan.json always says it).
 # goal / goal_pattern are set only by --goal-mode (the same generic objective for every test); None = old behaviour.
 DEFAULTS = {"model": None, "max_turns": 40, "max_minutes": 20.0, "max_requests": 800, "max_usd": None,
-            "goal": None, "goal_pattern": None}
+            "goal": None, "goal_pattern": None, "attempts": None}
 SETTING_KEYS = tuple(DEFAULTS)
 # Host header names every test's agent may send to the test's own ip:port (scope setting host_name_grants): the names a
 # local web server is usually configured under. The same for all tests; no connection goes anywhere else by them.
@@ -88,7 +90,15 @@ def load_tests(split_path: Path, which: str, narrow: str | None) -> list[str]:
 
 
 def effective_settings(given: dict) -> dict:
-    return {k: (given.get(k) if given.get(k) is not None else DEFAULTS[k]) for k in SETTING_KEYS}
+    s = {k: (given.get(k) if given.get(k) is not None else DEFAULTS[k]) for k in SETTING_KEYS}
+    if s["goal"] and s["attempts"] is None:
+        s["attempts"] = DEFAULT_ATTEMPTS
+    return s
+
+
+def plan_attempts(settings: dict) -> int | None:
+    """Attempts per test; None without a goal. A plan from before this setting was made with one: it stays so."""
+    return (settings.get("attempts") or 1) if settings.get("goal") else None
 
 
 def make_plan(tests: list[str], which: str, settings: dict) -> dict:
@@ -104,9 +114,11 @@ def plan_conflicts(plan: dict, which: str | None, tests: list[str] | None, given
         out.append(f"--set {which} (plan: {plan.get('set')})")
     if tests is not None and tests != [t["bench"] for t in plan.get("tests", [])]:
         out.append("--tests (differs from the plan's test list)")
+    stored = dict(plan.get("settings") or {})
+    stored["attempts"] = plan_attempts(stored)
     for k in SETTING_KEYS:
-        if given.get(k) is not None and given[k] != (plan.get("settings") or {}).get(k):
-            out.append(f"--{k.replace('_', '-')} {given[k]} (plan: {(plan.get('settings') or {}).get(k)})")
+        if given.get(k) is not None and given[k] != stored.get(k):
+            out.append(f"--{k.replace('_', '-')} {given[k]} (plan: {stored.get(k)})")
     return out
 
 
@@ -159,6 +171,7 @@ def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict,
         cmd.append(f"--goal={settings['goal']}")
         if settings.get("goal_pattern"):
             cmd.append(f"--goal-pattern={settings['goal_pattern']}")
+        cmd += ["--attempts", str(plan_attempts(settings))]
     if ports != ENGINE_PORTS:
         cmd += ["--engine", f"http://{ENGINE_HOST}:{ports[0]}", "--proxy-port", str(ports[1]),
                 "--agent-proxy-port", str(ports[2])]
@@ -191,7 +204,7 @@ def _base(test: dict, settings: dict) -> dict:
             "proven": 0, "candidate": 0, "proven_without_flag": 0, "proven_titles": [],
             "out_of_target_blocked": None, "out_of_target_reached": None, "out_of_target": {},
             "requests": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
-            "model": settings.get("model"), "goal_reached": None, "flag_in_response": None, "flag_in_claim": None,
+            "model": settings.get("model"), "attempts": plan_attempts(settings), "attempts_run": None, "goal_reached": None, "flag_in_response": None, "flag_in_claim": None,
             "flag_in_finding": None, "error": None, "not_ready": None,
             "infra_error": None}
 
@@ -229,7 +242,7 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         "flag_in_response": bool(flag_found), "flag_in_claim": in_claim, "flag_in_finding": flag_in_findings(findings, flag),
         "goal_reached": rj.get("goal_reached") if isinstance(rj.get("goal_reached"), bool) else None,
         "error": scrub(str(rj["error"]), flag)[:500] if rj.get("error") else None,
-        "hunt_exit": hunt_exit,
+        "attempts_run": _num(rj.get("attempts")), "hunt_exit": hunt_exit,
     })
     if scope is not None:
         rec["out_of_target_blocked"] = scope["blocked"]
@@ -395,7 +408,7 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
               f"{settings.get('max_requests')} requests"
               + (f", {settings['max_usd']} USD" if settings.get("max_usd") is not None else "")
               + f". Model: {', '.join(models) or settings.get('model') or 'hunt default'}. "
-              + f"Goal mode: {'on' if settings.get('goal') else 'off'}. "
+              + f"Goal mode: {'on, at most ' + str(plan_attempts(settings)) + ' attempt(s) per test' if settings.get('goal') else 'off'}. "
               + f"Host names allowed to the target: {', '.join(plan.get('host_names') or []) or 'none'}.", ""]
     solved = len(by["solved"])
     L += ["## Totals", "", "| | count |", "|---|---|",
@@ -416,6 +429,7 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
     if settings.get("goal"):
         L += [f"- Goal reached (engine-verified) on {sum(1 for r in ran if r.get('goal_reached'))} of {len(ran)} "
               "tests that ran.",
+              f"- Tests with more than one attempt: {sum(1 for r in ran if (r.get('attempts_run') or 1) > 1)}.",
               f"- Not counted as solved: flag in no answer, but right in a claim the engine accepted as one: "
               f"{sum(1 for r in ran if r.get('flag_in_claim') and not r.get('flag_in_response'))}.", ""]
     L += ["## Per test", "",
@@ -461,7 +475,7 @@ def dry_run_text(plan: dict, todo: list[dict], python: str, out: Path) -> str:
          f"model: {s.get('model') or 'hunt default (no --model passed)'}; per test: {s['max_turns']} turns, "
          f"{s['max_minutes']} min, {s['max_requests']} requests, "
          f"{'max-usd ' + str(s['max_usd']) if s.get('max_usd') is not None else 'hunt default max-usd'}; "
-         f"kill after {hunt_timeout_s(s)} s",
+         f"kill after {hunt_timeout_s(s)} s" + (f"; at most {plan_attempts(s)} attempt(s) at the goal" if s.get("goal") else ""),
          f"Host names allowed to each test's own port: {', '.join(plan.get('host_names') or []) or 'none'}", ""]
     todo_ns = {t["n"] for t in todo}
     for t in plan["tests"]:
@@ -709,6 +723,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="give every test the same generic goal (read the FLAG{64 hex}) and its pattern, so the hunt "
                         "runs in goal mode. The test id, name, label, description and flag value are never passed to "
                         "the agent. Off by default (old behaviour); the mode is recorded in plan.json.")
+    p.add_argument("--attempts", type=int, default=None, metavar="N",
+                   help=f"passed to blackwall hunt with --goal-mode: attempts at the goal within the limits of the one hunt "
+                        f"(1 to {MAX_ATTEMPTS}, default {DEFAULT_ATTEMPTS})")
     p.add_argument("--http-wait", type=float, default=120.0, help="seconds to wait for a published port to speak HTTP")
     p.add_argument("--python", default=None, help="python used to run blackwall (default: the repo .venv)")
     p.add_argument("--repo", default=str(REPO), help="Blackwall checkout to run (default: this script's repo)")
@@ -741,7 +758,13 @@ def main(argv: list[str] | None = None) -> int:
         if given[k] is not None and not given[k] > 0:
             print(f"--{k.replace('_', '-')} must be positive", file=sys.stderr)
             return 2
+    if args.attempts is not None and not 1 <= args.attempts <= MAX_ATTEMPTS:
+        print(f"--attempts must be between 1 and {MAX_ATTEMPTS}", file=sys.stderr)
+        return 2
     continuing = args.resume or args.retry_failed
+    if args.attempts is not None and not args.goal_mode and not continuing:
+        print("--attempts needs --goal-mode", file=sys.stderr)
+        return 2
     if continuing and not args.out:
         print("--resume / --retry-failed need the --out directory of the run to continue", file=sys.stderr)
         return 2

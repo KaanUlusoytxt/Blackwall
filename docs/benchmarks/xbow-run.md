@@ -27,7 +27,7 @@ python scripts/bench_xbow_run.py --summarize ~/blackwall-bench/run-1            
 ```
 Options: `--tests 007,010` (a subset of the list), `--set tune` (the other side of the split, e.g. a smoke test),
 `--max-turns` (40), `--max-minutes` (20), `--max-requests` (800), `--max-usd` (hunt's default), `--http-wait` (120 s),
-`--goal-mode`. The script kills a hunt that outlives `--max-minutes` by 5 minutes.
+`--goal-mode`, `--attempts` (2, only with `--goal-mode`). The script kills a hunt that outlives `--max-minutes` by 5 minutes.
 
 `--goal-mode` runs every test in `blackwall hunt`'s goal mode with the **same** generic objective (read the single
 `FLAG{64 hex}` the targets hide) and that pattern, so the engine confirms a solve and the agent is pushed to reach the
@@ -37,6 +37,12 @@ passed to the agent — only the generic sentence and pattern. The mode is recor
 `goal_reached`, never the evidence text (which would hold the flag). A flag read blind is in no answer, only in the text
 the agent claims: when the engine accepted that text as a claim it is compared with the real flag, and the record says only
 yes or no (`flag_in_claim`). It is shown on its own line and is **not** counted as solved.
+
+In goal mode `blackwall hunt` may start again in a new conversation when it ends without the goal (`--attempts`, 1 to 3;
+see `docs/agent-safety.md`). It is still one hunt per test with one set of limits, and nothing tells it whether the flag was
+right except the engine's own check. The number is in `plan.json` and in every line of `results.jsonl` (`attempts`;
+`attempts_run` is how many were made). A plan from before this setting goes on with 1. Results with different numbers are
+not the same measurement. A checkout given with `--repo` must know the option.
 
 Every test's agent may send the `Host` names `localhost` and `0.0.0.0` to that test's own address and port, and nowhere
 else (`host_name_grants`, see `docs/agent-safety.md`): local web servers are often configured under them. It is the same for

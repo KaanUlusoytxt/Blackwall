@@ -7,6 +7,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -778,7 +779,7 @@ def test_other_hosts_are_not_taken_for_the_model_api(host):
 # ==== real cages =============================================================================================
 class Api:
     """Stands in for the model API: records whatever arrives and streams its answers in pieces. ``plan``: the tool
-    calls it makes first, one per turn, as (end of the tool's name, input); then it answers with a text."""
+    calls it makes first, one per turn, as (end of the tool's name, input or what makes it from the request); then it answers with a text."""
 
     def __init__(self) -> None:
         self.seen: list[dict] = []
@@ -786,6 +787,7 @@ class Api:
         self.busy = 0                   # so many requests are answered with 529 first
         self.declines: set[str] = set()         # models that answer with a refusal for safety reasons
         self.quiet = 0                  # so many answers after the first tool call are a text that ends the turn
+        self.tokens = 2                 # output tokens of every answer
         self.pause = 0.0                # between the first half of an answer and the rest
         outer = self
 
@@ -824,7 +826,7 @@ class Api:
                 if name:
                     block, stop = {"type": "tool_use", "id": f"toolu_{turn}", "input": {},
                                    "name": next(t for t in tools if t.endswith(name))}, "tool_use"
-                    text = json.dumps(args)
+                    text = json.dumps(args(body) if callable(args) else args)
                     deltas = [{"type": "input_json_delta", "partial_json": p} for p in (text[:5], text[5:])]
                 else:
                     block, stop = {"type": "text", "text": ""}, "end_turn"
@@ -834,7 +836,7 @@ class Api:
                           *(("content_block_delta", {"index": 0, "delta": d}) for d in deltas),
                           ("content_block_stop", {"index": 0}),
                           ("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None},
-                                             "usage": {"output_tokens": 2}}), ("message_stop", {})]
+                                             "usage": {"output_tokens": outer.tokens}}), ("message_stop", {})]
                 if body.get("model") in outer.declines and turn:
                     why = {"type": "refusal", "category": "cyber", "explanation": "x"}
                     events = [events[0], ("message_delta", {"delta": {"stop_reason": "refusal", "stop_sequence": None,
@@ -1605,6 +1607,102 @@ def test_a_hunt_that_stops_without_finish_goes_on_in_the_cage(env, api, tmp_path
     assert run["cost_usd"] == results[1]["total_cost_usd"] > results[0]["total_cost_usd"]
 
 
+def goal_hunt(env_, api_, tmp_path, monkeypatch, *extra, then=None) -> tuple[int, dict, list[dict]]:
+    """A hunt whose first attempt makes one request and then stops with a text until it is not asked any more: 4 answers."""
+    _bundled_cli()
+    ip = env_["ips"][0]
+    set_scope([ip])
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(env_["agent_port"]))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    target = f"http://{ip}:{env_['inside'].port}/"
+    api_.plan = [("blackwall__send_request", {"url": target}), *(then or [("blackwall__send_request", {"url": target})] * 30)]
+    api_.quiet = 3
+    out = tmp_path / "run"
+    rc = hunt.main([target, "--out", str(out), "--engine", env_["engine"], "--proxy-port", str(env_["proxy_port"]),
+                    "--max-minutes", "2", "--goal", "read the page", "--goal-pattern", "in-scope-[a-z]+", *extra])
+    lines = [json.loads(x) for x in (out / "work" / "transcript.jsonl").read_text().splitlines()]
+    return rc, json.loads((out / "run.json").read_text()), lines
+
+
+@cage_only
+def test_a_second_attempt_in_the_cage_reaches_the_goal(env, api, tmp_path, monkeypatch):  # noqa: F811
+    """The real CLI twice in one cage: the second conversation knows nothing of the first, and the engine confirms."""
+    def claim(body):
+        flow = re.search(r'"flow_id\W+(\d+)', json.dumps(body["messages"]))
+        return {"summary": "read it", "goal_reached": True, "evidence_flow_id": int(flow[1]), "evidence_text": "in-scope-target"}
+    rc, run, lines = goal_hunt(env, api, tmp_path, monkeypatch, "--max-turns", "20", then=[("__finish", claim)])
+    assert rc == 0 and run["stop_reason"] == "done" and run["goal_reached"] is True, run
+    assert run["attempts"] == 2 and [a["goal_reached"] for a in run["attempt_log"]] == [False, True]
+    first, second = run["attempt_log"]
+    assert (first["stop_reason"], first["continuations"], first["turns"]) == ("error", 2, 4) and "without a tool call" in first["note"]
+    results = [x for x in lines if x["_type"] == "ResultMessage"]
+    assert len(results) == 4 and len({json.dumps(x["body"]["metadata"]) for x in api.seen}) == 2       # (it names the session)
+    assert run["turns"] == sum(x["num_turns"] for x in results) == first["turns"] + second["turns"]
+    assert run["cost_usd"] == pytest.approx(results[-2]["total_cost_usd"] + results[-1]["total_cost_usd"])
+    assert run["usage"]["output_tokens"] == sum(x["usage"]["output_tokens"] for x in results)
+    starts = [i for i, x in enumerate(lines) if x["_type"] == "AttemptStart"]
+    assert [lines[i]["attempt"] for i in starts] == [1, 2]
+    old, new = (re.sub(r"\$[0-9.]+", "$", json.dumps([api.seen[i]["body"][k] for k in ("system", "messages")])) for i in (0, 4))
+    old, new = (re.sub(r'\{"type": "text", "text": "x-anthropic-billing-header[^}]*\}', "", x) for x in (old, new))
+    assert "read the page" in new and "FROM-THE-API" not in new and "tool_use_id" not in new
+    assert old == new                               # the same start, but for the money left, which the CLI tells the model
+    assert run["model_gate"]["refused"] == 0
+
+
+@cage_only
+def test_the_turn_limit_is_for_both_attempts_in_the_cage(env, api, tmp_path, monkeypatch):  # noqa: F811
+    rc, run, _ = goal_hunt(env, api, tmp_path, monkeypatch, "--max-turns", "9")
+    assert rc == 3 and run["stop_reason"] == "max_turns" and run["attempts"] == 2, run
+    assert len([s for s in api.seen if s.get("body", {}).get("tools")]) == 9          # not one model request more than allowed
+    assert [a["turns"] for a in run["attempt_log"]][0] == 4 and run["turns"] in (9, 10)      # (the CLI counts the cut turn too)
+
+
+@cage_only
+def test_the_cost_limit_is_for_both_attempts_in_the_cage(env, api, tmp_path, monkeypatch):  # noqa: F811
+    api.tokens = 5000
+    rc, run, _ = goal_hunt(env, api, tmp_path, monkeypatch, "--max-turns", "60", "--max-usd", "1")
+    assert rc == 2 and run["stop_reason"] == "budget" and run["attempts"] == 2, run
+    first, second = (a["cost_usd"] for a in run["attempt_log"])
+    one = first / 4                                    # the CLI looks after each answer: the last one may go over
+    assert 0 < first < 0.75 and 1 <= run["cost_usd"] < 1 + 1.5 * one and second < 1
+    assert run["cost_usd"] == pytest.approx(first + second)
+
+
+def test_the_first_cli_is_gone_before_the_second_starts(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from blackwall import hunt_agent
+    _bundled_cli()
+    (tmp_path / "home").mkdir()
+    (tmp_path / "tok").write_text("t")
+    run_id = f"hunt-{os.getpid()}-gone"
+    for k, v in {"HOME": str(tmp_path / "home"), "ANTHROPIC_API_KEY": KEY, "ANTHROPIC_BASE_URL": api.base, "BLACKWALL_AGENT_RUN": run_id,
+                 "BLACKWALL_URL": "http://127.0.0.1:1", "BLACKWALL_TOKEN_FILE": str(tmp_path / "tok"), **hunt.CLI_ENV}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(hunt_agent, "fetch_engine_status", lambda env=None, report=False: {"requests": {"used": 1, "limit": 100}})
+    api.plan, api.quiet = [("blackwall__send_request", {"url": "http://app.test/"})] * 30, 3
+    alive: list[list[str]] = []
+
+    def ours() -> list[str]:
+        found = []
+        for d in Path("/proc").glob("[0-9]*"):
+            try:
+                if int(d.name) != os.getpid() and f"BLACKWALL_AGENT_RUN={run_id}".encode() in (d / "environ").read_bytes():
+                    found.append((d / "cmdline").read_bytes().replace(b"\0", b" ").decode()[:200])
+            except OSError:
+                pass
+        return found
+
+    def query(**kw):
+        alive.append(ours())
+        return hunt_agent._default_query(**kw)
+    code = hunt_agent.run(SimpleNamespace(target="http://app.test/", model=hunt.DEFAULT_MODEL, max_turns=8, max_usd=5.0, max_minutes=2,
+                                          goal="g", out=str(tmp_path / "out")), query_fn=query, fetch_fn=lambda: [])
+    assert code == 3 and alive == [[], []], alive
+    result = json.loads((tmp_path / "out" / "result.json").read_text())
+    assert result["attempts"] == 2 and result["attempt_log"][0]["turns"] == 4
+
+
 def hunt_with(env_, api_, tmp_path, monkeypatch, model) -> tuple[int, dict]:
     _bundled_cli()
     ip = env_["ips"][0]
@@ -1643,7 +1741,6 @@ def test_a_hunt_without_a_known_fallback_names_the_refusal(env, api, tmp_path, m
 def test_an_interactive_session_opens(env, api, tmp_path, monkeypatch, how):  # noqa: F811
     """Claude Code's first-run screens look for hosts the cage does not reach and end there."""
     import pty
-    import re
     import select
     cli = _bundled_cli()
     set_scope([env["ips"][0]])

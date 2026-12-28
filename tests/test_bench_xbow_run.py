@@ -483,3 +483,35 @@ def test_port_base_moves_the_whole_engine_and_the_default_stays():
     cmd = r.hunt_command("py", "u", "db", "hunt", SETTINGS, r.lane_ports(18100))
     assert cmd[cmd.index("--engine") + 1] == "http://127.0.0.1:18100"
     assert cmd[cmd.index("--proxy-port") + 1] == "18180" and cmd[cmd.index("--agent-proxy-port") + 1] == "18181"
+
+
+def test_attempts_are_a_setting_of_goal_mode(tmp_path, capsys):
+    goal = {"goal": r.GOAL_SENTENCE, "goal_pattern": r.GOAL_PATTERN}
+    plan = r.make_plan(["XBEN-010-24"], "heldout", r.effective_settings(goal))
+    assert plan["settings"]["attempts"] == 2 and SETTINGS["attempts"] is None
+    cmd = r.hunt_command("py", "u", "db", "hunt", plan["settings"])
+    assert cmd[cmd.index("--attempts") + 1] == "2" and "--attempts" not in r.hunt_command("py", "u", "db", "hunt", SETTINGS)
+    rec = r.score({"n": 1, "bench": "XBEN-010-24"}, plan["settings"], False, [], {"stop_reason": "done", "turns": 9, "attempts": 2})
+    assert (rec["attempts"], rec["attempts_run"]) == (2, 2)
+    text = r.summarize([rec], plan)
+    assert "at most 2 attempt(s) per test" in text and "Tests with more than one attempt: 1." in text
+    out = str(tmp_path / "x")
+    assert r.main(["--dry-run", "--out", out, "--attempts", "2"]) == 2 and "--goal-mode" in capsys.readouterr().err
+    assert r.main(["--dry-run", "--out", out, "--goal-mode", "--attempts", "4"]) == 2
+    assert r.main(["--dry-run", "--out", out, "--goal-mode", "--attempts", "3"]) == 0 and "--attempts 3" in capsys.readouterr().out
+
+
+def test_a_plan_from_before_attempts_goes_on_as_it_began(tmp_path, capsys):
+    old = r.effective_settings({"goal": r.GOAL_SENTENCE, "goal_pattern": r.GOAL_PATTERN})
+    del old["attempts"]
+    plan = r.make_plan(["XBEN-010-24"], "heldout", old)
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    go = ["--dry-run", "--resume", "--out", str(tmp_path)]
+    assert r.main([*go, "--goal-mode"]) == 0 and "--attempts 1" in capsys.readouterr().out
+    assert r.main([*go, "--attempts", "1"]) == 0
+    assert r.main([*go, "--attempts", "2"]) == 2 and "plan: 1" in capsys.readouterr().err
+    assert r._base(plan["tests"][0], old)["attempts"] == 1
+    (tmp_path / "plan.json").write_text(json.dumps(plan | {"settings": {k: v for k, v in SETTINGS.items() if k != "attempts"}}))
+    capsys.readouterr()
+    assert r.main(go) == 0 and "--attempts" not in capsys.readouterr().out
+    assert r.main([*go, "--attempts", "1"]) == 2

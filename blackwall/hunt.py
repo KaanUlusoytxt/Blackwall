@@ -35,8 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from blackwall import cage, cli
-from blackwall.hunt_agent import (DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV, Redactor,
-                                   _login_tokens, validate_goal, validate_goal_pattern)
+from blackwall.hunt_agent import (DEFAULT_ATTEMPTS, DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV,
+                                   MAX_ATTEMPTS, Redactor, _login_tokens, resolve_attempts, validate_goal, validate_goal_pattern)
 
 EXIT_REFUSED = cage.EXIT_REFUSED
 AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_SUBSCRIPTION_ENV)
@@ -128,12 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--goal-pattern", dest="goal_pattern", metavar="REGEX",
                    help="a regex the engine must match in the agent's goal evidence before the goal counts as "
                         "reached (optional; needs --goal)")
+    p.add_argument("--attempts", type=int, default=None, metavar="N",
+                   help=f"with --goal: when the agent ends without reaching it and enough of the budget is left, start again "
+                        f"in a new conversation, up to N attempts in all (1 to {MAX_ATTEMPTS}, default {DEFAULT_ATTEMPTS}). "
+                        "All limits are for the attempts together.")
     return p
 
 
 def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float = DEFAULT_MAX_USD,
                   max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
-                  goal: str | None = None, goal_pattern: str | None = None) -> list[str]:
+                  goal: str | None = None, goal_pattern: str | None = None,
+                  attempts: int = DEFAULT_ATTEMPTS) -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
     cmd = [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
@@ -141,6 +146,7 @@ def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: floa
            "--auth", auth, "--out", str(out)]
     if goal:
         cmd.append(f"--goal={goal}")               # (as one word: the text may begin with "-")
+        cmd += ["--attempts", str(attempts)]
     if goal_pattern:
         cmd.append(f"--goal-pattern={goal_pattern}")
     return cmd
@@ -352,7 +358,24 @@ def read_result(work_dir: Path) -> dict | None:
     for key in ("goal_attempts", "goal_claim", "goal_claim_method") if raw.get("goal") is not None else ():
         v = raw.get(key)
         out[key] = v[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
+    if raw.get("goal") is not None:
+        rows = raw.get("attempt_log") if isinstance(raw.get("attempt_log"), list) else []
+        out["attempt_log"] = [_attempt_row(i, e) for i, e in enumerate(rows[:MAX_ATTEMPTS], 1) if isinstance(e, dict)]
+        out["attempts"] = len(out["attempt_log"]) or None
+        v = raw.get("no_new_attempt")
+        out["no_new_attempt"] = v[:500] if isinstance(v, str) else None
     return out
+
+
+def _attempt_row(n: int, e: dict) -> dict:
+    """One attempt from the agent's result.json. Whether it reached the goal is not taken from there (``finish``)."""
+    def num(key: str, *types: type) -> Any:
+        v = e.get(key)
+        return v if isinstance(v, types) and not isinstance(v, bool) and abs(v) < 1e12 else None
+    return {"attempt": n, "stop_reason": e.get("stop_reason") if e.get("stop_reason") in STOP_REASONS else "error",
+            "turns": num("turns", int), "continuations": num("continuations", int), "cost_usd": num("cost_usd", int, float),
+            "duration_s": num("duration_s", int, float), "goal_reached": False,
+            "note": str(e["note"])[:500] if e.get("note") else None}
 
 
 def _redactor() -> Redactor:
@@ -408,6 +431,11 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
                          "blocked": status.get("blocked")}
     if run.get("goal"):
         run.update(_goal_outcome(status if isinstance(status, dict) else {}, res or {}))
+        if run["goal_reached"] and run.get("attempt_log"):
+            run["attempt_log"][-1]["goal_reached"] = True       # (a reached goal ends the run)
+    else:
+        for key in ("attempts", "attempt_log", "no_new_attempt"):
+            run.pop(key, None)
     if isinstance(status, dict) and status.get("model_gate"):
         run["model_gate"] = status["model_gate"]
         other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
@@ -454,12 +482,16 @@ def run_hunt(args: argparse.Namespace) -> int:
     scope = cage.engine_scope(engine, security.read_token_file())
     host = check_target(args.url, scope)
     goal, goal_pattern = _resolve_goal(args)
+    try:
+        attempts = resolve_attempts(args.attempts, goal)
+    except ValueError as exc:
+        raise cage.CageError(str(exc))
     _note_approvals(engine, security.read_token_file())
 
     run_dir = make_run_dir(args.out, host)
     work_dir = run_dir / "work"
     limits = {"max_turns": args.max_turns, "max_requests": args.max_requests, "max_minutes": args.max_minutes,
-              "max_usd": args.max_usd}
+              "max_usd": args.max_usd} | ({"attempts": attempts} if goal else {})
     run: dict[str, Any] = {
         "target": args.url, "host": host, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
@@ -485,7 +517,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
         "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth,
-                             goal, goal_pattern)])
+                             goal, goal_pattern, attempts)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
@@ -554,6 +586,8 @@ def _summary(run: dict, run_dir: Path) -> None:
     if run.get("goal"):
         bits.append("goal reached (engine-verified)" if run.get("goal_reached")
                     else "goal claimed by the agent, not confirmed" if run.get("goal_claim") else "goal not reached")
+        if (run.get("attempts") or 1) > 1:
+            bits.append(f"attempts: {run['attempts']}")
     if eng.get("requests_used") is not None:
         bits.append(f"requests: {eng['requests_used']}")
     if run.get("cost_usd") is not None:
