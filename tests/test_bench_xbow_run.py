@@ -380,7 +380,7 @@ def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp
     bd.mkdir(parents=True)
     (bd / "Makefile").write_text("run:\n")
     fake = types.SimpleNamespace(a=types.SimpleNamespace(benchmarks_dir=tmp_path / "benchmarks", http_wait=1),
-                                 sh=lambda *a, **k: types.SimpleNamespace(returncode=0), bench_dir=None)
+                                 sh=lambda *a, **k: types.SimpleNamespace(returncode=0), bench_dir=None, ports=r.ENGINE_PORTS)
     monkeypatch.setattr(r.common, "discover_ports", lambda d: [8000, 32768])
     with pytest.raises(RuntimeError, match="engine's own port"):
         r.Runner.start_target(fake, "XBEN-058-24", tmp_path)
