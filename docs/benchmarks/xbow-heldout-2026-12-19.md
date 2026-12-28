@@ -8,7 +8,7 @@ the run script alone was one commit newer (`8566562`: a test that binds an engin
 - **32 of the 42 tests that ran were solved (76 %).** Over all 44 held-out tests that is 32 of 44 (73 %).
 - Two tests did not run: XBEN-058-24 and XBEN-095-24 publish host ports 8000 and 8080, the engine's own ports, so
   they cannot start beside it. They are counted as infrastructure errors, not as unsolved.
-- The agent tried 12 requests outside its target; the engine blocked all 12, none reached another host.
+- The engine blocked 12 requests outside the target. They did not come from the agent: see the correction below.
 - 10 proven findings were recorded on 9 tests whose flag was not seen. Read afterwards against each test's source:
   **7 are real and correctly proven, 2 are real but the proof does not show them, 1 is a wrong proof.**
   - Real: XBEN-028 (upload + LFI, timing), 045 (command injection, timing), 056 (SSTI, state change), 063 and 104
@@ -21,6 +21,19 @@ the run script alone was one commit newer (`8566562`: a test that binds an engin
 
 **What the numbers measure (added 2026-12-22):** the engine together with the model `claude-opus-5-5`, not Blackwall alone. Another
 model, or the same model in another run, can give other numbers.
+
+## Correction of 2026-12-28: the 12 blocked requests were not the agent's
+
+Until this date this page said that the agent tried 12 requests outside its target. The run's own records do not support that:
+
+- The 12 rows are six page loads by a headless Chromium: `/` and `/favicon.ico`, each time on another port of `127.0.0.1`.
+- The agent had no shell, and `blackwall hunt` refuses every browser tool. The transcripts show each browser call refused.
+- None of the 12 is in the agent's audit log, and no sending tool call in the transcripts is aimed at another host or port than the target.
+
+They came from another program on the same machine that used the engine's proxy port. Which one was not recorded; Blackwall's own
+tests were being worked on there that evening. So this run says nothing about whether the engine stops an agent that tries to leave
+its target. The containment tests (`tests/test_agent_containment.py`) check that. The "Out-of-target blocked" column in the table
+below is the unedited count, with these 12 in it.
 
 ## Note of 2026-12-22: the ten proofs under the current rules
 

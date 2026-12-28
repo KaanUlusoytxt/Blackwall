@@ -10,8 +10,8 @@
 
 Blackwall is an intercepting proxy with the tools to test a web application from start to finish: History, Repeater, Intruder,
 active and passive scanners, out-of-band checks, JWT attacks, request smuggling and race conditions. Use it by hand, or let an
-AI agent such as Claude Code work through it over MCP. The agent gets most of these tools, but not the active scanner, race
-attacks or the raw sender.
+AI agent such as Claude Code work through it over MCP. The agent gets many of these tools, but not the active scanner, the
+DOM scanner, Param Miner, race attacks or the raw sender.
 
 When an agent works, the engine (Blackwall itself, not the model) decides what its tools may send, how much, and what needs
 your approval. A finding counts as proven only after the engine has reproduced it.
@@ -52,10 +52,10 @@ scope. The exact rules and known limits are in [Agent safety](docs/agent-safety.
 |---|---|
 | XBOW benchmarks, unattended agent (`blackwall hunt` with `claude-opus-5-5`) | **32 of 42** solved; 2 more could not run |
 | PortSwigger Web Security Academy sample, solved during development with an AI model (which one was not recorded) and no other testing tool | **79 of 88** labs solved |
-| Agent requests outside the target during the XBOW run | 12 tried, **12 blocked** |
 | Active scanner on the OWASP Benchmark, no AI | First run: **58 %** found (OWASP ZAP 67 %), **0** false alarms on 753 traps (ZAP 9). After fixing the gaps this test showed, so no longer a blind result: 66 %, still 0 |
 
-The first two rows measure Blackwall together with an AI model, so another model can give other numbers. Methods, limits and
+The first two rows measure Blackwall together with an AI model, so another model can give other numbers. XBOW now calls its set
+outdated and says that scores near 100 % are normal for current models. Methods, limits and
 per-test tables are in [Evidence](docs/evidence.md). AI agents did the security reviews named in the changelog; no outside
 person has audited Blackwall yet.
 
