@@ -3,6 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## v1.1.3 — 2026-12-28
+
+### Fixed
+
+- Agents: when `send_request` is refused because the address is out of scope, the attempt now appears in the audit log and on "The agent's path". Until now the MCP server refused it without telling the engine, so you did not see that the agent had tried. Other tools (crawl, Intruder, browser and so on) are blocked the same way but do not show the attempt yet.
+
 ## v1.1.2 — 2026-12-28
 
 ### Added

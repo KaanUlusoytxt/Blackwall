@@ -226,6 +226,8 @@ def send_request(
                 r = c.post("/api/repeater/send", json=payload)
                 engine._raise_for(r)
             except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+                if isinstance(exc, engine._OutOfScope):
+                    engine._report_out_of_scope(cur_method, cur_url)
                 if not redirects:
                     raise
                 # a later hop: the response already received (and its flow_id) must not be lost with it

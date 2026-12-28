@@ -11,6 +11,7 @@ name only when the same agent sent the original with ``allow_foreign_host``. The
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 
 import pytest
 
@@ -688,3 +689,65 @@ def test_foreign_name_is_not_sent_when_its_audit_row_cannot_be_written(hlab, mon
     assert r.status_code == 403 and hlab.inn.hits == 0
     r = _send(hlab.api, VHOST)                                             # nothing to audit: unchanged
     assert r.status_code == 200 and hlab.inn.hits == 1
+
+
+@pytest.fixture
+def mcp(hlab, monkeypatch):
+    """The MCP tools against the real engine; ``posts`` = what they sent to it."""
+    from blackwall import mcp_server
+    from blackwall.mcp_tools import engine
+    posts = []
+
+    class Engine:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def get(self, *a, **k):
+            return hlab.api.get(*a, **k)
+
+        def post(self, path, **k):
+            posts.append(k["json"])
+            return hlab.api.post(path, **k)
+    monkeypatch.setattr(engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(engine, "_client", lambda *a, **k: Engine())
+    config.save(dict(config.load(), scope_enabled=True, allowed_hosts=["127.0.0.1"], excluded_hosts=[]))
+    return SimpleNamespace(send_request=mcp_server.send_request, posts=posts)
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+@pytest.mark.parametrize("allowed", ["@scope", "127.0.0.1", "127.0.0.1,out.example"])
+def test_an_out_of_scope_send_request_is_in_the_audit_log(hlab, mcp, monkeypatch, allowed, method):
+    """The MCP server refuses it itself; the user must still see on the agent's map that the agent tried."""
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", allowed)
+    with pytest.raises(ValueError, match="scope|allow-list"):
+        mcp.send_request("http://out.example/x?token=S3CRET", method=method, headers={"Cookie": "sid=S3CRET"})
+    row = _audit(hlab.api)[0]
+    assert row["tool"] == "send_request" and row["decision"] == "blocked-scope" and row["requests"] == 0
+    assert "out.example" in str(row["summary"]) and "S3CRET" not in str(row)
+    assert mcp.posts == [{"method": method, "url": "http://out.example/x?token=S3CRET", "use_jar": False}]
+    assert not [a for a in hlab.api.human.get("/api/agent/approvals").json()["approvals"] if a["status"] == "pending"]
+
+
+def test_a_host_only_the_allow_list_refuses_is_not_sent_to_the_engine(hlab, mcp, monkeypatch):
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "other.test")
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp.send_request(hlab.url)          # in the engine's scope: it would really be sent
+    assert mcp.posts == []
+
+
+def test_a_failed_report_hides_neither_the_refusal_nor_an_earlier_response(hlab, mcp, monkeypatch):
+    from blackwall.mcp_tools import engine
+
+    def refused():
+        raise RuntimeError("429 Agent budget exceeded")
+    monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
+    monkeypatch.setattr(engine, "_engine_scope", refused)
+    with pytest.raises(ValueError, match="allow-list"):
+        mcp.send_request("http://out.example/x")
+    # a redirect out of the allow-list: the first response was received and stays the answer
+    hlab.inn.respond = lambda req: Srv.reply(b"", "302 Found", "Location: http://out.example/y\r\n")
+    out = mcp.send_request(hlab.url, follow_redirects=True)
+    assert out["flow_id"] and out["status"] == 302 and "allow-list" in out["redirect_not_followed"]["reason"]

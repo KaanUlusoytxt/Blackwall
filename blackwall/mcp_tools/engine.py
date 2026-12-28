@@ -85,12 +85,17 @@ def _host_allowed(host: str, scope: Optional[dict] = None) -> bool:
     return False
 
 
+class _OutOfScope(ValueError):
+    """The host is outside the allow-list or the engine's scope (not: a scope that is off or could not be read)."""
+
+
 def _require_allowed(host: str) -> None:
     """Raise if the allow-list is empty or the host is not in it."""
     if _scope_mode():
-        reason = _scope_refusal(host, _engine_scope())
+        scope = _engine_scope()
+        reason = _scope_refusal(host, scope)
         if reason:
-            raise ValueError(reason)
+            raise (_OutOfScope if _scope_excludes(host, scope) else ValueError)(reason)
         return
     allowed = _allowed_hosts()
     if not allowed:
@@ -102,14 +107,32 @@ def _require_allowed(host: str) -> None:
     if not host:
         raise ValueError(NO_HOST)
     if not _host_allowed(host):
-        raise ValueError(
+        raise _OutOfScope(
             f"'{host}' is not in the allow-list. Allowed: {', '.join(allowed)}. "
             f"Add the target to BLACKWALL_ALLOWED_HOSTS to prevent accidental attacks."
         )
     from blackwall import config
     if not config.host_in_scope(host):
-        raise ValueError(f"'{host}' is out of scope in Blackwall's Scope tab (excluded or not allowed)"
-                         f"{config.out_of_scope_note(host)}.")
+        raise _OutOfScope(f"'{host}' is out of scope in Blackwall's Scope tab (excluded or not allowed)"
+                          f"{config.out_of_scope_note(host)}.")
+
+
+def _scope_excludes(host: str, scope: Optional[dict]) -> bool:
+    from blackwall import config
+    return bool(host and scope and scope.get("scope_enabled") and scope.get("allowed_hosts")
+                and not config.host_in_scope(host.lower(), scope))
+
+
+def _report_out_of_scope(method: str, url: str) -> None:
+    """Let the engine refuse the same address too, so that its audit log and the agent's map show the attempt. Only
+    when the engine's own scope refuses it as well (it would send the request otherwise); no header, body or stored
+    cookie goes along. Never raises: the caller's own error, or the response it already has, must stay."""
+    try:
+        if _scope_excludes(_url_host(url), _engine_scope()):
+            with _client() as c:
+                c.post("/api/repeater/send", json={"method": method, "url": url, "use_jar": False})
+    except (httpx.HTTPError, RuntimeError, ValueError):
+        pass
 
 
 def _url_host(url: str) -> str:
