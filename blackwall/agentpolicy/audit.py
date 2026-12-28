@@ -179,6 +179,6 @@ def refused_names(key: str) -> list[dict]:
         m = next((m for m in (rx.match(reason or "") for rx in _REFUSED) if m), None)
         if m is None or m["why"] == "Blackwall's own":
             continue
-        k = (clean_text(m["name"], 200), _WHY.get(m["why"] or "", "outside the scope"))
+        k = (clean_text(m["name"].rpartition("@")[2], 200), _WHY.get(m["why"] or "", "outside the scope"))
         got[k] = got.get(k, 0) + 1
     return [{"name": n, "why": w, "calls": c} for (n, w), c in sorted(got.items(), key=lambda x: -x[1])][:MAX_REFUSED_NAMES]

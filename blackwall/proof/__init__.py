@@ -59,7 +59,7 @@ from blackwall.proof.flows import (
 )
 from blackwall.proof.slots import _slot_lock, _busy_tokens, acquire, slot
 from blackwall.proof.markers import (
-    _decodings, _request_variants, marker_in_request, _SENT_BY, _sent_rows, marker_sent, _PLUMBING_HEADERS,
+    _decodings, _request_variants, marker_elsewhere, marker_in_request, _SENT_BY, _sent_rows, marker_sent, _PLUMBING_HEADERS,
     _written_values, _plain_variants, _WORD, _MarkerText, marker_written, _value_variants,
 )
 from blackwall.proof.boolean import (

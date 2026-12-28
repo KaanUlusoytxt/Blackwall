@@ -32,17 +32,18 @@ def _headers(request: Request) -> dict:
 
 
 @router.get("/api/agent/status")
-def api_agent_status(request: Request, run: Optional[str] = None, refused: bool = False):
+def api_agent_status(request: Request, run: Optional[str] = None, report: bool = False):
     """Budget usage (used/limit), approvals and policy. An agent sees ONLY its own token's run (``run`` is
-    ignored); a human may pass ``run=<run id from /api/agent/runs>``. ``refused=true`` adds ``refused_names``: what the
-    scope refused to this run, from the audit log."""
+    ignored); a human may pass ``run=<run id from /api/agent/runs>``. ``report=true`` adds what a
+    hunt's report needs: ``refused_names`` (what the scope refused to this run, from the audit log) and ``goal`` (the
+    operator's goal and what the engine decided)."""
     headers = _headers(request)
     if security.principal(headers, dict(request.cookies)) == "agent":
         key = security.agent_identity(headers)[0]
     else:
         key = run or security.MAIN_AGENT_KEY
     return agentpolicy.status(key) | {"policy": agentpolicy.policy()} \
-        | ({"refused_names": agentpolicy.refused_names(key)} if refused else {})
+        | ({"refused_names": agentpolicy.refused_names(key), "goal": agentpolicy.goals.goal(key)} if report else {})
 
 
 class BudgetIn(BaseModel):
@@ -52,9 +53,16 @@ class BudgetIn(BaseModel):
     max_concurrent_jobs: Optional[int] = Field(None, ge=0)
 
 
+class GoalSpec(BaseModel):
+    """What ``blackwall hunt --goal`` lets the engine decide (blackwall/proof/goal.py)."""
+    target: str = Field(..., min_length=1, max_length=2000)
+    pattern: Optional[str] = Field(None, max_length=2000)
+
+
 class TokenIn(BaseModel):
     label: str = ""
     budget: Optional[BudgetIn] = None
+    goal: Optional[GoalSpec] = None
 
 
 @router.post("/api/agent/tokens")
@@ -67,6 +75,8 @@ def api_agent_token_mint(body: TokenIn):
         t = security.mint_agent_token(body.label, budget)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
+    if body.goal:
+        agentpolicy.goals.set_goal(t["id"], body.goal.target, body.goal.pattern)
     return t | {"run_id": t["id"], "budget": agentpolicy.effective_budget(t["id"])}
 
 
@@ -480,22 +490,37 @@ class GoalIn(BaseModel):
 @router.post("/api/agent/goal")
 def api_goal_check(body: GoalIn, request: Request):
     """Does History show that this run reached its goal (blackwall/proof/goal.py)? Reads only: nothing is sent or
-    charged. ``ok`` with ``inferred`` means that the claim may be reported as a claim, never that it is true."""
+    charged. ``ok`` with ``inferred`` means that the claim may be reported as a claim, never that it is true. The target
+    and pattern are the ones the operator set with the token; the outcome is kept for ``GET /api/agent/status?report=true``.
+    A token without a goal is judged by the target and pattern of the call, and nothing is kept."""
     agent, key, label = _caller(request)
     if not agent:
         raise HTTPException(400, "a goal is checked for an agent's run")
-    owner = agentpolicy.owner_key(key, label)
+    goals, owner = agentpolicy.goals, agentpolicy.owner_key(key, label)
+    spec = goals.goal(key) or {"target": body.target, "pattern": body.pattern}
+    target, pattern = spec["target"], spec["pattern"]
+    ok, core = False, None
     with project.bound():
         try:
+            if not goals.count_check(key):
+                raise proof.ProofError(f"this run has used its {goals.MAX_CHECKS} goal checks")
+            if goals.busy(key):
+                raise proof.ProofError("a request or job of this run is still going on: wait for it, then ask again")
             if body.inferred:
-                note = proof.goal.check_inferred(body.target, body.flow_ids, body.text, body.pattern, owner)
+                why = proof.goal.check_inferred(target, body.flow_ids, body.text, pattern, owner)
             else:
-                note = proof.goal.check(body.target, body.flow_ids[0], body.text, body.pattern, owner)
+                core, why = proof.goal.check(target, body.flow_ids[0], body.text, pattern, owner,
+                                             lambda end: goals.unstored(key, owner, end))
+            ok = True
         except proof.ProofError as exc:
-            return {"ok": False, "reason": str(exc)}
+            why = str(exc)
         if project.changed():
-            return {"ok": False, "reason": "another project was opened meanwhile"}
-    return {"ok": True, "reason": note}
+            ok, why = False, "another project was opened meanwhile"
+    if ok and not body.inferred:
+        goals.reached(key, body.flow_ids[0], core or body.text, why)
+    else:
+        goals.claimed(key, body.text, body.flow_ids, why, inferred=ok, fits=proof.goal.fits(body.text, pattern))
+    return {"ok": ok, "reason": why}
 
 
 def _own(finding_id: int, agent: bool, key: str) -> dict:

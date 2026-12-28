@@ -259,6 +259,9 @@ for line in sys.stdin:
         elif q["op"] == "span":
             m = re.search(q["r"], q["t"])
             out = {"v": None if m is None else m.span()}
+        elif q["op"] == "over":
+            m = next((m for m in re.finditer(q["r"], q["t"]) if any(m.start() < e and m.end() > s for s, e in q["s"])), None)
+            out = {"v": None if m is None else m.span()}
         else:
             m = re.search(q["r"], q["t"])
             out = {"v": None if m is None else [m.group(0), list(m.groups())]}
@@ -377,6 +380,14 @@ def regex_search(regex: str, text: str) -> tuple[Optional[tuple[str, list]], boo
 def regex_span(regex: str, text: str, max_text: int = REGEX_MAX_TEXT) -> tuple[Optional[tuple[int, int]], bool]:
     """regex_search() for a caller that needs the place of the match: ((start, end) or None, timed_out)."""
     out = _run({"op": "span", "r": regex, "t": text}, max_text)
+    if out is None:
+        return None, True
+    return (tuple(out["v"]) if out["v"] is not None else None), False
+
+
+def regex_over(regex: str, text: str, spans: list[tuple[int, int]]) -> tuple[Optional[tuple[int, int]], bool]:
+    """The first match of ``regex`` in ``text`` that overlaps one of ``spans``: ((start, end) or None, timed_out)."""
+    out = _run({"op": "over", "r": regex, "t": text, "s": spans})
     if out is None:
         return None, True
     return (tuple(out["v"]) if out["v"] is not None else None), False

@@ -384,7 +384,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "places": places,
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
-        "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args),
+        "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args), "token_goal": getattr(args, "goal_spec", None),
     }
 
 
@@ -889,6 +889,8 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
         body: dict = {"label": plan.get("token_label") or f"cage-{os.getpid()}"}
         if plan.get("token_budget"):
             body["budget"] = plan["token_budget"]
+        if plan.get("token_goal"):
+            body["goal"] = plan["token_goal"]
         res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(), body)
     except (OSError, ValueError) as exc:
         raise CageError(f"could not mint a per-cage agent token on {engine} ({exc})") from exc
@@ -1137,7 +1139,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
     ``args.deadline_s``, if set, ends a command that is still running after that many seconds.
     ``args.kill_grace_s``, if set, is for a command that works on its own: so many seconds (not ``KILL_GRACE_S``) to wrap
     up, the first Ctrl+C ends it too, and the second kills it.
-    ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt)."""
+    ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt).
+    ``args.goal_spec`` ({target, pattern}), if set, is given to the engine with the token: it decides whether the goal is reached."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()
@@ -1267,7 +1270,7 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
                     with contextlib.suppress(OSError, ValueError):
                         final_status.update(_engine_call(
                             f"http://{plan['engine_host']}:{plan['engine_port']}", "GET",
-                            f"/api/agent/status?run={plan['minted_token_id']}&refused=true", security.read_token_file()))
+                            f"/api/agent/status?run={plan['minted_token_id']}&report=true", security.read_token_file()))
             finally:
                 try:
                     revoke_agent_token(plan)

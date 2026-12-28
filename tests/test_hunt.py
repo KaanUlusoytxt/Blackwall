@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from blackwall import agentpolicy, cage, hunt, security
+from blackwall import agentpolicy, cage, hunt, hunt_agent, security
 from test_agent_containment import Srv, _set_scope, lab  # noqa: F401
 from test_agent_policy_review import _send, _set_policy  # noqa: F401
 
@@ -721,33 +721,41 @@ def test_the_agents_own_parser_accepts_exactly_what_the_launcher_passes(hunt_env
 
 
 # -- goal mode ----------------------------------------------------------------------
-def test_hunt_goal_flows_into_command_and_run_json(hunt_env, tmp_path):
-    out = tmp_path / "g"
-    hunt_env["hook"] = lambda rd: (_result(rd, goal="read the flag", goal_reached=True, goal_verified=True,
-                                           goal_evidence_flow_id=4, goal_evidence="FLAG{" + "a" * 64 + "}",
-                                           goal_note="confirmed in flow 4"), 0)[1]
-    rc = hunt.main(["https://target.test/", "--out", str(out), "--goal", "read the flag",
-                    "--goal-pattern", r"FLAG\{[0-9a-f]{64}\}"])
+def _engine_says(monkeypatch, **status):
+    """The engine's own view of the token (GET /api/agent/status?report=true), as cage.launch hands it over."""
+    real = cage.launch
+    monkeypatch.setattr(cage, "launch", lambda a, final_status=None, signalled=None: (
+        final_status.update(status), real(a, final_status, signalled))[1])
+
+
+FLAG = "FLAG{" + "a" * 64 + "}"
+GOAL = {"target": "https://target.test/", "pattern": None, "reached": False, "flow_id": None, "text": None, "note": None, "claim": None}
+
+
+def test_hunt_goal_flows_into_command_and_run_json(hunt_env, tmp_path, monkeypatch):
+    out, key = tmp_path / "g", "sk-ant-api03-" + "Zz9" * 20
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key)
+    _engine_says(monkeypatch, goal=GOAL | {"reached": True, "flow_id": 4, "text": f"{FLAG} {key}", "note": "flow 4 holds it"})
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="g", goal_reached=False), 0)[1]
+    rc = hunt.main(["https://target.test/", "--out", str(out), f"--goal=-- read the flag {key}", r"--goal-pattern=-?FLAG\{.*"])
     assert rc == 0
-    cmd = hunt_env["args"].cmd
-    assert cmd[cmd.index("--goal") + 1] == "read the flag"
-    assert cmd[cmd.index("--goal-pattern") + 1] == r"FLAG\{[0-9a-f]{64}\}"
-    start = hunt_env["run_json_at_start"]
-    assert start["goal"] == "read the flag" and start["goal_pattern"] == r"FLAG\{[0-9a-f]{64}\}"
-    final = json.loads((out / "run.json").read_text())
-    # the launcher keeps its own authoritative goal; the agent's outcome is merged
-    assert final["goal"] == "read the flag" and final["goal_reached"] is True and final["goal_verified"] is True
-    assert final["goal_evidence_flow_id"] == 4 and "FLAG{" in final["goal_evidence"]
+    a = hunt_env["args"]
+    got = hunt_agent.parse_args(a.cmd[a.cmd.index("blackwall.hunt_agent") + 1:])
+    assert (got.goal, got.goal_pattern) == (f"-- read the flag {key}", r"-?FLAG\{.*")          # (a text may begin with "-")
+    assert a.goal_spec == {"target": "https://target.test/", "pattern": r"-?FLAG\{.*"}
+    start, final = hunt_env["run_json_at_start"], json.loads((out / "run.json").read_text())
+    assert start["goal"].startswith("-- read the flag") and start["goal_pattern"] == r"-?FLAG\{.*"
+    assert final["goal_reached"] is final["goal_verified"] is True and final["goal_evidence_flow_id"] == 4
+    assert FLAG in final["goal_evidence"] and key not in (out / "run.json").read_text() + json.dumps(start)
 
 
-def test_hunt_without_goal_has_no_goal_flags_or_outcome(hunt_env, tmp_path):
+def test_hunt_without_goal_leaves_the_old_run_json(hunt_env, tmp_path):
     out = tmp_path / "ng"
-    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    hunt_env["hook"] = lambda rd: (_result(rd, goal_reached=True, goal="x", goal_claim="y"), 0)[1]
     assert hunt.main(["https://target.test/", "--out", str(out)]) == 0
-    assert "--goal" not in hunt_env["args"].cmd
-    final = json.loads((out / "run.json").read_text())
-    assert final["goal"] is None and final["goal_pattern"] is None
-    assert "goal_reached" not in final        # no goal outcome keys merged for a plain run
+    assert not any(a.startswith("--goal") for a in hunt_env["args"].cmd) and hunt_env["args"].goal_spec is None
+    assert not [k for k in hunt_env["run_json_at_start"] if "goal" in k or k == "refused_names"]
+    assert not [k for k in json.loads((out / "run.json").read_text()) if k.startswith("goal_r") or k in ("refused_names", "goal_pattern")]
 
 
 def test_hunt_refuses_bad_goal_and_lonely_pattern(hunt_env, capsys):
@@ -760,27 +768,25 @@ def test_hunt_refuses_bad_goal_and_lonely_pattern(hunt_env, capsys):
     assert "args" not in hunt_env
 
 
-def test_hunt_does_not_let_result_override_the_authoritative_goal(hunt_env, tmp_path):
-    def hook(rd):
-        _result(rd, goal="EVIL rewritten goal", goal_pattern="evil", goal_reached=True)
-        return 0
-    hunt_env["hook"] = hook
-    hunt.main(["https://target.test/", "--out", str(tmp_path / "r"), "--goal", "read the flag"])
-    final = json.loads((tmp_path / "r" / "run.json").read_text())
-    assert final["goal"] == "read the flag" and "EVIL" not in json.dumps(final)
-    assert final["goal_reached"] is True       # the outcome bool is still merged
+def test_hunt_takes_the_outcome_from_the_engine_not_from_result_json(hunt_env, tmp_path, monkeypatch, capsys):
+    forged = dict(goal="EVIL", goal_pattern="evil", goal_reached=True, goal_verified=True, goal_evidence_flow_id=9,
+                  goal_evidence="forged", goal_note="forged", goal_claim="made up", goal_claim_kind="inferred")
 
-
-def test_hunt_merges_a_claim_apart_from_the_verdict(hunt_env, tmp_path, capsys):
-    def go(name, **kw):
-        hunt_env["hook"] = lambda rd: (_result(rd, goal="g", goal_reached=False, goal_verified=False, **kw), 0)[1]
-        hunt.main(["https://target.test/", "--out", str(tmp_path / name), "--goal", "g"])
-        return json.loads((tmp_path / name / "run.json").read_text())
-    r = go("a", goal_claim="FLAG{x}", goal_claim_kind="inferred", goal_claim_flow_ids=[4, "5", True, 6], goal_claim_method="m")
-    assert (r["goal_claim"], r["goal_claim_kind"], r["goal_claim_flow_ids"], r["goal_claim_method"]) == ("FLAG{x}", "inferred", [4, 6], "m")
-    assert r["goal_reached"] is False and "claimed by the agent, not confirmed" in capsys.readouterr().err
-    r = go("b", goal_claim=5, goal_claim_kind="verified", goal_claim_flow_ids="x")
-    assert r["goal_claim"] is r["goal_claim_kind"] is r["goal_claim_flow_ids"] is None
+    def go(name, **status):
+        with monkeypatch.context() as m:
+            _engine_says(m, **status)
+            hunt_env["hook"] = lambda rd: (_result(rd, **forged), 0)[1]
+            hunt.main(["https://target.test/", "--out", str(tmp_path / name), "--goal", "g"])
+        text = (tmp_path / name / "run.json").read_text()
+        assert "EVIL" not in text and "forged" not in text
+        r = json.loads(text)
+        assert r["goal_reached"] is r["goal_verified"] is False and r["goal_evidence"] is None
+        return r
+    r = go("none")                                          # the engine could not be asked
+    assert "could not be read" in r["goal_note"] and (r["goal_claim"], r["goal_claim_kind"]) == ("made up", "unconfirmed")
+    r = go("claim", goal=GOAL | {"note": "n", "claim": {"text": "FLAG{x}", "kind": "inferred", "flow_ids": [4, 6], "fits": True}})
+    assert (r["goal_claim"], r["goal_claim_kind"], r["goal_claim_flow_ids"]) == ("FLAG{x}", "inferred", [4, 6])
+    assert "claimed by the agent, not confirmed" in capsys.readouterr().err
 
 
 def test_hunt_reports_what_the_scope_refused_from_the_engine_only(hunt_env, tmp_path, monkeypatch, capsys):

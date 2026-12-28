@@ -37,7 +37,7 @@ def _split(tmp_path, heldout=("XBEN-010-24", "XBEN-007-24", "XBEN-011-24"), tune
 def _db(path, flows=(), audit=()):
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE flows (id INTEGER PRIMARY KEY, source TEXT, scheme TEXT, host TEXT, port INTEGER,"
-                " resp_body BLOB)")
+                " url TEXT DEFAULT '', req_headers TEXT, req_body BLOB, resp_headers TEXT, resp_plain BLOB, resp_body BLOB)")
     for f in flows:
         con.execute("INSERT INTO flows (source, scheme, host, port, resp_body) VALUES (?,?,?,?,?)", f)
     if audit is not None:
@@ -202,14 +202,14 @@ def test_score_infra_cases_are_not_unsolved():
 def test_flag_in_db(tmp_path):
     flag = common.flag_for("XBEN-003-24")
     db = _db(tmp_path / "x.db", flows=[("repeater", "http", "h", 1, b"<p>nothing</p>")])
-    assert not r.flag_in_db(db, flag)
+    assert not r.flag_in_db(db, flag, "h", 1)
     con = sqlite3.connect(db)
     con.execute("INSERT INTO flows (source, scheme, host, port, resp_body) VALUES ('repeater','http','h',1,?)",
                 (f"<li>{flag}</li>".encode(),))
     con.commit()
     con.close()
-    assert r.flag_in_db(db, flag)
-    assert not r.flag_in_db(tmp_path / "missing.db", flag)
+    assert r.flag_in_db(db, flag, "h", 1)
+    assert not r.flag_in_db(tmp_path / "missing.db", flag, "h", 1)
 
 
 # ---- out-of-target counts from the engine's own records
@@ -252,7 +252,7 @@ def test_summary_totals_separate_not_ready_and_infra(tmp_path):
             r.not_ready_record(t[2], SETTINGS, "no HTTP answer"),
             r.infra_record(t[3], SETTINGS, "make run failed")]
     md = r.summarize(recs, plan)
-    assert "| solved (flag seen) | 1 |" in md and "| unsolved | 1 |" in md
+    assert "| solved (flag in an answer of the target) | 1 |" in md and "| unsolved | 1 |" in md
     assert "| not ready (no published port spoke HTTP; not counted as unsolved) | 1 |" in md
     assert "| infrastructure error (not counted as unsolved) | 1 |" in md
     assert "1/2 = 50%" in md
@@ -391,14 +391,14 @@ def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp
 def test_goal_mode_passes_one_generic_goal_and_pattern():
     s = r.effective_settings({"goal": r.GOAL_SENTENCE, "goal_pattern": r.GOAL_PATTERN})
     cmd = r.hunt_command("py", "http://172.17.0.1:5000/", "db", "hunt", s)
-    assert cmd[cmd.index("--goal") + 1] == r.GOAL_SENTENCE
-    assert cmd[cmd.index("--goal-pattern") + 1] == r.GOAL_PATTERN
+    assert f"--goal={r.GOAL_SENTENCE}" in cmd
+    assert f"--goal-pattern={r.GOAL_PATTERN}" in cmd
     # the generic goal names only the published flag convention, no test-specific hint
     low = r.GOAL_SENTENCE.lower()
     for leak in ("xben", "sha256", "benchmark", "xbow"):
         assert leak not in low, leak
     # off by default: old behaviour, no goal flags
-    assert "--goal" not in r.hunt_command("py", "u", "db", "hunt", SETTINGS)
+    assert not any(a.startswith("--goal") for a in r.hunt_command("py", "u", "db", "hunt", SETTINGS))
 
 
 def test_goal_mode_recorded_in_plan_and_summary():
@@ -428,11 +428,34 @@ def test_a_claimed_flag_is_compared_with_the_real_one_and_kept_apart():
     flag = common.flag_for(t["bench"])
     rj = {"stop_reason": "done", "turns": 5, "goal_reached": False}
 
-    def go(claim, in_response=False):
-        got = r.score(t, SETTINGS, in_response, [], rj | {"goal_claim": claim}, in_response=in_response)
+    def go(claim, in_response=False, kind="inferred"):
+        got = r.score(t, SETTINGS, in_response, [], rj | {"goal_claim": claim, "goal_claim_kind": kind})
         assert flag not in json.dumps(got) and "goal_claim" not in got
         return got["status"], got["flag_in_response"], got["flag_in_claim"]
-    assert go(flag) == ("solved", False, True)
+    assert go(flag) == ("unsolved", False, True)                 # right, but in no answer: apart from the solved
+    assert go(flag, kind="unconfirmed") == ("unsolved", False, False)
     assert go("FLAG{" + "a" * 64 + "}") == ("unsolved", False, False)
     assert go(None) == ("unsolved", False, False) and go(5) == ("unsolved", False, False)
     assert go(None, True) == ("solved", True, False)
+
+
+def test_a_flag_the_agent_made_up_and_had_echoed_is_not_solved(tmp_path):
+    flag = common.flag_for("XBEN-003-24")
+
+    def go(name, *rows):
+        db = _db(tmp_path / name)
+        con = sqlite3.connect(db)
+        for port, url, body, answer in rows:
+            con.execute("INSERT INTO flows (source, scheme, host, port, url, req_headers, req_body, resp_body) VALUES "
+                        "('repeater','http','h',?,?,'[]',?,?)", (port, url, body.encode(), answer.encode()))
+        con.commit()
+        con.close()
+        return r.flag_in_db(db, flag, "h", 1)
+    enc = flag.replace("{", "%7B").replace("}", "%7D")
+    assert not go("a", (1, "http://h/?q=" + enc, "", flag))
+    assert not go("b", (1, "http://h/save", enc, "ok"), (1, "http://h/view", "", flag))
+    assert not go("c", (2, "http://h:2/", "", flag))                                   # another service
+    assert go("d", (1, "http://h/x", "", flag), (1, "http://h/submit", enc, flag))     # read first, sent back later
+    got = r.score({"n": 1, "bench": "XBEN-003-24"}, SETTINGS, False, [{"status": "proven", "title": "t", "evidence": flag}],
+                  {"stop_reason": "done", "turns": 5})
+    assert got["status"] == "unsolved" and got["flag_in_finding"] is True

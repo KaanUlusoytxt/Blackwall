@@ -69,6 +69,7 @@ class Run:
         self.jobs: list[tuple[str, str]] = []   # (kind, job_id) of the jobs still running
         self.owned: dict[str, str] = {}         # every job id this token started -> kind (an agent may cancel only these)
         self.blocked = 0
+        self.goal_checks = 0                    # goal checks asked for (goals.MAX_CHECKS)
 
 
 _lock = threading.RLock()

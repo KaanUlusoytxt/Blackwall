@@ -267,6 +267,15 @@ def api_repeater_send(reqdata: RepeaterRequest):
             hostguard.reset(tok)
 
 
+def _hop_flows(chain: list[httpx.Response], started: float) -> list[dict]:
+    """``_hop_flow`` of a whole chain, each stored with the time its own answer was complete."""
+    rows = [_hop_flow(r) for r in chain]
+    for row in rows:
+        started += row["duration_ms"] / 1000.0
+        row["created_at"] = started
+    return rows
+
+
 def _hop_flow(resp: httpx.Response) -> dict:
     """History row (db.insert_flow kwargs) of one response of a followed redirect chain, with its own request."""
     req = resp.request
@@ -343,7 +352,7 @@ def _repeater_send(reqdata: RepeaterRequest):
         if resp is not None and resp.history:
             # One History row per hop, each request with the response it really got. The reply is the first row (the
             # request the user wrote, and its flow id) showing the last hop's response, as "follow redirects" asks.
-            ids = [db.insert_flow(conn, **_hop_flow(r)) for r in [*resp.history, resp]]
+            ids = [db.insert_flow(conn, **row) for row in _hop_flows([*resp.history, resp], started)]
             detail, final = db.get_flow(conn, ids[0]), db.get_flow(conn, ids[-1])
             for k in ("http_version", "status_code", "reason", "error", *(f for f in final if f.startswith("resp_"))):
                 detail[k] = final[k]

@@ -257,22 +257,28 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   pushed to drive a finding through to that objective rather than stop at the first proven bug. The goal **relaxes
   nothing**: the single host, request budget, approvals, cage and the rule never to touch real users' data all still
   bind. Without `--goal`, the run behaves exactly as before.
-  - **The engine decides whether it is reached**, from its own records. The agent cites a flow and the exact text; the
-    flow must be this run's own request, answered by the target's host and port, the text must be in that answer (and
-    match `--goal-pattern REGEX`, when given), and no request of the run, to any host, may have carried it, as sent or
-    URL-, JSON-, HTML-, base64- or hex-encoded, in other letter case, reversed or in pieces. When the run sent more than
-    the check can read in its limits (64 MB, 20 seconds), the answer is "not confirmed". Without a pattern the engine
-    confirms only that the target returned the text, not that it meets the goal. It cannot tell a text the target
-    computed on the agent's order from one it held.
+  - **The engine decides whether it is reached**, from its own records. The launcher gives it the target and pattern with
+    the run's token, so the agent cannot change them, and reads the outcome back from the engine, not from the agent's
+    files. The agent cites a flow and the exact text; the flow must be this run's own request, answered by the target's
+    host and port. `--goal-pattern REGEX` is matched in that answer (its body, or one header) at the place of the text, so
+    anchors and lookarounds bind. No request the run began before the answer was complete, to any host, may have carried
+    the text: as sent, gzip / deflate-packed, URL-, JSON-, HTML-, base64-, base32- or hex-encoded, in other letter case,
+    reversed, or in pieces.
+  - **Limits.** One check reads at most 64 MB of requests, 512 KB of one request, and works 20 seconds; a run has 25
+    checks. Past a limit, or while a request of the run is still going on, the answer is "not confirmed". Not noticed: a
+    text the target computed on the agent's order, other encodings (or more than three inside each other), and pieces
+    under 4 characters sent out of order or among other values. Without a pattern the engine confirms only that the target
+    returned the text, not that it meets the goal. Your own proxy traffic is not looked at: a refusal must not tell the
+    agent what is in it.
   - **Text read blind** (from true / false or fast / slow answers) is in no answer, so it is never "reached". The agent
-    can report it with its method and the flows that show a difference; the run then ends and the text stands apart as
-    the agent's claim (`goal_claim`, `goal_claim_kind: "inferred"`). A text the engine refused is kept there too
-    (`"unconfirmed"`).
+    can report it with its method and the flows that show a difference. While budget remains it is sent back once to make
+    the target show the text; then the run ends and the text stands apart as the agent's claim (`goal_claim`,
+    `goal_claim_kind: "inferred"`). A text the engine refused is kept there too (`"unconfirmed"`).
   - **Giving up.** `finish` is refused at most 5 times while the goal is not met. A give-up that lists what was tried is
     taken at once when 75 % of the turns, time or requests are used, and any `finish` on the last two turns.
-  - `run.json`, `result.json` and `report.md` record all this, secrets masked by the usual rules. When the goal was not
-    reached they also list the names and addresses the scope refused to the run, with how often, from the engine's
-    audit log (`refused_names`): permissions you could give. Nothing is opened by itself.
+  - `run.json`, `result.json` and `report.md` record all this, the goal included, secrets masked by the usual rules. When
+    the goal was not reached they also list the names and addresses the scope refused to the run, with how often, from the
+    engine's audit log (`refused_names`): permissions you could give. Nothing is opened by itself.
 - **Approvals:** with the default policy, requests that change data (`DELETE` / `PUT` / `PATCH`, `state_change` proofs) or have an unusual form (request smuggling and
   some Host header tests) wait for you on the Agent and approvals screen, and the agent goes on with other tests; hunt says so at the start. For a run
   without you, set DELETE / PUT / PATCH to **Allow** there first, on a target where that is acceptable.

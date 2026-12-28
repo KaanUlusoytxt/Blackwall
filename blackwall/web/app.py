@@ -482,4 +482,4 @@ AGENT_MODELS: dict[str, type] = {
     "goal_check": agent_routes.GoalIn,
 }
 AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn})
-security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid)))
+security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid), agentpolicy.goals.drop(tid)))

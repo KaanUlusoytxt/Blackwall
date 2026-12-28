@@ -700,9 +700,38 @@ def test_an_inferred_text_ends_the_run_as_a_claim_only(tmp_path, monkeypatch):
     asked = []
     call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: asked.append(a) or (True, "claim"))
     assert call(**INFERRED | {"inference_method": "blind"})[0] and not asked and not st.finished
+    err, text = call(**INFERRED)                                # accepted, but budget is left: sent back once
+    assert err and "make the target show it" in text and not st.finished and st.goal_claim["kind"] == "inferred"
+    call(**REACHED | {"evidence_text": "FLAG{other}"} | {"goal_reached": False})
     assert not call(**INFERRED)[0] and st.finished and not st.goal_reached
     assert asked[0][1] == [5, 6] and asked[0][4] is True
     assert st.goal_claim["kind"] == "inferred" and "delay" in st.goal_claim["method"]
+
+
+def test_an_inferred_text_is_not_sent_back_when_the_budget_is_nearly_gone(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (True, "claim"), max_turns=40)
+    st.live_turns = 31
+    assert not call(**INFERRED)[0] and st.finished and st.goal_claim["kind"] == "inferred"
+
+
+def test_a_refused_text_does_not_replace_an_accepted_claim(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (a[4], "x"), max_turns=40)
+    call(**INFERRED)
+    call(**REACHED | {"evidence_text": "FLAG{y}"})
+    assert st.goal_claim["text"] == "FLAG{x}" and st.goal_claim["kind"] == "inferred"
+
+
+def test_the_finish_tool_is_the_old_one_without_a_goal(tmp_path, monkeypatch):
+    import claude_agent_sdk as sdk
+    for goal in (None, "g"):
+        got = {}
+        monkeypatch.setattr(ha, "_import_sdk", lambda: SimpleNamespace(
+            tool=sdk.tool, create_sdk_mcp_server=lambda name, tools: got.update(t=tools[0])))
+        ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), ha.RunState(), goal=goal)
+        old = (got["t"].description, got["t"].input_schema) == (
+            "Declare the run complete. Call it when done or out of ideas.",
+            {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
+        assert old == (goal is None)
 
 
 def test_a_refused_inference_does_not_end_the_run(tmp_path, monkeypatch):
@@ -766,8 +795,8 @@ def test_check_goal_never_raises(env):
 def test_a_claim_is_reported_apart_from_a_confirmed_goal(env, monkeypatch):
     a = args_for(env)
     a.goal, holder, orig = "read the flag", {}, ha.build_options
-    monkeypatch.setattr(ha, "fetch_engine_status", lambda env=None, refused=False: {"refused_names": [
-        {"name": "localhost", "why": "a loopback name that the scope does not list", "calls": 12}]} if refused else {})
+    monkeypatch.setattr(ha, "fetch_engine_status", lambda env=None, report=False: {"refused_names": [
+        {"name": "localhost", "why": "a loopback name that the scope does not list", "calls": 12}]} if report else {})
     monkeypatch.setattr(ha, "build_options", lambda args, f, st, env=None: holder.update(st=st) or orig(args, f, st, env=env))
 
     async def q(*, prompt, options):

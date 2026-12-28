@@ -556,13 +556,13 @@ def check_goal(target: str, flow_ids: list[int], text: str, pattern: str | None,
         return False, f"the engine could not check it ({type(exc).__name__})"
 
 
-def fetch_engine_status(env: dict | None = None, refused: bool = False) -> dict:
-    """``GET /api/agent/status``: the run's budget usage, with ``refused`` also the names the scope refused to it
+def fetch_engine_status(env: dict | None = None, report: bool = False) -> dict:
+    """``GET /api/agent/status``: the run's budget usage, with ``report`` also the names the scope refused to it
     (never raises; {} on any problem)."""
     try:
         base, client = _engine_client(env)
         with client as c:
-            r = c.get("/api/agent/status", params={"refused": "true"} if refused else None)
+            r = c.get("/api/agent/status", params={"report": "true"} if report else None)
         return r.json() if r.is_success and isinstance(r.json(), dict) else {}
     except (httpx.HTTPError, ValueError):
         return {}
@@ -646,6 +646,7 @@ class RunState:
         # the text the agent says is the answer, when the engine did not confirm it: {text, kind: "inferred" (worked
         # out from differences between answers) | "unconfirmed" (the engine refused it), flow_ids, method, matches}
         self.goal_claim: dict[str, Any] | None = None
+        self.goal_claim_pushed = False            # an accepted claim was sent back once: first try to be shown the text
 
 
 def _text(msg: str, error: bool = False) -> dict:
@@ -675,12 +676,14 @@ def _flow_id_list(value: Any) -> list[int]:
     return [i for i in items if isinstance(i, int) and not isinstance(i, bool) and i > 0]
 
 
-FINISH_DESC = ("Declare the run complete. With no goal set, summary is all it needs. With a goal: goal_reached=true with "
+FINISH_DESC = "Declare the run complete. Call it when done or out of ideas."
+FINISH_SCHEMA = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+GOAL_FINISH_DESC = ("Declare the run complete. The goal is reached: goal_reached=true with "
                "evidence_flow_id and evidence_text (exact text of that answer), which the engine checks; or "
                "goal_inferred=true with evidence_text, inference_method and evidence_flow_ids when no answer shows the "
                "text and you worked it out from differences between answers (reported as your claim). Otherwise "
                "finishing is refused while much of the budget remains; give approaches_tried when you are out of options.")
-FINISH_SCHEMA = {"type": "object", "properties": {
+GOAL_FINISH_SCHEMA = {"type": "object", "properties": {
     "summary": {"type": "string"},
     "goal_reached": {"type": "boolean"},
     "evidence_flow_id": {"type": "integer"},
@@ -707,10 +710,16 @@ def build_hunt_tools(findings: Findings, state: RunState, goal: str | None = Non
         if not text.strip():
             return
         fits = not goal_pattern or _pattern_fits(goal_pattern, text)
-        if state.goal_claim is None or fits or not state.goal_claim["matches"]:
+        old = state.goal_claim
+        if old is None or (kind == "inferred", fits) >= (old["kind"] == "inferred", old["matches"]):
             state.goal_claim = {"text": text, "kind": kind, "flow_ids": ids[:200], "method": method[:2000], "matches": fits}
 
-    @sdk.tool("finish", FINISH_DESC, FINISH_SCHEMA)
+    async def enough() -> bool:
+        """Is so much of the budget used that a finish is not sent back any more?"""
+        used, left, _t = _spent(state, limits or {}, await asyncio.to_thread(status_fn or fetch_engine_status))
+        return used >= GOAL_MOSTLY_SPENT or left is not None and left <= GOAL_LAST_TURNS or state.goal_rejects + 1 >= MAX_GOAL_REJECTS
+
+    @sdk.tool("finish", *((GOAL_FINISH_DESC, GOAL_FINISH_SCHEMA) if goal else (FINISH_DESC, FINISH_SCHEMA)))
     async def finish(args: dict) -> dict:
         a = args or {}
         if not goal:
@@ -743,9 +752,16 @@ def build_hunt_tools(findings: Findings, state: RunState, goal: str | None = Non
                 ok, why = await asyncio.to_thread(engine_check, target, ids, text, goal_pattern, True)
             state.goal_verify_note = why
             keep_claim(text, "inferred" if ok else "unconfirmed", ids, method)
-            if ok:
+            if ok and (state.goal_claim_pushed or await enough()):
                 state.finished = True
                 return _text("Recorded as your claim (not confirmed by the engine); the run is complete. Stop now.")
+
+            if ok:
+                state.goal_claim_pushed = True
+                why = ("the text is kept as your claim, but the engine saw it in no answer. While budget remains, use what "
+                       "you know now to make the target show it. If that cannot be done, call finish the same way again")
+        if state.finished:          # (another finish call of the same message ended the run meanwhile)
+            return _text("the run is already finished; stop now")
 
         status = await asyncio.to_thread(status_fn or fetch_engine_status)
         used, turns_left, left = _spent(state, limits or {}, status)
@@ -1259,7 +1275,7 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         result["goal_claim_kind"] = claim.get("kind")
         result["goal_claim_method"] = redactor.prose(claim["method"]) if claim.get("method") else None
         result["goal_claim_flow_ids"] = claim.get("flow_ids")
-        names = fetch_engine_status(refused=True).get("refused_names")
+        names = fetch_engine_status(report=True).get("refused_names")
         result["refused_names"] = names if isinstance(names, list) else None
     _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(state.summary),
             findings.engine_error)

@@ -17,11 +17,12 @@ from blackwall.agentpolicy.audit import _audit_insert, _audit_update
 from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, RuleRefused, clean_text, policy
 from blackwall.agentpolicy.describing import describe
 from blackwall.agentpolicy.facts import _json
+from blackwall.agentpolicy.goals import note_call, sending
 from blackwall.agentpolicy.masking import redact
 from blackwall.agentpolicy.routes import _CANCEL_ID, _JOB_TOOLS, _READ_JOB_ID, _READ_JOB_TOOLS, _TARGET_JOB_ID, route
 from blackwall.agentpolicy.runs import (
     MAX_OWNED, Run, _approvals, _cancel, _ended, _lock, _running_jobs, _runs, authz_judged, current, effective_budget,
-    get_run, refund,
+    get_run, owner_key, refund,
 )
 
 
@@ -280,8 +281,13 @@ async def handle(request, call_next, key: str, label: str = ""):
                 used["status"] = "approved"
         raise
     authz_judged.set(d.get("authz_judged"))
+    note_call(key, owner_key(key, label), tool, body)
+    sending(key, 1 if d["cost"] else 0)
     try:
-        resp = await call_next(request)
+        try:
+            resp = await call_next(request)
+        finally:
+            sending(key, -1 if d["cost"] else 0)
         if resp.status_code >= 400 or d["job"] or tool == "find_subdomains":
             chunks = [c async for c in resp.body_iterator]          # small JSON; needed to read job id / reason
             data = b"".join(c if isinstance(c, bytes) else c.encode() for c in chunks)

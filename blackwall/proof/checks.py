@@ -15,7 +15,7 @@ from blackwall.proof.flows import (
     identity_only_variant, one_param_variant, plain_read, same_host, shared_login, state_param_diff, wire_path,
 )
 from blackwall.proof.markers import (
-    _MarkerText, _SENT_BY, marker_in_request, marker_sent, marker_written, other_charset,
+    _MarkerText, _SENT_BY, marker_elsewhere, marker_in_request, marker_sent, marker_written, other_charset,
 )
 from blackwall.proof.boolean import _check_boolean
 
@@ -245,6 +245,9 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
                          f"{_SENT_BY if owner_key is not None else 'with an identity of this proof'} (in any cheap "
                          f"encoding): text the tester wrote to the target, with page text around it, cannot show whose "
                          f"data it is. Pick text of the owner's that contains no value you sent")
+    if owner_key is not None and marker_elsewhere(marker, a):      # last, and without a word on which flow or value
+        raise ProofError("proof.marker cannot be told from text sent to this host through a listener that stores no owner "
+                         "(the agent browser, the proxy). Pick other text of the owner's")
 
 
 _SHARED_HINT = ("If that value is no login (the same for every account), send the flows again without it. If "

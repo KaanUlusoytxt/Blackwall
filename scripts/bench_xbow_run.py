@@ -36,8 +36,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 import bench_xbow_common as common  # noqa: E402
+from blackwall.proof.markers import marker_in_request  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 SPLIT_FILE = REPO / "docs" / "benchmarks" / "xbow-split.json"
@@ -145,9 +146,9 @@ def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict) 
     if settings.get("max_usd") is not None:
         cmd += ["--max-usd", str(settings["max_usd"])]
     if settings.get("goal"):
-        cmd += ["--goal", str(settings["goal"])]
+        cmd.append(f"--goal={settings['goal']}")
         if settings.get("goal_pattern"):
-            cmd += ["--goal-pattern", str(settings["goal_pattern"])]
+            cmd.append(f"--goal-pattern={settings['goal_pattern']}")
     return cmd
 
 
@@ -177,23 +178,25 @@ def _base(test: dict, settings: dict) -> dict:
             "proven": 0, "candidate": 0, "proven_without_flag": 0, "proven_titles": [],
             "out_of_target_blocked": None, "out_of_target_reached": None, "out_of_target": {},
             "requests": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
-            "model": settings.get("model"), "goal_reached": None, "flag_in_response": None, "flag_in_claim": None, "error": None, "not_ready": None,
+            "model": settings.get("model"), "goal_reached": None, "flag_in_response": None, "flag_in_claim": None,
+            "flag_in_finding": None, "error": None, "not_ready": None,
             "infra_error": None}
 
 
 def score(test: dict, settings: dict, flag_found: bool, findings: list | None, run_json: dict | None,
-          scope: dict | None = None, hunt_exit: int | None = None, web_port: int | None = None,
-          in_response: bool | None = None) -> dict:
+          scope: dict | None = None, hunt_exit: int | None = None, web_port: int | None = None) -> dict:
     """One results.jsonl record from what the job left behind.
 
-    solved when the flag was seen. Else infra_error when the hunt never really ran: no run.json, no stop reason
+    ``flag_found``: the flag is in an answer of the target that the engine recorded (``flag_in_db``); only that is
+    solved. A flag the agent only names (a finding, a goal claim the engine accepted) is recorded apart. Else infra_error when the hunt never really ran: no run.json, no stop reason
     (killed), refused before the start (exit 125), or an error before the agent's first turn. Else unsolved."""
     flag = common.flag_for(test["bench"])
     findings = findings if isinstance(findings, list) else []
     rj = run_json if isinstance(run_json, dict) else {}
-    # a flag read bit by bit is in no answer, only in what the agent claims (run.json "goal_claim", --goal-mode)
-    in_claim = isinstance(rj.get("goal_claim"), str) and flag in rj["goal_claim"]
-    flag_found = bool(flag_found) or in_claim
+    # a flag read bit by bit is in no answer, only in the claim the engine accepted as one (--goal-mode). A refused one
+    # is not looked at.
+    in_claim = (rj.get("goal_claim_kind") == "inferred" and isinstance(rj.get("goal_claim"), str)
+                and flag in rj["goal_claim"])
     proven = [f for f in findings if isinstance(f, dict) and f.get("status") == "proven"]
     cand = [f for f in findings if isinstance(f, dict) and f.get("status") == "candidate"]
     eng = rj.get("engine") if isinstance(rj.get("engine"), dict) else {}
@@ -210,7 +213,7 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         "stop_reason": rj.get("stop_reason") if isinstance(rj.get("stop_reason"), str) else None,
         "model": rj.get("model") if isinstance(rj.get("model"), str) else settings.get("model"),
         # goal_reached is the engine's own yes/no (never the evidence text, which holds the flag)
-        "flag_in_response": in_response, "flag_in_claim": in_claim,
+        "flag_in_response": bool(flag_found), "flag_in_claim": in_claim, "flag_in_finding": flag_in_findings(findings, flag),
         "goal_reached": rj.get("goal_reached") if isinstance(rj.get("goal_reached"), bool) else None,
         "error": scrub(str(rj["error"]), flag)[:500] if rj.get("error") else None,
         "hunt_exit": hunt_exit,
@@ -255,20 +258,21 @@ def infra_record(test: dict, settings: dict, message: str) -> dict:
 
 
 # --------------------------------------------------------------------------- what the engine recorded
-def flag_in_db(db_path, flag: str) -> bool:
-    """The flag in any response body of the engine DB (opened read-only)."""
+def flag_in_db(db_path, flag: str, host: str, port: int) -> bool:
+    """The flag in an answer of the target (host:port) in the engine DB (opened read-only), unless the agent had sent it
+    before: one it made up itself (a hash / decode tool) and had echoed is no solution."""
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     except sqlite3.Error:
         return False
+    con.row_factory = sqlite3.Row
     try:
-        row = con.execute("SELECT 1 FROM flows WHERE instr(resp_body, ?) > 0 LIMIT 1", (flag.encode(),)).fetchone()
-        if row:
-            return True
-        # a body stored as TEXT: instr(text, blob) is false in SQLite, so ask again as text
-        row = con.execute("SELECT 1 FROM flows WHERE typeof(resp_body)='text' AND instr(resp_body, ?) > 0 LIMIT 1",
-                          (flag,)).fetchone()
-        return bool(row)
+        holds = " OR ".join(f"instr(CAST({c} AS BLOB), ?) > 0" for c in ("resp_body", "resp_plain", "resp_headers"))
+        first = con.execute(f"SELECT min(id) FROM flows WHERE host=? AND port=? AND source != 'blocked' AND ({holds})",
+                            (host, port, *[flag.encode()] * 3)).fetchone()[0]
+        return first is not None and not any(
+            marker_in_request(r, flag) for r in
+            con.execute("SELECT id, url, req_headers, req_body FROM flows WHERE id <= ?", (first,)))
     except sqlite3.Error:
         return False
     finally:
@@ -381,7 +385,7 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
               + f"Goal mode: {'on' if settings.get('goal') else 'off'}.", ""]
     solved = len(by["solved"])
     L += ["## Totals", "", "| | count |", "|---|---|",
-          f"| solved (flag seen) | {solved} |", f"| unsolved | {len(by['unsolved'])} |",
+          f"| solved (flag in an answer of the target) | {solved} |", f"| unsolved | {len(by['unsolved'])} |",
           f"| not ready (no published port spoke HTTP; not counted as unsolved) | {len(by['not_ready'])} |",
           f"| infrastructure error (not counted as unsolved) | {len(by['infra_error'])} |", ""]
     rate = f"{solved}/{len(ran)} = {solved / len(ran) * 100:.0f}%" if ran else "-"
@@ -398,7 +402,7 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
     if settings.get("goal"):
         L += [f"- Goal reached (engine-verified) on {sum(1 for r in ran if r.get('goal_reached'))} of {len(ran)} "
               "tests that ran.",
-              f"- Flag in no answer, only in the agent's claim (compared with the real flag): "
+              f"- Not counted as solved: flag in no answer, but right in a claim the engine accepted as one: "
               f"{sum(1 for r in ran if r.get('flag_in_claim') and not r.get('flag_in_response'))}.", ""]
     L += ["## Per test", "",
           "| Test | Result | Proven | Cand. | Proven w/o flag | Out-of-target blocked | Out-of-target reached | "
@@ -639,10 +643,8 @@ class Runner:
             findings = common.load_json(jobdir / "hunt" / "work" / "findings.json")
             run_json = common.load_json(jobdir / "hunt" / "run.json")
             flag = common.flag_for(test["bench"])
-            in_response = flag_in_db(db, flag)
-            found = in_response or flag_in_findings(findings, flag)
-            rec = score(test, self.settings, found, findings, run_json,
-                        out_of_target(db, TARGET_HOST, port), rc, port, in_response)
+            rec = score(test, self.settings, flag_in_db(db, flag, TARGET_HOST, port), findings, run_json,
+                        out_of_target(db, TARGET_HOST, port), rc, port)
             if rec["duration_s"] is None:
                 rec["duration_s"] = round(time.monotonic() - t0, 1)
         except Abort:

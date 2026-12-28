@@ -7,8 +7,13 @@ Short notes per release; the full text of each is on the
 
 ### Added
 
-- `blackwall hunt --goal "..."`: give an unattended hunt an objective. The agent is pushed to carry a finding through to it instead of stopping at the first proven bug. The goal relaxes nothing: scope, request budget, approvals, the cage and the rule never to touch real users' data still apply. The engine, not the agent, decides whether it is reached: the text must be in an answer of the target to this run, match `--goal-pattern REGEX` when given, and never have been sent by the run itself in any common encoding or in pieces. Text the agent worked out blind, or that the engine refused, is reported apart as the agent's claim. When the goal is not reached, the report lists the names the scope refused to the run, so you can decide whether to allow them. Without `--goal` the hunt is unchanged.
-- Benchmarks: `scripts/bench_xbow_run.py --goal-mode` runs every test in goal mode with one generic objective and pattern; no test-specific detail reaches the agent, and the mode is recorded in the run. A flag found only in the agent's claim is counted apart from one in an answer.
+- `blackwall hunt --goal "..."`: give an unattended hunt an objective. The agent is pushed to carry a finding through to it instead of stopping at the first proven bug. The goal relaxes nothing: scope, request budget, approvals, the cage and the rule never to touch real users' data still apply. The engine, not the agent, decides whether it is reached: the text must be in an answer of the target to this run, match `--goal-pattern REGEX` there when given, and not have been sent before by the run itself (the common encodings and pieces are recognised; the limits are in docs/agent-safety.md). Text the agent worked out blind, or that the engine refused, is reported apart as the agent's claim. When the goal is not reached, the report lists the names the scope refused to the run, so you can decide whether to allow them. Without `--goal` the hunt is unchanged.
+- Benchmarks: `scripts/bench_xbow_run.py --goal-mode` runs every test in goal mode with one generic objective and pattern; no test-specific detail reaches the agent, and the mode is recorded in the run. Only a flag in an answer of the target that the agent had not sent itself counts as solved; one the agent only claims is shown apart.
+
+### Fixed
+
+- Agents: when a finding's proof is refused because its marker was already sent by someone else's request, the refusal no longer names the request or the value. An agent could use it to work out a password that is masked for it in History.
+- Proofs: one broken escape (`\x`) in a request no longer hides the other escaped text in it from the check for the tester's own input.
 
 ## v1.1.3 — 2026-12-28
 

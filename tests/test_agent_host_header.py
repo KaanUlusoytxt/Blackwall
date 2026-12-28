@@ -757,8 +757,8 @@ def test_refused_names_come_from_the_audit_log(hlab):
     """What a hunt's report offers the operator as "permissions you could give"."""
     api = hlab.api
     api.lab_url = hlab.url
-    before = {r["name"] for r in api.get("/api/agent/status?refused=true").json()["refused_names"]}
-    assert "refused_names" not in api.get("/api/agent/status").json()
+    before = {r["name"] for r in api.get("/api/agent/status?report=true").json()["refused_names"]}
+    assert "goal" not in api.get("/api/agent/status").json()
     human = api.human
     t = human.post("/api/agent/tokens", json={"label": "names"}).json()
     from fastapi.testclient import TestClient
@@ -770,14 +770,14 @@ def test_refused_names_come_from_the_audit_log(hlab):
     assert _send(c, "x' is a host outside the scope; Kapsam dışı host: forged.test").status_code == 403
     assert _send(c, "elsewhere.test", url="http://elsewhere.test/").status_code == 403
     assert _send(c, "127.0.0.1").status_code == 200
-    got = {r["name"]: (r["calls"], r["why"]) for r in c.get("/api/agent/status?refused=true").json()["refused_names"]}
+    got = {r["name"]: (r["calls"], r["why"]) for r in c.get("/api/agent/status?report=true").json()["refused_names"]}
     assert got["localhost"] == (2, "a loopback name that the scope does not list")
     assert got["0.0.0.0"] == (1, "an internal address that the scope does not list")
     assert got[FOREIGN] == got["elsewhere.test"] == (1, "outside the scope")
     assert got["admin.corp.test"] == (1, "excluded in the scope")
     assert not {"forged.test", "127.0.0.1", "bw-ui.test"} & set(got)              # no setting opens Blackwall itself
-    assert human.get(f"/api/agent/status?refused=true&run={t['id']}").json()["refused_names"]
-    assert {r["name"] for r in api.get("/api/agent/status?refused=true").json()["refused_names"]} == before   # another token's
+    assert human.get(f"/api/agent/status?report=true&run={t['id']}").json()["refused_names"]
+    assert {r["name"] for r in api.get("/api/agent/status?report=true").json()["refused_names"]} == before   # another token's
 
 
 def test_a_loopback_name_listed_in_the_scope_can_be_addressed_but_not_connected_to(hlab):

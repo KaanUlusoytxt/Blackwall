@@ -23,9 +23,19 @@ def _decodings(text: str) -> set[str]:
         out.add(unquote(t))
         try:
             out.add(codecs.decode(t, "unicode_escape"))      # JSON / JS escapes (<, \x3c)
-        except (UnicodeDecodeError, ValueError):
-            pass
+        except (UnicodeDecodeError, ValueError):             # one bad escape: the others are read all the same
+            out.add(_ESCAPE.sub(_unescape, t))
     return out
+
+
+_ESCAPE = re.compile(r"\\(?:u\{([0-9a-fA-F]{1,6})\}|[uU]([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([0-7]{1,3}))")
+
+
+def _unescape(m: re.Match) -> str:
+    try:
+        return chr(int(m[4], 8) if m[4] else int(m[1] or m[2] or m[3], 16))
+    except (ValueError, OverflowError):
+        return m[0]
 
 
 def _request_variants(r) -> list[str]:
@@ -74,24 +84,20 @@ def other_charset(marker: str, body: bytes, headers) -> str:
     return ""
 
 
-_SENT_BY = "by this agent token / run (or by a listener that stores no owner: the agent browser, the proxy)"
+_SENT_BY = "by this agent token / run"
 
 
 def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, req_headers, req_body",
-               everywhere: bool = False):
+               ownerless: bool = False):
     """The flows to the host / port of ``a`` of ownership key ``owner_key`` (an agent: everything that token / run
-    sent, and every flow without an owner, such as the agent listener's), or for a human (None) the flows with one of
-    the session identities ``idents``. ``everywhere``: what the agent sent to other hosts and ports as well."""
+    sent), or for a human (None) the flows with one of the session identities ``idents``. ``ownerless``: instead the
+    flows without an owner, such as the agent listener's (see ``marker_elsewhere``)."""
     conn = db.connect()
     try:
         q = f"SELECT {cols} FROM flows WHERE host=? AND port=?"
         args: list = [str(a["host"]).lower(), int(a["port"])]
         if owner_key is not None:
-            # with the flows that have no owner: the agent listener (agent browser, a caged agent's curl) stores its
-            # traffic without one, so a write the agent made there counts too (this can only refuse more)
-            q, args = q + " AND (owner=? OR owner IS NULL)", args + [owner_key]
-            if everywhere:
-                q, args = q + " OR owner=?", args + [owner_key]
+            q, args = (q + " AND owner IS NULL", args) if ownerless else (q + " AND owner=?", args + [owner_key])
         for r in conn.execute(q, args):
             if owner_key is None and _session_identity(r) not in idents:
                 continue
@@ -103,18 +109,29 @@ def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, 
 def marker_sent(marker: str, a, owner_key: Optional[str], idents: list) -> Optional[int]:
     """The id of a flow to the host / port of ``a`` whose request carries ``marker`` (``marker_in_request``), among the
     flows of ``_sent_rows``. None when there is none."""
+    return next((int(r["id"]) for r in _sent_rows(a, owner_key, idents) if _carries(r, marker)), None)
+
+
+def marker_elsewhere(marker: str, a) -> bool:
+    """Was ``marker``, or a value it contains, sent to the host / port of ``a`` in a flow without an owner? The agent
+    listener (agent browser, a caged agent's curl) stores its traffic without one, so a write the agent made there
+    counts too. The person's own traffic is there as well, with passwords that are masked for an agent: ask this only
+    after the agent's own flows, and never tell an agent the flow or the value. Every row is read, hit or not."""
+    mt, hit = _MarkerText(marker), False
+    for r in _sent_rows(a, "", [], "id, method, url, req_headers, req_body", ownerless=True):
+        found = [mt.echo_of(v, short) is not None for v, short in _written_values(r)]
+        hit = _carries(r, marker) or any(found) or hit
+    return hit
+
+
+def _carries(r, marker: str) -> bool:
     m = marker.lower()
     b64 = [e.decode().rstrip("=") for e in (base64.b64encode(marker.encode()), base64.urlsafe_b64encode(marker.encode()))]
-    for r in _sent_rows(a, owner_key, idents):
-        raw = " ".join([str(r["url"]), str(r["req_headers"] or ""),
-                        (r["req_body"] or b"").decode("utf-8", "replace")])
-        if not any(c in raw for c in "%\\+"):          # nothing to decode: the plain text is every variant
-            if m in raw.lower() or any(e in raw for e in b64):
-                return int(r["id"])
-            continue
-        if marker_in_request(r, marker):
-            return int(r["id"])
-    return None
+    raw = " ".join([str(r["url"]), str(r["req_headers"] or ""),
+                    (r["req_body"] or b"").decode("utf-8", "replace")])
+    if not any(c in raw for c in "%\\+"):          # nothing to decode: the plain text is every variant
+        return m in raw.lower() or any(e in raw for e in b64)
+    return marker_in_request(r, marker)
 
 
 # Headers whose values are transport / client plumbing, not data a tester writes into an account (the Host name, a

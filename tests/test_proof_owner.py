@@ -7,6 +7,7 @@ own view (``owner_flow_id``, B's session: the marker must be there) and the same
 must NOT be there: A's own view shows A's data). Each refusal below was proven by the old engine."""
 from __future__ import annotations
 
+import re
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -432,6 +433,38 @@ def test_a_marker_written_through_an_ownerless_listener_is_refused(agent_api, tg
     own = _flow(agent_api, tgt, "/bio", BOB)
     r = _post(agent_api, tgt, "/dashboard", _rm(e, mark, ctl, own), "info-leak")
     assert r.status_code == 400 and "stores no owner" in r.json()["detail"], r.text
+
+
+def test_a_refused_marker_does_not_tell_what_a_person_sent(agent_api, tgt):
+    """A person's login is in History with its password masked for an agent: a refusal must not say whether, where or
+    which value of it a marker holds when the agent wrote part of the marker itself."""
+    from blackwall import db
+    port = int(tgt.origin.rsplit(":", 1)[1])
+    details = []
+    for person in ("zzpw=tr0ub4dor3", "zzpw=other"):
+        conn = db.connect()
+        conn.execute("DELETE FROM flows")
+        db.insert_flow(conn, source="proxy", method="POST", scheme="http", host="127.0.0.1", port=port, path="/login",
+                       url=tgt.origin + "/login", http_version="HTTP/1.1",
+                       req_headers=[("Content-Type", "application/x-www-form-urlencoded")], req_body=person.encode(),
+                       status_code=200, resp_headers=[], resp_body=b"ok")
+        conn.close()
+        e, ctl, mark = _xben088(agent_api, tgt)
+        own = _flow(agent_api, tgt, "/bio", BOB)
+        marker = "zzpw=tr0ub4dor3"
+        conn = db.connect()
+        conn.execute("UPDATE flows SET resp_body=?, resp_plain=? WHERE id IN (?,?)", (marker.encode(), marker.encode(), e, own))
+        conn.close()
+        for i, body in enumerate(("", "a=tr0ub4dor3")):
+            if body:
+                assert agent_api.post("/api/repeater/send", json={"method": "POST", "url": tgt.origin + "/w", "body_text": body,
+                                      "headers": [["Content-Type", "application/x-www-form-urlencoded"]]}).status_code == 200
+            r = _post(agent_api, tgt, "/dashboard", _rm(e, marker, ctl, own), "info-leak")
+            details.append((r.status_code, r.json().get("detail")))
+    same, own_a, _other, own_b = details
+    assert same[0] == 400 and "flow" not in same[1].split("Pick")[0] and "tr0ub" not in same[1]
+    assert own_a[0] == own_b[0] == 400 and "a value sent to this host in flow" in own_a[1]
+    assert re.sub(r"flow \d+", "flow N", own_a[1]) == re.sub(r"flow \d+", "flow N", own_b[1])
 
 
 # -- the control identity sees the data too: say so in access terms (there is no payload) --------------------------

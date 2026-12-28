@@ -3,17 +3,21 @@ counts as reached; text only the target knew does."""
 from __future__ import annotations
 
 import base64
+import gzip
 import html
 import json
 import re
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 import pytest
+from fastapi.testclient import TestClient
 
 from blackwall import agentpolicy, config, db, proof
+from blackwall.web import app as webapp
 
 FAKE = "FLAG{" + "0123456789abcdef" * 4 + "}"
 REAL = "FLAG{" + "9f3c71e0d2b85a46" * 4 + "}"
@@ -146,7 +150,8 @@ def test_an_answer_of_another_server_does_not_count(agent_api, web):
         fid = _flow(agent_api, web.origin + "/")
         assert _check(agent_api, web, fid, REAL)[0]
         _flow(agent_api, other.origin + "/", REAL)         # text given to the other server counts as sent
-        assert not _check(agent_api, web, fid, REAL)[0]
+        assert _check(agent_api, web, fid, REAL)[0]        # ... for the answers after it
+        assert not _check(agent_api, web, _flow(agent_api, web.origin + "/"), REAL)[0]
     finally:
         other.shutdown()
         other.server_close()
@@ -194,13 +199,211 @@ def test_a_long_run_is_checked_in_time(agent_api, web):
         owner = conn.execute("SELECT owner FROM flows WHERE id=?", (fid,)).fetchone()[0]
         db.insert_flows(conn, [dict(source="intruder", method="POST", scheme="http", host=host, port=port, path=f"/{i}",
                                     url=f"{web.origin}/{i}", http_version="HTTP/1.1", req_headers=[("Cookie", "s=" + "ab12" * 16)],
-                                    req_body=(f"id={i}&x=" + quote(f"' OR {i}=" * 60)).encode(), status_code=200, owner=owner)
+                                    req_body=(f"id={i}&x=" + quote(f"' OR {i}=" * 60)).encode(), status_code=200, owner=owner, created_at=1.0)
                                for i in range(5000)])
         ok, why = _check(agent_api, web, fid, REAL)
         assert ok, why
     finally:
         conn.execute("DELETE FROM flows WHERE source='intruder' AND port=?", (port,))
         conn.close()
+
+
+def _b64body(c, url, data, *headers):
+    r = c.post("/api/repeater/send", json={"method": "POST", "url": url, "headers": list(headers),
+                                           "body_base64": base64.b64encode(data).decode()})
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+ESCAPED = "".join(f"\\u{ord(c):04x}" for c in FAKE)
+
+
+@pytest.mark.parametrize("data,headers", [
+    (gzip.compress(FAKE.encode()), [["Content-Encoding", "gzip"]]), (gzip.compress(FAKE.encode()), []),
+    (zlib.compress(FAKE.encode()), [["Content-Encoding", "deflate"]]), (zlib.compress(FAKE.encode()), []),
+    (base64.b32encode(FAKE.encode()), []), (b"xyz" + base64.b32encode(FAKE.encode()).lower(), []), (FAKE.encode("utf-16"), []),
+    (f"q={ESCAPED}&z=\\x".encode(), []), (('{"q":"' + ESCAPED + '"} \\N').encode(), [])],
+    ids=["gzip", "gzip unsaid", "deflate", "deflate unsaid", "base32", "base32 lower", "utf-16", "bad hex escape", "bad name escape"])
+def test_packed_and_broken_encodings_are_read(agent_api, web, data, headers):
+    web.page = lambda *a: FAKE
+    _b64body(agent_api, web.origin + "/up", data, *headers)
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"))
+    assert not ok and "your own request" in why, why
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_small_pieces_in_order_are_joined(agent_api, web, n):
+    web.page = lambda *a: FAKE
+    for i in range(0, len(FAKE), n):
+        _flow(agent_api, web.origin + "/append", json.dumps({"s": FAKE[i:i + n]}), JSON_H)
+    assert not _check(agent_api, web, _flow(agent_api, web.origin + "/x"))[0]
+
+
+def test_only_what_was_sent_before_the_answer_counts(agent_api, web):
+    web.page = lambda *a: REAL
+    fid = _flow(agent_api, web.origin + "/x")
+    _flow(agent_api, web.origin + "/submit?flag=" + quote(REAL))
+    assert _check(agent_api, web, fid, REAL)[0]
+    row = dict(source="intruder", method="GET", scheme="http", host="127.0.0.1", port=web.server_address[1], path="/", http_version="HTTP/1.1",
+               url=web.origin + "/?q=" + quote(REAL), req_headers=[], req_body=None, status_code=200)
+    conn = db.connect()
+    try:
+        ev = conn.execute("SELECT owner, created_at FROM flows WHERE id=?", (fid,)).fetchone()
+        db.insert_flows(conn, [dict(row, owner=ev[0], created_at=ev[1] + 5)])
+        assert _check(agent_api, web, fid, REAL)[0]
+        # the Intruder writes its rows late: a higher number, but sent before
+        db.insert_flows(conn, [dict(row, owner=ev[0], created_at=ev[1] - 5)])
+        assert not _check(agent_api, web, fid, REAL)[0]
+    finally:
+        conn.close()
+
+
+def test_a_redirect_step_that_was_stored_late_counts(agent_api, web):
+    """A slow chain plants the text first and is stored only when it ends, after the answer with the text."""
+    class H(_H):
+        def do_GET(self):
+            if self.path.startswith("/plant"):
+                self.send_response(302)
+                self.send_header("Location", "/slow")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            time.sleep(1.0 if self.path == "/slow" else 0)
+            self._go()
+    web.RequestHandlerClass = H
+    web.page = lambda *a: FAKE
+    got = {}
+    t = threading.Thread(target=lambda: got.update(r=agent_api.post("/api/repeater/send", json={
+        "method": "GET", "url": web.origin + "/plant?q=" + quote(FAKE), "headers": [], "follow_redirects": True})))
+    t.start()
+    time.sleep(0.3)
+    fid = _flow(agent_api, web.origin + "/view")
+    ok, why = _check(agent_api, web, fid)
+    assert not ok and "still going on" in why                       # it is not in History yet
+    t.join()
+    assert got["r"].json()["redirect_flow_ids"]
+    ok, why = _check(agent_api, web, fid)
+    assert not ok and "your own request" in why
+
+
+def test_text_read_blind_first_gets_a_useful_refusal(agent_api, web):
+    web.page = lambda *a: REAL
+    for n in range(6, 45, 4):
+        _flow(agent_api, web.origin + "/s?q=" + quote(f"x' OR flag LIKE '{REAL[:n]}%"))
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"), REAL)
+    assert not ok and "goal_inferred=true" in why
+
+
+@pytest.mark.parametrize("page,text,pattern", [("role: notadministrator", "administrator", "^administrator$"),
+                                               ("example only, FAKE_KEY-12345678", "KEY-12345678", r"(?<!FAKE_)KEY-\d{8}")])
+def test_the_pattern_is_matched_in_the_answer_not_in_the_excerpt(agent_api, web, page, text, pattern):
+    web.page = lambda *a: page
+    ok, why = _check(agent_api, web, _flow(agent_api, web.origin + "/x"), text, pattern)
+    assert not ok and "does not match the answer" in why
+    web.page = lambda *a: text
+    assert _check(agent_api, web, _flow(agent_api, web.origin + "/x"), text[:-1], pattern)[0]
+
+
+BIG = {"mixed": "%252541&amp;amp;\\u0041\\\\u0041%u0041 " * 42000, "wide": "\ufdfa" * 170000,
+       "words": " ".join(f"{i:08x}" for i in range(57000))}
+
+
+@pytest.mark.parametrize("name", BIG)
+def test_one_costly_request_does_not_hold_the_engine(agent_api, web, name):
+    web.page = lambda *a: REAL
+    _flow(agent_api, web.origin + "/up", BIG[name][:proof.goal.MAX_ONE_REQUEST - 100] if name != "wide" else BIG[name])
+    fid = _flow(agent_api, web.origin + "/x")
+    t0 = time.monotonic()
+    assert not _check(agent_api, web, fid, REAL)[0]
+    assert time.monotonic() - t0 < 5
+
+
+def test_the_number_of_checks_is_limited(agent_api, web, monkeypatch):
+    web.page = lambda *a: REAL
+    fid = _flow(agent_api, web.origin + "/x")
+    monkeypatch.setattr(agentpolicy.goals, "MAX_CHECKS", agentpolicy.get_run("agent-token").goal_checks + 1)
+    assert _check(agent_api, web, fid, REAL)[0]
+    ok, why = _check(agent_api, web, fid, REAL)
+    assert not ok and "has used its" in why
+
+
+# ---- what the person sent must not be learned from a refusal
+def _ownerless(web, source, body):
+    conn = db.connect()
+    try:
+        return db.insert_flow(conn, source=source, method="POST", scheme="http", host="127.0.0.1", port=web.server_address[1],
+                              path="/login", url=web.origin + "/login", http_version="HTTP/1.1", req_headers=FORM_H,
+                              req_body=body.encode(), status_code=200, resp_headers=[], resp_body=b"ok", created_at=1.0)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("source", ["proxy", "agent-proxy"])
+def test_a_refusal_does_not_tell_a_masked_password(agent_api, web, source):
+    _ownerless(web, source, "user=bob&password=tr0ub4dor3")
+    right, wrong = "password=tr0ub4", "password=qqqqqq"
+    # an answer that holds both without the agent having sent them
+    web.page = lambda *a: f"{right}\n{wrong}"
+    fid = _flow(agent_api, web.origin + "/x")
+    ok, why = _check(agent_api, web, fid, right, None)
+    if source == "proxy":
+        assert (ok, why) == _check(agent_api, web, fid, wrong, None)
+    else:                       # agent traffic without an owner still counts, but no flow or reason is named
+        assert not ok and "flow" not in why and "request" not in why and "sent to the target" in why
+    # echoed: both are the agent's own, and the same is said about both
+    web.page = lambda p, h, body: body or "home"
+    fid = _flow(agent_api, web.origin + "/e", f"{right}\n{wrong}")
+    assert _check(agent_api, web, fid, right, None) == _check(agent_api, web, fid, wrong, None)
+
+
+# ---- the engine holds the goal and the outcome
+def _token(human, web, pattern=PATTERN):
+    t = human.post("/api/agent/tokens", json={"label": "goal", "goal": {"target": web.origin + "/", "pattern": pattern}}).json()
+    c = TestClient(webapp.app, base_url="http://127.0.0.1:8000", headers={"X-Blackwall-Token": t["token"]})
+    return c, lambda: human.get(f"/api/agent/status?run={t['id']}&report=true").json()["goal"], t["id"]
+
+
+def test_the_engine_uses_the_operators_goal_and_keeps_the_outcome(agent_api, web):
+    other = _server()
+    other.page = lambda *a: "anything"
+    web.page = lambda path, *a: REAL if path == "/flag" else path
+    c, goal, tid = _token(agent_api.human, web)
+    try:
+        # the agent's own target / pattern are not taken
+        r = c.post("/api/agent/goal", json={"target": other.origin, "pattern": None, "text": "anything",
+                                            "flow_ids": [_flow(c, other.origin + "/")]}).json()
+        assert not r["ok"] and goal()["reached"] is False and goal()["claim"]["text"] == "anything"
+        a, b = _flow(c, web.origin + "/1"), _flow(c, web.origin + "/2")
+        assert _check(c, web, [a, b], FAKE, inferred=True)[0]
+        assert goal()["claim"] | {"fits": True} == {"text": FAKE, "kind": "inferred", "flow_ids": [a, b], "fits": True}
+        assert not _check(c, web, a, REAL)[0] and goal()["claim"]["text"] == FAKE        # a refused text does not replace it
+        fid = _flow(c, web.origin + "/flag")
+        assert _check(c, web, fid, REAL)[0]
+        assert not _check(c, web, a, "nonsense")[0]
+        g = goal()
+        assert (g["reached"], g["flow_id"], g["text"], g["claim"], g["pattern"]) == (True, fid, REAL, None, PATTERN)
+        assert c.post("/api/agent/tokens", json={"goal": {"target": "http://x/"}}).status_code == 403
+        assert agent_api.human.delete(f"/api/agent/tokens/{tid}").json()["ok"] and agentpolicy.goals.goal(tid) is None
+    finally:
+        other.shutdown()
+        other.server_close()
+
+
+def test_text_sent_without_a_history_row_counts(agent_api, web):
+    """Race requests, served exploit pages, word lists and an unsaved Intruder run are not (all) in History."""
+    web.page = lambda *a: FAKE
+    for i, (tool, body) in enumerate([("race_run", {"requests": [{"raw": "GET /?q=" + quote(FAKE)}]}), ("exploit_server", {"body": FAKE}),
+                                      ("run_intruder", {"save_history": False, "payload_sets": [[FAKE]]})]):
+        c, _goal, tid = _token(agent_api.human, web)
+        first = _flow(c, web.origin + "/x")
+        agentpolicy.goals.note_call(tid, tid, tool, json.dumps(body).encode())
+        fid = _flow(c, web.origin + "/x")
+        ok, why = _check(c, web, fid)
+        assert not ok and "History does not hold" in why, tool
+        assert _check(c, web, first)[0]                                       # answered before
+        agentpolicy.goals.note_call(tid, tid, tool, json.dumps(body | {"pad": "x" * agentpolicy.goals.MAX_UNSTORED}).encode())
+        assert "too many or too large" in _check(c, web, first)[1]
+        agent_api.human.delete(f"/api/agent/tokens/{tid}")
 
 
 # ---- text worked out from differences between answers

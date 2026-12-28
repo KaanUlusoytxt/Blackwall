@@ -35,8 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from blackwall import cage, cli
-from blackwall.hunt_agent import (DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV,
-                                   validate_goal, validate_goal_pattern)
+from blackwall.hunt_agent import (DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV, Redactor,
+                                   _login_tokens, validate_goal, validate_goal_pattern)
 
 EXIT_REFUSED = cage.EXIT_REFUSED
 AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_SUBSCRIPTION_ENV)
@@ -140,9 +140,9 @@ def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: floa
            "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
            "--auth", auth, "--out", str(out)]
     if goal:
-        cmd += ["--goal", goal]
+        cmd.append(f"--goal={goal}")               # (as one word: the text may begin with "-")
     if goal_pattern:
-        cmd += ["--goal-pattern", goal_pattern]
+        cmd.append(f"--goal-pattern={goal_pattern}")
     return cmd
 
 
@@ -346,21 +346,42 @@ def read_result(work_dir: Path) -> dict | None:
     out["usage"] = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     err = raw.get("error")
     out["error"] = str(err)[:2000] if err else None
-    # goal outcome (the launcher keeps its own authoritative goal / goal_pattern; only the result is merged)
-    if raw.get("goal") is not None or raw.get("goal_reached") is not None:
-        for key in ("goal_reached", "goal_verified"):
-            v = raw.get(key)
-            out[key] = v if isinstance(v, bool) else None
-        v = raw.get("goal_evidence_flow_id")
-        out["goal_evidence_flow_id"] = v if isinstance(v, int) and not isinstance(v, bool) else None
-        ids = raw.get("goal_claim_flow_ids")
-        out["goal_claim_flow_ids"] = [i for i in ids[:200] if isinstance(i, int) and not isinstance(i, bool)] \
-            if isinstance(ids, list) else None
-        out["goal_claim_kind"] = raw["goal_claim_kind"] if raw.get("goal_claim_kind") in ("inferred", "unconfirmed") else None
-        for key in ("goal_evidence", "goal_attempts", "goal_note", "goal_claim", "goal_claim_method"):
-            v = raw.get(key)
-            out[key] = str(v)[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
+    # (the outcome of a goal comes from the engine, see _goal_outcome; these are the agent's own words)
+    for key in ("goal_attempts", "goal_claim", "goal_claim_method") if raw.get("goal") is not None else ():
+        v = raw.get(key)
+        out[key] = v[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
     return out
+
+
+def _redactor() -> Redactor:
+    from blackwall import security
+    env = [os.environ.get(k, "") for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")]
+    return Redactor([*env, security.read_token_file() or "", *_login_tokens()])
+
+
+def _goal_outcome(status: dict, said: dict) -> dict:
+    """run.json's goal fields. Reached or not, the evidence and an accepted claim are what the ENGINE holds for the
+    run's token (``agentpolicy.goals``), never the agent's result.json (``said``): that gives only what it tried and a
+    claim the engine never saw."""
+    g, red = status.get("goal"), _redactor()
+    known = isinstance(g, dict)
+    g = g if known else {}
+    reached = g.get("reached") is True
+    claim = g.get("claim") if isinstance(g.get("claim"), dict) else None
+    if claim is None and not reached and said.get("goal_claim"):
+        claim = {"text": said["goal_claim"], "kind": "unconfirmed", "flow_ids": None}
+
+    def text(v) -> str | None:
+        return red.prose(v)[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
+    return {"goal_reached": reached, "goal_verified": reached,
+            "goal_evidence_flow_id": g.get("flow_id") if reached else None,
+            "goal_evidence": text(g.get("text")) if reached else None,
+            "goal_note": text(g.get("note")) if known else "the engine's verdict could not be read",
+            "goal_attempts": text(said.get("goal_attempts")),
+            "goal_claim": text(claim["text"]) if claim else None, "goal_claim_kind": claim["kind"] if claim else None,
+            "goal_claim_flow_ids": claim["flow_ids"] if claim else None,
+            "goal_claim_method": text(said.get("goal_claim_method")) if claim else None,
+            "refused_names": status.get("refused_names")}
 
 
 def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = False,
@@ -383,8 +404,8 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
         run["engine"] = {"requests_used": req.get("used"), "requests_limit": req.get("limit"),
                          "duration_s": (status.get("duration_s") or {}).get("used"),
                          "blocked": status.get("blocked")}
-    if run.get("goal") and isinstance(status, dict):       # the engine's audit log, not the agent's word
-        run["refused_names"] = status.get("refused_names")
+    if run.get("goal"):
+        run.update(_goal_outcome(status if isinstance(status, dict) else {}, res or {}))
     if isinstance(status, dict) and status.get("model_gate"):
         run["model_gate"] = status["model_gate"]
         other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
@@ -439,10 +460,12 @@ def run_hunt(args: argparse.Namespace) -> int:
               "max_usd": args.max_usd}
     run: dict[str, Any] = {
         "target": args.url, "host": host, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
-        "goal": goal, "goal_pattern": goal_pattern,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
         "git_commit": _git_commit(), "engine": None, "stop_reason": None,
     }
+    if goal:
+        red = _redactor()
+        run |= {"goal": red.prose(goal), "goal_pattern": red.prose(goal_pattern) if goal_pattern else None}
     _write_json(run_dir / "run.json", run)
 
     # No --ro of the repo root: in a checkout that is also the data dir. The package and the venv are bound by
@@ -469,6 +492,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     cage_args.gate_fallback = REFUSAL_FALLBACK.get(cage_args.gate_model or "")
     cage_args.gate_max_requests = args.max_turns * GATE_REQUESTS_PER_TURN + GATE_REQUESTS_EXTRA
     cage_args.gate_max_bytes = GATE_MAX_BYTES
+    cage_args.goal_spec = {"target": args.url, "pattern": goal_pattern} if goal else None
     cage_args.gate_log = str(run_dir / "model-gate.log")
     if cage_args.gate_model is None:
         print(f"blackwall hunt: {args.model} is an alias: the model gate cannot hold the run to one model "
