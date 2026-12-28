@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("claude_agent_sdk")
-from claude_agent_sdk import (AssistantMessage, ResultMessage, TextBlock, ToolResultBlock,  # noqa: E402
+from claude_agent_sdk import (AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolResultBlock,  # noqa: E402
                               ToolUseBlock, UserMessage)
 
 from blackwall import hunt_agent as ha  # noqa: E402
@@ -836,7 +836,8 @@ def test_goal_result_and_report(env):
         return orig(args, findings, state, env=env)
 
     async def q(*, prompt, options):
-        assert "GOAL (set by the operator" in prompt and "read the flag" in prompt
+        first = (await anext(prompt))["message"]["content"]
+        assert "GOAL (set by the operator" in first and "read the flag" in first
         st = st_holder["st"]        # build_options ran just before query_fn, so the shared state is set
         st.finished = True          # what finish() does once the engine confirms
         st.goal_reached = True
@@ -856,3 +857,184 @@ def test_goal_result_and_report(env):
     assert r["goal_pattern"] == r"FLAG\{[0-9a-f]{64}\}"
     rep = open(os.path.join(a.out, "report.md")).read()
     assert "## Goal" in rep and "Reached (engine-verified): **yes**" in rep and flag in rep
+
+
+# ===== a turn that ends without finish() ====================================================================
+def tool_msgs(n=1, name="mcp__blackwall__send_request"):
+    out = []
+    for i in range(n):
+        out += [AssistantMessage(content=[ToolUseBlock(id=f"t{i}", name=name, input={})], model="m"),
+                UserMessage(content=[ToolResultBlock(tool_use_id=f"t{i}", content="HTTP/1.1 200")])]
+    return out
+
+
+def said(text="I looked around."):
+    return AssistantMessage(content=[TextBlock(text)], model="m")
+
+
+@pytest.fixture
+def chat(env, monkeypatch):
+    """Runs a scripted session: one list of messages per prompt, like the CLI. A callable item gets (state, options)."""
+    monkeypatch.setattr(ha, "fetch_engine_status", lambda env=None, report=False: {})
+    orig = ha.build_options
+
+    def go(*script, **kw):
+        a = args_for(env, max_turns=kw.pop("max_turns", 50))
+        vars(a).update(kw)
+        got = SimpleNamespace(prompts=[], a=a, state=None)
+
+        def spy(args, findings, state, env=None):
+            got.state = state
+            return orig(args, findings, state, env=env)
+        monkeypatch.setattr(ha, "build_options", spy)
+
+        async def q(*, prompt, options):
+            turns = iter(script)
+            async for p in prompt:
+                got.prompts.append(p["message"]["content"])
+                for m in next(turns):
+                    if callable(m):
+                        m = await m(got.state, options)
+                        if m is None:
+                            continue
+                    yield m
+        got.code = ha.run(a, query_fn=q)
+        got.result = load(a, "result.json")
+        got.report = open(os.path.join(a.out, "report.md")).read()
+        return got
+    return go
+
+
+async def finish_now(state, options):
+    state.finished = True
+
+
+@pytest.mark.parametrize("goal", [None, "read the note of the second account"])
+def test_a_stop_without_finish_goes_on_and_adds_up(chat, goal):
+    usage = {"input_tokens": 10, "output_tokens": 5, "server_tool_use": {"web": 1}, "service_tier": "standard"}
+    g = chat([*tool_msgs(2), said(), result_msg(num_turns=3, total_cost_usd=0.10, usage=usage)],
+             [*tool_msgs(1), finish_now, said("done"), result_msg(num_turns=2, total_cost_usd=0.25, usage=usage)], goal=goal)
+    r = g.result
+    assert g.code == 0 and r["stop_reason"] == "done" and r["error"] is None
+    assert g.prompts[1:] == [ha.CONTINUE_PROMPT] and r["continuations"] == 1
+    assert "cost_incomplete" not in r and "or more" not in g.report
+    assert r["turns"] == 5 and r["cost_usd"] == 0.25          # turns per prompt, cost of the whole session
+    assert r["usage"] == {"input_tokens": 20, "output_tokens": 10, "server_tool_use": {"web": 2}, "service_tier": "standard"}
+    assert "Continued after stopping without finish(): 1 time(s)" in g.report
+    lines = open(os.path.join(g.a.out, "transcript.jsonl")).read().splitlines()
+    assert sum('"ResultMessage"' in x for x in lines) == 2     # one file for the whole session
+
+
+def test_a_run_with_finish_is_not_continued(chat):
+    g = chat([*tool_msgs(), finish_now, result_msg()])
+    assert g.code == 0 and len(g.prompts) == 1 and g.result["continuations"] == 0 and "Continued" not in g.report
+
+
+def test_the_continue_prompt_is_general():
+    low = ha.CONTINUE_PROMPT.lower()
+    assert "finish()" in low and "decided not to go on" in low
+    for word in ("flag", "goal", "target", "vulnerab", "inject", "benchmark", "http"):
+        assert word not in low
+
+
+def test_continuations_are_bounded(chat):
+    g = chat(*[[*tool_msgs(), said(), result_msg()]] * 10)
+    assert g.code == 1 and g.result["stop_reason"] == "error"
+    assert len(g.prompts) == 1 + ha.MAX_CONTINUATIONS and g.result["continuations"] == ha.MAX_CONTINUATIONS
+    assert g.result["error"].startswith("the run ended without finish()") and "the most allowed" in g.result["error"]
+
+
+def test_silence_ends_the_run_sooner(chat):
+    g = chat(*[[said(), result_msg()]] * 10)
+    assert g.code == 1 and g.result["continuations"] == 1 and "without a tool call" in g.result["error"]
+    g = chat([*tool_msgs(), said(), result_msg()], *[[said(), result_msg()]] * 10)
+    assert g.code == 1 and g.result["continuations"] == 2 and "2 times in a row" in g.result["error"]
+
+
+def test_max_turns_is_for_the_whole_run(chat):
+    asked = []
+
+    async def limit(state, options):          # what the CLI asks after the tools of an answer
+        hook = options.hooks["PostToolBatch"][0].hooks[0]
+        asked.append((await hook({"hook_event_name": "PostToolBatch"}, None, None)).get("continue_"))
+    g = chat([*tool_msgs(2), limit, said(), result_msg()],
+             [*tool_msgs(1), limit, *tool_msgs(1), limit, result_msg(terminal_reason="hook_stopped")], max_turns=5)
+    assert asked == [None, None, False]
+    assert g.code == 3 and g.result["stop_reason"] == "max_turns" and g.result["continuations"] == 1
+    # all turns used up by a text: nothing is left to go on with
+    g = chat([*tool_msgs(2), said(), result_msg()], max_turns=3)
+    assert g.code == 3 and g.result["continuations"] == 0
+    # a CLI that does not know the hook is stopped at the next answer
+    g = chat([*tool_msgs(2), said(), result_msg()], [*tool_msgs(20), result_msg()], max_turns=5)
+    assert g.code == 3 and g.state.live_turns == 6 and g.result["turns"] == 3 + 3
+
+
+def test_cost_time_and_request_limits_hold_after_a_continuation(chat):
+    first = [*tool_msgs(), said(), result_msg()]
+    g = chat(first, [*tool_msgs(), result_msg(subtype="error_max_budget_usd", is_error=True, total_cost_usd=5.1)])
+    assert g.code == 2 and g.result["cost_usd"] == 5.1 and len(g.prompts) == 2
+    refused = UserMessage(content=[ToolResultBlock(tool_use_id="t0", is_error=True, content=
+                                   "Agent budget exceeded: max_requests=50 (used 50, this call needs 1).")])
+    g = chat(first, [tool_msgs()[0], refused, said(), result_msg()])
+    assert g.code == 2 and len(g.prompts) == 2
+
+    async def slow(state, options):
+        await asyncio.sleep(20)
+    t0 = time.monotonic()
+    g = chat(first, [*tool_msgs(), slow], max_minutes=2 / 60)
+    assert g.code == 2 and time.monotonic() - t0 < 10 and g.result["continuations"] == 1
+    assert g.result["turns"] == 3 + 1          # the prompt that was cut short counts too
+    assert g.result["cost_incomplete"] is True and "$0.1200 or more" in g.report
+
+
+def test_an_interrupt_after_a_continuation(chat):
+    async def ctrl_c(state, options):
+        os.kill(os.getpid(), signal.SIGINT)
+        await asyncio.sleep(5)
+    g = chat([*tool_msgs(), said(), result_msg()], [ctrl_c])
+    assert g.code == 4 and g.result["stop_reason"] == "interrupted"
+
+
+def note(subtype, **data):
+    return SystemMessage(subtype=subtype, data=data)
+
+
+STOPPED = "The model's safeguards stopped the response above, continuing once with that noted"
+
+
+@pytest.mark.parametrize("last", [
+    [result_msg(stop_reason="refusal", result="API Error: safeguards flagged this message")],
+    [result_msg(stop_reason="refusal", is_error=True, terminal_reason="api_error", result="API Error: safeguards flagged this message")],
+    [note("informational", content=STOPPED), said("I stop here."), result_msg(stop_reason="end_turn")],
+    [note("model_refusal_fallback", content="safeguards flagged this session"), said("I stop here."), result_msg()],
+    [AssistantMessage(content=[TextBlock("safeguards")], model="m", stop_reason="refusal"), result_msg()],
+], ids=["result", "error-result", "cli-retry", "fallback", "message"])
+def test_a_refusal_is_not_continued(chat, last):
+    g = chat([*tool_msgs(), *last])
+    assert g.code == 1 and len(g.prompts) == 1 and g.result["continuations"] == 0
+    assert "declined for safety reasons" in g.result["error"] and "safeguards" in g.result["error"]
+
+
+def test_work_after_a_refusal_counts_as_going_on(chat):
+    g = chat([note("informational", content=STOPPED), *tool_msgs(), said(), result_msg()], [finish_now, result_msg()])
+    assert g.code == 0 and g.result["continuations"] == 1
+
+
+@pytest.mark.parametrize("last", [result_msg(is_error=True, api_error_status=500, result="overloaded"),
+                                  result_msg(is_error=True), result_msg(terminal_reason="aborted_streaming"),
+                                  result_msg(subtype="error_during_execution", is_error=True, errors=["boom"])])
+def test_an_error_is_not_continued(chat, last):
+    g = chat([*tool_msgs(), last])
+    assert g.code == 1 and len(g.prompts) == 1
+
+
+def test_the_tool_checks_hold_in_a_continued_turn(chat):
+    seen = []
+
+    async def probe(state, options):
+        guard = options.hooks["PreToolUse"][0].hooks[0]
+        for name in ("Bash", "mcp__blackwall__browser_open", "mcp__blackwall__send_request"):
+            seen.append((bool(await guard({"tool_name": name}, "i", None)),
+                         (await options.can_use_tool(name, {}, None)).behavior))
+    chat([probe, *tool_msgs(), said(), result_msg()], [probe, finish_now, result_msg()])
+    assert seen == [(True, "deny"), (True, "deny"), (False, "allow")] * 2

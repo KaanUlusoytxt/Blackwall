@@ -289,6 +289,10 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   [model gate](#agent-cage), which holds your API key and takes only the run's model (when `--model` is a full name), the one Claude Code goes on with when the API declines a
   request for safety reasons (then `run.json` has `fallback_requests` and the run says so), and at
   most 4 model requests per turn plus 100, 4 GiB of input in all; `model-gate.log` in the run directory lists them. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
+- When the agent stops without calling `finish` and nothing else ended the run, the same conversation goes on with a short
+  general message: at most 3 times, and not after two answers in a row without a tool call. No limit starts anew, and every
+  tool check stays in force. After a refusal for safety reasons the run is not continued; it ends with that reason.
+  `continuations` in `run.json` and `result.json` says how often it happened.
 - The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
   `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
   unlimited), never loosen it; it is set by `POST /api/agent/tokens` with `{"budget": {"max_requests", "max_duration_s",

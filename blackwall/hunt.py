@@ -334,7 +334,7 @@ def read_result(work_dir: Path) -> dict | None:
     out: dict[str, Any] = {}
     sr = raw.get("stop_reason")
     out["stop_reason"] = sr if sr in STOP_REASONS else "error"
-    for key, typ in (("turns", int), ("findings", int), ("findings_proven", int), ("findings_candidate", int)):
+    for key, typ in (("turns", int), ("continuations", int), ("findings", int), ("findings_proven", int), ("findings_candidate", int)):
         v = raw.get(key)
         out[key] = v if isinstance(v, typ) and not isinstance(v, bool) else None
     for key in ("cost_usd", "duration_s"):
@@ -343,6 +343,8 @@ def read_result(work_dir: Path) -> dict | None:
             out[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
         except OverflowError:
             out[key] = None
+    if raw.get("cost_incomplete") is True:
+        out["cost_incomplete"] = True
     out["usage"] = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     err = raw.get("error")
     out["error"] = str(err)[:2000] if err else None

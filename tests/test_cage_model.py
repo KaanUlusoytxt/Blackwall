@@ -785,6 +785,7 @@ class Api:
         self.plan: list[tuple[str, dict]] = []
         self.busy = 0                   # so many requests are answered with 529 first
         self.declines: set[str] = set()         # models that answer with a refusal for safety reasons
+        self.quiet = 0                  # so many answers after the first tool call are a text that ends the turn
         self.pause = 0.0                # between the first half of an answer and the rest
         outer = self
 
@@ -813,11 +814,13 @@ class Api:
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                msg = {"id": "msg_1", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
+                msg = {"id": f"msg_{len(outer.seen)}", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
                        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
                 turn = json.dumps(body.get("messages")).count('"tool_use_id"')
                 tools = [t["name"] for t in body.get("tools", [])]
                 name, args = outer.plan[turn] if tools and turn < len(outer.plan) else ("", {})
+                if turn and outer.quiet:
+                    outer.quiet, name = outer.quiet - 1, ""
                 if name:
                     block, stop = {"type": "tool_use", "id": f"toolu_{turn}", "input": {},
                                    "name": next(t for t in tools if t.endswith(name))}, "tool_use"
@@ -1573,6 +1576,33 @@ def test_a_whole_hunt_through_the_gate(env, api, tmp_path, monkeypatch, how):  #
     assert env["inside"].hits == hits + 1 and "in-scope-target" in json.dumps(api.seen[-1]["body"])
     assert {s["model"] for s in api.seen} == {hunt.DEFAULT_MODEL}
     assert "REAL" not in "".join(p.read_text(errors="replace") for p in out.rglob("*") if p.is_file())
+
+
+@cage_only
+@pytest.mark.parametrize("turns, reason", [(8, "done"), (4, "max_turns")])
+def test_a_hunt_that_stops_without_finish_goes_on_in_the_cage(env, api, tmp_path, monkeypatch, turns, reason):  # noqa: F811
+    """The real CLI: the same conversation goes on, --max-turns holds for the whole run (the CLI alone counts anew for
+    every prompt), cost is of the session and usage of one prompt."""
+    _bundled_cli()
+    ip = env["ips"][0]
+    set_scope([ip])
+    monkeypatch.setenv("AGENT_PROXY_PORT", str(env["agent_port"]))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    target = f"http://{ip}:{env['inside'].port}/"
+    api.plan = [("blackwall__send_request", {"url": target})] * 3 + [("__finish", {"summary": "nothing found"})]
+    api.quiet = 1
+    out = tmp_path / "run"
+    hunt.main([target, "--out", str(out), "--engine", env["engine"], "--proxy-port", str(env["proxy_port"]),
+               "--max-turns", str(turns), "--max-minutes", "1"])
+    run = json.loads((out / "run.json").read_text())
+    assert run["stop_reason"] == reason and run["continuations"] == 1, run
+    assert len(api.seen) == (4 if reason == "max_turns" else 6)          # not one model request more than allowed
+    assert run["model_gate"]["refused"] == 0 and run["usage"]["output_tokens"] >= 2 * (len(api.seen) - 1)
+    lines = [json.loads(x) for x in (out / "work" / "transcript.jsonl").read_text().splitlines()]
+    results = [x for x in lines if x.get("_type") == "ResultMessage"]
+    assert len(results) == 2 and len({x["session_id"] for x in results}) == 1
+    assert run["turns"] == sum(x["num_turns"] for x in results)
+    assert run["cost_usd"] == results[1]["total_cost_usd"] > results[0]["total_cost_usd"]
 
 
 def hunt_with(env_, api_, tmp_path, monkeypatch, model) -> tuple[int, dict]:

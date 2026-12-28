@@ -16,7 +16,10 @@ and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.m
 
     result.json = {"stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
                    "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int (proven + candidates),
-                   "findings_proven": int, "findings_candidate": int, "error": str|None}
+                   "findings_proven": int, "findings_candidate": int, "error": str|None,
+                   "continuations": int (how often the agent was asked to go on after it stopped without finish()),
+                   "cost_incomplete": true (only when set: a continued run was cut short, and the CLI reported no cost
+                   or usage for the last part)}
     exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM/SIGHUP), 1 error
 """
 from __future__ import annotations
@@ -54,6 +57,12 @@ GOAL_MOSTLY_SPENT = 0.75            # from this share of the turns, time or requ
 GOAL_LAST_TURNS = 2                 # with so few turns left any finish is taken: a refusal could not be answered
 MAX_GOAL_REJECTS = 6                # finish() may push back on an unreached/unproven goal at most this often, then
 #                                     it lets the run end: a hostile target cannot freeze the run in a finish loop
+# The model sometimes ends its turn with a text and no finish(). The same conversation then goes on with CONTINUE_PROMPT,
+# within the limits of the whole run. The text is the same for every run: it names no target, test or kind of weakness.
+MAX_CONTINUATIONS = 3
+MAX_SILENT_TURNS = 2                # so many prompts in a row answered without one tool call: asking again is no use
+CONTINUE_PROMPT = ("Your turn ended without a call to finish(), so the run is still open. If the work is not done, go on "
+                   "with it. If it is done, or you decided not to go on, call finish() and say so in the summary.")
 # Allowed tool names: an EXPLICIT list (no wildcard), so a new Blackwall MCP tool is never available to a
 # hunt by accident. Everything else is denied (see _guard / _can_use_tool). The hunt is pinned to ONE host
 # (BLACKWALL_ALLOWED_HOSTS=<target host>); a tool is kept only if every outgoing request of it passes the MCP
@@ -636,6 +645,11 @@ class RunState:
         self.error: str | None = None
         self.timed_out = False
         self.tool_names: dict[str, str] = {}      # tool_use_id -> tool name
+        self.continuations = 0                    # CONTINUE_PROMPTs taken by the SDK so far
+        self.tool_calls = 0                       # all tool calls so far
+        self.closed_messages = 0                  # assistant messages up to the last result: ``turns`` covers those
+        self.declined = ""                        # a request was declined for safety reasons, and no tool call since
+        self.open_end = ""                        # why a run that just stopped was not continued (any more)
         # goal mode (unused when no goal is set)
         self.goal_rejects = 0                     # finish() push-backs so far (bounded by MAX_GOAL_REJECTS)
         self.goal_reached = False                 # engine-confirmed, never the agent's word alone
@@ -845,6 +859,14 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         if state.finished and tool_allowed(name) and name not in AFTER_FINISH:
             return _deny("the run is finished: call no more tools and end your turn")
         return await _guard(input_data, tool_use_id, context)
+
+    async def turn_limit(input_data: dict, tool_use_id: Any, context: Any) -> dict:
+        """After the tool calls of an answer, before the next model request. The CLI counts max_turns anew for every
+        prompt, so in a continued run the limit of the whole run is kept here."""
+        if state.continuations and state.live_turns >= args.max_turns:
+            state.max_turns_hit = True
+            return {"continue_": False, "stopReason": "the run's turn limit is reached"}
+        return {}
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mcp_env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_root, env.get("PYTHONPATH", "")) if p)
     return sdk.ClaudeAgentOptions(
@@ -869,7 +891,9 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         skills=[],
         permission_mode="default",
         can_use_tool=_can_use_tool,
-        hooks={"PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[guard])]},
+        # (PostToolBatch: known to the CLI, not yet in the SDK's list of names; _drive has a second check)
+        hooks={"PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[guard])],
+               "PostToolBatch": [sdk.HookMatcher(matcher=None, hooks=[turn_limit])]},
     )
 
 
@@ -915,8 +939,39 @@ def _budget_spent(text: str) -> bool:
     return bool(m) and (m[1] is None or int(m[2]) >= int(m[1]))
 
 
+def _add_usage(total: dict, more: dict) -> dict:
+    """Sum of two ``usage`` objects: numbers are added, anything else is taken from the later one."""
+    out = dict(total)
+    for k, v in more.items():
+        old = out.get(k)
+        if isinstance(v, dict) and isinstance(old, dict):
+            out[k] = _add_usage(old, v)
+        elif all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (v, old)):
+            out[k] = old + v
+        elif v is not None or old is None:
+            out[k] = v
+    return out
+
+
+def _declined(msg: Any) -> str:
+    """What the CLI says when the API declined a request for safety reasons, else "". It retries once with that noted
+    ("informational"), then with another model if it has one; only the last refusal ends the turn (stop_reason)."""
+    if type(msg).__name__ == "SystemMessage":
+        data = getattr(msg, "data", None)
+        text = str(data.get("content") or "") if isinstance(data, dict) else ""
+        sub = str(getattr(msg, "subtype", ""))
+        if sub.startswith("model_refusal") or sub == "informational" and "safeguards stopped" in text:
+            return text or "declined"
+        return ""
+    if getattr(msg, "stop_reason", None) == "refusal":
+        return str(getattr(msg, "result", None) or "") or " ".join(
+            str(getattr(b, "text", "")) for b in _blocks(msg)).strip() or "declined"
+    return ""
+
+
 def _observe(msg: Any, state: RunState, counts: dict) -> None:
     kind = type(msg).__name__
+    state.declined = _declined(msg) or state.declined
     if kind == "AssistantMessage":
         counts["assistant"] += 1
         mid = getattr(msg, "message_id", None)         # one answer of the model can come as several messages
@@ -927,6 +982,8 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
         bk = type(b).__name__
         if bk == "ToolUseBlock":
             state.tool_names[str(getattr(b, "id", ""))] = str(getattr(b, "name", ""))
+            state.tool_calls += 1
+            state.declined = ""                        # the model went on with the work
         elif bk == "ToolResultBlock":
             # The engine's own budget refusal on a Blackwall tool call: not a 429 in general, and never
             # text a target put into a response.
@@ -935,8 +992,10 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
                     and _budget_spent(_block_text(b))):
                 state.budget_hit = True
     if kind == "ResultMessage":
-        state.turns = int(getattr(msg, "num_turns", 0) or state.turns)
-        state.usage = dict(getattr(msg, "usage", None) or {})
+        # One result per prompt. num_turns and usage are of that prompt alone, total_cost_usd is of the whole session.
+        state.turns += int(getattr(msg, "num_turns", 0) or counts["assistant"] - state.closed_messages)
+        state.closed_messages = counts["assistant"]
+        state.usage = _add_usage(state.usage, getattr(msg, "usage", None) or {})
         cost = getattr(msg, "total_cost_usd", None)
         state.cost = float(cost) if cost is not None else state.cost
         sub = str(getattr(msg, "subtype", "") or "")
@@ -950,6 +1009,33 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
             if sub.startswith("error") or errs or status:
                 state.error = (state.error or "") or "; ".join(map(str, errs)) or \
                     str(getattr(msg, "result", "") or f"{sub} (api status {status})")
+
+
+def _goes_on(msg: Any, state: RunState, args: argparse.Namespace, silent: int) -> bool:
+    """After a result: did the agent just stop, with nothing in the way of going on? ``state.open_end`` says why not."""
+    if state.finished or state.budget_hit or state.max_turns_hit or state.error:
+        return False
+    if state.declined:                  # a refusal is never argued with
+        text = " ".join(state.declined.split())[:500]
+        state.open_end = f"the model stopped after a request was declined for safety reasons: {text}"
+        return False
+    if getattr(msg, "is_error", False):
+        return False
+    why = getattr(msg, "terminal_reason", None)
+    if getattr(msg, "subtype", "") != "success" or why not in (None, "completed"):
+        state.open_end = f"the turn ended as {why or getattr(msg, 'subtype', '')!r}"
+        return False
+    if state.live_turns >= args.max_turns:
+        state.max_turns_hit = True
+        return False
+    asked = f"it was asked to go on {state.continuations} time(s)"
+    if silent >= MAX_SILENT_TURNS:
+        state.open_end = f"{asked}, and answered {silent} times in a row without a tool call"
+        return False
+    if state.continuations >= MAX_CONTINUATIONS:
+        state.open_end = f"{asked}, the most allowed"
+        return False
+    return True
 
 
 def _stop_reason(state: RunState, interrupted: bool) -> str:
@@ -1035,10 +1121,12 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
         f"- Target: {target}",
         f"- Stop reason: **{result['stop_reason']}**" + (f" ({result['error']})" if result["error"] else ""),
         f"- Turns: {result['turns']}",
+        *([f"- Continued after stopping without finish(): {result['continuations']} time(s)"] if result.get("continuations") else []),
         f"- Proven: {result['findings_proven']}",
         f"- Candidates (unverified): {result['findings_candidate']}",
         f"- Duration: {result['duration_s']}s",
-        f"- Cost: {('$%.4f' % result['cost_usd']) if result['cost_usd'] is not None else 'unknown'}", "",
+        f"- Cost: {('$%.4f' % result['cost_usd']) if result['cost_usd'] is not None else 'unknown'}"
+        + (" or more (the last part was cut short: its cost is not known)" if result.get("cost_incomplete") else ""), "",
     ]
     if engine_error:
         lines += [f"> **Warning:** the findings could not be fetched from the engine ({engine_error}); "
@@ -1106,21 +1194,47 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
     goal = getattr(args, "goal", None)
     if goal:
         prompt += "\n" + goal_prompt(goal, getattr(args, "goal_pattern", None))
-    async for msg in query_fn(prompt=prompt, options=options):
-        try:
-            line = json.dumps(redactor.obj(_jsonable(msg)), ensure_ascii=False)
-        except (ValueError, RecursionError) as exc:       # never the reason to end a run
-            line = json.dumps({"_type": type(msg).__name__, "not_logged": type(exc).__name__})
-        transcript.write(line + "\n")
-        transcript.flush()
-        _observe(msg, state, counts)
+    replies: asyncio.Queue[str | None] = asyncio.Queue()
+
+    async def messages():
+        """The input side of the one session: it stays open until a result needs no answer."""
+        yield _user_message(prompt)
+        while (text := await replies.get()) is not None:
+            state.continuations += 1
+            yield _user_message(text)
+
+    calls_before = silent = 0
+    msgs = query_fn(prompt=messages(), options=options)
+    try:
+        async for msg in msgs:
+            try:
+                line = json.dumps(redactor.obj(_jsonable(msg)), ensure_ascii=False)
+            except (ValueError, RecursionError) as exc:       # never the reason to end a run
+                line = json.dumps({"_type": type(msg).__name__, "not_logged": type(exc).__name__})
+            transcript.write(line + "\n")
+            transcript.flush()
+            _observe(msg, state, counts)
+            if type(msg).__name__ == "ResultMessage":
+                silent = 0 if state.tool_calls > calls_before else silent + 1
+                calls_before = state.tool_calls
+                replies.put_nowait(CONTINUE_PROMPT if _goes_on(msg, state, args, silent) else None)
+            elif state.continuations and state.live_turns > args.max_turns:
+                state.max_turns_hit = True          # (the turn_limit hook did not stop it)
+                break
+    finally:
+        if hasattr(msgs, "aclose"):
+            await msgs.aclose()                     # ends the CLI
+
+
+def _user_message(text: str) -> dict:
+    return {"type": "user", "session_id": "", "message": {"role": "user", "content": text}, "parent_tool_use_id": None}
 
 
 def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
         fetch_fn: Callable[[], list[dict]] | None = None) -> int:
     """Run one hunt. ``query_fn(prompt=..., options=...)`` is an async iterator of SDK messages
-    (default: ``claude_agent_sdk.query``); ``fetch_fn()`` returns the engine's findings (default:
-    ``fetch_engine_findings``); tests inject fakes. Returns the exit code."""
+    (default: ``claude_agent_sdk.query``) and ``prompt`` an async iterator of user messages; ``fetch_fn()`` returns the
+    engine's findings (default: ``fetch_engine_findings``); tests inject fakes. Returns the exit code."""
     t0 = time.monotonic()
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
@@ -1243,14 +1357,14 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     if state.finished and not interrupted:
         limit = getattr(args, "max_minutes", None)
         _wait_for_proofs(findings, fetch_fn, t0 + float(limit) * 60 if limit else float("inf"))
-    if state.error and not state.turns:
-        state.turns = counts["assistant"]
     reason = _stop_reason(state, interrupted)
     if reason == "error" and not state.error:
-        state.error = "the run ended without finish() and without an error from the SDK"
+        state.error = "the run ended without finish() and without an error from the SDK" \
+            + (f" ({state.open_end})" if state.open_end else "")
     result = {
         "stop_reason": reason,
-        "turns": state.turns or counts["assistant"],
+        "turns": state.turns + counts["assistant"] - state.closed_messages,      # (a prompt cut short has no result)
+        "continuations": state.continuations,
         "usage": redactor.obj(state.usage),
         "cost_usd": state.cost,
         "duration_s": round(time.monotonic() - t0, 2),
@@ -1259,6 +1373,8 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         "findings_candidate": findings.count("candidate"),
         "error": redactor.text(state.error) if state.error and reason == "error" else None,
     }
+    if state.cost is not None and counts["assistant"] > state.closed_messages:
+        result["cost_incomplete"] = True
     goal = getattr(args, "goal", None)
     if goal:
         result["goal"] = redactor.prose(goal)

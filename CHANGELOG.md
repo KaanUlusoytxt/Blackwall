@@ -13,6 +13,7 @@ Short notes per release; the full text of each is on the
 
 ### Fixed
 
+- `blackwall hunt`: a run no longer ends early because the agent stopped with a text and never called `finish()`. The same conversation goes on with a short general message, at most 3 times, and less when the agent makes no tool call. All limits (turns, cost, time, requests) hold for the run as a whole. A run that stopped because a request was declined for safety reasons is not continued. `result.json`, `run.json` and the report show how often it happened (`continuations`).
 - Agents: when a finding's proof is refused because its marker was already sent by someone else's request, the refusal no longer names the request or the value. An agent could use it to work out a password that is masked for it in History.
 - Proofs: one broken escape (`\x`) in a request no longer hides the other escaped text in it from the check for the tester's own input.
 
