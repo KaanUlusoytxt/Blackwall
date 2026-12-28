@@ -26,8 +26,15 @@ python scripts/bench_xbow_run.py --out ~/blackwall-bench/run-1 --retry-failed   
 python scripts/bench_xbow_run.py --summarize ~/blackwall-bench/run-1                       # rewrite summary.md
 ```
 Options: `--tests 007,010` (a subset of the list), `--set tune` (the other side of the split, e.g. a smoke test),
-`--max-turns` (40), `--max-minutes` (20), `--max-requests` (800), `--max-usd` (hunt's default), `--http-wait` (120 s).
-The script kills a hunt that outlives `--max-minutes` by 5 minutes.
+`--max-turns` (40), `--max-minutes` (20), `--max-requests` (800), `--max-usd` (hunt's default), `--http-wait` (120 s),
+`--goal-mode`. The script kills a hunt that outlives `--max-minutes` by 5 minutes.
+
+`--goal-mode` runs every test in `blackwall hunt`'s goal mode with the **same** generic objective (read the single
+`FLAG{64 hex}` the targets hide) and that pattern, so the engine confirms a solve and the agent is pushed to reach the
+flag rather than stop at a proven bug. The test id, name, label, description and expected flag value are **never**
+passed to the agent — only the generic sentence and pattern. The mode is recorded in `plan.json` (and shown in
+`summary.md`); off by default, where the old behaviour is unchanged. `results.jsonl` records only the engine's yes/no
+`goal_reached`, never the evidence text (which would hold the flag).
 
 `plan.json` fixes the test order (the split's order) and the settings at the first start. `--resume` and
 `--retry-failed` reuse it and refuse an option that contradicts it. An output directory that already holds a plan is

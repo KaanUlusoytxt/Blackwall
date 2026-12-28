@@ -35,7 +35,8 @@ from pathlib import Path
 from typing import Any
 
 from blackwall import cage, cli
-from blackwall.hunt_agent import DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV
+from blackwall.hunt_agent import (DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV,
+                                   validate_goal, validate_goal_pattern)
 
 EXIT_REFUSED = cage.EXIT_REFUSED
 AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_SUBSCRIPTION_ENV)
@@ -43,6 +44,7 @@ AUTH_CHOICES = ("auto", "api-key")      # public surface: an API key. (see DEV_S
 # path (the Claude Code login, held by the model gate). Not documented and not offered to users: third-party products may not offer claude.ai login.
 CREDENTIALS_REL = ".claude/.credentials.json"   # the Claude Code login: the ONLY file of ~/.claude the cage gets
 RESULT_MAX_BYTES = 1 << 20      # result.json comes from the caged agent: never read more than this
+GOAL_RESULT_MAX_CHARS = 4000    # the agent's goal evidence / notes in run.json, capped (untrusted length)
 DEFAULT_MAX_REQUESTS = 1500
 DEFAULT_MAX_MINUTES = 60
 DEADLINE_GRACE_S = 180          # on top of --max-minutes: the agent stops by itself then and writes its report
@@ -120,16 +122,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent-proxy-port", type=int, default=None, metavar="N",
                    help="agent listener port (default: proxy port + 1, env AGENT_PROXY_PORT)")
     p.add_argument("--db", metavar="PATH", help="SQLite database path (selects the data dir and token)")
+    p.add_argument("--goal", metavar="TEXT", help="an objective for the run, given to the agent as a trusted "
+                   "instruction: the agent is pushed to reach it and the engine verifies the proof. Without "
+                   "--goal the run behaves exactly as before. The goal never widens scope, budget or approvals.")
+    p.add_argument("--goal-pattern", dest="goal_pattern", metavar="REGEX",
+                   help="a regex the engine must match in the agent's goal evidence before the goal counts as "
+                        "reached (optional; needs --goal)")
     return p
 
 
 def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float = DEFAULT_MAX_USD,
-                  max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key") -> list[str]:
+                  max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
+                  goal: str | None = None, goal_pattern: str | None = None) -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
-    return [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
-            "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
-            "--auth", auth, "--out", str(out)]
+    cmd = [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
+           "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
+           "--auth", auth, "--out", str(out)]
+    if goal:
+        cmd += ["--goal", goal]
+    if goal_pattern:
+        cmd += ["--goal-pattern", goal_pattern]
+    return cmd
 
 
 def check_target(url: str, scope: dict) -> str:
@@ -332,6 +346,16 @@ def read_result(work_dir: Path) -> dict | None:
     out["usage"] = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     err = raw.get("error")
     out["error"] = str(err)[:2000] if err else None
+    # goal outcome (the launcher keeps its own authoritative goal / goal_pattern; only the result is merged)
+    if raw.get("goal") is not None or raw.get("goal_reached") is not None:
+        for key in ("goal_reached", "goal_verified"):
+            v = raw.get(key)
+            out[key] = v if isinstance(v, bool) else None
+        v = raw.get("goal_evidence_flow_id")
+        out["goal_evidence_flow_id"] = v if isinstance(v, int) and not isinstance(v, bool) else None
+        for key in ("goal_evidence", "goal_attempts", "goal_note"):
+            v = raw.get(key)
+            out[key] = str(v)[:GOAL_RESULT_MAX_CHARS] if isinstance(v, str) else None
     return out
 
 
@@ -372,6 +396,27 @@ def _exit_code(run: dict, rc: int) -> int:
     return rc if 0 <= rc < 256 else (4 if run.get("stop_reason") == "interrupted" else 1)
 
 
+def _resolve_goal(args: argparse.Namespace) -> tuple[str | None, str | None]:
+    """The validated (goal, goal_pattern). CageError (clean refusal, exit 125) when either is malformed, so a bad
+    goal or pattern never starts the cage. ``--goal-pattern`` without ``--goal`` is refused."""
+    goal = getattr(args, "goal", None)
+    pattern = getattr(args, "goal_pattern", None)
+    if pattern is not None and goal is None:
+        raise cage.CageError("--goal-pattern needs --goal")
+    if goal is None:
+        return None, None
+    try:
+        goal = validate_goal(goal)
+    except ValueError as exc:
+        raise cage.CageError(f"--goal: {exc}")
+    if pattern is not None:
+        try:
+            pattern = validate_goal_pattern(pattern)
+        except ValueError as exc:
+            raise cage.CageError(f"--goal-pattern: {exc}")
+    return goal, pattern
+
+
 def run_hunt(args: argparse.Namespace) -> int:
     from blackwall import __version__, security
 
@@ -379,6 +424,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     engine = args.engine or os.environ.get("BLACKWALL_URL") or cage.DEFAULT_ENGINE
     scope = cage.engine_scope(engine, security.read_token_file())
     host = check_target(args.url, scope)
+    goal, goal_pattern = _resolve_goal(args)
     _note_approvals(engine, security.read_token_file())
 
     run_dir = make_run_dir(args.out, host)
@@ -387,6 +433,7 @@ def run_hunt(args: argparse.Namespace) -> int:
               "max_usd": args.max_usd}
     run: dict[str, Any] = {
         "target": args.url, "host": host, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
+        "goal": goal, "goal_pattern": goal_pattern,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
         "git_commit": _git_commit(), "engine": None, "stop_reason": None,
     }
@@ -406,7 +453,8 @@ def run_hunt(args: argparse.Namespace) -> int:
         *(["--env-keep", DEV_SUBSCRIPTION_ENV] if auth == "subscription" else []),
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
-        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth)])
+        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth,
+                             goal, goal_pattern)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
@@ -471,6 +519,8 @@ def _summary(run: dict, run_dir: Path) -> None:
     def _n(key: str) -> str:
         return str(run[key]) if run.get(key) is not None else "?"
     bits = [f"stop reason: {run['stop_reason']}", f"proven {_n('findings_proven')}, candidates {_n('findings_candidate')}"]
+    if run.get("goal"):
+        bits.append("goal reached (engine-verified)" if run.get("goal_reached") else "goal not reached")
     if eng.get("requests_used") is not None:
         bits.append(f"requests: {eng['requests_used']}")
     if run.get("cost_usd") is not None:

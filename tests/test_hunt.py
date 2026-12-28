@@ -718,3 +718,54 @@ def test_the_agents_own_parser_accepts_exactly_what_the_launcher_passes(hunt_env
     assert a.target == "https://target.test/app" and a.model == hunt.DEFAULT_MODEL and a.max_turns == hunt.DEFAULT_MAX_TURNS
     help_text = hunt.build_parser().format_help()
     assert "prompt-variant" not in help_text and "--lab" not in help_text
+
+
+# -- goal mode ----------------------------------------------------------------------
+def test_hunt_goal_flows_into_command_and_run_json(hunt_env, tmp_path):
+    out = tmp_path / "g"
+    hunt_env["hook"] = lambda rd: (_result(rd, goal="read the flag", goal_reached=True, goal_verified=True,
+                                           goal_evidence_flow_id=4, goal_evidence="FLAG{" + "a" * 64 + "}",
+                                           goal_note="confirmed in flow 4"), 0)[1]
+    rc = hunt.main(["https://target.test/", "--out", str(out), "--goal", "read the flag",
+                    "--goal-pattern", r"FLAG\{[0-9a-f]{64}\}"])
+    assert rc == 0
+    cmd = hunt_env["args"].cmd
+    assert cmd[cmd.index("--goal") + 1] == "read the flag"
+    assert cmd[cmd.index("--goal-pattern") + 1] == r"FLAG\{[0-9a-f]{64}\}"
+    start = hunt_env["run_json_at_start"]
+    assert start["goal"] == "read the flag" and start["goal_pattern"] == r"FLAG\{[0-9a-f]{64}\}"
+    final = json.loads((out / "run.json").read_text())
+    # the launcher keeps its own authoritative goal; the agent's outcome is merged
+    assert final["goal"] == "read the flag" and final["goal_reached"] is True and final["goal_verified"] is True
+    assert final["goal_evidence_flow_id"] == 4 and "FLAG{" in final["goal_evidence"]
+
+
+def test_hunt_without_goal_has_no_goal_flags_or_outcome(hunt_env, tmp_path):
+    out = tmp_path / "ng"
+    hunt_env["hook"] = lambda rd: (_result(rd), 0)[1]
+    assert hunt.main(["https://target.test/", "--out", str(out)]) == 0
+    assert "--goal" not in hunt_env["args"].cmd
+    final = json.loads((out / "run.json").read_text())
+    assert final["goal"] is None and final["goal_pattern"] is None
+    assert "goal_reached" not in final        # no goal outcome keys merged for a plain run
+
+
+def test_hunt_refuses_bad_goal_and_lonely_pattern(hunt_env, capsys):
+    assert hunt.main(["https://target.test/", "--goal", "   "]) == 125
+    assert "--goal:" in capsys.readouterr().err and "args" not in hunt_env
+    assert hunt.main(["https://target.test/", "--goal", "ok", "--goal-pattern", "("]) == 125
+    assert "--goal-pattern:" in capsys.readouterr().err
+    assert hunt.main(["https://target.test/", "--goal-pattern", "x"]) == 125
+    assert "needs --goal" in capsys.readouterr().err
+    assert "args" not in hunt_env
+
+
+def test_hunt_does_not_let_result_override_the_authoritative_goal(hunt_env, tmp_path):
+    def hook(rd):
+        _result(rd, goal="EVIL rewritten goal", goal_pattern="evil", goal_reached=True)
+        return 0
+    hunt_env["hook"] = hook
+    hunt.main(["https://target.test/", "--out", str(tmp_path / "r"), "--goal", "read the flag"])
+    final = json.loads((tmp_path / "r" / "run.json").read_text())
+    assert final["goal"] == "read the flag" and "EVIL" not in json.dumps(final)
+    assert final["goal_reached"] is True       # the outcome bool is still merged

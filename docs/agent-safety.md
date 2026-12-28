@@ -236,7 +236,7 @@ trusted as written; names there still go through the internal-address guard).
 ```bash
 export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
 blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
-              [--max-minutes 60] [--max-usd 5] [--out DIR] [--engine URL]
+              [--max-minutes 60] [--max-usd 5] [--goal "TEXT"] [--goal-pattern REGEX] [--out DIR] [--engine URL]
               [--proxy-port N] [--agent-proxy-port N] [--db PATH]
 ```
 
@@ -253,6 +253,17 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   `get_coverage`) and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
   `get_history` / `get_flow` can still show the model captured flows of other hosts.
+- **Goal (optional).** `--goal "TEXT"` gives the agent an objective for the run, as a trusted instruction: it is
+  pushed to drive a finding through to that objective rather than stop at the first proven bug, and `finish` is
+  refused while turn, request and time budget remain and the goal is not met (bounded, so a hostile page cannot
+  freeze the run in a finish loop; the agent may give up once it has recorded the distinct approaches it tried).
+  The goal **relaxes nothing** — the single host, request budget, approvals, cage and the rule never to touch real
+  users' data all still bind. With `--goal-pattern REGEX` the **engine** confirms the goal: when the agent claims it,
+  it must cite a flow id and the exact text, and the engine checks that text is really in that recorded response (not
+  the agent's own input reflected back) and matches the pattern — the agent's word alone never counts. A malformed or
+  too-costly pattern is refused at the start, never mid-run. Without `--goal`, the run behaves exactly as before.
+  `run.json`, `result.json` and `report.md` record the goal, whether it was reached and engine-verified, the evidence
+  flow id, and, when not reached, what the agent tried (evidence masked by the usual redaction rules).
 - **Approvals:** with the default policy, requests that change data (`DELETE` / `PUT` / `PATCH`, `state_change` proofs) or have an unusual form (request smuggling and
   some Host header tests) wait for you on the Agent and approvals screen, and the agent goes on with other tests; hunt says so at the start. For a run
   without you, set DELETE / PUT / PATCH to **Allow** there first, on a target where that is acceptable.

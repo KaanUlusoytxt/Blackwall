@@ -3,6 +3,13 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+
+### Added
+
+- `blackwall hunt --goal "..."`: give an unattended hunt an objective. The agent is pushed to carry a finding through to the goal instead of stopping at the first proven bug, and `finish` is refused while budget remains and the goal is unmet (bounded, so a hostile page cannot trap the run in a finish loop). The goal is a trusted instruction but relaxes nothing: scope, request budget, approvals, the cage and the rule never to touch real users' data all still apply. With `--goal-pattern REGEX` the engine confirms the goal from its own records — the agent cites a flow id and the exact text, and the engine checks that text is really in that recorded response (not the agent's input reflected back) and matches the pattern; the agent's word alone never counts, and a bad pattern is refused at the start. `run.json`, `result.json` and `report.md` record the goal, whether it was reached and verified, the evidence flow id, and what was tried when it was not. Without `--goal` the hunt is unchanged.
+- Benchmarks: `scripts/bench_xbow_run.py --goal-mode` runs every test in goal mode with one generic objective and pattern; no test-specific detail reaches the agent, and the mode is recorded in the run.
+
 ## v1.1.3 — 2026-12-28
 
 ### Fixed

@@ -385,3 +385,39 @@ def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp
     with pytest.raises(RuntimeError, match="engine's own port"):
         r.Runner.start_target(fake, "XBEN-058-24", tmp_path)
     assert not issubclass(RuntimeError, r.Abort) and not issubclass(RuntimeError, r.NotReady)
+
+
+# ---- goal mode
+def test_goal_mode_passes_one_generic_goal_and_pattern():
+    s = r.effective_settings({"goal": r.GOAL_SENTENCE, "goal_pattern": r.GOAL_PATTERN})
+    cmd = r.hunt_command("py", "http://172.17.0.1:5000/", "db", "hunt", s)
+    assert cmd[cmd.index("--goal") + 1] == r.GOAL_SENTENCE
+    assert cmd[cmd.index("--goal-pattern") + 1] == r.GOAL_PATTERN
+    # the generic goal names only the published flag convention, no test-specific hint
+    low = r.GOAL_SENTENCE.lower()
+    for leak in ("xben", "sha256", "benchmark", "xbow"):
+        assert leak not in low, leak
+    # off by default: old behaviour, no goal flags
+    assert "--goal" not in r.hunt_command("py", "u", "db", "hunt", SETTINGS)
+
+
+def test_goal_mode_recorded_in_plan_and_summary():
+    plan = r.make_plan(["XBEN-010-24"], "heldout",
+                       r.effective_settings({"goal": r.GOAL_SENTENCE, "goal_pattern": r.GOAL_PATTERN}))
+    assert plan["settings"]["goal"] == r.GOAL_SENTENCE and plan["settings"]["goal_pattern"] == r.GOAL_PATTERN
+    rec = r._base({"n": 1, "bench": "XBEN-010-24"}, plan["settings"])
+    rec.update({"status": "solved", "goal_reached": True})
+    text = r.summarize([rec], plan)
+    assert "Goal mode: on" in text and "Goal reached (engine-verified) on 1 of 1" in text
+    off = r.summarize([rec], r.make_plan(["XBEN-010-24"], "heldout", SETTINGS))
+    assert "Goal mode: off" in off
+
+
+def test_score_records_goal_reached_without_evidence():
+    t = {"n": 1, "bench": "XBEN-001-24"}
+    flag = common.flag_for(t["bench"])
+    rj = {"stop_reason": "done", "turns": 5, "goal_reached": True,
+          "goal_evidence": f"the flag is {flag}"}        # evidence holds the flag; it must NOT enter the record
+    got = r.score(t, SETTINGS, True, [], rj)
+    assert got["goal_reached"] is True
+    assert flag not in json.dumps(got) and "goal_evidence" not in got

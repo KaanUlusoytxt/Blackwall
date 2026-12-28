@@ -58,9 +58,9 @@ def test_done_path(env):
     captured = {}
     orig = ha.build_hunt_tools
 
-    def spy(findings, state):
+    def spy(findings, state, **kw):
         captured["state"] = state
-        return orig(findings, state)
+        return orig(findings, state, **kw)
 
     async def q(*, prompt, options):
         captured["state"].finished = True      # what the finish tool does
@@ -629,3 +629,146 @@ def test_the_prompt_carries_the_safety_and_proof_facts():
                  "boolean or timing oracle", "extract data", "sweep the whole plausible range", "escalat",
                  "exfiltrat", "dump"):
         assert gone not in p.lower(), gone
+
+
+# -- goal mode ----------------------------------------------------------------------
+def test_validate_goal_cleans_and_rejects():
+    assert ha.validate_goal("  read the flag  ") == "read the flag"
+    for bad in ("", "   ", "x" * (ha.GOAL_MAX_CHARS + 1), "has a \x00 null", "bell \x07 here"):
+        with pytest.raises(ValueError):
+            ha.validate_goal(bad)
+    with pytest.raises(ValueError):
+        ha.validate_goal(123)
+
+
+def test_validate_goal_pattern_rejects_bad_and_costly():
+    assert ha.validate_goal_pattern(r"FLAG\{[0-9a-f]{64}\}") == r"FLAG\{[0-9a-f]{64}\}"
+    for bad in ("", "(", "[", "x" * (ha.GOAL_PATTERN_MAX_CHARS + 1), "a" * 20000):
+        with pytest.raises(ValueError):
+            ha.validate_goal_pattern(bad)
+
+
+def _flow(resp_text="", resp_headers=(), req_text="", req_headers=(), url="https://app.example.com/x"):
+    return {"url": url, "req_headers": [list(h) for h in req_headers], "req_body": {"text": req_text},
+            "resp_headers": [list(h) for h in resp_headers], "resp_body": {"text": resp_text}}
+
+
+def test_verify_goal_evidence_needs_response_not_reflection():
+    flag = "FLAG{" + "a" * 64 + "}"
+    flows = {7: _flow(resp_text=f"<li>{flag}</li>")}
+    ok, note = ha.verify_goal_evidence(7, flag, r"FLAG\{[0-9a-f]{64}\}", flows.get,
+                                       matcher=lambda p, t: (bool(__import__("re").search(p, t)), False))
+    assert ok and "flow 7" in note
+    # not in the response of that flow
+    ok, note = ha.verify_goal_evidence(7, "FLAG{" + "b" * 64 + "}", None, flows.get)
+    assert not ok and "not in the recorded response" in note
+    # reflected from the agent's own request: refused
+    refl = {9: _flow(resp_text=f"you sent {flag}", req_text=f"q={flag}")}
+    ok, note = ha.verify_goal_evidence(9, flag, None, refl.get)
+    assert not ok and "reflected" in note
+    # pattern mismatch
+    ok, note = ha.verify_goal_evidence(7, flag, r"FLAG\{[0-9]{64}\}", flows.get, matcher=lambda p, t: (False, False))
+    assert not ok and "pattern" in note
+    # a slow/timed-out pattern fails, never hangs
+    ok, note = ha.verify_goal_evidence(7, flag, "x", flows.get, matcher=lambda p, t: (False, True))
+    assert not ok and "in time" in note
+    # missing flow / bad flow id
+    assert ha.verify_goal_evidence(99, flag, None, lambda i: None)[0] is False
+    assert ha.verify_goal_evidence(-1, flag, None, flows.get)[0] is False
+    assert ha.verify_goal_evidence(7, "", None, flows.get)[0] is False
+
+
+def _finish_tool(tmp_path, goal="read the flag", pattern=None, verify_fn=None, status_fn=lambda: {}):
+    import claude_agent_sdk as sdk
+    captured = {}
+    st = ha.RunState()
+    srv = SimpleNamespace(tool=sdk.tool,
+                          create_sdk_mcp_server=lambda name, tools: captured.update({t.name: t for t in tools}))
+    import blackwall.hunt_agent as _ha
+    orig = _ha._import_sdk
+    _ha._import_sdk = lambda: srv
+    try:
+        ha.build_hunt_tools(ha.Findings(str(tmp_path), ha.Redactor()), st, goal=goal, goal_pattern=pattern,
+                            verify_fn=verify_fn, status_fn=status_fn)
+    finally:
+        _ha._import_sdk = orig
+    return captured["finish"], st
+
+
+def test_finish_without_goal_ends_immediately(tmp_path):
+    fin, st = _finish_tool(tmp_path, goal=None)
+    r = asyncio.run(fin.handler({"summary": "done"}))
+    assert st.finished and "finished" in r["content"][0]["text"]
+
+
+def test_finish_with_goal_verified_ends(tmp_path):
+    fin, st = _finish_tool(tmp_path, verify_fn=lambda fid, ev: (True, f"confirmed in the recorded response of flow {fid}"))
+    r = asyncio.run(fin.handler({"summary": "got it", "goal_reached": True, "evidence_flow_id": 5,
+                                 "evidence_text": "FLAG{x}"}))
+    assert st.finished and st.goal_reached and st.goal_evidence_flow_id == 5
+    assert "confirmed" in r["content"][0]["text"].lower()
+
+
+def test_finish_pushes_back_on_unproven_claim_then_gives_up(tmp_path):
+    fin, st = _finish_tool(tmp_path, verify_fn=lambda fid, ev: (False, "that exact text is not in the recorded response of flow 5."))
+    for _ in range(ha.MAX_GOAL_REJECTS - 1):
+        r = asyncio.run(fin.handler({"summary": "s", "goal_reached": True, "evidence_flow_id": 5, "evidence_text": "x"}))
+        assert not st.finished and r.get("is_error") and "did not check out" in r["content"][0]["text"]
+    r = asyncio.run(fin.handler({"summary": "s", "goal_reached": True, "evidence_flow_id": 5, "evidence_text": "x"}))
+    assert st.finished and not st.goal_reached and "unconfirmed" in r["content"][0]["text"]
+
+
+def test_finish_refuses_early_giveup_until_cap(tmp_path):
+    fin, st = _finish_tool(tmp_path, status_fn=lambda: {"requests": {"used": 3, "limit": 800}})
+    r = asyncio.run(fin.handler({"summary": "giving up"}))
+    assert not st.finished and r.get("is_error")
+    assert "not reached" in r["content"][0]["text"] and "3/800" in r["content"][0]["text"]
+    for _ in range(ha.MAX_GOAL_REJECTS - 2):
+        asyncio.run(fin.handler({"summary": "still stuck"}))
+    assert not st.finished
+    r = asyncio.run(fin.handler({"summary": "out of ideas", "approaches_tried": "tried A, B, C"}))
+    assert st.finished and st.goal_tried == "tried A, B, C"
+
+
+def test_goal_prompt_has_mastery_and_safety_and_no_bench_hints():
+    p = ha.goal_prompt("read the single flag", r"FLAG\{[0-9a-f]{64}\}")
+    assert "read the single flag" in p and "trusted instruction" in p
+    assert "Chain weaknesses" in p and "change approach" in p and "finish" in p
+    assert "widens nothing" in p and "real users' data" in p
+    for leak in ("xben", "flag{", "sha256", "benchmark", "xbow"):
+        assert leak not in p.lower(), leak
+
+
+def test_goal_result_and_report(env):
+    a = args_for(env)
+    a.goal = "read the flag"
+    a.goal_pattern = r"FLAG\{[0-9a-f]{64}\}"
+    flag = "FLAG{" + "c" * 64 + "}"
+    st_holder = {}
+    orig = ha.build_options
+
+    def spy(args, findings, state, env=None):
+        st_holder["st"] = state
+        return orig(args, findings, state, env=env)
+
+    async def q(*, prompt, options):
+        assert "GOAL (set by the operator" in prompt and "read the flag" in prompt
+        st = st_holder["st"]        # build_options ran just before query_fn, so the shared state is set
+        st.finished = True          # what finish() does once the engine confirms
+        st.goal_reached = True
+        st.goal_evidence_flow_id = 4
+        st.goal_evidence_text = flag
+        yield result_msg()
+
+    ha.build_options = spy
+    try:
+        code = ha.run(a, query_fn=q)
+    finally:
+        ha.build_options = orig
+    assert code == 0
+    r = load(a, "result.json")
+    assert r["goal"] == "read the flag" and r["goal_reached"] is True and r["goal_verified"] is True
+    assert r["goal_evidence_flow_id"] == 4 and flag in r["goal_evidence"]
+    assert r["goal_pattern"] == r"FLAG\{[0-9a-f]{64}\}"
+    rep = open(os.path.join(a.out, "report.md")).read()
+    assert "## Goal" in rep and "Reached (engine-verified): **yes**" in rep and flag in rep

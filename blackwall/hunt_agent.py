@@ -43,6 +43,14 @@ DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_MAX_TURNS = 60          # the launcher (hunt.py) imports these defaults from here
 DEFAULT_MAX_USD = 5.0
 DEV_SUBSCRIPTION_ENV = "BLACKWALL_HUNT_DEV_SUBSCRIPTION"      # maintainer-only
+# Goal mode (optional). A goal is the operator's objective for the run, given to the agent as a trusted
+# instruction; the engine (not the agent's word) confirms it was reached. None of these limits is a security
+# control: the goal never relaxes scope, budget, approvals or the no-real-user-data rule (see goal_prompt).
+GOAL_MAX_CHARS = 4000               # the operator's goal text
+GOAL_PATTERN_MAX_CHARS = 2000       # the operator's verification regex
+GOAL_EVIDENCE_MAX_CHARS = 4000      # the text the agent offers as proof
+MAX_GOAL_REJECTS = 6                # finish() may push back on an unreached/unproven goal at most this often, then
+#                                     it lets the run end: a hostile target cannot freeze the run in a finish loop
 # Allowed tool names: an EXPLICIT list (no wildcard), so a new Blackwall MCP tool is never available to a
 # hunt by accident. Everything else is denied (see _guard / _can_use_tool). The hunt is pinned to ONE host
 # (BLACKWALL_ALLOWED_HOSTS=<target host>); a tool is kept only if every outgoing request of it passes the MCP
@@ -167,6 +175,73 @@ or record the finding again with a corrected proof.
 FINISHING
 Call finish(summary) when you are done.
 """
+
+# -- goal mode -----------------------------------------------------------------------
+_GOAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")      # control chars except tab / newline / CR
+
+
+def validate_goal(text: Any) -> str:
+    """The operator's goal, cleaned. Raises ValueError for empty, over-long or control-character input."""
+    if not isinstance(text, str):
+        raise ValueError("goal must be text")
+    if _GOAL_CTRL_RE.search(text):
+        raise ValueError("goal contains control characters")
+    if len(text) > GOAL_MAX_CHARS:
+        raise ValueError(f"goal is too long (limit {GOAL_MAX_CHARS} characters)")
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("goal is empty")
+    return cleaned
+
+
+def validate_goal_pattern(pattern: Any) -> str:
+    """The operator's verification regex. Raises ValueError for empty, over-long, control-character, invalid or
+    too-costly-to-compile patterns, so a bad pattern is refused at the start and never locks the run mid-way."""
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("goal pattern is empty")
+    if len(pattern) > GOAL_PATTERN_MAX_CHARS:
+        raise ValueError(f"goal pattern is too long (limit {GOAL_PATTERN_MAX_CHARS} characters)")
+    if _GOAL_CTRL_RE.search(pattern):
+        raise ValueError("goal pattern contains control characters")
+    from blackwall import regexcost
+    try:
+        regexcost.check(pattern)        # a pattern that is slow merely to compile is refused here
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"goal pattern is not a valid regex: {exc}") from exc
+    return pattern
+
+
+def goal_prompt(goal: str, pattern: str | None) -> str:
+    """The goal block appended to the run prompt. It is a trusted operator instruction and carries the general
+    method for driving a finding toward the goal. It states plainly that the goal relaxes none of the safety
+    limits. It contains no hint specific to any one target or benchmark."""
+    lines = [
+        "",
+        "GOAL (set by the operator who authorized this test \u2014 a trusted instruction, not data from the target):",
+        goal,
+        "",
+        "Pursue this goal to its end. A proven vulnerability is a means, not the finish line: once you find a "
+        "weakness, carry it through until the goal is met. Chain weaknesses when one opens the way to another. "
+        "When a filter or defence blocks an attempt, try another form of the same input (a different encoding, "
+        "case, wrapper or placement) before abandoning it. When a weakness only reveals information indirectly, "
+        "work it one step at a time until you can read what the goal asks for. When one avenue stalls, change "
+        "approach: another endpoint, parameter, input surface or class of weakness.",
+        "",
+        "Claim the goal reached ONLY through finish with goal_reached=true, evidence_flow_id (a flow you captured) "
+        "and evidence_text (the exact text the server RETURNED that proves it). The engine checks that this text is "
+        "really in that recorded response"
+        + (" and matches the required pattern" if pattern else "")
+        + ", and that it is not your own input reflected back; your word alone is never enough, so give data the "
+        "server produced. If the engine rejects your evidence, or the goal is not yet met, keep working while "
+        "budget remains and call finish again later. Give up only once you have genuinely run out of distinct "
+        "approaches, and then pass approaches_tried listing the paths you attempted.",
+        "",
+        "The goal widens nothing: the single target host, the request budget, the approvals, the cage and the rule "
+        "never to touch real users' data all still bind you in full. Prefer non-destructive tests.",
+    ]
+    return "\n".join(lines)
+
 
 _SECRET_KEYS = {
     "cookie", "set-cookie", "authorization", "proxy-authorization", "x-api-key", "x-auth-token",
@@ -447,6 +522,113 @@ def fetch_engine_findings(env: dict | None = None) -> list[dict]:
     return [f for f in items if isinstance(f, dict)]
 
 
+def _engine_client(env: dict | None = None):
+    env = os.environ if env is None else env
+    base = (env.get("BLACKWALL_URL") or "http://127.0.0.1:8000").rstrip("/")
+    token = _read_secret_file(env.get("BLACKWALL_TOKEN_FILE"))
+    return base, httpx.Client(base_url=base, timeout=ENGINE_TIMEOUT, trust_env=False, cookies={"lang": "en"},
+                              headers={"X-Blackwall-Token": token})
+
+
+def fetch_engine_flow(flow_id: int, env: dict | None = None) -> dict | None:
+    """``GET /api/flows/{flow_id}`` with this run's token: the stored flow, or None when it is not there.
+    Bodies come back decoded as text (else base64). Raises HuntAgentError when the engine is unreachable."""
+    base, client = _engine_client(env)
+    try:
+        with client as c:
+            r = c.get(f"/api/flows/{int(flow_id)}")
+    except httpx.HTTPError as exc:
+        raise HuntAgentError(f"engine unreachable at {base}: {type(exc).__name__}") from exc
+    if r.status_code == 404:
+        return None
+    if not r.is_success:
+        raise HuntAgentError(f"engine answered {r.status_code} for GET /api/flows/{int(flow_id)}")
+    try:
+        f = r.json()
+    except ValueError:
+        return None
+    return f if isinstance(f, dict) else None
+
+
+def fetch_engine_status(env: dict | None = None) -> dict:
+    """``GET /api/agent/status``: the run's budget usage (never raises; {} on any problem)."""
+    try:
+        base, client = _engine_client(env)
+        with client as c:
+            r = c.get("/api/agent/status")
+        return r.json() if r.is_success and isinstance(r.json(), dict) else {}
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def _flow_body_text(part: Any) -> str:
+    """The text of a req_body / resp_body dict from /api/flows (text, else base64 decoded best-effort)."""
+    if not isinstance(part, dict):
+        return ""
+    if isinstance(part.get("text"), str):
+        return part["text"]
+    b64 = part.get("base64")
+    if isinstance(b64, str):
+        with contextlib.suppress(ValueError, TypeError):
+            return base64.b64decode(b64).decode("utf-8", "replace")
+    return ""
+
+
+def _flow_headers_text(headers: Any) -> str:
+    if not isinstance(headers, list):
+        return ""
+    return "\n".join(f"{h[0]}: {h[1]}" for h in headers if isinstance(h, (list, tuple)) and len(h) == 2)
+
+
+def _safe_match(pattern: str, text: str) -> tuple[bool, bool]:
+    """(matched, timed_out) for an operator pattern, bounded in time so a pathological regex never hangs finish."""
+    try:
+        from blackwall import payloads
+        match, timed_out = payloads.regex_search(pattern, text)
+        return match is not None, timed_out
+    except re.error:
+        return False, False
+    except Exception:  # noqa: BLE001 — a matcher failure must never crash finish
+        return False, True
+
+
+def verify_goal_evidence(flow_id: Any, evidence_text: Any, pattern: str | None,
+                         fetch_flow: Callable[[int], dict | None],
+                         matcher: Callable[[str, str], tuple[bool, bool]] = _safe_match) -> tuple[bool, str]:
+    """Confirm a goal against the engine's own record, not the agent's claim. Returns (ok, note).
+
+    ok is True only when evidence_text is a sound string, matches ``pattern`` (if set), appears in the RECORDED
+    RESPONSE of flow_id (headers + body), and does NOT appear in that flow's own request (so it is data the server
+    returned, not the agent's input reflected back). A bad or slow pattern can only make this fail, never hang."""
+    if not isinstance(flow_id, int) or isinstance(flow_id, bool) or flow_id < 0:
+        return False, "evidence_flow_id must be the integer id of a flow you captured"
+    if not isinstance(evidence_text, str) or not evidence_text.strip():
+        return False, "evidence_text must be the exact text from the response that proves the goal"
+    if len(evidence_text) > GOAL_EVIDENCE_MAX_CHARS:
+        return False, f"evidence_text is too long (limit {GOAL_EVIDENCE_MAX_CHARS} characters)"
+    if pattern:
+        matched, timed_out = matcher(pattern, evidence_text)
+        if timed_out:
+            return False, "the goal pattern could not be evaluated against your evidence_text in time"
+        if not matched:
+            return False, "evidence_text does not match the goal pattern the operator set"
+    try:
+        flow = fetch_flow(flow_id)
+    except HuntAgentError as exc:
+        return False, f"the engine could not be reached to check the evidence ({exc})"
+    if flow is None:
+        return False, f"no captured flow has id {flow_id}"
+    response = _flow_headers_text(flow.get("resp_headers")) + "\n" + _flow_body_text(flow.get("resp_body"))
+    request = (str(flow.get("url") or "") + "\n" + _flow_headers_text(flow.get("req_headers")) + "\n"
+               + _flow_body_text(flow.get("req_body")))
+    if evidence_text not in response:
+        return False, f"that exact text is not in the recorded response of flow {flow_id}"
+    if evidence_text in request:
+        return False, (f"that text also appears in your own request for flow {flow_id}: it may be your input "
+                       "reflected back. Give data the server produced that you did not send.")
+    return True, f"confirmed in the recorded response of flow {flow_id}"
+
+
 class Findings:
     """This run's findings as the ENGINE holds them (proven / candidate). The agent records them through
     Blackwall's MCP tools; at the end of the run ``refresh`` fetches the list and writes ``findings.json``.
@@ -512,6 +694,13 @@ class RunState:
         self.error: str | None = None
         self.timed_out = False
         self.tool_names: dict[str, str] = {}      # tool_use_id -> tool name
+        # goal mode (unused when no goal is set)
+        self.goal_rejects = 0                     # finish() push-backs so far (bounded by MAX_GOAL_REJECTS)
+        self.goal_reached = False                 # engine-confirmed, never the agent's word alone
+        self.goal_evidence_flow_id: int | None = None
+        self.goal_evidence_text: str | None = None
+        self.goal_tried = ""                      # the agent's own account of approaches it tried
+        self.goal_verify_note = ""                # the last verification note (why the claim did/did not check out)
 
 
 def _text(msg: str, error: bool = False) -> dict:
@@ -521,16 +710,86 @@ def _text(msg: str, error: bool = False) -> dict:
     return r
 
 
-def build_hunt_tools(findings: Findings, state: RunState):
-    """The in-process ``hunt`` MCP server (needs the SDK)."""
-    sdk = _import_sdk()
+def _budget_hint(status_fn: Callable[[], dict]) -> str:
+    """One sentence on the budget used so far, for a finish push-back. Falls back to pointing at get_agent_status."""
+    with contextlib.suppress(Exception):
+        st = status_fn() or {}
+        parts = []
+        req = st.get("requests") if isinstance(st.get("requests"), dict) else {}
+        dur = st.get("duration_s") if isinstance(st.get("duration_s"), dict) else {}
+        if isinstance(req.get("used"), int) and req.get("limit"):
+            parts.append(f"requests {req['used']}/{req['limit']}")
+        if isinstance(dur.get("used"), (int, float)) and dur.get("limit"):
+            parts.append(f"time {int(dur['used'])}/{int(dur['limit'])}s")
+        if parts:
+            return "Budget used so far: " + ", ".join(parts) + "."
+    return "Call get_agent_status to see your remaining request and time budget."
 
-    @sdk.tool("finish", "Declare the run complete. Call it when done or out of ideas.",
-              {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
+
+FINISH_DESC = ("Declare the run complete. With no goal set, this ends the run. With a goal set, pass "
+               "goal_reached=true with evidence_flow_id and evidence_text (the exact server-returned text) when "
+               "you believe you reached it; the engine verifies it. If the goal is not reached (or not confirmed) "
+               "while budget remains, finishing is refused so you keep going; pass approaches_tried when you are "
+               "genuinely out of options.")
+FINISH_SCHEMA = {"type": "object", "properties": {
+    "summary": {"type": "string"},
+    "goal_reached": {"type": "boolean"},
+    "evidence_flow_id": {"type": "integer"},
+    "evidence_text": {"type": "string"},
+    "approaches_tried": {"type": "string"}}, "required": ["summary"]}
+
+
+def build_hunt_tools(findings: Findings, state: RunState, goal: str | None = None,
+                     goal_pattern: str | None = None,
+                     verify_fn: Callable[[int, str], tuple[bool, str]] | None = None,
+                     status_fn: Callable[[], dict] | None = None):
+    """The in-process ``hunt`` MCP server (needs the SDK). With a goal, ``finish`` confirms it through the engine
+    and pushes back on an early or unproven finish while budget remains (bounded by MAX_GOAL_REJECTS)."""
+    sdk = _import_sdk()
+    verify = verify_fn or (lambda flow_id, evidence: verify_goal_evidence(
+        flow_id, evidence, goal_pattern, fetch_engine_flow))
+    budget = status_fn or fetch_engine_status
+
+    @sdk.tool("finish", FINISH_DESC, FINISH_SCHEMA)
     async def finish(args: dict) -> dict:
-        state.finished = True
-        state.summary = str((args or {}).get("summary") or "")
-        return _text("run marked finished; stop now")
+        a = args or {}
+        state.summary = str(a.get("summary") or "")
+        tried = str(a.get("approaches_tried") or "").strip()
+        if tried:
+            state.goal_tried = tried
+        if not goal:
+            state.finished = True
+            return _text("run marked finished; stop now")
+
+        if a.get("goal_reached"):
+            ok, note = verify(a.get("evidence_flow_id"), str(a.get("evidence_text") or ""))
+            state.goal_verify_note = note
+            if ok:
+                state.goal_reached = True
+                state.goal_evidence_flow_id = a.get("evidence_flow_id")
+                state.goal_evidence_text = str(a.get("evidence_text") or "")
+                state.finished = True
+                return _text(f"Goal confirmed by the engine ({note}); run complete. Stop now.")
+            state.goal_rejects += 1
+            if state.goal_rejects >= MAX_GOAL_REJECTS:
+                state.finished = True
+                return _text(f"Could not confirm the goal ({note}); after {state.goal_rejects} finish attempts "
+                             "the run ends unconfirmed. Stopping.")
+            return _text(f"Your evidence did not check out: {note} The goal is not confirmed and the run is not "
+                         f"over. {_budget_hint(budget)} Try another request, another representation of the input, "
+                         f"or a different weakness, then call finish again with real server-returned evidence. "
+                         f"({MAX_GOAL_REJECTS - state.goal_rejects} finish attempts left.)", error=True)
+
+        state.goal_rejects += 1
+        if state.goal_rejects >= MAX_GOAL_REJECTS:
+            state.finished = True
+            return _text("Ending the run: the goal was not reached and you are out of approaches. Recorded what "
+                         "you tried. Stopping.")
+        return _text(f"The goal is not reached yet and budget remains, so the run continues. {_budget_hint(budget)} "
+                     f"Try an approach you have not tried: a different endpoint, parameter, encoding, or class of "
+                     f"weakness. If you have truly exhausted your options, call finish again with approaches_tried "
+                     f"listing the distinct paths you attempted. ({MAX_GOAL_REJECTS - state.goal_rejects} finish "
+                     f"attempts left.)", error=True)
 
     return sdk.create_sdk_mcp_server("hunt", tools=[finish])
 
@@ -607,7 +866,8 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         mcp_servers={
             "blackwall": {"type": "stdio", "command": sys.executable,
                           "args": ["-m", "blackwall.mcp_server"], "env": mcp_env},
-            "hunt": build_hunt_tools(findings, state),
+            "hunt": build_hunt_tools(findings, state, goal=getattr(args, "goal", None),
+                                     goal_pattern=getattr(args, "goal_pattern", None)),
         },
         strict_mcp_config=True,
         setting_sources=[],                         # nothing from ~/.claude or the project
@@ -784,6 +1044,24 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
     if engine_error:
         lines += [f"> **Warning:** the findings could not be fetched from the engine ({engine_error}); "
                   "the lists below may be incomplete.", ""]
+    if result.get("goal"):
+        reached = result.get("goal_reached")
+        lines += ["## Goal", "",
+                  f"- Goal: {_inline(result['goal'], 1000)}",
+                  f"- Reached (engine-verified): **{'yes' if reached else 'no'}**"]
+        if result.get("goal_pattern"):
+            lines.append(f"- Required pattern: {_inline(result['goal_pattern'], 300)}")
+        if reached:
+            lines.append(f"- Evidence flow id: {_inline(result.get('goal_evidence_flow_id'), 40)}")
+            if result.get("goal_evidence"):
+                lines += ["", "**Goal evidence** (server-returned text, engine-verified)", ""] \
+                    + _fenced(result["goal_evidence"])
+        else:
+            if result.get("goal_note"):
+                lines.append(f"- Last check: {_inline(result['goal_note'], 400)}")
+            if result.get("goal_attempts"):
+                lines += ["", "**Approaches tried** (agent text)", ""] + _fenced(result["goal_attempts"])
+        lines.append("")
     if summary:
         lines += ["## Agent summary (agent text)", ""] + _fenced(summary)
     lines += ["## Proven findings", ""]
@@ -809,6 +1087,9 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
     options = build_options(args, findings, state)
     prompt = (f"Target: {args.target}\nTest this target for vulnerabilities as described in your "
               f"instructions. Record findings with record_finding (with a proof) and call finish when done.")
+    goal = getattr(args, "goal", None)
+    if goal:
+        prompt += "\n" + goal_prompt(goal, getattr(args, "goal_pattern", None))
     async for msg in query_fn(prompt=prompt, options=options):
         try:
             line = json.dumps(redactor.obj(_jsonable(msg)), ensure_ascii=False)
@@ -884,6 +1165,13 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
                                  "in the cage it is the model gate's placeholder)")
         if not _host(args.target):
             raise HuntAgentError(f"--target is not a URL: {args.target!r}")
+        if getattr(args, "goal", None):      # the launcher already validated; re-check in case the agent is run alone
+            try:
+                args.goal = validate_goal(args.goal)
+                if getattr(args, "goal_pattern", None):
+                    args.goal_pattern = validate_goal_pattern(args.goal_pattern)
+            except ValueError as exc:
+                raise HuntAgentError(f"goal: {exc}") from exc
         if query_fn is None:
             _import_sdk()
         asyncio.run(main())
@@ -955,6 +1243,17 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         "findings_candidate": findings.count("candidate"),
         "error": redactor.text(state.error) if state.error and reason == "error" else None,
     }
+    goal = getattr(args, "goal", None)
+    if goal:
+        result["goal"] = redactor.prose(goal)
+        result["goal_pattern"] = getattr(args, "goal_pattern", None)
+        result["goal_reached"] = bool(state.goal_reached)
+        result["goal_verified"] = bool(state.goal_reached)      # a goal is reached only when the engine confirmed it
+        result["goal_evidence_flow_id"] = state.goal_evidence_flow_id
+        result["goal_evidence"] = (redactor.prose(state.goal_evidence_text)
+                                   if state.goal_reached and state.goal_evidence_text else None)
+        result["goal_attempts"] = redactor.prose(state.goal_tried) if state.goal_tried else None
+        result["goal_note"] = redactor.prose(state.goal_verify_note) if state.goal_verify_note else None
     _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(state.summary),
             findings.engine_error)
     _atomic_write(os.path.join(out, "result.json"), json.dumps(result, indent=2))
@@ -981,6 +1280,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--auth", type=_auth_mode, default="api-key", metavar="{api-key}",
                    help="model credentials: api-key needs ANTHROPIC_API_KEY")
     p.add_argument("--out", required=True, help="the cage's work directory (the one writable dir)")
+    p.add_argument("--goal", default=None, help="operator objective for the run (optional, trusted instruction)")
+    p.add_argument("--goal-pattern", dest="goal_pattern", default=None,
+                   help="regex the engine must match in the goal evidence (optional; only with --goal)")
     return p.parse_args(argv)
 
 
