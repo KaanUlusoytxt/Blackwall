@@ -14,7 +14,8 @@ filesystem settings, CLAUDE.md or skills are loaded.
 agent's reach). Files written to ``--out``: ``findings.json`` (the engine's list of this run's findings, proven
 and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.md`` and ``result.json``. ``result.json`` and the exit code are the launcher's contract:
 
-    result.json = {"stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int,
+    result.json = {"stop_reason": "done"|"max_turns"|"budget"|"error"|"interrupted", "turns": int (answers of the model, the unit
+                   of --max-turns; not the SDK's num_turns, which counts every tool result),
                    "usage": {...}, "cost_usd": float|None, "duration_s": float, "findings": int (proven + candidates),
                    "findings_proven": int, "findings_candidate": int, "error": str|None,
                    "continuations": int (how often the agent was asked to go on after it stopped without finish()),
@@ -652,17 +653,16 @@ class RunState:
 
     def __init__(self) -> None:
         self.started = time.monotonic()
-        self.live_turns = 0                       # model answers so far (``turns`` comes with the result, at the end)
+        self.live_turns = 0                       # model answers so far: the unit of --max-turns
         self.budget_hit = False
         self.max_turns_hit = False
-        self.turns = 0
         self.usage: dict[str, Any] = {}
         self.cost: float | None = None            # of all attempts
         self.error: str | None = None
         self.timed_out = False
         self.interrupted = False
-        self.closed_messages = 0                  # assistant messages up to the last result: ``turns`` covers those
-        self.refused = False                      # a request was declined for safety reasons at some time in the run
+        self.closed_messages = 0                  # assistant messages up to the last result: ``cost`` covers those
+        self.declined = ""                        # what was said when a request was declined for safety reasons
         # goal mode (unused when no goal is set)
         self.goal_reached = False                 # engine-confirmed, never the agent's word alone
         self.goal_evidence_flow_id: int | None = None
@@ -680,8 +680,7 @@ class RunState:
     def begin_attempt(self) -> None:
         self.attempt += 1
         self.attempt_started = time.monotonic()
-        self.live_turns = max(self.live_turns, self.turns)     # (should the CLI have counted more than we saw)
-        self.turns_before = self.turns
+        self.turns_before = self.live_turns
         self.cost_before = self.cost or 0.0
         self.session_cost: float | None = None    # the CLI counts the cost of its own session
         self.last_message: Any = None
@@ -692,7 +691,6 @@ class RunState:
         self.tool_calls = 0                       # all tool calls so far
         self.worked = False                       # one of them was a Blackwall tool
         self.ended_well = False                   # the last prompt ended as a normal answer, not as an error or a cut
-        self.declined = ""                        # a request was declined for safety reasons, and no tool call since
         self.open_end = ""                        # why a run that just stopped was not continued (any more)
         self.goal_rejects = 0                     # finish() push-backs so far (bounded by MAX_GOAL_REJECTS)
         self.goal_tried = ""                      # the agent's own account of approaches it tried
@@ -1008,8 +1006,7 @@ def _declined(msg: Any) -> str:
 
 def _observe(msg: Any, state: RunState, counts: dict) -> None:
     kind = type(msg).__name__
-    if declined := _declined(msg):
-        state.declined, state.refused = declined, True
+    state.declined = _declined(msg) or state.declined
     if kind == "AssistantMessage":
         counts["assistant"] += 1
         state.ended_well = False
@@ -1023,7 +1020,6 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
             state.tool_names[str(getattr(b, "id", ""))] = str(getattr(b, "name", ""))
             state.tool_calls += 1
             state.worked = state.worked or str(getattr(b, "name", "")).startswith("mcp__blackwall__")
-            state.declined = ""                        # the model went on with the work
         elif bk == "ToolResultBlock":
             # The engine's own budget refusal on a Blackwall tool call: not a 429 in general, and never
             # text a target put into a response.
@@ -1033,8 +1029,7 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
                 state.budget_hit = True
     if kind == "ResultMessage":
         state.ended_well = _ended_well(msg)
-        # One result per prompt. num_turns and usage are of that prompt alone, total_cost_usd is of the whole session.
-        state.turns += int(getattr(msg, "num_turns", 0) or counts["assistant"] - state.closed_messages)
+        # One result per prompt. usage is of that prompt alone, total_cost_usd is of the whole session.
         state.closed_messages = counts["assistant"]
         state.usage = _add_usage(state.usage, getattr(msg, "usage", None) or {})
         cost = getattr(msg, "total_cost_usd", None)
@@ -1058,9 +1053,9 @@ def _goes_on(msg: Any, state: RunState, args: argparse.Namespace, silent: int) -
     """After a result: did the agent just stop, with nothing in the way of going on? ``state.open_end`` says why not."""
     if state.finished or state.budget_hit or state.max_turns_hit or state.error:
         return False
-    if state.declined:                  # a refusal is never argued with
+    if state.declined:                  # a refusal is never argued with, also when the agent worked on for a while after it
         text = " ".join(state.declined.split())[:500]
-        state.open_end = f"the model stopped after a request was declined for safety reasons: {text}"
+        state.open_end = f"the agent stopped, and a request was declined for safety reasons during the run: {text}"
         return False
     if getattr(msg, "is_error", False):
         return False
@@ -1094,7 +1089,7 @@ async def _no_new_attempt(state: RunState, args: argparse.Namespace, attempts: i
         return ""
     # A refusal is never worked around with a conversation that does not know of it, also when the agent went on for a
     # while or called finish() after it.
-    if state.refused:
+    if state.declined:
         return "a request was declined for safety reasons during the run"
     if not state.ended_well:
         return "the attempt did not end normally"
@@ -1116,14 +1111,10 @@ async def _no_new_attempt(state: RunState, args: argparse.Namespace, attempts: i
     return None
 
 
-def _all_turns(state: RunState, counts: dict) -> int:
-    return state.turns + counts["assistant"] - state.closed_messages        # (a prompt cut short has no result)
-
-
-def _end_attempt(state: RunState, counts: dict, redactor: Redactor, reason: str, note: str) -> None:
+def _end_attempt(state: RunState, redactor: Redactor, reason: str, note: str) -> None:
     """Keep what the report says about the attempt that just ended."""
     state.attempt_log.append({
-        "attempt": state.attempt, "stop_reason": reason, "turns": _all_turns(state, counts) - state.turns_before,
+        "attempt": state.attempt, "stop_reason": reason, "turns": state.live_turns - state.turns_before,
         "continuations": state.continuations, "cost_usd": state.session_cost,
         "duration_s": round(time.monotonic() - state.attempt_started, 2), "goal_reached": state.goal_reached,
         "note": redactor.text(note)[:500] if note else None})
@@ -1311,7 +1302,7 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
             state.no_new_attempt = why_not
             return
         reason = _stop_reason(state, False)
-        _end_attempt(state, counts, redactor, reason, _no_finish(state) if reason == "error" else "")
+        _end_attempt(state, redactor, reason, _no_finish(state) if reason == "error" else "")
         state.begin_attempt()
 
 
@@ -1492,10 +1483,10 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     reason = _stop_reason(state, interrupted)
     if reason == "error" and not state.error:
         state.error = _no_finish(state)
-    _end_attempt(state, counts, redactor, reason, state.error or "" if reason == "error" else "")
+    _end_attempt(state, redactor, reason, state.error or "" if reason == "error" else "")
     result = {
         "stop_reason": reason,
-        "turns": _all_turns(state, counts),
+        "turns": state.live_turns,
         "continuations": sum(e["continuations"] for e in state.attempt_log),
         "usage": redactor.obj(state.usage),
         "cost_usd": state.cost,

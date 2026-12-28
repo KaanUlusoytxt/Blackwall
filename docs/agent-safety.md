@@ -290,8 +290,9 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
     not know of it. (Only refusals the API or Claude Code reports are recognised, not one the model writes in its own words
     after it has begun to work.)
     `attempts`, `attempt_log` (stop reason, turns, cost, duration, goal reached, per attempt) and `no_new_attempt` (why one
-    that was left was not used) are in `run.json` and `result.json`; the other fields are of the whole run, and
-    `stop_reason` is how its last attempt ended. In `transcript.jsonl` a line `{"_type": "AttemptStart", "attempt": 2, ...}`
+    that was left was not used) are in `run.json` and `result.json`; the other fields are of the whole run, except
+    `stop_reason` and the exit code: they are those of the **last** attempt. A run whose first attempt ended with `done`
+    can so end with 1, 2 or 3. In `transcript.jsonl` a line `{"_type": "AttemptStart", "attempt": 2, ...}`
     begins each attempt.
   - `run.json`, `result.json` and `report.md` record all this, the goal included, secrets masked by the usual rules. When
     the goal was not reached they also list the names and addresses the scope refused to the run, with how often, from the
@@ -307,7 +308,8 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   most 4 model requests per turn plus 100, 4 GiB of input in all; `model-gate.log` in the run directory lists them. `--max-minutes` and `--max-usd` also stop the agent itself (stop reason `budget`).
 - When the agent stops without calling `finish` and nothing else ended the run, the same conversation goes on with a short
   general message: at most 3 times (in each attempt), and not after two answers in a row without a tool call. No limit starts anew, and every
-  tool check stays in force. After a refusal for safety reasons the run is not continued; it ends with that reason.
+  tool check stays in force. When a request was declined for safety reasons at any time in the run, a stopped agent is not asked to go on, whatever it did
+  in between; the run ends with that reason. (Claude Code may go on by itself, also with its fallback model.)
   `continuations` in `run.json` and `result.json` says how often it happened.
 - The run gets its **own agent token** (label `hunt-<host>-<time>`) with a budget of `--max-requests` /
   `--max-minutes`. A token budget can only **tighten** the global agent policy (the tighter of the two applies; `0` =
@@ -318,6 +320,8 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
   run directory; `work/findings.json`, `work/report.md`, `work/transcript.jsonl` (secrets redacted), `work/result.json`. `findings.json` and `report.md` list **proven** findings first and mark the
   rest as unverified candidates (`findings.json` also holds, last, the ones a human marked `false_positive`); see [Proven findings](#proven-findings). A proven finding shows what the engine reproduced, not
   that the bug is real or reportable: read its evidence and flow ids before you report it.
+- `turns` counts the answers of the model, as `--max-turns` does. Until v1.1.3 it was the CLI's number, which also counts every
+  tool result: the two cannot be compared.
 - Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
 
 ## Proven findings

@@ -42,7 +42,8 @@ In goal mode `blackwall hunt` may start again in a new conversation when it ends
 see `docs/agent-safety.md`). It is still one hunt per test with one set of limits, and nothing tells it whether the flag was
 right except the engine's own check. The number is in `plan.json` and in every line of `results.jsonl` (`attempts`;
 `attempts_run` is how many were made). A plan from before this setting goes on with 1. Results with different numbers are
-not the same measurement. A checkout given with `--repo` must know the option.
+not the same measurement. `turns` is the number of model answers; in results from before `attempts` it also counted tool
+results and cannot be compared. A checkout given with `--repo` must know the option.
 
 Every test's agent may send the `Host` names `localhost` and `0.0.0.0` to that test's own address and port, and nowhere
 else (`host_name_grants`, see `docs/agent-safety.md`): local web servers are often configured under them. It is the same for

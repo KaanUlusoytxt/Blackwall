@@ -75,7 +75,7 @@ def test_done_path(env):
         ha.build_hunt_tools = orig
     assert code == 0
     r = load(a, "result.json")
-    assert r["stop_reason"] == "done" and r["turns"] == 3 and r["cost_usd"] == 0.12
+    assert r["stop_reason"] == "done" and r["turns"] == 1 and r["cost_usd"] == 0.12
     assert r["usage"]["output_tokens"] == 5 and r["error"] is None and r["findings"] == 0
     rep = open(os.path.join(a.out, "report.md")).read()
     assert "unverified" in rep and "covered login and search" in rep
@@ -332,7 +332,7 @@ def test_M1_max_turns_result_followed_by_the_sdk_exception_is_max_turns(env):
     q = _err_after(result_msg(subtype="error_max_turns", is_error=True, num_turns=5))
     assert ha.run(a, query_fn=q) == 3
     r = load(a, "result.json")
-    assert r["stop_reason"] == "max_turns" and r["error"] is None and r["turns"] == 5
+    assert r["stop_reason"] == "max_turns" and r["error"] is None
 
 
 def test_M1_spend_cap_result_followed_by_exception_is_budget(env):
@@ -918,7 +918,7 @@ def test_a_stop_without_finish_goes_on_and_adds_up(chat, goal):
     assert g.code == 0 and r["stop_reason"] == "done" and r["error"] is None
     assert g.prompts[1:] == [ha.CONTINUE_PROMPT] and r["continuations"] == 1
     assert "cost_incomplete" not in r and "or more" not in g.report
-    assert r["turns"] == 5 and r["cost_usd"] == 0.25          # turns per prompt, cost of the whole session
+    assert r["turns"] == 5 and r["cost_usd"] == 0.25          # answers of both prompts, cost of the whole session
     assert r["usage"] == {"input_tokens": 20, "output_tokens": 10, "server_tool_use": {"web": 2}, "service_tier": "standard"}
     assert "Continued after stopping without finish(): 1 time(s)" in g.report
     lines = open(os.path.join(g.a.out, "transcript.jsonl")).read().splitlines()
@@ -983,7 +983,7 @@ def test_cost_time_and_request_limits_hold_after_a_continuation(chat):
     t0 = time.monotonic()
     g = chat(first, [*tool_msgs(), slow], max_minutes=2 / 60)
     assert g.code == 2 and time.monotonic() - t0 < 10 and g.result["continuations"] == 1
-    assert g.result["turns"] == 3 + 1          # the prompt that was cut short counts too
+    assert g.result["turns"] == 2 + 1          # the prompt that was cut short counts too
     assert g.result["cost_incomplete"] is True and "$0.1200 or more" in g.report
 
 
@@ -1015,9 +1015,15 @@ def test_a_refusal_is_not_continued(chat, last):
     assert "declined for safety reasons" in g.result["error"] and "safeguards" in g.result["error"]
 
 
-def test_work_after_a_refusal_counts_as_going_on(chat):
-    g = chat([note("informational", content=STOPPED), *tool_msgs(), said(), result_msg()], [finish_now, result_msg()])
-    assert g.code == 0 and g.result["continuations"] == 1
+def test_after_a_refusal_the_agent_may_work_on_but_is_not_asked_to(chat):
+    declined = note("informational", content=STOPPED)
+    g = chat([declined, *tool_msgs(3), finish_now, result_msg()])
+    assert g.code == 0 and g.result["turns"] == 3
+    g = chat([declined, *tool_msgs(3), said(), result_msg()])
+    assert g.code == 1 and len(g.prompts) == 1 and g.result["continuations"] == 0
+    assert "declined for safety reasons" in g.result["error"] and "safeguards" in g.result["error"]
+    g = chat([*tool_msgs(), said(), result_msg()], [declined, *tool_msgs(3), said(), result_msg()])         # in a later prompt
+    assert g.code == 1 and g.result["continuations"] == 1 and "declined for safety reasons" in g.result["error"]
 
 
 @pytest.mark.parametrize("last", [result_msg(is_error=True, api_error_status=500, result="overloaded"),
@@ -1245,6 +1251,28 @@ def test_the_turn_limit_holds_across_attempts(tries):
     assert asked == [None, False] and g.code == 3 and g.result["turns"] == 6
     g = tries(FIRST, [[*tool_msgs(30), result_msg()]], max_turns=6)        # a CLI that knows neither limit
     assert g.code == 3 and g.state.live_turns == 7
+
+
+def answer(mid, calls=5):
+    """One answer with several tool calls, as the CLI sends it: a message per call, all with the same id."""
+    out = []
+    for i in range(calls):
+        t = f"{mid}-{i}"
+        out += [AssistantMessage(content=[ToolUseBlock(id=t, name="mcp__blackwall__send_request", input={})], model="m", message_id=mid),
+                UserMessage(content=[ToolResultBlock(tool_use_id=t, content="HTTP/1.1 200")])]
+    return out
+
+
+def test_turns_are_answers_and_not_tool_results(tries):
+    many = [*answer("a"), *answer("b"), *answer("c")]
+    g = tries([[*many, gives_up(), result_msg(num_turns=39)]], [[*answer("a"), *answer("d"), reaches, result_msg(num_turns=11)]], max_turns=40)
+    assert g.options[1].max_turns == 37 and g.code == 0 and g.result["turns"] == 5
+    assert [e["turns"] for e in g.result["attempt_log"]] == [3, 2] and "- Turns: 5" in g.report
+
+    async def slow(state, options):
+        await asyncio.sleep(20)
+    g = tries([[*many, slow]], max_turns=40, max_minutes=1 / 60)            # cut short: no result to read it from
+    assert g.code == 2 and g.result["turns"] == 3
 
 
 def test_a_budget_refusal_in_the_second_attempt_ends_the_run(tries):

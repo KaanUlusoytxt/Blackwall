@@ -405,7 +405,7 @@ def _hunt(tmp_path, monkeypatch, body: str):
                          ids=["surrogate", "deep"])
 def test_an_odd_response_does_not_end_the_hunt(tmp_path, monkeypatch, body):
     result, lines = _hunt(tmp_path, monkeypatch, body)
-    assert result["turns"] == 7 and "Error:" not in (result["error"] or "")      # it reached the last message
+    assert result["cost_usd"] == 0.1 and "Error:" not in (result["error"] or "")      # it reached the last message
     assert len(lines) == 2 and "SECRETVALUE" not in json.dumps(lines)
 
 

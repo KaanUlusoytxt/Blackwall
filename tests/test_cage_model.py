@@ -788,6 +788,7 @@ class Api:
         self.declines: set[str] = set()         # models that answer with a refusal for safety reasons
         self.quiet = 0                  # so many answers after the first tool call are a text that ends the turn
         self.tokens = 2                 # output tokens of every answer
+        self.calls = 1                  # so many times each answer makes its tool call
         self.pause = 0.0                # between the first half of an answer and the rest
         outer = self
 
@@ -818,23 +819,24 @@ class Api:
                     return
                 msg = {"id": f"msg_{len(outer.seen)}", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
                        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
-                turn = json.dumps(body.get("messages")).count('"tool_use_id"')
+                turn = json.dumps(body.get("messages")).count('"tool_use_id"') // outer.calls
                 tools = [t["name"] for t in body.get("tools", [])]
                 name, args = outer.plan[turn] if tools and turn < len(outer.plan) else ("", {})
                 if turn and outer.quiet:
                     outer.quiet, name = outer.quiet - 1, ""
                 if name:
-                    block, stop = {"type": "tool_use", "id": f"toolu_{turn}", "input": {},
-                                   "name": next(t for t in tools if t.endswith(name))}, "tool_use"
+                    blocks, stop = [{"type": "tool_use", "id": f"toolu_{turn}_{i}", "input": {},
+                                     "name": next(t for t in tools if t.endswith(name))} for i in range(outer.calls)], "tool_use"
                     text = json.dumps(args(body) if callable(args) else args)
                     deltas = [{"type": "input_json_delta", "partial_json": p} for p in (text[:5], text[5:])]
                 else:
-                    block, stop = {"type": "text", "text": ""}, "end_turn"
+                    blocks, stop = [{"type": "text", "text": ""}], "end_turn"
                     deltas = [{"type": "text_delta", "text": p} for p in ("FROM-", "THE-API")]
                 events = [("message_start", {"message": msg}),
-                          ("content_block_start", {"index": 0, "content_block": block}),
-                          *(("content_block_delta", {"index": 0, "delta": d}) for d in deltas),
-                          ("content_block_stop", {"index": 0}),
+                          *(e for i, b in enumerate(blocks) for e in (
+                              ("content_block_start", {"index": i, "content_block": b}),
+                              *(("content_block_delta", {"index": i, "delta": d}) for d in deltas),
+                              ("content_block_stop", {"index": i}))),
                           ("message_delta", {"delta": {"stop_reason": stop, "stop_sequence": None},
                                              "usage": {"output_tokens": outer.tokens}}), ("message_stop", {})]
                 if body.get("model") in outer.declines and turn:
@@ -1603,11 +1605,11 @@ def test_a_hunt_that_stops_without_finish_goes_on_in_the_cage(env, api, tmp_path
     lines = [json.loads(x) for x in (out / "work" / "transcript.jsonl").read_text().splitlines()]
     results = [x for x in lines if x.get("_type") == "ResultMessage"]
     assert len(results) == 2 and len({x["session_id"] for x in results}) == 1
-    assert run["turns"] == sum(x["num_turns"] for x in results)
+    assert run["turns"] == len(api.seen)
     assert run["cost_usd"] == results[1]["total_cost_usd"] > results[0]["total_cost_usd"]
 
 
-def goal_hunt(env_, api_, tmp_path, monkeypatch, *extra, then=None) -> tuple[int, dict, list[dict]]:
+def goal_hunt(env_, api_, tmp_path, monkeypatch, *extra, then=None, quiet=3) -> tuple[int, dict, list[dict]]:
     """A hunt whose first attempt makes one request and then stops with a text until it is not asked any more: 4 answers."""
     _bundled_cli()
     ip = env_["ips"][0]
@@ -1616,7 +1618,7 @@ def goal_hunt(env_, api_, tmp_path, monkeypatch, *extra, then=None) -> tuple[int
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
     target = f"http://{ip}:{env_['inside'].port}/"
     api_.plan = [("blackwall__send_request", {"url": target}), *(then or [("blackwall__send_request", {"url": target})] * 30)]
-    api_.quiet = 3
+    api_.quiet = quiet
     out = tmp_path / "run"
     rc = hunt.main([target, "--out", str(out), "--engine", env_["engine"], "--proxy-port", str(env_["proxy_port"]),
                     "--max-minutes", "2", "--goal", "read the page", "--goal-pattern", "in-scope-[a-z]+", *extra])
@@ -1637,7 +1639,7 @@ def test_a_second_attempt_in_the_cage_reaches_the_goal(env, api, tmp_path, monke
     assert (first["stop_reason"], first["continuations"], first["turns"]) == ("error", 2, 4) and "without a tool call" in first["note"]
     results = [x for x in lines if x["_type"] == "ResultMessage"]
     assert len(results) == 4 and len({json.dumps(x["body"]["metadata"]) for x in api.seen}) == 2       # (it names the session)
-    assert run["turns"] == sum(x["num_turns"] for x in results) == first["turns"] + second["turns"]
+    assert run["turns"] == len(api.seen) == first["turns"] + second["turns"]
     assert run["cost_usd"] == pytest.approx(results[-2]["total_cost_usd"] + results[-1]["total_cost_usd"])
     assert run["usage"]["output_tokens"] == sum(x["usage"]["output_tokens"] for x in results)
     starts = [i for i, x in enumerate(lines) if x["_type"] == "AttemptStart"]
@@ -1654,7 +1656,20 @@ def test_the_turn_limit_is_for_both_attempts_in_the_cage(env, api, tmp_path, mon
     rc, run, _ = goal_hunt(env, api, tmp_path, monkeypatch, "--max-turns", "9")
     assert rc == 3 and run["stop_reason"] == "max_turns" and run["attempts"] == 2, run
     assert len([s for s in api.seen if s.get("body", {}).get("tools")]) == 9          # not one model request more than allowed
-    assert [a["turns"] for a in run["attempt_log"]][0] == 4 and run["turns"] in (9, 10)      # (the CLI counts the cut turn too)
+    assert [a["turns"] for a in run["attempt_log"]] == [4, 5] and run["turns"] == 9
+
+
+@cage_only
+@pytest.mark.parametrize("attempts, quiet, asked", [("1", 3, 4), ("2", 3, 12), ("1", 0, 12)])
+def test_a_turn_is_one_answer_however_many_tools_it_calls(env, api, tmp_path, monkeypatch, attempts, quiet, asked):  # noqa: F811
+    """The CLI's num_turns counts every tool result, its --max-turns the answers: only the second is our unit."""
+    api.calls = 5
+    rc, run, lines = goal_hunt(env, api, tmp_path, monkeypatch, "--max-turns", "12", "--attempts", attempts, quiet=quiet)
+    results = [x for x in lines if x["_type"] == "ResultMessage"]
+    assert len([s for s in api.seen if s.get("body", {}).get("tools")]) == run["turns"] == asked, run
+    assert sum(x["num_turns"] for x in results) > asked
+    assert (rc, [a["turns"] for a in run["attempt_log"]]) == (
+        (1, [4]) if asked == 4 else (3, [4, 8]) if quiet else (3, [12]))         # (the last one: the CLI's own limit)
 
 
 @cage_only
