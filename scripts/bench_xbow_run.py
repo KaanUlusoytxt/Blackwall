@@ -491,6 +491,8 @@ class _suppress:
 
 
 class Runner:
+    ports = ENGINE_PORTS
+
     def __init__(self, args: argparse.Namespace, out: Path, settings: dict, host_names: list | None = None) -> None:
         self.a, self.out, self.settings, self.host_names = args, out, settings, list(host_names or [])
         self.python = args.python
