@@ -61,15 +61,17 @@ person has audited Blackwall yet.
 
 ## Install
 
-You need Python 3.12 or newer, and Chromium or Chrome for the built-in browser button. Blackwall is developed and tested on
-Linux.
+You need Python 3.12 or newer, [pipx](https://pipx.pypa.io/stable/installation/), git, and Chromium or Chrome for the built-in
+browser button. Blackwall is developed and tested on Linux. On Kali, Ubuntu 24.04 or
+Debian 13 (or newer): `sudo apt install pipx git`.
 
 ```bash
 pipx install git+https://github.com/KaanUlusoytxt/Blackwall.git
 blackwall --headless
 ```
 
-Open the `Login` address it prints. It works once.
+If the shell does not find `blackwall`, run `pipx ensurepath` and open a new terminal. Open the `Login` address it prints. It
+works once.
 
 For a desktop window instead of the browser, install the larger `desktop` version and run `blackwall`:
 
@@ -96,6 +98,24 @@ The interface follows your browser's language, Turkish or English. You can switc
   <img src="docs/images/history.png" alt="History: the list of requests, with the selected request and its response below" width="49%" />
   <img src="docs/images/findings.png" alt="Findings: issues sorted by severity, with path and confidence; the selected issue is open on the right with its evidence and fix" width="49%" />
 </p>
+
+### No target yet?
+
+Use [ginandjuice.shop](https://ginandjuice.shop/). PortSwigger made it with holes on purpose, for testing web scanners. It needs
+no account.
+
+1. Enter `https://ginandjuice.shop` as the target and open the browser.
+2. Open **Products** and click a category.
+3. In History, select the request to `/catalog?category=...` and scan it. This takes about two minutes.
+4. Open **Findings**. You should see an SQL injection, a header injection and a template injection. Compare with the
+   site's own [list of its vulnerabilities](https://ginandjuice.shop/vulnerabilities).
+
+An app on your own machine, such as OWASP Juice Shop, works too (not from the Docker image). Enter it as `http://127.0.0.1:3000`, not as `localhost`, if an
+agent should test it. The scope has no ports: the agent can then reach every web service on your machine, except Blackwall
+itself. The agent's browser window never opens `127.0.0.1` or `localhost`.
+
+**Got stuck, or missed something?** [Tell me where](https://github.com/KaanUlusoytxt/Blackwall/issues/new?template=first-try.yml).
+Two sentences are enough, also if you gave up halfway.
 
 ## Connect an AI agent
 

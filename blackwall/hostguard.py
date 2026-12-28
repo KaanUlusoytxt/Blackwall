@@ -639,6 +639,9 @@ def _core_names(request) -> tuple[list[tuple[str, str]], str]:
     body = _stream_bytes(request.stream)
     if body:
         names += body_names(body)
+    port = url.port or {b"https": 443, "https": 443}.get(url.scheme, 80)
+    if port in netguard.own_ports():        # behind an upstream proxy no address is dialled that netguard could judge
+        names.append(("address", f"[{host}]:{port}" if ":" in host else f"{host}:{port}"))
     return names, host
 
 

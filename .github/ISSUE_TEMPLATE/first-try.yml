@@ -1,0 +1,25 @@
+name: I tried Blackwall
+description: Where you got stuck, what was missing, what worked. Two sentences are enough.
+title: "First try: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying it. Everything here is public: leave out real targets, cookies, tokens and passwords.
+        A security problem in Blackwall itself goes through SECURITY.md, not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you wanted to do, and where it stopped or felt wrong. If you gave up, at which step?
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: "Kali 2026.4, Python 3.13, Chromium"
+  - type: textarea
+    id: back
+    attributes:
+      label: Would you use it again? What would have to change?

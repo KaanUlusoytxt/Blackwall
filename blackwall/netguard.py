@@ -102,8 +102,13 @@ def register_own(host: str, port: int) -> None:
 
 
 def own_ports() -> set[int]:
-    """Ports of Blackwall's own listeners: web UI / API, proxy, agent proxy listener."""
+    """Ports of Blackwall's own listeners: web UI / API, proxy, agent proxy listener, reverse listeners."""
+    from blackwall import config
     ports = {p for _h, p in _own_registered}
+    for entry in (config.load().get("network") or {}).get("reverse") or ():        # target@port
+        port = str(entry).rpartition("@")[2].strip()
+        if port.isdigit():
+            ports.add(int(port))
     for var, default in (("WEB_PORT", 8000), ("PROXY_PORT", 8080)):
         raw = os.environ.get(var, "").strip()
         ports.add(int(raw) if raw.isdigit() else default)

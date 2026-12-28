@@ -3,14 +3,17 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## v1.1.2 — 2026-12-28
 
 ### Added
 
 - MCP: `check_oast(interaction=<index>)` shows an agent the request a target sent to an OAST payload (request line, headers and body), for example a webhook's payload. Until now it saw only that something had arrived. It works for payloads made with "Generate new subdomain" in the OAST tab, not for those you, a scan or a proof put into a request. Passwords in named fields are masked; cookies and tokens are not.
+- README: what to install first, a practice target for a first try, and a short form to tell where you got stuck.
 
 ### Fixed
 
+- Agents: an app on your own machine (`127.0.0.1` in the scope) can be tested again. Since 1.1.1 every such request was refused as "Blackwall's own UI", on any port. Blackwall's own ports stay closed to agents.
+- Agents: behind an upstream proxy, a request to one of Blackwall's own ports on `127.0.0.1` could be handed to that proxy when its Host header named another port. It is refused now. Reverse listener ports are closed to agents too.
 - Agents: while an `oast` proof is being verified, `check_oast` no longer lists what arrived since it began. A target could repeat the proof's fresh label there in another encoding.
 
 ## v1.1.1 — 2026-12-26

@@ -627,9 +627,10 @@ def listen_host() -> str:
 
 def ui_hosts() -> list[str]:
     """Host names Blackwall's own UI/API is reachable under besides loopback: BLACKWALL_UI_HOSTS and ``listen_host``.
-    The UI answers to them, and everything that keeps an agent away from the UI refuses them."""
+    The UI answers to them, and everything that keeps an agent away from the UI refuses them. The default listen host,
+    127.0.0.1, is not one of them: a practice app may run there next to the UI, which its own ports tell apart."""
     named = [bare_host(h) for h in os.environ.get("BLACKWALL_UI_HOSTS", "").split(",") if h.strip()]
-    return named + [h for h in [listen_host()] if h]
+    return named + [h for h in [listen_host()] if h and h not in ("127.0.0.1", "::1", "localhost")]
 
 
 def agent_block_reason(host: str, data: dict | None = None) -> str | None:

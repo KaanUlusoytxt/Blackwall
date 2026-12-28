@@ -89,7 +89,7 @@ The web UI's HTTP API listens on `127.0.0.1` (`--listen-host`; the Docker image 
 the container, so publish its ports on `127.0.0.1`), and it also refuses requests other web pages in your
 browser could forge:
 
-- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` and the one address or name you give with `--listen-host` (blocks DNS rebinding). `0.0.0.0` means every interface and adds nothing to the list. Add other names with `BLACKWALL_UI_HOSTS`. An agent cannot use the `--listen-host` address or name, on any port.
+- **Host allow-list:** only `127.0.0.1` / `localhost` / `[::1]` and the one address or name you give with `--listen-host` (blocks DNS rebinding). `0.0.0.0` means every interface and adds nothing to the list. Add other names with `BLACKWALL_UI_HOSTS`. An agent cannot use the `--listen-host` address or name, on any port. The default `127.0.0.1` is the exception: with it in the scope, only Blackwall's own ports are closed to an agent.
 - **CSRF check:** state-changing calls from another origin are refused.
 - **Private files:** the database (captured traffic holds sessions and passwords), settings, saved projects and exports are
   created with mode 0600, and older ones are set to it when Blackwall starts. They are not encrypted.

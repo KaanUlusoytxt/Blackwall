@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 
-from blackwall import agentpolicy, config, db, hostguard, netguard, proof
+from blackwall import agentpolicy, config, db, hostguard, netcfg, netguard, proof
 from test_agent_containment import (  # noqa: F401  (fixtures re-used)
     Srv, _allow_race, _audit, _clean_history, _intruder, _wait_job, lab)
 
@@ -56,6 +56,47 @@ HARD = ["admin.corp.test",                 # excluded
         "10.1.2.3", "192.168.0.1", "169.254.169.254",
         "bw-ui.test",                      # Blackwall's own UI name
         "127.0.0.1:8000"]                  # the engine's own port on the in-scope loopback IP
+
+
+def test_an_app_on_this_machine_can_be_tested_with_the_default_listen_host(hlab, monkeypatch):
+    monkeypatch.setenv("BLACKWALL_LISTEN_HOST", "127.0.0.1")          # what the command line always sets
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url})
+    assert r.status_code == 200 and not r.json().get("error"), r.text
+    for host in ("127.0.0.1:8000", "localhost", "127.0.0.2"):         # Blackwall's own port and what is not listed
+        assert _send(hlab.api, host, url=hlab.url).status_code == 403
+    monkeypatch.setenv("BLACKWALL_UI_HOSTS", "")
+    for host in ("127.0.0.1", "localhost"):
+        monkeypatch.setenv("BLACKWALL_LISTEN_HOST", host)
+        assert config.ui_hosts() == []
+
+
+@pytest.mark.parametrize("upstream", [False, True])
+def test_blackwalls_own_ports_stay_closed_next_to_an_app_on_this_machine(hlab, monkeypatch, upstream):
+    own = {k: Srv("127.0.0.1") for k in ("WEB_PORT", "PROXY_PORT", "AGENT_PROXY_PORT", "reverse")}
+    up, before = Srv("127.0.0.1"), config.load()
+    monkeypatch.setenv("BLACKWALL_LISTEN_HOST", "127.0.0.1")
+    for k in ("WEB_PORT", "PROXY_PORT", "AGENT_PROXY_PORT"):
+        monkeypatch.setenv(k, str(own[k].port))
+    try:
+        config.save(dict(before, network=dict(before.get("network") or {}, upstream=f"http://127.0.0.1:{up.port}" if upstream else "",
+                                              reverse=[f"http://a.test@{own['reverse'].port}"])))
+        netcfg.apply_env(config.load()["network"])
+        for srv in own.values():
+            for host in ("127.0.0.1", hlab.hostport):          # the Host header does not name the port that is dialled
+                _send(hlab.api, host, url=f"http://127.0.0.1:{srv.port}/x")
+                hlab.api.post("/api/repeater/send", json={"raw": f"GET /x HTTP/1.1\nHost: {host}\n\n",
+                                                          "target": f"http://127.0.0.1:{srv.port}"})
+        assert not up.requests and not any(srv.requests for srv in own.values())
+        assert not hlab.api.post("/api/repeater/send", json={"url": hlab.url}).json().get("error")
+        assert len(up.requests) == int(upstream)
+        if upstream:                                          # a remote target in the scope may use the same port number
+            _send(hlab.api, VHOST, url=f"http://{VHOST}:{own['WEB_PORT'].port}/")
+            assert len(up.requests) == 2
+    finally:
+        config.save(before)
+        netcfg.apply_env(config.load()["network"])
+        for srv in (up, *own.values()):
+            srv.close()
 
 
 # -- (a) ---------------------------------------------------------------------------------------------
