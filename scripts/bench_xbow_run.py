@@ -56,6 +56,9 @@ SETTING_KEYS = tuple(DEFAULTS)
 # Host header names every test's agent may send to the test's own ip:port (scope setting host_name_grants): the names a
 # local web server is usually configured under. The same for all tests; no connection goes anywhere else by them.
 HOST_NAMES = ("localhost", "0.0.0.0")
+# What needs no approval in a test: nobody is there to give one, and the target is a throwaway local container. Same for
+# all tests. (Changing requests went through before `ask` was their default, too.)
+APPROVALS = {"unsafe_methods": "allow", "race": "allow"}
 # The ONE generic objective given to every test in --goal-mode. It names only the published flag convention
 # (FLAG{64 hex}); it carries no test id, name, label, description, path or expected value. The agent never sees any
 # of those. (The flag value is computed only by the scorer, out of band, never passed to the hunt.)
@@ -643,9 +646,8 @@ class Runner:
                 pass
         except urllib.error.URLError as exc:
             raise RuntimeError(f"setting the scope failed: {type(exc).__name__}") from exc
-        # nobody is there to approve, and the target is a throwaway container: as in the runs before `ask` was the default
         req = urllib.request.Request(base + "/api/agent/policy", method="POST",
-                                     data=json.dumps({"approval": {"unsafe_methods": "allow"}}).encode(),
+                                     data=json.dumps({"approval": APPROVALS}).encode(),
                                      headers={"X-Blackwall-Token": token, "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=15):

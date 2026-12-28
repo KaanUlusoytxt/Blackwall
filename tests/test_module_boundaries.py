@@ -123,7 +123,7 @@ def test_the_app_shares_the_state_of_its_route_modules(name, home):
 # -- MCP tools -------------------------------------------------------------------------
 MCP_TOOLS = [
     "get_agent_status", "get_history", "get_flow", "get_ws_messages", "get_coverage",
-    "send_request", "run_intruder", "run_authz", "get_authz_job",
+    "send_request", "run_intruder", "run_race", "run_authz", "get_authz_job",
     "decode", "jwt_decode", "jwt_sign", "exploit_server", "check_oast",
     "record_finding", "list_findings", "verify_finding", "retest_finding",
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
@@ -134,7 +134,7 @@ MCP_TOOLS = [
 
 
 def test_mcp_tools_and_their_order():
-    assert len(MCP_TOOLS) == 37
+    assert len(MCP_TOOLS) == 38
     assert [t.name for t in asyncio.run(mcp_server.mcp.list_tools())] == MCP_TOOLS
 
 

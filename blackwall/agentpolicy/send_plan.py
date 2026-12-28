@@ -272,6 +272,9 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
+AGENT_MAX_RACE = 30           # most requests an agent's race sends at once, copies counted
+
+
 def _plan_race(m) -> tuple[int, list[dict], dict]:
     from blackwall import tools
     eng = _engine()
@@ -293,6 +296,8 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
             f["adds"] += (_line_note(line),)
         f["names"] = _header_names(method, path, headers) + ([("TLS SNI", sni)] if sni else [])
     cost = len(texts) * copies
+    if cost > AGENT_MAX_RACE:
+        raise RuleRefused(f"{cost} requests at once; an agent's race may send at most {AGENT_MAX_RACE}")
     if copies > 1:                                      # the single request is sent ``copies`` times
         facts = [dict(f) for f in facts for _ in range(copies)]
     summ = {"connect": connect, "groups": len(texts), "copies": copies, "sync_mode": m.sync_mode,

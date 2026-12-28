@@ -306,7 +306,7 @@ def _is_session_cookie(name: str) -> bool:
 
 
 # History sources whose requests a tester or an agent wrote
-_TOOL_SOURCES = ("repeater", "mcp", "ws-repeater", "proof")
+_TOOL_SOURCES = ("repeater", "race", "mcp", "ws-repeater", "proof")
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
 

@@ -475,6 +475,12 @@ def test_every_test_gets_the_same_host_names_for_its_own_port_only(tmp_path):
     assert old.scope_body(1)["host_name_grants"] == []
 
 
+def test_only_these_approvals_are_given_in_advance():
+    from blackwall import agentpolicy
+    assert r.APPROVALS == {"unsafe_methods": "allow", "race": "allow"}
+    assert set(r.APPROVALS) <= set(agentpolicy.DEFAULT_POLICY["approval"])
+
+
 def test_port_base_moves_the_whole_engine_and_the_default_stays():
     assert r.lane_ports(None) == r.ENGINE_PORTS == (8000, 8080, 8081)
     assert r.lane_ports(18100) == (18100, 18180, 18181)

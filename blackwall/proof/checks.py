@@ -19,7 +19,7 @@ from blackwall.proof.markers import (
 )
 from blackwall.proof.boolean import _check_boolean
 
-_PROOF_SOURCES = ("repeater", "intruder", "proof")     # flows an agent's own request tools write
+_PROOF_SOURCES = ("repeater", "intruder", "race", "proof")     # flows an agent's own request tools write
 
 
 def _num_in(value: str, x: float) -> bool:
@@ -53,12 +53,12 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
             src = str(rows[i]["source"])
             if o == owner and src not in _PROOF_SOURCES:
                 raise ProofError(f"flow {i} was produced by an automated tool (source {src}), not sent by you with "
-                                 f"send_request / run_intruder: resend it")
+                                 f"send_request / run_intruder / run_race: resend it")
             if o != owner:
                 what = ("captured by the human proxy listener" if o is None and src == "proxy"
                         else "not sent by this agent token / run")
                 raise ProofError(f"flow {i} was {what}: a proof may only use flows you sent yourself "
-                                 f"(send_request, run_intruder, ...)")
+                                 f"(send_request, run_intruder, run_race, ...)")
     if url:
         scheme, host, port, path = _origin_of(url)
         r = rows[prim]

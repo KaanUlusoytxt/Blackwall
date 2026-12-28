@@ -13,8 +13,9 @@ from blackwall.agentpolicy.runs import _lock, _runs, _running_jobs
 MAX_GOALS = 256
 MAX_CHECKS = 25                         # goal checks of one token: each may read the whole History of the run
 MAX_UNSTORED = 2 * 1024 * 1024          # characters of call bodies kept per token
-# Calls whose requests (or served content) leave no row, or not every row, in History.
-UNSTORED = frozenset({"race_run", "exploit_server", "crawl", "discover_content", "probe_hosts"})
+# Calls whose requests (or served content) leave no row, or not every row, in History. A race is not one of them: an
+# agent's race stores every request that left, and hands over the text itself when it cannot (``note_unstored``).
+UNSTORED = frozenset({"exploit_server", "crawl", "discover_content", "probe_hosts"})
 _goals: dict[str, dict] = {}
 _unstored: dict[str, list[tuple[str, float, str]]] = {}      # key -> (owner, when, call body)
 _sending: dict[str, int] = {}                                # key -> calls in progress that may send
@@ -74,13 +75,18 @@ def note_call(key: str, owner: str, tool: str, body: bytes) -> None:
             return
     elif tool not in UNSTORED:
         return
+    note_unstored(key, owner, time.time(), [body.decode("utf-8", "replace")])
+
+
+def note_unstored(key: str, owner: str, when: float, texts: list[str]) -> None:
+    """Keep the text of requests begun at ``when`` that have no row in History."""
     with _lock:
         kept = _unstored.setdefault(key, [])
-        text = body.decode("utf-8", "replace")
-        if sum(len(t) for _o, _w, t in kept) + len(text) > MAX_UNSTORED:
-            kept.append((owner, 0.0, ""))            # (a marker: not everything is known)
-        else:
-            kept.append((owner, time.time(), text))
+        for text in texts:
+            if sum(len(t) for _o, _w, t in kept) + len(text) > MAX_UNSTORED:
+                kept.append((owner, 0.0, ""))            # (a marker: not everything is known)
+            else:
+                kept.append((owner, when, text))
 
 
 def unstored(key: str, owner: str, before: float) -> tuple[list[str], bool]:

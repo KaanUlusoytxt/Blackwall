@@ -27,7 +27,7 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
 and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
-token AND run sent with send_request / run_intruder. Everything is
+token AND run sent with send_request / run_intruder / run_race. Everything is
 bounded: a per-request timeout, a fixed number of replays per kind, a total time cap, a concurrency slot. The result is
 ``{passed, reason, replay_flow_ids}`` with a specific reason. Also here: the ``agent_findings`` table.
 """

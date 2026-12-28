@@ -514,6 +514,7 @@ def race_last_byte(
     read_idle: float = 1.0,
     prefix_delay_ms: int = 100,
     sni: Optional[str] = None,
+    keep: int = RACE_BODY_CAP,
 ) -> dict:
     """Race-condition attack via last-byte synchronization.
 
@@ -522,7 +523,10 @@ def race_last_byte(
     byte together -> requests arrive at the server ~simultaneously (HTTP/1.1).
 
     ``payloads`` sends a group of *different* requests (one connection each, in
-    one burst); otherwise ``payload`` is sent ``count`` times.
+    one burst); otherwise ``payload`` is sent ``count`` times. ``keep``: the most bytes of a response that are returned.
+
+    The result also has ``started_at`` (wall clock; the rows' times count from it) and, per row, ``sent``: did any byte
+    of the request go out?
     """
     group = list(payloads) if payloads else [payload] * max(1, min(count, MAX_RACE))
     group = group[:MAX_RACE]
@@ -539,7 +543,7 @@ def race_last_byte(
     count = len(group)
     results: list[Optional[dict]] = [None] * count
     barrier = threading.Barrier(count)
-    t0 = time.perf_counter()
+    started_at, t0 = time.time(), time.perf_counter()
 
     def receive(sock: socket.socket, entry: dict, idx: int) -> None:
         from blackwall import rawrequest          # (lazy: it imports this module)
@@ -549,7 +553,7 @@ def race_last_byte(
         entry["response_size"] = len(got.data)
         if _parse_status(got.data) is not None:      # of the final response, not of a 103 / 100 before it
             entry["status"] = rawrequest.parse_response(got.data)[1]
-        entry.update(_stored(got.data))
+        entry.update(_stored(got.data, keep))
         error = got.error
         framing = rawrequest._Framing(group[idx].startswith(b"HEAD "))
         complete = framing.complete(got.data)
@@ -566,12 +570,13 @@ def race_last_byte(
         entry: dict = {
             "index": idx, "status": None, "response_size": 0,
             "sent_offset_ms": None, "arrival_ms": None, "error": None,
-            "response_base64": "", "tls_version": None,
+            "response_base64": "", "tls_version": None, "sent": False,
         }
         sock: Optional[socket.socket] = None
         prefix, last = group[idx][:-1], group[idx][-1:]
         try:
             sock, entry["tls_version"] = open_connection(host, port, use_tls, timeout, sni)
+            entry["sent"] = True
             sock.sendall(prefix)
             time.sleep(prefix_delay_ms / 1000.0)
         except Exception as exc:
@@ -621,7 +626,7 @@ def race_last_byte(
         t.join()
 
     final = [r for r in results if r is not None]
-    return _finalize_race(final)
+    return _finalize_race(final) | {"started_at": started_at}
 
 
 def _finalize_race(results: list[dict], error: Optional[str] = None) -> dict:
@@ -865,6 +870,7 @@ def race_single_packet(
     prefix_delay_ms: int = 100,
     sni: Optional[str] = None,
     authority: Optional[str] = None,
+    keep: int = RACE_BODY_CAP,
 ) -> dict:
     """HTTP/2 single-packet attack.
 
@@ -874,7 +880,10 @@ def race_single_packet(
     server in one TCP packet, simultaneously.
 
     ``requests`` ([{method, path, headers, body, authority}]) sends a group of
-    *different* requests; otherwise the one request is sent ``count`` times.
+    *different* requests; otherwise the one request is sent ``count`` times. ``keep``: as in ``race_last_byte``.
+
+    Once a request may have left, the result has ``started_at`` (wall clock) also when there are no rows; the rows' times
+    count from the salvo, ``lead_ms`` after it.
     """
     import h2.config
     import h2.connection
@@ -911,6 +920,7 @@ def race_single_packet(
             pass
         return _finalize_race([], error="Server does not support HTTP/2 (ALPN h2)")
 
+    clock: dict = {}
     try:
         conn = h2.connection.H2Connection(
             # an odd response header of one stream must not end the connection for all the others
@@ -934,6 +944,7 @@ def race_single_packet(
         # Prime: HEADERS (NO END_STREAM) + the whole body if any (NO END_STREAM), split into frames that fit
         # the peer's frame size and flow-control window. So every request gets its END_STREAM in the salvo
         # (an empty DATA frame, which needs no window) -> single-packet whatever the body size.
+        clock["started_at"], began = time.time(), time.perf_counter()
         for r in group:
             hdrs = r.get("headers") or []
             auth = r.get("authority") or tools_host_header(hdrs) or url_host(host)
@@ -954,7 +965,7 @@ def race_single_packet(
                     return _finalize_race([], error=(
                         f"single-packet prime not sent: {exc}. Every request body must reach the server before "
                         f"the final END_STREAM frames go out together; use smaller or fewer bodies, or the "
-                        f"last-byte sync mode."))
+                        f"last-byte sync mode.")) | clock
         prime = conn.data_to_send()
         if prime:
             tsock.sendall(prime)
@@ -971,6 +982,7 @@ def race_single_packet(
         salvo = conn.data_to_send()
 
         got.t0 = time.perf_counter()
+        clock["lead_ms"] = (got.t0 - began) * 1000.0
         salvo_error: Optional[str] = None
         if salvo:
             try:
@@ -991,11 +1003,12 @@ def race_single_packet(
                 "sent_offset_ms": 0.0,                  # single packet -> all at once
                 "arrival_ms": a["arrival"],
                 "error": got.problem(sid),
-                **_stored(full),
+                "sent": True,
+                **_stored(full, keep),
             })
-        return _finalize_race(results, error=salvo_error or got.error)
+        return _finalize_race(results, error=salvo_error or got.error) | clock
     except Exception as exc:
-        return _finalize_race([], error=f"{type(exc).__name__}: {exc}")
+        return _finalize_race([], error=f"{type(exc).__name__}: {exc}") | clock
     finally:
         try:
             tsock.close()

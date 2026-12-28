@@ -40,13 +40,13 @@ def test_p2_race_one_payload_with_count_is_charged_every_copy(lab):
     _allow_race(lab.api)
     _set_policy(lab.api, budget={"max_requests": 3})
     body = {"host": "127.0.0.1", "port": lab.inn.port, "request": "GET /§a§ HTTP/1.1\nHost: 127.0.0.1\n\n",
-            "payloads": ["x"], "count": 50}
+            "payloads": ["x"], "count": 30}
     r = lab.api.post("/api/race/run", json=body)
-    assert r.status_code == 429, r.text                    # was: charged 1, 50 sent
+    assert r.status_code == 429, r.text                    # was: charged 1, all sent
     assert lab.inn.hits == 0
     _set_policy(lab.api, budget={"max_requests": 100})
     assert lab.api.post("/api/race/run", json=body).status_code == 200
-    assert lab.api.get("/api/agent/status").json()["requests"]["used"] == 50
+    assert lab.api.get("/api/agent/status").json()["requests"]["used"] == 30
 
 
 def test_p2_race_cost_matches_the_engine_for_every_shape(lab):

@@ -41,6 +41,7 @@ TEST_KINDS = {
     "authz": "authz",
     "intruder": "intruder",
     "repeater": "manual",       # Repeater, and the agent's send_request (it goes through /api/repeater/send)
+    "race": "manual",           # an agent's race (a person's is not stored)
     "mcp": "manual",            # MCP client calls (mcpclient.py)
     "ws-repeater": "manual",
     "proof": "proof",           # replays of a finding's proof (proof/)

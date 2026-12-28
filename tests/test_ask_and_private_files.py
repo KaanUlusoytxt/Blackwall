@@ -146,6 +146,10 @@ def test_hunt_says_that_changes_will_wait(monkeypatch, capsys):
         hunt._note_approvals("http://127.0.0.1:9", "t")
         assert ("wait for your approval" in capsys.readouterr().err) is said
 
+    monkeypatch.setattr(hunt.cage, "_engine_call", lambda *a: {"approval": {"unsafe_methods": "allow", "race": "ask"}})
+    hunt._note_approvals("http://127.0.0.1:9", "t")
+    assert "races" in capsys.readouterr().err
+
     def down(*a):
         raise OSError("down")
     monkeypatch.setattr(hunt.cage, "_engine_call", down)

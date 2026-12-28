@@ -7,7 +7,8 @@ through ``httpsend``; each request first takes the next free slot for its host,
 so several tools running at once still stay under the cap together.
 
 Not limited: what you send by hand (Repeater, exploit server, MCP discovery),
-Race (bursts are the point) and your own browsing through the proxy. Hosts in
+Race (bursts are the point; an agent's race first waits for one slot per request, see
+``raw_routes._race_turn``) and your own browsing through the proxy. Hosts in
 ``exempt_hosts`` (local hosts and PortSwigger labs by default) are not limited.
 
 Config (``rate_limit`` in blackwall_config.json)::

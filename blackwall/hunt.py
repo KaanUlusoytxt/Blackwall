@@ -231,13 +231,17 @@ def _warn_login_expiry(minutes: float) -> None:
 def _note_approvals(engine: str, token: str) -> None:
     """Nobody may be there to approve: say before the run what will wait. (A note only: no answer, no note.)"""
     try:
-        mode = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]["unsafe_methods"]
+        approval = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]
+        mode, race = approval["unsafe_methods"], approval.get("race")
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return
     if mode == "ask":
         print("blackwall hunt: note: requests that change data (DELETE / PUT / PATCH, state-change proofs) or have an "
               "unusual form (Transfer-Encoding, two Host lines, a hand-set Content-Length) wait for your approval on the Agent and approvals screen. For a run without you, set DELETE / PUT / PATCH "
               "to Allow there first.", file=sys.stderr)
+    if race == "ask":
+        print("blackwall hunt: note: races (several requests at the same moment) wait for your approval there too.",
+              file=sys.stderr)
 
 
 def _git_commit() -> str | None:

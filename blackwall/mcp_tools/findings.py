@@ -44,7 +44,7 @@ def record_finding(
     per token.
 
     BINDING (all kinds): proof flows must be flows YOU sent yourself in this run (send_request /
-    run_intruder; not browser, scanner, authz or human traffic). The primary flow must have the same
+    run_intruder / run_race; not browser, scanner, authz or human traffic). The primary flow must have the same
     scheme, host, port and path as ``url``. The flows of one proof must have the same method, parameter
     NAMES and headers, and differ only as each kind below says. Refusals name the exact difference.
 

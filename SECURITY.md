@@ -33,7 +33,7 @@ Anthropic credential readable in the cage, **is** a vulnerability, except where 
 or the project's own files hold the key. So is anything a caged command leaves in its work dir that gives a later cage your
 credential or a file from outside the work dir, or that the launcher runs, except in work dirs Blackwall cannot know
 ("What an earlier cage left" in [Agent cage](docs/agent-safety.md#agent-cage)); an agent call that passes `allow_foreign_host=True` (send_request,
-run_intruder, race) may send a `Host` naming a host outside the scope to the in-scope target (Host header injection
+run_intruder, run_race) may send a `Host` naming a host outside the scope to the in-scope target (Host header injection
 test), and a shared front end (CDN, virtual hosts) that routes by `Host` can then answer for another site: it is
 off unless asked for, audited, reported in the result and can be set to `ask` / `deny` in the agent policy
 ("Host header on the engine's agent send paths" in [Agent policy](docs/agent-safety.md#agent-policy)); excluded, loopback, internal and Blackwall-own names are

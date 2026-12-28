@@ -390,9 +390,9 @@ def test_the_engine_uses_the_operators_goal_and_keeps_the_outcome(agent_api, web
 
 
 def test_text_sent_without_a_history_row_counts(agent_api, web):
-    """Race requests, served exploit pages, word lists and an unsaved Intruder run are not (all) in History."""
+    """Served exploit pages, word lists and an unsaved Intruder run are not (all) in History."""
     web.page = lambda *a: FAKE
-    for i, (tool, body) in enumerate([("race_run", {"requests": [{"raw": "GET /?q=" + quote(FAKE)}]}), ("exploit_server", {"body": FAKE}),
+    for i, (tool, body) in enumerate([("crawl", {"start_url": web.origin + "/?q=" + quote(FAKE)}), ("exploit_server", {"body": FAKE}),
                                       ("run_intruder", {"save_history": False, "payload_sets": [[FAKE]]})]):
         c, _goal, tid = _token(agent_api.human, web)
         first = _flow(c, web.origin + "/x")

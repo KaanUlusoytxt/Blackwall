@@ -73,6 +73,12 @@ def _header_pairs(headers) -> list[list[str]]:
     return out
 
 
+def _jar_added(notes: list[str]) -> list[str]:
+    """The names of the cookies the jar added, from the engine's session notes."""
+    return [n.strip() for note in notes if note.startswith("cookie jar: ") and not note.startswith("cookie jar: kept")
+            for n in note[len("cookie jar: "):].split(",") if n.strip()]
+
+
 MAX_HOPS = 10        # redirects one send_request follows
 
 
@@ -262,8 +268,6 @@ def send_request(
     body_obj = f.get("resp_body") or {}
     body_text, body_dec = _agent_body(body_obj, f.get("resp_headers"))   # not UTF-8: charset / lossy, see there
     notes = [n for n in (f.get("session_notes") or []) if isinstance(n, str)]
-    jar_added = [n.strip() for note in notes if note.startswith("cookie jar: ") and not note.startswith("cookie jar: kept")
-                 for n in note[len("cookie jar: "):].split(",") if n.strip()]
     extra: dict[str, Any] = {}
     if as_json:
         extra["body_encoded_as_json"] = True
@@ -314,7 +318,7 @@ def send_request(
         "redirects": shown_redirects,
         **extra,
         "session_notes": notes,
-        "cookies_added_by_jar": jar_added,
+        "cookies_added_by_jar": _jar_added(notes),
         "status": f.get("status_code"),
         "reason": f.get("reason"),
         "error": f.get("error"),

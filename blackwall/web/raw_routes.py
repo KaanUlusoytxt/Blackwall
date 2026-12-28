@@ -3,20 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import re
 import string
 import time
 import uuid
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import config, db, hostguard, httpsend, netguard, payloads as payloads_mod, raw, rawrequest, regexcost, session, tools
+from blackwall import (
+    agentpolicy, config, db, hostguard, httpsend, netguard, payloads as payloads_mod, project, ratelimit, raw, rawrequest,
+    regexcost, session, tools,
+)
 from blackwall.web.common import MAX_JOBS, _agent_names_or_403, _ascope_hook, _require_scope, bad_regex
-from blackwall.web.intruder_routes import _body_positions, _concrete
+from blackwall.web.intruder_routes import MAX_STORED_BODY, _body_positions, _concrete
+from blackwall.web.repeater_routes import _BLANK, _recorded
 
 router = APIRouter()
 
@@ -381,6 +386,14 @@ async def api_raw_send(reqdata: RawSendRequest):
 # ---------------------------------------------------------------------------
 # Race — race-condition attack via last-byte synchronization
 # ---------------------------------------------------------------------------
+class RaceItem(BaseModel):
+    """One request of a race in parts, sent as given: no ``---`` lines, §markers§ or {{hex:}} / {{b64:}} are read in it."""
+    method: str = "GET"
+    path: str = "/"                     # the request target, from its "/" on
+    headers: list[tuple[str, str]] = Field(default_factory=list)
+    body_base64: Optional[str] = None
+
+
 class RaceRequest(BaseModel):
     host: str
     port: int = 80
@@ -390,6 +403,8 @@ class RaceRequest(BaseModel):
     # is exactly "---" (a group: each sent once, all in the same burst).
     request: str = ""
     count: int = 20
+    # In place of ``request`` (and ``payloads``): the same in parts. One is sent ``count`` times, several once each.
+    requests: Optional[list[RaceItem]] = None
     # With §markers§ in a single request: one request per payload (Turbo Intruder
     # style; every marker gets the same payload). `count` is then ignored.
     payloads: list[str] = Field(default_factory=list)
@@ -434,6 +449,31 @@ def race_requests(text: str, payloads: list[str]) -> list[str]:
     return parts
 
 
+def _item_text(item: RaceItem) -> str:
+    """The request text of a structured race request. The body goes in as one {{b64:}} mark, so no byte of it is read as
+    text. Raises ValueError for what would become another line or word of the head."""
+    if not item.path.startswith("/") or re.search(r"[\x00-\x20\x7f]", item.path):
+        raise ValueError("a request path must start with / and hold no spaces or control characters")
+    if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", item.method):
+        raise ValueError(f"not an HTTP method: {item.method[:40]!r}")
+    for k, v in item.headers:
+        if re.search(r"[\r\n\x00]", k + v):
+            raise ValueError(f"header {k[:40]!r} holds a line break or a NUL")
+    body = tools.decode_base64(item.body_base64) if item.body_base64 else b""
+    return "\n".join([f"{item.method} {item.path} HTTP/1.1", *(f"{k}: {v}" for k, v in item.headers)]) + "\n\n" + (
+        "{{b64:" + base64.b64encode(body).decode("ascii") + "}}" if body else "")
+
+
+def _race_texts(reqdata: "RaceRequest") -> list[str]:
+    if reqdata.requests is None:
+        return race_requests(reqdata.request, reqdata.payloads)
+    if reqdata.request or reqdata.payloads:
+        raise ValueError("give requests, or request (with payloads), not both")
+    if not 1 <= len(reqdata.requests) <= raw.MAX_RACE:
+        raise ValueError(f"{len(reqdata.requests)} requests; a race sends 1 to {raw.MAX_RACE}")
+    return [_item_text(i) for i in reqdata.requests]
+
+
 def _race_refused(text: str, http2: bool) -> list[str]:
     """Why the headers of this request cannot be raced as written (``rawrequest.raw_reasons``): the race would change
     them, or its framing, without a word. The request line goes out as typed (``_typed_line``), and so do two Host
@@ -459,7 +499,7 @@ def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
     """(request texts, parsed requests, single, copies): what a race sends. One request alone (also a
     one-payload list) is sent ``count`` times; a group once each. The agent policy charges exactly
     ``len(texts) * copies``. Raises ValueError."""
-    texts = race_requests(reqdata.request, reqdata.payloads)
+    texts = _race_texts(reqdata)
     why = [r for t in texts for r in _race_refused(t, reqdata.sync_mode == "single-packet")]
     if why:
         raise ValueError("Race cannot send this request as written (" + "; ".join(list(dict.fromkeys(why))[:4])
@@ -472,8 +512,164 @@ def _race_plan(reqdata: "RaceRequest") -> tuple[list[str], list, bool, int]:
     return texts, parsed, single, copies
 
 
+RACE_KEEP = 1024 * 1024         # bytes of one answer an agent's race reads for History (which keeps MAX_STORED_BODY of its body)
+RACE_MAX_SAMPLES = 5            # answers an agent gets in full
+RACE_MAX_WAIT = 45.0            # seconds an agent's race waits for the rate limit of its host
+
+
+async def _race_turn(host: str, n: int) -> None:
+    """An agent's race keeps to the host's rate limit as a whole: it waits for ``n`` slots, then sends the ``n`` requests
+    together. (A person's race is not limited: ``ratelimit.MANUAL_TOOLS``.) Raises HTTPException: nothing was sent."""
+    rate = ratelimit.rate_for(host, "agent-race")
+    if not rate:
+        return
+    refused = HTTPException(400, f"{n} requests do not fit the rate limit of this host ({rate:g} per second) within "
+                                 f"{RACE_MAX_WAIT:g} s; nothing was sent. Send fewer copies, or try again later")
+    if (n - 1) / rate > RACE_MAX_WAIT:
+        raise refused
+
+    async def slots() -> None:
+        for _ in range(n):
+            await ratelimit.wait_async(host, "agent-race")
+    try:
+        await asyncio.wait_for(slots(), RACE_MAX_WAIT)
+    except asyncio.TimeoutError:
+        raise refused from None
+    # it may have waited long: what held when the call came in must still hold
+    _require_scope(host)
+    why = agentpolicy.over((agentpolicy.current.get() or ("", ""))[0])
+    if why or project.changed():
+        raise HTTPException(403, f"{why or 'another project was opened meanwhile'}; nothing was sent")
+
+
+def _race_flow(sent: dict, row: dict, started_at: float, lead_ms: float) -> dict:
+    """History row (db.insert_flow kwargs) of one request of a race: from its first byte to the last one of its answer.
+    Adds to ``row`` the answer's ``length`` (its body)."""
+    data = base64.b64decode(row.get("response_base64") or "")
+    version, status, reason, headers, body = rawrequest.parse_response(data)
+    size = len(body)
+    if row.get("response_truncated"):
+        size += row["response_size"] - len(data)
+    elif next((v for k, v in headers if k.lower() == "transfer-encoding"), "").strip().lower() == "chunked":
+        plain = rawrequest.dechunk(body)            # (odd framing is left as it arrived, as in Repeater)
+        if plain is not None:
+            body = plain[0]
+            size = len(body)
+    row["length"] = size if data else None
+    row["body_id"] = hashlib.sha256(body).hexdigest() if data else None
+    kept, took = body[:MAX_STORED_BODY], row.get("arrival_ms")
+    return dict(sent, source="race", http_version=version, status_code=status, reason=reason,
+                resp_headers=headers if data else None, resp_body=kept if data else None,
+                duration_ms=None if took is None else lead_ms + took, error=row.get("error"), created_at=started_at,
+                note=f"response body cut in History: first {len(kept)} of {size} bytes" if len(kept) < size else None)
+
+
+def _race_samples(rows: list[dict]) -> list[dict]:
+    """The rows whose answers an agent is shown: one of each kind (status, length), then answers that differ from
+    those in content only."""
+    out: dict[int, dict] = {}
+    for key in ("length", "body_id"):
+        seen = {(r["status"], r[key]) for r in out.values()}
+        for r in rows:
+            if r["length"] is not None and (kind := (r["status"], r[key])) not in seen:
+                seen.add(kind)
+                out[r["index"]] = r
+    return sorted(list(out.values())[:RACE_MAX_SAMPLES], key=lambda r: r["index"])
+
+
+_SAMPLE_KEYS = ("id", "http_version", "status_code", "reason", "error", "resp_headers", "resp_body")
+
+
+def _race_record(result: dict, sent: list[dict]) -> None:
+    """Store an agent's race in History, after the burst: one flow for each request that left. ``sent``: what each row's
+    request was. Puts ``flow_id`` and ``length`` into the rows and some of the answers into ``samples``."""
+    rows, started = result.get("results") or [], result.get("started_at")
+    if not rows and started is not None:         # it broke off while the requests were going out: no answers
+        rows = [{"index": i, "status": None, "sent": True, "error": result.get("error")} for i in range(len(sent))]
+    out = [r for r in rows if r.get("sent")]
+    if not out:
+        return
+
+    def store(conn) -> dict:
+        ids = [db.insert_flow(conn, **f) for f in flows]
+        by_row = dict(zip((r["index"] for r in out), ids))
+        samples = []
+        for r in _race_samples(out):
+            flow = db.get_flow(conn, by_row[r["index"]])
+            samples.append({"index": r["index"], **{k: flow[k] for k in _SAMPLE_KEYS}})
+        return {"id": ids[0], "ids": by_row, "samples": samples}
+    stored = False
+    try:
+        flows = [_race_flow(sent[r["index"]], r, started, result.get("lead_ms") or 0.0) for r in out]
+        detail = _recorded(store)
+        stored = detail["id"] is not None
+    finally:
+        if not stored:                           # not in History: the goal check must know what was sent all the same
+            _race_unstored(sent, started)
+    for r in out:
+        if stored:
+            r["flow_id"] = detail["ids"][r["index"]]
+        r["body_id"] = (r["body_id"] or "")[:12] or None
+        if len(r.get("response_base64") or "") > raw.RACE_BODY_CAP * 4 // 3 + 4:
+            r.update(raw._stored(base64.b64decode(r["response_base64"])))
+    if not stored:
+        for s in detail["samples"]:
+            s["id"] = None
+        result.update({k: detail[k] for k in ("not_stored", "project_changed") if k in detail})
+    result["results"], result["samples"] = rows, detail["samples"]
+
+
+def _race_unstored(sent: list[dict], started: float) -> None:
+    key, label = agentpolicy.current.get() or ("", "")
+    texts = ["\n".join([f"{s['method']} {s['url']}", *(f"{k}: {v}" for k, v in s["req_headers"]), "",
+                        (s["req_body"] or b"").decode("utf-8", "replace")]) for s in {id(s): s for s in sent}.values()]
+    agentpolicy.goals.note_unstored(key, agentpolicy.owner_key(key, label), started, texts)
+
+
+def _race_burst(engine: Callable[..., dict], sent: Optional[list[dict]], **args) -> dict:
+    """Run a race; an agent's (``sent``) is stored right after it, in the same thread: a caller that hangs up changes
+    nothing about that."""
+    if sent is None:
+        return engine(**args)
+    result = engine(**args, keep=RACE_KEEP)
+    _race_record(result, sent)
+    return result
+
+
+def _sent_h2(req: dict, host: str, port: int) -> dict:
+    """What a single-packet race sent for ``req``, as a History row's request."""
+    return dict(method=req["method"], scheme="https", host=host, port=port, path=req["path"],
+                url=_race_url("https", host, port, req["path"]), req_body=req["body"] or None,
+                req_headers=[("Host", req["authority"])] + [(k.lower(), v) for k, v in req["headers"]
+                                                            if k.lower() not in raw._H2_FORBIDDEN])
+
+
+def _sent_h1(wire: bytes, tls: bool, host: str, port: int) -> dict:
+    """The same for the bytes of a last-byte race."""
+    head, _, body = wire.partition(b"\r\n\r\n")
+    line, *lines = head.split(b"\r\n")
+    method, target = (db.header_text(p) for p in line.split(b" ")[:2])
+    scheme = "https" if tls else "http"
+    return dict(method=method, scheme=scheme, host=host, port=port, path=target, url=_race_url(scheme, host, port, target),
+                req_body=body or None,
+                req_headers=[(db.header_text(k).strip(tools.HTTP_WS), db.header_text(v).strip(tools.HTTP_WS))
+                             for k, c, v in (h.partition(b":") for h in lines) if c])
+
+
+def _race_url(scheme: str, host: str, port: int, target: str) -> str:
+    default = port == (443 if scheme == "https" else 80)
+    origin = f"{scheme}://{raw.url_host(host)}" + ("" if default else f":{port}")
+    return (origin if target.startswith("/") else "") + _BLANK.sub(lambda c: f"%{ord(c.group()):02X}", target)
+
+
 @router.post("/api/race/run")
 async def api_race_run(reqdata: RaceRequest):
+    with project.bound():
+        return await _race_run(reqdata)
+
+
+async def _race_run(reqdata: RaceRequest) -> dict:
+    agent = netguard.agent_ctx.get()
     host, port = tools.clean_host(reqdata.host, reqdata.port)
     host = raw._unbracket(host)
     if not host:
@@ -490,7 +686,7 @@ async def api_race_run(reqdata: RaceRequest):
         raise HTTPException(400, str(exc))
     labels = [f"{m} {p}" for m, p, _, _ in parsed]
     sni = reqdata.sni.strip() if reqdata.sni else None
-    if netguard.agent_ctx.get():
+    if agent:
         # judged before anything is sent (and again on the wire, after the jar and global headers): the race threads
         # inherit the permission
         hostguard.permit(reqdata.allow_foreign_host)
@@ -504,6 +700,7 @@ async def api_race_run(reqdata: RaceRequest):
             v = _agent_names_or_403(names, host, port)
             pre.foreign += [n for n in v.foreign if n not in pre.foreign]
             pre.vhost += [n for n in v.vhost if n not in pre.vhost]
+        await _race_turn(host, len(texts) * copies)
     # Cookie jar: same rule as Repeater/Intruder (missing cookies added, typed ones kept).
     # Resolved once per request template, before the burst, so the jar lookup costs no wire time.
     jar_cfg = config.load()
@@ -528,7 +725,7 @@ async def api_race_run(reqdata: RaceRequest):
                           "body": body, "authority": authority})
             shown.append(_render_h2_request(method, path, authority, headers, body))
         result = await asyncio.to_thread(
-            raw.race_single_packet,
+            _race_burst, raw.race_single_packet, [_sent_h2(r, host, port) for r in group] * copies if agent else None,
             host=host, port=port, requests=group * copies,
             timeout=reqdata.timeout, read_idle=reqdata.read_idle,
             prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
@@ -550,7 +747,7 @@ async def api_race_run(reqdata: RaceRequest):
                 # (a plugin's own URL is not undone: "/" keeps the target of the wire)
                 wires.append(_typed_line(wire, text, "/" if req.extensions.get("bw_plugins_url") else path))
         result = await asyncio.to_thread(
-            raw.race_last_byte,
+            _race_burst, raw.race_last_byte, [_sent_h1(w, reqdata.tls, host, port) for w in wires] * copies if agent else None,
             host=host, port=port, use_tls=reqdata.tls, payloads=wires * copies,
             timeout=reqdata.timeout, read_idle=reqdata.read_idle,
             prefix_delay_ms=reqdata.prefix_delay_ms, sni=sni,
@@ -561,7 +758,7 @@ async def api_race_run(reqdata: RaceRequest):
         r["label"] = labels[0] if single else labels[r["index"]]
     sep = "\r\n\r\n--- next request ---\r\n\r\n"
     result["group_size"] = len(texts)
-    if netguard.agent_ctx.get():
+    if agent:
         if result.get("results"):
             result.update(pre.info())
     result["session_notes"] = jar_notes
