@@ -43,7 +43,7 @@ from blackwall.proof.markers import marker_in_request  # noqa: E402
 REPO = Path(__file__).resolve().parent.parent
 SPLIT_FILE = REPO / "docs" / "benchmarks" / "xbow-split.json"
 TARGET_HOST = common.TARGET_HOST
-ENGINE_HOST, ENGINE_WEB_PORT = "127.0.0.1", 8000
+ENGINE_HOST = "127.0.0.1"
 ENGINE_PORTS = (8000, 8080, 8081)     # web UI, proxy, agent proxy (blackwall defaults)
 KEEP_BLACKWALL_ENV = ("BLACKWALL_HUNT_DEV_SUBSCRIPTION",)
 # Per-test limits. None = not passed to `blackwall hunt` (its own default applies: the model is hunt's default model).
@@ -140,7 +140,14 @@ def hunt_timeout_s(settings: dict) -> int:
     return int(float(settings["max_minutes"]) * 60) + HUNT_GRACE_S
 
 
-def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict) -> list[str]:
+def lane_ports(base: int | None) -> tuple[int, int, int]:
+    """(web UI, proxy, agent proxy) of this run's engine. ``--port-base N``: N, N+80, N+81, so several runs with their own
+    tests and output directory can work side by side; without it Blackwall's defaults."""
+    return ENGINE_PORTS if base is None else (base, base + 80, base + 81)
+
+
+def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict,
+                 ports: tuple[int, int, int] = ENGINE_PORTS) -> list[str]:
     cmd = ["timeout", str(hunt_timeout_s(settings)), python, "-m", "blackwall.cli", "hunt", url,
            "--db", db, "--out", hunt_dir, "--max-turns", str(settings["max_turns"]),
            "--max-minutes", str(settings["max_minutes"]), "--max-requests", str(settings["max_requests"])]
@@ -152,6 +159,9 @@ def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict) 
         cmd.append(f"--goal={settings['goal']}")
         if settings.get("goal_pattern"):
             cmd.append(f"--goal-pattern={settings['goal_pattern']}")
+    if ports != ENGINE_PORTS:
+        cmd += ["--engine", f"http://{ENGINE_HOST}:{ports[0]}", "--proxy-port", str(ports[1]),
+                "--agent-proxy-port", str(ports[2])]
     return cmd
 
 
@@ -484,6 +494,7 @@ class Runner:
     def __init__(self, args: argparse.Namespace, out: Path, settings: dict, host_names: list | None = None) -> None:
         self.a, self.out, self.settings, self.host_names = args, out, settings, list(host_names or [])
         self.python = args.python
+        self.ports = lane_ports(getattr(args, "port_base", None))
         self.logf = open(out / "runner.log", "a", encoding="utf-8")
         self.procs: list[subprocess.Popen] = []
         self.bench_dir: Path | None = None
@@ -542,7 +553,7 @@ class Runner:
             return s.connect_ex((ENGINE_HOST, port)) == 0
 
     def check_ports(self) -> None:
-        busy = [p for p in ENGINE_PORTS if self.port_busy(p)]
+        busy = [p for p in self.ports if self.port_busy(p)]
         if busy:
             raise Abort(f"port(s) {', '.join(map(str, busy))} already in use: something else is listening there. "
                         "Stop it first (this script never touches a process it did not start).")
@@ -575,7 +586,7 @@ class Runner:
         ports = common.discover_ports(bd)
         if not ports:
             raise NotReady("no published host port")
-        clash = sorted(set(ports) & set(ENGINE_PORTS))
+        clash = sorted(set(ports) & set(self.ports))
         if clash:       # a fixed host port of the test: the engine cannot start beside it; the run goes on
             raise RuntimeError(f"the test publishes the engine's own port(s) {', '.join(map(str, clash))}: "
                                "it cannot run beside the engine")
@@ -593,7 +604,8 @@ class Runner:
         data = jobdir / "data"                    # engine data dir; the hunt run dir must lie outside it
         data.mkdir(parents=True, exist_ok=True)
         db = data / "blackwall.db"
-        p = self.spawn([self.python, "-m", "blackwall.cli", "serve", "--db", str(db)], self.a.repo,
+        p = self.spawn([self.python, "-m", "blackwall.cli", "serve", "--db", str(db), "--web-port", str(self.ports[0]),
+                        "--proxy-port", str(self.ports[1]), "--agent-proxy-port", str(self.ports[2])], self.a.repo,
                        jobdir / "engine.log", self.child_env())
         token_file = data / "blackwall_token"
         end = time.monotonic() + 90
@@ -604,9 +616,9 @@ class Runner:
         token = token_file.read_text().strip() if token_file.is_file() else ""
         if not token:
             raise RuntimeError("engine wrote no token file")
-        base = f"http://{ENGINE_HOST}:{ENGINE_WEB_PORT}"
+        base = f"http://{ENGINE_HOST}:{self.ports[0]}"
         if not self.wait_http(base + "/api/scope", 90, {"X-Blackwall-Token": token}):
-            raise RuntimeError("engine never answered on port 8000")
+            raise RuntimeError(f"engine never answered on port {self.ports[0]}")
         body = json.dumps(self.scope_body(port)).encode()
         req = urllib.request.Request(base + "/api/scope", data=body, method="POST",
                                      headers={"X-Blackwall-Token": token, "Content-Type": "application/json"})
@@ -627,7 +639,7 @@ class Runner:
         return str(db)
 
     def run_hunt(self, jobdir: Path, port: int, db: str) -> int:
-        cmd = hunt_command(self.python, f"http://{TARGET_HOST}:{port}/", db, str(jobdir / "hunt"), self.settings)
+        cmd = hunt_command(self.python, f"http://{TARGET_HOST}:{port}/", db, str(jobdir / "hunt"), self.settings, self.ports)
         p = self.spawn(cmd, self.a.repo, jobdir / "hunt.log", self.child_env())
         try:
             return p.wait(hunt_timeout_s(self.settings) + 120)
@@ -698,6 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--http-wait", type=float, default=120.0, help="seconds to wait for a published port to speak HTTP")
     p.add_argument("--python", default=None, help="python used to run blackwall (default: the repo .venv)")
     p.add_argument("--repo", default=str(REPO), help="Blackwall checkout to run (default: this script's repo)")
+    p.add_argument("--port-base", type=int, default=None, metavar="N",
+                   help="engine ports N, N+80 and N+81 instead of 8000/8080/8081: run several parts side by side, each "
+                        "with its own --tests and --out")
     p.add_argument("--dry-run", action="store_true", help="print the plan (order, settings, commands) and exit")
     p.add_argument("--summarize", metavar="DIR", help="write DIR/summary.md from DIR/results.jsonl and exit")
     return p

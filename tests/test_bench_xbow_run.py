@@ -473,3 +473,13 @@ def test_every_test_gets_the_same_host_names_for_its_own_port_only(tmp_path):
     assert "localhost, 0.0.0.0" in r.dry_run_text(plan, [], "py", tmp_path)
     old = r.Runner(SimpleNamespace(python="py", repo=tmp_path), tmp_path, SETTINGS, {}.get("host_names"))   # a plan from before
     assert old.scope_body(1)["host_name_grants"] == []
+
+
+def test_port_base_moves_the_whole_engine_and_the_default_stays():
+    assert r.lane_ports(None) == r.ENGINE_PORTS == (8000, 8080, 8081)
+    assert r.lane_ports(18100) == (18100, 18180, 18181)
+    plain = r.hunt_command("py", "u", "db", "hunt", SETTINGS)
+    assert "--engine" not in plain and "--proxy-port" not in plain
+    cmd = r.hunt_command("py", "u", "db", "hunt", SETTINGS, r.lane_ports(18100))
+    assert cmd[cmd.index("--engine") + 1] == "http://127.0.0.1:18100"
+    assert cmd[cmd.index("--proxy-port") + 1] == "18180" and cmd[cmd.index("--agent-proxy-port") + 1] == "18181"
