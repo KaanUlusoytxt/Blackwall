@@ -10,6 +10,7 @@ import asyncio
 import json
 import re
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -723,3 +724,59 @@ def test_mcp_discover_and_sitemap(mcp_engine):
     assert {"get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job"} <= names
     for name in ("get_sitemap", "crawl", "discover_content", "get_target_job"):
         assert "UNTRUSTED DATA" in m.mcp._tool_manager.get_tool(name).description
+
+
+# -- the built-in lists --------------------------------------------------------------------------
+_CHANGES = re.compile(r"(?i)log-?out|sign-?out|log-?off|delete|remove|destroy|drop|purge|flush|clear|reset|shutdown|restart|reboot|stop|kill|"
+                      r"install|upgrade|migrate|deploy|rollback|activate|disable|unsubscribe|cancel|approve|execute|refresh|heapdump|cron")
+
+
+def test_the_large_list_holds_common_and_only_plain_safe_names():
+    common, large = target.load_wordlist("common"), target.load_wordlist("large")
+    assert target.wordlists() == ["common", "large"] and len(common) == 181        # the UI selects the first one
+    assert set(common) <= set(large) and len(large) == len(set(large)) > 4 * len(common)
+    for w in large:
+        assert re.fullmatch(r"[A-Za-z0-9._~/-]+", w) and not w.startswith("/") and "//" not in w and ".." not in w, w
+        assert len(w) <= agentpolicy.AGENT_MAX_WORD_LEN
+    out = target.exclude_matcher(target.DEFAULT_EXCLUDE)
+    assert not [w for w in large if out("http://app.test/" + w)]
+    # "reset" and "install" are in common; the two others are the pages with the "forgot my password" form
+    assert {w for w in large if _CHANGES.search(w)} == {"reset", "install", "reset-password", "password-reset"}
+
+
+def test_the_large_list_with_all_extra_words_needs_no_approval(lab):
+    large = target.load_wordlist("large")
+    extra = [f"extra-{i}" for i in range(agentpolicy.AGENT_MAX_EXTRA_WORDS)]
+    cost = len(large) + len(extra) + 1
+    assert cost <= agentpolicy.DEFAULT_POLICY["approval"]["large_job_threshold"] < agentpolicy.AGENT_MAX_DISCOVERY
+    # one extension: a large job for a human to approve; two: more than an agent may send
+    assert _discover(lab.api, lab.origin + "/", wordlist="large", extensions=["bak"]).status_code == 428
+    r = _discover(lab.api, lab.origin + "/", wordlist="large", extensions=["bak", "old"])
+    assert r.status_code == 400 and f"{len(large)} words x 3 " in r.json()["detail"] and "at most 2000" in r.json()["detail"]
+    assert lab.inn.hits == 0 and _used(lab.api) == 0
+    r = _discover(lab.api, lab.origin + "/", wordlist="large", words=extra)
+    assert r.status_code == 200 and _used(lab.api) == cost, r.text
+    lab.api.post(f"/api/target/job/{r.json()['job_id']}/cancel")
+
+
+def test_common_stays_the_default_and_the_tool_text_gives_the_sizes(mcp_engine):
+    from blackwall import hunt_agent
+    from blackwall.web.target_routes import DiscoverIn
+    m, calls = mcp_engine
+    assert DiscoverIn(base_url="http://app.test/").wordlist == "common"
+    tool = m.mcp._tool_manager.get_tool("discover_content")
+    assert tool.parameters["properties"]["wordlist"]["default"] == "common"
+    docs = Path(__file__).resolve().parents[1] / "docs"
+    for name in ("common", "large"):
+        n = len(target.load_wordlist(name))
+        assert f'"{name}" ({n} words' in tool.description
+        assert f"`{name}`, {n} words" in (docs / "mcp.md").read_text("utf-8") and f"`{name}` with {n}" in (docs / "features.md").read_text("utf-8")
+    assert 'wordlist="large" (800 requests)' in hunt_agent.SYSTEM_PROMPT and "large is 800 requests" in " ".join(tool.description.split())
+
+
+def test_the_lists_are_in_the_package():
+    import tomllib
+    root = Path(__file__).resolve().parents[1]
+    patterns = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))["tool"]["setuptools"]["package-data"]["blackwall"]
+    packed = {p.name for pattern in patterns for p in (root / "blackwall").glob(pattern) if p.parent == target.WORDLIST_DIR}
+    assert {"common.txt", "large.txt"} <= packed

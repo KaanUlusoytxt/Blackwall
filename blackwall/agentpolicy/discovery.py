@@ -108,7 +108,7 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
                 "use robots=false")
     total = len(words) * len(exts)
     if total > AGENT_MAX_DISCOVERY:
-        return (f"{len(words)} words x {len(exts)} extension(s) = {total} tries; an agent content discovery may "
+        return (f"{len(words)} words x {len(exts)} (without an extension and with each) = {total} tries; an agent content discovery may "
                 f"send at most {AGENT_MAX_DISCOVERY}")
     return None
 

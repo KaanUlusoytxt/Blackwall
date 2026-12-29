@@ -150,8 +150,8 @@ TOOLS (all requests go through Blackwall; you have no other network access)
 - send_request: send one HTTP request, returns the response and a History flow id.
 - run_intruder: send many variants of one request (payload positions) and compare the answers.
 - discover_content: find files and directories below a URL from a wordlist; guess names with it (extra_words, extensions),
-  not with run_intruder. No recursion: run it once more on a directory it found. Neither it nor crawl sends your session:
-  what needs a login they do not see.
+  not with run_intruder. No recursion: run it once more on a directory it found. Where the default list (common) was not
+  enough, use wordlist="large" (800 requests). Neither it nor crawl sends your session: what needs a login they do not see.
 - crawl: follow the site's own links; max_pages is charged whole, also when the site is smaller. get_sitemap: the paths
   and links seen so far (sends nothing).
 - get_target_job: the result of a crawl / discover_content that still runs (wait_s=45 waits); never start the same one

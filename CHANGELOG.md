@@ -11,6 +11,7 @@ Short notes per release; the full text of each is on the
 - MCP: `list_findings(wait_s=45)` waits for a proof that is still running, instead of being asked again and again.
 - `blackwall hunt`: the agent has `discover_content`, `crawl`, `get_sitemap`, `get_target_job` and `cancel_target_job`, so it no longer guesses names with hundreds of Intruder requests. They stay on the target's host like its other tools, and what still runs when the agent ends is stopped.
 - `blackwall hunt`: when the target gives no answer any more, the tool waits for it (up to 45 s) and tells the agent, instead of one turn per refused connection. A run whose target stays silent ends with stop reason `error`; `target_down` in `run.json` and the report say it. Another port of the host that falls silent while the target itself answers does not end the run. The agent is also told to run only short, bounded, read-only commands on a target. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
+- Content discovery: a second built-in wordlist, `large` (799 names, those of `common` included), for a directory where `common` (181, still the default) is not enough. An agent can start it without an approval, with up to 200 extra words; with extensions it needs one. `blackwall hunt` and the MCP tool tell the agent to use it instead of guessing names with Intruder.
 - MCP: `get_target_job(wait_s=45)` waits for the end of a crawl or content discovery. `get_agent_status` lists the run's running jobs.
 
 ### Changed
