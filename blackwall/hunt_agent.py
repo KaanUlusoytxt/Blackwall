@@ -20,7 +20,9 @@ and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.m
                    "findings_proven": int, "findings_candidate": int, "error": str|None,
                    "continuations": int (how often the agent was asked to go on after it stopped without finish()),
                    "cost_incomplete": true (only when set: a continued run was cut short, and the CLI reported no cost
-                   or usage for the last part)}
+                   or usage for the last part),
+                   "provider", "model", "cost_kind": "estimate"|"unknown" (only with --provider: the cost is what the model
+                   gate counted from the tokens; the CLI knows no price for these models)}
     with a goal also "attempts": int, "attempt_log": [one object per attempt, see _end_attempt], "no_new_attempt": str|None
     (why attempts that were left were not used). All other fields are of the whole run.
     exit code     0 done, 2 budget, 3 max_turns, 4 interrupted (SIGINT/SIGTERM/SIGHUP), 1 error
@@ -43,6 +45,8 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
+
+from blackwall import providers
 
 EXIT_CODES = {"done": 0, "error": 1, "budget": 2, "max_turns": 3, "interrupted": 4}
 DEFAULT_MODEL = "claude-sonnet-5-5"
@@ -665,6 +669,8 @@ class RunState:
         self.interrupted = False
         self.closed_messages = 0                  # assistant messages up to the last result: ``cost`` covers those
         self.declined = ""                        # what was said when a request was declined for safety reasons
+        self.cost_limit_hit = False               # (with ``provider``)
+        self.provider: providers.Provider | None = None      # not Anthropic: the cost comes from the model gate
         # goal mode (unused when no goal is set)
         self.goal_reached = False                 # engine-confirmed, never the agent's word alone
         self.goal_evidence_flow_id: int | None = None
@@ -903,7 +909,8 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
             state.max_turns_hit = True
             return {"continue_": False, "stopReason": "the run's turn limit is reached"}
         return {}
-    max_usd = getattr(args, "max_usd", None)
+    # (another provider: the model gate holds the limit, the CLI would hold it against a price of its own making)
+    max_usd = getattr(args, "max_usd", None) if state.provider is None else None
     pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     mcp_env["PYTHONPATH"] = os.pathsep.join(p for p in (pkg_root, env.get("PYTHONPATH", "")) if p)
     return sdk.ClaudeAgentOptions(
@@ -1006,9 +1013,44 @@ def _declined(msg: Any) -> str:
     return ""
 
 
+def _content_refused(msg: Any, provider: providers.Provider | None) -> str:
+    """A provider that declines a request with an HTTP 400 of its own: what it said, else "". Only an error the CLI reports
+    counts, never the same words in an answer of the model or of the target."""
+    if provider is None or type(msg).__name__ != "ResultMessage" or not getattr(msg, "is_error", False) \
+            or getattr(msg, "api_error_status", None) != 400:
+        return ""
+    text = " ".join([str(getattr(msg, "result", None) or ""), *map(str, getattr(msg, "errors", None) or [])]).strip()
+    return text if any(r.lower() in text.lower() for r in provider.refusals) else ""
+
+
+def fetch_gate_usage(env: dict | None = None) -> dict:
+    """What the run has used so far as the model gate counted it (another provider than Anthropic only); {} without an answer."""
+    env = os.environ if env is None else env
+    try:
+        with httpx.Client(trust_env=False, timeout=10) as c:
+            r = c.get(env["ANTHROPIC_BASE_URL"].rstrip("/") + "/blackwall/usage", headers={"x-api-key": env["ANTHROPIC_API_KEY"]})
+            r.raise_for_status()
+            data = r.json()
+    except (KeyError, ValueError, httpx.HTTPError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _take_gate_cost(state: RunState, stopped: bool = False) -> None:
+    """``stopped``: the CLI ended with an error. With the limit reached, that is the gate taking no further request."""
+    used = fetch_gate_usage()
+    cost, limit = used.get("cost_usd"), used.get("max_usd")
+    state.session_cost = cost - state.cost_before if cost is not None else None
+    state.cost = cost if cost is not None else state.cost
+    if stopped and cost is not None and limit is not None and cost >= limit:
+        state.cost_limit_hit = True
+        state.budget_hit = state.budget_hit or not state.finished       # (after ``finish`` the CLI needs one more answer)
+
+
 def _observe(msg: Any, state: RunState, counts: dict) -> None:
     kind = type(msg).__name__
-    state.declined = _declined(msg) or state.declined
+    refused = _content_refused(msg, state.provider)
+    state.declined = _declined(msg) or refused or state.declined
     if kind == "AssistantMessage":
         counts["assistant"] += 1
         state.ended_well = False
@@ -1035,21 +1077,27 @@ def _observe(msg: Any, state: RunState, counts: dict) -> None:
         # One result per prompt. usage is of that prompt alone, total_cost_usd is of the whole session.
         state.closed_messages = counts["assistant"]
         state.usage = _add_usage(state.usage, getattr(msg, "usage", None) or {})
-        cost = getattr(msg, "total_cost_usd", None)
-        state.session_cost = float(cost) if cost is not None else None
-        if state.session_cost is not None:
-            state.cost = state.cost_before + state.session_cost
+        if state.provider:
+            _take_gate_cost(state, stopped=bool(getattr(msg, "is_error", False)))
+        else:
+            cost = getattr(msg, "total_cost_usd", None)
+            state.session_cost = float(cost) if cost is not None else None
+            if state.session_cost is not None:
+                state.cost = state.cost_before + state.session_cost
         sub = str(getattr(msg, "subtype", "") or "")
         if sub == "error_max_turns" or getattr(msg, "terminal_reason", None) == "max_turns":
             state.max_turns_hit = True
         if sub == "error_max_budget_usd":
             state.budget_hit = True
-        if getattr(msg, "is_error", False) and not (state.max_turns_hit or state.budget_hit):
+        if getattr(msg, "is_error", False) and not (state.max_turns_hit or state.budget_hit or state.cost_limit_hit):
             errs = getattr(msg, "errors", None) or []
             status = getattr(msg, "api_error_status", None)
             if sub.startswith("error") or errs or status:
                 state.error = (state.error or "") or "; ".join(map(str, errs)) or \
                     str(getattr(msg, "result", "") or f"{sub} (api status {status})")
+            if state.provider and (refused or getattr(msg, "stop_reason", None) == "refusal"):
+                # (what the CLI says about a "refusal" is about Claude and Anthropic)
+                state.error = f"{state.provider.name} declined a request for safety reasons: {refused[:500] or 'stop reason refusal'}"
 
 
 def _goes_on(msg: Any, state: RunState, args: argparse.Namespace, silent: int) -> bool:
@@ -1098,7 +1146,7 @@ async def _no_new_attempt(state: RunState, args: argparse.Namespace, attempts: i
         return "the attempt did not end normally"
     if not state.worked:                # (it may have said no in words)
         return "the agent did not use the target tools at all"
-    if state.session_cost is None:
+    if state.session_cost is None and not (state.provider and getattr(args, "max_usd", None) is None):
         return "the cost so far is not known"
     status = await asyncio.to_thread(fetch_engine_status, report=True)
     if not status:
@@ -1202,7 +1250,7 @@ def _finding_lines(f: dict, proven: bool) -> list[str]:
 
 
 def _report(path: str, target: str, result: dict, findings: list[dict], summary: str,
-            engine_error: str | None = None) -> None:
+            engine_error: str | None = None, model: str = "") -> None:
     proven = [f for f in findings if f["status"] == "proven"]
     cands = [f for f in findings if f["status"] == "candidate"]
     lines = [
@@ -1218,8 +1266,11 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
         f"- Candidates (unverified): {result['findings_candidate']}",
         f"- Duration: {result['duration_s']}s",
         f"- Cost: {('$%.4f' % result['cost_usd']) if result['cost_usd'] is not None else 'unknown'}"
-        + (" or more (the last part was cut short: its cost is not known)" if result.get("cost_incomplete") else ""), "",
+        + (" or more (the last part was cut short: its cost is not known)" if result.get("cost_incomplete") else "")
+        + (" (estimate from the token counts, at the provider's highest published rate)" if result.get("cost_kind") == "estimate" else ""), "",
     ]
+    if model:
+        lines.insert(lines.index("", 8), f"- Model: {_inline(model)}")
     log = result.get("attempt_log") or []
     if len(log) > 1:
         at = lines.index("", 8)                       # (the end of the list above)
@@ -1361,6 +1412,9 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
     out = os.path.abspath(args.out)
     os.makedirs(out, exist_ok=True)
     state = RunState()
+    state.provider = providers.PROVIDERS.get(getattr(args, "provider", None) or "")
+    if state.provider and not state.provider.price(args.model):
+        args.max_usd = None             # (nothing to hold it against; the launcher has said so)
     auth = getattr(args, "auth", "api-key")
     secrets = [os.environ.get("ANTHROPIC_API_KEY", ""), os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),
                os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", ""),
@@ -1436,7 +1490,7 @@ def run(args: argparse.Namespace, query_fn: Callable[..., Any] | None = None,
     except Exception as exc:  # noqa: BLE001 — any SDK/CLI failure ends the run as "error"
         # After a terminal error result (max turns / spend cap) the CLI exits non-zero on purpose and the
         # SDK raises: that trailing exception is not a separate failure.
-        if not (state.max_turns_hit or state.budget_hit):
+        if not (state.max_turns_hit or state.budget_hit or state.cost_limit_hit):
             state.error = state.error or redactor.text(f"{type(exc).__name__}: {exc}")
     except KeyboardInterrupt:
         interrupted = True
@@ -1479,6 +1533,8 @@ def _wait_for_proofs(findings: Findings, fetch_fn, end: float) -> None:
 
 
 def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch_fn) -> int:
+    if state.provider:
+        _take_gate_cost(state)        # (also what was cut short)
     findings.refresh(fetch_fn)        # every path (done, budget, interrupted, error): the engine holds the findings
     if (state.finished or any(e["stop_reason"] == "done" for e in state.attempt_log)) and not interrupted:
         limit = getattr(args, "max_minutes", None)
@@ -1499,7 +1555,10 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         "findings_candidate": findings.count("candidate"),
         "error": redactor.text(state.error) if state.error and reason == "error" else None,
     }
-    if state.cost is not None and (counts["assistant"] > state.closed_messages or state.session_cost is None):
+    if state.provider:
+        result |= {"provider": state.provider.name, "model": args.model,
+                   "cost_kind": "estimate" if state.cost is not None else "unknown"}
+    elif state.cost is not None and (counts["assistant"] > state.closed_messages or state.session_cost is None):
         result["cost_incomplete"] = True
     goal = getattr(args, "goal", None)
     if goal:
@@ -1523,7 +1582,8 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         names = fetch_engine_status(report=True).get("refused_names")
         result["refused_names"] = names if isinstance(names, list) else None
     _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(_attempt_text(state, 1)),
-            findings.engine_error)
+            findings.engine_error,
+            f"{getattr(args, 'model', '?')} ({state.provider.name if state.provider else 'anthropic'})")
     _atomic_write(os.path.join(out, "result.json"), json.dumps(result, indent=2))
     return EXIT_CODES[reason]
 
@@ -1541,6 +1601,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                                 description="Unattended web-security agent (runs inside blackwall cage).")
     p.add_argument("--target", required=True, help="target URL (the only host the agent may test)")
     p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--provider", choices=("anthropic", *providers.PROVIDERS), default="anthropic")
     p.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     p.add_argument("--max-usd", type=float, default=DEFAULT_MAX_USD,
                    help="model cost ceiling passed to the SDK (max_budget_usd)")

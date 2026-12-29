@@ -26,10 +26,10 @@ enforced in code. Reports that matter most:
 The known limits are documented and are not vulnerabilities by themselves: the request budget and approvals
 cover engine API calls only, not agent-browser or caged proxy traffic ([Agent policy](docs/agent-safety.md#agent-policy)); TLS
 pass-through and `cage_allow_hosts` hosts are uninspected tunnels you choose; the cage is network isolation plus
-the model gate: what a caged agent writes to the model reaches Anthropic under your account, code in the cage can spend
+the model gate: what a caged agent writes to the model reaches Anthropic (or the provider of `hunt --provider`) under your account, code in the cage can spend
 through the gate, and an Anthropic API that you put in the scope is reachable as a target ([Agent cage](docs/agent-safety.md#agent-cage)). A request
 that gets past the gate's rules (a provider-run tool, a URL the provider fetches, somebody else's API key), or a real
-Anthropic credential readable in the cage, **is** a vulnerability, except where you set `ANTHROPIC_BASE_URL` to another service
+credential for the model readable in the cage, **is** a vulnerability, except where you set `ANTHROPIC_BASE_URL` to another service
 or the project's own files hold the key. So is anything a caged command leaves in its work dir that gives a later cage your
 credential or a file from outside the work dir, or that the launcher runs, except in work dirs Blackwall cannot know
 ("What an earlier cage left" in [Agent cage](docs/agent-safety.md#agent-cage)); an agent call that passes `allow_foreign_host=True` (send_request,

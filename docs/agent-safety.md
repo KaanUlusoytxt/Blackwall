@@ -308,7 +308,7 @@ trusted as written; names there still go through the internal-address guard).
 
 ```bash
 export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
-blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
+blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
               [--max-minutes 60] [--max-usd 5] [--goal "TEXT"] [--goal-pattern REGEX] [--attempts N]
               [--out DIR] [--engine URL] [--proxy-port N] [--agent-proxy-port N] [--db PATH]
 ```
@@ -396,6 +396,43 @@ blackwall hunt https://target.example/ [--model claude-sonnet-5-5] [--max-turns 
 - `turns` counts the answers of the model, as `--max-turns` does. Until v1.1.3 it was the CLI's number, which also counts every
   tool result: the two cannot be compared.
 - Exit code: `0` done, `1` error, `2` budget, `3` max turns, `4` interrupted, `125` refused before the run.
+
+### Another model provider
+
+By default the model is Claude, from Anthropic. `--provider` picks another service that offers the same API; today there is one:
+
+```bash
+export DEEPSEEK_API_KEY=...
+blackwall hunt https://target.example/ --provider deepseek --model deepseek-flash      # or deepseek-v4-pro
+```
+
+**What the agent reads goes to that provider**: the target's answers, and sessions and personal data in them. Hunt says so at
+the start. Check that your permission to test and the program's rules allow it.
+
+- **Keys stay apart.** The provider's key is read from its own variable only and goes to its own address only; `ANTHROPIC_API_KEY`
+  or a Claude login is never used for it, nor the other way round. An Anthropic key in `DEEPSEEK_API_KEY` is refused. As always the
+  cage holds a placeholder.
+- **The model gate stays on**, with the same allow-list. It takes the one model you named and sends it to the one address in
+  `blackwall/providers.py`. Claude names and aliases (`sonnet`) are refused: DeepSeek would answer them with a model of its own
+  choice, without a word. Every model Claude Code uses on the side is set to yours. The names the provider puts in its answers are
+  in `run.json` (`model_gate.usage.answered_by`). The run does not start while `cage_allow_hosts` or TLS pass-through opens a tunnel
+  to the provider; one you add during the run is not noticed. With the provider in your scope the cage warns, as for Anthropic.
+- **`count_tokens`** is answered by the gate with "not found" (DeepSeek documents none); Claude Code then estimates.
+- **A refusal ends the run.** No other model is asked and no new attempt starts. The run ends with `error` and says that the provider
+  declined, for `stop_reason: "refusal"` and for DeepSeek's `400 Content Exists Risk`. (After a `stop_reason` refusal Claude Code
+  itself asks the same model once more, as it does with Claude.) A model that says no in its own words is not recognised.
+- **The cost is an estimate**, marked so in `run.json` (`cost_kind: "estimate"`), the report and the summary. The gate counts the
+  tokens the answers report and takes the highest published rate of the day (`prices` in `run.json`, with their date); an answer
+  that reports none is counted high, from its size. `--max-usd` is held against it: once it is reached the gate takes no further
+  request (the last one may go over). Your bill is what the provider says. For a model without a price in `providers.py` the cost
+  is `unknown`, `--max-usd` is refused, and the run has no cost limit: turns, time and the gate's request limit still hold.
+
+**Not tried:** all this was tested with the real Claude Code against a local stand-in, not with DeepSeek itself. Not known, among
+others: how well its models use the tools, whether it takes every field Claude Code sends, how it reports cached tokens, and
+whether its refusals look as documented.
+
+To add a provider, add one entry to `PROVIDERS` in `blackwall/providers.py` (address with the Anthropic Messages API, variable of the
+key, prices with their date, how it words a refusal). It must take the key as `Authorization: Bearer`.
 
 ## Proven findings
 

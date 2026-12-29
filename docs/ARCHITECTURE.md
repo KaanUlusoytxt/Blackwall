@@ -99,6 +99,7 @@ Paths are under `blackwall/`.
 | `cage.py` | Namespaces, read-only file system and the relays of `blackwall cage` |
 | `cage_model.py` | Takes the Anthropic credentials out of what the caged command gets (environment, home files) |
 | `model_gate.py` | The caged command's only way to the model API: runs in the launcher, checks each request, adds the real key |
+| `providers.py` | Model providers other than Anthropic for `blackwall hunt`: address, key variable, prices |
 | `hunt.py`, `hunt_agent.py` | Launcher outside the cage; agent runner, tool list and prompt inside it |
 
 **Agent policy (`agentpolicy/`)**: every `/api` call of an agent goes through `gate.handle`

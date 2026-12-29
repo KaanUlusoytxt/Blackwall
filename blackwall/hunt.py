@@ -3,7 +3,7 @@
 This is the launcher (outside the cage). It refuses to start unless the engine runs and the target's host
 is already in the engine's strict scope (hunt never widens scope), mints a per-run agent token with the
 hunt's own request/time budget (through ``blackwall cage``), creates the run directory and runs ``python -m blackwall.hunt_agent`` inside the cage
-with a placeholder for the user's own ``ANTHROPIC_API_KEY``: the key stays with the model gate in this process,
+with a placeholder for the user's own ``ANTHROPIC_API_KEY`` (``--provider``: that provider's key): the key stays with the model gate in this process,
 which takes this run's model (and the one Claude Code falls back to) only and a limited number of requests. Layout of a run::
 
     <run>/            launcher only (0700, never bound into the cage)
@@ -34,7 +34,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from blackwall import cage, cli
+from blackwall import cage, cli, providers
 from blackwall.hunt_agent import (DEFAULT_ATTEMPTS, DEFAULT_MAX_TURNS, DEFAULT_MAX_USD, DEFAULT_MODEL, DEV_SUBSCRIPTION_ENV,
                                    MAX_ATTEMPTS, Redactor, _login_tokens, resolve_attempts, validate_goal, validate_goal_pattern)
 
@@ -103,6 +103,9 @@ def build_parser() -> argparse.ArgumentParser:
                     "proven findings (engine-verified) and candidates into a run directory.")
     p.add_argument("url", help="target URL (http or https); its host must already be in Blackwall's strict scope")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"model id (default {DEFAULT_MODEL})")
+    p.add_argument("--provider", choices=("anthropic", *providers.PROVIDERS), default="anthropic",
+                   help="who serves the model (default anthropic). Another one needs --model and its own key: "
+                        + ", ".join(f"{p.name}: {p.key_env}, models {' / '.join(p.prices)}" for p in providers.PROVIDERS.values()))
     p.add_argument("--max-turns", type=_positive, default=DEFAULT_MAX_TURNS, metavar="N",
                    help=f"agent turns before it is stopped (default {DEFAULT_MAX_TURNS})")
     p.add_argument("--max-requests", type=_positive, default=DEFAULT_MAX_REQUESTS, metavar="N",
@@ -111,9 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"wall-clock budget in minutes (default {DEFAULT_MAX_MINUTES}; never above the policy's); "
                         "also the agent's own timeout")
     p.add_argument("--auth", type=_auth_choice, default="auto", metavar="{auto,api-key}",
-                   help="model credentials (default auto): your own ANTHROPIC_API_KEY")
-    p.add_argument("--max-usd", type=_positive_float, default=DEFAULT_MAX_USD, metavar="USD",
-                   help=f"model cost ceiling passed to the agent SDK (default {DEFAULT_MAX_USD})")
+                   help="model credentials (default auto): your own ANTHROPIC_API_KEY, or the key of --provider")
+    p.add_argument("--max-usd", type=_positive_float, default=None, metavar="USD",
+                   help=f"model cost ceiling (default {DEFAULT_MAX_USD}); with --provider it is held against an estimate, and "
+                        "refused for a model without a known price")
     p.add_argument("--out", metavar="DIR",
                    help="run directory; must not exist yet or be empty (default ~/blackwall-hunts/<time>-<host>-<id>/)")
     p.add_argument("--engine", help=f"engine API URL (default env BLACKWALL_URL or {cage.DEFAULT_ENGINE})")
@@ -135,15 +139,17 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float = DEFAULT_MAX_USD,
+def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float | None = DEFAULT_MAX_USD,
                   max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
                   goal: str | None = None, goal_pattern: str | None = None,
-                  attempts: int = DEFAULT_ATTEMPTS) -> list[str]:
+                  attempts: int = DEFAULT_ATTEMPTS, provider: str = "") -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
     cmd = [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
-           "--max-turns", str(max_turns), "--max-usd", str(max_usd), "--max-minutes", str(max_minutes),
-           "--auth", auth, "--out", str(out)]
+           "--max-turns", str(max_turns), *(["--max-usd", str(max_usd)] if max_usd is not None else []),
+           "--max-minutes", str(max_minutes), "--auth", auth, "--out", str(out)]
+    if provider:
+        cmd += ["--provider", provider]
     if goal:
         cmd.append(f"--goal={goal}")               # (as one word: the text may begin with "-")
         cmd += ["--attempts", str(attempts)]
@@ -201,10 +207,31 @@ def resolve_auth(choice: str, environ: Any = None) -> str:
     return choice
 
 
+def resolve_provider(name: str, model: str, auth: str = "auto", max_usd: float | None = None,
+                     environ: Any = None) -> providers.Provider | None:
+    """The provider of ``--provider`` (None: Anthropic), or CageError for what cannot run there: a Claude model, a missing
+    key, a cost limit without a price."""
+    prov = providers.PROVIDERS.get(name)
+    if prov is None:
+        return None
+    if problem := providers.model_problem(model):
+        raise cage.CageError(f"--provider {name} needs --model with the full name of one of its models "
+                             f"({', '.join(prov.prices)}): {problem}")
+    if auth not in ("auto", "api-key"):
+        raise cage.CageError(f"--provider {name} takes an API key only")
+    if not ((os.environ if environ is None else environ).get(prov.key_env) or "").strip():
+        raise cage.CageError(f"{prov.key_env} is not set: --provider {name} runs on your own key for it, and takes no other")
+    if max_usd is not None and not prov.price(model):
+        raise cage.CageError(f"--max-usd: no price is known for {model}, so the cost cannot be limited. Leave the option out "
+                             "(--max-turns, --max-minutes and the gate's request limit still hold), or use one of "
+                             f"{', '.join(prov.prices)}")
+    return prov
+
+
 def gate_model(model: str) -> str | None:
     """The model name the gate is pinned to. ``[1m]`` is the CLI's own suffix and is not sent. An alias (``sonnet``)
     is resolved by the CLI, so there is nothing to pin: None."""
-    name = re.sub(r"\[[^\]]*\]$", "", model.strip())
+    name = providers.bare_model(model)
     return name if name.startswith("claude-") else None
 
 
@@ -389,7 +416,8 @@ def _attempt_row(n: int, e: dict) -> dict:
 
 def _redactor() -> Redactor:
     from blackwall import security
-    env = [os.environ.get(k, "") for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")]
+    env = [os.environ.get(k, "") for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+                                           *(p.key_env for p in providers.PROVIDERS.values()))]
     return Redactor([*env, security.read_token_file() or "", *_login_tokens()])
 
 
@@ -448,8 +476,14 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
     if isinstance(status, dict) and status.get("model_gate"):
         run["model_gate"] = status["model_gate"]
         other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
-        if other:               # (not what was asked for: a result must not be put down to the wrong model)
+        if other and run.get("provider") not in providers.PROVIDERS:               # (not what was asked for: a result must not be put down to the wrong model)
             run["fallback_requests"] = other
+    if run.get("provider") in providers.PROVIDERS:
+        # what the gate counted, outside the cage: neither the agent's number nor the CLI's, which knows Claude's prices only
+        usage = (run.get("model_gate") or {}).get("usage") or {}
+        run["cost_usd"] = usage.get("cost_usd")
+        run["cost_kind"] = "estimate" if run["cost_usd"] is not None else "unknown"
+        run.pop("cost_incomplete", None)
     _write_json(run_dir / "run.json", run)
     return run
 
@@ -486,7 +520,10 @@ def _resolve_goal(args: argparse.Namespace) -> tuple[str | None, str | None]:
 def run_hunt(args: argparse.Namespace) -> int:
     from blackwall import __version__, security
 
-    auth = resolve_auth(args.auth)
+    prov = resolve_provider(args.provider, args.model, args.auth, args.max_usd)
+    auth = "api-key" if prov else resolve_auth(args.auth)
+    price = prov.price(args.model) if prov else None
+    max_usd = args.max_usd if args.max_usd is not None or prov and not price else DEFAULT_MAX_USD
     engine = args.engine or os.environ.get("BLACKWALL_URL") or cage.DEFAULT_ENGINE
     scope = cage.engine_scope(engine, security.read_token_file())
     host = check_target(args.url, scope)
@@ -500,12 +537,14 @@ def run_hunt(args: argparse.Namespace) -> int:
     run_dir = make_run_dir(args.out, host)
     work_dir = run_dir / "work"
     limits = {"max_turns": args.max_turns, "max_requests": args.max_requests, "max_minutes": args.max_minutes,
-              "max_usd": args.max_usd} | ({"attempts": attempts} if goal else {})
+              "max_usd": max_usd} | ({"attempts": attempts} if goal else {})
     run: dict[str, Any] = {
-        "target": args.url, "host": host, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
+        "target": args.url, "host": host, "provider": args.provider, "model": args.model, "auth": auth, "limits": limits, "work_dir": str(work_dir),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "blackwall_version": __version__,
         "git_commit": _git_commit(), "engine": None, "stop_reason": None,
     }
+    if price:
+        run["prices"] = {"usd_per_million_tokens": vars(price), "as_of": prov.prices_as_of}
     if goal:
         red = _redactor()
         run |= {"goal": red.prose(goal), "goal_pattern": red.prose(goal_pattern) if goal_pattern else None}
@@ -517,7 +556,8 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--engine", engine, "--proxy-port", str(args.proxy_port),
         *(["--agent-proxy-port", str(args.agent_proxy_port)] if args.agent_proxy_port else []),
         "--workdir", str(work_dir), "--clean-env", "--env-keep", "PYTHONPATH",
-        *(["--env-keep", "ANTHROPIC_API_KEY"] if auth == "api-key"
+        *([] if prov            # (its key goes to the gate alone: cage_model.provider_env)
+          else ["--env-keep", "ANTHROPIC_API_KEY"] if auth == "api-key"
           # (dev) a long-lived `claude setup-token` token needs no refresh; else the login file only
           else ["--env-keep", "CLAUDE_CODE_OAUTH_TOKEN"] if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
           else ["--home-from", str(Path.home()), "--home-keep", CREDENTIALS_REL]),
@@ -525,13 +565,15 @@ def run_hunt(args: argparse.Namespace) -> int:
         *(["--env-keep", DEV_SUBSCRIPTION_ENV] if auth == "subscription" else []),
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
-        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, args.max_usd, args.max_minutes, auth,
-                             goal, goal_pattern, attempts)])
+        "--", *agent_command(args.url, args.model, args.max_turns, work_dir, max_usd, args.max_minutes, auth,
+                             goal, goal_pattern, attempts, *([prov.name] if prov else []))])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
     cage_args.kill_grace_s = KILL_GRACE_S
-    cage_args.gate_model = gate_model(args.model)
+    cage_args.gate_model = providers.bare_model(args.model) if prov else gate_model(args.model)
+    cage_args.gate_provider = prov
+    cage_args.gate_max_usd = max_usd if prov else None      # (Anthropic: the CLI's own limit)
     cage_args.gate_fallback = REFUSAL_FALLBACK.get(cage_args.gate_model or "")
     cage_args.gate_max_requests = args.max_turns * GATE_REQUESTS_PER_TURN + GATE_REQUESTS_EXTRA
     cage_args.gate_max_bytes = GATE_MAX_BYTES
@@ -540,6 +582,12 @@ def run_hunt(args: argparse.Namespace) -> int:
     if cage_args.gate_model is None:
         print(f"blackwall hunt: {args.model} is an alias: the model gate cannot hold the run to one model "
               "(give the full name for that)", file=sys.stderr)
+
+    if prov:
+        print(f"blackwall hunt: warning: everything the agent reads goes to {prov.name} ({prov.host}): the target's answers, "
+              "and sessions and personal data in them", file=sys.stderr)
+        if not price:
+            print(f"blackwall hunt: warning: no price is known for {args.model}: this run has no cost limit", file=sys.stderr)
 
     if auth == "subscription" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         _warn_login_expiry(args.max_minutes)
@@ -600,7 +648,10 @@ def _summary(run: dict, run_dir: Path) -> None:
     if eng.get("requests_used") is not None:
         bits.append(f"requests: {eng['requests_used']}")
     if run.get("cost_usd") is not None:
-        bits.append(f"cost: ${run['cost_usd']:.2f}")
+        bits.append(f"cost: ${run['cost_usd']:.2f}" + (" (estimate)" if run.get("cost_kind") == "estimate" else ""))
+    elif run.get("cost_kind") == "unknown":
+        bits.append("cost: unknown")
+    bits.append(f"model: {run['model']} ({run['provider']})")
     print("blackwall hunt: " + ", ".join(bits), file=sys.stderr)
     for name, n in (run.get("fallback_requests") or {}).items():
         print(f"blackwall hunt: note: {n} model requests went to {name}: the API declined a request on {run['model']} "

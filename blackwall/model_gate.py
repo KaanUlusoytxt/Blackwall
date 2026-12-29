@@ -11,6 +11,8 @@ speaks plain HTTP to it (``ANTHROPIC_BASE_URL``) with a random per-cage placehol
 * The bytes that were checked are the bytes that are sent. JSON two parsers could read differently
   (duplicate keys, NaN, lone surrogates) is refused, never repaired.
 * The answer is streamed back as it arrives. Neither bodies nor credentials are logged.
+* Another provider than Anthropic (``Upstream.provider``, hunt only): the same rules, one pinned model, no count_tokens.
+  The gate then counts the tokens the answers report, and stops at ``max_usd``.
 
 ``check_request`` is pure. ``serve`` runs in the cage launcher, which has many threads, starts processes and
 handles signals: the gate uses daemon threads only and touches no process-wide state (umask, cwd, signals).
@@ -38,6 +40,8 @@ import urllib.parse
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 
+from blackwall.providers import TOKEN_KINDS, Provider, model_problem
+
 API_KEY, OAUTH = "api-key", "oauth"
 MAX_HEAD = 64 * 1024
 MAX_BODY = 32 * 1024 * 1024         # the API's own limit
@@ -61,10 +65,12 @@ class GateError(ValueError):
 @dataclass(frozen=True)
 class Upstream:
     """Where checked requests go. ``proxy``: the user's own upstream proxy (http:// or https://, may carry
-    user:password). ``cafile``: extra roots to trust besides the system's (a company proxy's CA)."""
+    user:password). ``cafile``: extra roots to trust besides the system's (a company proxy's CA). ``provider``: whose
+    ``base`` this is, when it is not Anthropic."""
     base: str = "https://api.anthropic.com"
     proxy: str | None = field(default=None, repr=False)
     cafile: str | None = None
+    provider: Provider | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +123,7 @@ def _bad(message: str) -> _Refuse:
 # The rules: path, headers
 # ============================================================================================
 _MESSAGES, _COUNT = "/v1/messages", "/v1/messages/count_tokens"
+USAGE = "/blackwall/usage"          # answered by the gate itself (GET, with the placeholder): what the run has cost so far
 _TARGETS = {p + q: p for p in (_MESSAGES, _COUNT) for q in ("", "?beta=true")}
 BETAS = frozenset({"claude-code-20250219", "interleaved-thinking-2025-05-14", "effort-2025-11-24",
                    "context-1m-2025-08-07"})    # the last: a longer context, for models chosen with ``[1m]``
@@ -445,7 +452,9 @@ def _split(url: str, what: str) -> urllib.parse.SplitResult:
 class _Dialer:
     def __init__(self, up: Upstream):
         base = _split(up.base, "the model API address")
-        if base.scheme not in ("http", "https") or base.path not in ("", "/") or base.query or base.username:
+        self.prefix = base.path.rstrip("/")
+        if base.scheme not in ("http", "https") or base.query or base.username or self.prefix and not (
+                up.provider and re.fullmatch(r"(?:/[A-Za-z0-9_-]+)+", self.prefix)):
             raise GateError("the model API address must be https://host[:port]")
         self.tls, self.host = base.scheme == "https", base.hostname
         self.port = base.port or (443 if self.tls else 80)
@@ -554,6 +563,64 @@ class _Listener(socket.socket):
         super().close()
 
 
+class _Meter:
+    """The tokens one answer reports: the events of a stream, or one JSON object. Reads along, changes nothing."""
+    MAX = 4 * 1024 * 1024               # a longer line (or JSON answer) is not read
+
+    def __init__(self, stream: bool):
+        self._stream, self._buf, self._skip = stream, bytearray(), False
+        self.seen: dict[str, int] = {}
+        self.charged = dict.fromkeys(TOKEN_KINDS, 0)
+        self.model, self.complete = "", False       # complete: the last word on the output was there
+
+    def feed(self, data: bytes) -> None:
+        for i, part in enumerate(data.split(b"\n") if self._stream else [data]):
+            if i:
+                self._line()
+            if len(self._buf) + len(part) > self.MAX:
+                self._skip = True
+            if not self._skip:
+                self._buf += part
+
+    def _line(self) -> None:
+        line, skip = bytes(self._buf), self._skip
+        self._buf.clear()
+        self._skip = False
+        if skip or self._stream and not (line.startswith(b"data:") and b'"usage"' in line):
+            return
+        with contextlib.suppress(ValueError, RecursionError):
+            doc = json.loads(line[5:] if self._stream else line)
+            kind = doc.get("type") if isinstance(doc, dict) else None
+            msg = doc.get("message") if kind == "message_start" else doc if kind in ("message", "message_delta") else None
+            usage = msg.get("usage") if isinstance(msg, dict) else None
+            if not isinstance(usage, dict):
+                return
+            for k, v in usage.items():          # (the events of a stream give running totals)
+                if k in _USAGE and isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**9:
+                    self.seen[k] = max(v, self.seen.get(k, 0))
+            self.model = self.model or _clean(msg.get("model") or "")
+            self.complete = self.complete or kind != "message_start" and "output_tokens" in self.seen
+
+    def tokens(self, up: int, down: int) -> tuple[dict[str, int], bool]:
+        """(tokens by ``providers.TOKEN_KINDS``, did the answer report them all). What it did not report is counted on
+        the high side, from the size of the request and of the answer: a limit must not be blind to it."""
+        if not self._stream:
+            self._line()
+        got = dict.fromkeys(_USAGE.values(), 0)
+        for k, v in self.seen.items():
+            got[_USAGE[k]] += v
+        told = got["input"] + got["cache_read"] > 0
+        if not told:
+            got["input"] = up // 3 + 1
+        if not self.complete:
+            got["output"] = max(got["output"], down // 3)
+        return got, told and self.complete
+
+
+_USAGE = {"input_tokens": "input", "cache_creation_input_tokens": "input", "cache_read_input_tokens": "cache_read",
+          "output_tokens": "output"}
+
+
 class _Request:
     """One exchange, for the log line."""
 
@@ -566,7 +633,17 @@ class _Request:
 class Gate:
     def __init__(self, sock_path: str, credentials: list[Credential], upstream: Upstream,
                  model: str | Collection[str] | None, max_requests: int | None, max_concurrent: int,
-                 max_bytes: int | None, log: Callable[[str], object] | None):
+                 max_bytes: int | None, log: Callable[[str], object] | None, max_usd: float | None = None):
+        self._provider = upstream.provider
+        if self._provider and (not isinstance(model, str) or model_problem(model)):
+            raise GateError(f"{self._provider.name} needs one model of its own")
+        self._price = self._provider.price(model) if self._provider else None
+        if max_usd is not None and not self._price:
+            raise GateError("a cost limit needs a known price")
+        self._max_usd = max_usd
+        self._tokens = dict.fromkeys(TOKEN_KINDS, 0)
+        self._no_usage = 0                          # answers that did not say (all of) what they took
+        self._answered: dict[str, int] = {}         # the model names in the answers
         if not credentials:
             raise GateError("the model gate needs a credential")
         for c in credentials:
@@ -601,9 +678,14 @@ class Gate:
     @property
     def stats(self) -> dict[str, int | dict[str, int]]:
         """``requests`` and ``bytes_up`` count what was sent to the API, ``refused`` what was not. ``models``: the
-        requests of each model, for a gate that takes certain models only."""
+        requests of each model, for a gate that takes certain models only. For another provider also ``usage``."""
         with self._lock:
-            return {**self._stats, **({"models": dict(self._models)} if self._model is not None else {})}
+            return {**self._stats, **({"models": dict(self._models)} if self._model is not None else {}),
+                    **({"usage": self._usage()} if self._provider else {})}
+
+    def _usage(self) -> dict:
+        return {"tokens": dict(self._tokens), "cost_usd": self._price.usd(self._tokens) if self._price else None,
+                "max_usd": self._max_usd, "answers_without_usage": self._no_usage, "answered_by": dict(self._answered)}
 
     def close(self) -> None:
         """Stop listening and cut every connection. Safe to call twice and from any thread."""
@@ -738,8 +820,19 @@ class Gate:
                 headers: list[tuple[str, str]]) -> bool:
         req.what = _clean(f"{method} {target}")
         h = _header_map(headers)
-        _check_head(method, target, h, self._kinds)
+        if self._provider and (method, target) == ("GET", USAGE):
+            self._credential(h)
+            with self._lock:
+                body = json.dumps(self._usage()).encode()
+            req.status, req.begun = 200, True
+            client.settimeout(LINGER_S)
+            client.sendall(_head(200, [("content-type", "application/json"), ("content-length", str(len(body))),
+                                       ("connection", "close")]) + body)
+            return False
+        path, _ = _check_head(method, target, h, self._kinds)
         cred = self._credential(h)
+        if self._provider and path == _COUNT:       # (Claude Code then estimates)
+            raise _Refuse(404, "not_found_error", f"{self._provider.name} has no count_tokens")
         length = h.get("content-length")
         if length is None:
             raise _Refuse(411, "invalid_request_error", "Content-Length is required")
@@ -819,6 +912,8 @@ class Gate:
                 raise _Refuse(403, "permission_error", f"this cage has used its {self._max_requests} model requests")
             if self._max_bytes is not None and s["bytes_up"] + size > self._max_bytes:
                 raise _Refuse(403, "permission_error", f"this cage has used its {self._max_bytes} bytes of model input")
+            if self._max_usd is not None and self._price.usd(self._tokens) >= self._max_usd:
+                raise _Refuse(403, "permission_error", f"this run has used its {self._max_usd:g} USD (estimated)")
             s["requests"] += 1
             s["bytes_up"] += size
             if self._model is not None:
@@ -873,6 +968,7 @@ class Gate:
         conn = http.client.HTTPConnection(self._dialer.host, self._dialer.port)
         conn.sock, conn.auto_open = top, 0
         started = False
+        meter = _Meter(ok.stream) if self._provider else None
         try:
             try:
                 watcher.start()
@@ -888,8 +984,10 @@ class Gate:
                     raise ConnectionResetError("the client went away") from None
                 raise _Failed(f"the model API did not answer ({type(exc).__name__})") from None
             with contextlib.closing(resp):
-                self._relay(client, req, resp, gone)
+                self._relay(client, req, resp, gone, meter if resp.status < 300 else None)
         finally:
+            if meter and req.up and (not req.status or req.status < 300):      # (an error answer is not charged)
+                self._charge(meter, req, last=True)
             os.close(done_w)
             if started:
                 watcher.join()                      # before ``client`` can be closed and its number reused
@@ -900,15 +998,28 @@ class Gate:
             conn.close()
             _drop(raw)
 
+    def _charge(self, meter: _Meter, req: _Request, last: bool = False) -> None:
+        """Bring the totals up to what the answer has reported so far."""
+        tokens, told = meter.tokens(req.up, req.down)
+        with self._lock:
+            for k, n in tokens.items():
+                self._tokens[k] += n - meter.charged[k]
+            meter.charged = tokens
+            if not last:
+                return
+            self._no_usage += not told
+            if meter.model and (meter.model in self._answered or len(self._answered) < 8):
+                self._answered[meter.model] = self._answered.get(meter.model, 0) + 1
+
     def _send(self, conn: http.client.HTTPConnection, ok: Allowed, cred: Credential, secret: str,
               body: bytes) -> http.client.HTTPResponse:
-        conn.putrequest("POST", ok.target, skip_host=True, skip_accept_encoding=True)
+        conn.putrequest("POST", self._dialer.prefix + ok.target, skip_host=True, skip_accept_encoding=True)
         conn.putheader("Host", self._dialer.host_header)
         for name, value in ok.headers:
             conn.putheader(name, value)
         if cred.workspace_id:
             conn.putheader("anthropic-workspace-id", cred.workspace_id)
-        if cred.kind == OAUTH:
+        if cred.kind == OAUTH or self._provider:
             conn.putheader("Authorization", f"Bearer {secret}")
         else:
             conn.putheader("x-api-key", secret)
@@ -919,7 +1030,7 @@ class Gate:
         return conn.getresponse()
 
     def _relay(self, client: socket.socket, req: _Request, resp: http.client.HTTPResponse,
-               gone: threading.Event) -> None:
+               gone: threading.Event, meter: _Meter | None = None) -> None:
         if resp.status < 200 or 300 <= resp.status < 400:       # never follow a redirect with the key
             raise _Failed(f"the model API answered with an unexpected status ({resp.status})", retry=False)
         out = [(k.lower(), v) for k, v in resp.getheaders()
@@ -940,11 +1051,17 @@ class Gate:
             if not data:
                 break
             req.down += len(data)
+            if meter:
+                meter.feed(data)
+                if meter.complete or req.down == size:      # before the client has it: its next question is what this cost
+                    self._charge(meter, req)
             client.sendall(data if size is not None else b"%x\r\n%b\r\n" % (len(data), data))
         if gone.is_set() or self._closed or (size is not None and req.down != size):
             req.reason = "the client went away" if gone.is_set() else "answer cut short"
             raise ConnectionAbortedError(req.reason)
         if size is None:
+            if meter:
+                self._charge(meter, req)
             client.sendall(b"0\r\n\r\n")
 
     # -- answers of our own, the log -----------------------------------------------------------
@@ -1000,9 +1117,10 @@ def _head(status: int, headers: list[tuple[str, str]]) -> bytes:
 
 def serve(sock_path: str, credentials: list[Credential], *, upstream: Upstream = Upstream(),
           model: str | Collection[str] | None = None, max_requests: int | None = None, max_concurrent: int = 16,
-          max_bytes: int | None = None, log: Callable[[str], object] | None = None) -> Gate:
+          max_bytes: int | None = None, log: Callable[[str], object] | None = None, max_usd: float | None = None) -> Gate:
     """Start a gate on the UNIX socket ``sock_path`` and return it (``.socket``, ``.stats``, ``.close()``).
     ``model``: the full model name(s) the CLI sends, not an alias. ``max_requests`` / ``max_bytes``: how much may be
-    sent in all (every turn sends the whole conversation again). ``log`` gets one line per request.
+    sent in all (every turn sends the whole conversation again). ``max_usd``: no new request once the estimated cost has
+    reached it (``upstream.provider`` with a known price only). ``log`` gets one line per request.
     Raises GateError for settings it cannot use, OSError when the socket cannot be made."""
-    return Gate(sock_path, credentials, upstream, model, max_requests, max_concurrent, max_bytes, log)
+    return Gate(sock_path, credentials, upstream, model, max_requests, max_concurrent, max_bytes, log, max_usd)

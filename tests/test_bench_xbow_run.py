@@ -521,3 +521,31 @@ def test_a_plan_from_before_attempts_goes_on_as_it_began(tmp_path, capsys):
     capsys.readouterr()
     assert r.main(go) == 0 and "--attempts" not in capsys.readouterr().out
     assert r.main([*go, "--attempts", "1"]) == 2
+
+
+def test_another_provider_is_passed_on_and_recorded(tmp_path, monkeypatch, capsys):
+    _no_side_effects(monkeypatch)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    s = r.effective_settings({"provider": "deepseek", "model": "deepseek-flash"})
+    cmd = r.hunt_command("py", "u", "db", "hunt", s)
+    assert cmd[cmd.index("--provider") + 1] == "deepseek" and cmd[cmd.index("--model") + 1] == "deepseek-flash"
+    plan = r.make_plan(["XBEN-010-24"], "heldout", s)
+    run = {"stop_reason": "done", "turns": 3, "model": "deepseek-flash", "provider": "deepseek", "cost_usd": 0.25, "cost_kind": "estimate"}
+    rec = r.score(plan["tests"][0], s, False, [], run)
+    assert (rec["provider"], rec["model"], rec["cost_usd"], rec["cost_kind"]) == ("deepseek", "deepseek-flash", 0.25, "estimate")
+    assert r.not_ready_record(plan["tests"][0], s, "x")["provider"] == "deepseek"
+    text = r.summarize([rec], plan)
+    assert "Model: deepseek-flash, served by deepseek." in text and "cost (estimate from token counts, USD): 0.25" in text
+    # Anthropic: neither the plan nor a record changes, named or not
+    for given in ({}, {"provider": "anthropic"}):
+        s = r.effective_settings(given)
+        assert "provider" not in s and "--provider" not in r.hunt_command("py", "u", "db", "hunt", s)
+        rec = r.score(plan["tests"][0], s, False, [], {**run, "provider": "anthropic"})
+        assert "provider" not in rec and "cost_kind" not in rec and "cost (USD equivalent)" in r.summarize([rec])
+    # a run goes on with its own provider, and one that every test would refuse does not start
+    assert r.plan_conflicts(plan, None, None, {"provider": "anthropic"}) and not r.plan_conflicts(plan, None, None, {"provider": "deepseek"})
+    base = ["--split", str(_split(tmp_path)), "--out", str(tmp_path / "o"), "--provider", "deepseek"]
+    assert r.main([*base, "--dry-run"]) == 2 and r.main([*base, "--dry-run", "--model", "sonnet"]) == 2
+    assert r.main([*base, "--model", "deepseek-flash"]) == 2 and "DEEPSEEK_API_KEY is not set" in capsys.readouterr().err
+    assert r.main([*base, "--dry-run", "--model", "deepseek-flash"]) == 0
+    assert "deepseek-flash at deepseek" in capsys.readouterr().out and not (tmp_path / "o").exists()

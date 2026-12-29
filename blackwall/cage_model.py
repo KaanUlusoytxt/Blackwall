@@ -30,7 +30,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import BinaryIO
 
-from blackwall import cage, model_gate
+from blackwall import cage, model_gate, providers
 
 # The variables Claude Code and the SDKs take a credential for the Anthropic API from.
 ENV_CREDENTIALS = {"ANTHROPIC_API_KEY": model_gate.API_KEY, "ANTHROPIC_AUTH_TOKEN": model_gate.OAUTH,
@@ -451,18 +451,39 @@ def helper_env(env: dict[str, str]) -> dict[str, str]:
     """The environment of the cage's own helper processes: they need no model credential at all."""
     vault = _Vault()
     return {k: v for k, v in env.items()
-            if k not in ENV_CREDENTIALS and k not in ENV_DROP and k not in _ROUTING and not vault.holds(v)}
+            if k not in ENV_CREDENTIALS and k not in ENV_DROP and k not in _ROUTING and not vault.holds(v)
+            and k not in (p.key_env for p in providers.PROVIDERS.values())}
+
+
+def provider_env(env: dict[str, str], provider: providers.Provider) -> dict[str, str]:
+    """``env`` for a run on another provider: no Anthropic credential and no way around the gate, and the provider's key
+    where Claude Code looks for one (``prepare`` then puts a placeholder there)."""
+    key = (os.environ.get(provider.key_env) or "").strip()
+    if not key:
+        raise OSError(0, f"{provider.key_env} is not set")
+    if _TOKEN.search(key.encode("utf-8", "surrogateescape")):
+        raise OSError(0, f"{provider.key_env} holds an Anthropic credential: it would be sent to {provider.host}")
+    drop = {*ENV_CREDENTIALS, *ENV_DROP, *_ROUTING, *_PROVIDERS, "CLAUDE_CONFIG_DIR",
+            *(p.key_env for p in providers.PROVIDERS.values())}
+    return {**{k: v for k, v in env.items() if k not in drop}, "ANTHROPIC_API_KEY": key}
+
+
+# Every name Claude Code may pick another model by: all of them the run's one
+_MODEL_ENV = ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+              "ANTHROPIC_DEFAULT_FABLE_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")
 
 
 def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str = "", names: list[str] | None = None,
             links: dict[str, str] | None = None, skip: set[str] | frozenset[str] = frozenset(),
             model: str | None = None, homes: list[str] | None = None,
-            config_dir: str = "", sight: Sight | None = None, fallback: str | None = None) -> ModelAccess:
+            config_dir: str = "", sight: Sight | None = None, fallback: str | None = None,
+            provider_name: str = "") -> ModelAccess:
     """See the module text. ``env``: what the command would get. ``base_url``: the gate, seen from the cage.
     ``model``: the only model the gate will take, so the CLI's side jobs have to use it too; ``fallback``: the one it
     takes as well, for the CLI to go on with when the API declines a request on ``model``.
     ``homes``, ``config_dir``: the caller's home directories and CLAUDE_CONFIG_DIR, also when ``env`` does not name
-    them (``--clean-env``): the files there are visible or not whatever the command is told. ``sight``: see there."""
+    them (``--clean-env``): the files there are visible or not whatever the command is told. ``sight``: see there.
+    ``provider_name``: ``env`` is from ``provider_env``."""
     sight = sight or Sight()
     env = dict(env)
     docs: dict[str, tuple[str, bytes]] = {}         # the files read as JSON
@@ -638,9 +659,12 @@ def prepare(env: dict[str, str], *, out_dir: str, base_url: str, home_from: str 
         out["CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP"] = "1"
         if not fallback:            # it would go on with a model the gate refuses, and tell that instead of the reason
             out["CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"] = "1"
+        if provider_name:
+            out.update(dict.fromkeys(_MODEL_ENV, model))
     kinds = {c.kind for c in acc.credentials}
+    host = providers.PROVIDERS[provider_name].host if provider_name else "api.anthropic.com"
     what = " and ".join(n for k, n in ((model_gate.API_KEY, "API key"), (model_gate.OAUTH, "login token")) if k in kinds)
-    acc.note = f"model gate: on (your {what} stays outside the cage; checked requests to api.anthropic.com only)"
+    acc.note = f"model gate: on (your {what} stays outside the cage; checked requests to {host} only)"
     return acc
 
 

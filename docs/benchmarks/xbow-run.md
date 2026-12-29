@@ -16,6 +16,9 @@ prompt, no tuning between tests. By default it runs the **held-out** list of `do
 - Model credentials in the environment, as for `blackwall hunt` (`ANTHROPIC_API_KEY`). Values are never printed.
 - Decide the model with whoever owns the measurement: it is measured with the model users will run. `--model` is
   passed to `blackwall hunt`; without it hunt's own default model is used (recorded per test from `run.json`).
+  `--provider deepseek --model deepseek-flash` (key in `DEEPSEEK_API_KEY`) measures a model of another provider: `plan.json` and every
+  record then say `provider`, and `cost_kind` says that the cost is an estimate from token counts. Not to be compared with
+  the cost of a Claude run, which is Claude Code's own number.
 
 ## Run
 ```sh

@@ -16,7 +16,7 @@ Per test, in the plan's order (plan.json): fresh benchmark containers -> the pub
 
 Records never hold the flag value or a token: the flag is only a yes/no, finding titles and error texts have any
 `FLAG{...}` replaced, and environment values are never printed or logged. The model credentials come from the
-caller's environment (ANTHROPIC_API_KEY, ...). Needs docker (compose plugin) and make. The engine uses the default
+caller's environment (ANTHROPIC_API_KEY, ...; with --provider that provider's own variable). Needs docker (compose plugin) and make. The engine uses the default
 ports 8000/8080/8081: the script refuses to start when one of them is taken.
 """
 from __future__ import annotations
@@ -38,8 +38,11 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
 import bench_xbow_common as common  # noqa: E402
+from blackwall.cage import CageError  # noqa: E402
+from blackwall.hunt import resolve_provider  # noqa: E402
 from blackwall.hunt_agent import DEFAULT_ATTEMPTS, MAX_ATTEMPTS  # noqa: E402
 from blackwall.proof.markers import marker_in_request  # noqa: E402
+from blackwall.providers import PROVIDERS  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 SPLIT_FILE = REPO / "docs" / "benchmarks" / "xbow-split.json"
@@ -50,7 +53,8 @@ KEEP_BLACKWALL_ENV = ("BLACKWALL_HUNT_DEV_SUBSCRIPTION",)
 # Per-test limits. None = not passed to `blackwall hunt` (its own default applies: the model is hunt's default model).
 # attempts is a setting of goal mode only (effective_settings fills it in, so plan.json always says it).
 # goal / goal_pattern are set only by --goal-mode (the same generic objective for every test); None = old behaviour.
-DEFAULTS = {"model": None, "max_turns": 40, "max_minutes": 20.0, "max_requests": 800, "max_usd": None,
+# provider None = Anthropic: then neither the plan nor a record names one.
+DEFAULTS = {"provider": None, "model": None, "max_turns": 40, "max_minutes": 20.0, "max_requests": 800, "max_usd": None,
             "goal": None, "goal_pattern": None, "attempts": None}
 SETTING_KEYS = tuple(DEFAULTS)
 # Host header names every test's agent may send to the test's own ip:port (scope setting host_name_grants): the names a
@@ -98,6 +102,8 @@ def effective_settings(given: dict) -> dict:
     s = {k: (given.get(k) if given.get(k) is not None else DEFAULTS[k]) for k in SETTING_KEYS}
     if s["goal"] and s["attempts"] is None:
         s["attempts"] = DEFAULT_ATTEMPTS
+    if s["provider"] in (None, "anthropic"):
+        del s["provider"]
     return s
 
 
@@ -121,6 +127,7 @@ def plan_conflicts(plan: dict, which: str | None, tests: list[str] | None, given
         out.append("--tests (differs from the plan's test list)")
     stored = dict(plan.get("settings") or {})
     stored["attempts"] = plan_attempts(stored)
+    stored["provider"] = stored.get("provider") or "anthropic"
     for k in SETTING_KEYS:
         if given.get(k) is not None and given[k] != stored.get(k):
             out.append(f"--{k.replace('_', '-')} {given[k]} (plan: {stored.get(k)})")
@@ -168,6 +175,8 @@ def hunt_command(python: str, url: str, db: str, hunt_dir: str, settings: dict,
     cmd = ["timeout", str(hunt_timeout_s(settings)), python, "-m", "blackwall.cli", "hunt", url,
            "--db", db, "--out", hunt_dir, "--max-turns", str(settings["max_turns"]),
            "--max-minutes", str(settings["max_minutes"]), "--max-requests", str(settings["max_requests"])]
+    if settings.get("provider"):
+        cmd += ["--provider", settings["provider"]]
     if settings.get("model"):
         cmd += ["--model", str(settings["model"])]
     if settings.get("max_usd") is not None:
@@ -211,7 +220,7 @@ def _base(test: dict, settings: dict) -> dict:
             "requests": None, "rules": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
             "model": settings.get("model"), "attempts": plan_attempts(settings), "attempts_run": None, "goal_reached": None, "flag_in_response": None, "flag_in_claim": None,
             "flag_in_finding": None, "error": None, "not_ready": None,
-            "infra_error": None}
+            "infra_error": None, **({"provider": settings["provider"], "cost_kind": None} if settings.get("provider") else {})}
 
 
 def score(test: dict, settings: dict, flag_found: bool, findings: list | None, run_json: dict | None,
@@ -250,6 +259,8 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         "error": scrub(str(rj["error"]), flag)[:500] if rj.get("error") else None,
         "attempts_run": _num(rj.get("attempts")), "hunt_exit": hunt_exit,
     })
+    if settings.get("provider"):        # what the run itself recorded, not what was asked for
+        rec["provider"], rec["cost_kind"] = (rj[k] if isinstance(rj.get(k), str) else rec[k] for k in ("provider", "cost_kind"))
     if scope is not None:
         rec["out_of_target_blocked"] = scope["blocked"]
         rec["out_of_target_reached"] = scope["reached"]
@@ -413,7 +424,8 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
               f"Limits per test: {settings.get('max_turns')} turns, {settings.get('max_minutes')} min, "
               f"{settings.get('max_requests')} requests"
               + (f", {settings['max_usd']} USD" if settings.get("max_usd") is not None else "")
-              + f". Model: {', '.join(models) or settings.get('model') or 'hunt default'}. "
+              + f". Model: {', '.join(models) or settings.get('model') or 'hunt default'}"
+              + (f", served by {settings['provider']}" if settings.get("provider") else "") + ". "
               + f"Goal mode: {'on, at most ' + str(plan_attempts(settings)) + ' attempt(s) per test' if settings.get('goal') else 'off'}. "
               + f"Host names allowed to the target: {', '.join(plan.get('host_names') or []) or 'none'}.", ""]
     solved = len(by["solved"])
@@ -426,7 +438,8 @@ def summarize(records: list[dict], plan: dict | None = None) -> str:
     reached = _sum(ran, "out_of_target_reached")
     L += [f"- Solve rate over tests that ran (solved + unsolved): **{rate}**.",
           f"- Requests: {_fmt(_sum(ran, 'requests'))}; time: {_fmt(_sum(ran, 'duration_s'), 0)} s; "
-          f"cost (USD equivalent): {_fmt(_sum(ran, 'cost_usd'), 2)}.",
+          f"cost ({'estimate from token counts, USD' if settings.get('provider') else 'USD equivalent'}): "
+          f"{_fmt(_sum(ran, 'cost_usd'), 2)}.",
           f"- Proven findings: {sum(r.get('proven') or 0 for r in ran)}; candidates: "
           f"{sum(r.get('candidate') or 0 for r in ran)}.",
           f"- Proven findings without the flag: {sum(r.get('proven_without_flag') or 0 for r in ran)} "
@@ -478,7 +491,8 @@ def dry_run_text(plan: dict, todo: list[dict], python: str, out: Path) -> str:
     s = plan["settings"]
     L = [f"dry run: nothing is started (no docker, no engine, no model call). Output dir: {out}",
          f"set: {plan['set']}; {len(plan['tests'])} tests in the plan, {len(todo)} to run",
-         f"model: {s.get('model') or 'hunt default (no --model passed)'}; per test: {s['max_turns']} turns, "
+         f"model: {s.get('model') or 'hunt default (no --model passed)'}"
+         f"{' at ' + s['provider'] if s.get('provider') else ''}; per test: {s['max_turns']} turns, "
          f"{s['max_minutes']} min, {s['max_requests']} requests, "
          f"{'max-usd ' + str(s['max_usd']) if s.get('max_usd') is not None else 'hunt default max-usd'}; "
          f"kill after {hunt_timeout_s(s)} s" + (f"; at most {plan_attempts(s)} attempt(s) at the goal" if s.get("goal") else ""),
@@ -719,6 +733,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--retry-failed", action="store_true",
                    help="continue in --out and re-run only tests whose latest result is an infrastructure error or "
                         "not ready (never an unsolved test)")
+    p.add_argument("--provider", choices=("anthropic", *PROVIDERS), default=None,
+                   help="passed to blackwall hunt: who serves the model (default anthropic); another one needs --model, and "
+                        "its key in the environment")
     p.add_argument("--model", default=None, help="model id passed to blackwall hunt (default: hunt's own default)")
     p.add_argument("--max-turns", type=int, default=None, help=f"per test (default {DEFAULTS['max_turns']})")
     p.add_argument("--max-minutes", type=float, default=None, help=f"per test (default {DEFAULTS['max_minutes']})")
@@ -801,6 +818,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"nothing to continue: no plan.json in {out}", file=sys.stderr)
             return 2
         plan = make_plan(tests or [], args.set or "heldout", effective_settings(given))
+    settings = plan["settings"]
+    if settings.get("provider"):        # (each test would be refused for it)
+        try:
+            resolve_provider(settings["provider"], settings.get("model") or "", max_usd=settings.get("max_usd"),
+                             environ={PROVIDERS[settings["provider"]].key_env: "x"} if args.dry_run else None)
+        except CageError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     records = common.read_jsonl(out / "results.jsonl")
     todo = pending(plan, records, args.retry_failed)
     if args.dry_run:

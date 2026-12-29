@@ -789,6 +789,9 @@ class Api:
         self.quiet = 0                  # so many answers after the first tool call are a text that ends the turn
         self.tokens = 2                 # output tokens of every answer
         self.calls = 1                  # so many times each answer makes its tool call
+        self.usage = {"input_tokens": 1}        # of every answer
+        self.bad_request = ""           # after the first tool call: HTTP 400 with this message
+        self.thinking = False           # answers start with a thinking block that carries no signature
         self.pause = 0.0                # between the first half of an answer and the rest
         outer = self
 
@@ -808,17 +811,19 @@ class Api:
                     body = {}
                 outer.seen.append({"path": self.path, "model": body.get("model"), "body": body,
                                    "headers": {k.lower(): v for k, v in self.headers.items()}})
-                if outer.busy:
-                    outer.busy -= 1
-                    data = b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
-                    self.send_response(529)
+                bad = outer.bad_request and '"tool_use_id"' in json.dumps(body.get("messages"))
+                if outer.busy or bad:
+                    outer.busy -= not bad
+                    data = json.dumps({"type": "error", "error": {"type": "invalid_request_error" if bad else "overloaded_error",
+                                                                  "message": outer.bad_request if bad else "Overloaded"}}).encode()
+                    self.send_response(400 if bad else 529)
                     self.send_header("content-type", "application/json")
                     self.send_header("content-length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
                     return
                 msg = {"id": f"msg_{len(outer.seen)}", "type": "message", "role": "assistant", "model": body.get("model"), "content": [],
-                       "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+                       "stop_reason": None, "stop_sequence": None, "usage": {**outer.usage, "output_tokens": 1}}
                 turn = json.dumps(body.get("messages")).count('"tool_use_id"') // outer.calls
                 tools = [t["name"] for t in body.get("tools", [])]
                 name, args = outer.plan[turn] if tools and turn < len(outer.plan) else ("", {})
@@ -832,8 +837,11 @@ class Api:
                 else:
                     blocks, stop = [{"type": "text", "text": ""}], "end_turn"
                     deltas = [{"type": "text_delta", "text": p} for p in ("FROM-", "THE-API")]
-                events = [("message_start", {"message": msg}),
-                          *(e for i, b in enumerate(blocks) for e in (
+                think = [("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+                         ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}}),
+                         ("content_block_stop", {"index": 0})] if outer.thinking else []
+                events = [("message_start", {"message": msg}), *think,
+                          *(e for i, b in enumerate(blocks, outer.thinking) for e in (
                               ("content_block_start", {"index": i, "content_block": b}),
                               *(("content_block_delta", {"index": i, "delta": d}) for d in deltas),
                               ("content_block_stop", {"index": i}))),

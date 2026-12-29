@@ -362,7 +362,7 @@ def build_plan(args: argparse.Namespace) -> dict:
                     hide.append(str(p.resolve()))
     return {
         "outside": {"network": scope.get("network") or {}, "allow": scope.get("cage_allow_hosts") or [],
-                    "api_in_scope": config.host_in_strict_scope(config.MODEL_API_HOST, scope)},   # never in the SPEC
+                    "api_in_scope": config.host_in_strict_scope(config.MODEL_API_HOST, scope), "scope": scope},   # never in the SPEC
         "engine_host": engine_host, "engine_port": engine_port,
         "agent_host": agent_host, "agent_port": agent_port,
         "ca": str(ca),
@@ -966,21 +966,43 @@ def _keep_out(plan: dict, files: list[str], dirs: list[str] | tuple = ()) -> Non
     plan["cover_dirs"] = top
 
 
+def _no_tunnel_to(host: str, out: dict) -> None:
+    """The run's model provider is reached through the gate alone: a tunnel there would take any key and any request."""
+    from blackwall import config, netcfg
+    if config.cage_tunnel_allowed(host, 443, {"cage_allow_hosts": out["allow"]}) or \
+            netcfg.passthrough_tunnel_allowed(host, 443, out["network"]):
+        raise CageError(f"cage_allow_hosts or the TLS pass-through list opens a tunnel to {host}, past the model gate: take "
+                        "it out of there for this run")
+    if config.host_in_strict_scope(host, out["scope"]):
+        print(f"blackwall cage: warning: {host} is in the scope: the command can also reach it through the proxy (recorded in "
+              "History), past the model gate", file=sys.stderr)
+
+
 def start_model_gate(args: argparse.Namespace, plan: dict, env: dict, sockdir: str):
     """Take the model credentials out of what the command gets and, if there were any, start the model gate for
     them. Returns (gate or None, ``ModelAccess``); adds what the helper needs to ``plan``. Fails closed."""
+    import dataclasses
+
     from blackwall import cage_model, model_gate, paths
     out = plan["outside"]
     port = next(p for p in MODEL_PORTS if p not in (plan["agent_port"], plan["engine_port"]))
     model, fallback = getattr(args, "gate_model", None), getattr(args, "gate_fallback", None)
+    provider = getattr(args, "gate_provider", None)
     sight = cage_model.Sight([plan["workdir"], *plan["ro_paths"]], [plan["home"], *_SCRATCH_DIRS], _system_dir, plan["places"])
+    if provider:
+        _no_tunnel_to(provider.host, out)
     try:
+        if provider:
+            env = cage_model.provider_env(env, provider)
         acc = cage_model.prepare(env, out_dir=sockdir, base_url=f"http://127.0.0.1:{port}", home_from=plan["home_from"],
                                  names=plan["home_keep"], links=plan["home_links"], skip=HOME_SKIP,
                                  model=model, homes=[plan["home"], _account_home()],
-                                 config_dir=os.environ.get("CLAUDE_CONFIG_DIR") or "", sight=sight, fallback=fallback)
+                                 config_dir=os.environ.get("CLAUDE_CONFIG_DIR") or "", sight=sight, fallback=fallback,
+                                 provider_name=provider.name if provider else "")
     except OSError as exc:
         raise CageError(f"could not prepare the model credentials for the cage: {exc.strerror or exc}") from exc
+    if provider and [c.kind for c in acc.credentials] != [model_gate.API_KEY]:
+        raise CageError(f"the model gate would hold another credential than your {provider.name} key")
     _keep_out(plan, acc.hide, acc.hide_dirs)
     plan["home_overlay"], plan["home_leave"] = acc.overlay, acc.leave
     gate = None
@@ -992,10 +1014,13 @@ def start_model_gate(args: argparse.Namespace, plan: dict, env: dict, sockdir: s
                                     "gate would trust the certificates there with your real key: unset the variable for the "
                                     "cage, or keep that file elsewhere.")
         plan["model_port"], plan["model_sock"] = port, os.path.join(sockdir, "model.sock")
+        upstream = _model_upstream(out["network"])
+        if provider:
+            upstream = dataclasses.replace(upstream, base=provider.base, provider=provider)
         try:
-            gate = model_gate.serve(plan["model_sock"], acc.credentials, upstream=_model_upstream(out["network"]),
+            gate = model_gate.serve(plan["model_sock"], acc.credentials, upstream=upstream,
                                     model=[model, fallback] if model and fallback else model, max_requests=getattr(args, "gate_max_requests", None),
-                                    max_bytes=getattr(args, "gate_max_bytes", None),
+                                    max_bytes=getattr(args, "gate_max_bytes", None), max_usd=getattr(args, "gate_max_usd", None),
                                     log=cage_model.open_log(getattr(args, "gate_log", None)
                                                             or paths.data_dir() / "model-gate.log"))
         except (OSError, ValueError) as exc:
@@ -1139,7 +1164,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
     ``args.deadline_s``, if set, ends a command that is still running after that many seconds.
     ``args.kill_grace_s``, if set, is for a command that works on its own: so many seconds (not ``KILL_GRACE_S``) to wrap
     up, the first Ctrl+C ends it too, and the second kills it.
-    ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt).
+    ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt);
+    ``args.gate_provider`` / ``gate_max_usd``: it sends to another provider than Anthropic, with that provider's key.
     ``args.goal_spec`` ({target, pattern}), if set, is given to the engine with the token: it decides whether the goal is reached."""
     from blackwall import security
     plan = build_plan(args)
