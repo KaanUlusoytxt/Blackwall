@@ -25,6 +25,12 @@ def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) 
                    "requests": sent, "status": None})
 
 
+def note_out_of_scope() -> None:
+    """Count the current agent call: a request of it was stopped for an address outside the scope."""
+    if (cur := current.get()) is not None:
+        note(_runs.get(cur[0]), [OUT_OF_SCOPE], "refused")
+
+
 def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
                pieces: Optional[list] = None) -> None:
     """One audit row for a name an agent request addressed beyond its dialled host (``hostguard``): a foreign name
@@ -36,7 +42,7 @@ def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
         return
     key, label = cur
     if refused:
-        note(_runs.get(key), [OUT_OF_SCOPE], "refused")
+        note_out_of_scope()
     summ = {"connect": clean_text(connect, 120), "token": key}
     if foreign is not None:
         summ["foreign_host"] = clean_text(foreign, 300)     # hostguard.value_key: whole value or prefix + digest

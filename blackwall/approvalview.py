@@ -2,7 +2,7 @@
 
 Built from the same concrete requests as the approval text (``agentpolicy._fact``) when the approval is created, kept
 in memory while it is pending, and served only by the human's ``GET /api/agent/approvals``. Secrets follow the rules of
-``agentpolicy`` (``redact``, ``mask_named``); whatever is masked, cut or escaped is marked as such, so a request
+``agentpolicy`` (``redact``, ``mask_named``, ``concealed``); whatever is masked, cut or escaped is marked as such, so a request
 cannot hide a part of itself from the person who approves it.
 """
 from __future__ import annotations
@@ -58,7 +58,7 @@ def _visible(text: str, keep: str = "") -> str:
 
 
 def _mask_line(text: str) -> str:
-    return _tokens(ap.mask_query(_USERINFO.sub(rf"\1{REDACTED}@", text)))
+    return _tokens(ap.mask_query(_USERINFO.sub(rf"\1{REDACTED}@", text), ap.concealed))
 
 
 def _tokens(text: str) -> str:
@@ -70,12 +70,12 @@ def _passwords(text: str, multipart: bool = False) -> tuple[str, bool]:
     """(text with password values masked, was it written anew). ``mask_named`` parses JSON and writes it anew: of
     two equal keys only the last is left, and the target may read the first. So the values are masked in place where
     that finds all of them."""
-    out, names = ap.mask_named(text, multipart)
+    out, names = ap.mask_named(text, multipart, ap.concealed)
     if not names:
         return text, False
 
     def pair(m: re.Match) -> str:
-        hide = m.group(3) and ap.is_password_field(m.group(1))
+        hide = m.group(3) and ap.concealed(m.group(1), m.group(3))
         return f'"{m.group(1)}"{m.group(2)}"{ap.MASK}"' if hide else m.group(0)
     try:
         data = json.loads(out)
@@ -104,7 +104,7 @@ def _field(text: str, masked: str, limit: int) -> dict:
             "truncated": len(masked) > limit or len(shown) > limit, "text": shown[:limit]}
 
 
-def _body(body: bytes, limit: int, multipart: bool = False, codes=()) -> dict:
+def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
     part = body[:_WINDOW]
     try:
         text = part.decode("utf-8")
@@ -113,8 +113,6 @@ def _body(body: bytes, limit: int, multipart: bool = False, codes=()) -> dict:
         text = part[:exc.start].decode("utf-8") if len(body) > _WINDOW and exc.start > len(part) - 4 else None
     if text is not None:
         out, masked, anew = _mask_body(text, multipart)
-        out, hidden = ap.mask_codes(out, codes), out
-        masked = masked or out != hidden
         shown = _visible(out[:limit], "\r\n\t")
         return {"encoding": "text", "text": shown[:limit], "size": len(body), "masked": masked, "rewritten": anew,
                 "truncated": len(body) > _WINDOW or len(out) > limit or len(shown) > limit}
@@ -127,8 +125,7 @@ def _body(body: bytes, limit: int, multipart: bool = False, codes=()) -> dict:
 def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
     """(one request as shown, characters it took of ``room``)."""
     url, headers, body = fact["raw"]
-    codes = fact["found"].codes if fact.get("found") else ()         # PINs and one-time codes, found by field name (``agentpolicy.conduct``)
-    u = _field(url, ap.mask_codes(_mask_line(url), codes), min(MAX_URL, room))
+    u = _field(url, _mask_line(url), min(MAX_URL, room))
     used = len(u["text"])
     rows: list[dict] = []
     secret = False
@@ -138,7 +135,8 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         name, value = str(name), str(value).strip()
         folded = name[:1] in (" ", "\t") and bool(rows)      # obs-fold: the line continues the value of the one above
         secret = name.strip().lower() in ap._SECRET_HEADERS or (folded and secret)
-        f = _field(value, REDACTED if secret and value else ap.mask_codes(_mask_line(value), codes), min(MAX_VALUE, room - used))
+        f = _field(value, REDACTED if secret and value else ap.MASK if value and ap.concealed(name.strip(), value)
+                   else _mask_line(value), min(MAX_VALUE, room - used))
         # the name of a line without a colon is the whole line
         label = f" {REDACTED}" if folded and secret else _mask_line(name)
         shown = _visible(label)
@@ -147,7 +145,7 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         used += len(rows[-1]["name"]) + len(rows[-1]["value"])
     types = [str(v).strip().lower() for k, v in headers if str(k).strip().lower() == "content-type"]
     multipart = len(types) == 1 and types[0].startswith("multipart/form-data")
-    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart, codes)
+    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart)
     used += len(b.get("text") or b.get("base64") or "")
     return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
             "state_changing": fact["unsafe"], "notes": [*fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,

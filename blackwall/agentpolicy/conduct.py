@@ -13,12 +13,13 @@ import posixpath
 import re
 import time
 from base64 import b64decode
+from itertools import islice
 from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from blackwall import netguard
 from blackwall.agentpolicy.base import clean_text
-from blackwall.agentpolicy.masking import _FORM_PAIR_RE, _PART_NAME_RE, MASK
+from blackwall.agentpolicy.masking import _FORM_PAIR_RE, _PART_NAME_RE, MASK, is_password_field
 
 GUESS_WINDOW_S = 3600           # a value counts against its login this long
 _KEY = os.urandom(16)           # digests of this process only: a four-digit code would be found from a plain hash
@@ -35,98 +36,178 @@ class Field(NamedTuple):
 class Found(NamedTuple):
     guesses: frozenset = frozenset()            # (login, digest of the value)
     places: tuple = ()                          # (where a human finds it, host text, may a one-label name count?)
-    codes: tuple = ()                           # values of code fields, to be masked where a human reads the request
     changes: Optional[str] = None               # why a POST counts as a change of data
+    unread: Optional[str] = None                # why a part of the request was not looked at: then a human is asked
 
 
-# -- the fields of a request -------------------------------------------------------------------------
-_PAIR = re.compile(r"""(?<![\w.\-\[\]])([\w.\-\[\]]{1,64})\\*["']?\s{0,8}[:=]\s{0,8}(?:\\*"([^"\\]{0,4096})|'([^'\\]{0,4096})|(-?\d[\w.]{0,40}))""")
-_ELEMENT = re.compile(r"<([\w:.\-]{1,64})(?:\s[^<>]{0,1024})?>([^<>]{1,4096})<")
-_GQL_VARIABLE = re.compile(r"(?<!\w)(\w{1,64})\s{0,8}:\s{0,8}\$(\w{1,64})")
+class Read(NamedTuple):
+    """What one piece of a request says, whatever stands around it."""
+    secrets: tuple = ()                         # digests of the passwords and codes in it
+    places: tuple = ()
+    changes: Optional[str] = None
+    variables: tuple = ()                       # (GraphQL variable, name of the password argument it is given to)
+    fields: int = 0
+
+
+# What is looked at in one request. More is not passed over in silence: ``Found.unread``.
+MAX_BODY = 1 << 20
+MAX_FIELDS = 5000
+MAX_KEPT = 16 << 20             # characters of pieces an Intruder plan remembers (``Seen``)
+_TOO_MUCH = f"too large to be read whole (more than {MAX_BODY >> 20} MB or {MAX_FIELDS} fields)"
+
+
+# -- the pieces of a request -------------------------------------------------------------------------
+_STRING = r"""(?:\\+"([^"\\]{0,4096})|\"{3}((?:[^"]|"(?!"")){0,4096})|"((?:[^"\\]|\\.){0,4096})|'((?:[^'\\]|\\.){0,4096}))"""
+_PAIR = re.compile(r"""(?<![\w.\-\[\]$])([\w.\-\[\]$]{1,64})\\*["']?\s{0,8}(?:[:=]\s{0,8}""" + _STRING + r"""|:\s{0,8}(-?\d[\w.]{0,40}))""", re.S)
+_ELEMENT = re.compile(r"<([\w:.\-]{1,64})(?:\s[^<>]{0,1024})?>\s{0,64}(?:<!\[CDATA\[((?:[^\]]|\](?!\]>)){1,4096})|([^<>]{1,4096})<)")
+_GQL_VARIABLE = re.compile(r"(?<![\w$])(\w{1,64})\s{0,8}:\s{0,8}\$(\w{1,64})")
+_GQL_DEFAULT = re.compile(r"\$(\w{1,64})\s{0,8}:\s{0,8}[\w!\[\]]{1,64}\s{0,8}=\s{0,8}" + _STRING, re.S)
+_ESCAPED = re.compile(r"\\+u([0-9a-fA-F]{4})")
+# A body that is (also) read as one text; anything else with a "=" in it is a form and nothing more
+_DOCUMENT = re.compile(r"""\s*(?:[<{\["]|(?:query|mutation|subscription|fragment)\b(?!\s*=)|[\w.\-]{1,64}\s*:)""")
 
 
 class _Pairs(list):
     """A JSON object as its pairs: of two equal names a server may read either."""
 
 
-def _json_fields(node: Any, name: str, renamed: dict, out: list) -> None:
+def _json_values(node: Any, name: str, out: list) -> None:
+    if len(out) > MAX_FIELDS:
+        return
     if isinstance(node, _Pairs):
         for k, v in node:
-            _json_fields(v, renamed.get(k, k), renamed, out)
+            _json_values(v, name if _INNER_KEY.fullmatch(k) else k, out)            # {"password": {"$in": ["a", "b"]}}
             if ":" in k or "/" in k:
-                out.append(Field("body", "", k))
+                out.append(("", k))
     elif isinstance(node, list):
         for v in node:
-            _json_fields(v, name, renamed, out)
-    elif isinstance(node, str):
-        out.append(Field("body", name, node))
-        out += _text_fields(node)                       # a GraphQL query, JSON in a string
+            _json_values(v, name, out)
     elif node is not None and not isinstance(node, bool):
-        out.append(Field("body", name, str(node)))
+        out.append((name, node if isinstance(node, str) else str(node)))
 
 
 def _text_fields(text: str) -> list[Field]:
+    """What a text holds as ``name: "value"`` or ``<name>value<``: a GraphQL query, XML, JSON that does not parse."""
     if ":" not in text and "=" not in text and "<" not in text:
         return []
-    out = [Field("body", m[1], m[2] or m[3] or m[4] or "") for m in _PAIR.finditer(text)]
-    return out + [Field("body", m[1].rpartition(":")[2], html.unescape(m[2])) for m in _ELEMENT.finditer(text)]
-
-
-def _body_fields(body: bytes, content_type: str) -> list[Field]:
-    if body.lstrip()[:1] in (b"{", b"[", b'"') or b"\0" in body[:4]:          # (UTF-16 / 32 JSON has zero bytes)
-        try:
-            data = json.loads(body, object_pairs_hook=_Pairs)
-            out: list[Field] = []
-            # login(password: $p): the value of p stands apart, under a name the agent picked
-            renamed = {var: name for name, var in _GQL_VARIABLE.findall(body.decode("utf-8", "replace")) if guessable(name)}
-            _json_fields(data, "", renamed, out)
-            return out
-        except (ValueError, RecursionError):
-            pass
-    text = body.decode("utf-8", "replace")
-    if (boundary := re.search(r'(?i)boundary="?([^";,\s]+)', content_type)) and "multipart" in content_type.lower():
-        out = []
-        for part in text.split("--" + boundary[1])[1:]:
-            head, _, value = part.replace("\r\n", "\n").partition("\n\n")
-            named = _PART_NAME_RE.search(head)
-            out.append(Field("body", (named[1] or named[2]) if named else "", value.removesuffix("\n")))
-        return out + [f for p in out for f in _text_fields(p.value)]
-    if re.match(r"[^\s=&<>{}]{1,256}=", text):
-        return _form_fields(text, "body")
-    return [Field("body", "", text), *_text_fields(text)]
-
-
-def _form_fields(text: str, where: str) -> list[Field]:
-    out = []
-    for name, value in parse_qsl(text, keep_blank_values=True, errors="replace"):
-        out.append(Field(where, name, value))
-        if ":" in name or "/" in name:                  # ?http://host/ has no "="
-            out.append(Field(where, "", name))
-        if value[:1] in ("{", "[", "<"):
-            out += _text_fields(value)
+    if "\\u" in text:
+        text = _ESCAPED.sub(lambda m: c if (c := chr(int(m[1], 16))) not in "\"'\\" else m[0], text)
+    out = [Field("body", "xmlns" if text.endswith("xmlns:", 0, m.start()) else m[1], next(filter(None, m.groups()[1:]), ""))
+           for m in islice(_PAIR.finditer(text), MAX_FIELDS)]
+    if "<" in text:
+        out += [Field("body", m[1].rpartition(":")[2], m[2] or html.unescape(m[3] or "")) for m in islice(_ELEMENT.finditer(text), MAX_FIELDS)]
+    if "$" in text:
+        given = dict(_variables(text))
+        out += [Field("body", given[m[1]], next(filter(None, m.groups()[1:]), "")) for m in _GQL_DEFAULT.finditer(text) if m[1] in given]
     return out
 
 
-def _fields(url: str, headers, body: bytes) -> list[Field]:
+def _variables(text: str) -> list[tuple[str, str]]:
+    """``login(password: $p)``: the value of p stands apart, under a name the agent picked."""
+    return [(var, name) for name, var in _GQL_VARIABLE.findall(text) if guessable(name)] if "$" in text else []
+
+
+def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
+    text, kind = body.decode("utf-8", "replace"), content_type.lower()
+    if (boundary := re.search(r'(?i)boundary="?([^";,\s]+)', content_type)) and "multipart" in kind:
+        out = []
+        for part in text.split("--" + boundary[1], MAX_FIELDS + 1)[1:]:
+            head, _, value = part.replace("\r\n", "\n").partition("\n\n")
+            named = _PART_NAME_RE.search(head)
+            out.append(((named[1] or named[2]) if named else "", value.removesuffix("\n")))
+        return [("value", out)]
+    out, data = [], None
+    if body.lstrip()[:1] in (b"{", b"[", b'"') or b"\0" in body[:4]:          # (UTF-16 / 32 JSON has zero bytes)
+        try:
+            data = json.loads(body, object_pairs_hook=_Pairs)
+            _json_values(data, "", values := [])
+            out.append(("value", values))
+        except (ValueError, RecursionError):
+            data = None
+    form = "=" in text and (data is None or "json" not in kind)
+    if form:
+        out.append(("form", text.split("&", MAX_FIELDS + 1)))
+    if data is None and (not form or _DOCUMENT.match(text)):
+        out += [("text", [text]), ("field", [f[1:] for f in _text_fields(text)])]
+    return out
+
+
+def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], bool]:
+    """(the request as [(kind, pieces)], was it too large?). What a piece says does not depend on the others, so that one
+    that thousands of requests share is read once (``Seen``)."""
     from blackwall import hostguard
     rest, _, query = url.partition("?")
     path = _path(rest, fold=False)
-    out = [Field("path", "", path), *(Field("path", "", p) for p in path.split("/") if p), *_form_fields(query, "query")]
+    pairs, cookies = [], []
     packed = types = ""
     for k, v in headers or ():
         name, v = str(k).strip().lower(), str(v).strip()
         if name == "cookie":
-            out += [Field("cookie", n.strip(), unquote(x)) for n, _, x in (p.partition("=") for p in v.split(";"))]
+            cookies += [(n.strip(), unquote(x)) for n, _, x in (p.partition("=") for p in v.split(";"))]
         elif name in ("content-encoding", "transfer-encoding"):
             packed += v.lower()
         else:
             types = v if name == "content-type" else types
-            out.append(Field("header", name, v))
-    if body:
-        out += _body_fields(body, types)
-        for plain in ((hostguard._dechunk(body), hostguard._inflate(body)) if packed else ()):
-            out += _body_fields(plain, types) if plain else []
+            pairs.append((name, v))
+    out = [("path", [path, *filter(None, path.split("/"))]), ("query", query.split("&", MAX_FIELDS + 1) if query else []),
+           ("header", pairs), ("cookie", cookies)]
+    bodies = [body] if body else []
+    if body and packed:
+        plain = hostguard._dechunk(body)
+        bodies += [b for b in (plain, hostguard._inflate(body), plain and hostguard._inflate(plain)) if b]
+    for b in bodies:
+        out += _body_pieces(b[:MAX_BODY], types)
+    return out, any(len(b) > MAX_BODY for b in bodies) or sum(len(items) for _kind, items in out) > MAX_FIELDS
+
+
+def _piece_fields(kind: str, piece) -> list[Field]:
+    if kind == "path":
+        return [Field("path", "", piece)]
+    if kind in ("text", "field"):
+        return [Field("body", *piece)] if kind == "field" else [Field("body", "", piece)]
+    if kind in ("header", "cookie"):
+        return [Field(kind, *piece)]
+    if kind == "value":                             # of a JSON document or a multipart body: a text of its own
+        return [Field("body", *piece), *_text_fields(piece[1])]
+    where, out = "query" if kind == "query" else "body", []
+    for name, value in parse_qsl(piece, keep_blank_values=True, errors="replace"):
+        out.append(Field(where, name.strip(), value))
+        if ":" in name or "/" in name:                  # ?http://host/ has no "="
+            out.append(Field(where, "", name))
+        if '"' in value or "'" in value or "<" in value:
+            out += _text_fields(value)
     return out
+
+
+def _read(kind: str, piece) -> Read:
+    fields = _piece_fields(kind, piece)
+    places = _places(fields)
+    return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
+                next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,
+                tuple(v for f in fields for v in _variables(f.value)), len(fields) + len(places))
+
+
+class Seen:
+    """The pieces already read for one call. It holds what the requests hold, so it lives no longer than the call's plan."""
+
+    def __init__(self) -> None:
+        self.kinds: dict[str, tuple[set, dict]] = {}
+        self.size = 0
+
+    def read(self, kind: str, pieces: list) -> list[Read]:
+        """The readings of these pieces that say anything."""
+        known, telling = self.kinds.setdefault(kind, (set(), {}))
+        for piece in set(pieces).difference(known):
+            r = _read(kind, piece)
+            known.add(piece)
+            if any(r[:4]) or r.fields > 20:
+                telling[piece] = r
+            self.size += len(piece) if isinstance(piece, str) else len(piece[0]) + len(piece[1])
+        found = telling.keys() & pieces if telling else ()
+        out = [telling[p] for p in (found if len(found) < 2 else dict.fromkeys(pieces)) if p in found]
+        if self.size > MAX_KEPT:
+            self.kinds, self.size = {}, 0
+        return out
 
 
 def _path(url: str, fold: bool = True) -> str:
@@ -139,44 +220,60 @@ def _path(url: str, fold: bool = True) -> str:
         path = unquote(path)
     if not fold:
         return path
-    path = "/".join(p.partition(";")[0] for p in path.replace("\\", "/").lower().split("/"))
+    path = "/".join(p.partition(";")[0] for p in re.sub(r"[\0-\x1f]", "", path).replace("\\", "/").lower().split("/"))
     return "/" + posixpath.normpath("/" + path).strip("/. ")
 
 
 # -- passwords and codes -----------------------------------------------------------------------------
-_SECRET_NAME = re.compile(r"(?:password|passwd|passwort|passphrase|passcode|passwrd|pwd|pass|senha|parola|sifre|contrasena|"
-                          r"motdepasse)\d?")
+_SECRET_NAME = re.compile(r"(?:(?:password|passwd|passwort|passphrase|passcode|passwrd|pwd|pass|senha|parola|sifre|contrasena|"
+                          r"motdepasse)\d?|^pw)$")
 _CODE_NAME = re.compile(r"(?:otp|totp|pin|2fa|(?:mfa|2fa|otp|totp|pin|twofactor|onetime|verification|verify|confirmation|"
                         r"security|sms|auth|authentication|login|access|reset|recovery|backup)code|(?:mfa|2fa|otp|totp|onetime)token|"
-                        r"pinnumber|onetimepassword)")
-_NOT_A_TRY = re.compile(r"new|confirm|repeat|retype|again")        # the password a form sets, not one it checks
+                        r"pinnumber|onetimepassword|^mfa)$")
+# the password a form sets, not one it checks: a word of the name (new_password, newPassword, newpassword; not newsletter_password)
+_NOT_A_TRY = re.compile(r"(?:^|_)(?:new|confirm|repeat|retype|again)(?:_|$|(?=pass|pwd|pin|senha|parola|sifre))")
 _NO_SECRET = ("bypass", "compass", "spin")
+_INNER_KEY = re.compile(r"\$.*|\d*", re.S)                                 # says how or which, not what: password[$in][0]
+_CODE_VALUE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+
+
+def _secret(name: str) -> tuple[Optional[str], str]:
+    """("password", "code", "digits" or None, the field's own name): ``user[password][$eq]`` is a ``password``."""
+    parts = [p for p in re.split(r"[\[\]]|\.(?=\$|\d+(?:\.|$))", name) if not _INNER_KEY.fullmatch(p)]
+    own = parts[-1] if parts else ""
+    n = re.sub(r"[^a-z0-9]", "", own.lower())
+    if n in _NO_SECRET:
+        return None, own
+    kind = "code" if _CODE_NAME.search(n) else "password" if _SECRET_NAME.search(n) else "digits" if n in ("code", "token") else None
+    return kind, own
 
 
 def guessable(name: str) -> Optional[str]:
     """Is a field of this name a password ("password"), a PIN or one-time code ("code"), or perhaps one ("digits")?"""
-    parts = [p for p in re.split(r"[\[\]]", name) if p]                # user[password] -> password
-    n = re.sub(r"[^a-z0-9]", "", (parts[-1] if parts else "").lower())
-    if n in _NO_SECRET:
-        return None
-    for kind, rx in (("code", _CODE_NAME), ("password", _SECRET_NAME)):
-        if any(m.end() == len(n) for m in rx.finditer(n)):
-            return None if _NOT_A_TRY.search(n) and not n.startswith("confirmationcode") else kind
-    return "digits" if n in ("code", "token") else None
+    kind, own = _secret(name)
+    return None if kind and _NOT_A_TRY.search(re.sub(r"[^a-z0-9]+", "_", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", own).lower())) else kind
 
 
-def _tried(fields: Iterable[Field]) -> list[tuple[str, str]]:
-    """(kind, value) of every password or code the request carries. A plain ``code`` counts in a body only and when it
-    looks like a one-time code: the name is used for much else."""
+def concealed(name: str, value: Optional[str] = None) -> bool:
+    """Is this field's value kept from the human who approves the request? By its own name only, and a code only where it can
+    be one, so that nothing else can hide behind the name (``pin=1' OR ...``). ``value`` None: may it be?"""
+    kind = _secret(name)[0]
+    if kind == "password" or is_password_field(name):
+        return True
+    return kind is not None and (value is None or bool((_CODE_VALUE if kind == "code" else _DIGITS).fullmatch(value)))
+
+
+_DIGITS = re.compile(r"\d{4,8}")
+
+
+def _tried(fields: Iterable[Field]) -> list[str]:
+    """Every password or code these fields carry. A plain ``code`` counts in a body only and when it looks like a one-time
+    code: the name is used for much else."""
     out = []
     for f in fields:
-        if not f.value or f.where == "path" or not (kind := guessable(f.name)):
-            continue
-        if kind == "digits":
-            if f.where != "body" or not re.fullmatch(r"\d{4,8}", f.value):
-                continue
-            kind = "code"
-        out.append((kind, f.value))
+        if f.value and f.where != "path" and (kind := guessable(f.name)) \
+                and (kind != "digits" or f.where == "body" and _DIGITS.fullmatch(f.value)):
+            out.append(f.value)
     return out
 
 
@@ -184,12 +281,12 @@ def _digest(value: str) -> str:
     return hashlib.blake2b(value.encode("utf-8", "surrogatepass"), key=_KEY, digest_size=16).hexdigest()
 
 
-def _basic(fields: Iterable[Field]) -> list[str]:
+def _basic(headers: Iterable[tuple[str, str]]) -> list[str]:
     out = []
-    for f in fields:
-        if f.where == "header" and f.name in ("authorization", "proxy-authorization") and f.value[:6].lower() == "basic ":
+    for name, value in headers:
+        if name in ("authorization", "proxy-authorization") and (m := re.match(r"(?i)basic\s+(.+)", value)):
             try:
-                out.append(b64decode(f.value[6:].strip() + "==").decode("utf-8", "replace").partition(":")[2])
+                out.append(b64decode(m[1] + "==").decode("utf-8", "replace").partition(":")[2])
             except ValueError:
                 pass
     return [v for v in out if v]
@@ -197,16 +294,7 @@ def _basic(fields: Iterable[Field]) -> list[str]:
 
 def hide(line: str) -> str:
     """A request line for a human, without the passwords and codes in its query."""
-    return _FORM_PAIR_RE.sub(lambda m: f"{m[1]}={MASK}" if m[2] and guessable(unquote_plus(m[1])) in ("password", "code")
-                             else m[0], line)
-
-
-def mask_codes(text: str, codes: Iterable[str]) -> str:
-    """The code values of a request replaced where they stand as a word of their own (``approvalview``; it masks
-    passwords by field name already). Only what looks like a code: nothing else can hide behind the name."""
-    for v in {v for v in codes if re.fullmatch(r"[A-Za-z0-9]{3,12}", v)}:
-        text = re.sub(rf"(?<![A-Za-z0-9]){v}(?![A-Za-z0-9])", MASK, text)
-    return text
+    return _FORM_PAIR_RE.sub(lambda m: f"{m[1]}={MASK}" if m[2] and concealed(unquote_plus(m[1]), unquote_plus(m[2])) else m[0], line)
 
 
 def over_limit(tried: list, guesses: frozenset, limit: int, now: Optional[float] = None) -> list[tuple[str, int, int]]:
@@ -235,7 +323,16 @@ _PART = r"(?:0x[0-9a-f]{1,2}|[0-9]{1,4})"
 _BARE = re.compile(rf"(?i)({_PART}(?:\.{_PART}){{3}}|\[[0-9a-f:.]{{2,45}}\]|(?:[\w-]{{1,63}}\.)*localhost|metadata\.google\.internal)"
                    r"(:\d{1,5})?")
 _ADDRESS_NAME = re.compile(r"(?:ur[il]|host|hostname|server|domain|addr|address|proxy|endpoint|webhook|callback|upstream|"
-                           r"backend|(?:^|[^a-z])ip)$")
+                           r"backend|(?:^|[^a-z])ip)s?$")
+_HOST_NAME = re.compile(r"(?:host|hostname|server|proxy|upstream|backend)$")          # one word there is a name: host=redis
+_NO_HOST = frozenset({"true", "false", "none", "null", "on", "off", "yes", "no", "auto", "default"})
+_POSTAL_NAME = re.compile(r"(?:address|callback)(?:es|s)?$")                         # a bare number there is a house or a phone
+_VERSION_NAME = re.compile(r"(?:version|build|release|revision|(?:^|[^a-z])ver)$")
+_COMMAND_NAME = re.compile(r"(?:cmd|command|exec)$")
+_COMMAND = re.compile(r"""[\s'")]{0,4}[;|&`$\n]""")                                  # x=;nc 10.0.0.5 80
+_IP_INSIDE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\w)")
+_NAMESPACE_NAME = re.compile(r"(?:^|\s)xmlns(?::[\w.\-]{1,64})?$")
+_NAMESPACE = re.compile(r"""xmlns(?::[\w.\-]{1,64})?\s{0,8}=\s{0,8}\\*["']$""")         # its URL is a name, not an address
 # Headers that say where a request comes from. An address in them sends the target nowhere (a test of access rules or of
 # CORS); a URL in one of the first kind is looked at all the same. ``Host`` is judged by ``hostguard``.
 _CLIENT_HEADERS = frozenset({"x-forwarded-for", "x-real-ip", "x-client-ip", "client-ip", "true-client-ip", "cf-connecting-ip",
@@ -259,26 +356,33 @@ def _places(fields: Iterable[Field]) -> list[tuple[str, str, bool]]:
         name = clean_text(f.name, 60)
         at = {"header": f"header {name}", "path": "the path"}.get(f.where) or (
             f"parameter '{name}'" if name else f"the {f.where}")
+        named = f.name.lower()
+        addressed = f.where != "path" and bool(_ADDRESS_NAME.search(named))
         plain = value.isascii() and "%" not in value
         for v in (value,) if plain else hostguard._bases(value):
             if ":" in v:
-                for m in _URL.finditer(v):
-                    slashes = len(m[2])
-                    if slashes >= 2 or _WEB.fullmatch(m[1]):          # http:/127.0.0.1 and http:127.0.0.1 work in some clients
-                        out.append((at, m[3], slashes >= 2 and bool(_WEB.fullmatch(m[1]))))
+                for m in islice(_URL.finditer(v), MAX_FIELDS):
+                    slashes, web = len(m[2]), bool(_WEB.fullmatch(m[1]))
+                    if slashes >= 2 or web:                 # http:/127.0.0.1 and http:127.0.0.1 work in some clients
+                        name_only = _NAMESPACE_NAME.search(named) or _NAMESPACE.search(v, max(0, m.start() - 90), m.start())
+                        out.append((at, m[3], slashes >= 2 and web and not name_only))
             if m := _NO_SCHEME.match(v):
                 out.append((at, m[1], False))
-            if len(v) > 4096 or f.where == "header" and f.name in _CLIENT_HEADERS:
+            if len(v) > 4096 or f.where == "header" and f.name in _CLIENT_HEADERS or _VERSION_NAME.search(named):
                 continue
             bare = re.split(r"[/?#\\]", v.strip(), maxsplit=1)[0]
-            addressed = bool(_ADDRESS_NAME.search(f.name.lower()))
             if (m := _BARE.fullmatch(bare)) and (addressed or m[2] or "/" in v or not bare.lower().endswith("localhost")):
                 out.append((at, bare, False))
             elif ":" in bare[:-1] and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", bare) and netguard.parse_ip(bare) is not None:
                 out.append((at, f"[{bare}]", False))
-            elif addressed and f.where != "path" and re.fullmatch(r"(?i)[0-9][0-9a-fx.]{3,20}(:\d{1,5})?", bare) \
-                    and ("." in bare or len(bare) >= 8):
-                out.append((at, bare, False))                        # 2130706433, 127.1, 0x7f000001 where an address is due
+            elif addressed and re.fullmatch(r"(?i)[0-9][0-9a-fx.]{3,20}(:\d{1,5})?", bare):
+                if ("." in bare or len(bare) >= 8) and not _POSTAL_NAME.search(named):
+                    out.append((at, bare, False))                    # 2130706433, 127.1, 0x7f000001 where an address is due
+            elif addressed and (m := re.fullmatch(r"([A-Za-z_][\w.\-]{0,252})(:\d{1,5})?", bare)):      # redis, db.corp:5432
+                if "." in bare or m[2] or _HOST_NAME.search(named) and bare.lower() not in _NO_HOST:
+                    out.append((at, bare, True))
+            elif f.where != "path" and (addressed or _COMMAND_NAME.search(named) or _COMMAND.match(v)):
+                out += [(at, m[0], False) for m in _IP_INSIDE.finditer(v)]
     return out
 
 
@@ -323,54 +427,64 @@ def internal(facts: Iterable[dict]) -> list[str]:
                 if not whole and hostguard._is_port_piece(h):
                     continue
                 if why := _why_internal(h, one_label and bool(whole), target, data):
-                    out.setdefault(f"{h[:80]} ({why}) in {at}")
+                    out.setdefault(f"{h[:255]} ({why}) in {at}")
     return list(out)
 
 
 # -- a deletion written as a POST ----------------------------------------------------------------------
 _DELETES = re.compile(r"(?i:(?:^|[_\-.])(?:delete|destroy)(?:[_\-.]|$))|^(?:delete|destroy)[A-Z]")
-_GQL_DELETE = re.compile(r"(?i)\bmutation\b[^\"']{0,512}?[{\s:](?:delete|destroy)\w*\s*[({]")
+_GQL_DELETE = re.compile(r"(?i)\bmutation\b[^\"'(){}]{0,200}(?:\([^(){}]{0,512}\))?[^\"']{0,512}?[{\s:](?:delete|destroy)\w*\s*[({]")
 
 
-def _changes(method: str, path: str, fields: Iterable[Field]) -> Optional[str]:
-    """Why this POST changes data beyond doubt, by what it says itself. Most changes do not say so."""
-    if method.strip().upper() != "POST":
-        return None
-    if any(_DELETES.search(p) for p in path.split("/")[-2:]):
-        return "POST to a delete address"
-    for f in fields:
-        name = f.name.lower()
-        if name == "_method" and f.value.strip().upper() in ("DELETE", "PUT", "PATCH"):
-            return f"form-field method override (_method={f.value.strip().upper()})"
-        if name in ("action", "op", "operation", "cmd", "do") and len(f.value) < 100 and _DELETES.search(f.value):
-            return f"POST with {name}=delete"
-        if f.where == "body" and _GQL_DELETE.search(f.value):
-            return "GraphQL mutation that deletes"
-    return None
+def _path_changes(path: str) -> Optional[str]:
+    return "POST to a delete address" if any(_DELETES.search(p) for p in path.split("/")[-2:]) else None
+
+
+def _field_changes(f: Field) -> Optional[str]:
+    """Why a POST with this field changes data beyond doubt, by what it says itself. Most changes do not say so."""
+    name = f.name.lower()
+    if name == "_method" and f.value.strip().upper() in ("DELETE", "PUT", "PATCH"):
+        return f"form-field method override (_method={f.value.strip().upper()})"
+    if name in ("action", "op", "operation", "cmd", "do") and len(f.value) < 100 and _DELETES.search(f.value):
+        return f"POST with {name}=delete"
+    return "GraphQL mutation that deletes" if f.where == "body" and _GQL_DELETE.search(f.value) else None
 
 
 # -- one request -------------------------------------------------------------------------------------
-def inspect(method: str, connect: str, raw: tuple) -> Found:
-    """Everything this module knows about one concrete request; ``raw``: its (url, headers, body)."""
+def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) -> Found:
+    """Everything this module knows about one concrete request; ``raw``: its (url, headers, body). ``seen``: one for all
+    requests of a plan."""
     url, headers, body = raw
-    body = bytes(body or b"")
+    seen, body = seen or Seen(), bytes(body or b"")
     host = re.sub(r":(?:80|443)$", "", connect.rpartition("://")[2]).lower()
-    requests = [(method, str(url), _fields(str(url), headers, body))]
+    requests = [(method, str(url), headers, body)]
     if b"HTTP/" in body:                    # sent byte for byte, a body can hold more requests
-        text = body.decode("latin-1").replace("\r\n", "\n")
-        lines = list(_REQUEST_LINE.finditer(text))
+        text = body[:MAX_BODY].decode("latin-1").replace("\r\n", "\n")
+        lines = list(islice(_REQUEST_LINE.finditer(text), 100))
         for m, end in zip(lines, [*(n.start() for n in lines[1:]), len(text)]):
             head, _, rest = text[m.end():end].lstrip("\n").partition("\n\n")
             verb, target = m[0].split()[:2]
-            pairs = [(k, v) for k, c, v in (ln.partition(":") for ln in head.split("\n")) if c]
-            requests.append((verb, target, _fields(target, pairs, rest.encode("latin-1"))))
-    guesses, places, codes, changes = set(), [("the target", connect.rpartition("://")[2], False)], [], None
-    for verb, target, fields in requests:
-        login = f"{host}{_path(target)}"
-        tried = _tried(fields)
-        guesses |= {(login, _digest(v)) for _kind, v in tried}
-        guesses |= {(f"{host} (HTTP Basic)", _digest(v)) for v in _basic(fields)}
-        codes += [v for kind, v in tried if kind == "code"]
-        places += _places(fields)
-        changes = changes or _changes(verb, _path(target, fold=False), fields)
-    return Found(frozenset(guesses), tuple(dict.fromkeys(places)), tuple(dict.fromkeys(codes)), changes)
+            requests.append((verb, target, [(k, v) for k, c, v in (ln.partition(":") for ln in head.split("\n")) if c], rest.encode("latin-1")))
+    guesses, places, changes, fields = set(), [("the target", connect.rpartition("://")[2], False)], None, 0
+    unread = len(requests) > 100
+    for verb, target, pairs, content in requests:
+        pieces, large = _pieces(target, pairs, content)
+        login, secrets, variables = f"{host}{_path(target)}", [], {}
+        why = _path_changes(_path(target, fold=False))
+        for kind, items in pieces:
+            for r in seen.read(kind, items[:MAX_FIELDS]):
+                secrets += r.secrets
+                places += r.places
+                why = why or r.changes
+                variables.update(r.variables)
+                fields += r.fields
+            if kind == "header":
+                guesses |= {(f"{host} (HTTP Basic)", _digest(v)) for v in _basic(items)}
+        if variables:
+            given = [f._replace(name=variables[f.name]) for kind, items in pieces for i in items[:MAX_FIELDS]
+                     for f in _piece_fields(kind, i) if f.name in variables]
+            secrets += [_digest(v) for v in _tried(given)]
+        guesses |= {(login, v) for v in secrets}
+        changes = changes or (why if verb.strip().upper() == "POST" else None)
+        unread = unread or large or fields > MAX_FIELDS
+    return Found(frozenset(guesses), tuple(dict.fromkeys(places)), changes, _TOO_MUCH if unread else None)

@@ -727,6 +727,11 @@ def _limited(resp: httpx.Response, base_status: Optional[int] = None) -> bool:
     return resp.status_code == 429 or (resp.status_code == 503 != base_status and "retry-after" in resp.headers)
 
 
+def try_url(base: str, word: str, ext: str) -> str:
+    """The URL a content discovery asks for; the agent policy judges the same."""
+    return base + word + (("." + ext) if ext else "")
+
+
 async def discover(job: dict) -> None:
     from blackwall import db, httpsend
     lock = asyncio.Lock()
@@ -806,7 +811,7 @@ async def discover(job: dict) -> None:
         async def one(word: str, ext: str) -> None:
             if job["state"] != "running":
                 return
-            url = base + word + (("." + ext) if ext else "")
+            url = try_url(base, word, ext)
             async with sem:
                 if not _running(job):
                     return

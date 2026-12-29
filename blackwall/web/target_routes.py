@@ -196,14 +196,20 @@ def _start_js_crawl(c: "CrawlIn", u: httpx.URL) -> dict:
     return {"job_id": job_id, "engine": "browser"}
 
 
-@router.post("/api/target/discover")
-async def api_discover(d: DiscoverIn):
-    u = _target_url(d.base_url)
+def discover_base(url: str) -> str:
+    """The directory a content discovery starts from."""
+    u = httpx.URL(url.strip())
     path = u.raw_path.split(b"?", 1)[0].decode("ascii") or "/"      # as sent: %2F is no "/", %23 no fragment
     if not path.endswith("/"):
         # ".../file.ext" -> its directory; ".../dir" -> ".../dir/"
         path = path.rsplit("/", 1)[0] + "/" if "." in path.rsplit("/", 1)[-1] else path + "/"
-    base = str(u.copy_with(raw_path=path.encode("ascii"), fragment=None))
+    return str(u.copy_with(raw_path=path.encode("ascii"), fragment=None))
+
+
+@router.post("/api/target/discover")
+async def api_discover(d: DiscoverIn):
+    _target_url(d.base_url)
+    base = discover_base(d.base_url)
     try:
         words, exts = _discover_words(d)
     except ValueError as exc:

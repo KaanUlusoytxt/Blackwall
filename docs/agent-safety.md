@@ -42,7 +42,8 @@ can **not** change scope, the policy or approvals. Configure it on the **Agent a
 ### Conduct rules
 
 These rules do not rely on what a model promises or was told: the engine reads them off the concrete requests of
-`send_request`, `run_intruder`, `run_race`, `run_authz`, proof replays and agent-browser navigations before anything is sent.
+`send_request`, `run_intruder`, `run_race`, `run_authz`, proof replays, agent-browser navigations, every try of
+`discover_content` and the first page of `crawl` before anything is sent.
 Your own requests (the UI, the human token) are never judged or counted.
 
 - **Guessing passwords and codes (`password_guess`, default `ask`).** More than `password_guess_threshold` (default 20)
@@ -51,30 +52,37 @@ Your own requests (the UI, the human token) are never judged or counted.
   is judged as a whole before its first request. A value tried before is no new guess, and a call that was refused, is still
   waiting or certainly sent nothing does not count. After an approved list every further new value asks again. "One login" is
   the host and the path, whatever the spelling (`//Login/`, `/%6cogin`, query and `;` parameters ignored); HTTP Basic is one
-  login per host. Values are found by field name in the query, cookies, headers, forms, multipart, JSON, XML and GraphQL
-  (aliases and variables too). A field that sets a password (`new_password`, `confirm_password`) is no guess; a field named
+  login per host. Values are found by field name in the query, cookies, headers, forms, multipart, JSON (`{"password":
+  {"$in": [...]}}` too), XML and GraphQL (aliases and variables too). A field that sets a password (`new_password`, `confirm_password`) is no guess; a field named
   only `code` or `token` counts in a body when it holds 4 to 8 digits.
 - **Internal addresses (`internal_address`, default `ask`).** A request whose target, path, parameters, body, cookies or headers
   carry a loopback, private, link-local or cloud-metadata address, `localhost`, or an internal name (`*.internal`, `*.local`,
-  `http://redis:6379/`). Percent-encoding (also double), decimal, hex, octal and short IPv4, IPv6 forms, full-width digits,
+  `http://redis:6379/`, and without a scheme where the field asks for an address: `host=redis`, `url=db.corp:5432`). Percent-encoding (also double), decimal, hex, octal and short IPv4, IPv6 forms, full-width digits,
   `user@host` tricks, `nip.io`-like names, and gzip or chunked bodies are read as a server may read them. An address or name
   **listed in the scope** is not internal here, so a local lab works; when `127.0.0.1` is listed, `localhost` is meant too. Not
   judged: `Origin` and the headers that only say where a request comes from (`X-Forwarded-For: 127.0.0.1`), and `Host`, which has
   its own stricter rules above. This rule is about where the *target* is sent; where Blackwall itself connects is the
-  internal-address guard's, which no setting of this rule opens.
+  internal-address guard's, which no setting of this rule opens. When an approved Intruder call takes its payloads from the
+  answers (recursive grep), only the addresses the approval named may go out.
 - **Outside the scope.** Refused as before; now also counted (`out_of_scope`), once per call.
 - **Changing somebody's data (`unsafe_methods`).** The engine **cannot know whose data a request changes**, and does not claim to.
   It knows `DELETE` / `PUT` / `PATCH` and the unusual forms above, and a `POST` that says itself that it deletes: a path part
   like `/delete` or `/delete-account`, `_method=DELETE` / `PUT` / `PATCH`, `action=delete`, a GraphQL mutation `delete...`.
+  A 307 / 308 redirect that would carry a `POST` to such an address is not followed.
   **Any other `POST` (an edit, a transfer, a comment in another user's name) and a `GET` that changes something go without asking.**
   Use test accounts of your own; the rule never to touch real users' data is otherwise an instruction to the agent, not a lock.
+- **Too large to check.** A request with more than 1 MB of body (also after decompression) or 5000 fields is not read whole. It
+  is not let through on that account: it counts as `unsafe_method`, `password_guess` and `internal_address`, and the approval says why.
 
 **Counts.** `get_agent_status` shows `rules`: per category how many calls were `allowed` (ran, also after an approval), `asked`
 (a new approval was opened) and `refused`. All categories are in it. `blackwall hunt` writes it to `run.json` (`engine.rules`) and
 names what was held back at the end. One call can count in several categories; repeating a call whose approval is still open does
 not count again; calls over the budget are not in it. The audit row of a call names its categories. Passwords and codes are in
-neither: they are kept only as keyed digests in memory, and an approval shows them masked (a code only where it looks like one:
-3 to 12 letters or digits).
+neither: they are kept only as keyed digests in memory. An approval shows them masked, by the same field names, in the query, headers,
+forms, multipart, JSON, and in a GraphQL or XML body or a GraphQL query inside JSON. Only the field's own value is hidden, never the
+same word elsewhere, and a code only when it is one word of letters, digits, `-` and `_`. **Shown as it is**, because masking it could
+hide something else from you: a GraphQL variable under another name (`$q`), GraphQL, XML or JSON inside a form value, JSON inside a JSON string, a list
+in JSON that does not parse, a value over several lines, and the rest of a value after an `&`.
 
 **Limits of these rules.**
 
@@ -83,12 +91,17 @@ neither: they are kept only as keyed digests in memory, and an approval shows th
   has neither tool; for an agent that has them this is the open side.
 - Counts belong to the token and live in memory. *Reset budget* clears the counts shown, not the values tried; a new token
   (only a human can mint one) or a restart of the engine starts from zero.
+- Judged is the request as the agent wrote it, plus your global headers in `send_request`, `run_intruder` and `run_race`. Not judged: global
+  headers in the other calls, and anywhere what a session macro, the cookie jar or a plugin puts in when the request is sent.
+- Of a `crawl` only the first page is judged: a link or a form on a page can hold an internal address or a code. A followed redirect is
+  held to the scope and to `unsafe_methods`, not to the two rules on guessing and internal addresses.
 - Guessing is not noticed: spread over more than an hour (at most the threshold per hour and login), over other paths or host names
   that lead to the same login, with one password for many user names, in a field with an unusual name or in the path
   (`/verify/1234`), or in HTTP Digest, encrypted or hashed values.
 - Not noticed as internal: a public name whose DNS points inside, a redirect on another server, an address put together by the
-  target or written base64-encoded, in a signed token or in another encoding of the application, and a bare number, short IP or
-  one-word name in a field whose name does not suggest an address.
+  target or written base64-encoded, in a signed token or in another encoding of the application, a bare number, short IP or
+  name in a field whose name does not suggest an address, an IP in running text (it is found in a field named like an address or a
+  command, and in a value that begins with a shell separator), and an IP in a field named like a version.
 - A security test's payloads in a password field count as passwords, since the engine cannot tell them apart. Raise the threshold
   or choose `allow` for a target where that is acceptable.
 

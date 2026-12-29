@@ -408,11 +408,11 @@ async def _attack(job_id: str) -> None:
                         if job["recursive"] and any("\r" in v or "\n" in v for v in values):
                             raise PermissionError("agent policy: a recursive grep payload contains a line break; "
                                                   "request not sent")
-                    if job["agent"] and job["recursive"] and not job["allow_internal"]:       # judged only without that payload
+                    if job["agent"] and job["recursive"] and job["allow_internal"] is not None:       # judged only without that payload
                         fact = agentpolicy._fact_from_text(concrete, f"{job['scheme']}://{job['host']}:{job['port']}")
-                        if agentpolicy.internal([fact]):
+                        if not job["allow_internal"].issuperset([*agentpolicy.internal([fact]), fact["found"].unread]):
                             raise PermissionError("agent policy: a recursive grep payload points the target at an internal "
-                                                  "address and this call was not approved for one; request not sent")
+                                                  "address that this call was not approved for, or is too large to check; request not sent")
                     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
                     why = _not_as_written(concrete)
                     if why and job["http2"]:
@@ -500,6 +500,8 @@ async def _attack(job_id: str) -> None:
                     raise
                 except Exception as exc:
                     result["error"] = f"{type(exc).__name__}: {exc}"
+                    if job["agent"] and isinstance(exc, config.OutOfScope) and not wire["sent"]:
+                        agentpolicy.note_out_of_scope()
                     if (took := getattr(exc, "bw_elapsed", None)) is not None:     # None: it was never sent
                         result["duration_ms"] = took * 1000.0
                     if wire["tries"] == 1 and isinstance(exc, _NOT_CONNECTED):
@@ -655,13 +657,13 @@ async def api_intruder_start(cfg: IntruderStart):
         # may sit in the Host header); a template whose Host lines hold no payload position is judged here first
         hostguard.permit(cfg.allow_foreign_host)
         _intruder_template_names(cfg, segments, defaults)
-    allow_unsafe = allow_internal = True
+    allow_unsafe, allow_internal = True, None           # None: any; else the internal addresses the call was judged with
     if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
         try:
             facts = agentpolicy._plan_intruder(cfg)[1]
             allow_unsafe = any(f["unsafe"] for f in facts)
-            allow_internal = (agentpolicy.policy()["approval"]["internal_address"] == "allow"
-                              or recursive and bool(agentpolicy.internal(facts)))
+            if recursive and agentpolicy.policy()["approval"]["internal_address"] != "allow":
+                allow_internal = {*agentpolicy.internal(facts), None, *(f["found"].unread for f in facts)}
         except agentpolicy.BadArgs as exc:
             raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))

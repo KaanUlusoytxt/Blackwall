@@ -557,7 +557,7 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
     value = cookies.header_for(nxt.url)
     if value:
         headers.append((b"Cookie", value))
-    if _agent_must_ask(req, nxt.method, headers):
+    if _agent_must_ask(req, nxt, headers):
         resp.extensions["bw_redirect_note"] = ("redirect not followed: it would repeat a state-changing request at an "
                                                "address nobody approved; send that one as a call of its own")
         return None
@@ -565,15 +565,17 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
     return nxt
 
 
-def _agent_must_ask(req: httpx.Request, method: str, headers: list) -> bool:
+def _agent_must_ask(req: httpx.Request, nxt: httpx.Request, headers: list) -> bool:
     """Is this hop of an agent's request one that needs an approval of its own (``unsafe_methods``)? The approval of the
     first request covers that one only. A macro's steps are the human's."""
     from blackwall import agentpolicy, netguard
     if not netguard.agent_ctx.get() or req.extensions.get("bw_tool") == "macro":
         return False
     pairs = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in headers]
-    return bool(agentpolicy.method_is_unsafe(method) or agentpolicy.override_unsafe(pairs)) \
-        and agentpolicy.policy()["approval"]["unsafe_methods"] != "allow"
+    url = nxt.url
+    return agentpolicy.policy()["approval"]["unsafe_methods"] != "allow" and bool(
+        agentpolicy.method_is_unsafe(nxt.method) or agentpolicy.override_unsafe(pairs)
+        or agentpolicy.inspect(nxt.method, f"{url.scheme}://{url.netloc.decode('ascii')}", (str(url), pairs, nxt.content)).changes)
 
 
 def _too_many(client, history: list, nxt: httpx.Request) -> None:

@@ -7,7 +7,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
-from blackwall.agentpolicy.conduct import _REQUEST_LINE
+from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen
 from blackwall.agentpolicy.facts import (
     _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target,
 )
@@ -238,7 +238,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     shown: dict = {True: set(), False: set()}
     extras, adds = _Extras("intruder", m.use_jar, m.follow_redirects), {}
     refused: Optional[list] = None if rec else []
-    salt = uuid.uuid4().hex
+    salt, seen = uuid.uuid4().hex, Seen()
     for n, values in enumerate(cases):
         concrete = intruder_routes._concrete(segments, values, in_body)
         if refused is not None:             # until one request can be sent
@@ -249,7 +249,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
             connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
         except ValueError:
             pass
-        fact = _fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2)
+        fact = _fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2, seen=seen)
         if rec:
             if n == 0:      # does the target's answer decide the password or code? Then every request tries another one
                 one, two = (_fact_from_text(intruder_routes._concrete(segments, [v], in_body), connect)["found"].guesses

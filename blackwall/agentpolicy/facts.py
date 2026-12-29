@@ -86,17 +86,16 @@ def override_unsafe(headers) -> Optional[str]:
     return None
 
 
-def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), raw=None) -> dict:
+def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), raw=None, seen=None) -> dict:
     """One concrete request as the human will read it. ``unsafe``: a state-changing method, OR something that
     can put more on the wire than its first line says (the verbatim path, Transfer-Encoding). ``raw``: its
     (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary. A planner may set
     ``adds``: what the engine does beyond these bytes when it sends (``send_plan._Extras``); it does not make a request
     state-changing. ``found``: what
-    ``conduct`` read in it, as unmasked as ``raw`` and for the same few readers."""
+    ``conduct`` read in it (``seen``: what it already read for this plan)."""
     why = list(why)
-    found = inspect(method or "", connect, raw) if raw else Found()
-    if found.changes:
-        why.append(found.changes)
+    found = inspect(method or "", connect, raw, seen) if raw else Found()
+    why += [w for w in (found.changes, found.unread) if w]
     framing = []
     for k, v in headers or ():
         n = str(k).strip().lower()
@@ -140,7 +139,7 @@ def _split_breaks(headers) -> tuple[list, list[str]]:
     return out, why
 
 
-def _fact_from_text(text: str, connect: str, why=(), cfg: Optional[dict] = None, breaks: bool = True) -> dict:
+def _fact_from_text(text: str, connect: str, why=(), cfg: Optional[dict] = None, breaks: bool = True, seen=None) -> dict:
     """A concrete request text (Intruder / Race): read with the parser the engine sends with. ``breaks``: a line break
     inside a header can go out (``_split_breaks``); the HTTP/1.1 client refuses such a request."""
     from blackwall import httpsend, tools
@@ -150,13 +149,13 @@ def _fact_from_text(text: str, connect: str, why=(), cfg: Optional[dict] = None,
         method, path, headers, body = tools.parse_request(text)
     except ValueError:
         return _fact(line.split(None, 1)[0] if line.split() else "", line, connect, 0, [],
-                     list(why) + ["unparseable request (the engine refuses it)"], (connect, [], norm.encode("utf-8", "replace")))
+                     list(why) + ["unparseable request (the engine refuses it)"], (connect, [], norm.encode("utf-8", "replace")), seen)
     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body)) or b""      # as Intruder / Race send it
     headers = _as_sent(headers, body, cfg)
     if breaks:
         headers, more = _split_breaks(headers)
         why = [*why, *more]
-    return _fact(method, line, connect, len(body), headers, why, (_full_url(connect, path), headers, body))
+    return _fact(method, line, connect, len(body), headers, why, (_full_url(connect, path), headers, body), seen)
 
 
 def _full_url(connect: str, target: str) -> str:

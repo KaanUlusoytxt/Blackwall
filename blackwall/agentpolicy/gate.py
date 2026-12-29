@@ -119,7 +119,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
         now = time.time()
         over = over_limit(run.tried, d.get("guesses") or frozenset(), appr["password_guess_threshold"], now)
         if over:
-            d["categories"] = [*d["categories"], "password_guess"]
+            d["categories"] = list(dict.fromkeys([*d["categories"], "password_guess"]))
             d["detail"] = [f"PASSWORD / CODE GUESSING: {new} new value(s) for {clean_text(redact(login, 200))}, {old} tried in the "
                            f"last hour (asked above {appr['password_guess_threshold']})" for login, old, new in over[:20]] \
                 + list(d.get("detail") or ())

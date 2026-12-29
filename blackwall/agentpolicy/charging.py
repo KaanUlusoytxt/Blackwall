@@ -42,7 +42,8 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     inside = internal(facts)
     if inside:
         detail.insert(0, f"INTERNAL ADDRESS: {'; '.join(inside[:20])}")
-    d = {"cost": cost, "categories": ["unsafe_method"] * bool(unsafe) + ["internal_address"] * bool(inside),
+    unread = any(f["found"].unread for f in facts)
+    d = {"cost": cost, "categories": ["unsafe_method"] * bool(unsafe) + ["password_guess"] * unread + ["internal_address"] * bool(inside or unread),
          "guesses": frozenset().union(*(f["found"].guesses for f in facts)), "job": False, "detail": detail,
          "shown": facts, "count": len(facts),
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],

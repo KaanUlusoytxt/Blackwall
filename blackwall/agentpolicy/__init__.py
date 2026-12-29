@@ -67,7 +67,7 @@ from blackwall.agentpolicy.runs import (
     _approvals, _ended, MAX_ENDED, MAX_OWNED, set_job_lookup, set_job_canceller, _mark_ended, cancel_jobs,
     _cancel, get_run, reset_run, drop_run, _running_jobs, refund, over, note, take_back,
 )
-from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, guessable, inspect, internal, mask_codes, over_limit
+from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, concealed, guessable, inspect, internal, over_limit
 from blackwall.agentpolicy.facts import (
     _engine, _json, _int, _read_model, _METHOD_TOKEN, method_is_unsafe, _FRAMING, OVERRIDE_HEADERS,
     override_unsafe, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,
@@ -92,7 +92,7 @@ from blackwall.agentpolicy.approvals import (
     status, all_runs, fingerprint, _public, _sweep, list_approvals, decide, forget_project, _approval_for, _prune_approvals,
 )
 from blackwall.agentpolicy.audit import (
-    audit_extra, audit_host, audit_replays, AUDIT_SCHEMA, _schema_ready, _ensure_schema, _audit_insert,
+    audit_extra, audit_host, audit_replays, note_out_of_scope, AUDIT_SCHEMA, _schema_ready, _ensure_schema, _audit_insert,
     _insert_row, _audit_update, audit_rows, refused_names,
 )
 from blackwall.agentpolicy import goals

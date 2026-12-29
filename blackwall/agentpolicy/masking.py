@@ -78,6 +78,10 @@ def is_password_field(name: str) -> bool:
     return re.sub(r"[\s_.\-]", "", name).lower() in PASSWORD_FIELDS
 
 
+def _named_password(name: str, _value: Optional[str] = None) -> bool:
+    return is_password_field(name)
+
+
 def _part_name(header: str, named) -> Optional[str]:
     for quoted, bare in _PART_NAME_RE.findall(header):
         if named(name := quoted or bare.rpartition("''")[2]):
@@ -85,11 +89,11 @@ def _part_name(header: str, named) -> Optional[str]:
     return None
 
 
-def _mask_multipart(text: str, masked: list[str], named=is_password_field, *, value=None, rest=None,
+def _mask_multipart(text: str, masked: list[str], named=_named_password, *, value=None, rest=None,
                     one_line: bool = False) -> str:
     """The value of every multipart part named like a password (``named``) replaced by MASK (names added to ``masked``).
     ``value`` masks the value of another part, each by itself, and ``rest`` what stands around the values.
-    ``one_line``: only the first line of a password is replaced and nothing left out.
+    ``one_line``: only the first line of a password is replaced and nothing left out, and ``named`` is asked about it too.
     One pass over the lines: the text is the target's choice, and a regex over whole parts can take minutes."""
     if "form-data" not in text.lower():
         return rest(text) if rest else text
@@ -111,7 +115,9 @@ def _mask_multipart(text: str, masked: list[str], named=is_password_field, *, va
                 if field is None:
                     piece.append(line)
                     continue
-                if bare and field:
+                if bare and field and one_line and not named(field, bare):
+                    out.append(line)
+                elif bare and field:
                     masked.append(field)
                     out.append(MASK + line[len(bare):])
                     field = ""                      # its other lines are left out
@@ -192,8 +198,9 @@ def _nested(text: str, masked: list[str], depth: int) -> str:
     return out or ""
 
 
-def _mask_json(text: str, depth: Optional[int]) -> Optional[tuple[str, list[str]]]:
-    """A body that is one JSON document. None when it is not. ``depth`` None: its strings are not looked into."""
+def _mask_json(text: str, depth: Optional[int], named=_named_password) -> Optional[tuple[str, list[str]]]:
+    """A body that is one JSON document. None when it is not. ``depth`` None: its strings are only looked into for
+    what ``_mask_literals`` finds. ``named``: is the value of this name one to mask?"""
     stripped = text.strip()
     if stripped[:1] not in ("{", "["):
         return None
@@ -213,13 +220,16 @@ def _mask_json(text: str, depth: Optional[int]) -> Optional[tuple[str, list[str]
     def walk(node, field: Optional[str]):
         """``field``: the password field this node sits under (everything below it is masked)."""
         if isinstance(node, dict):
-            return {k: walk(v, field or (k if is_password_field(k) else None)) for k, v in node.items()}
+            return {k: walk(v, k if named(k) and (field is None or depth is None) else field) for k, v in node.items()}
         if isinstance(node, list):
             return [walk(v, field) for v in node]
-        if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) and node != "":
+        if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) and node != "" \
+                and named(field, str(node)):
             masked.append(field)
             return MASK
-        return _nested(node, masked, depth) if depth is not None and isinstance(node, str) else node
+        if not isinstance(node, str):
+            return node
+        return _mask_literals(node, masked, named) if depth is None else _nested(node, masked, depth)
 
     out = walk(data, None)
     if not masked:              # of two equal keys the parser keeps the last: the first is looked for in the text
@@ -256,9 +266,9 @@ def _mask_plain(text: str, depth: int) -> tuple[str, list[str]]:
     return (out, sorted(set(masked))) if masked else (text, [])
 
 
-def _json_pairs(text: str, masked: list[str]) -> str:
+def _json_pairs(text: str, masked: list[str], named=_named_password) -> str:
     def pair(m: re.Match) -> str:
-        if is_password_field(m.group(1)) and m.group(3):
+        if m.group(3) and named(m.group(1), m.group(3)):
             masked.append(m.group(1))
             return f'"{m.group(1)}"{m.group(2)}"{MASK}"'
         return m.group(0)
@@ -424,34 +434,62 @@ def _mask_text(text: str, masked: list[str]) -> str:
     return "".join(out) + text[done:] if out else text
 
 
-def mask_named(text: str, multipart: bool = False) -> tuple[str, list[str]]:
+_GRAPHQL_RE = re.compile(r"\s*(?:\{|#|(?:query|mutation|subscription|fragment)\b(?!\s*=))")
+_LITERAL = r'"""[^"\r\n]*+"""|"(?:[^"\\\r\n]|\\.)*+"'
+# strings and comments are passed over whole: a label inside one is no label
+_ARGUMENT_RE = re.compile(rf"#[^\r\n]*+|(?<![\w$])(?P<name>\w{{1,64}}+)(?P<sep>\s*+:\s*+)(?P<value>{_LITERAL})|{_LITERAL}")
+_XML_TEXT_RE = re.compile(r"(<(?:[\w.\-]{1,64}+:)?([\w.\-]{1,64}+)(?:\s[^<>]{0,1024}+)?>)([^<>&\r\n]++|<!\[CDATA\[[^<>&\]\r\n]*+\]\]>)(?=</)")
+
+
+def _mask_literals(text: str, masked: list[str], named) -> str:
+    """The narrow rules for a GraphQL document or XML: a string literal given to an argument, or the text of an element,
+    of such a name, on one line. Each is read as the target reads it, so nothing around the value goes with it."""
+    def argument(m: re.Match) -> str:
+        value, amp, rest = (m["value"] or "").strip('"').partition("&")         # (in a form another field follows it)
+        if not value or not named(m["name"], value):
+            return m[0]
+        masked.append(m["name"])
+        return f'{m["name"]}{m["sep"]}"{MASK}{amp}{rest}"'
+
+    def element(m: re.Match) -> str:
+        if not m[3].strip() or not named(m[2], m[3].removeprefix("<![CDATA[").removesuffix("]]>")):
+            return m[0]
+        masked.append(m[2])
+        return m[1] + MASK
+    if text.lstrip()[:1] == "<":
+        return _XML_TEXT_RE.sub(element, text)
+    return _ARGUMENT_RE.sub(argument, text) if _GRAPHQL_RE.match(text) else text
+
+
+def mask_named(text: str, multipart: bool = False, named=_named_password) -> tuple[str, list[str]]:
     """The narrow rules, for the human who is asked to approve a request (``approvalview``): the values of JSON keys, form
     fields and multipart parts named like a password, one field of a form at a time. Whatever else a request says about
     passwords stays readable, so that an agent cannot hide a part of it behind one: of a password with an "&" outside
     JSON only the part before it is masked, for a target may read the rest as a field of its own. ``multipart``: the
-    request says it is one, so an "&" separates nothing."""
-    if done := _mask_json(text, None):
+    request says it is one, so an "&" separates nothing. ``named(name, value)``: which fields (``conduct.concealed``)."""
+    if done := _mask_json(text, None, named):
         return done
     masked: list[str] = []
     if multipart:
-        return _mask_multipart(text, masked, one_line=True), sorted(set(masked))
-    out = [_mask_multipart(_json_pairs(part, masked), masked, one_line=True) for part in text.split("&")]
-    return _form_pairs("&".join(out), masked), sorted(set(masked))
+        return _mask_multipart(text, masked, named, one_line=True), sorted(set(masked))
+    text = _mask_literals(text, masked, named)
+    out = [_mask_multipart(_json_pairs(part, masked, named), masked, named, one_line=True) for part in text.split("&")]
+    return _form_pairs("&".join(out), masked, named), sorted(set(masked))
 
 
-def _form_pairs(text: str, masked: list[str]) -> str:
+def _form_pairs(text: str, masked: list[str], named=_named_password) -> str:
     def pair(m: re.Match) -> str:
-        if is_password_field(name := unquote_plus(m.group(1))) and m.group(2):
+        if m.group(2) and named(name := unquote_plus(m.group(1)), unquote_plus(m.group(2))):
             masked.append(name)
             return f"{m.group(1)}={MASK}"
         return m.group(0)
     return _FORM_PAIR_RE.sub(pair, text)
 
 
-def mask_query(url: str) -> str:
+def mask_query(url: str, named=_named_password) -> str:
     """``mask_named`` for a URL: the values of the query's own fields."""
     head, mark, query = url.partition("?")
-    return head + mark + _form_pairs(query, [])
+    return head + mark + _form_pairs(query, [], named)
 
 
 def mask_url(url: Optional[str]) -> Optional[str]:

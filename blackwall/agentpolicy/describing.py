@@ -60,6 +60,7 @@ def _exploit_fact(m, action: str) -> dict:
 def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
+    planned: list[dict] = []                    # the requests of a crawl / discovery known before it runs
     shown: Optional[list[dict]] = None          # concrete requests of a call without ``facts``, for the human's view
     detail: list[str] = []
     refused: Optional[str] = None               # why the engine will refuse the call, known before a human is asked
@@ -93,7 +94,9 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         shown = [_fact("GET", "", _url_target(u), 0, (), raw=(u, [], b""))
                  for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
     elif tool in ("crawl", "discover_content"):
-        cost, summ = _plan_target(tool, m, b)
+        cost, summ, planned = _plan_target(tool, m, b)
+        shown = [f for f in planned if f["found"].guesses or f["found"].unread or f["found"].places[1:]][:20]     # what there is to judge
+        shown = shown or (planned[:1] if internal(planned[:1]) else [])
         extras = _Extras("crawler" if tool == "crawl" else "discovery", None)
         names = [clean_text(k, 60) for k, _ in config.active_headers(extras.cfg)]
         detail = [f"  + {n}" for n in extras.notes(str(b.get("start_url") or b.get("base_url") or "").strip(), ())
@@ -150,12 +153,15 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cats.append("foreign_host")
         summ = {**summ, "allow_foreign_host": True}
     # what the requests themselves do (``conduct``); a probe and the exploit server carry nothing to the target
-    conduct = facts if facts is not None else shown if tool == "run_authz" or tool.startswith("browser_") else None
+    conduct = facts if facts is not None else shown if tool == "run_authz" or tool.startswith("browser_") else planned
+    if any(f["found"].unread for f in conduct or ()):
+        cats += ["password_guess", "internal_address"]
     guesses = frozenset().union(*(f["found"].guesses for f in conduct or ()))         # judged with the earlier ones (``_decide``)
     if inside := internal(conduct or ()):
         cats.append("internal_address")
         detail = [f"INTERNAL ADDRESS: {'; '.join(inside[:20])}" + (f" and {len(inside) - 20} more" if len(inside) > 20 else ""),
                   *detail]
+    cats = list(dict.fromkeys(cats))
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
         cats.append("large_job")

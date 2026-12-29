@@ -5,7 +5,8 @@ import re
 from typing import Any, Optional
 
 from blackwall.agentpolicy.base import BadArgs, RuleRefused
-from blackwall.agentpolicy.facts import _engine
+from blackwall.agentpolicy.conduct import Seen
+from blackwall.agentpolicy.facts import _engine, _fact, _url_target
 from blackwall.agentpolicy.masking import _url_summary
 from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS
 
@@ -110,8 +111,14 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
     return None
 
 
-def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
-    """(cost, summary) of an agent crawl / content discovery; RuleRefused if the agent rules refuse it."""
+def _gets(urls: list[str]) -> list[dict]:
+    seen = Seen()
+    return [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
+
+
+def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
+    """(cost, summary, the requests known now) of an agent crawl / content discovery; RuleRefused if the agent rules refuse
+    it. Known are the first page of a crawl and every try of a discovery; not the links a crawl finds."""
     if tool == "crawl":
         why = crawl_refusal(b)
         if why:
@@ -119,7 +126,9 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
         cost = crawl_cost(b)
         return cost, {"start_url": _url_summary(b.get("start_url") or ""), "max_pages": b.get("max_pages"),
                       "max_depth": b.get("max_depth"), "robots": bool(b.get("robots")),
-                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost}
+                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost}, _gets([str(b.get("start_url") or "").strip()])
+    import httpx
+    from blackwall import target
     try:
         words, exts = _engine()._discover_words(m)
     except ValueError as exc:
@@ -128,5 +137,10 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict]:
     if why:
         raise RuleRefused(why)
     cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
+    from blackwall.web.target_routes import discover_base
+    try:
+        base = discover_base(b.get("base_url") or "")
+    except (httpx.InvalidURL, ValueError) as exc:
+        raise BadArgs(f"base_url: {exc}")
     return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
-                  "words": len(words), "extensions": exts[:10], "max_requests_est": cost}
+                  "words": len(words), "extensions": exts[:10], "max_requests_est": cost}, _gets([target.try_url(base, w, e) for e in exts for w in words])
