@@ -148,6 +148,7 @@ points at the gate, which puts the real credential on the requests it lets throu
   credentials are passed as they are, and its host has to be in the scope or in `cage_allow_hosts`.
 - Each request that is sent is one line in `model-gate.log` in Blackwall's data directory (time, model, status, sizes; no
   content). So is each refusal, with its reason; after 200 that were not sent, only every 100th of those is logged.
+- An error answer of the API that quotes your real key reaches the cage without it.
 - The real files are hidden in the cage wherever they lie: your home directory (without a usable `$HOME`, the one of your
   account), `CLAUDE_CONFIG_DIR`, the `--home-from` directory and the targets of links. If `$HOME` names another directory, the
   `.claude` of your account's own home is hidden, and all of that home when a key lies in its `.claude.json`. Under `--ro`,
@@ -259,6 +260,7 @@ Hardening inside:
   human token readable, which lets the agent rewrite its own scope: unsafe.
 - **Environment**: by default the command inherits **your whole environment** (minus the Blackwall tokens,
   `SSH_AUTH_SOCK`, `DBUS_*`, `XDG_RUNTIME_DIR`, `DISPLAY`, `WAYLAND_DISPLAY`, `TMUX*`, GPG variables),
+  without the keys of other [model providers](#another-model-provider) (`DEEPSEEK_API_KEY`; the cage says so) and
   with placeholders for Anthropic credentials (a variable that holds a copy of one is dropped, and named). That still
   hands it any `GH_TOKEN`, cloud key or similar in your shell, which it can put into its requests. To pass only what it
   needs, use an allow-list: `--env-keep ANTHROPIC_API_KEY` (repeatable) or `--clean-env`; the cage then passes only
@@ -407,24 +409,32 @@ blackwall hunt https://target.example/ --provider deepseek --model deepseek-flas
 ```
 
 **What the agent reads goes to that provider**: the target's answers, and sessions and personal data in them. Hunt says so at
-the start. Check that your permission to test and the program's rules allow it.
+the start. Check that your permission to test and the program's rules allow it. Claude Code also sends it a session id, a random
+device id, the operating system and the path of the run's work directory.
 
 - **Keys stay apart.** The provider's key is read from its own variable only and goes to its own address only; `ANTHROPIC_API_KEY`
   or a Claude login is never used for it, nor the other way round. An Anthropic key in `DEEPSEEK_API_KEY` is refused. As always the
   cage holds a placeholder.
 - **The model gate stays on**, with the same allow-list. It takes the one model you named and sends it to the one address in
   `blackwall/providers.py`. Claude names and aliases (`sonnet`) are refused: DeepSeek would answer them with a model of its own
-  choice, without a word. Every model Claude Code uses on the side is set to yours. The names the provider puts in its answers are
+  choice, without a word; a known name in other letter case is refused with the right one. Every model Claude Code uses on the side is set to yours. The names the provider puts in its answers are
   in `run.json` (`model_gate.usage.answered_by`). The run does not start while `cage_allow_hosts` or TLS pass-through opens a tunnel
   to the provider; one you add during the run is not noticed. With the provider in your scope the cage warns, as for Anthropic.
 - **`count_tokens`** is answered by the gate with "not found" (DeepSeek documents none); Claude Code then estimates.
 - **A refusal ends the run.** No other model is asked and no new attempt starts. The run ends with `error` and says that the provider
-  declined, for `stop_reason: "refusal"` and for DeepSeek's `400 Content Exists Risk`. (After a `stop_reason` refusal Claude Code
-  itself asks the same model once more, as it does with Claude.) A model that says no in its own words is not recognised.
+  declined, for `stop_reason: "refusal"` and for DeepSeek's `400 Content Exists Risk`. After that `400` the gate sends nothing more in
+  this run (Claude Code would try again); after a `stop_reason` refusal Claude Code asks the same model once more, as it does with
+  Claude. A model that says no in its own words is not recognised.
 - **The cost is an estimate**, marked so in `run.json` (`cost_kind: "estimate"`), the report and the summary. The gate counts the
-  tokens the answers report and takes the highest published rate of the day (`prices` in `run.json`, with their date); an answer
-  that reports none is counted high, from its size. `--max-usd` is held against it: once it is reached the gate takes no further
-  request (the last one may go over). Your bill is what the provider says. For a model without a price in `providers.py` the cost
+  tokens the answers report and takes the highest published rate of the day (`prices` in `run.json`, with their date). An answer
+  that does not report them, or reports far too few output tokens for what came, is counted high, from its size, up to its `max_tokens`
+  (`model_gate.usage.answers_without_usage`); a packed answer is refused and counted with its whole `max_tokens`. When no answer
+  comes at all, or the connection ends before it, only the input is counted: what the provider bills for such a request can be more.
+  Your bill is what the provider says.
+- **`--max-usd` can be passed by one request.** The gate sends one request at a time, knows its cost before the next, and sends
+  none once the limit is reached. One request asks for at most 64,000 output tokens (the gate refuses more; Claude Code asks for
+  32,000). With a full context of 1M tokens that is at most about 0.38 USD over the limit on `deepseek-flash` and 1.57 USD on
+  `deepseek-v4-pro`, usually a few cents. Not in this: what is billed for requests without an answer (above). For a model without a price in `providers.py` the cost
   is `unknown`, `--max-usd` is refused, and the run has no cost limit: turns, time and the gate's request limit still hold.
 
 **Not tried:** all this was tested with the real Claude Code against a local stand-in, not with DeepSeek itself. Not known, among

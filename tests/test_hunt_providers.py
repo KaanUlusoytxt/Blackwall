@@ -4,11 +4,16 @@ The rules and the arithmetic on their own, then whole hunts: the real agent, SDK
 in the provider's place. No key of the machine is used and nothing leaves it."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import gzip
+import http.server
 import json
 import os
 import re
 import socket
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +48,12 @@ def test_the_table():
 def test_a_claude_name_is_not_sent_elsewhere(model):
     with pytest.raises(cage.CageError):
         hunt.resolve_provider("deepseek", model, environ={"DEEPSEEK_API_KEY": DS_KEY})
+
+
+def test_a_name_in_other_letter_case_is_refused_with_the_right_one():
+    for model in ("DeepSeek-Flash", "DEEPSEEK-FLASH[1m]"):
+        with pytest.raises(cage.CageError, match="the name is deepseek-flash"):
+            hunt.resolve_provider("deepseek", model, environ={"DEEPSEEK_API_KEY": DS_KEY})
 
 
 def test_the_provider_takes_its_own_key_and_a_limit_needs_a_price():
@@ -96,8 +107,8 @@ def gate(api, tmp_path):  # noqa: F811
         g.close()
 
 
-def ask(g, method="POST", path="/v1/messages?beta=true", model=FLASH, key=PH, stream=True, text="hi") -> tuple[int, str]:
-    body = json.dumps({"model": model, "max_tokens": 5, "stream": stream, "messages": [{"role": "user", "content": text}]})
+def ask(g, method="POST", path="/v1/messages?beta=true", model=FLASH, key=PH, stream=True, text="hi", most=5) -> tuple[int, str]:
+    body = json.dumps({"model": model, "max_tokens": most, "stream": stream, "messages": [{"role": "user", "content": text}]})
     body = body if method == "POST" else ""
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(10)
@@ -179,6 +190,187 @@ def test_the_meter_reads_streams_in_any_pieces_and_plain_answers(size):
     for junk in (b"data: {\"usage\"", b"data: [\"usage\"]\n", b'data: {"type":"message_delta","usage":{"output_tokens":-5}}\n',
                  b'data: {"type":"message_delta","usage":{"output_tokens":true}}\n', b'data: ' + b'[' * 5000 + b'"usage"\n'):
         assert tokens(True, junk)[1] is False
+
+
+def metered(up, *events, size=10_000, stream=True):
+    data = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() if stream else json.dumps(events[0]).encode()
+    m = model_gate._Meter(stream)
+    for i in range(0, len(data), size):
+        m.feed(data[i:i + size])
+    return m.tokens(up, len(data))
+
+
+START = {"type": "message_start", "message": {"model": "m", "usage": {"input_tokens": 1000, "output_tokens": 1}}}
+WORDS = [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "word "}}] * 2000
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"input_tokens": 1000}, *({"output_tokens": v} for v in (
+    None, -5, 2000.0, "2000", True, 10**9, 0, 1, 40))])
+def test_output_the_closing_event_does_not_tell_is_not_free(usage):
+    got, told = metered(300, START, *WORDS, {"type": "message_delta", "delta": {}, "usage": usage})
+    assert not told and got["output"] >= 2000 and got["input"] == 1000
+    got, told = metered(300, {"type": "message", "content": [{"type": "text", "text": "word " * 2000}],
+                              "usage": {"input_tokens": 1000, **(usage or {})}}, stream=False)
+    assert not told and got["output"] >= 2000
+
+
+def test_a_plausible_count_is_taken_as_it_is():
+    end = {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 2000}}
+    assert metered(300, START, *WORDS, end) == ({"input": 1000, "cache_read": 0, "output": 2000}, True)
+    none = {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 0}}
+    m = model_gate._Meter(True, 700)                                # never more than the request allowed
+    assert m.tokens(300, 100_000)[0]["output"] == 700
+    assert metered(300, START, none)[1] is True                     # an answer without content
+    assert metered(300, START, {"type": "content_block_delta", "delta": {"partial_json": "x" * 9000}}, none)[0]["output"] > 2000
+
+
+class Raw:
+    """A provider that answers with exactly these bytes, in these pieces."""
+
+    def __init__(self, status, pieces, *headers, hold=None):
+        self.n = self.most = now = 0
+        lock = threading.Lock()
+        outer = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self):  # noqa: N802
+                nonlocal now
+                self.rfile.read(int(self.headers["content-length"]))
+                with lock:
+                    outer.n, now = outer.n + 1, now + 1
+                    outer.most = max(outer.most, now)
+                if hold:
+                    hold.wait(5)
+                with lock:
+                    now -= 1
+                self.send_response(status)
+                for k, v in (("content-type", "application/json"), ("transfer-encoding", "chunked"), *headers):
+                    self.send_header(k, v)
+                self.end_headers()
+                for p in pieces:
+                    self.wfile.write(b"%x\r\n%b\r\n" % (len(p), p))
+                    self.wfile.flush()
+                    time.sleep(0.02)
+                self.wfile.write(b"0\r\n\r\n")
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+
+@pytest.fixture
+def raw(gate, api):  # noqa: F811
+    made = []
+
+    def start(*a, **kw):
+        s = Raw(*a, **kw)
+        made.append(s)
+        api.base = s.base
+        return s
+    yield start
+    for s in made:
+        s.srv.shutdown()
+        s.srv.server_close()
+
+
+def test_requests_at_the_same_time_pass_the_limit_by_one_at_most(raw, gate):
+    hold = threading.Event()
+    usage = {"input_tokens": 1_000_000, "output_tokens": 60_000}
+    srv = raw(200, [json.dumps({"type": "message", "content": [], "usage": usage}).encode()], hold=hold)
+    g = gate(max_usd=0.01)
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(ask(g, stream=False, most=64_000)[0])) for _ in range(12)]
+    for t in threads:
+        t.start()
+    time.sleep(0.5)
+    hold.set()
+    for t in threads:
+        t.join()
+    assert srv.n == srv.most == 1 and sorted(got) == [200] + [403] * 11
+    assert g.stats["usage"]["cost_usd"] == pytest.approx(0.3 + 0.072)
+
+
+def test_closing_waits_for_the_count_of_a_request_on_its_way(raw, gate):
+    hold = threading.Event()
+    srv = raw(200, [b"{}"], hold=hold)
+    g = gate()
+    t = threading.Thread(target=silent, args=(g,))
+    t.start()
+    while not srv.n:
+        time.sleep(0.01)
+    start = time.monotonic()
+    g.close()
+    used = g.stats["usage"]
+    assert time.monotonic() - start < 3 and used["tokens"]["input"] > 0 and used["answers_without_usage"] == 1
+    hold.set()
+    t.join()
+
+
+def silent(g):
+    with contextlib.suppress(OSError, IndexError):      # (cut off without an answer)
+        ask(g)
+
+
+def test_the_output_of_one_request_is_bounded(api, gate):  # noqa: F811
+    g = gate()
+    assert ask(g, most=32_000)[0] == 200 and ask(g, most=model_gate.MAX_OUTPUT)[0] == 200
+    for most in (model_gate.MAX_OUTPUT + 1, 0, -1):
+        status, text = ask(g, most=most)
+        assert status == 400 and "max_tokens" in text
+    assert len(api.seen) == 2
+
+
+def test_a_packed_answer_is_refused_and_counted_in_full(raw, gate):
+    raw(200, [gzip.compress(b"data: {}")], ("content-encoding", "gzip"))
+    g = gate()
+    assert ask(g, most=32_000)[0] == 502
+    used = g.stats["usage"]
+    assert used["tokens"]["output"] == 32_000 and used["answers_without_usage"] == 1
+
+
+def test_nothing_is_sent_after_the_provider_declined(raw, gate):
+    srv = raw(400, [b'{"error":{"message":"Content Exi', b'sts Risk"}}'])
+    g = gate()
+    assert ask(g)[0] == 400
+    for _ in range(2):
+        status, text = ask(g)
+        assert status == 400 and "Content Exists Risk" in text and "no further one" in text
+    assert srv.n == 1
+    srv = raw(400, [b'{"error":{"message":"bad field"}}'])          # any other 400 is no refusal
+    g = gate()
+    ask(g)
+    ask(g)
+    assert srv.n == 2
+
+
+@pytest.mark.parametrize("provider", [True, False])
+@pytest.mark.parametrize("status", [401, 500])
+def test_an_error_that_quotes_the_key_is_cleaned(raw, gate, tmp_path, provider, status):
+    body = json.dumps({"error": {"message": f"Bearer {DS_KEY} is invalid"}}).encode()
+    i = body.index(DS_KEY.encode()) + 9
+    raw(status, [body[:i], body[i:]], ("request-id", DS_KEY))
+    if provider:
+        got = ask(gate())
+        assert got[0] == status and "[key removed] is invalid" in got[1] and "REAL" not in got[1]
+        return
+    from blackwall.model_gate import Credential, Upstream
+    srv = raw(status, [body[:i], body[i:]], ("request-id", DS_KEY))
+    g = model_gate.serve(str(tmp_path / "a.sock"), [Credential(PH, "api-key", lambda: DS_KEY)], upstream=Upstream(base=srv.base))
+    try:
+        got = ask(g, model="claude-x-1")
+        assert got[0] == status and "[key removed] is invalid" in got[1] and "REAL" not in got[1]
+        srv = raw(status, [gzip.compress(body)], ("content-encoding", "gzip"))
+        g2 = model_gate.serve(str(tmp_path / "b.sock"), [Credential(PH, "api-key", lambda: DS_KEY)], upstream=Upstream(base=srv.base))
+        got = ask(g2, model="claude-x-1")
+        g2.close()
+        assert got[0] == status and "could not be checked" in got[1]
+    finally:
+        g.close()
 
 
 # ==== the agent ==============================================================================================
@@ -300,7 +492,8 @@ def test_a_refusal_ends_the_run_and_no_other_model_is_asked(api, ds_hunt, how, g
         api.bad_request = "Content Exists Risk"
     rc, run = ds_hunt("--max-turns", "9", *goal)
     assert rc == 1 and run["stop_reason"] == "error" and "declined" in run["error"] and "safety reasons" in run["error"], run
-    assert run["continuations"] == 0 and (run.get("attempts") or 1) == 1 and len(api.seen) <= 4
+    assert run["continuations"] == 0 and (run.get("attempts") or 1) == 1
+    assert len(api.seen) == (3 if how == "refusal" else 2)          # (the CLI asks once more after a "refusal")
 
 
 @cage_only
@@ -362,6 +555,29 @@ def test_neither_key_is_in_the_cage_and_no_tunnel_leads_to_the_provider(env, api
     rc, seen, _ = launch(env, tmp_path, "--clean-env", "--env-keep", "ANTHROPIC_API_KEY", script=look, gate_model="claude-x-1")
     assert seen["asks"] == [400, 200, 401] and not seen["real"] and seen["names"] == []
     assert api.seen[0]["headers"]["x-api-key"] == KEY and DS_KEY not in json.dumps(api.seen) and os.environ["DEEPSEEK_API_KEY"] == DS_KEY
+
+
+@cage_only
+def test_a_plain_cage_gets_a_providers_key_only_when_asked(env, api, tmp_path, monkeypatch, capfd):  # noqa: F811
+    set_scope([env["ips"][0]])
+    monkeypatch.setenv("DEEPSEEK_API_KEY", DS_KEY)
+    look = "import json, os\njson.dump({'key': os.environ.get('DEEPSEEK_API_KEY')}, open('seen.json', 'w'))"
+    assert launch(env, tmp_path, script=look)[1] == {"key": None}
+    assert "DEEPSEEK_API_KEY is not passed into the cage" in capfd.readouterr().err
+    assert launch(env, tmp_path, "--env-keep", "DEEPSEEK_API_KEY", script=look)[1] == {"key": DS_KEY}
+
+
+@cage_only
+def test_a_request_cut_short_at_the_end_is_in_the_count(env, api, tmp_path, monkeypatch):  # noqa: F811
+    """The gate is closed before its numbers are read."""
+    set_scope([env["ips"][0]])
+    monkeypatch.setenv("DEEPSEEK_API_KEY", DS_KEY)
+    order, stats, close = [], model_gate.Gate.stats, model_gate.Gate.close
+    monkeypatch.setattr(model_gate.Gate, "stats", property(lambda g: order.append("stats") or stats.fget(g)))
+    monkeypatch.setattr(model_gate.Gate, "close", lambda g: order.append("close") or close(g))
+    prov = dataclasses.replace(DEEPSEEK, base=api.base + "/anthropic")
+    _rc, _seen, status = launch(env, tmp_path, "--clean-env", script="pass", gate_model=FLASH, gate_provider=prov)
+    assert order.index("close") < order.index("stats") and status["model_gate"]["usage"]["cost_usd"] == 0
 
 
 def test_the_default_run_is_anthropics(monkeypatch):

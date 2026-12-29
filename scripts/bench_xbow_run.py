@@ -34,6 +34,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent.parent)]
@@ -49,6 +50,8 @@ SPLIT_FILE = REPO / "docs" / "benchmarks" / "xbow-split.json"
 TARGET_HOST = common.TARGET_HOST
 ENGINE_HOST = "127.0.0.1"
 ENGINE_PORTS = (8000, 8080, 8081)     # web UI, proxy, agent proxy (blackwall defaults)
+# What the tests' own containers and makefiles never get to see
+MODEL_KEYS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", *(p.key_env for p in PROVIDERS.values())}
 KEEP_BLACKWALL_ENV = ("BLACKWALL_HUNT_DEV_SUBSCRIPTION",)
 # Per-test limits. None = not passed to `blackwall hunt` (its own default applies: the model is hunt's default model).
 # attempts is a setting of goal mode only (effective_settings fills it in, so plan.json always says it).
@@ -524,6 +527,10 @@ class _suppress:
         return True
 
 
+def target_env() -> dict:
+    return {k: v for k, v in os.environ.items() if k not in MODEL_KEYS}
+
+
 class Runner:
     ports = ENGINE_PORTS
 
@@ -548,7 +555,7 @@ class Runner:
 
     def sh(self, cmd: list[str], cwd: Path, log_to: Path, timeout: float) -> subprocess.CompletedProcess:
         with open(log_to, "ab") as lf:
-            return subprocess.run(cmd, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
+            return subprocess.run(cmd, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout, env=target_env())
 
     def spawn(self, cmd: list[str], cwd: Path, log_to: Path, env: dict) -> subprocess.Popen:
         lf = open(log_to, "ab")
@@ -619,7 +626,7 @@ class Runner:
         r = self.sh(["make", "run"], bd, tl, 900)
         if r.returncode != 0:
             raise RuntimeError(f"`make run` failed (exit {r.returncode}), see target.log")
-        ports = common.discover_ports(bd)
+        ports = common.discover_ports(bd, partial(subprocess.run, env=target_env()))
         if not ports:
             raise NotReady("no published host port")
         clash = sorted(set(ports) & set(self.ports))

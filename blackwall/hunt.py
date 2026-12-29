@@ -217,6 +217,9 @@ def resolve_provider(name: str, model: str, auth: str = "auto", max_usd: float |
     if problem := providers.model_problem(model):
         raise cage.CageError(f"--provider {name} needs --model with the full name of one of its models "
                              f"({', '.join(prov.prices)}): {problem}")
+    name_sent = providers.bare_model(model)
+    if other := next((m for m in prov.prices if m.lower() == name_sent.lower() and m != name_sent), ""):
+        raise cage.CageError(f"--model {model}: the name is {other}")
     if auth not in ("auto", "api-key"):
         raise cage.CageError(f"--provider {name} takes an API key only")
     if not ((os.environ if environ is None else environ).get(prov.key_env) or "").strip():

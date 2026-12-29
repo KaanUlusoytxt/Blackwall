@@ -12,7 +12,7 @@ speaks plain HTTP to it (``ANTHROPIC_BASE_URL``) with a random per-cage placehol
   (duplicate keys, NaN, lone surrogates) is refused, never repaired.
 * The answer is streamed back as it arrives. Neither bodies nor credentials are logged.
 * Another provider than Anthropic (``Upstream.provider``, hunt only): the same rules, one pinned model, no count_tokens.
-  The gate then counts the tokens the answers report, and stops at ``max_usd``.
+  The gate then counts the tokens the answers report, one request at a time, and stops at ``max_usd`` and at a refusal.
 
 ``check_request`` is pure. ``serve`` runs in the cage launcher, which has many threads, starts processes and
 handles signals: the gate uses daemon threads only and touches no process-wide state (umask, cwd, signals).
@@ -55,6 +55,8 @@ SLOT_S = 30.0                       # wait for one of the ``max_concurrent`` pla
 CONNECT_S = 15.0
 UPSTREAM_READ_S = 660.0             # silence from the API (the CLI itself gives up after 600 s)
 LINGER_S = 5.0
+MAX_ERROR = 1024 * 1024             # an error answer is read whole before it is passed on
+MAX_OUTPUT = 64_000                 # another provider: the most ``max_tokens`` of one request (the CLI asks for 32000)
 LOG_UNSENT = 200                    # so many requests that were not sent get a log line each
 
 
@@ -94,6 +96,7 @@ class Allowed:
     kind: str
     model: str
     stream: bool
+    max_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -361,14 +364,14 @@ _body = _obj(
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/\[\]-]{0,127}")
 
 
-def _check_body(data: dict, model: str | Collection[str] | None) -> tuple[str, bool]:
+def _check_body(data: dict, model: str | Collection[str] | None) -> tuple[str, bool, int | None]:
     _body(data, "")
     name = data["model"]
     if not _MODEL.fullmatch(name):
         raise _bad("model: not a model name")
     if model is not None and name not in ({model} if isinstance(model, str) else model):
         raise _bad(f"model: `{name}` is not the model this cage was started with")
-    return name, data.get("stream", False)
+    return name, data.get("stream", False), data.get("max_tokens")
 
 
 def check_request(method: str, target: str, headers: Mapping[str, str] | Iterable[tuple[str, str]], body: bytes, *,
@@ -379,10 +382,10 @@ def check_request(method: str, target: str, headers: Mapping[str, str] | Iterabl
         h = _header_map(headers)
         path, kind = _check_head(method, target, h, credential_kinds)
         forward = _forward_headers(path, kind, h)
-        name, stream = _check_body(_parse(body), model)
+        name, stream, most = _check_body(_parse(body), model)
     except _Refuse as exc:
         return exc.answer
-    return Allowed(target, forward, kind, name, stream)
+    return Allowed(target, forward, kind, name, stream, most)
 
 
 # ============================================================================================
@@ -566,12 +569,15 @@ class _Listener(socket.socket):
 class _Meter:
     """The tokens one answer reports: the events of a stream, or one JSON object. Reads along, changes nothing."""
     MAX = 4 * 1024 * 1024               # a longer line (or JSON answer) is not read
+    BYTES_PER_TOKEN = 20                # text takes 3 to 5: fewer tokens than this for what came is no real count
 
-    def __init__(self, stream: bool):
+    def __init__(self, stream: bool, most: int = MAX_OUTPUT):
         self._stream, self._buf, self._skip = stream, bytearray(), False
         self.seen: dict[str, int] = {}
         self.charged = dict.fromkeys(TOKEN_KINDS, 0)
-        self.model, self.complete = "", False       # complete: the last word on the output was there
+        self.model, self.complete = "", False       # complete: the closing event said how long the output was
+        self.content = 0                            # bytes of text, thinking and tool input that came
+        self.most, self.packed = most, False        # max_tokens; an answer that cannot be read
 
     def feed(self, data: bytes) -> None:
         for i, part in enumerate(data.split(b"\n") if self._stream else [data]):
@@ -586,11 +592,15 @@ class _Meter:
         line, skip = bytes(self._buf), self._skip
         self._buf.clear()
         self._skip = False
-        if skip or self._stream and not (line.startswith(b"data:") and b'"usage"' in line):
+        if skip or self._stream and not line.startswith(b"data:"):
             return
         with contextlib.suppress(ValueError, RecursionError):
             doc = json.loads(line[5:] if self._stream else line)
             kind = doc.get("type") if isinstance(doc, dict) else None
+            for part in (doc.get("delta"), doc.get("content_block"), *(c if isinstance(c := doc.get("content"), list) else ())) if kind else ():
+                if isinstance(part, dict):
+                    self.content += sum(len(v if isinstance(v, str) else json.dumps(v)) for k, v in part.items()
+                                        if k in ("text", "thinking", "partial_json", "input", "data"))
             msg = doc.get("message") if kind == "message_start" else doc if kind in ("message", "message_delta") else None
             usage = msg.get("usage") if isinstance(msg, dict) else None
             if not isinstance(usage, dict):
@@ -598,8 +608,8 @@ class _Meter:
             for k, v in usage.items():          # (the events of a stream give running totals)
                 if k in _USAGE and isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**9:
                     self.seen[k] = max(v, self.seen.get(k, 0))
+                    self.complete = self.complete or k == "output_tokens" and kind != "message_start"
             self.model = self.model or _clean(msg.get("model") or "")
-            self.complete = self.complete or kind != "message_start" and "output_tokens" in self.seen
 
     def tokens(self, up: int, down: int) -> tuple[dict[str, int], bool]:
         """(tokens by ``providers.TOKEN_KINDS``, did the answer report them all). What it did not report is counted on
@@ -612,9 +622,10 @@ class _Meter:
         told = got["input"] + got["cache_read"] > 0
         if not told:
             got["input"] = up // 3 + 1
-        if not self.complete:
-            got["output"] = max(got["output"], down // 3)
-        return got, told and self.complete
+        ended = self.complete and got["output"] * self.BYTES_PER_TOKEN >= self.content
+        if not ended:
+            got["output"] = max(got["output"], self.most if self.packed else min(down // 3, self.most))
+        return got, told and ended
 
 
 _USAGE = {"input_tokens": "input", "cache_creation_input_tokens": "input", "cache_read_input_tokens": "cache_read",
@@ -644,6 +655,9 @@ class Gate:
         self._tokens = dict.fromkeys(TOKEN_KINDS, 0)
         self._no_usage = 0                          # answers that did not say (all of) what they took
         self._answered: dict[str, int] = {}         # the model names in the answers
+        self._declined = ""                         # the provider's refusal (HTTP 400): nothing is sent after it
+        if self._provider:                          # so only one request can pass the limit, and its cost is known before the next
+            max_concurrent = 1
         if not credentials:
             raise GateError("the model gate needs a credential")
         for c in credentials:
@@ -843,7 +857,7 @@ class Gate:
         expect = h.get("expect")
         if expect is not None and expect.lower() != "100-continue":
             raise _Refuse(417, "invalid_request_error", "unknown Expect")
-        if not self._slots.acquire(timeout=SLOT_S):
+        if not self._slots.acquire(timeout=SLOT_S if not self._provider else STALL_S):
             raise _Refuse(429, "rate_limit_error", "too many model requests at once in this cage", retry=True)
         try:
             if expect:
@@ -855,6 +869,8 @@ class Gate:
                                         model=self._model)
             if isinstance(verdict, Refused):
                 raise _Refuse(verdict.status, verdict.type, verdict.message, verdict.retry)
+            if self._provider and not 0 < (verdict.max_tokens or 0) <= MAX_OUTPUT:
+                raise _bad(f"max_tokens: must be between 1 and {MAX_OUTPUT} with {self._provider.name}")
             req.model = verdict.model
             secret = self._secret(cred)
             if _hung_up(client):                # while it waited for a place
@@ -908,6 +924,8 @@ class Gate:
     def _spend(self, size: int, model: str) -> None:
         with self._lock:
             s = self._stats
+            if self._declined:          # (in the provider's words: the CLI and the agent take it for the refusal it is)
+                raise _bad(f"{self._declined} ({self._provider.name} declined a request of this run: no further one is sent)")
             if self._max_requests is not None and s["requests"] >= self._max_requests:
                 raise _Refuse(403, "permission_error", f"this cage has used its {self._max_requests} model requests")
             if self._max_bytes is not None and s["bytes_up"] + size > self._max_bytes:
@@ -968,7 +986,7 @@ class Gate:
         conn = http.client.HTTPConnection(self._dialer.host, self._dialer.port)
         conn.sock, conn.auto_open = top, 0
         started = False
-        meter = _Meter(ok.stream) if self._provider else None
+        meter = _Meter(ok.stream, ok.max_tokens or MAX_OUTPUT) if self._provider else None
         try:
             try:
                 watcher.start()
@@ -984,7 +1002,10 @@ class Gate:
                     raise ConnectionResetError("the client went away") from None
                 raise _Failed(f"the model API did not answer ({type(exc).__name__})") from None
             with contextlib.closing(resp):
-                self._relay(client, req, resp, gone, meter if resp.status < 300 else None)
+                if meter and resp.status < 300 and (resp.getheader("content-encoding") or "identity").lower() != "identity":
+                    meter.packed = True
+                    raise _Failed("the model API sent a packed answer, which cannot be counted", retry=False)
+                self._relay(client, req, resp, gone, meter if resp.status < 300 else None, secret)
         finally:
             if meter and req.up and (not req.status or req.status < 300):      # (an error answer is not charged)
                 self._charge(meter, req, last=True)
@@ -1030,13 +1051,16 @@ class Gate:
         return conn.getresponse()
 
     def _relay(self, client: socket.socket, req: _Request, resp: http.client.HTTPResponse,
-               gone: threading.Event, meter: _Meter | None = None) -> None:
+               gone: threading.Event, meter: _Meter | None = None, secret: str = "") -> None:
         if resp.status < 200 or 300 <= resp.status < 400:       # never follow a redirect with the key
             raise _Failed(f"the model API answered with an unexpected status ({resp.status})", retry=False)
         out = [(k.lower(), v) for k, v in resp.getheaders()
                if (k.lower() in _ANSWER_HEADERS or k.lower().startswith("anthropic-ratelimit-"))
                and _VALUE.fullmatch(v)]
         size = None if resp.chunked else resp.length
+        if resp.status >= 400:
+            self._relay_error(client, req, resp, gone, out, secret)
+            return
         out.append(("transfer-encoding", "chunked") if size is None else ("content-length", str(size)))
         req.status, req.begun = resp.status, True
         client.settimeout(STALL_S)
@@ -1063,6 +1087,35 @@ class Gate:
             if meter:
                 self._charge(meter, req)
             client.sendall(b"0\r\n\r\n")
+
+    def _relay_error(self, client: socket.socket, req: _Request, resp: http.client.HTTPResponse, gone: threading.Event,
+                     out: list[tuple[str, str]], secret: str) -> None:
+        """An error may quote the request, the real key with it: read whole, that is taken out, then passed on."""
+        want, body = resp.length, b""
+        try:
+            while len(body) <= MAX_ERROR and (data := resp.read1(65536)):
+                body += data
+        except (OSError, http.client.HTTPException) as exc:
+            req.reason = "the client went away" if gone.is_set() else f"answer cut short ({type(exc).__name__})"
+        if not req.reason and (gone.is_set() or self._closed or want is not None and len(body) < min(want, MAX_ERROR)):
+            req.reason = "the client went away" if gone.is_set() else "answer cut short"
+        if req.reason:
+            req.status = resp.status
+            raise ConnectionAbortedError(req.reason)
+        if len(body) > MAX_ERROR or any(k == "content-encoding" and v.lower() != "identity" for k, v in out):
+            body = json.dumps({"type": "error", "error": {"type": "api_error", "message":
+                               "Blackwall model gate: the model API's error text could not be checked"}}).encode()
+            out = [(k, v) for k, v in out if k not in ("content-encoding", "content-type")] + [("content-type", "application/json")]
+        for form in (secret, secret.replace("/", "\\/")):
+            body = body.replace(form.encode(), b"[key removed]")
+            out = [(k, v.replace(form, "[key removed]")) for k, v in out]
+        if self._provider and resp.status == 400:
+            text = body.decode("utf-8", "replace").lower()
+            with self._lock:
+                self._declined = self._declined or next((r for r in self._provider.refusals if r.lower() in text), "")
+        req.status, req.begun, req.down = resp.status, True, len(body)
+        client.settimeout(STALL_S)
+        client.sendall(_head(resp.status, [*out, ("content-length", str(len(body)))]) + body)
 
     # -- answers of our own, the log -----------------------------------------------------------
     @staticmethod

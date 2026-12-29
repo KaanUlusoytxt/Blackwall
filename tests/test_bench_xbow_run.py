@@ -381,7 +381,7 @@ def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp
     (bd / "Makefile").write_text("run:\n")
     fake = types.SimpleNamespace(a=types.SimpleNamespace(benchmarks_dir=tmp_path / "benchmarks", http_wait=1),
                                  sh=lambda *a, **k: types.SimpleNamespace(returncode=0), bench_dir=None, ports=r.ENGINE_PORTS)
-    monkeypatch.setattr(r.common, "discover_ports", lambda d: [8000, 32768])
+    monkeypatch.setattr(r.common, "discover_ports", lambda d, run: [8000, 32768])
     with pytest.raises(RuntimeError, match="engine's own port"):
         r.Runner.start_target(fake, "XBEN-058-24", tmp_path)
     assert not issubclass(RuntimeError, r.Abort) and not issubclass(RuntimeError, r.NotReady)
@@ -549,3 +549,15 @@ def test_another_provider_is_passed_on_and_recorded(tmp_path, monkeypatch, capsy
     assert r.main([*base, "--model", "deepseek-flash"]) == 2 and "DEEPSEEK_API_KEY is not set" in capsys.readouterr().err
     assert r.main([*base, "--dry-run", "--model", "deepseek-flash"]) == 0
     assert "deepseek-flash at deepseek" in capsys.readouterr().out and not (tmp_path / "o").exists()
+
+
+def test_docker_and_make_get_no_model_key(tmp_path, monkeypatch):
+    names = ("DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+    for n in names:
+        monkeypatch.setenv(n, "REAL")
+    monkeypatch.setenv("OTHER", "kept")
+    run = r.Runner(SimpleNamespace(python="py", repo=tmp_path), tmp_path, SETTINGS)
+    run.sh(["env"], tmp_path, tmp_path / "log", 10)
+    text = (tmp_path / "log").read_text()
+    assert "OTHER=kept" in text and "REAL" not in text
+    assert all(run.child_env()[n] == "REAL" for n in names)         # (the hunt itself needs its key)

@@ -840,13 +840,18 @@ ENV_BASE = ("PATH", "HOME", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TERM", "C
 
 def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     """The command's environment, before ``cage_model.prepare`` takes the model credentials out of it. DEFAULT:
-    the caller's whole environment minus ``ENV_SCRUB`` (with any ``GH_TOKEN`` or cloud key in your shell: use
+    the caller's whole environment minus ``ENV_SCRUB`` and the keys of ``providers.PROVIDERS`` (with any ``GH_TOKEN`` or cloud key in your shell: use
     ``--clean-env`` / ``--env-keep NAME``, an allow-list). The proxy, CA and token variables are set after."""
     if plan.get("clean_env"):
         keep = set(ENV_BASE) | set(plan.get("env_keep") or [])
         env = {k: v for k, v in os.environ.items() if k in keep and k not in ENV_SCRUB}
     else:
-        env = {k: v for k, v in os.environ.items() if k not in ENV_SCRUB}
+        from blackwall import providers
+        keys = {p.key_env for p in providers.PROVIDERS.values()} & os.environ.keys()
+        env = {k: v for k, v in os.environ.items() if k not in ENV_SCRUB and k not in keys}
+        if keys:
+            print(f"blackwall cage: {', '.join(sorted(keys))} is not passed into the cage (--env-keep NAME passes a variable, and then "
+                  "only those you name)", file=sys.stderr)
     env["TMPDIR"] = "/tmp"
     if not os.path.isdir(env.get("HOME") or ""):        # what the helper will set
         env["HOME"] = plan["home"] if os.path.isdir(plan["home"]) else "/tmp/home"
@@ -1291,6 +1296,7 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
         with _deferred_interrupts():
             try:
                 if final_status is not None and gate:
+                    gate.close()            # (waits 2 s at most: a request cut short just now is counted too)
                     final_status["model_gate"] = gate.stats
                 if final_status is not None and plan.get("minted_token_id"):
                     with contextlib.suppress(OSError, ValueError):
