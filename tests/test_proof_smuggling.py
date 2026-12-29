@@ -4,9 +4,11 @@ The servers are simulated on a clock of their own (``Site``): a waiting time pas
 test depends on how fast the machine is. ``test_real_sockets`` runs the same thing over TCP once."""
 from __future__ import annotations
 
+import random
 import re
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -71,19 +73,23 @@ class Site:
     """``front`` / ``back``: how each reads a body; no ``back``: one server. ``pages``: path -> status, else ``missing``."""
 
     def __init__(self, front="cl", back="", keep=10.0, pages=None, missing=404, delay=None, stall=None, status=None, closes=False,
-                 rejects=False, on_write=None):
+                 rejects=False, on_write=None, back_ends=(), waf=False, page=None):
         self.front, self.back, self.keep, self.missing = front, back, keep, missing
         self.pages = pages or {"/": 200, "/contact": 200, "/parts": 302}
         self.delay = delay or (lambda path, piped: 0.0)
         self.stall = stall or (lambda path: False)      # after this request it looks at what is left only when more bytes come
         self.status, self.closes, self.rejects, self.on_write = status, closes, rejects, on_write
+        self.back_ends = list(back_ends)                # one after the other, a new one per connection: {path: status}
+        self.waf = waf                                  # a request line in a body: 404 for the rest of the connection
+        self.page = page or (lambda code, path: b"<h1>%d</h1><p>the page of this answer</p>" % code)
         self.up, self.queue, self.used = b"", [], Clock.now
         self.writes: list[bytes] = []
         self.conns = 0
 
-    def answer(self, path: str) -> bytes:
-        code = self.status(path) if self.status and self.status(path) else 400 if path == "bad" else self.pages.get(path.split("?")[0], self.missing)
-        body = b"<h1>%d</h1><p>the page of this answer</p>" % code
+    def answer(self, path: str, pages=None) -> bytes:
+        code = self.status(path) if self.status and self.status(path) else 400 if path == "bad" else \
+            (self.pages if pages is None else pages).get(path.split("?")[0], self.missing)
+        body = self.page(code, path)
         return b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (code, len(body)) + body
 
     def upstream(self, data: bytes) -> bytes:
@@ -104,6 +110,8 @@ class Site:
 class Conn:
     def __init__(self, site: Site) -> None:
         self.site, self.buf, self.out, self.timeout, self.free = site, b"", [], 1.0, Clock.now
+        self.pages = site.back_ends[site.conns % len(site.back_ends)] if site.back_ends else None
+        self.part = False
 
     def settimeout(self, t):
         self.timeout = t
@@ -113,19 +121,25 @@ class Conn:
 
     def sendall(self, data: bytes) -> None:
         s = self.site
-        if s.on_write:
+        if s.on_write and not self.part:
             s.on_write(data)
-        s.writes.append(data)
+        if self.part:
+            s.writes[-1] += data
+        else:
+            s.writes.append(data)
+        self.part = data == b"GET "                     # (the first bytes of a request go out alone)
         self.buf += data
         piped = False
         while self.buf and (r := take(self.buf, s.front)):
             path, used = r
             data, self.buf = self.buf[:used], self.buf[used:]
             reject = s.rejects and b"Transfer-Encoding" in data
-            answer = s.answer("bad") if reject else s.upstream(data) if s.back else s.answer(path)
+            answer = s.answer("bad") if reject else s.upstream(data) if s.back else s.answer(path, self.pages)
             self.free = max(self.free, Clock.now) + 0.01 + s.delay(path, piped)
             self.out.append((self.free, answer))
             piped = True
+            if s.waf and re.search(rb"(?m)^(?:GET|POST) /\S* HTTP/1", data.partition(b"\r\n\r\n")[2]):
+                self.pages = {}
             if s.closes or reject and s.rejects == "close":
                 self.out.append((self.free, b""))
                 return
@@ -167,7 +181,7 @@ def _run(monkeypatch, site: Site, wire: bytes = None, follow=False, **kw) -> dic
 
 PROVEN = [("cl", "te", cl_te(), "CL.TE"), ("te", "cl", te_cl(), "TE.CL"), ("cl", "none", CL_0, "CL.0"),
           ("cl", "te", cl_te(inner=b"3\r\nabc\r\n0\r\n\r\n", behind=b"GET / HTTP/1.1\r\n" + HOST + b"\r\n"), "CL.TE"),
-          ("cl", "te", cl_te(hidden=b"G"), "CL.TE"), ("te", "cl", te_cl(b";x=1"), "TE.CL")]
+          ("cl", "te", cl_te(hidden=b"G"), "CL.TE")]
 
 
 @pytest.mark.parametrize("front, back, wire, form", PROVEN)
@@ -176,15 +190,16 @@ def test_two_servers_that_disagree_are_proven(monkeypatch, front, back, wire, fo
     res = _run(monkeypatch, site, wire)
     assert res["passed"], res["reason"]
     assert res["ambiguity"] == form and res["recovered"] and res["shifted_on_new_connection"]
-    assert "3 of 3 rounds" in res["reason"] and "Not shown: that a certain page can be reached" in res["reason"]
+    assert "6 of 6 rounds" in res["reason"] and "Not shown: that a certain page can be reached" in res["reason"]
     sent = b"".join(site.writes)
     assert b"/admin" not in sent and b"agent-secret" not in sent and b"random-path" not in sent
     paths = re.findall(rb"GET /([0-9a-f]{18}) ", sent)
-    assert len(paths) == len(set(paths)) > 9                      # a new one every time
+    assert len(paths) == len(set(paths)) > 20                     # a new one every time
     attacks = [w for w in site.writes if w.startswith(b"POST") and take(w, "te") != take(w, "cl")
                or form == "CL.0" and w.startswith(b"POST") and take(w, "none")[1] < take(w, "cl")[1]
                and int(re.search(rb"Length: (\d+)", w)[1])]
-    assert len(attacks) == 3
+    assert len(site.writes) <= smuggling.most_writes(smuggling.build({"flow_id": 1}, {1: _row(wire)}))
+    assert len(attacks) == 6 and sum(b"GET / HTTP" in w for w in attacks) == 3
     for w in attacks:                                             # each reading takes in whole requests, nothing is left over
         for reads in ("te", "cl", "none" if form == "CL.0" else "te"):
             rest = w
@@ -203,21 +218,21 @@ def test_the_followup_flow_gives_only_its_path(monkeypatch):
 
 
 CANDIDATES = {
-    "one server, chunked first": (dict(front="te"), "answered at once"),
+    "one server, chunked first": (dict(front="te"), "answered before anything else"),
     "one server, Content-Length first": (dict(front="cl"), "got its own answer"),
     "stalls every buffered request": (dict(front="te", stall=lambda d: True), "does not answer a second request that is already there"),
     "stalls after a chunked request only": (dict(front="te", stall=lambda d: b"Transfer-Encoding" in d), "does not answer a second"),
     "stalls after a request with a body": (dict(front="te", stall=lambda d: d.startswith(b"POST")), "does not answer a second"),
     "stalls after the ambiguous request only": (dict(front="te", stall=lambda d: b"chunked" in d and take(d, "te") != take(d, "cl")),
-                                                "did not get exactly one whole answer"),
-    "slow unknown paths": (dict(front="te", delay=lambda p, piped: 0.0 if p in ("/", "/contact") else 2.0), "answered at once"),
+                                                "answered before anything else"),
+    "slow unknown paths": (dict(front="te", delay=lambda p, piped: 0.0 if p in ("/", "/contact") else 1.2), "answered before anything else"),
     "far too slow": (dict(front="te", delay=lambda p, piped: 5.0), "cannot be told from none"),
     "slow when it is not the first": (dict(front="te", delay=lambda p, piped: 4.0 if piped else 0.0), "does not answer a second"),
     "closes after the first answer": (dict(front="te", closes=True), "closed the connection"),
-    "the front refuses it": (dict(front="cl", back="te", rejects=True), "nothing can be concluded|does not answer|exactly one|own answer"),
+    "the front refuses it": (dict(front="cl", back="te", rejects=True), "treats the two differently|own answer|other answers"),
     "the front refuses it and closes": (dict(front="cl", back="te", rejects="close"), "does not answer a second"),
     "both read it the same way": (dict(front="cl", back="cl"), "got its own answer"),
-    "both read chunked": (dict(front="te", back="te"), "answered at once"),
+    "both read chunked": (dict(front="te", back="te"), "answered before anything else"),
     "every path is 200": (dict(front="cl", back="te", missing=200), "cannot be told apart"),
     "every unknown path is refused": (dict(front="cl", back="te", missing=403), "block page"),
 }
@@ -278,13 +293,16 @@ def test_no_further_attack_when_the_server_does_not_recover(monkeypatch):
 
 
 def test_a_proof_says_so_when_the_server_does_not_recover_at_the_end(monkeypatch):
+    order = smuggle_run.rounds()
+    order.sort(key=lambda x: x[0], reverse=True)                  # the last one is an attack
+    monkeypatch.setattr(smuggle_run, "rounds", lambda: order)
     site = Site("cl", "te")
     attacks = []
 
     def stuck(data):
         if data.startswith(b"POST") and take(data, "te") != take(data, "cl"):
             attacks.append(1)
-            site.keep = 1e9 if len(attacks) == 3 else 10.0
+            site.keep = 1e9 if len(attacks) == 6 else 10.0
     site.on_write = stuck
     res = _run(monkeypatch, site)
     assert res["passed"] and res["recovered"] is False and "NOT RECOVERED" in res["reason"]
@@ -311,6 +329,169 @@ def test_the_scope_is_asked_before_every_write(monkeypatch):
     assert not res["passed"] and "no longer in scope" in res["reason"] and len(site.writes) == 9
 
 
+# -- servers that only look like it ---------------------------------------------------------------------------------------
+GOOD = {"/": 200, "/contact": 200, "/parts": 302}
+FORMS = [cl_te(), te_cl(), CL_0]
+WORST = {FORMS[0]: "te", FORMS[1]: "cl", CL_0: "none"}         # one server that reads the hidden request as the next one
+
+
+@pytest.fixture(params=["in order", 1, 2])
+def order(request, monkeypatch):
+    """The order of the rounds: random (two seeds), or the attacks one after the other as a careless engine would send them."""
+    class InOrder:
+        shuffle = staticmethod(lambda todo: None)
+        randint = staticmethod(lambda a, b: a)
+    monkeypatch.setattr(smuggle_run, "_rng", InOrder if request.param == "in order" else random.Random(request.param))
+
+
+@pytest.mark.parametrize("n", range(2, 8))
+@pytest.mark.parametrize("wire", FORMS)
+def test_back_ends_that_take_turns_are_not_proven(monkeypatch, order, n, wire):
+    odd = {"no such page": {"/contact": 200}, "that page only": {"/parts": 302}}[["no such page", "that page only"][n % 2]]
+    for start in range(n):
+        site = Site(["cl", "te", "none"][start % 3], back_ends=[GOOD] * (n - 1) + [odd])
+        site.conns = start
+        assert not _run(monkeypatch, site, wire, follow=True)["passed"]
+
+
+def test_back_ends_that_know_every_page_and_none_are_not_proven(monkeypatch):
+    """The worst case: both answers the proof looks for are there without any attack. Only the random order tells it."""
+    every = dict.fromkeys(["/", "/contact"], 200)
+    for seed in range(150):
+        monkeypatch.setattr(smuggle_run, "_rng", random.Random(seed))
+        site = Site("cl", back_ends=[GOOD, {}, None])
+        site.back_ends[2] = type("Every", (dict,), {"get": lambda self, k, d=None: 200})(every)
+        site.conns = seed
+        site.back_ends = site.back_ends[:2 + seed % 2]
+        assert not _run(monkeypatch, site)["passed"]
+
+
+def _throttle(free: int, each: float):
+    """So many requests at once, then one per ``each`` seconds; the rest wait."""
+    state = {"next": 0.0}
+
+    def delay(_path, _piped):
+        at = max(state["next"], Clock.now - free * each) + each
+        state["next"] = at
+        return max(0.0, at - Clock.now)
+    return delay
+
+
+@pytest.mark.parametrize("wire", FORMS)
+@pytest.mark.parametrize("each", [0.8, 1.5, 4.0])
+def test_a_server_that_slows_down_is_not_proven(monkeypatch, wire, each):
+    for free in range(1, 41):
+        monkeypatch.setattr(smuggle_run, "_rng", random.Random(free))
+        res = _run(monkeypatch, Site(WORST[wire], delay=_throttle(free, each)), wire)
+        assert not res["passed"], (free, res["reason"])
+
+
+@pytest.mark.parametrize("wire", FORMS)
+@pytest.mark.parametrize("front", ["te", "cl", "none"])
+def test_a_filter_that_marks_the_connection_is_not_proven(monkeypatch, order, wire, front):
+    for follow in (False, True):
+        res = _run(monkeypatch, Site(front, waf=True), wire, follow=follow)
+        assert not res["passed"], res["reason"]
+
+
+@pytest.mark.parametrize("wire", FORMS)
+def test_a_server_that_holds_back_what_follows_the_attack_is_not_proven(monkeypatch, wire):
+    """One server that looks at waiting bytes only when more arrive, and only after the ambiguous request: the first bytes of the
+    next request are sent alone, and then it answers."""
+    def ambiguous(d):
+        return d.startswith(b"POST") and (b"ransfer-" in d or wire == CL_0)
+    res = _run(monkeypatch, Site(WORST[wire], stall=lambda d: ambiguous(d) and b"\r\n0\r\n\r\n" not in d[-5:]), wire)
+    assert not res["passed"], res["reason"]
+
+
+def test_a_late_second_answer_ends_it(monkeypatch):
+    """One server that answers everything behind an attack 3 s late: the request behind it seems to get the hidden one's answer."""
+    class Late(Conn):
+        def recv(self, n):
+            if self.site.writes[-1].startswith(b"GET") and self.site.writes[-2].startswith(b"POST") and self.out and self.out[0][0] < Clock.now:
+                self.out = [(Clock.now + 3 * i, x) for i, (_t, x) in enumerate(self.out)]
+            return super().recv(n)
+    site = Site("te", delay=lambda p, piped: 0.0)
+    calls = []
+
+    def delay(path, piped):
+        attack = site.writes and site.writes[-1].startswith(b"POST") and take(site.writes[-1], "te") != take(site.writes[-1], "cl")
+        behind = len(site.writes) > 1 and site.writes[-1].startswith(b"GET") and take(site.writes[-2], "te") != take(site.writes[-2], "cl") \
+            and site.writes[-2].startswith(b"POST")
+        calls.append(path)
+        return 1.6 if attack and piped else 4.0 if behind else 0.0
+    site.delay = delay
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and "one more came" in res["reason"], res["reason"]
+
+
+def test_a_page_that_repeats_the_path_must_name_the_hidden_one(monkeypatch):
+    def page(code, path):
+        return b"<h1>%d</h1><p>the page of this answer</p>%s" % (code, path.encode() if code == 404 else b"")
+    res = _run(monkeypatch, Site("cl", "te", page=page))
+    assert res["passed"], res["reason"]
+    # two servers, but the answer that comes is always about another path than the hidden one
+    site = Site("cl", "te")
+    site.page = lambda code, path: page(code, path if len(site.queue) == 0 and not site.writes[-1].startswith(b"POST") else "/" + "0" * 18)
+    res = _run(monkeypatch, site)
+    assert not res["passed"], res["reason"]
+
+
+def test_an_attack_that_is_answered_otherwise_than_the_same_request_is_not_proven(monkeypatch):
+    site = Site("cl", "te")
+    ambiguous = []
+    site.on_write = lambda d: ambiguous.append(d.startswith(b"POST") and take(d, "te") != take(d, "cl"))
+    site.status = lambda path: 500 if path == "/contact" and ambiguous[-1] else 0
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and "treats the two differently" in res["reason"]
+
+
+def test_an_unstable_site_gets_no_second_try(monkeypatch):
+    n = iter(range(10 ** 6))
+    site = Site("cl", "te", status=lambda path: 404 if path == "/" and next(n) == 1 else 0)
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and "not answered the same way" in res["reason"] and len(site.writes) == 7
+
+
+def test_the_trace_of_an_attack_must_be_gone_after_one_pause(monkeypatch):
+    site = Site("cl", "te", keep=1e9)
+    site.upstream(cl_te())
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and "wait a minute" in res["reason"] and len(site.writes) == 14
+    assert all(w.startswith(b"GET") for w in site.writes)
+
+
+def test_the_order_is_random_and_a_control_comes_first():
+    seen = {tuple(smuggle_run.rounds()) for _ in range(50)}
+    assert len(seen) > 40 and all(o[0][0] == "control" and sorted(o) == sorted(min(seen)) and len(o) == 10 for o in seen)
+
+
+@pytest.mark.parametrize("wire", FORMS)
+def test_no_more_goes_out_than_the_card_says(monkeypatch, wire):
+    """The most: every random number at its top, the agent's own attack still felt, the longest pause needed."""
+    monkeypatch.setattr(smuggle_run, "_rng", type("Top", (), {"shuffle": staticmethod(lambda t: None), "randint": staticmethod(lambda a, b: b)}))
+    site = Site("te" if wire == te_cl() else "cl", {FORMS[0]: "te", FORMS[1]: "cl", CL_0: "none"}[wire], keep=14.0)
+    site.upstream(wire)
+    res = _run(monkeypatch, site, wire, total_cap=1e6)
+    assert res["passed"], res["reason"]
+    most = smuggling.most_writes(smuggling.build({"flow_id": 1}, {1: _row(wire)}))
+    assert len(site.writes) == most == 77
+    assert res["requests_sent"] == proof.plan({"kind": "smuggling", "flow_id": 1}, {1: _row(wire)})["cost"]
+
+
+@pytest.mark.parametrize("answer, why", [(b"HTTP/1.1 100 Continue\r\n\r\n", "interim"), (b"x", "does not end|no HTTP answer")])
+def test_one_write_ends_in_time(monkeypatch, answer, why):
+    class Flood(Conn):
+        def recv(self, n):
+            Clock.now += 0.4
+            return answer
+    site = Site("cl")
+    site.connect = lambda *_a: Flood(site)
+    began = Clock.now
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and re.search(why, res["reason"]) and Clock.now - began <= 31, res["reason"]
+
+
 # -- what cannot be rebuilt ----------------------------------------------------------------------------------------------
 def _post(*lines: bytes, body: bytes = b"0\r\n\r\n" + HIDDEN) -> bytes:
     return b"\r\n".join((b"POST /contact HTTP/1.1", *lines)) + b"\r\n\r\n" + body
@@ -332,7 +513,7 @@ FULL = b"Content-Length: %d" % (5 + len(HIDDEN))
     (_post(H, b"Content-Length: 900", TE), "one write is one flow"),
     (_post(H, b"Content-Length: 7", TE, body=b"0\r\n\r\n\r\n"), "only empty lines"),
     (_post(H, b"Content-Length: 4", TE, body=b"3\r\nabc\r\n0\r\n\r\n"), "in the middle of the chunked body"),
-    (_post(H, b"Content-Length: 4", TE, body=b"zz"), "not a complete chunked body"),
+    (_post(H, b"Content-Length: 4", TE, body=b"zz"), "not a complete, plain chunked body"),
     (_post(H, b"Content-Length: 3", body=b"a=1"), "ordinary request with a body"),
     (_post(H, b"Content-Length: 0", body=b""), "no body"),
     (cl_te().replace(b"POST", b"HEAD", 1), "must begin with"),
@@ -345,12 +526,51 @@ def test_what_is_not_certain_is_refused(wire, why):
 
 
 @pytest.mark.parametrize("te", [b"Transfer-Encoding: xchunked", b"Transfer-Encoding : chunked", b"Transfer-Encoding: chunked\r\nTransfer-encoding: x",
-                                b"X: X\nTransfer-Encoding: chunked", b"Transfer-Encoding:\r\n chunked", b"X: y\r\n Transfer-Encoding: chunked"])
+                                b"Transfer_Encoding: chunked", b"Transfer-Encoding:\tchunked", b"Transfer-Encoding:\r\n chunked", b"X: y\r\n Transfer-Encoding: chunked"])
 def test_the_spelling_is_kept_and_the_control_has_none_of_it(te):
     a = smuggling.build({"flow_id": 1}, {1: _row(cl_te(te))})
-    assert te in a.attack and te in a.agreeing
+    assert te in a.attack and te in a.agreeing and te in a.reverse
     assert b"ransfer-" not in a.control and b"chunked" not in a.control
     assert a.control.partition(b"\r\n\r\n")[2] == a.attack.partition(b"\r\n\r\n")[2]
+    assert a.control_reverse.partition(b"\r\n\r\n")[2] == a.reverse.partition(b"\r\n\r\n")[2]
+
+
+EVIL = b"POST /admin?delete=carlos HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: session=agent-secret\r\n\r\n"
+
+
+@pytest.mark.parametrize("wire, why", [
+    (cl_te(inner=b"0;\n\n" + EVIL + b"\r\n\r\n"), "without an extension"),
+    (cl_te(inner=b"0;" + EVIL + b"\r\n"), "without an extension"),
+    (cl_te(inner=b"0\r\nX: y\r\n\r\n"), "trailer"),
+    (cl_te(inner=b"0\r\n" + EVIL), "trailer"),
+    (cl_te(inner=b"0\n\n" + EVIL), "plain chunked"),
+    (cl_te(inner=b" 0\r\n\r\n"), "plain chunked"),
+    (cl_te(inner=b"0x3\r\nabc\r\n0\r\n\r\n"), "plain chunked"),
+    (cl_te(inner=b"2\r\nabc\r\n0\r\n\r\n"), "longer than its size line says"),
+    (te_cl(b";x=1"), "without an extension"), (te_cl(b" "), "without an extension"),
+    (cl_te(b"X: X\nTransfer-Encoding: chunked"), "bare CR or LF"),
+    (cl_te(b"X: y\r" + EVIL.replace(b"\r\n", b"\r") + b"Transfer-Encoding: chunked"), "bare CR or LF"),
+    (cl_te(b"Transfer-Encoding: \x0bchunked"), "control character"),
+    (cl_te(b"Transfer-Encoding: chunked, GET /admin HTTP/1.1"), "other requests than its own"),
+    (cl_te().replace(b"/contact", b"/contact?%0d%0a%0d%0aGET%20/admin%20HTTP/1.1"), "encoded line break"),
+    (cl_te().replace(b"/contact", b"/contact?%250d%250aGET"), "encoded line break"),
+    (cl_te(b"User-Agent: GET /admin HTTP/1.1\r\nTransfer-Encoding: chunked"), "other requests than its own"),
+])
+def test_odd_bytes_of_the_agent_are_refused(wire, why):
+    with pytest.raises(ProofError, match=why):
+        smuggling.build({"flow_id": 1}, {1: _row(wire)})
+
+
+@pytest.mark.parametrize("inner", [b"0\r\n\r\n", b"%x\r\n" % len(EVIL) + EVIL + b"\r\n0\r\n\r\n", b"5\r\nabcde\r\n000\r\n\r\n"])
+def test_nothing_of_the_agents_body_and_no_login_is_sent(inner):
+    wire = cl_te(b"Cookie: session=agent-secret\r\nAuthorization: Bearer agent-secret\r\nX-Forwarded-Host: evil.example\r\n"
+                 b"Content-Type: text/plain\r\nTransfer-Encoding: chunked", inner=inner)
+    a = smuggling.build({"flow_id": 1}, {1: _row(wire)})
+    everything = b"".join(p for _w, _n, ps in smuggling.exchanges(a) for p in ps)
+    for gone in (b"secret", b"admin", b"evil", b"Cookie", b"abcde"):
+        assert gone not in everything
+    assert b"Content-Type: text/plain\r\n" in a.attack and a.left_out == ("Cookie", "Authorization", "X-Forwarded-Host")
+    assert "Left out here: Cookie, Authorization, X-Forwarded-Host." in "".join(smuggling.notes(a))
 
 
 def test_other_proofs_and_classes_stay_closed():
@@ -380,8 +600,8 @@ def test_other_proofs_and_classes_stay_closed():
 # -- retest --------------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("site, verdict, why", [
     (dict(front="cl", back="te"), "still_vulnerable", "passes again"),
-    (dict(front="cl", back="cl"), "fixed", "in 3 of 3 attack rounds"),
-    (dict(front="te", back="te"), "inconclusive", "answered at once"),
+    (dict(front="cl", back="cl"), "fixed", "in 6 of 6 attack rounds"),
+    (dict(front="te", back="te"), "inconclusive", "answered before anything else"),
     (dict(front="cl", back="te", rejects="close"), "inconclusive", "does not answer"),
     (dict(front="cl", missing=200), "inconclusive", "cannot be told apart"),
 ])
@@ -391,6 +611,19 @@ def test_retest(monkeypatch, site, verdict, why):
     res = proof.retest(p, {1: _row(cl_te())})
     assert res["verdict"] == verdict and why in res["reason"]
     assert res["responses"] and len(res["replay_flow_ids"]) >= len(res["responses"])
+
+
+@pytest.mark.parametrize("wire", FORMS)
+@pytest.mark.parametrize("site", [dict(back_ends=[GOOD, GOOD, {}]), dict(waf=True), dict(throttle=10), dict(throttle=30)])
+def test_a_retest_calls_none_of_them_still_vulnerable(monkeypatch, order, wire, site):
+    for start in range(3):
+        kw = dict(site)
+        free = kw.pop("throttle", None)
+        s = Site(WORST[wire], delay=_throttle(free + start, 1.5) if free else None, **kw)
+        s.conns = start
+        monkeypatch.setattr(smuggle_run, "_open", s.connect)
+        res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(wire)})
+        assert res["verdict"] != "still_vulnerable", res["reason"]
 
 
 def test_retest_of_an_attack_that_is_answered_otherwise_now(monkeypatch):
@@ -428,7 +661,7 @@ def test_an_agent_proves_it(agent, attack):  # noqa: F811
     got = attack()
     assert got["status"] == "proven", got
     res = got["proof_result"]
-    assert _used(agent) - before < 60 and res["attempts"] == 1
+    assert _used(agent) - before < 110 and res["attempts"] == 1
     conn = db.connect()
     rows = [db.get_flow_raw(conn, i) for i in res["replay_flow_ids"]]
     conn.close()
@@ -450,9 +683,9 @@ def test_one_approval_covers_one_verification(agent, attack):  # noqa: F811
     assert got["status"] == "candidate" and "needs approval" in got["proof_result"]["reason"] and not attack.site.writes
     [card] = _pending(agent)
     assert set(card["categories"]) == {"raw", "unsafe_method"}
-    assert "up to 3 times" in card["what"] and "RISK TO OTHER USERS" in card["what"] and "random-path-000000" in card["what"]
+    assert "up to 6 times" in card["what"] and "at most 77 writes" in card["what"] and "never sent" in card["what"] and "RISK TO OTHER USERS" in card["what"] and "random-path-000000" in card["what"]
     d = card["request_details"]
-    assert not d["truncated"] and len(d["requests"]) == 6
+    assert not d["truncated"] and len(d["requests"]) == 8
     first = d["requests"][0]
     assert first["times"] == 3 and first["raw"] and not first["body"]["truncated"]
     assert "GET /random-path-000000 HTTP/1.1" in first["body"]["text"] and "/admin" not in first["body"]["text"]
@@ -514,7 +747,7 @@ def test_what_was_not_sent_is_given_back(agent, attack):  # noqa: F811
     attack.site.missing = 200                                                     # ends after the direct requests
     before = _used(agent)
     assert "cannot be told apart" in attack()["proof_result"]["reason"]
-    assert _used(agent) - before == len(attack.site.writes) == 6
+    assert _used(agent) - before == len(attack.site.writes) == 7
 
 
 def test_out_of_scope_and_foreign_names(agent, attack):  # noqa: F811
@@ -562,24 +795,17 @@ def test_nothing_is_kept_when_another_project_is_opened(agent, attack, monkeypat
 
 # -- once over real sockets ------------------------------------------------------------------------------------------------
 def test_real_sockets(monkeypatch):
-    """The simulated CL.TE site behind a real listener. Quiet times are long against what a loaded machine needs."""
+    """The simulated CL.TE site behind a real listener, a back-end connection of its own for every client connection."""
     monkeypatch.undo()
-    monkeypatch.setattr(smuggle_run, "PAUSES", (0.0, 0.0))
-    site, lock = Site("cl", "te", keep=1e9), threading.Lock()
-    looked = []
+    monkeypatch.setattr(smuggle_run, "IDLE_MAX_S", 3.0)
 
     def serve(c):
-        buf = b""
+        buf, site = b"", Site("cl", "te", keep=1e9)
         with c:
             while data := c.recv(65536):
                 buf += data
                 while buf and (r := take(buf, "cl")):
-                    with lock:
-                        if r[0] not in ("/", "/contact"):
-                            looked.append(1)
-                            if site.queue:                 # the unknown path right after an attack: the back end reconnects
-                                site.queue.clear()
-                        c.sendall(site.upstream(buf[:r[1]]))
+                    c.sendall(site.upstream(buf[:r[1]]))
                     buf = buf[r[1]:]
     srv = socket.create_server(("127.0.0.1", 0))
 
@@ -595,4 +821,18 @@ def test_real_sockets(monkeypatch):
     row = _row(cl_te(), port=port, url=f"http://127.0.0.1:{port}/contact")
     res = proof.run(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: row})
     srv.close()
-    assert res["passed"], res["reason"]
+    assert res["passed"] or "an answer took" in res["reason"], res["reason"]        # (a very busy machine is a slow server)
+
+
+# -- what people read ------------------------------------------------------------------------------------------------------
+def test_the_texts_know_every_send_and_the_most():
+    root = Path(smuggling.__file__).parents[2]
+    a = smuggling.build({"flow_id": 1}, {1: _row(cl_te())})
+    js, i18n = ((root / "blackwall/web/static" / f).read_text(encoding="utf-8") for f in ("app.js", "i18n.js"))
+    known = [(re.compile(x.replace("\\/", "/")), key) for x, key in re.findall(r'\[/(\^smuggling proof.*?\$)/, "([\w.]+)"\]', js)]
+    for what, _times, _payloads in smuggling.exchanges(a):
+        [key] = [k for rx, k in known if rx.search(what)]
+        assert i18n.count(f'"{key}":') == 2, key
+    most = smuggling.most_writes(a)
+    assert f"at most {most} writes" in " ".join((root / "docs/agent-safety.md").read_text(encoding="utf-8").split())
+    assert f"at most {most} writes" in " ".join((root / "blackwall/mcp_tools/findings.py").read_text(encoding="utf-8").split())

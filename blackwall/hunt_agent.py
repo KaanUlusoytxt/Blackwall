@@ -183,9 +183,11 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
 - smuggling: {flow_id, followup_flow_id?}. Request smuggling found with send_raw only (vuln_class "request
   smuggling"). flow_id: the raw flow of ONE write that holds the whole attack: one plain Content-Length, and
   Transfer-Encoding in any spelling (CL.TE, TE.CL) or none (CL.0: the body is the hidden request); no
-  Connection: close. The engine puts its own harmless GET of a random path in place of your hidden request, so
+  Connection: close. No control characters, chunk extensions or trailers. The engine puts a harmless GET of its
+  own in place of your hidden request and sends no cookies, so
   it proves the smuggling, not what you did with it (put that in evidence). followup_flow_id: a plain GET of
-  yours whose status differs from an unknown path's (default: GET /). It can take four minutes ("verifying").
+  yours whose status differs from an unknown path's (default: GET /). It can take four minutes ("verifying"); do not attack
+  the site in the minute before it.
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.

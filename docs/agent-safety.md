@@ -535,7 +535,7 @@ Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](plans/pro
 | `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them, the second by at least *d*/2 more than the first (a fixed delay for any odd value is not proof); the same status throughout. One query / body parameter or one cookie's value changes. |
 | `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter (query, body or one cookie's value; `timing` too) give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders), three rounds with fresh literals each: the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
-| `smuggling` | Request smuggling found with `send_raw` (CL.TE, TE.CL, also with an oddly spelled `Transfer-Encoding`, and CL.0): a request hidden in the body was answered by a server behind the first one. See [below](#the-smuggling-proof). |
+| `smuggling` | Request smuggling found with `send_raw` (CL.TE, TE.CL, also with an oddly spelled `Transfer-Encoding`, and CL.0): the request sent behind the attack got the answer of a request hidden in its body, both ways round. See [below](#the-smuggling-proof). |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action (without a reset flow 10 reads, so that a rotating text does not pass by chance). |
 
 No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
@@ -556,35 +556,53 @@ Limits:
 ### The smuggling proof
 
 `{"kind": "smuggling", "flow_id": <raw flow with the attack>, "followup_flow_id": <an ordinary GET, optional>}`, for findings of the class
-request smuggling only. The engine does not send the agent's hidden request. It keeps the head and the framing of the attack, hides a complete
-`GET /<random path>` of its own in the body (a new path every time, no cookies) and counts the lengths again. What it cannot rebuild for
-certain it refuses with the reason: no or several `Content-Length` lines, an attack in several writes, `Connection: close`, HTTP/2 downgrade, 0.CL.
+request smuggling only. The engine does not send the agent's hidden request. It writes its own attack and takes from the flow only the method, the
+path, the `Host`, the spelling of `Content-Length` and `Transfer-Encoding`, and, if they are plain, `Content-Type`, `Accept`, `Accept-Language`, `User-Agent` and
+`Connection: keep-alive`. **Cookies and `Authorization` are never sent**; the card names every header that is left out. The chunked body is always an empty one
+of the engine's own, and the hidden request is a plain `GET` without cookies. Before it asks for approval the engine reads the finished bytes in every way the
+send checks know: if any other request can be read in them, it refuses. It also refuses, with the reason: no or several `Content-Length` lines, chunk
+extensions, trailers, control characters, a bare CR or LF, an encoded line break in a path, an attack in several writes, `Connection: close`, HTTP/2 downgrade, 0.CL.
 
-1. **What the site normally answers.** An unknown path and the ordinary request (`GET /`, or the path of `followup_flow_id`), three times
-   each: the statuses must be stable and different (tried again after a pause: the agent's own attack may still be felt). An unknown path answered with 401, 403, 429 or 5xx is refused: a block page would look the same.
-2. **Does the server answer what is already there?** Two ordinary requests in one write, and the attack's own head with a body both readings agree
-   on and one more request behind it, must each get two answers at once. A server that lets waiting bytes lie would make any late answer look
-   like a hidden request. The slowest answer sets how long the engine waits before it calls a connection quiet (3 times that, at least 1 s, at most 8 s).
-3. **Three rounds**, each on new connections: the same body without the ambiguity, then the attack. The attack must get exactly one answer, and the
-   ordinary request sent after it on the same connection exactly one: that of the unknown path. A hidden request that is answered at once, two answers, a
-   lost or closed connection or a timeout is no proof. All rounds must agree. (CL.0 has no version of the same body without the ambiguity: its
-   control has no body.)
+1. **What the site normally answers.** An unknown path (four times) and the ordinary request (`GET /`, or the path of `followup_flow_id`; three times):
+   the answers must be stable and their statuses different. Unstable answers end it. One exception: when they look like answers that come one to three requests late,
+   which is what the agent's own attack leaves behind, the engine waits 15 s and all of them must then be right. An unknown path answered with 401, 403, 429 or
+   5xx is refused: a block page would look the same.
+2. **Does the server answer what is already there?** Two ordinary requests in one write must get two answers at once. So must the attack's own head with a body
+   both readings agree on and one more request behind it, and an ordinary request after that its own answer. The slowest answer sets how long the engine waits before it calls
+   a connection quiet (4 times that, at least 1.5 s, at most 8 s).
+3. **Six attack rounds and four without the ambiguity, in a random order**, with a random number of ordinary requests in between:
+   - *three times* a random path is hidden and the ordinary request follows: it must get the random path's answer (with that path's name in it, where the site's page repeats the path);
+   - *three times the other way round*: the ordinary page is hidden and a random path follows: it must get the ordinary page;
+   - *twice each without the ambiguity*: the request behind must get its own answer. (CL.0 has no version of the same body without the ambiguity: its control has no body.)
+
+   The first bytes of the request behind go out alone first: an answer at that point means one server that had the hidden request already. After its answer the engine
+   listens for 8 s more: a second answer means one server that was late. The attack's own request must be answered with the same kind of status as in step 2.
+   Right before and right after each attack, two requests in one write must again be answered at once. No answer may take longer than half the quiet time.
+   **The first thing that does not fit ends the run as a candidate; nothing is tried again.**
 4. **Back to normal after every attack.** A hidden request leaves the connection behind the front end one answer behind until the server closes
    it. The engine looks with ordinary requests on new connections, with pauses of up to 30 s, and sends no further attack before the normal answers are
    back. If they do not come back, the finding says **NOT RECOVERED**.
 
 **While it runs, other visitors of the site can get answers that belong to other requests.** The proof follows the rules of `send_raw`: the
 categories `raw` and `unsafe_methods` (both "ask" by default), scope and names before every write, rate limit, budget. One approval covers the fixed
-set of sends of one verification (about 70 requests at most; what is not sent is given back). The card shows each kind of send with all its bytes and how often it goes out. The requests are in
-History with source `raw` and a note.
+set of sends of one verification: at most 77 writes, about 60 as a rule (a write can hold two or three requests, and each is charged; what is not sent is given back). The card shows each kind
+of send with all its bytes and how often it goes out. The requests are in History with source `raw` and a note. It takes about 100 s where the server closes the connection
+after 10 idle seconds, and is stopped after four minutes: a server that needs 30 s each time to recover may not get to the end and then stays a candidate.
 
-What it does not show: that a certain page can be reached with it, or that other users were reached. What it can miss: a front end with many
-connections to the back end, one that drops unexpected answers, a busy site where someone else gets the hidden answer, a site whose pages all need a login, a TLS name (`sni`) other than the host.
-One false proof is possible in theory: a single server that lets waiting bytes lie only after a request with conflicting lengths (or, for CL.0, after a body
-it ignored) and then answers one waiting request per new write. Step 2 cannot see that, because the engine sends the ambiguity only in the attack.
+What it shows is that the request behind the attack got the hidden request's answer. That two servers disagree about where the request ends is the engine's conclusion from it. It does not show
+that a certain page can be reached, or that other users were reached. What it can miss: a site with several back ends that answer differently, a server that slows down, a front end with many
+connections to the back end, one that drops unexpected answers, a busy site where someone else gets the hidden answer, a site whose pages all need a login, a `Transfer-Encoding` spelling with control
+characters, a TLS name (`sni`) other than the host.
 
-A retest runs the same steps in at most about two minutes. `fixed` needs all three attack rounds without effect while the attack itself is still answered with the
-same kind of status as when it was stored; a front end that now refuses it is `inconclusive`.
+False proofs that remain possible:
+
+- **One server that behaves differently only after a request with conflicting lengths** (or, for CL.0, after a body it ignored): it would have to hold the hidden
+  request back, not react to the first bytes of the next request, and answer it when that request is complete. No check without the ambiguity can see that. We know of no such server.
+- **A server made to deceive**, which reads the body and answers as if it had been smuggled.
+- **Answers that fit by chance.** Back ends that serve every page and back ends that serve none could give both answers without an attack. The random order makes it very unlikely, not impossible.
+
+A retest runs the same steps in at most about two minutes. `fixed` needs all six attack rounds without effect while the attack itself is still answered with the
+same kind of status as when it was stored (the engine sends no cookies: where the agent's attack had some, that can differ); a front end that now refuses it is `inconclusive`.
 
 ## What it does not do
 

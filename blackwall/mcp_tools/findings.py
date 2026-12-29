@@ -175,11 +175,13 @@ def record_finding(
             WHOLE attack in one write: one plain Content-Length and one Host, Transfer-Encoding in any
             spelling (CL.TE, TE.CL) or none (CL.0: the body is the hidden request), no ``Connection: close``.
             ``F``: a plain GET you sent with send_request, whose status differs from an unknown path's
-            (default ``GET /``; only its path is used). The engine never sends your hidden request: it keeps
-            the attack's head and framing and hides a GET of a random path in it. In 3 rounds the
-            ordinary request behind it must get that path's answer, and its own without the
-            ambiguity. Needs the ``raw`` approval (one for the whole set of up to about 70 requests; what
-            is not sent is refunded). It waits for the server to recover after every attack, so it can take
+            (default ``GET /``; only its path is used). The engine never sends your hidden request, your cookies or
+            your Authorization: it takes the method, path, Host, framing headers and a few plain ones and hides
+            a GET of its own in the body. In 3 rounds that is a random path and the ordinary request behind it
+            must get its answer; in 3 more it is the ordinary page and a random path behind it must get that.
+            One round, control or plain answer that does not fit ends it as a candidate. Do not attack the
+            site in the minute before. Needs the ``raw`` approval (one for the whole set of at most 77
+            writes; what is not sent is refunded). It waits for the server to recover after every attack, so it can take
             four minutes: poll ``list_findings``. It proves the smuggling, not the page you reached with it:
             put that in ``evidence``. Not covered: HTTP/2 downgrade, 0.CL, two Content-Length lines, attacks
             in several writes.
@@ -294,7 +296,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change), the ordinary request getting its own answer in 3 attack rounds (smuggling, whose
+        (state_change), the request behind the attack getting its own answer in 6 attack rounds (smuggling, whose
         own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is

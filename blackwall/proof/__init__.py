@@ -26,9 +26,9 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
                                                                     identity; the control differs in ONE parameter
 ``smuggling``      flow_id (send_raw), followup_flow_id?            the only kind that takes a raw flow, and it does not
                                                                     replay it: the engine keeps the attack's head and
-                                                                    framing and hides its own GET of a random path in
-                                                                    it; an ordinary request behind it on the same
-                                                                    connection must get that path's answer
+                                                                    framing and hides its own GET in it; the
+                                                                    request behind it on the same connection must
+                                                                    get the hidden one's answer, both ways round
                                                                     (smuggling.py: the bytes, smuggle_run.py: the run)
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
