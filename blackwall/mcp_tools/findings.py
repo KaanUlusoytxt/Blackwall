@@ -181,7 +181,7 @@ def record_finding(
             must get its answer; in 3 more it is the ordinary page and a random path behind it must get that.
             One round, control or plain answer that does not fit ends it as a candidate. Do not attack the
             site in the minute before. Needs the ``raw`` approval (one for the whole set of at most 77
-            writes; what is not sent is refunded). It waits for the server to recover after every attack, so it can take
+            writes, charged as up to 101 requests; what is not sent is refunded). It waits for the server to recover after every attack, so it can take
             four minutes: poll ``list_findings``. It proves the smuggling, not the page you reached with it:
             put that in ``evidence``. Not covered: HTTP/2 downgrade, 0.CL, two Content-Length lines, attacks
             in several writes.
@@ -296,7 +296,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change), the request behind the attack getting its own answer in 6 attack rounds (smuggling, whose
+        (state_change), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling, whose
         own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is

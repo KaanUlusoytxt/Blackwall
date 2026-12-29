@@ -16,14 +16,13 @@ from blackwall import raw
 from blackwall.proof import smuggling
 from blackwall.proof.base import REQUEST_TIMEOUT_S, Stop
 from blackwall.proof.replay import GONE, Ended, Replayer, WITNESS_SIMILARITY, _fail, _ok, _page_similarity
-from blackwall.proof.smuggling import CONTROLS, FILLERS, PAUSES, ROUNDS, START_PAUSE, Attack, fill, new_name
+from blackwall.proof.smuggling import CONTROLS, FILLERS, FIRST, PAUSES, ROUNDS, START_PAUSE, Attack, fill, new_name
 
 IDLE_MIN_S = 1.5            # a connection is quiet when nothing came for so long, or for IDLE_FACTOR x the slowest answer at
 IDLE_FACTOR = 4.0           # the start. Later on no answer may take longer than half of that
 IDLE_MAX_S = 8.0            # slower than this: a late answer cannot be told from none. So long the engine also waits for a second one
 WRITE_MAX_S = 2 * REQUEST_TIMEOUT_S      # for one write and everything that comes back
 INTERIM_MAX = 10            # 1xx answers in front of the real ones
-FIRST = 4                   # bytes of the follow-up that go out first, alone ("GET ")
 KEEP = 1024 * 1024          # bytes read of one step
 _NO_UNKNOWN = (401, 403, 429)    # what a login, a block page or a rate limit answers: no sign of an unknown path
 
@@ -199,6 +198,7 @@ class Run:
         self.slowest = 0.0
         self.own = self.unknown = Answer(0, b"", False)
         self.attacked = self.shifted = False      # an attack went out; an answer on a NEW connection was shifted after one
+        self.disturbed = False                    # answers were not the normal ones at some time, whatever the cause
         self.recovered: Optional[bool] = None
         self.recovery_s = 0.0
         self.pause = 0                            # index in PAUSES that was enough last time
@@ -336,6 +336,7 @@ class Run:
         a = self.a
         why, again = self.sample()
         if again:                                 # the trace of the agent's own attack: once more, and then all must be clean
+            self.disturbed = True
             self.rest(START_PAUSE)
             why, again = self.sample()
             if why:
@@ -464,6 +465,7 @@ class Run:
             if whole and self.is_own(y.answers[0]) and self.is_unknown(x.answers[0], name):
                 self.recovered, self.pause = True, i
                 break
+            self.disturbed = True
             self.shifted = self.shifted or (whole and (self.is_own(x.answers[0]) or
                                                        y.answers[0].status == self.unknown.status))
         self.recovery_s = max(self.recovery_s, _now() - began)
@@ -544,19 +546,24 @@ def _run(r: Run, rp: Replayer, every: bool) -> dict:
                 "the request behind it got its own answer" + (f", after {hits} round(s) in which it got the hidden request's: not "
                                                               f"stable" if hits else ": no hidden request was answered"))
                 if why is not None else f"it had the expected effect, after {misses} round(s) without: not stable"))
+        if misses and r.disturbed:                    # (a retest: more attacks would not make it "gone")
+            return end(f"attack round {len(r.outers)} ({a.form}): the request behind it got its own answer, but at some time other "
+                       f"requests got wrong answers. It may still be open: a front end with several connections to the back end does "
+                       f"not always send the next request over the one that was attacked")
         if not back and n < len(todo):
             return end(f"attack round {hits + misses} ({a.form}) " + ("had the expected effect" if hits else "had no effect") +
                        f", but the server did not give its normal answers again within {r.recovery_s:.0f} s: nothing more was "
                        f"sent, and only the whole set of rounds is a proof")
     if misses:
-        return end(f"in {misses} of {2 * ROUNDS} attack rounds the request behind the attack got its own answer") \
-            | {"outer_statuses": r.outers} | (GONE if r.recovered else {})
+        return end(f"in {misses} of {2 * ROUNDS} attack rounds the request behind the attack got its own answer, and no other request "
+                   f"of the engine got a wrong one") \
+            | {"outer_statuses": r.outers} | (GONE if r.recovered and not r.disturbed else {})
     return _ok(warning(r) + f"{a.form}: in {hits} of {2 * ROUNDS} rounds the request sent behind the attack got the answer of the "
                f"request hidden in the attack's body, not its own: GET {a.follow_path} that of a random path ({r.unknown.status}), a "
                f"random path that of GET {a.follow_path} ({r.own.status}), in random order. " +
                ("With no body (this form has no harmless version of the same body)" if a.form == "CL.0" else "Without the ambiguity") +
-               f" it got its own in {2 * CONTROLS} of {2 * CONTROLS}. This means that two servers on the way do not agree where the "
-               f"request ends. Not shown: that a certain page can be reached, or that other users were reached" + state(r), rp) \
+               f" it got its own in {2 * CONTROLS} of {2 * CONTROLS}. Usually this means that two servers disagree about where the "
+               f"request ends; one server that keeps the rest of a body can do the same. Not shown: that a certain page can be reached, or that other users were reached" + state(r), rp) \
         | base | after(r)
 
 

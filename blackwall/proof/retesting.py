@@ -509,23 +509,24 @@ def _summary(seen: list[tuple[int, dict]]) -> list[dict]:
 
 def _retest_smuggling(proof: dict, rows: dict, stopped: Optional[Callable[[], str]], built) -> dict:
     """``retest`` of a smuggling proof. Its own controls are the witness (an ordinary page, an unknown path and the same body
-    without the ambiguity, in every round). "fixed": in all attack rounds the ordinary request got its own answer, and the
-    attack itself was answered as when it was stored (a front end that refuses it now is a fix or a block page)."""
+    without the ambiguity). "fixed": in all attack rounds the request behind got its own answer, no other answer was wrong at
+    any time, and the attack itself got the very status it had when it was stored (else: a fix or a block page)."""
     rp = Replayer(rows, None, SMUGGLING_RETEST_CAP_S, {}, proof, stopped)
     try:
         res = _RUN["smuggling"](proof, rp, built=built, every=True)
-        before = _cls(_col(rows[proof["flow_id"]], "status_code"))
+        before = _col(rows[proof["flow_id"]], "status_code")
         if res.get("passed"):
             verdict, reason = "still_vulnerable", f"the proof passes again: {res['reason']}"
         elif not res.get("gone"):
             verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
-        elif any(_cls(s) != before for s in res["outer_statuses"]):
+        elif any(s != before for s in res["outer_statuses"]):
             verdict, reason = "inconclusive", (f"no hidden request was answered, but the attack itself is answered "
                                                f"{', '.join(map(str, res['outer_statuses']))} now (stored: "
-                                               f"{_col(rows[proof['flow_id']], 'status_code')}): a fix or a block page, check it by hand")
+                                               f"{before}): a fix or a block page, check it by hand")
         else:
-            verdict, reason = "fixed", (f"{res['reason']}; this proof no longer passes, which does not mean the vulnerability class "
-                                        f"is closed on the target (another path, framing or spelling may still work)")
+            verdict, reason = "fixed", (f"{res['reason']}. This proof no longer passes. Not seen, and not ruled out: a front end with "
+                                        f"several connections to the back end that sent the next requests over other ones, a back "
+                                        f"end that was not asked this time, another path, framing or spelling")
     except Stop as exc:
         verdict, reason = "inconclusive", f"the retest could not run to the end: {exc}"
     except Exception as exc:  # noqa: BLE001 - as in ``retest``

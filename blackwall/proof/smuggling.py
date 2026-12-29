@@ -21,12 +21,19 @@ FILLERS = 2                     # at most so many ordinary requests before an at
 SAMPLES = (4, 3)                # direct requests before anything else: an unknown path, the ordinary request
 START_PAUSE = 15.0              # quiet seconds before the one second try of them: the agent's own attack may still be felt
 PAUSES = (0.0, 12.0, 30.0)      # quiet seconds before each look whether the normal answers are back
+FIRST = 4                       # bytes of the request behind that go out first, alone ("GET ")
 PLACE = "random-path-000000"    # stands for the random path until a request is sent (same length)
 
 _METHOD = re.compile(rb"([A-Z]{3,20}) (/[\x21-\x7e]*) HTTP/1\.1")
 _CL_LINE = re.compile(rb"(?i)(content-length:[ \t]*)([0-9]{1,9})([ \t]*)")
 _BLANK = re.compile(rb"\n\r?\n")
 _TE = re.compile(rb"(?i)transfer[-_ ]?encoding")
+_GAP = rb"[ \t\x0b\x0c]*+"           # (old servers took a vertical tab or a form feed for a blank)
+_WORD = rb"[\"']?[A-Za-z0-9_-]{0,20}+[\"']?"
+_TE_VALUE = _GAP + _WORD + rb"(?:" + _GAP + rb"[,;]" + _GAP + _WORD + rb"){0,3}+" + _GAP
+_TE_LINE = re.compile(rb"(?i)[\x0b\x0c]?transfer[-_ ]?encoding" + _GAP + rb":" + _TE_VALUE)
+_TE_FOLD = re.compile(rb"[ \t]" + _TE_VALUE)                           # ``Transfer-Encoding:`` / ``<blank>chunked``
+_TE_UNDER = re.compile(rb"[ \t]" + _GAP + _TE_LINE.pattern[4:], re.I)  # ``X: y`` / ``<blank>Transfer-Encoding: chunked``
 _KEPT = re.compile(rb"(?i)(?:content-type|accept|accept-language|user-agent):[ \t]*[\x20-\x7e]{0,300}|connection:[ \t]*keep-alive[ \t]*")
 _HIDDEN_BREAK = re.compile(rb"(?i)%(?:25)*0[ad]|%(?:25)*u000[ad]|%(?:25)*c4%(?:25)*8[ad]|\\[rn]")
 _NO_BODY = b"0\r\n\r\n"         # an empty chunked body: the only one the engine sends
@@ -46,6 +53,7 @@ class Attack(NamedTuple):
     ordinary: bytes             # GET ``follow_path``
     unknown: bytes              # GET of the random path
     left_out: tuple[str, ...]   # the names of the header lines of the flow that are not sent
+    own_headers: tuple[str, ...]        # the names of the user's global headers: they are in every request
     note: str                   # about the global headers
 
 
@@ -70,27 +78,41 @@ def _send_request(row, payloads: list[bytes]):
         payloads_base64=[base64.b64encode(p).decode("ascii") for p in payloads])
 
 
+def _shown(name: bytes) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "?", name.decode("latin-1"))[:40] or "?"
+
+
 def _lines(head: bytes) -> tuple[list[bytes], list[bytes], bytes, bytes, tuple[str, ...]]:
     """(the lines the engine keeps, the same without Transfer-Encoding or [] if there is none, the Content-Length line, the Host
     value, the names of the lines left out) of an outer head."""
-    if re.search(rb"[^\t\x20-\x7e]", head.replace(b"\r\n", b"")):
-        raise ProofError("the request head holds a control character, a bare CR or LF or a byte outside ASCII: how it is read is "
-                         "not certain, so the engine does not send it")
+    odd = ("the request head holds a control character, a bare CR or LF or a byte outside ASCII: how it is read is not certain, so "
+           "the engine does not send it")
+    if re.search(rb"[^\t\x0b\x0c\x20-\x7e]", head.replace(b"\r\n", b"")):
+        raise ProofError(odd)
     lines = head.split(b"\r\n")
     kept, plain, out = [lines[0]], [lines[0]], []
     length_line = host = b""
     units = re.sub(rb"\r\n(?=[ \t])", b"\n", b"\r\n".join(lines[1:])).split(b"\r\n") if lines[1:] else []
     for unit in units:                                       # a header line with the folded lines under it (LF between them here)
         first, *folded = unit.split(b"\n")
-        if folded and re.search(rb"(?i)content[-_]?length|\bhost\b", unit):
-            raise ProofError("a folded line of the request head names Content-Length or Host: how it is read is not certain")
-        if _TE.search(unit):
-            if re.search(rb"(?i)content[-_]?length|\bhost[ \t]*:", unit) or len(unit) > 200:
-                raise ProofError("one line of the request head holds Transfer-Encoding and another framing header (or is very "
-                                 "long): the engine cannot rebuild it for certain")
-            if not _TE.search(first):                        # ``X: y`` / ``<blank>Transfer-Encoding: chunked``
-                first = b"X: y"
-            kept.append(b"\r\n".join((first, *folded)))
+        name = first.partition(b":")[0]
+        if folded:
+            if _TE_LINE.fullmatch(first) and len(folded) == 1 and _TE_FOLD.fullmatch(folded[0]):
+                kept.append(b"\r\n".join((first, *folded)))
+            elif len(folded) == 1 and _TE_UNDER.fullmatch(folded[0]) and not re.search(
+                    rb"(?i)content[-_]?length|host|encoding|[\x0b\x0c]", first):
+                kept.append(b"X: y\r\n" + folded[0])         # (the line above it only has to be there)
+                out.append(_shown(name))
+            else:
+                raise ProofError("a folded line stands in the request head: the engine takes one only to spell Transfer-Encoding "
+                                 "(its value alone on the folded line, or the whole of it under another header)")
+        elif _TE.search(name):
+            if not _TE_LINE.fullmatch(unit):
+                raise ProofError("the engine cannot rebuild this spelling of the Transfer-Encoding line for certain: it takes the name, "
+                                 "blanks around it and up to four words such as chunked or identity")
+            kept.append(unit)
+        elif re.search(rb"[\x0b\x0c]", unit):
+            raise ProofError(odd)
         elif re.search(rb"(?i)content[-_]?length", unit):
             if length_line or not _CL_LINE.fullmatch(unit):
                 raise ProofError(("the attack has more than one Content-Length line" if length_line else
@@ -113,7 +135,7 @@ def _lines(head: bytes) -> tuple[list[bytes], list[bytes], bytes, bytes, tuple[s
             kept.append(unit)
             plain.append(unit)
         else:
-            out.append(re.sub(r"[^A-Za-z0-9_-]", "?", unit.partition(b":")[0].decode("latin-1"))[:40] or "?")
+            out.append(_shown(name))
     if not length_line:
         raise ProofError("the attack has no Content-Length line" + _COVERED)
     if not host:
@@ -152,9 +174,20 @@ def _chunks_end(body: bytes, fid: int, more: str) -> tuple[int, int]:
             return at, first
 
 
-def _only(name: str, wire: bytes, *targets: str) -> None:
-    """Raise unless the only requests that can be read in ``wire``, in any way, are GETs of ``targets`` and its own first line."""
+_LINES = re.compile(rb"(?i)|[0-9a-f]{1,8}|host:[ \t]*[\x21-\x7e]+|x: y|" + _METHOD.pattern + rb"|" + _CL_LINE.pattern[4:] + rb"|" +
+                    _KEPT.pattern[4:])
+
+
+def _only(name: str, wire: bytes, ours: frozenset[str], *targets: str) -> None:
+    """The last look at what was built. Raise unless every line of it is of a kind the engine sends (``ours``: the names of the
+    user's global headers), and the only requests that can be read in it, in any way, are GETs of ``targets`` and its own first
+    line."""
     from blackwall import hostguard
+    for line in wire.split(b"\r\n"):
+        if not (_LINES.fullmatch(line) or _TE_LINE.fullmatch(line) or _TE_FOLD.fullmatch(line) or _TE_UNDER.fullmatch(line)
+                or line.partition(b":")[0].decode("latin-1").strip().lower() in ours):
+            raise ProofError(f"the engine's version of the attack ({name}) holds a line it does not send "
+                             f"({_shown(line.partition(b':')[0])}): it is not sent")
     line = wire.partition(b"\r\n")[0].decode("latin-1").split(" ")
     want = {(line[0], line[1])} | {("GET", t) for t in targets}
     try:
@@ -178,6 +211,7 @@ def follow_path(row) -> str:
 
 def build(proof: dict, rows: dict) -> Attack:
     """The engine's version of the attack in ``proof``'s raw flow. Raises ProofError with the precise reason."""
+    from blackwall import config
     from blackwall.web import raw_routes
     fid = proof["flow_id"]
     row = rows[fid]
@@ -256,20 +290,22 @@ def build(proof: dict, rows: dict) -> Attack:
             hidden = get(target)
             return _with_length(lines, length_line, len(hidden)) + hidden, empty
         agreeing = empty + unknown
+    own_headers = tuple(k for k, _v in config.active_headers(config.load()))
     attack, note = sent(pair(f"/{PLACE}")[0])
     control, reverse, control_reverse, agreeing = (sent(x)[0] for x in (pair(f"/{PLACE}")[1], *pair(path), agreeing))
     now = attack.partition(b"\r\n\r\n")[0].lower()
     left_out = tuple(x for x in left_out if f"\n{x}:".lower().encode() not in now)        # (a global header is there again)
     hidden_too = form != "CL.0"
-    _only("the attack", attack, f"/{PLACE}")
-    _only("the attack the other way round", reverse, path)
-    _only("without the ambiguity", control, *[f"/{PLACE}"] * hidden_too)
-    _only("without the ambiguity, the other way round", control_reverse, *[path] * hidden_too)
-    _only("both readings agree", agreeing, f"/{PLACE}")
-    _only("the ordinary request", ordinary)
-    _only("the unknown path", unknown)
+    ours = frozenset(k.lower() for k in own_headers)
+    _only("the attack", attack, ours, f"/{PLACE}")
+    _only("the attack the other way round", reverse, ours, path)
+    _only("without the ambiguity", control, ours, *[f"/{PLACE}"] * hidden_too)
+    _only("without the ambiguity, the other way round", control_reverse, ours, *[path] * hidden_too)
+    _only("both readings agree", agreeing, ours, f"/{PLACE}")
+    _only("the ordinary request", ordinary, ours)
+    _only("the unknown path", unknown, ours)
     return Attack(form, host.decode("latin-1"), path, attack, reverse, control, control_reverse, agreeing, ordinary, unknown,
-                  left_out, note)
+                  left_out, own_headers, note)
 
 
 # -- what a verification costs and what a human sees of it --------------------------------------------------------------
@@ -324,11 +360,14 @@ def plan(proof: dict, rows: dict) -> dict:
 def notes(a: Attack) -> list[str]:
     """The lines of the approval text above the requests."""
     left = f" Left out here: {', '.join(a.left_out[:8])}{' ...' if len(a.left_out) > 8 else ''}." if a.left_out else ""
+    mine = f" Your own global headers are in every request: {', '.join(_shown(k.encode()) for k in a.own_headers)}." if a.own_headers else ""
     return [f"request smuggling ({a.form}): the engine sends its own version of the attack up to {2 * ROUNDS} times, with a harmless "
             f"GET in place of the agent's hidden request: {ROUNDS} times of a random path (shown as {PLACE}, new for every "
             f"request), {ROUNDS} times of {a.follow_path[:200]}. With all checks around it: at most {most_writes(a)} writes",
             f"from the agent's request it takes the method, path, Host, the framing headers and at most Content-Type, Accept, "
-            f"Accept-Language, User-Agent and Connection: keep-alive. Cookies and Authorization are never sent.{left}",
+            f"Accept-Language, User-Agent and Connection: keep-alive. The agent's cookies and Authorization are never sent.{left}{mine}",
+            f"of a request that follows an attack or its harmless version, the first {FIRST} bytes go out alone and the rest some "
+            f"seconds later",
             "RISK TO OTHER USERS: until the server closes the connection behind the front end, other visitors can get answers "
             "that belong to other requests, one after each attack. Approve only where the program allows it",
             "one approval covers this fixed set of sends, for this one verification"]

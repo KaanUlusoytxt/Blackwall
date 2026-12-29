@@ -558,10 +558,10 @@ Limits:
 `{"kind": "smuggling", "flow_id": <raw flow with the attack>, "followup_flow_id": <an ordinary GET, optional>}`, for findings of the class
 request smuggling only. The engine does not send the agent's hidden request. It writes its own attack and takes from the flow only the method, the
 path, the `Host`, the spelling of `Content-Length` and `Transfer-Encoding`, and, if they are plain, `Content-Type`, `Accept`, `Accept-Language`, `User-Agent` and
-`Connection: keep-alive`. **Cookies and `Authorization` are never sent**; the card names every header that is left out. The chunked body is always an empty one
+`Connection: keep-alive`. Headers are told apart by their name. **The agent's cookies and `Authorization` are never sent**; the card names every header that is left out. Your own global headers are added as everywhere, and the card names them. The chunked body is always an empty one
 of the engine's own, and the hidden request is a plain `GET` without cookies. Before it asks for approval the engine reads the finished bytes in every way the
 send checks know: if any other request can be read in them, it refuses. It also refuses, with the reason: no or several `Content-Length` lines, chunk
-extensions, trailers, control characters, a bare CR or LF, an encoded line break in a path, an attack in several writes, `Connection: close`, HTTP/2 downgrade, 0.CL.
+extensions, trailers, folded lines that do not spell `Transfer-Encoding`, control characters (a vertical tab or form feed is allowed in the `Transfer-Encoding` line), a bare CR or LF, an encoded line break in a path, an attack in several writes, `Connection: close`, HTTP/2 downgrade, 0.CL.
 
 1. **What the site normally answers.** An unknown path (four times) and the ordinary request (`GET /`, or the path of `followup_flow_id`; three times):
    the answers must be stable and their statuses different. Unstable answers end it. One exception: when they look like answers that come one to three requests late,
@@ -589,20 +589,21 @@ set of sends of one verification: at most 77 writes, about 60 as a rule (77 writ
 of send with all its bytes and how often it goes out. The requests are in History with source `raw` and a note. It takes about 100 s where the server closes the connection
 after 10 idle seconds, and is stopped after four minutes: a server that needs 30 s each time to recover may not get to the end and then stays a candidate.
 
-What it shows is that the request behind the attack got the hidden request's answer. That two servers disagree about where the request ends is the engine's conclusion from it. It does not show
+What it shows is that the request behind the attack got the hidden request's answer. Usually that means two servers that disagree about where the request ends; one server that keeps the rest of a body and reads it as the next request does the same, and that is a real fault too. It does not show
 that a certain page can be reached, or that other users were reached. What it can miss: a site with several back ends that answer differently, a server that slows down, a front end with many
-connections to the back end, one that drops unexpected answers, a busy site where someone else gets the hidden answer, a site whose pages all need a login, a `Transfer-Encoding` spelling with control
-characters, a TLS name (`sni`) other than the host.
+connections to the back end, one that drops unexpected answers, a busy site where someone else gets the hidden answer, a site whose pages all need a login, a `Transfer-Encoding` spelling with
+other control characters than a tab, vertical tab or form feed, a TLS name (`sni`) other than the host.
 
 False proofs that remain possible:
 
 - **One server that behaves differently only after a request with conflicting lengths** (or, for CL.0, after a body it ignored): it would have to hold the hidden
-  request back, not react to the first bytes of the next request, and answer it when that request is complete. No check without the ambiguity can see that. We know of no such server.
+  request back, not react to the first bytes of the next request, and answer it when that request is complete. No check without the ambiguity can see that. A server that keeps the rest of a body for the next request comes close: there the proof is right, the fault is real, but there is no second server.
 - **A server made to deceive**, which reads the body and answers as if it had been smuggled.
 - **Answers that fit by chance.** Back ends that serve every page and back ends that serve none could give both answers without an attack. The random order makes it very unlikely, not impossible.
 
-A retest runs the same steps in at most about two minutes. `fixed` needs all six attack rounds without effect while the attack itself is still answered with the
-same kind of status as when it was stored (the engine sends no cookies: where the agent's attack had some, that can differ); a front end that now refuses it is `inconclusive`.
+A retest runs the same steps in at most about two minutes. `fixed` needs all six attack rounds without effect, no wrong answer to any other request at any time, and the attack itself answered with the
+same status as when it was stored (the engine sends no cookies: where the agent's attack had some, that can differ); a front end that now refuses it is `inconclusive`. If other requests got wrong answers, it is
+`inconclusive` and may still be open. A front end with several connections to the back end, or several back ends of which one is not fixed yet, can hide the fault for the whole retest: `fixed` says so.
 
 ## What it does not do
 

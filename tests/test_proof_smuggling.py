@@ -558,7 +558,8 @@ def test_what_is_not_certain_is_refused(wire, why):
 
 
 @pytest.mark.parametrize("te", [b"Transfer-Encoding: xchunked", b"Transfer-Encoding : chunked", b"Transfer-Encoding: chunked\r\nTransfer-encoding: x",
-                                b"Transfer_Encoding: chunked", b"Transfer-Encoding:\tchunked", b"Transfer-Encoding:\r\n chunked", b"X: y\r\n Transfer-Encoding: chunked"])
+                                b"Transfer_Encoding: chunked", b"Transfer-Encoding:\tchunked", b"Transfer-Encoding: \x0bchunked", b"Transfer-Encoding:\x0cchunked",
+                                b"Transfer-Encoding\x0b: chunked", b"Transfer-Encoding: chunked, identity", b"Transfer-Encoding: 'chunked'", b"Transfer-Encoding:\r\n chunked", b"X: y\r\n Transfer-Encoding: chunked"])
 def test_the_spelling_is_kept_and_the_control_has_none_of_it(te):
     a = smuggling.build({"flow_id": 1}, {1: _row(cl_te(te))})
     assert te in a.attack and te in a.agreeing and te in a.reverse
@@ -582,8 +583,16 @@ EVIL = b"POST /admin?delete=carlos HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: sessio
     (te_cl(b";x=1"), "without an extension"), (te_cl(b" "), "without an extension"),
     (cl_te(b"X: X\nTransfer-Encoding: chunked"), "bare CR or LF"),
     (cl_te(b"X: y\r" + EVIL.replace(b"\r\n", b"\r") + b"Transfer-Encoding: chunked"), "bare CR or LF"),
-    (cl_te(b"Transfer-Encoding: \x0bchunked"), "control character"),
-    (cl_te(b"Transfer-Encoding: chunked, GET /admin HTTP/1.1"), "other requests than its own"),
+    (cl_te(b"Transfer-Encoding: \x00chunked"), "control character"),
+    (cl_te(b"User-Agent: \x0bx\r\nTransfer-Encoding: chunked"), "control character"),
+    (cl_te(b"Transfer-Encoding: chunked, GET /admin HTTP/1.1"), "cannot rebuild this spelling"),
+    (cl_te(b"Transfer-Encoding: chunked; session=agent-secret"), "cannot rebuild this spelling"),
+    (cl_te(b"X-Transfer-Encoding: chunked"), "cannot rebuild this spelling"),
+    (cl_te(b"Transfer-Encoding: " + b" ," * 4000 + b"!"), "cannot rebuild this spelling"),
+    (cl_te(b"Transfer-Encoding: chunked\r\n Cookie: session=agent-secret"), "a folded line"),
+    (cl_te(b"Transfer-Encoding: chunked\r\n Transfer-Encoding: x"), "a folded line"),
+    (cl_te(b"Transfer-Encoding:\r\n chunked\r\n x"), "a folded line"),
+    (cl_te(b"X: y\r\n z\r\nTransfer-Encoding: chunked"), "a folded line"),
     (cl_te().replace(b"/contact", b"/contact?%0d%0a%0d%0aGET%20/admin%20HTTP/1.1"), "encoded line break"),
     (cl_te().replace(b"/contact", b"/contact?%250d%250aGET"), "encoded line break"),
     (cl_te(b"User-Agent: GET /admin HTTP/1.1\r\nTransfer-Encoding: chunked"), "other requests than its own"),
@@ -603,6 +612,68 @@ def test_nothing_of_the_agents_body_and_no_login_is_sent(inner):
         assert gone not in everything
     assert b"Content-Type: text/plain\r\n" in a.attack and a.left_out == ("Cookie", "Authorization", "X-Forwarded-Host")
     assert "Left out here: Cookie, Authorization, X-Forwarded-Host." in "".join(smuggling.notes(a))
+
+
+@pytest.mark.parametrize("line", [b"Cookie: x=transfer-encoding; session=agent-secret", b"Authorization: Basic agent-secret, transfer-encoding",
+                                  b"Proxy-Authorization: agent-secret transfer-encoding: chunked", b"X-HTTP-Method-Override: DELETE; transfer-encoding"])
+def test_a_header_is_known_by_its_name_only(line):
+    a = smuggling.build({"flow_id": 1}, {1: _row(cl_te(line + b"\r\nTransfer-Encoding: chunked"))})
+    assert line not in a.attack and a.left_out == (line.partition(b":")[0].decode(),)
+    with pytest.raises(ProofError):                                # (without a Transfer-Encoding line it is no CL.TE at all)
+        smuggling.build({"flow_id": 1}, {1: _row(cl_te(line))})
+
+
+ALLOWED = {"host", "content-length", "transfer-encoding", "transfer_encoding", "transfer encoding", "content-type", "accept", "accept-language",
+           "user-agent", "connection", "x"}
+
+
+def test_no_other_header_is_ever_built():
+    """Names, values and folds put together at random: what is built holds only headers of the list, or nothing is built."""
+    rnd, built = random.Random(5), 0
+    names = [b"Cookie", b"cookie2", b"Authorization", b"Proxy-Authorization", b"X-HTTP-Method-Override", b"X-Forwarded-Host", b"X-Api-Key",
+             b"Transfer-Encoding", b"transfer_encoding", b"Transfer Encoding", b"X-Transfer-Encoding", b"Cookie transfer-encoding",
+             b"Content-Type", b"Accept", b"User-Agent", b"Connection", b"X", b"", b"Cookie ", b"Set-Cookie", b"Host ", b"TE"]
+    words = [b"chunked", b"SECRET", b"session=SECRET", b"transfer-encoding", b"transfer-encoding: chunked", b"Cookie: SECRET", b"identity",
+             b"keep-alive", b"x", b"", b"DELETE", b"GET /admin HTTP/1.1", b"Authorization: SECRET", b"content-length: 3", b"\x0b", b"\x0c"]
+    joins = [b" ", b"; ", b", ", b"\r\n ", b"\r\n\t", b"\r\n", b"\n", b"\r", b"\x0b", b"\r\n \x0b", b"\r\n \r\n "]
+    for _ in range(20000):
+        lines = [b"Transfer-Encoding: chunked"]
+        for _ in range(rnd.randint(1, 2)):
+            value = rnd.choice(words)
+            for _ in range(rnd.randint(0, 2)):
+                value += rnd.choice(joins) + rnd.choice(words)
+            lines.insert(rnd.randint(0, 1), rnd.choice(names) + rnd.choice([b": ", b":", b" : ", b""]) + value)
+        try:
+            a = smuggling.build({"flow_id": 1}, {1: _row(cl_te(b"\r\n".join(lines)))})
+        except ProofError:
+            continue
+        built += 1
+        for wire in (a.attack, a.reverse, a.control, a.control_reverse, a.agreeing, a.ordinary, a.unknown):
+            for line in re.split(rb"[\r\n\x0b\x0c]+", wire):
+                name, colon, _v = line.partition(b":")
+                assert not colon or name.decode().strip().lower() in ALLOWED, (lines, line)
+                assert name.lower() in (b"accept", b"content-type", b"user-agent") or not re.search(rb"(?i)cookie|session|/admin", line), line
+    assert built > 1000
+
+
+@pytest.mark.parametrize("line", [b"Cookie: a=b", b"X-Other: 1", b"X: other", b" Cookie: a=b", b"Authorization: x"])
+def test_the_last_look_knows_every_line(line):
+    wire = b"GET /a HTTP/1.1\r\nHost: h\r\n" + line + b"\r\n\r\n"
+    with pytest.raises(ProofError, match="a line it does not send"):
+        smuggling._only("x", wire, frozenset())
+    if not line.startswith((b" ", b"X: ")):
+        smuggling._only("x", wire, frozenset({line.partition(b":")[0].decode().lower()}))
+
+
+def test_the_users_own_headers_are_sent_and_named(monkeypatch):
+    cfg = dict(config.load(), global_headers=[{"name": "Authorization", "value": "Bearer of-the-user", "enabled": True}])
+    monkeypatch.setattr(config, "load", lambda *_a: cfg)
+    wire = cl_te(b"Authorization: agent-secret\r\nTransfer-Encoding: \x0bchunked")
+    a = smuggling.build({"flow_id": 1}, {1: _row(wire)})
+    assert b"agent-secret" not in a.attack and a.attack.count(b"Bearer of-the-user") == 2 and b"Transfer-Encoding: \x0bchunked\r\n" in a.attack
+    said = " ".join(smuggling.notes(a))
+    assert "Your own global headers are in every request: Authorization." in said and "The agent's cookies and Authorization are never sent" in said
+    assert "the first 4 bytes go out alone" in said
 
 
 def test_other_proofs_and_classes_stay_closed():
@@ -658,9 +729,65 @@ def test_a_retest_calls_none_of_them_still_vulnerable(monkeypatch, order, wire, 
         assert res["verdict"] != "still_vulnerable", res["reason"]
 
 
-def test_retest_of_an_attack_that_is_answered_otherwise_now(monkeypatch):
+class Pool(Site):
+    """A front end with several connections to a back end that still reads the body in another way."""
+
+    def __init__(self, size, pick, **kw):
+        super().__init__("cl", "te", **kw)
+        self.links, self.pick, self.n = [(b"", [], Clock.now)] * size, pick, -1
+
+    def upstream(self, data):
+        self.n = self.pick(self.n, len(self.links))
+        self.up, self.queue, self.used = self.links[self.n]
+        self.queue = list(self.queue)
+        got = super().upstream(data)
+        self.links[self.n] = (self.up, self.queue, self.used)
+        return got
+
+
+@pytest.mark.parametrize("size", [2, 3, 8])
+@pytest.mark.parametrize("turns", [True, False])
+def test_a_retest_does_not_call_a_pool_of_connections_fixed(monkeypatch, size, turns):
+    said = {}
+    for seed in range(40):
+        monkeypatch.setattr(smuggle_run, "_rng", random.Random(seed))
+        rnd = random.Random(seed)
+        site = Pool(size, (lambda n, k: (n + 1) % k) if turns else (lambda n, k: rnd.randrange(k)))
+        site.n = seed
+        monkeypatch.setattr(smuggle_run, "_open", site.connect)
+        res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(cl_te())})
+        said[res["verdict"]] = said.get(res["verdict"], 0) + 1
+        assert res["verdict"] != "fixed", res["reason"]
+    assert said.get("inconclusive")
+
+
+def test_a_wrong_answer_at_any_time_is_no_fix(monkeypatch):
+    """The site is fixed while the agent's attack is still felt, or one look after an attack is wrong: no "fixed"."""
+    site = Site("cl", "te")
+    site.upstream(cl_te())
+    seen = []
+
+    def fixed_now(data):
+        seen.append(data)
+        if len(seen) == 8:
+            site.back = "cl"
+    site.on_write = fixed_now
+    monkeypatch.setattr(smuggle_run, "_open", site.connect)
+    res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(cl_te())})
+    assert res["verdict"] == "inconclusive" and "may still be open" in res["reason"], res["reason"]
+
+
+def test_fixed_says_what_was_not_seen(monkeypatch):
     monkeypatch.setattr(smuggle_run, "_open", Site("cl", "cl").connect)
-    res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(cl_te(), status_code=302)})
+    res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(cl_te())})
+    assert res["verdict"] == "fixed" and "no other request of the engine got a wrong one" in res["reason"]
+    assert "not ruled out: a front end with several connections" in res["reason"]
+
+
+@pytest.mark.parametrize("stored", [201, 302, 403])
+def test_retest_of_an_attack_that_is_answered_otherwise_now(monkeypatch, stored):
+    monkeypatch.setattr(smuggle_run, "_open", Site("cl", "cl").connect)
+    res = proof.retest(proof.normalize({"kind": "smuggling", "flow_id": 1}), {1: _row(cl_te(), status_code=stored)})
     assert res["verdict"] == "inconclusive" and "check it by hand" in res["reason"]
 
 
@@ -867,4 +994,6 @@ def test_the_texts_know_every_send_and_the_most():
         assert i18n.count(f'"{key}":') == 2, key
     most = smuggling.most_writes(a)
     assert f"at most {most} writes" in " ".join((root / "docs/agent-safety.md").read_text(encoding="utf-8").split())
-    assert f"at most {most} writes" in " ".join((root / "blackwall/mcp_tools/findings.py").read_text(encoding="utf-8").split())
+    cost = max(proof.plan({"kind": "smuggling", "flow_id": 1}, {1: _row(w)})["cost"] for w in FORMS)
+    assert f"at most {most} writes, charged as up to {cost} requests" in " ".join(
+        (root / "blackwall/mcp_tools/findings.py").read_text(encoding="utf-8").split())
