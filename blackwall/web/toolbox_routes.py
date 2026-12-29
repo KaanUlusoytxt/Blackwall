@@ -1,16 +1,17 @@
-"""One-shot helpers without a job: MCP discovery, PoC generators, payload lists, comparer, decoder, JWT."""
+"""One-shot helpers without a job: MCP discovery, PoC generators, payload lists, comparer, decoder, serialized data, JWT."""
 from __future__ import annotations
 
 import asyncio
 import binascii
 import json
-from typing import Optional
+from typing import Any, Literal, Optional
 
 import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, compare, config, db, mcpclient, netguard, payloads, pocgen, project, tools
+from blackwall import agentpolicy, compare, config, db, mcpclient, netguard, payloads, pocgen, project, serialized, tools
+from blackwall.web import oast_routes
 from blackwall.web.common import TwoLanguageError, _require_scope
 
 router = APIRouter()
@@ -176,6 +177,66 @@ def api_decoder_run(reqdata: DecoderRequest):
     steps = tools.run_pipeline(reqdata.input, reqdata.ops)
     result = steps[-1]["output"] if steps and steps[-1]["error"] is None else None
     return {"steps": steps, "result": result}
+
+
+# ---------------------------------------------------------------------------
+# Serialized data: read and built as text, never loaded (``blackwall.serialized``)
+# ---------------------------------------------------------------------------
+class SerialEdit(BaseModel):
+    path: list[str] = Field(default_factory=list)     # as a row of the reading shows it; [] is the outermost value
+    type: Literal["", "string", "int", "float", "bool", "null", "json"] = ""     # "": as ``value`` is in JSON
+    value: Any = None
+    visibility: Optional[Literal["public", "protected", "private"]] = None
+    class_name: str = ""                              # rename the object's class instead
+    remove: bool = False
+
+
+class SerialRead(BaseModel):
+    input: str
+    edits: list[SerialEdit] = Field(default_factory=list, max_length=200)
+
+
+class SerialBuild(BaseModel):
+    format: str
+    class_name: str = ""
+    fields: Optional[dict[str, Any]] = None
+    proof: str = "delay"
+    seconds: int = 5
+    callback: str = ""                                # "" = the newest address of the running OAST session
+    command: str = ""
+
+
+@router.post("/api/serialized/read")
+def api_serialized_read(body: SerialRead):
+    try:
+        return serialized.read(body.input, [e.model_dump() for e in body.edits])
+    except serialized.SerialError as exc:
+        raise TwoLanguageError(400, exc.tr, str(exc))
+
+
+def _callback(given: str) -> str:
+    """The OAST host a payload calls. An agent may name only one that the running session issued: no other host learns of
+    the target."""
+    urls = [u["url"] for u in oast_routes._oast_status()["urls"]] if oast_routes.OAST_STATE["client"] else []
+    if not given.strip():
+        if not urls:
+            raise TwoLanguageError(400, "Çalışan bir OAST oturumu yok: OAST ekranından başlat ya da delay kullan",
+                                   "No OAST session is running: a human starts one in the OAST tab; or use proof=delay")
+        return urls[-1]
+    host = serialized.callback_host(given)
+    if netguard.agent_ctx.get() and host.lower() not in {serialized.callback_host(u).lower() for u in urls}:
+        raise HTTPException(400, "callback must be one of the subdomains check_oast lists")
+    return host
+
+
+@router.post("/api/serialized/build")
+def api_serialized_build(body: SerialBuild):
+    try:
+        callback = _callback(body.callback) if body.proof == "callback" and body.format != "php" else ""
+        return serialized.build(body.format, class_name=body.class_name, fields=body.fields, proof=body.proof, seconds=body.seconds,
+                                callback=callback, command=body.command) | ({"callback": callback} if callback else {})
+    except serialized.SerialError as exc:
+        raise TwoLanguageError(400, exc.tr, str(exc))
 
 
 # ---------------------------------------------------------------------------

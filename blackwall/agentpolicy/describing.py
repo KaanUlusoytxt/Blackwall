@@ -7,7 +7,7 @@ from typing import Optional
 from blackwall import config
 from blackwall.agentpolicy.authz_plan import _plan_authz
 from blackwall.agentpolicy.base import BadArgs, clean_text, policy
-from blackwall.agentpolicy.conduct import internal
+from blackwall.agentpolicy.conduct import handed, internal
 from blackwall.agentpolicy.discovery import _plan_target
 from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target
 from blackwall.agentpolicy.masking import _url_summary, redact
@@ -56,6 +56,19 @@ def _exploit_fact(m, action: str) -> dict:
         if action in pocgen._ACTION_PATH:
             why.append(f"the page is delivered to the victim: GET {pocgen._ACTION_PATH[action]}")
     return _fact(method, "", _url_target(url), len(body), headers, why, (url, headers, body))
+
+
+def _put_in(b: dict) -> list[tuple[str, str]]:
+    """[(name, text)] of what a call puts into serialized data: the command, the fields, the new values of an edit."""
+    todo = [("command", b.get("command")), ("", b.get("fields"))] + [((e["path"] or [""])[-1], e.get("value")) for e in b.get("edits") or ()]
+    out = []
+    while todo:
+        name, v = todo.pop(0)
+        if isinstance(v, (dict, list)):
+            todo += [(str(k), x) for k, x in (v.items() if isinstance(v, dict) else ((name, x) for x in v))]
+        elif v is not None and not isinstance(v, bool) and str(v):
+            out.append((name, str(v)))
+    return out
 
 
 def _sent(facts: list[dict]) -> dict:
@@ -140,6 +153,12 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
             summ["text_chars"] = len(b.get("text") or "")   # never the text (may be a password)
     elif tool in ("decode", "jwt_decode", "jwt_sign"):
         summ = {"chars": len(body or b"")}
+    elif tool in ("serialized_read", "serialized_build"):
+        # sends nothing; once wrapped, what is in the data is hard to see, so its command is on the record here
+        summ = {"chars": len(body or b""), **({"edits": len(b["edits"])} if b.get("edits") else {}),
+                **{k: b[k] for k in ("format", "proof") if b.get(k)}}
+        summ |= {k: redact(clean_text(b[k]), 300) for k in ("class_name", "command", "callback") if b.get(k)}
+        planned = [{"found": handed(_put_in(b)), "connect": ""}]
     elif tool == "find_subdomains":
         summ = {"domain": b.get("domain")}          # third-party lookups only: not target requests
     elif tool == "record_finding":

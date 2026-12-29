@@ -41,7 +41,7 @@ gated by an allow-list, to prevent accidentally attacking the wrong host:
   (`excluded_hosts` win). Engine unreachable, or scope off/empty: everything is
   refused.
 - The read-only / offline tools (`get_history`, `get_flow`, `get_probe_job`, `decode`,
-  `jwt_decode`, `jwt_sign`, `check_oast`, ...) and `browser_list` / `browser_close` / `browser_forget` are
+  `jwt_decode`, `jwt_sign`, `serialized_read`, `serialized_build`, `check_oast`, ...) and `browser_list` / `browser_close` / `browser_forget` are
   not gated. The engine's strict scope and the agent policy apply to everything an agent sends, gated or not.
 
 Example:
@@ -52,7 +52,7 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 
 ## Tools
 
-The full list (39 tools, one line each) is the table in [docs/mcp.md](docs/mcp.md#tools);
+The full list (41 tools, one line each) is the table in [docs/mcp.md](docs/mcp.md#tools);
 each tool's description, as the model sees it, is its docstring in `blackwall/mcp_tools/`. The Raw sender is
 not exposed as an MCP tool.
 

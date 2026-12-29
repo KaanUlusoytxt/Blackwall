@@ -40,7 +40,7 @@ from blackwall.web.raw_routes import RaceRequest, RawSendRequest
 from blackwall.web.repeater_routes import RepeaterRequest
 from blackwall.web.target_routes import CrawlIn, DiscoverIn, TARGET_JOBS
 from blackwall.web.tool_routes import ProbeIn, SubdomainsIn, TOOL_JOBS
-from blackwall.web.toolbox_routes import DecoderRequest, ExploitIn, JwtDecodeRequest, JwtSignRequest
+from blackwall.web.toolbox_routes import DecoderRequest, ExploitIn, JwtDecodeRequest, JwtSignRequest, SerialBuild, SerialRead
 
 # Read as ``web.app.<name>`` by agentpolicy, agent_routes, proof and the tests. A test that replaces a name patches the
 # module that uses it: a patch here changes nothing there. Not re-exported, so that an old patch fails:
@@ -474,7 +474,8 @@ AGENT_MODELS: dict[str, type] = {
     "send_request": RepeaterRequest, "run_intruder": IntruderStart, "run_authz": AuthzIn,
     "probe_hosts": ProbeIn, "find_subdomains": SubdomainsIn, "exploit_server": ExploitIn,
     "race_run": RaceRequest, "raw_send": RawSendRequest, "decode": DecoderRequest, "jwt_decode": JwtDecodeRequest,
-    "jwt_sign": JwtSignRequest, "browser_open": AgentOpenIn, "browser_nav": AgentNavIn,
+    "jwt_sign": JwtSignRequest, "serialized_read": SerialRead, "serialized_build": SerialBuild,
+    "browser_open": AgentOpenIn, "browser_nav": AgentNavIn,
     "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
     "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,
     "browser_forget": AgentNameIn, "browser_close": AgentNameIn,

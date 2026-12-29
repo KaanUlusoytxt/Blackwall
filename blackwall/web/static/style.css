@@ -528,6 +528,9 @@ button.rowb:hover { background: var(--hover); } .rowb .i { grid-row: 1 / span 2;
 .tg-nodes .tw { display: inline-block; width: 16px; color: var(--muted); } .tg-nodes .st { margin-left: 8px; color: var(--dim); font-size: 12px; font-weight: 400; }
 
 /* ---- Decoder, Comparer, JWT ---- */
+.ser-view { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); } .ser-view:empty, .ser-view[hidden] { display: none; } #ser-state { white-space: pre-line; overflow-wrap: anywhere; }
+#ser-rows td { font-family: var(--mono); overflow-wrap: anywhere; } #ser-rows .ty { color: var(--muted); white-space: normal; } #ser-edit input, #ser-value, #pane-decoder .rep-row > #ser-b-class, #ser-b-callback, #ser-b-command { flex: 1 1 200px; min-width: 0; } #ser-b-seconds { width: 90px; }
+.ser-form { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); } .ser-form .raw { max-height: 160px; }
 .pipeline { list-style: none; padding: 0; display: grid; gap: 6px; } .pipeline:empty { display: none; }
 .pipeline li { display: flex; align-items: center; gap: 10px; padding: 4px 6px 4px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--code); font: 13px/20px var(--mono); }
 .pipeline .idx { color: var(--dim); } .pipeline .op { color: var(--code-text); } .pipeline .out { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .pipeline .out.err { color: var(--high); } .pipeline button { min-height: 26px; padding: 0 8px; }

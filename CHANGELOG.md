@@ -13,6 +13,8 @@ Short notes per release; the full text of each is on the
 - `blackwall hunt`: when the target gives no answer any more, the tool waits for it (up to 45 s) and tells the agent, instead of one turn per refused connection. A run whose target stays silent ends with stop reason `error`; `target_down` in `run.json` and the report say it. Another port of the host that falls silent while the target itself answers does not end the run. The agent is also told to run only short, bounded, read-only commands on a target. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
 - Content discovery: a second built-in wordlist, `large` (799 names, those of `common` included), for a directory where `common` (181, still the default) is not enough. An agent can start it without an approval, with up to 200 extra words; with extensions it needs one. `blackwall hunt` and the MCP tool tell the agent to use it instead of guessing names with Intruder.
 - MCP: `get_target_job(wait_s=45)` waits for the end of a crawl or content discovery. `get_agent_status` lists the run's running jobs.
+- Decoder and MCP (`serialized_read`, `serialized_build`, also in `blackwall hunt`): serialized objects. PHP, pickle, Java, .NET / ViewState, Ruby Marshal, node-serialize and YAML tags are recognised, also inside Base64, URL encoding or gzip, and read without being loaded. PHP values can be edited, with lengths and private / protected names corrected. Test data for PHP, pickle, PyYAML and node-serialize can be built, with a delay or an OAST callback as harmless proof.
+- Agent policy: the rules for internal addresses and password guessing also read what is inside serialized data (raw, Base64, URL encoding, gzip).
 
 ### Changed
 

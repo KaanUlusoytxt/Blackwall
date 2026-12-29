@@ -25,6 +25,8 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("POST", r"/api/decoder/run", "decode", False),
         ("POST", r"/api/jwt/decode", "jwt_decode", False),
         ("POST", r"/api/jwt/sign", "jwt_sign", False),
+        ("POST", r"/api/serialized/read", "serialized_read", False),
+        ("POST", r"/api/serialized/build", "serialized_build", False),
         ("POST", r"/api/poc/exploit-server", "exploit_server", False),
         ("GET", r"/api/oast/status", "check_oast", False),
         ("GET", r"/api/oast/interaction/\d+", "check_oast", False),

@@ -951,6 +951,150 @@ $("#dec-clear").onclick = () => { decPipeline = []; runDecoder(); };
 $("#dec-input").oninput = debounce(runDecoder, 200);
 $("#dec-copy").onclick = () => copyText($("#dec-result").textContent);
 
+// ---- Serialized data (Decoder tab) --------------------------------------
+// Everything shown here can come from the target: textContent only.
+const ser = { data: null, at: null };      // the last reading and its selected row
+
+async function serPost(path, body, state) {
+  const res = await fetch("/api/serialized/" + path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).catch(() => null);
+  const data = res ? await res.json().catch(() => ({})) : {};
+  if (res && res.ok) return data;
+  stateLine(state, () => t("js.errPrefix") + (agDetail(data) || (res ? "HTTP " + res.status : t("js.errorWord"))));
+  return null;
+}
+
+function serForms(sel, forms) {
+  const box = $(sel);
+  box.textContent = "";
+  for (const k of ["wrapped", "raw", "base64", "base64url", "url"]) {
+    if (!forms || !(k in forms)) continue;
+    const wrap = document.createElement("div"), head = document.createElement("div"), pre = document.createElement("pre");
+    wrap.className = "ser-form"; head.className = "lbl"; pre.className = "raw";
+    pre.textContent = forms[k] == null ? t("ser.notText") : visText(forms[k]);
+    head.append({ wrapped: t("ser.wrapped"), raw: t("ser.raw"), base64: "Base64", base64url: "Base64url", url: "URL" }[k] + " ");
+    if (forms[k] != null && !forms[k].includes("\0")) {      // a clipboard cuts the text at a NUL
+      const copy = document.createElement("button");
+      copy.className = "mini"; copy.textContent = t("dec.copy");
+      copy.onclick = () => copyText(forms[k]);
+      head.append(copy);
+    }
+    wrap.append(head, pre);
+    box.append(wrap);
+  }
+}
+
+function serSummary(d) {
+  const out = [[d.format_name, d.version, d.layers.length ? t("ser.inside") + " " + d.layers.join(" → ") : ""].filter(Boolean).join(" · ")];
+  if (d.error) out.push("⚠ " + (getLang() === "tr" ? d.error_tr : d.error));
+  if (d.classes.length) out.push(t("ser.classes") + ": " + d.classes.join(", "));
+  for (const c of d.calls || []) out.push(t("ser.calls") + ": " + c.callable + "(" + c.args.join(", ") + ")");
+  for (const n of d.notes) out.push(t("ser.n." + n.code));
+  if (d.rows_left_out) out.push(t("ser.cut"));
+  return visText(out.join("\n"));
+}
+
+function serSelect(i) {
+  ser.at = i;
+  [...$("#ser-rows").children].forEach((tr, n) => tr.classList.toggle("sel", n === i));
+  const row = ser.data.rows[i], holds = "count" in row;
+  $("#ser-path").textContent = t("ser.selected") + ": " + vis(row.path.join(" > ") || t("ser.root"));
+  $("#ser-type").value = holds ? "json" : ["string", "int", "float", "bool", "null"].includes(row.type) ? row.type : "string";
+  $("#ser-value").value = holds || row.cut ? "" : row.value ?? "";      // a cut text must not be written back
+  $("#ser-add").disabled = !holds;
+  $("#ser-class").disabled = !row.class;
+  $("#ser-del").disabled = !row.path.length;
+}
+
+function serDraw() {
+  const d = ser.data, body = $("#ser-rows");
+  $("#ser-view").hidden = !d;
+  if (!d) return;
+  body.textContent = "";
+  d.rows.forEach((r, i) => {
+    const tr = document.createElement("tr"), name = document.createElement("td"), type = document.createElement("td"), value = document.createElement("td");
+    name.style.paddingLeft = 16 + 16 * Math.min(r.path.length, 12) + "px";
+    name.textContent = vis(r.path.length ? r.name : t("ser.root"));
+    type.className = "ty";
+    type.textContent = vis([r.visibility, r.type, r.class].filter(Boolean).join(" ") + ("count" in r ? ` (${r.count})` : ""));
+    value.textContent = vis(r.value ?? "");
+    tr.append(name, type, value);
+    if (d.format === "php") {
+      tr.tabIndex = 0;
+      tr.onclick = () => serSelect(i);
+      tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); serSelect(i); } };
+    }
+    body.append(tr);
+  });
+  $("#ser-tree").hidden = !d.rows.length;
+  $("#ser-edit").hidden = d.format !== "php" || !d.rows.length;
+  serForms("#ser-forms", d.forms);
+}
+
+let serSeq = 0;
+async function serRead(edit) {
+  const seq = ++serSeq, row = edit && ser.data.rows[ser.at];
+  const d = await serPost("read", { input: $("#ser-input").value, edits: edit ? [edit] : [] }, "#ser-state");
+  if (seq !== serSeq) return;
+  if (!d) { if (!edit) { ser.data = null; serDraw(); } return; }      // an edit that is refused leaves the reading as it is
+  ser.data = d;
+  // The box takes the new value, so that the next edit goes on from it. A NUL does not survive a copy and a CR not this box: then as URL text.
+  if (edit) $("#ser-input").value = d.forms.wrapped ?? (d.forms.raw != null && !/[\0\r]/.test(d.forms.raw) ? d.forms.raw : d.forms.url);
+  stateLine("#ser-state", () => serSummary(d));
+  serDraw();
+  if (d.format === "php" && d.rows.length) {
+    const key = JSON.stringify(row ? row.path : []);
+    serSelect(Math.max(0, d.rows.findIndex((r) => JSON.stringify(r.path) === key)));
+  }
+}
+
+const serValue = () => ({ type: $("#ser-type").value, value: $("#ser-value").value });
+const serPath = () => ser.data.rows[ser.at].path;
+$("#ser-read").onclick = () => serRead();
+$("#ser-input").oninput = () => { ser.data = null; serSeq++; serDraw(); stateLine("#ser-state", () => ""); };      // the rows belong to the text before
+$("#ser-set").onclick = () => serRead({ path: serPath(), ...serValue() });
+$("#ser-del").onclick = () => serRead({ path: serPath(), remove: true });
+$("#ser-class").onclick = () => serRead({ path: serPath(), class_name: $("#ser-value").value || " " });
+$("#ser-add").onclick = () => {
+  const name = $("#ser-name").value;
+  if (!name) { stateLine("#ser-state", () => t("js.errPrefix") + t("ser.needName")); return; }
+  const path = [...serPath(), name], key = JSON.stringify(path);
+  if (ser.data.rows.some((r) => JSON.stringify(r.path) === key)) { stateLine("#ser-state", () => t("js.errPrefix") + t("ser.nameUsed")); return; }
+  serRead({ path, ...serValue() });
+};
+
+function serBuildForm() {
+  const f = $("#ser-b-format").value, p = $("#ser-b-proof").value, php = f === "php";
+  $("#ser-b-class").hidden = !php;
+  $("#ser-b-proof").hidden = php;
+  $("#ser-b-fieldbox").hidden = !php && f !== "node";
+  $("#ser-b-seconds").hidden = php || p !== "delay";
+  $("#ser-b-callback").hidden = php || p !== "callback";
+  $("#ser-b-command").hidden = php || p !== "command";
+}
+$("#ser-b-format").onchange = $("#ser-b-proof").onchange = serBuildForm;
+let serBuilt = null;
+$("#ser-build").onclick = async () => {
+  const format = $("#ser-b-format").value, php = format === "php";
+  const body = { format, proof: $("#ser-b-proof").value, callback: $("#ser-b-callback").value, command: $("#ser-b-command").value };
+  serBuilt = null; serForms("#ser-b-forms", null);
+  try {
+    if (php) body.class_name = $("#ser-b-class").value.trim();
+    body.seconds = numText($("#ser-b-seconds").value);
+    if (body.seconds == null) { if (!php && body.proof === "delay") throw Object.assign(new Error(), { say: () => t("ser.badSeconds") }); body.seconds = 5; }
+    const fields = php || format === "node" ? jsonField("#ser-b-fields", t("ser.fieldsShort"), "{}") : "null";
+    // the fields as typed: JavaScript would change an integer above 2^53
+    const res = await fetch("/api/serialized/build", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body).slice(0, -1) + `,"fields":${fields}}` });
+    const d = await res.json();
+    if (!res.ok) { stateLine("#ser-b-state", () => t("js.errPrefix") + (agDetail(d) || "HTTP " + res.status)); return; }
+    serBuilt = d.forms;
+    stateLine("#ser-b-state", () => d.callback ? t("ser.asks") + " " + d.callback : t("ser.built"));
+    serForms("#ser-b-forms", serBuilt);
+  } catch (e) { stateLine("#ser-b-state", () => t("js.errPrefix") + errSay(e)); }
+};
+
 // ---- JWT ---------------------------------------------------------------
 const jwtShown = {};      // what the last decode wrote into the boxes
 async function jwtDecode() {
@@ -2699,6 +2843,8 @@ window.onLangChange = () => {
   if (intr.results && intr.results.length) renderIntrTable();
   intrDetail();
   if (oast.last) applyOastStatus(oast.last);
+  if (ser.data) { const at = ser.at; serDraw(); if (at != null && ser.data.format === "php" && ser.data.rows.length) { const v = $("#ser-value").value, ty = $("#ser-type").value; serSelect(at); $("#ser-value").value = v; $("#ser-type").value = ty; } }
+  if (serBuilt) serForms("#ser-b-forms", serBuilt);
   if (rawRedraw) rawRedraw();
   for (const again of Object.values(tl.last)) if (again) again();
   if (rc.rows.length) rcRender();

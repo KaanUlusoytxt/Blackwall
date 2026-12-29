@@ -53,6 +53,8 @@ first-class tool calls and help you work a target end to end:
 | `decode` | Run text through a multi-layer encode / decode / hash pipeline (Decoder). |
 | `jwt_decode` | Decode a JWT without verifying its signature. |
 | `jwt_sign` | Create a JWT: `alg:none`, HS256 with a secret, or RS256 with an embedded JWK (or your own key and `jku`). |
+| `serialized_read` | Read a serialized object (PHP, pickle, Java, .NET / ViewState, Ruby Marshal, node-serialize, YAML tags; also in Base64, URL encoding, gzip) without loading it; `edits` changes fields, types and class names of a PHP one ([more](#serialized-objects)). |
+| `serialized_build` | Build a PHP object, or a pickle / PyYAML / node-serialize value that waits, looks up an OAST name or runs a short read-only command when the target loads it. Sends nothing. |
 | `check_oast` | Status of the running OAST session and the out-of-band interactions it captured (a human starts the session). With `interaction=<index>`: the request that came in (request line, headers, body), for payloads made with "Generate new subdomain" in the OAST tab. Passwords in named fields are masked; cookies and tokens are not. |
 | `record_finding` | Record a finding with a proof; the engine replays it and marks it `proven` only if the proof holds (see [Proven findings](agent-safety.md#proven-findings)). |
 | `list_findings` | Your findings with their status and proof result; `wait_s` (up to 45) waits for a proof that is still running. |
@@ -69,6 +71,18 @@ first-class tool calls and help you work a target end to end:
 | `browser_list` | The open agent browser sessions with their URL and title. |
 | `browser_close` | Close a session's window; its profile and logins are kept. |
 | `browser_forget` | Close a session and delete its persistent profile (logins, cookies, history). |
+
+### Serialized objects
+
+`serialized_read` and `serialized_build` make text only; the payload goes out with `send_request` or `run_intruder`, under their rules.
+
+- **Edit:** `edits=[{"path": ["user", "isAdmin"], "value": true}]`; `path` is the one a row shows. `"type"` (`string`, `int`, `float`,
+  `bool`, `null`, `json`) forces a type, for type juggling. A path that does not exist is added, and `edited` says so.
+- **Proof by delay:** build `seconds` 0, d and 2 d and use the three flows in a `timing` proof. It works in any wrapping.
+- **Proof by callback:** the engine puts a label of its own in place of yours when it verifies an `oast` proof, so the name must be readable
+  in the request: send the `raw` or `url` form. Inside Base64 it is not found and the finding stays a candidate. An agent can name only a
+  subdomain that `check_oast` lists.
+- **Java, .NET:** recognised, not built. Data from an external tool goes in as Base64 text, or as raw bytes with `send_request(body_base64=...)`.
 
 The MCP server is a thin client over the running Blackwall HTTP API; it runs over
 **stdio** or **HTTP/SSE** (for the Claude Desktop "custom connector" URL form).

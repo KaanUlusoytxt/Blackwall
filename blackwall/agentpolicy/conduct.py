@@ -1,7 +1,8 @@
 """What a concrete request of an agent does that a budget does not see: passwords and codes it tries (``password_guess``),
 internal addresses it hands to the target (``internal_address``), and a deletion written as a POST (``unsafe_method``).
 
-Read from the request the engine will send (``facts._fact``), never from what the agent says about it. The values of
+Read from the request the engine will send (``facts._fact``), never from what the agent says about it. Only data that is
+built for a later request (``handed``) is judged by what the agent says, and again when it is sent. The values of
 passwords and codes leave this module only as keyed digests that live in memory."""
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from itertools import islice
 from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
-from blackwall import netguard
+from blackwall import netguard, serialized
 from blackwall.agentpolicy.base import clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.masking import (
     _FORM_PAIR_RE, _PART_NAME_RE, BLOCK_CHAR, INNER_KEY_RE, LINE_CHAR, MASK, graphql_code, is_password_field,
@@ -123,6 +124,9 @@ def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
             out.append(((named[1] or named[2]) if named else "", value.removesuffix("\n")))
         return [("value", out)]
     out, data = [], None
+    found, whole = serialized.inner(body)               # serialized data as it is: as text or a form its bytes would be lost
+    if found or not whole:
+        out.append(("value", found if whole else found + [("", "")] * MAX_FIELDS))
     if body.lstrip()[:1] in (b"{", b"[", b'"') or b"\0" in body[:4]:          # (UTF-16 / 32 JSON has zero bytes)
         try:
             data = json.loads(body, object_pairs_hook=_Pairs)
@@ -188,8 +192,30 @@ def _piece_fields(kind: str, piece) -> list[Field]:
     return out
 
 
+def _unpacked(fields: Iterable[Field]) -> list[Field]:
+    """What stands in the serialized data that these fields carry, also in Base64, URL encoding or gzip (``serialized.inner``):
+    the target reads it there. One that unpacks to too much makes the request one that was not read whole."""
+    out: list[Field] = []
+    todo = [(f, 0) for f in fields]
+    for f, level in todo:                   # (grows: serialized data in serialized data)
+        found, whole = serialized.inner(f.value) if f.value else ([], True)
+        new = [Field("body" if f.where == "path" else f.where, name if name != "command" else f"{f.name}.command", value) for name, value in found]
+        out += new
+        if not whole or level > 2 and found or len(out) > MAX_FIELDS:
+            return out + [Field("body", "", "")] * MAX_FIELDS
+        todo += [(n, level + 1) for n in new]
+    return out
+
+
+def handed(values: Iterable[tuple[str, str]]) -> Found:
+    """What a call says that only builds data for a later request (``serialized_build``): its addresses, judged as if they were sent."""
+    fields = [Field("body", name, value) for name, value in values]
+    return Found(places=tuple(dict.fromkeys(_places(fields + _unpacked(fields)))))
+
+
 def _read(kind: str, piece) -> Read:
     fields = _piece_fields(kind, piece)
+    fields += _unpacked(fields)
     places = _places(fields)
     return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
                 next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,

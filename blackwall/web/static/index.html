@@ -999,7 +999,7 @@ Content-Type: text/html; charset=utf-8</textarea>
 </section>
 
 <section class="pane" id="pane-decoder">
-<div class="ph"><div><h1 data-i18n="nav.decoder">Decoder</h1><p data-i18n="d.decoder">Kodlamaları art arda uygular ya da çözer.</p></div></div>
+<div class="ph"><div><h1 data-i18n="nav.decoder">Decoder</h1><p data-i18n="d.decoder">Kodlamaları art arda uygular ya da çözer; serileştirilmiş veriyi okur, düzenler ve kurar.</p></div></div>
 <section class="card "><div class="ch"><h2 data-i18n="dec.input">Girdi</h2></div><div class="cb">
 <textarea data-i18n-aria="dec.input" aria-label="Girdi" id="dec-input" rows="4" spellcheck="false"></textarea>
         <div class="dec-add">
@@ -1047,6 +1047,55 @@ Content-Type: text/html; charset=utf-8</textarea>
 </div></section><section class="card "><div class="ch"><h2 data-i18n="dec.result">Sonuç</h2><button id="dec-copy" class="mini" data-i18n="dec.copy">Kopyala</button></div><div class="cb">
 <pre id="dec-result" class="raw"></pre>
 </div></section>
+        <details class="card">
+          <summary data-i18n="ser.secRead">Serileştirilmiş veri: oku ve düzenle</summary>
+          <div class="cb">
+            <p class="hint" data-i18n="ser.readHint">PHP serialize, pickle, Java, .NET / ViewState, Ruby Marshal, node-serialize ve YAML etiketleri; Base64, URL ya da gzip içinde de tanınır. Veri yalnız okunur, hiç yüklenmez. PHP'de bir satır seçip değiştirebilirsin.</p>
+<textarea data-i18n-aria="ser.data" aria-label="Serileştirilmiş veri" id="ser-input" rows="4" spellcheck="false" placeholder="O:4:&quot;User&quot;:1:{…} · gASV… · rO0AB…"></textarea>
+            <div class="rep-row"><button id="ser-read" data-i18n="ser.read">Oku</button></div>
+<div id="ser-state" class="hint"></div>
+            <div id="ser-view" class="ser-view" hidden>
+              <div class="tw" id="ser-tree"><table class="ss-table"><thead><tr><th data-i18n="ser.field">Alan</th><th data-i18n="ser.type">Tür</th><th data-i18n="ser.value">Değer</th></tr></thead><tbody id="ser-rows"></tbody></table></div>
+              <div id="ser-edit" class="ser-view" hidden>
+                <div class="hint" id="ser-path"></div>
+                <div class="rep-row">
+                  <input id="ser-name" type="text" data-i18n-ph="ser.newName" placeholder="Yeni alanın adı" data-i18n-aria="ser.newName" aria-label="Yeni alanın adı" spellcheck="false" />
+                  <select id="ser-type" data-i18n-aria="ser.type" aria-label="Tür"><option>string</option><option>int</option><option>float</option><option>bool</option><option>null</option><option>json</option></select>
+                  <textarea id="ser-value" rows="1" data-i18n-ph="ser.value" placeholder="Değer" data-i18n-aria="ser.value" aria-label="Değer" spellcheck="false"></textarea>
+                </div>
+                <div class="rep-row">
+                  <button id="ser-set" data-i18n="ser.set">Seçileni değiştir</button>
+                  <button id="ser-add" data-i18n="ser.add">İçine alan ekle</button>
+                  <button id="ser-class" data-i18n="ser.rename">Sınıf adını değiştir</button>
+                  <button id="ser-del" class="danger" data-i18n="ser.del">Seçileni sil</button>
+                </div>
+                <p class="hint" data-i18n="ser.editHint">Yeni sınıf adını Değer kutusuna yaz. json türü dizi ve nesne içindir: {"@class": "B", "private:x": 1}. Uzunluklar ve sayılar kendiliğinden düzelir; yukarıdaki kutu yeni veriyi alır.</p>
+              </div>
+              <div id="ser-forms" class="ser-view"></div>
+            </div>
+          </div>
+        </details>
+        <details class="card">
+          <summary data-i18n="ser.secBuild">Serileştirilmiş veri: deneme verisi kur</summary>
+          <div class="cb">
+            <p class="hint" data-i18n="ser.buildHint">Yalnız metin üretir; burada hiçbir şey çalışmaz ve gönderilmez. Veri hedefte yüklenirse bekler ya da bir OAST adresini sorar. Yalnız izinli hedefte kullan. Java ve .NET için veriyi kendi aracınla üretip Repeater'dan gönder.</p>
+            <div class="rep-row">
+              <select id="ser-b-format" data-i18n-aria="ser.format" aria-label="Biçim"><option value="php">PHP serialize</option><option value="pickle">Python pickle</option><option value="yaml">PyYAML</option><option value="node">node-serialize</option></select>
+              <select id="ser-b-proof" data-i18n-aria="ser.proof" aria-label="Kanıt" hidden><option value="delay" data-i18n="ser.pDelay">Gecikme</option><option value="callback" data-i18n="ser.pCallback">OAST geri çağrısı</option><option value="command" data-i18n="ser.pCommand">Kendi komutum</option></select>
+              <input id="ser-b-class" type="text" data-i18n-ph="ser.class" placeholder="Sınıf adı" data-i18n-aria="ser.class" aria-label="Sınıf adı" spellcheck="false" />
+              <input id="ser-b-seconds" type="number" min="0" max="20" value="5" data-i18n-aria="ser.seconds" aria-label="Saniye" data-i18n-title="ser.seconds" title="Saniye" hidden />
+              <input id="ser-b-callback" type="text" data-i18n-ph="ser.callback" placeholder="OAST adresi (boş: oturumun son adresi)" data-i18n-aria="ser.callback" aria-label="OAST adresi (boş: oturumun son adresi)" spellcheck="false" hidden />
+              <input id="ser-b-command" type="text" data-i18n-ph="ser.command" placeholder="Kısa, salt okunur bir komut: id" data-i18n-aria="ser.command" aria-label="Kısa, salt okunur bir komut: id" spellcheck="false" hidden />
+            </div>
+            <div id="ser-b-fieldbox" class="ser-view">
+              <label class="lbl" for="ser-b-fields" data-i18n="ser.fields">Alanlar (JSON; "private:x" ve "protected:x" görünürlüğü, "@class" iç nesneyi verir)</label>
+<textarea id="ser-b-fields" rows="4" spellcheck="false">{}</textarea>
+            </div>
+            <div class="rep-row"><button id="ser-build" data-i18n="ser.build">Kur</button></div>
+<div id="ser-b-state" class="hint"></div>
+            <div id="ser-b-forms" class="ser-view"></div>
+          </div>
+        </details>
 </section>
 <!-- JWT -->
 <section class="pane" id="pane-jwt">

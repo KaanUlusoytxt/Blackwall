@@ -128,6 +128,12 @@ Your own requests (the UI, the human token) are never judged or counted.
   its own stricter rules above. This rule is about where the *target* is sent; where Blackwall itself connects is the
   internal-address guard's, which no setting of this rule opens. When an approved Intruder call takes its payloads from the
   answers (recursive grep), only the addresses the approval named may go out.
+- **Serialized data.** Both rules above also look into serialized objects (PHP, pickle, Java, .NET, Ruby Marshal, node-serialize, YAML tags) that
+  a request carries raw or in Base64, URL encoding or gzip, up to three objects inside each other (deeper ones count as too large to check). `serialized_build` and the `edits`
+  of `serialized_read` judge the command, fields and values already when the data is made, and the audit row names the command.
+  **Not seen:** what the command or the object puts together itself (`echo aHR0... | base64 -d | sh`, an address joined from parts), other
+  encodings (hex, encryption, a second program's format), and a plain command in Base64 that is in no serialized object. **No rule judges what a
+  command does**, wrapped or not: that it is short and read-only is an instruction to the agent, not a lock.
 - **Outside the scope.** Refused as before; now also counted (`out_of_scope`), once per call.
 - **Changing somebody's data (`unsafe_methods`).** The engine **cannot know whose data a request changes**, and does not claim to.
   It knows `DELETE` / `PUT` / `PATCH` and the unusual forms above, and a `POST` that says itself that it deletes: a path part
@@ -145,7 +151,7 @@ not count again; calls over the budget are not in it. The audit row of a call na
 neither: they are kept only as keyed digests in memory. An approval shows them masked, by the same field names, in the query, headers,
 forms, multipart, JSON, and in a GraphQL or XML body or a GraphQL query inside JSON. Only the field's own value is hidden, never the
 same word elsewhere, and a code only when it is one word of letters, digits, `-` and `_`. **Shown as it is**, because masking it could
-hide something else from you: a GraphQL variable under another name (`$q`) or its default, a list or a value behind a comment in GraphQL, GraphQL, XML or JSON inside a form value, JSON inside a JSON string, a list
+hide something else from you: a value inside serialized data, a GraphQL variable under another name (`$q`) or its default, a list or a value behind a comment in GraphQL, GraphQL, XML or JSON inside a form value, JSON inside a JSON string, a list
 in JSON that does not parse, what stands under another name inside a password object (`{"pass": {"to": "x"}}`), everything in a GraphQL
 document with a string that never ends, a value over several lines, and the rest of a value after an `&`.
 
@@ -379,7 +385,7 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
 - It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
   engine's strict scope. Hunt never widens scope.
 - **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
-  `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
+  `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `serialized_read`, `serialized_build`, `send_request`,
   `run_intruder`, `run_race`, `send_raw`, `run_authz`, `get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
   `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
   host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's

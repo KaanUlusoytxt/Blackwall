@@ -82,7 +82,7 @@ MAX_ATTEMPTS = 3
 # server's allow-list (_require_allowed), or if it sends nothing at all.
 #   kept    get_agent_status  read-only (budget, approvals)
 #           get_history, get_flow, get_authz_job, check_oast   read-only views of stored data
-#           decode, jwt_decode, jwt_sign                       local computation, no network
+#           decode, jwt_decode, jwt_sign, serialized_read, serialized_build   local computation, no network
 #           send_request    allow-list checked on the URL and on every redirect hop
 #           run_intruder    allow-list checked on the host; redirects are not followed
 #           run_race        allow-list checked on the one host all its requests go to; redirects are not followed
@@ -103,7 +103,7 @@ MAX_ATTEMPTS = 3
 #           exploit_server  its host is another server than the target: it can never pass the allow-list
 HUNT_BLACKWALL_TOOLS = (
     "get_agent_status", "get_history", "get_flow", "get_authz_job", "check_oast",
-    "decode", "jwt_decode", "jwt_sign", "send_request", "run_intruder", "run_race", "send_raw",
+    "decode", "jwt_decode", "jwt_sign", "serialized_read", "serialized_build", "send_request", "run_intruder", "run_race", "send_raw",
     "run_authz", "record_finding", "list_findings", "verify_finding",
     "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job",
 )
@@ -162,6 +162,7 @@ TOOLS (all requests go through Blackwall; you have no other network access)
 - run_authz: replay captured flows as another identity and compare (get_authz_job: its result).
 - get_history, get_flow: list captured requests; read one flow in full.
 - decode: encode/decode/hash pipeline. jwt_decode, jwt_sign: read and forge JWTs.
+- serialized_read, serialized_build: read / edit serialized objects (PHP, pickle, Java ...); build harmless test data.
 - check_oast: out-of-band (OAST) interactions; a human must have started the session.
 - get_agent_status: your request/time budget and approvals.
 - record_finding, list_findings, verify_finding: record a finding with a proof, list findings, re-run a proof.

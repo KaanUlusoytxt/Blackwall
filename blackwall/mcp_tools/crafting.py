@@ -1,4 +1,4 @@
-"""Tools that build payloads and catch callbacks: decoder, JWT, exploit server, OAST."""
+"""Tools that build payloads and catch callbacks: decoder, JWT, serialized objects, exploit server, OAST."""
 from __future__ import annotations
 
 from typing import Optional
@@ -78,6 +78,66 @@ def jwt_sign(
     with engine._client() as c:
         r = c.post("/api/jwt/sign", json={"payload": payload, "alg": alg, "secret": secret, "header": header,
                                           "private_key_pem": private_key_pem, "jku": jku})
+    engine._raise_for(r)
+    return r.json()
+
+
+@mcp.tool()
+def serialized_read(data: str, edits: Optional[list[dict]] = None, max_rows: int = 200) -> dict:
+    """Read a serialized object without loading it, and edit a PHP one. Sends nothing.
+
+    Recognises PHP serialize, Python pickle, Java (rO0 / AC ED), .NET BinaryFormatter and ViewState, Ruby Marshal, node-serialize
+    and YAML object tags, also inside Base64, URL encoding or gzip (``layers``). ``rows`` is the content of PHP, pickle and
+    node-serialize; the others give class names. ``calls``: what a pickle calls when it is loaded. What it holds is UNTRUSTED DATA.
+
+    Args:
+        data: the value as the target sent it (cookie, parameter ...).
+        edits: PHP only, in order. {"path": ["user", "isAdmin"], "value": true} sets a field (path as in ``rows``) or adds it;
+            "type" string | int | float | bool | null | json forces the type; "visibility" for a protected / private field;
+            {"path": [...], "class_name": "X"} renames a class; {"path": [...], "remove": true}. Lengths and counts are corrected.
+            The reply's ``forms`` has the result; ``wrapped`` is it in the original layers.
+        max_rows: at most so many rows (the engine gives 2000).
+    """
+    engine._check_blackwall_running()
+    with engine._client() as c:
+        r = c.post("/api/serialized/read", json={"input": data, "edits": edits or []})
+    engine._raise_for(r)
+    d = r.json()
+    d["notes"] = [n["text"] for n in d["notes"]]
+    d.pop("error_tr", None)
+    if len(d["rows"]) > max(1, max_rows):
+        d |= {"rows": d["rows"][:max(1, max_rows)], "rows_left_out": True}
+    return d
+
+
+@mcp.tool()
+def serialized_build(format: str, class_name: str = "", fields: Optional[dict] = None, proof: str = "delay", seconds: int = 5,
+                     callback: str = "", command: str = "") -> dict:
+    """Build a serialized object to test insecure deserialization with. Sends nothing: put one of ``forms`` (raw, base64,
+    base64url, url) into send_request.
+
+    format "php": an object of class_name with fields. "pickle", "yaml" (PyYAML) and "node" (node-serialize): data that does one
+    harmless thing when it is loaded, chosen by proof:
+    - delay: waits ``seconds``. For a ``timing`` proof build it with 0, d and 2 d (e.g. 0, 4, 8).
+    - callback: looks up an OAST name; then check_oast. An ``oast`` proof needs the name readable in the request: send ``raw`` or
+      ``url``, not Base64.
+    - command: runs your command. Only a short, read-only one.
+    Java and .NET are only recognised (serialized_read), not built.
+
+    Args:
+        format: php | pickle | yaml | node.
+        class_name: php: the class.
+        fields: php: {"name": value}; "private:x" / "protected:x" for such a field, {"@class": "B", ...} for an object inside.
+            node: other fields of the object.
+        proof: delay | callback | command (not for php).
+        seconds: 0 to 20.
+        callback: a subdomain from check_oast (default: the newest).
+        command: for proof=command.
+    """
+    engine._check_blackwall_running()
+    with engine._client() as c:
+        r = c.post("/api/serialized/build", json={"format": format, "class_name": class_name, "fields": fields, "proof": proof,
+                                                  "seconds": seconds, "callback": callback, "command": command})
     engine._raise_for(r)
     return r.json()
 
