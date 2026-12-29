@@ -320,6 +320,7 @@ def _start_slow_job(client, slow_, n=40):
 def test_p9_revoking_a_token_cancels_its_running_jobs(lab, slow):
     from blackwall.web.app import INTRUDER_JOBS
     t, c = _minted_client(lab.api.human)
+    c.portal = lab.api.portal               # an event loop that lives on: the client's own ends with each request, and its job too
     jid = _start_slow_job(c, slow)
     assert INTRUDER_JOBS[jid]["state"] == "running"
     assert lab.api.human.delete(f"/api/agent/tokens/{t['id']}").json() == {"ok": True}
@@ -457,6 +458,7 @@ def test_c7_expired_tokens_do_not_count_toward_the_cap(lab):
 def test_c7_an_expired_token_takes_its_jobs_with_it(lab, slow, monkeypatch):
     from blackwall.web.app import INTRUDER_JOBS
     t, c = _minted_client(lab.api.human)
+    c.portal = lab.api.portal               # an event loop that lives on: the client's own ends with each request, and its job too
     jid = _start_slow_job(c, slow)
     for v in security._minted.values():
         v["last_used"] -= security.MINT_IDLE_TTL + 1

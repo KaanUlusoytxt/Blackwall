@@ -57,8 +57,7 @@ def lab(agent_api):
     conn = db.connect()
     conn.execute("DELETE FROM flows")
     conn.close()
-    # Seen once in a full run: a job of an earlier test file still said "running", and every test here waited 15 s for it.
-    # Only this test's own jobs are waited for; the other one is named, so that its test can be found.
+    # Only this test's own jobs are waited for (up to 15 s each time); one left by another test is named, so that it can be found.
     old = {id(j) for j in _running()}
     for j in _running():
         warnings.warn(f"a job of an earlier test still runs: { {k: str(j.get(k))[:80] for k in ('id', 'kind', 'attack', 'host', 'done', 'total')} }")

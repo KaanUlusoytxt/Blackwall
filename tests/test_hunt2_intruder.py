@@ -578,3 +578,24 @@ def test_spaces_in_a_search_string_count(api, wire, cfg):  # noqa: F811
     st = _attack(api, wire, GET, ["1"], grep=[" admin", "admin", " ", "", "min\r"])
     assert st["grep_terms"] == [" admin", "admin", "min"] and st["results"][0]["grep"] == [False, True, True]
     assert _page("""done([grepLabel(" admin"), grepLabel("a b")]);""") == ["␣admin", "a b"]
+
+
+def test_a_job_whose_task_is_ended_from_outside_does_not_stay_running(monkeypatch):
+    """It said "running" for good then: polled forever, and one of the agent's job slots was gone."""
+    import asyncio
+    from blackwall.web import intruder_routes
+
+    async def attack(job_id):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(intruder_routes, "_attack", attack)
+    job = {"state": "running", "finished": False, "stopped": None}
+    monkeypatch.setitem(intruder_routes.INTRUDER_JOBS, "ended", job)
+
+    async def main():
+        task = asyncio.create_task(intruder_routes._run_intruder("ended"))
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+    asyncio.run(main())
+    assert job["state"] == "cancelled" and job["finished"] is True

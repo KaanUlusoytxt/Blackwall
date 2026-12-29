@@ -282,10 +282,13 @@ async def _run_intruder(job_id: str) -> None:
     except Exception as exc:  # noqa: BLE001
         logging.getLogger("blackwall.intruder").exception("intruder %s failed", job_id)
         job["stopped"] = f"the attack failed: {type(exc).__name__}: {exc}"
+    except asyncio.CancelledError:     # its task was ended from outside (Blackwall or its event loop closes)
+        job["state"] = "cancelled"
+        raise
     finally:
         job["finished"] = True         # every answer is in, and in History; "cancelled" alone only stops new requests
-    if job["state"] != "cancelled":
-        job["state"] = "done"
+        if job["state"] != "cancelled":
+            job["state"] = "done"
 
 
 # The request being sent in this task: "sent" once it really goes out (after scope and rate limit), "tries" the
