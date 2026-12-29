@@ -317,6 +317,12 @@ def test_no_text_takes_long_to_read(piece):
         assert time.process_time() - start < 3
 
 
+def test_json_nested_too_deep_to_parse_is_still_shown_and_masked():
+    card = _card(b'{"a":' * 60_000 + b'{"password":"S3cr3tVal","role":"admin"}' + b"}" * 60_000)
+    assert "S3cr3tVal" not in card
+    assert "role" in _card(b'{"password":"S3cr3tVal","role":"admin","x":' + b"[" * 60_000 + b"]" * 60_000 + b"}")
+
+
 def test_ten_thousand_codes_in_one_request_are_quick():
     body = json.dumps({"pin": [str(n) for n in range(10000, 20000)]}).encode()
     start = time.process_time()

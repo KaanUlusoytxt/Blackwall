@@ -496,8 +496,11 @@ def mask_named(text: str, multipart: bool = False, named=_named_password) -> tup
     passwords stays readable, so that an agent cannot hide a part of it behind one: of a password with an "&" outside
     JSON only the part before it is masked, for a target may read the rest as a field of its own. ``multipart``: the
     request says it is one, so an "&" separates nothing. ``named(name, value)``: which fields (``conduct.concealed``)."""
-    if done := _mask_json(text, None, named):
-        return done
+    try:
+        if done := _mask_json(text, None, named):
+            return done
+    except RecursionError:                      # nested too deep to parse: masked in place, like any other text
+        pass
     masked: list[str] = []
     if multipart:
         return _mask_multipart(text, masked, named, one_line=True), sorted(set(masked))
