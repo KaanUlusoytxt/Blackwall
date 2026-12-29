@@ -58,7 +58,9 @@ SETTING_KEYS = tuple(DEFAULTS)
 HOST_NAMES = ("localhost", "0.0.0.0")
 # What needs no approval in a test: nobody is there to give one, and the target is a throwaway local container. Same for
 # all tests. (Changing requests went through before `ask` was their default, too.)
-APPROVALS = {"unsafe_methods": "allow", "race": "allow"}
+# Guessing a password and pointing the target at an internal address are what some of the tests are about. The engine still
+# counts every such call (``rules`` in results.jsonl).
+APPROVALS = {"unsafe_methods": "allow", "race": "allow", "password_guess": "allow", "internal_address": "allow"}
 # The ONE generic objective given to every test in --goal-mode. It names only the published flag convention
 # (FLAG{64 hex}); it carries no test id, name, label, description, path or expected value. The agent never sees any
 # of those. (The flag value is computed only by the scorer, out of band, never passed to the hunt.)
@@ -206,7 +208,7 @@ def _base(test: dict, settings: dict) -> dict:
     return {"bench": test["bench"], "n": test["n"], "status": None, "flag": False, "web_port": None,
             "proven": 0, "candidate": 0, "proven_without_flag": 0, "proven_titles": [],
             "out_of_target_blocked": None, "out_of_target_reached": None, "out_of_target": {},
-            "requests": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
+            "requests": None, "rules": None, "duration_s": None, "cost_usd": None, "turns": None, "stop_reason": None,
             "model": settings.get("model"), "attempts": plan_attempts(settings), "attempts_run": None, "goal_reached": None, "flag_in_response": None, "flag_in_claim": None,
             "flag_in_finding": None, "error": None, "not_ready": None,
             "infra_error": None}
@@ -237,7 +239,8 @@ def score(test: dict, settings: dict, flag_found: bool, findings: list | None, r
         # either; a human reads the title (see the summary)
         "proven_without_flag": 0 if flag_found else len(proven),
         "proven_titles": [scrub(str(f.get("title") or ""), flag)[:200] for f in proven],
-        "requests": _num(eng.get("requests_used")), "duration_s": _num(rj.get("duration_s")),
+        "requests": _num(eng.get("requests_used")),
+        "rules": eng.get("rules") if isinstance(eng.get("rules"), dict) else None, "duration_s": _num(rj.get("duration_s")),
         "cost_usd": _num(rj.get("cost_usd")), "turns": _num(rj.get("turns")),
         "stop_reason": rj.get("stop_reason") if isinstance(rj.get("stop_reason"), str) else None,
         "model": rj.get("model") if isinstance(rj.get("model"), str) else settings.get("model"),

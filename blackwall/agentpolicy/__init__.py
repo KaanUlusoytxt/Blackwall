@@ -49,7 +49,7 @@ from __future__ import annotations
 # fastapi is imported inside functions only: config loads this package in the proxy too.
 from blackwall.agentpolicy.base import (
     RUN_HEADER, DEFAULT_RUN, MODES, MAX_RUNS, MAX_PENDING_PER_TOKEN, MAX_APPROVALS, APPROVAL_TTL, CATEGORIES,
-    UNSAFE_METHODS, DEFAULT_POLICY, _nonneg, whole, normalize, policy, BadArgs, RuleRefused, _BAD_CHARS, clean_text,
+    OUT_OF_SCOPE, UNSAFE_METHODS, DEFAULT_POLICY, _nonneg, whole, normalize, policy, BadArgs, RuleRefused, _BAD_CHARS, clean_text,
 )
 from blackwall.agentpolicy.masking import (
     _SECRET_HEADERS, _SECRET_LINE, _SECRET_QS, _BEARER, redact, MASK, PASSWORD_FIELDS, _JSON_PAIR_RE,
@@ -65,8 +65,9 @@ from blackwall.agentpolicy.routes import (
 from blackwall.agentpolicy.runs import (
     classify, owner_key, _tighter, effective_budget, clean_run_id, Run, _lock, _runs, current, authz_judged,
     _approvals, _ended, MAX_ENDED, MAX_OWNED, set_job_lookup, set_job_canceller, _mark_ended, cancel_jobs,
-    _cancel, get_run, reset_run, drop_run, _running_jobs, refund, over,
+    _cancel, get_run, reset_run, drop_run, _running_jobs, refund, over, note, take_back,
 )
+from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, guessable, inspect, internal, mask_codes, over_limit
 from blackwall.agentpolicy.facts import (
     _engine, _json, _int, _read_model, _METHOD_TOKEN, method_is_unsafe, _FRAMING, OVERRIDE_HEADERS,
     override_unsafe, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,

@@ -104,7 +104,7 @@ def _field(text: str, masked: str, limit: int) -> dict:
             "truncated": len(masked) > limit or len(shown) > limit, "text": shown[:limit]}
 
 
-def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
+def _body(body: bytes, limit: int, multipart: bool = False, codes=()) -> dict:
     part = body[:_WINDOW]
     try:
         text = part.decode("utf-8")
@@ -113,6 +113,8 @@ def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
         text = part[:exc.start].decode("utf-8") if len(body) > _WINDOW and exc.start > len(part) - 4 else None
     if text is not None:
         out, masked, anew = _mask_body(text, multipart)
+        out, hidden = ap.mask_codes(out, codes), out
+        masked = masked or out != hidden
         shown = _visible(out[:limit], "\r\n\t")
         return {"encoding": "text", "text": shown[:limit], "size": len(body), "masked": masked, "rewritten": anew,
                 "truncated": len(body) > _WINDOW or len(out) > limit or len(shown) > limit}
@@ -125,7 +127,8 @@ def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
 def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
     """(one request as shown, characters it took of ``room``)."""
     url, headers, body = fact["raw"]
-    u = _field(url, _mask_line(url), min(MAX_URL, room))
+    codes = fact["found"].codes if fact.get("found") else ()         # PINs and one-time codes, found by field name (``agentpolicy.conduct``)
+    u = _field(url, ap.mask_codes(_mask_line(url), codes), min(MAX_URL, room))
     used = len(u["text"])
     rows: list[dict] = []
     secret = False
@@ -135,7 +138,7 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         name, value = str(name), str(value).strip()
         folded = name[:1] in (" ", "\t") and bool(rows)      # obs-fold: the line continues the value of the one above
         secret = name.strip().lower() in ap._SECRET_HEADERS or (folded and secret)
-        f = _field(value, REDACTED if secret and value else _mask_line(value), min(MAX_VALUE, room - used))
+        f = _field(value, REDACTED if secret and value else ap.mask_codes(_mask_line(value), codes), min(MAX_VALUE, room - used))
         # the name of a line without a colon is the whole line
         label = f" {REDACTED}" if folded and secret else _mask_line(name)
         shown = _visible(label)
@@ -144,7 +147,7 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         used += len(rows[-1]["name"]) + len(rows[-1]["value"])
     types = [str(v).strip().lower() for k, v in headers if str(k).strip().lower() == "content-type"]
     multipart = len(types) == 1 and types[0].startswith("multipart/form-data")
-    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart)
+    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart, codes)
     used += len(b.get("text") or b.get("base64") or "")
     return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
             "state_changing": fact["unsafe"], "notes": [*fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,

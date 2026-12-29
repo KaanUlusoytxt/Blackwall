@@ -412,8 +412,8 @@ def test_the_probe_line_of_the_approval_text_names_the_cookie_with_placeholders(
     built = [f["line"] for f in pl["facts"] if "engine probe" in f["line"]]
     assert built and all("cookie:session = …' AND " in ln for ln in built), built
     assert any("NNNNNN=NNNNNN" in ln for ln in built) and any("MMMMMM<NNNNNN" in ln for ln in built), built
-    # "raw" is the request itself, for the human's masked view only (approvalview)
-    txt = json.dumps([{k: v for k, v in f.items() if k != "raw"} for f in pl["facts"]]) + json.dumps(proof.approval_notes(p, rows))
+    # "raw" is the request itself, "found" what was read in it: for the human's masked view and the policy only
+    txt = json.dumps([{k: v for k, v in f.items() if k not in ("raw", "found")} for f in pl["facts"]]) + json.dumps(proof.approval_notes(p, rows))
     assert TOKEN not in txt and "TrackingId=abc" not in txt
     assert pl["cost"] == 10 + 4 * proof.PROBE_ROUNDS == 22
     # the human's view: the cookie is masked in every row, so each row says which request it is

@@ -233,6 +233,9 @@ def _note_approvals(engine: str, token: str) -> None:
     try:
         approval = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]
         mode, race = approval["unsafe_methods"], approval.get("race")
+        rules = [what for key, what in (("password_guess", "many different passwords or codes at one login"),
+                                        ("internal_address", "requests that point the target at an internal address"))
+                 if approval.get(key) == "ask"]
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return
     if mode == "ask":
@@ -242,6 +245,8 @@ def _note_approvals(engine: str, token: str) -> None:
     if race == "ask":
         print("blackwall hunt: note: races (several requests at the same moment) wait for your approval there too.",
               file=sys.stderr)
+    if rules:
+        print(f"blackwall hunt: note: {' and '.join(rules)} wait for your approval there too.", file=sys.stderr)
 
 
 def _git_commit() -> str | None:
@@ -432,7 +437,7 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
     if isinstance(req, dict):
         run["engine"] = {"requests_used": req.get("used"), "requests_limit": req.get("limit"),
                          "duration_s": (status.get("duration_s") or {}).get("used"),
-                         "blocked": status.get("blocked")}
+                         "blocked": status.get("blocked"), "rules": status.get("rules")}
     if run.get("goal"):
         run.update(_goal_outcome(status if isinstance(status, dict) else {}, res or {}))
         if run["goal_reached"] and run.get("attempt_log"):
@@ -600,6 +605,10 @@ def _summary(run: dict, run_dir: Path) -> None:
     for name, n in (run.get("fallback_requests") or {}).items():
         print(f"blackwall hunt: note: {n} model requests went to {name}: the API declined a request on {run['model']} "
               "and Claude Code went on with that model", file=sys.stderr)
+    held = [f"{rule} ({', '.join(f'{n} {how}' for how, n in got.items() if n and how != 'allowed')})"
+            for rule, got in (eng.get("rules") or {}).items() if got.get("asked") or got.get("refused")]
+    if held:
+        print(f"blackwall hunt: the agent policy held back: {', '.join(held)}", file=sys.stderr)
     names = run.get("refused_names") or []
     if names:
         print("blackwall hunt: the scope refused " + ", ".join(f"{r['name']} ({r['calls']}x)" for r in names[:5])

@@ -23,13 +23,18 @@ CATEGORIES = {
     "exploit_write": ("exploit_write", "exploit server write"),
     "foreign_host": ("foreign_host", "Host header / request line / SNI naming a host outside the scope "
                                      "(allow_foreign_host)"),
+    "password_guess": ("password_guess", "many different passwords, PINs or one-time codes tried at one login"),
+    "internal_address": ("internal_address", "request that points the target at an internal address (loopback, private "
+                                             "network, cloud metadata)"),
 }
+OUT_OF_SCOPE = "out_of_scope"           # counted beside the categories (``runs.note``); no setting opens it
 UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
 
 DEFAULT_POLICY: dict = {
     "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
     "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "ask",
-                 "race": "ask", "exploit_write": "allow", "foreign_host": "allow"},
+                 "race": "ask", "exploit_write": "allow", "foreign_host": "allow",
+                 "password_guess": "ask", "password_guess_threshold": 20, "internal_address": "ask"},
 }
 
 
@@ -67,7 +72,7 @@ def normalize(value: Any) -> dict:
     out = {"budget": {k: _limit(b.get(k, d["budget"][k]), d["budget"][k]) for k in d["budget"]},
            "approval": {}}
     for k, default in d["approval"].items():
-        if k == "large_job_threshold":
+        if k.endswith("_threshold"):
             out["approval"][k] = max(1, _nonneg(a.get(k, default), default))      # too low asks more often: the strict side
         else:
             mode = str(a.get(k, default)).lower()

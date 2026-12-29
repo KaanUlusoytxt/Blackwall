@@ -21,8 +21,8 @@ def get_agent_status() -> dict:
     """Your run's budget usage and approvals, as enforced by the Blackwall engine.
 
     Shows used/limit for target requests, wall-clock seconds and concurrent jobs (limit null =
-    unlimited), your approvals (id, what, status: pending | approved | denied | used) and the
-    policy. When a tool answers "pending approval <id>", a human must approve it in Blackwall's
+    unlimited), your approvals (id, what, status: pending | approved | denied | used), the
+    policy and `rules`: how many of your calls each policy category allowed, asked about or refused. When a tool answers "pending approval <id>", a human must approve it in Blackwall's
     Agent and approvals screen; then call the same tool again with the same arguments. You cannot approve or
     change limits yourself; when a limit is reached the engine refuses (HTTP 429) until a human
     raises it.

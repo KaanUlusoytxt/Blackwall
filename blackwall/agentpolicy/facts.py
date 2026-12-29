@@ -8,6 +8,7 @@ from typing import Optional
 
 from blackwall import netguard
 from blackwall.agentpolicy.base import BadArgs, UNSAFE_METHODS, clean_text
+from blackwall.agentpolicy.conduct import Found, hide, inspect
 from blackwall.agentpolicy.masking import redact
 
 
@@ -90,8 +91,12 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     can put more on the wire than its first line says (the verbatim path, Transfer-Encoding). ``raw``: its
     (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary. A planner may set
     ``adds``: what the engine does beyond these bytes when it sends (``send_plan._Extras``); it does not make a request
-    state-changing."""
+    state-changing. ``found``: what
+    ``conduct`` read in it, as unmasked as ``raw`` and for the same few readers."""
     why = list(why)
+    found = inspect(method or "", connect, raw) if raw else Found()
+    if found.changes:
+        why.append(found.changes)
     framing = []
     for k, v in headers or ():
         n = str(k).strip().lower()
@@ -103,9 +108,9 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     if ov:
         why.append(f"method override header ({clean_text(ov, 60)})")
     m = (method or "").strip()
-    return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(line, 300)), "connect": connect,
+    return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(hide(line), 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
-            "unsafe": method_is_unsafe(m) or bool(why), "raw": raw}
+            "unsafe": method_is_unsafe(m) or bool(why), "raw": raw, "found": found}
 
 
 def _as_sent(headers, body, cfg: Optional[dict] = None) -> list:

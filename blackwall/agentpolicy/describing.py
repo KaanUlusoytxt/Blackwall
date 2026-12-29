@@ -6,6 +6,7 @@ from typing import Optional
 from blackwall import config
 from blackwall.agentpolicy.authz_plan import _plan_authz
 from blackwall.agentpolicy.base import BadArgs, clean_text, policy
+from blackwall.agentpolicy.conduct import internal
 from blackwall.agentpolicy.discovery import _plan_target
 from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target
 from blackwall.agentpolicy.masking import _url_summary, redact
@@ -63,6 +64,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     detail: list[str] = []
     refused: Optional[str] = None               # why the engine will refuse the call, known before a human is asked
     judged: Optional[tuple[frozenset, int]] = None
+    outside = False                             # a part of the call that the engine will leave out: not in the scope
     if tool == "send_request":
         cost, facts, summ = _plan_send_request(m)
     elif tool == "run_intruder":
@@ -84,6 +86,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
                                        max_hosts, recon.DEFAULT_RPS, 10, 10.0, allow_empty=True)
         except (TypeError, ValueError, AttributeError):
             raise BadArgs("'hosts' / 'schemes' must be lists of strings")
+        outside = any(not config.host_in_strict_scope(recon.split_host(h)[0]) for h in f["entries"])
         hosts = len(f["entries"]) or max_hosts
         cost = hosts * len(f["schemes"]) * _hops(bool(b["follow_redirects"]))   # a redirect hop is a request too
         summ = {"hosts": hosts, "domain": b.get("domain"), "schemes": f["schemes"], "max_requests_est": cost}
@@ -109,6 +112,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     elif tool in ("browser_open", "browser_nav"):
         cost = 1 if b.get("url") else 0           # the page navigation; sub-resources are not counted
         summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
+        if cost:
+            shown = [_fact("GET", "", _url_target(b["url"]), 0, (), raw=(b["url"], [], b""))]
         if b.get("session_from_flow_id") is not None:     # the flow id only, never its cookies
             summ["session_from_flow_id"] = b["session_from_flow_id"]
     elif tool.startswith("browser_"):
@@ -144,6 +149,13 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         # the call asks to address names outside the scope (Host header injection test): its own category
         cats.append("foreign_host")
         summ = {**summ, "allow_foreign_host": True}
+    # what the requests themselves do (``conduct``); a probe and the exploit server carry nothing to the target
+    conduct = facts if facts is not None else shown if tool == "run_authz" or tool.startswith("browser_") else None
+    guesses = frozenset().union(*(f["found"].guesses for f in conduct or ()))         # judged with the earlier ones (``_decide``)
+    if inside := internal(conduct or ()):
+        cats.append("internal_address")
+        detail = [f"INTERNAL ADDRESS: {'; '.join(inside[:20])}" + (f" and {len(inside) - 20} more" if len(inside) > 20 else ""),
+                  *detail]
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
         cats.append("large_job")
@@ -153,10 +165,11 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         extras = _Extras(tool, False)
         shown = [dict(f, raw=(f["raw"][0], _as_sent(f["raw"][1], f["raw"][2], extras.cfg), f["raw"][2]),
                       adds=extras.notes(f["raw"][0], ())) for f in shown]
-    if facts and cats:
+    if facts and (cats or guesses):
         refused = name_refusal(tool, m, facts)
     return {"cost": cost, "refused": refused, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
             "canon": b if m is not None else None, "authz_judged": judged,
+            "guesses": guesses, "outside": outside,
             "shown": facts if facts is not None else shown or [],
             "count": len(facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}
 

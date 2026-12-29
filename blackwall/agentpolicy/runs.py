@@ -38,6 +38,29 @@ def owner_key(key: str, label: str) -> str:
     return f"{key}|{label}" if key in (security.MAIN_AGENT_KEY, security.HUMAN_AS_AGENT_KEY) else key
 
 
+def note(run: Optional[Run], categories, outcome: str) -> None:
+    """Count one call under each of its categories: ``allowed`` (it ran), ``asked`` (a person was asked) or ``refused``.
+    Once per call and outcome."""
+    seen = noted.get()
+    with _lock:
+        for c in categories if run else ():
+            if seen is not None:
+                if (c, outcome) in seen:
+                    continue
+                seen.add((c, outcome))
+            n = run.rules.setdefault(c, {"allowed": 0, "asked": 0, "refused": 0})
+            n[outcome] += 1
+
+
+def take_back(run: Run, d: dict) -> None:
+    """An admitted call that certainly sent nothing (``gate``): what it was going to try was not tried."""
+    with _lock:
+        run.tried[:] = [t for t in run.tried if t is not d.get("tried")]
+        for c in d["categories"]:
+            if run.rules.get(c, {}).get("allowed"):
+                run.rules[c]["allowed"] -= 1
+
+
 def _tighter(a: int, b: int) -> int:
     """The stricter of two limits; 0 means unlimited, so tighter(0, x) = x."""
     return max(a, b) if not (a and b) else min(a, b)
@@ -69,6 +92,8 @@ class Run:
         self.jobs: list[tuple[str, str]] = []   # (kind, job_id) of the jobs still running
         self.owned: dict[str, str] = {}         # every job id this token started -> kind (an agent may cancel only these)
         self.blocked = 0
+        self.rules: dict[str, dict[str, int]] = {}      # category -> {allowed, asked, refused} (``note``)
+        self.tried: list[tuple[float, frozenset]] = []  # passwords / codes of the admitted calls (``conduct.over_limit``)
         self.goal_checks = 0                    # goal checks asked for (goals.MAX_CHECKS)
 
 
@@ -83,6 +108,8 @@ current: contextvars.ContextVar[Optional[tuple[str, str]]] = contextvars.Context
 # many flows it charged. The engine selects again when the job starts, replays no other state-changing request (a
 # DELETE recorded in between was never approved) and no more flows than were charged.
 authz_judged: contextvars.ContextVar[Optional[tuple[frozenset, int]]] = contextvars.ContextVar("blackwall_authz_judged", default=None)
+# What was counted for the agent call in progress: a job that is refused a hundred times is one call of the agent.
+noted: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar("blackwall_agent_noted", default=None)
 _approvals: dict[str, dict] = {}
 _ended: dict[str, None] = {}        # minted tokens that ended (revoked / expired), oldest first: a call still in
 MAX_ENDED = 4096                    # progress may start nothing more. Token ids are random and never used again.
@@ -171,7 +198,7 @@ def reset_run(key: str) -> bool:
         run = _runs.get(key)
         if run is None:
             return False
-        run.requests, run.started, run.blocked = 0, time.time(), 0
+        run.requests, run.started, run.blocked, run.rules = 0, time.time(), 0, {}      # (what it tried is not forgotten)
         return True
 
 

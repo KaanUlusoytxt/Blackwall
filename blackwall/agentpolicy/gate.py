@@ -14,7 +14,8 @@ from urllib.parse import urlsplit
 from blackwall import config, project, security
 from blackwall.agentpolicy.approvals import _approval_for, _prune_approvals, _sweep, fingerprint
 from blackwall.agentpolicy.audit import _audit_insert, _audit_update
-from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, RuleRefused, clean_text, policy
+from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, OUT_OF_SCOPE, RuleRefused, clean_text, policy
+from blackwall.agentpolicy.conduct import over_limit
 from blackwall.agentpolicy.describing import describe
 from blackwall.agentpolicy.facts import _json
 from blackwall.agentpolicy.goals import note_call, sending
@@ -22,7 +23,7 @@ from blackwall.agentpolicy.masking import redact
 from blackwall.agentpolicy.routes import _CANCEL_ID, _JOB_TOOLS, _READ_JOB_ID, _READ_JOB_TOOLS, _TARGET_JOB_ID, route
 from blackwall.agentpolicy.runs import (
     MAX_OWNED, Run, _approvals, _cancel, _ended, _lock, _running_jobs, _runs, authz_judged, current, effective_budget,
-    get_run, owner_key, refund,
+    get_run, note, noted, owner_key, refund, take_back,
 )
 
 
@@ -114,12 +115,20 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                    f"running for run {run.id}. Wait for one to finish (or cancel it), or raise "
                    f"agent_policy.budget.max_concurrent_jobs in Blackwall's Agent and approvals screen (0 = unlimited).")
             return "blocked-budget", _refuse(429, msg, limit="max_concurrent_jobs"), msg, None
-        # 4. approval policy
+        # 4. approval policy; how many passwords / codes were tried is known only here, under the lock
+        now = time.time()
+        over = over_limit(run.tried, d.get("guesses") or frozenset(), appr["password_guess_threshold"], now)
+        if over:
+            d["categories"] = [*d["categories"], "password_guess"]
+            d["detail"] = [f"PASSWORD / CODE GUESSING: {new} new value(s) for {clean_text(redact(login, 200))}, {old} tried in the "
+                           f"last hour (asked above {appr['password_guess_threshold']})" for login, old, new in over[:20]] \
+                + list(d.get("detail") or ())
         modes = {c: appr[CATEGORIES[c][0]] for c in d["categories"]}
         worst = "deny" if "deny" in modes.values() else "ask" if "ask" in modes.values() else "allow"
         if worst == "deny":
             run.blocked += 1
             cats = [c for c, m in modes.items() if m == "deny"]
+            note(run, cats, "refused")
             msg = (f"Denied by agent policy: {', '.join(CATEGORIES[c][1] for c in cats)}. "
                    f"A human can change agent_policy.approval in Blackwall's Agent and approvals screen.")
             return "denied", _refuse(403, msg, categories=cats), msg, None
@@ -133,6 +142,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
             out = out or d.get("refused")
             if out:                     # the engine would refuse it anyway: do not have a human approve it first
                 run.blocked += 1
+                note(run, [OUT_OF_SCOPE, *modes], "refused")
                 return "blocked-scope", _refuse(403, out), out, None
             if existing and existing["status"] == "approved" and existing.get("project") != project.generation():
                 existing["status"] = "expired"          # another project is being opened right now: see forget_project
@@ -144,6 +154,7 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 existing = _approval_for(run.id, fp)
             if existing and existing["status"] == "denied":
                 run.blocked += 1
+                note(run, cats, "refused")
                 msg = f"Approval {existing['id']} was denied by a human; this action stays denied."
                 return "denied", _refuse(403, msg, approval_id=existing["id"]), msg, existing["id"]
             if existing and existing["status"] == "approved":
@@ -157,15 +168,16 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 if sum(1 for a in _approvals.values() if a["key"] == run.id and a["status"] == "pending") \
                         >= MAX_PENDING_PER_TOKEN:
                     run.blocked += 1
+                    note(run, cats, "refused")
                     msg = (f"Too many open approvals ({MAX_PENDING_PER_TOKEN}) for this agent token: a human must "
                            f"decide some of them in Blackwall's Agent and approvals screen first. Nothing was sent.")
                     return "denied", _refuse(429, msg, limit="pending_approvals"), msg, None
                 why = "; ".join(CATEGORIES[c][1] for c in cats)
                 aid = uuid.uuid4().hex[:8]
                 _prune_approvals()
+                note(run, cats, "asked")
                 # what the human sees: built from the concrete requests the engine will send (state-changing ones
                 # first, never cut), the real connect target, payload count ...
-                now = time.time()
                 what = f"{tool} {clean_text(json.dumps(d['summary'], ensure_ascii=False))}"
                 if d.get("detail"):
                     what += "\n" + "\n".join(d["detail"])
@@ -181,6 +193,10 @@ def _decide(run: Run, tool: str, d: dict, fp: str) -> tuple[str, Any, Optional[s
                 return "pending", _refuse(428, msg, approval_id=aid, status="pending"), msg, aid
         # allowed: charge
         run.requests += cost
+        note(run, modes, "allowed")
+        if d.get("guesses"):
+            d["tried"] = (now, d["guesses"])
+            run.tried.append(d["tried"])
         if d["job"]:
             run.starting += 1
         return "allowed", None, None, approval_id
@@ -207,6 +223,7 @@ async def handle(request, call_next, key: str, label: str = ""):
     current.set((key, label))
     from blackwall import hostguard
     hostguard.begin_call()
+    noted.set(set())
     r = route(method, path) if path.startswith("/api") else None
     if r is None:
         run.blocked += 1
@@ -273,6 +290,7 @@ async def handle(request, call_next, key: str, label: str = ""):
         row_id = await asyncio.to_thread(_audit_insert, row) if not quiet else None
     except BaseException:           # no audit row: nothing is sent, so the charge, the job slot and the approval go back
         refund(key, d["cost"], charged_at)
+        take_back(run, d)
         with _lock:
             if d["job"]:
                 run.starting -= 1
@@ -280,6 +298,8 @@ async def handle(request, call_next, key: str, label: str = ""):
             if used and used["status"] == "used" and not used.get("gone"):
                 used["status"] = "approved"
         raise
+    if d.get("outside"):
+        note(run, [OUT_OF_SCOPE], "refused")
     authz_judged.set(d.get("authz_judged"))
     note_call(key, owner_key(key, label), tool, body)
     sending(key, 1 if d["cost"] else 0)
@@ -322,6 +342,7 @@ async def handle(request, call_next, key: str, label: str = ""):
         why = "the agent token ended while this job was starting: the job was cancelled"
     if resp.status_code >= 400 and _nothing_sent(tool, resp.status_code, _json(data).get("detail")):
         refund(key, d["cost"], charged_at)
+        take_back(run, d)
         row["requests"] = 0
         with _lock:                 # nor was the approval used: the same call is refused again without a new question
             used = _approvals.get(approval_id or "")
@@ -329,6 +350,8 @@ async def handle(request, call_next, key: str, label: str = ""):
                 used["status"] = "approved"
     if resp.status_code == 403:
         final = "blocked-scope"
+        if d["cost"]:               # (a refused read sends nothing: no request out of the scope)
+            note(run, [OUT_OF_SCOPE, *d["categories"]], "refused")
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)
     elif resp.status_code >= 400:
         why = redact(_json(data).get("detail", f"HTTP {resp.status_code}"), 300)

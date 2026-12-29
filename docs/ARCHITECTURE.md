@@ -108,6 +108,7 @@ Paths are under `blackwall/`.
 | `base.py` | Categories, defaults, the `agent_policy` config key |
 | `routes.py` | The endpoints an agent may call; anything else is refused |
 | `runs.py` | Who is calling; the budget and the jobs of each agent token |
+| `conduct.py` | Passwords and codes a request tries, internal addresses it hands to the target, a POST that deletes |
 | `facts.py` | One concrete request as the human reads it, and whether it counts as state-changing |
 | `send_plan.py`, `authz_plan.py`, `discovery.py` | Cost and approval text per tool, from the requests the engine will send |
 | `describing.py` | `describe`: what a call would do, whatever the tool |

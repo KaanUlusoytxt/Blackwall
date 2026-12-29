@@ -7,6 +7,7 @@ from typing import Optional
 from blackwall.agentpolicy.approvals import fingerprint
 from blackwall.agentpolicy.audit import _audit_insert
 from blackwall.agentpolicy.base import clean_text
+from blackwall.agentpolicy.conduct import internal
 from blackwall.agentpolicy.facts import _render
 from blackwall.agentpolicy.gate import _decide
 from blackwall.agentpolicy.runs import current, get_run, refund
@@ -38,7 +39,11 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
             detail.insert(1 + n, clean_text(line, 300))
     else:                                               # e.g. the requests the engine builds itself (differential)
         detail[1:1] = [clean_text(line, 300) for line in notes or ()]
-    d = {"cost": cost, "categories": ["unsafe_method"] if unsafe else [], "job": False, "detail": detail,
+    inside = internal(facts)
+    if inside:
+        detail.insert(0, f"INTERNAL ADDRESS: {'; '.join(inside[:20])}")
+    d = {"cost": cost, "categories": ["unsafe_method"] * bool(unsafe) + ["internal_address"] * bool(inside),
+         "guesses": frozenset().union(*(f["found"].guesses for f in facts)), "job": False, "detail": detail,
          "shown": facts, "count": len(facts),
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}

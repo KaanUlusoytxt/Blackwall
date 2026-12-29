@@ -8,9 +8,9 @@ import time
 from typing import Optional
 
 from blackwall import config, db
-from blackwall.agentpolicy.base import clean_text
+from blackwall.agentpolicy.base import OUT_OF_SCOPE, clean_text
 from blackwall.agentpolicy.masking import redact
-from blackwall.agentpolicy.runs import current
+from blackwall.agentpolicy.runs import _runs, current, note
 
 
 def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) -> None:
@@ -35,6 +35,8 @@ def audit_host(connect: str, foreign: Optional[str], refused: Optional[str],
     if cur is None:
         return
     key, label = cur
+    if refused:
+        note(_runs.get(key), [OUT_OF_SCOPE], "refused")
     summ = {"connect": clean_text(connect, 120), "token": key}
     if foreign is not None:
         summ["foreign_host"] = clean_text(foreign, 300)     # hostguard.value_key: whole value or prefix + digest

@@ -408,6 +408,11 @@ async def _attack(job_id: str) -> None:
                         if job["recursive"] and any("\r" in v or "\n" in v for v in values):
                             raise PermissionError("agent policy: a recursive grep payload contains a line break; "
                                                   "request not sent")
+                    if job["agent"] and job["recursive"] and not job["allow_internal"]:       # judged only without that payload
+                        fact = agentpolicy._fact_from_text(concrete, f"{job['scheme']}://{job['host']}:{job['port']}")
+                        if agentpolicy.internal([fact]):
+                            raise PermissionError("agent policy: a recursive grep payload points the target at an internal "
+                                                  "address and this call was not approved for one; request not sent")
                     body = httpsend.expand_bytes(httpsend.fix_multipart_crlf(headers, body))
                     why = _not_as_written(concrete)
                     if why and job["http2"]:
@@ -650,10 +655,13 @@ async def api_intruder_start(cfg: IntruderStart):
         # may sit in the Host header); a template whose Host lines hold no payload position is judged here first
         hostguard.permit(cfg.allow_foreign_host)
         _intruder_template_names(cfg, segments, defaults)
-    allow_unsafe = True
+    allow_unsafe = allow_internal = True
     if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
         try:
-            allow_unsafe = any(f["unsafe"] for f in agentpolicy._plan_intruder(cfg)[1])
+            facts = agentpolicy._plan_intruder(cfg)[1]
+            allow_unsafe = any(f["unsafe"] for f in facts)
+            allow_internal = (agentpolicy.policy()["approval"]["internal_address"] == "allow"
+                              or recursive and bool(agentpolicy.internal(facts)))
         except agentpolicy.BadArgs as exc:
             raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
@@ -671,6 +679,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "agent": is_agent,
         "stay_on_host": cfg.stay_on_host,
         "allow_unsafe": allow_unsafe,
+        "allow_internal": allow_internal,
         "last_extract": None,
         "stopped": None,
         "delay_ms": max(0, min(cfg.delay_ms, 600_000)),

@@ -285,7 +285,7 @@ def test_intruder_payload_as_absolute_request_target(lab):
     absolute = f"http://127.0.0.2:{lab.out.port}/"
     r, job = _intruder(lab.api, "GET §u§ HTTP/1.1\nHost: 127.0.0.1\n\n", [absolute],
                        host="127.0.0.1", port=lab.inn.port)
-    assert r.status_code == 200 and lab.out.hits == 0
+    assert r.status_code == 403 and lab.out.hits == 0          # an internal address: refused before the job starts
 
 
 def test_intruder_payload_replaces_whole_host_with_out_of_scope_name(lab, resolver):

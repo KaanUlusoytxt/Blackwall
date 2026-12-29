@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
+from blackwall.agentpolicy.conduct import _REQUEST_LINE
 from blackwall.agentpolicy.facts import (
     _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target,
 )
@@ -181,7 +183,6 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
-_REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+[^ \t\r\n]+[ \t]+HTTP/\d(?:\.\d)?[ \t]*$", re.M)
 _BODY_START = re.compile(r"\r?\n\r?\n")      # the blank line that ends the headers
 
 
@@ -237,7 +238,8 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     shown: dict = {True: set(), False: set()}
     extras, adds = _Extras("intruder", m.use_jar, m.follow_redirects), {}
     refused: Optional[list] = None if rec else []
-    for values in cases:
+    salt = uuid.uuid4().hex
+    for n, values in enumerate(cases):
         concrete = intruder_routes._concrete(segments, values, in_body)
         if refused is not None:             # until one request can be sent
             refused = _not_as_written(concrete) or None
@@ -248,6 +250,13 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         except ValueError:
             pass
         fact = _fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2)
+        if rec:
+            if n == 0:      # does the target's answer decide the password or code? Then every request tries another one
+                one, two = (_fact_from_text(intruder_routes._concrete(segments, [v], in_body), connect)["found"].guesses
+                            for v in ("1111", "2222"))
+                guessing = {value for _login, value in one} != {value for _login, value in two}
+            if guessing:
+                fact["found"] = fact["found"]._replace(guesses=frozenset((login, f"{salt}:{n}") for login, _value in one))
         # thousands of requests: only those a human will be shown keep their body, the others just their identity
         fact["same"] = approvalview.digest(fact)
         fact["varies"] = varies

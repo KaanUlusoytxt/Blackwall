@@ -29,10 +29,10 @@ def test_a_history_row_goes_back_to_the_server_that_was_contacted():
 
 # -- policy-3, uitraffic-2, uitraffic-3, uilang-1: the agent limits
 
-_POLICY = """let pol = { budget: { max_requests: 5000, max_duration_s: 7200, max_concurrent_jobs: 4 }, approval: { large_job: "ask", large_job_threshold: 1000, unsafe_methods: "ask", race: "ask", exploit_write: "allow", foreign_host: "allow" } };
+_POLICY = """let pol = { budget: { max_requests: 5000, max_duration_s: 7200, max_concurrent_jobs: 4 }, approval: { large_job: "ask", large_job_threshold: 1000, unsafe_methods: "ask", race: "ask", exploit_write: "allow", foreign_host: "allow", password_guess: "ask", password_guess_threshold: 20, internal_address: "ask" } };
   let broken = false; const sent = () => calls.filter((c) => c.method === "POST" && c.url === "/api/agent/policy").map((c) => c.body);
   engine = (m, u, b) => { if (u !== "/api/agent/policy") return undefined; if (m === "POST") { pol = b; return pol; } return broken ? [500, { detail: "x" }] : pol; };
-  const F = ["#ag-max-requests", "#ag-max-duration", "#ag-max-jobs", "#ag-thr"], state = () => $("#ag-state").textContent;
+  const F = ["#ag-max-requests", "#ag-max-duration", "#ag-max-jobs", "#ag-thr", "#ag-guess-thr"], state = () => $("#ag-state").textContent;
 """
 
 
@@ -41,7 +41,7 @@ def test_a_limit_that_is_no_whole_number_is_refused_and_named():
       for (const f of F) for (const v of ["", "2h", "5.000", "7,200", "-5", "1e4", "abc"]) {
         const was = $(f).value; $(f).value = v; await $("#ag-save").onclick(); await sleep(0); res.push([sent().length, state().includes("Nothing was saved"), $(f).value === v]); $(f).value = was; }
       const name = state(); $(F[0]).value = " 300 "; $(F[1]).value = "0"; await $("#ag-save").onclick(); await sleep(); done([res, name, sent().map((b) => b.budget), state(), $(F[0]).value]);""")
-    assert out[0] == [[0, True, True]] * 28 and "Large job threshold" in out[1]
+    assert out[0] == [[0, True, True]] * 35 and "Guessing threshold" in out[1]
     assert out[2] == [{"max_requests": 300, "max_duration_s": 0, "max_concurrent_jobs": 4}]
     assert out[3:] == ["Saved", "300"]
 
@@ -133,7 +133,7 @@ def test_forms_that_were_not_read_are_not_saved():
 @pytest.mark.parametrize("pane,url,field,settings,key", [
     ("project", "/api/network", "#nw-pass", '{ settings: { upstream: "", upstream_auth: "", verify_upstream_tls: true, client_cert: "", reverse: [], passthrough: V }, status: null }', "passthrough"),
     ("tools", "/api/dom/settings", "#dm-hosts", '{ enabled: true, hosts: V, canary: "c", strip_csp: false, postmessage: true }', "hosts"),
-    ("agent", "/api/agent/policy", "#ag-max-requests", '{ budget: { max_requests: V, max_duration_s: 1, max_concurrent_jobs: 1 }, approval: { large_job_threshold: 1 } }', "max_requests")])
+    ("agent", "/api/agent/policy", "#ag-max-requests", '{ budget: { max_requests: V, max_duration_s: 1, max_concurrent_jobs: 1 }, approval: { large_job_threshold: 1, password_guess_threshold: 1 } }', "max_requests")])
 def test_the_other_forms_keep_unsaved_edits_too(pane, url, field, settings, key):
     """Kept while unsaved; saved, the form follows the engine again."""
     btn = {"project": "#nw-save", "tools": "#dm-save", "agent": "#ag-save"}[pane]

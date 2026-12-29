@@ -145,7 +145,11 @@ def run_intruder(
     if guess and port not in (0, 80, 443):      # a custom port may be plain http: say what was assumed
         hp = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         scheme_note = f"{guess.format(hp)}; pass target='http://{hp}' if that port serves plain http"
-    engine._require_allowed(host)
+    try:
+        engine._require_allowed(host)
+    except engine._OutOfScope:
+        engine._report_out_of_scope("GET", f"{scheme}://[{host}]:{port}/" if ":" in host else f"{scheme}://{host}:{port}/")
+        raise
     plain_sets, specs = _payload_sources(payload_sets)
 
     payload = {

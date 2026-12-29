@@ -101,7 +101,7 @@ def _switched(page, act: str, sels: list[str], more: str = "") -> list:
     ('ssMsg("#dm-state", true, {})', None, "#dm-state", "ic.rulesSaved"),
     ("icToRepeater()", None, "#ic-msg", "ic.onlyRequests"),
     ('await agLoad(); fill({ "#ag-max-requests": "x" }); await $("#ag-save").onclick()',
-     {"budget": {"max_requests": 1, "max_duration_s": 1, "max_concurrent_jobs": 1}, "approval": {"large_job_threshold": 5}, "approvals": [], "findings": [], "runs": [], "audit": []},
+     {"budget": {"max_requests": 1, "max_duration_s": 1, "max_concurrent_jobs": 1}, "approval": {"large_job_threshold": 5, "password_guess_threshold": 5}, "approvals": [], "findings": [], "runs": [], "audit": []},
      "#ag-state", "ag.badNum"),
 ])
 def test_a_message_follows_a_language_switch(page, act, answer, sel, key):

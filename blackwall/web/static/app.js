@@ -5205,7 +5205,8 @@ $("#h1-download").onclick = () => {
 
 // ---- Agent policy: budget, approvals, audit -------------------------------------------
 const AG_MODES = ["allow", "ask", "deny"];
-for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) {
+const AG_CATS = ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host", "password_guess", "internal_address"];
+for (const k of AG_CATS) {
   $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}" data-i18n="ag.m.${m}">${escapeHtml(t("ag.m." + m))}</option>`).join("");
 }
 
@@ -5653,8 +5654,9 @@ async function agLoad() {
   const pr = await fetch("/api/agent/policy").catch(() => null), p = pr && pr.ok ? await pr.json().catch(() => null) : null;
   if (p) {
     const form = { "#ag-max-requests": p.budget.max_requests, "#ag-max-duration": p.budget.max_duration_s,
-      "#ag-max-jobs": p.budget.max_concurrent_jobs, "#ag-thr": p.approval.large_job_threshold };
-    for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) form["#ag-" + k] = p.approval[k];
+      "#ag-max-jobs": p.budget.max_concurrent_jobs, "#ag-thr": p.approval.large_job_threshold,
+      "#ag-guess-thr": p.approval.password_guess_threshold };
+    for (const k of AG_CATS) form["#ag-" + k] = p.approval[k];
     formFill("ag", Object.fromEntries(Object.entries(form).map(([sel, v]) => [sel, String(v ?? "")])));
     if (window.bwUi) window.bwUi.agentLimits(p);
   }
@@ -5716,7 +5718,7 @@ $("#ag-save").disabled = true;      // until the policy was read: the lists star
 $("#ag-save").onclick = async () => {
   if (!formBase.ag) { formNote("ag", "#ag-state"); return; }
   // 0 is "unlimited", so only a typed 0 may become one
-  for (const [id, name] of [["#ag-max-requests", "ag.maxReq"], ["#ag-max-duration", "ag.seconds"], ["#ag-max-jobs", "ag.maxJobs"], ["#ag-thr", "ag.largeJob"]]) {
+  for (const [id, name] of [["#ag-max-requests", "ag.maxReq"], ["#ag-max-duration", "ag.seconds"], ["#ag-max-jobs", "ag.maxJobs"], ["#ag-thr", "ag.largeJob"], ["#ag-guess-thr", "ag.guessThr"]]) {
     if (numText($(id).value) != null) continue;
     stateLine("#ag-state", () => "⚠ " + t("ag.badNum", { name: t(name) }));
     $(id).focus();
@@ -5726,9 +5728,9 @@ $("#ag-save").onclick = async () => {
   const body = {
     budget: { max_requests: num("#ag-max-requests"), max_duration_s: num("#ag-max-duration"),
               max_concurrent_jobs: num("#ag-max-jobs") },
-    approval: { large_job_threshold: Math.max(1, num("#ag-thr")) },
+    approval: { large_job_threshold: Math.max(1, num("#ag-thr")), password_guess_threshold: Math.max(1, num("#ag-guess-thr")) },
   };
-  for (const k of ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host"]) body.approval[k] = $("#ag-" + k).value;
+  for (const k of AG_CATS) body.approval[k] = $("#ag-" + k).value;
   const res = await fetch("/api/agent/policy", { method: "POST", headers: { "content-type": "application/json" },
                                                   body: JSON.stringify(body) }).catch(() => null);
   if (!res || !res.ok) {
