@@ -343,7 +343,7 @@ class Origin:
                     return
                 data += more
             self.seen.append(data)
-            for part in self.answers[data.split(b" ")[1]]:
+            for part in self.answers.get(data.split(b" ")[1], ()):      # (a late client of another test may find this port)
                 c.sendall(part)
             c.settimeout(10)
             try:
