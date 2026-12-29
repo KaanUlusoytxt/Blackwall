@@ -136,7 +136,7 @@ Your own requests (the UI, the human token) are never judged or counted.
   A request asks for approval when such data cannot be read whole: more than 3 objects inside each other, 20,000 values
   (a PHP array counts itself, keys and values, so 9,999 entries) or 200,000 pickle opcodes, more than 1 MB of text once a pickle's repeated values are written out, or
   a gzip of serialized data that unpacks to more than 256 KB. Packed data that begins like something else (a large JSON text) does not ask.
-  **Not seen:** what the command or the object puts together itself (`echo aHR0... | base64 -d | sh`, an address joined from parts), other
+  **Not seen:** what the command or the object puts together itself (`echo aHR0... | base64 -d | sh`, an address joined from parts),
   a password in JSON that is itself a string in an object sent in Base64 or gzip (in raw PHP text it is found), other
   encodings (hex, encryption, a second program's format, Base64 with foreign characters in it, `\x31` escapes in a YAML string), raw binary data in a header or as
   characters of a JSON string, a pickle that begins with a meaningless value and stands in Base64 inside a longer text, a YAML tag or node function that
