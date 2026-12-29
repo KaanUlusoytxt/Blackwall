@@ -36,7 +36,7 @@ from blackwall.web.browser_routes import (
     AgentTypeIn,
 )
 from blackwall.web.intruder_routes import INTRUDER_JOBS, IntruderStart
-from blackwall.web.raw_routes import RaceRequest
+from blackwall.web.raw_routes import RaceRequest, RawSendRequest
 from blackwall.web.repeater_routes import RepeaterRequest
 from blackwall.web.target_routes import CrawlIn, DiscoverIn, TARGET_JOBS
 from blackwall.web.tool_routes import ProbeIn, SubdomainsIn, TOOL_JOBS
@@ -473,7 +473,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 AGENT_MODELS: dict[str, type] = {
     "send_request": RepeaterRequest, "run_intruder": IntruderStart, "run_authz": AuthzIn,
     "probe_hosts": ProbeIn, "find_subdomains": SubdomainsIn, "exploit_server": ExploitIn,
-    "race_run": RaceRequest, "decode": DecoderRequest, "jwt_decode": JwtDecodeRequest,
+    "race_run": RaceRequest, "raw_send": RawSendRequest, "decode": DecoderRequest, "jwt_decode": JwtDecodeRequest,
     "jwt_sign": JwtSignRequest, "browser_open": AgentOpenIn, "browser_nav": AgentNavIn,
     "browser_eval": AgentEvalIn, "browser_click": AgentClickIn, "browser_type": AgentTypeIn,
     "browser_key": AgentKeyIn, "browser_screenshot": AgentShotIn, "browser_text": AgentTextIn,

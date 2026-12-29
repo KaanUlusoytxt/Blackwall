@@ -262,7 +262,7 @@ def _note_approvals(engine: str, token: str) -> None:
     """Nobody may be there to approve: say before the run what will wait. (A note only: no answer, no note.)"""
     try:
         approval = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]
-        mode, race = approval["unsafe_methods"], approval.get("race")
+        mode, race, raw = approval["unsafe_methods"], approval.get("race"), approval.get("raw")
         rules = [what for key, what in (("password_guess", "many different passwords or codes at one login"),
                                         ("internal_address", "requests that point the target at an internal address"))
                  if approval.get(key) == "ask"]
@@ -275,6 +275,9 @@ def _note_approvals(engine: str, token: str) -> None:
     if race == "ask":
         print("blackwall hunt: note: races (several requests at the same moment) wait for your approval there too.",
               file=sys.stderr)
+    if raw == "ask":
+        print("blackwall hunt: note: raw sends (send_raw, request smuggling tests) wait for your approval there too. On a "
+              "site with other users they can disturb those users' requests.", file=sys.stderr)
     if rules:
         print(f"blackwall hunt: note: {' and '.join(rules)} wait for your approval there too.", file=sys.stderr)
 

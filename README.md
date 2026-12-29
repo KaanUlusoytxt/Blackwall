@@ -30,7 +30,7 @@ your approval. A finding counts as proven only after the engine has reproduced i
 |---|---|
 | **Scope** | An agent reaches only the hosts you list. With no scope set, it sends nothing. Every redirect is checked too. |
 | **Budget** | Requests, time and parallel jobs are capped for each agent (5,000 requests and 2 hours by default). |
-| **Approval** | Jobs over 1,000 requests, race attacks, `DELETE`, `PUT` or `PATCH` requests and requests of an unusual form (they can carry another one) wait for your yes. A plain `POST` does not. The agent's own tools cannot approve anything. |
+| **Approval** | Jobs over 1,000 requests, race attacks, raw bytes (request smuggling tests), `DELETE`, `PUT` or `PATCH` requests and requests of an unusual form (they can carry another one) wait for your yes. A plain `POST` does not. The agent's own tools cannot approve anything. |
 | **Evidence** | The engine replays the agent's requests and checks the result. Without that proof, a finding stays a candidate. |
 
 These limits hold for Blackwall's tools. An agent with its own shell can go around them: it can send requests without

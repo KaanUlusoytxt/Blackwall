@@ -66,6 +66,7 @@ from blackwall.mcp_tools.intruder import (  # noqa: F401
     run_intruder,
 )
 from blackwall.mcp_tools.race import run_race  # noqa: F401
+from blackwall.mcp_tools.raw import send_raw  # noqa: F401
 from blackwall.mcp_tools.authz import _authz_compact, get_authz_job, run_authz  # noqa: F401
 from blackwall.mcp_tools.crafting import check_oast, decode, exploit_server, jwt_decode, jwt_sign  # noqa: F401
 from blackwall.mcp_tools.findings import (  # noqa: F401

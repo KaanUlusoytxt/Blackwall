@@ -347,7 +347,7 @@ def _own_flows(ids: list[int], target: str, owner: str) -> dict[int, Any]:
     rows = load_flows([i for i in ids if 0 < i < 2 ** 63])
     for i in ids:
         r = rows.get(i)
-        if r is None or r["owner"] != owner or str(r["source"]) not in _PROOF_SOURCES:
+        if r is None or r["owner"] != owner or str(r["source"]) not in (*_PROOF_SOURCES, "raw"):
             raise ProofError(f"flow {i} is not a request this run sent with its own request tools")
         if not same_host(str(r["host"]), host) or int(r["port"]) != port:
             raise ProofError(f"flow {i} was not answered by the target {host}:{port}")

@@ -36,6 +36,7 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("GET", r"/api/recon/probe/[\w-]+", "job_status", True),
         ("POST", r"/api/recon/probe/[\w-]+/cancel", "job_cancel", False),
         ("POST", r"/api/race/run", "race_run", False),
+        ("POST", r"/api/raw/send", "raw_send", False),         # (/api/raw/jobs/...: a person's repeated sends only)
         ("GET", r"/api/agent/status", "get_agent_status", True),
         ("POST", r"/api/agent/findings", "record_finding", False),
         ("GET", r"/api/agent/findings", "list_findings", True),
@@ -55,6 +56,7 @@ _CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/c
 # Which routes start a background job (for max_concurrent_jobs) and where its id is returned.
 _JOB_TOOLS = {"run_intruder": "intruder", "run_authz": "tool", "probe_hosts": "tool"}
 _JOB_TOOLS.update({"crawl": "target", "discover_content": "target"})
+_JOB_TOOLS["raw_send"] = "raw"      # no job with an id: it takes one of the places while the call runs (it can wait long)
 # Crawl / content discovery jobs (``/api/target/job/<id>``): an agent reads and cancels only its own.
 _TARGET_JOB_ID = re.compile(r"^/api/target/job/([\w-]+)(?:/cancel)?$")
 # The other job reads (Intruder status / results, tool jobs: authz, probe, subdomains): only its own, too.

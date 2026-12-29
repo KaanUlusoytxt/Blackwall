@@ -686,6 +686,8 @@ function editorHeaders(f) {
 function repInitFromFlow(f) {
   let name = t("js.requestWord");
   try { name = f.method + " " + new URL(f.url).pathname.slice(0, 18); } catch { name = f.method + " " + (f.path || "").slice(0, 18); }
+  // An agent's raw send: its body is all the bytes, request line and headers included.
+  if (f.source === "raw") return { name, target: flowTargetUrl(f), raw: bodyForEditor(f.req_body, [], true), http2: false };
   const headers = editorHeaders(f);
   // With this header Repeater sends byte for byte (rawrequest.raw_reasons). Intruder and Race never do.
   const verbatim = headers.some(([k]) => k.toLowerCase() === "transfer-encoding");
@@ -1316,6 +1318,7 @@ const intr = { jobId: null, results: [], poll: null, sort: { key: "index", dir: 
 const psetCache = [];
 
 function rawFromFlow(f) {
+  if (f.source === "raw") return bodyForEditor(f.req_body, []);
   const line = `${f.method} ${f.path} ${f.http_version || "HTTP/1.1"}`;
   const hdr = editorHeaders(f).map(([k, v]) => `${k}: ${v}`).join("\n");
   return line + "\n" + hdr + "\n\n" + bodyForEditor(f.req_body, f.req_headers);      // binary parts as {{hex:...}}
@@ -2394,6 +2397,7 @@ const raceSel = { idx: null };
 // request line HTTP/1.1; target host/port/scheme from the flow (do not trust the Host line).
 // In the body, a "---" line (it separates requests) and § (it marks a payload position) are written as byte markers.
 function raceRawFromFlow(f) {
+  if (f.source === "raw") return bodyForEditor(f.req_body, []);
   const line = `${f.method} ${f.path} HTTP/1.1`;
   const hdr = editorHeaders(f).map(([k, v]) => `${k}: ${v}`).join("\n");
   const body = bodyForEditor(f.req_body, f.req_headers)      // binary parts as {{hex:...}}
@@ -5205,7 +5209,7 @@ $("#h1-download").onclick = () => {
 
 // ---- Agent policy: budget, approvals, audit -------------------------------------------
 const AG_MODES = ["allow", "ask", "deny"];
-const AG_CATS = ["large_job", "unsafe_methods", "race", "exploit_write", "foreign_host", "password_guess", "internal_address"];
+const AG_CATS = ["large_job", "unsafe_methods", "race", "raw", "exploit_write", "foreign_host", "password_guess", "internal_address"];
 for (const k of AG_CATS) {
   $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}" data-i18n="ag.m.${m}">${escapeHtml(t("ag.m." + m))}</option>`).join("");
 }
@@ -5463,7 +5467,11 @@ function agRequest(c, q, i, one) {
   const at = String(q.connect || ""), text = String(url.text || "");
   const same = [at, at.replace(/^(http:.*):80$|^(https:.*):443$/, "$1$2")].some((s) => s && text.startsWith(s) && /^(?:[/?#]|$)/.test(text.slice(s.length)));
   const binary = body.encoding === "base64", bytes = binary ? b64ToBytes(body.base64) : null;
-  const inside = [
+  const inside = q.raw ? [
+    el("h3", {}, `${t("ag.rawBytes")} · ${agSize(body.size)}`, ...agMarks(body, body.text || "", null)),
+    el("p", { class: "hint", text: t("ag.rawHint") }),
+    ...agLong(c, key + "b", visText(body.text || ""), ""),
+  ] : [
     el("h3", { text: heads.length || q.headers_total ? t("ag.headers", { n: q.headers_total ?? heads.length }) : t("ag.noHeaders") }),
     q.headers_truncated ? el("p", { class: "ask-n" }, el("b", { text: t("ag.headersCut", { n: q.headers_total, m: heads.length }) })) : null,
     heads.length ? el("ul", { class: "rq-hs" }, ...heads.map((h) => el("li", {}, el("b", { text: vis(h.name) }), h.value ? ": " + vis(h.value) : null,
@@ -5481,7 +5489,7 @@ function agRequest(c, q, i, one) {
   ];
   if (one) return el("div", { class: "rq one" }, ...head, ...inside);
   const open = i < AG_OPEN || c.kept.open.has(key);
-  const sum = el("summary", { text: t("ag.parts", { h: q.headers_total ?? heads.length, n: agSize(body.size) }) });
+  const sum = el("summary", { text: q.raw ? `${t("ag.rawBytes")} · ${agSize(body.size)}` : t("ag.parts", { h: q.headers_total ?? heads.length, n: agSize(body.size) }) });
   sum.dataset.key = key + ":" + c.id;
   const more = el("details", { class: "fold", ontoggle: () => { if (more.open) { agPart(c, key, true); agFoot(c); } } }, sum, ...inside);
   if (open) more.setAttribute("open", "");
@@ -5490,6 +5498,13 @@ function agRequest(c, q, i, one) {
 }
 // The engine's notes are English. The known ones in the user's language, any other as it is.
 const AG_NOTES = [
+  [/^raw bytes: what is left of them on a shared server can be put in front of another user's request$/, "ag.n.raw"],
+  [/^(\d+) requests can be read in these bytes$/, "ag.n.rawMany"],
+  [/^bytes that are not text: what they say to the server is not known$/, "ag.n.rawUnread"],
+  [/^starts in the middle of a line: a server that ends the request before it there reads it$/, "ag.n.rawGlued"],
+  [/^only seen after decoding the body$/, "ag.n.rawDecoded"],
+  [/^the global headers were added to the first request head only$/, "ag.n.rawHeads"],
+  [/^the global headers are NOT in it: these bytes have no plain end of a request head$/, "ag.n.rawNoHeads"],
   [/^History flow (\d+)$/, "ag.n.flow"], [/^History flow (\d+); its OAST label is replaced by a fresh one when sent$/, "ag.n.oast"],
   [/^recursive grep: later payloads come from the response$/, "ag.n.grepFrom"],
   [/^recursive grep: only the first of (\d+) requests is known; the target's answers decide what the others carry at the marked position$/, "ag.n.grep"],

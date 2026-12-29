@@ -10,7 +10,7 @@
   function place(url) {
     try { const u = new URL(url); return /^https?:$/.test(u.protocol) ? { host: u.host, path: u.pathname } : null; } catch { return null; }
   }
-  const NAMES = { run_intruder: "Intruder", race_run: "Race", crawl: "Crawler", discover_content: "gm.tDisc", run_authz: "gm.tAuthz", probe_hosts: "gm.tProbe", exploit_server: "Exploit server", verify_finding: "gm.tProof", retest_finding: "gm.tProof", proof_replay: "gm.tProof" };
+  const NAMES = { run_intruder: "Intruder", race_run: "Race", raw_send: "Raw", crawl: "Crawler", discover_content: "gm.tDisc", run_authz: "gm.tAuthz", probe_hosts: "gm.tProbe", exploit_server: "Exploit server", verify_finding: "gm.tProof", retest_finding: "gm.tProof", proof_replay: "gm.tProof" };
   const label = (tool) => { const n = NAMES[tool]; return n ? (n.startsWith("gm.") ? t(n) : n) : clean(tool); };
   function where(a) {      // the address a call was about, whatever its tool calls it; null when the log names none
     const s = a.summary && typeof a.summary === "object" ? a.summary : {};

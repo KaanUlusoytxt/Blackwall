@@ -52,12 +52,12 @@ Every test's agent may send the `Host` names `localhost` and `0.0.0.0` to that t
 else (`host_name_grants`, see `docs/agent-safety.md`): local web servers are often configured under them. It is the same for
 all tests and stands in `plan.json` (`host_names`); a run started before this has none, also when it is resumed.
 
-Four kinds of agent calls that wait for a person by default are allowed in every test: requests that change data
-(`unsafe_methods`), races (`race`, the `run_race` tool), many passwords or codes at one login (`password_guess`) and requests
+Five kinds of agent calls that wait for a person by default are allowed in every test: requests that change data
+(`unsafe_methods`), races (`race`, the `run_race` tool), raw bytes (`raw`, the `send_raw` tool), many passwords or codes at one login (`password_guess`) and requests
 that point the target at an internal address (`internal_address`). The engine still counts them: `rules` in `results.jsonl`.
 The product's defaults are not changed by this. Nobody is there to approve them, and the target is a local
-container that is thrown away afterwards. Everything else of the agent policy stays at its default. `run_race` and its
-approval are newer than the other tools: results from before them are not the same measurement.
+container that is thrown away afterwards. Everything else of the agent policy stays at its default. `run_race`, `send_raw` and
+their approvals are newer than the other tools: results from before them are not the same measurement.
 
 `plan.json` fixes the test order (the split's order) and the settings at the first start. `--resume` and
 `--retry-failed` reuse it and refuse an option that contradicts it. An output directory that already holds a plan is

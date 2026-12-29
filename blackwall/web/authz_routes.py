@@ -96,7 +96,7 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
         host = (sp.hostname or "").lower()
         rows = conn.execute("SELECT * FROM flows WHERE host = ? AND UPPER(method) = ? AND id != ? AND status_code IS NOT NULL"
                             " AND error IS NULL"
-                            " AND source NOT IN ('blocked', 'scanner', 'intruder', 'authz') ORDER BY id DESC LIMIT 400",
+                            " AND source NOT IN ('blocked', 'scanner', 'intruder', 'authz', 'raw') ORDER BY id DESC LIMIT 400",
                             (host, base.method.upper(), fid)).fetchall()
         for r in rows:
             rp = urlsplit(r["url"])

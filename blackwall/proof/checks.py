@@ -51,6 +51,9 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         for i in ids:
             o = rows[i]["owner"] if "owner" in rows[i].keys() else None
             src = str(rows[i]["source"])
+            if o == owner and src == "raw":
+                raise ProofError(f"flow {i} was sent with send_raw: which answer belongs to which request is not certain, and "
+                                 f"the engine does not replay raw bytes. Use send_request / run_intruder / run_race flows")
             if o == owner and src not in _PROOF_SOURCES:
                 raise ProofError(f"flow {i} was produced by an automated tool (source {src}), not sent by you with "
                                  f"send_request / run_intruder / run_race: resend it")

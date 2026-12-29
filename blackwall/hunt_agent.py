@@ -84,6 +84,7 @@ MAX_ATTEMPTS = 3
 #           send_request    allow-list checked on the URL and on every redirect hop
 #           run_intruder    allow-list checked on the host; redirects are not followed
 #           run_race        allow-list checked on the one host all its requests go to; redirects are not followed
+#           send_raw        allow-list checked on the one host it connects to; redirects are not followed
 #           run_authz       allow-list checked on host and on every replayed flow's URL
 #           record_finding, list_findings, verify_finding   talk to the engine only; record_finding checks its
 #                           url against the allow-list, the proof replays are the engine's (scope + agent policy)
@@ -95,7 +96,7 @@ MAX_ATTEMPTS = 3
 #           exploit_server  its host is another server than the target: it can never pass the allow-list
 HUNT_BLACKWALL_TOOLS = (
     "get_agent_status", "get_history", "get_flow", "get_authz_job", "check_oast",
-    "decode", "jwt_decode", "jwt_sign", "send_request", "run_intruder", "run_race",
+    "decode", "jwt_decode", "jwt_sign", "send_request", "run_intruder", "run_race", "send_raw",
     "run_authz", "record_finding", "list_findings", "verify_finding",
 )
 HUNT_DROPPED_BLACKWALL_TOOLS = (
@@ -133,6 +134,8 @@ TOOLS (all requests go through Blackwall; you have no other network access)
 - send_request: send one HTTP request, returns the response and a History flow id.
 - run_intruder: send many variants of one request (payload positions) and compare the answers.
 - run_race: send several requests at the same moment (copies of one, or different ones) and compare the answers.
+- send_raw: send exact bytes on one connection, for request smuggling and header ambiguity. What is left of them can
+  hit another user's request: only where that is needed, and with the smallest harmless request.
 - run_authz: replay captured flows as another identity and compare (get_authz_job: its result).
 - get_history, get_flow: list captured requests; read one flow in full.
 - decode: encode/decode/hash pipeline. jwt_decode, jwt_sign: read and forge JWTs.

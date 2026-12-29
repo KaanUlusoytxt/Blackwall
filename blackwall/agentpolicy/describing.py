@@ -11,7 +11,7 @@ from blackwall.agentpolicy.discovery import _plan_target
 from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target
 from blackwall.agentpolicy.masking import _url_summary, redact
 from blackwall.agentpolicy.routes import _JOB_TOOLS
-from blackwall.agentpolicy.send_plan import _Extras, _plan_intruder, _plan_race, _plan_send_request, name_refusal
+from blackwall.agentpolicy.send_plan import _Extras, _plan_intruder, _plan_race, _plan_raw, _plan_send_request, name_refusal
 
 
 def _check_exploit(b: dict, action: str) -> None:
@@ -73,6 +73,10 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     elif tool == "race_run":
         cost, facts, summ = _plan_race(m)
         cats.append("race")
+    elif tool == "raw_send":
+        cost, facts, summ = _plan_raw(m)
+        cats.append("raw")
+        shown = facts[:1]                       # one card with all bytes; the text names every request found in them
     elif tool == "run_authz":
         cost, detail, summ, unsafe, writes, shown, refused = _plan_authz(b)
         if unsafe:
@@ -148,7 +152,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {**summ, **counts, "request_lines": lines_[:5]}
         if counts["unsafe_requests"]:
             cats.append("unsafe_method")
-    if tool in ("send_request", "run_intruder", "race_run") and isinstance(b, dict) and b.get("allow_foreign_host"):
+    if tool in ("send_request", "run_intruder", "race_run", "raw_send") and isinstance(b, dict) and b.get("allow_foreign_host"):
         # the call asks to address names outside the scope (Host header injection test): its own category
         cats.append("foreign_host")
         summ = {**summ, "allow_foreign_host": True}
@@ -167,7 +171,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cats.append("large_job")
     if tool in ("crawl", "discover_content") and cost > thr:
         cats.append("large_job")
-    if shown:           # authz, probe, exploit server: the same send path adds the global headers and runs the plugins
+    if shown and facts is None:     # authz, probe, exploit server: the same send path adds the global headers and runs the plugins
         extras = _Extras(tool, False)
         shown = [dict(f, raw=(f["raw"][0], _as_sent(f["raw"][1], f["raw"][2], extras.cfg), f["raw"][2]),
                       adds=extras.notes(f["raw"][0], ())) for f in shown]
@@ -176,8 +180,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     return {"cost": cost, "refused": refused, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
             "canon": b if m is not None else None, "authz_judged": judged,
             "guesses": guesses, "outside": outside,
-            "shown": facts if facts is not None else shown or [],
-            "count": len(facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}
+            "shown": facts if facts is not None and shown is None else shown or [],
+            "count": len(shown or facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}
 
 
 def describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:

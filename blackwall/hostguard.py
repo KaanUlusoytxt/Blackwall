@@ -39,7 +39,7 @@ import contextvars
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Union
+from typing import Iterable, Iterator, NamedTuple, Optional, Union
 from urllib.parse import unquote
 
 from blackwall import config, netguard
@@ -265,27 +265,33 @@ def _inflate(data: bytes) -> Optional[bytes]:
     return None
 
 
-def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[str, str]]:
-    """The names a body (or the bytes after the first request head) addresses: as sent, and after chunk / gzip /
-    deflate decoding of every part that starts after an empty line (each pipelined request's body)."""
-    raw = body.encode("latin-1", "replace") if isinstance(body, str) else bytes(body or b"")
-    if not raw:
-        return []
-    out = _scan_lines(raw.decode("latin-1"), where)
-    starts = [0] + _blank_line_ends(raw, _MAX_SEGMENTS)
+def decoded_parts(raw: bytes) -> Iterator[bytes]:
+    """Every part of ``raw`` that starts after an empty line (each pipelined request's body), chunk / gzip / deflate
+    decoded; what is no such data is left out."""
     seen: set[bytes] = set()
     view = memoryview(raw)
-    for st in starts:
+    for st in [0] + _blank_line_ends(raw, _MAX_SEGMENTS):
         seg = view[st:]
         for decoded in (_dechunk(seg), _inflate(seg)):
             if not decoded or decoded in seen:
                 continue
             seen.add(decoded)
-            out += _scan_lines(decoded.decode("latin-1"), where)
+            yield decoded
             again = _inflate(decoded)              # chunked + gzip
             if again and again not in seen:
                 seen.add(again)
-                out += _scan_lines(again.decode("latin-1"), where)
+                yield again
+
+
+def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[str, str]]:
+    """The names a body (or the bytes after the first request head) addresses: as sent and decoded
+    (``decoded_parts``)."""
+    raw = body.encode("latin-1", "replace") if isinstance(body, str) else bytes(body or b"")
+    if not raw:
+        return []
+    out = _scan_lines(raw.decode("latin-1"), where)
+    for part in decoded_parts(raw):
+        out += _scan_lines(part.decode("latin-1"), where)
     return list(dict.fromkeys(out))
 
 
@@ -300,6 +306,97 @@ def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
     if end and end[0] < len(raw):
         names += body_names(raw[end[0]:])
     return names
+
+
+# -- bytes an agent sends as they are (Raw) --------------------------------------------------------
+# Where one request ends and the next begins is up to the server that reads them (Content-Length against
+# Transfer-Encoding, a length that is ignored ...). So a request can begin at ANY byte, also in the middle of a line:
+# after ``x=1`` in ``x=1GET /admin HTTP/1.1``.
+_BLANKS = " \t\x0b\x0c\x00\x1c\x1d\x1e\x1f\x85\xa0"             # what some parser takes for a space
+_WORD = re.compile(f"[^{_BLANKS}]+")
+_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_TOKEN_CHARS = "!#$%&'*+-.^_`|~0123456789" + _UPPER + _UPPER.lower()
+_METHODS = ("OPTIONS", "CONNECT", "DELETE", "PATCH", "TRACE", "POST", "HEAD", "PUT", "GET")
+HTTP2_PREFACE = b"PRI * HTTP/2"
+MAX_BLANK_LINES = _MAX_SEGMENTS
+
+
+class PossibleRequest(NamedTuple):
+    start: int          # of the method, in the text
+    end: int            # of the line
+    method: str
+    target: str
+    glued: bool         # something stands in front of it on its line
+
+
+def possible_requests(text: str) -> list[PossibleRequest]:
+    """Every place in ``text`` where a server could begin to read a request: a word that can be (or end in) a method, a
+    target behind it and ``HTTP/`` later on the line, or without a version an upper-case method in front of a path or a
+    full URL. Linear in the text."""
+    out, at = [], 0
+    for eol in [*_LINE_END.finditer(text), None]:
+        end = eol.start() if eol else len(text)
+        words = [(m.start(), m.group()) for m in _WORD.finditer(text, at, end)]
+        last = next((i for i in range(len(words) - 1, 0, -1) if words[i][1][:5].upper() == "HTTP/"), None)
+        found, fallback = [], None
+        for i in range(len(words) - 1):
+            pos, word = words[i]
+            nxt_at, nxt = words[i + 1]
+            versioned = last is not None and i < last       # else HTTP/0.9: "GET /path" is a whole request
+            tail = word[len(word.rstrip(_TOKEN_CHARS if versioned else _UPPER)):]
+            if not tail or not versioned and len(tail) < 3 or i + 1 == last:
+                continue
+            method = next((m for m in _METHODS if tail.upper().endswith(m)), tail)
+            r = PossibleRequest(pos + len(word) - len(method), end, method,
+                                text[nxt_at:words[last][0] if versioned else end].strip(_BLANKS), len(method) < len(word) or i > 0)
+            if nxt[0] == "/" or "://" in nxt or method == "CONNECT" or nxt[0] == "*" and versioned:
+                found.append(r)
+            elif versioned:
+                fallback = r
+        out += found or ([fallback] if fallback else [])
+        at = eol.end() if eol else end
+    return out
+
+
+def stream_requests(wire: bytes) -> list[tuple[str, PossibleRequest, bool]]:
+    """(text, request in it, only after decoding?) for every request that can be read in ``wire``, as sent and in its
+    decoded parts (there only what the bytes as sent do not show)."""
+    text = wire.decode("latin-1")
+    out = [(text, r, False) for r in possible_requests(text)]
+    known = {text[r.start:r.end] for _t, r, _d in out}
+    for part in decoded_parts(wire):
+        text = part.decode("latin-1")
+        for r in possible_requests(text):
+            if (line := text[r.start:r.end]) not in known:
+                known.add(line)
+                out.append((text, r, True))
+    return out
+
+
+def _loose_hosts(text: str) -> list[str]:
+    """The values of all lines that a lenient server could take for a ``Host`` header (blanks and control characters
+    around or in the name, folded lines)."""
+    out: list[str] = []
+    last_host = False
+    for ln in _LINE_END.split(text):
+        if last_host and ln[:1] in (" ", "\t"):
+            out[-1] += " " + ln.strip()
+            continue
+        k, c, v = ln[:4096].partition(":")
+        last_host = bool(c) and "".join(ch for ch in k if ch > " " and ch not in "\x7f\x85\xa0").lower() == "host"
+        if last_host:
+            out.append(ln.partition(":")[2])
+    return out
+
+
+def stream_names(wire: bytes) -> list[tuple[str, str]]:
+    """``wire_names`` for bytes sent as they are, plus the names of every request that could begin anywhere in them."""
+    names = wire_names(wire)
+    known = {v.strip(" \t") for _label, v in names}
+    more = [(f"request line {BODY_LABEL}", _target_name(r.method, r.target)) for _t, r, _d in stream_requests(wire)]
+    for text in (wire, *decoded_parts(wire)):
+        more += [(f"Host header {BODY_LABEL}", v) for v in _loose_hosts(text.decode("latin-1"))]
+    return names + [(label, v) for label, v in dict.fromkeys(more) if v is not None and v.strip(" \t") not in known]
 
 
 def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:

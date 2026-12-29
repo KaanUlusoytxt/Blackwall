@@ -887,7 +887,7 @@ def _flow_excerpt(conn, flow_id: Optional[int], limit: int = 4000) -> tuple[str,
     f = db.get_flow(conn, flow_id)
     if not f:
         return "", ""
-    req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n" + \
+    req = _body_text(f["req_body"]) if f["source"] == "raw" else f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n" + \
           "\n".join(f"{k}: {v}" for k, v in db.resend_headers(f["source"], f["req_headers"])) + "\n\n" + _body_text(f["req_body"])
     resp = ""
     if f.get("status_code") is not None:

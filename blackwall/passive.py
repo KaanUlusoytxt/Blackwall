@@ -848,7 +848,7 @@ def scan_new(conn, batch: int = 300) -> int:
         return 0
     results: list[tuple[dict, list[dict]]] = []
     for r in rows:
-        if r["source"] in ("blocked", "scanner", "intruder", "authz"):   # attack traffic would only add noise
+        if r["source"] in ("blocked", "scanner", "intruder", "authz", "raw"):   # attack traffic would only add noise
             continue
         issues: list[dict] = []
         try:

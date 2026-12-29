@@ -599,7 +599,8 @@ FORBIDDEN = [
     ("POST", "/api/network", {"upstream": "http://evil.example:3128"}),
     ("GET", "/api/network", None),
     ("POST", "/api/session", {}),
-    ("POST", "/api/raw/send", {"host": "127.0.0.1", "port": 1, "payload": "x"}),
+    ("POST", "/api/raw/jobs/x/cancel", {}),            # (/api/raw/send is open under rules of its own: test_mcp_raw.py)
+    ("GET", "/api/raw/jobs/x", None),
 ]
 
 

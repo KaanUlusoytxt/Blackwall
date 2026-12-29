@@ -135,7 +135,7 @@ class ScanIn(BaseModel):
     points: list[str] = Field(default_factory=list)   # only these insertion points (labels); empty = all
 
 
-_SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz", "dom-scan")   # tool traffic is never a scan base
+_SCAN_SKIP_SOURCES = ("blocked", "scanner", "intruder", "authz", "dom-scan", "raw")   # tool traffic is never a scan base
 _SCAN_CHUNK_ROWS = 2000      # host mode reads History newest-first in chunks of this many rows
 _SCAN_MAX_ROWS = 20000       # ...and examines at most this many (static files and duplicates included)
 MAX_FLOW_IDS = 500           # the first flow_ids of a call that are read

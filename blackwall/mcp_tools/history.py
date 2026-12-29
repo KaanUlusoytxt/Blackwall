@@ -73,7 +73,7 @@ def get_history(
         source: only flows recorded by this source (optional), e.g. "proxy" for the human's browser traffic.
         exclude_sources: drop flows of these sources (optional), e.g. ["authz", "intruder"].
             Sources: proxy (the human's browser / proxy traffic), agent-proxy (the agent listener: your
-            browser_* window, a caged agent's own client), blocked, repeater, intruder, race, authz, scanner,
+            browser_* window, a caged agent's own client), blocked, repeater, intruder, race, raw, authz, scanner,
             crawler, crawler-js, discovery, dom-scan, probe, exploit, proof, mcp, import, ws-repeater.
     """
     engine._check_blackwall_running()
@@ -230,7 +230,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers") or [])
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers") or [])
     # Intruder and Race store a long body only in part: said here, or the part is taken for the whole answer
-    cut = re.match(r"response body cut in History: first \d+ of (?:at least )?\d+ bytes", f.get("note") or "") if f.get("source") in ("intruder", "race") else None
+    cut = re.match(r"response body cut in History: first \d+ of (?:at least )?\d+ bytes", f.get("note") or "") if f.get("source") in ("intruder", "race", "raw") else None
     if parts is not None:
         out: dict[str, Any] = {"id": f["id"], "url": f["url"], "method": f["method"], "status": f.get("status_code")}
         if f.get("error"):
@@ -254,6 +254,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
             out["body_decoding"] = shown
         return out
     req = f"{f['method']} {f['path']} {f.get('http_version') or 'HTTP/1.1'}\n{req_hdr}\n\n{_body(req_body, req_text)}"
+    if f.get("source") == "raw":        # the body is all that was sent, its own request line and headers included
+        req = _body(req_body, req_text)
     if f.get("error") and f.get("status_code") is None:
         resp = f"ERROR: {f['error']}"
         decoding.pop("response_body", None)

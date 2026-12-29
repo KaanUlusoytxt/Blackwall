@@ -318,3 +318,98 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
             "payload_count": len([v for v in m.payloads if v != ""]), **({"use_jar": True} if m.use_jar else {})}
     return cost, facts, summ
 AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery / intruder may ask between requests (more is refused)
+
+
+AGENT_MAX_RAW_WRITES = 5            # most pieces one raw send writes to its connection
+AGENT_MAX_RAW_BYTES = 16 * 1024     # ... their bytes together: so much is always shown whole for approval (approvalview)
+AGENT_MAX_RAW_REQUESTS = 20         # most requests that may be readable in them
+AGENT_MAX_RAW_SECONDS = 60.0        # all waits for answers and between writes together
+_NOT_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _raw_head(text: str, at: int) -> tuple[list[tuple[str, str]], str]:
+    """(header lines, everything after them) from the end of a request line on, read leniently: a line ends at CRLF, LF or
+    CR, a folded line is both part of the value above it and a line of its own, and a line of blanks may already end the
+    head. "Everything": where the body ends is the server's decision."""
+    from blackwall import hostguard
+    pairs: list[tuple[str, str]] = []
+    first, body_at = True, None
+    for eol in hostguard._LINE_END.finditer(text, at):
+        line, at = text[at:eol.start()], eol.end()
+        if not first and not line.strip():
+            body_at = at if body_at is None else body_at
+            if not line:
+                return pairs, text[body_at:]
+        first = False
+        if line[:1] in (" ", "\t") and pairs:
+            pairs[-1] = (pairs[-1][0], f"{pairs[-1][1]} {line.strip()}")
+        name, colon, value = line.partition(":")
+        if colon:
+            pairs.append((name.strip(), value.strip()))
+    name, colon, value = text[at:].partition(":")
+    return pairs + ([(name.strip(), value.strip())] if colon and not first else []), "" if body_at is None else text[body_at:]
+
+
+def _plan_raw(m) -> tuple[int, list[dict], dict]:
+    """(cost, facts, summary) of an agent's raw send. No parser here knows where the target ends one request and begins the
+    next, so every place where one can begin is a request of its own: judged, shown and charged as one."""
+    from blackwall import hostguard
+    from blackwall.web import raw_routes
+    if closed := raw_routes.not_for_agents(m):
+        raise RuleRefused(f"{', '.join(closed)}: not open to an agent, which sends payloads_base64 over HTTP/1.1, once")
+    try:
+        scheme, host, port = raw_routes.raw_target(m)
+        payloads, note = raw_routes.agent_payloads(m)
+    except ValueError as exc:
+        raise BadArgs(str(exc))
+    wire = b"".join(payloads)
+    if len(payloads) > AGENT_MAX_RAW_WRITES or len(wire) > AGENT_MAX_RAW_BYTES:
+        raise RuleRefused(f"{len(payloads)} writes with {len(wire)} bytes; an agent's raw send may have at most "
+                          f"{AGENT_MAX_RAW_WRITES} writes and {AGENT_MAX_RAW_BYTES} bytes together")
+    for name, value, least, most in (("timeout", m.timeout, 0.1, AGENT_MAX_RACE_TIMEOUT),
+                                     ("read_idle", m.read_idle, 0.01, AGENT_MAX_RACE_IDLE),
+                                     ("delay_ms", m.delay_ms, 0, AGENT_MAX_DELAY_MS)):
+        if not least <= value <= most:                  # (NaN is refused too)
+            raise RuleRefused(f"{name}={value:g}: an agent's raw send takes {least:g} to {most:g}")
+    waits = m.timeout * (len(payloads) if m.sequential else 1) + m.delay_ms / 1000 * (len(payloads) - 1)
+    if waits > AGENT_MAX_RAW_SECONDS:
+        raise RuleRefused(f"it could wait {waits:g} s; an agent's raw send may wait {AGENT_MAX_RAW_SECONDS:g} s in all "
+                          "(timeout for each answer, delay_ms between writes)")
+    if len(hostguard._blank_line_ends(wire, hostguard.MAX_BLANK_LINES + 1)) > hostguard.MAX_BLANK_LINES:
+        raise RuleRefused(f"more than {hostguard.MAX_BLANK_LINES} empty lines: too many ways to read these bytes")
+    parts = list(hostguard.decoded_parts(wire))
+    if any(hostguard.HTTP2_PREFACE in p for p in (wire, *parts)):
+        raise RuleRefused("these bytes switch to HTTP/2, whose frames cannot be judged")
+    if any(len(p) > 16 * AGENT_MAX_RAW_BYTES for p in parts):
+        raise RuleRefused("a compressed part is too large once unpacked to be judged")
+    found = hostguard.stream_requests(wire)
+    if not found:
+        raise RuleRefused("no HTTP request line can be read in these bytes")
+    if len(found) > AGENT_MAX_RAW_REQUESTS:
+        raise RuleRefused(f"{len(found)} requests can be read in these bytes; an agent's raw send may hold at most "
+                          f"{AGENT_MAX_RAW_REQUESTS}")
+    try:
+        text = wire.decode("utf-8")
+    except UnicodeDecodeError:
+        text = "\0"
+    unread = "bytes that are not text: what they say to the server is not known" if _NOT_TEXT.search(text) else None
+    connect, seen, facts = _connect(scheme, host, port), Seen(), []
+    for part, r, decoded in found:
+        headers, body = _raw_head(part, r.end)
+        why = [w for w in ("starts in the middle of a line: a server that ends the request before it there reads it" if r.glued else "",
+                           "only seen after decoding the body" if decoded else "", unread) if w]
+        fact = _fact(r.method, part[r.start:r.end], connect, len(body), headers, why,
+                     (_full_url(connect, r.target), headers, body.encode("latin-1")), seen)
+        fact["unsafe"] = True                           # as for a request sent byte for byte: it may carry more
+        if unread:
+            fact["found"] = fact["found"]._replace(unread=unread)
+        facts.append(fact)
+    sni = (m.sni or "").strip()
+    facts[0]["names"] = hostguard.stream_names(wire) + ([("TLS SNI", sni)] if sni else [])
+    facts[0]["wire"] = payloads
+    facts[0]["adds"] = tuple(a for a in (
+        "raw bytes: what is left of them on a shared server can be put in front of another user's request",
+        f"{len(found)} requests can be read in these bytes" if len(found) > 1 else "",
+        note, f"TLS SNI: {clean_text(sni, 200)}" if sni else "") if a)
+    return max(len(found), len(payloads)), facts, {
+        "connect": connect, "writes": len(payloads), "bytes": len(wire), "sequential": m.sequential}

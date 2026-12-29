@@ -79,6 +79,7 @@ from blackwall.agentpolicy.authz_plan import (
 from blackwall.agentpolicy.send_plan import (
     _FOLDED, _reason, _plan_send_request, _REQUEST_LINE, _BODY_START, AGENT_MAX_RANGE, _plan_intruder,
     _plan_race, AGENT_MAX_RACE, AGENT_MAX_RACE_TIMEOUT, AGENT_MAX_RACE_IDLE, AGENT_MAX_DELAY_MS, _Extras, name_refusal,
+    _plan_raw, AGENT_MAX_RAW_WRITES, AGENT_MAX_RAW_BYTES, AGENT_MAX_RAW_REQUESTS, AGENT_MAX_RAW_SECONDS,
 )
 from blackwall.agentpolicy.discovery import (
     AGENT_MAX_CRAWL_PAGES, AGENT_MAX_DISCOVERY, AGENT_MAX_EXTRA_WORDS, AGENT_MAX_WORD_LEN,

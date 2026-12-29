@@ -192,11 +192,13 @@ class _Received(NamedTuple):
     last_at: Optional[float]    # perf_counter() when the last byte arrived
 
 
-def _recv_response(sock: socket.socket, total_timeout: float, read_idle: float) -> _Received:
+def _recv_response(sock: socket.socket, total_timeout: float, read_idle: float,
+                   keep: Optional[int] = None) -> _Received:
     """Read until the connection closes or fails, goes idle, or total_timeout elapses. ``read_idle`` counts only
     once data has arrived: a slow first byte is waited for with the total timeout. Never raises OSError: what
-    arrived before a reset is returned with the error next to it."""
+    arrived before a reset is returned with the error next to it. ``keep``: stop once more than so many bytes are there."""
     chunks: list[bytes] = []
+    size = 0
     last_at: Optional[float] = None
     error: Optional[str] = None
     deadline = time.perf_counter() + total_timeout
@@ -218,6 +220,9 @@ def _recv_response(sock: socket.socket, total_timeout: float, read_idle: float) 
             break  # the peer closed
         last_at = time.perf_counter()
         chunks.append(data)
+        size += len(data)
+        if keep is not None and size > keep:
+            break
     return _Received(b"".join(chunks), error, last_at)
 
 
@@ -363,6 +368,7 @@ def send_raw(
     pause_ms: int = 0,
     sequential: bool = False,
     stopped: Optional[Callable[[], bool]] = None,
+    keep: Optional[int] = None,
 ) -> dict:
     """Open one socket and send the payloads.
 
@@ -375,6 +381,8 @@ def send_raw(
       (same connection) — e.g. pause-based desync, connection-state attacks.
     * ``pause_ms``: the FIRST request is paused after ``pause_after``.
     * ``stopped`` (a job's "cancelled"): asked during a pause or delay; what was not sent yet then stays unsent.
+    * ``keep``: the most bytes read of the answer to one write (without ``sequential``: of all answers together); an
+      entry then says ``response_truncated`` and when its write began (``started_at``).
     """
     result: dict = {"requests": [], "error": None, "tls": use_tls}
     sock: Optional[socket.socket] = None
@@ -394,9 +402,9 @@ def send_raw(
     try:
         pause = (pause_after, pause_ms)
         if len(payloads) >= 2 and not sequential:
-            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped)
+            _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped, keep)
         else:
-            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped)
+            _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause, stopped, keep)
     finally:
         try:
             sock.close()
@@ -423,7 +431,7 @@ def _set_response(entry: dict, resp: bytes) -> None:
     entry["response_size"] = len(resp)
 
 
-def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None) -> None:
+def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None, keep=None) -> None:
     """Single-request (and generally sequential) behavior: send -> read the response."""
     for i, payload in enumerate(payloads):
         entry = _entry(i, payload)
@@ -434,25 +442,32 @@ def _send_sequential(sock, payloads, result, timeout, read_idle, delay_ms, pause
             if i > 0 and delay_ms > 0:
                 _rest(delay_ms, stopped)
                 started = time.perf_counter()
+            if keep is not None:
+                entry["started_at"] = time.time()
             sock.settimeout(timeout)
             _write(sock, payload, pause[0], pause[1] if i == 0 else 0, entry, stopped)
         except OSError as exc:
             entry["send_error"] = f"{type(exc).__name__}: {exc}"
             if isinstance(exc, ConnectionError):   # refused early: the answer may be there already
-                got = _recv_response(sock, timeout, read_idle)
+                got = _recv_response(sock, timeout, read_idle, keep)
         else:
-            got = _recv_response(sock, timeout, read_idle)
+            got = _recv_response(sock, timeout, read_idle, keep)
             entry["recv_error"] = got.error or (None if got.data else NO_RESPONSE)
-        _set_response(entry, got.data)
+        if keep is not None:
+            entry["response_truncated"] = len(got.data) > keep
+        _set_response(entry, got.data[:keep])
         entry["duration_ms"] = ((got.last_at or time.perf_counter()) - started) * 1000.0
         if entry["send_error"]:
             break
 
 
-def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None) -> None:
+def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(None, 0), stopped=None, keep=None) -> None:
     """Pipeline: write all requests back-to-back, then read all data and split into responses."""
     entries = [_entry(i, payload) for i, payload in enumerate(payloads)]
     result["requests"] += entries
+    if keep is not None:
+        for entry in entries:
+            entry["started_at"] = time.time()
 
     started = time.perf_counter()
     # Write all payloads back-to-back without waiting for the first response.
@@ -471,10 +486,10 @@ def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(
             break
 
     # Read ALL incoming data (EOF if Connection: close, otherwise stop on read_idle).
-    got = _recv_response(sock, timeout, read_idle)
+    got = _recv_response(sock, timeout, read_idle, keep)
     elapsed = ((got.last_at or time.perf_counter()) - started) * 1000.0
     responses = split_http_responses(
-        got.data, [p.lstrip(b"\r\n").startswith(b"HEAD ") for p in payloads])
+        got.data[:keep], [p.lstrip(b"\r\n").startswith(b"HEAD ") for p in payloads])
     # If more responses arrived than requests (rare), append to the last request.
     if len(responses) > len(entries):
         responses[len(entries) - 1:] = [b"".join(responses[len(entries) - 1:])]
@@ -485,6 +500,8 @@ def _send_pipeline(sock, payloads, result, timeout, read_idle, delay_ms, pause=(
             _set_response(entry, responses[i])
         elif not entry["send_error"]:
             entry["recv_error"] = got.error or NO_RESPONSE
+        if keep is not None:
+            entry["response_truncated"] = len(got.data) > keep and i == len(responses) - 1
         if got.error and i == len(responses) - 1:
             entry["recv_error"] = got.error      # the data stopped here: this response may be cut off
 

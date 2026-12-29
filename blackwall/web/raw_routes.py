@@ -62,6 +62,10 @@ class RawSendRequest(BaseModel):
     max_seconds: float = 0           # total time limit (0 = none)
     check_url: str = ""              # GET this after a match (+ wait); check_regex decides "solved"
     check_regex: str = ""
+    # AGENT calls only (ignored for a person): the exact bytes of each write to the one connection, in place of
+    # request1 / request2; and hostguard's permission, as in Repeater
+    payloads_base64: list[str] = Field(default_factory=list)
+    allow_foreign_host: bool = False
 
 
 RAW_MAX_REPEAT = 500
@@ -262,6 +266,9 @@ def api_raw_job_cancel(job_id: str):
 
 @router.post("/api/raw/send")
 async def api_raw_send(reqdata: RawSendRequest):
+    if netguard.agent_ctx.get():
+        with project.bound():
+            return await _agent_raw(reqdata)
     host = raw._unbracket(reqdata.host.strip())     # scope entries and sockets take an IPv6 literal without brackets
     if not host:
         raise HTTPException(400, "host gerekli")
@@ -381,6 +388,141 @@ async def api_raw_send(reqdata: RawSendRequest):
     _raw_prune_jobs()
     asyncio.create_task(_run_raw_repeat(job_id))
     return {"job_id": job_id, "state": "running", "repeat": reqdata.repeat}
+
+
+# -- an agent's raw send: the same socket, but one connection, exact bytes, its own rules and a place in History ----
+_AGENT_RAW_FIELDS = frozenset({"host", "port", "tls", "sni", "payloads_base64", "timeout", "read_idle", "delay_ms", "sequential",
+                               "allow_foreign_host"})
+RAW_NOTE = "raw bytes: the request body holds all of them, request line and headers included"
+
+
+def not_for_agents(m: RawSendRequest) -> list[str]:
+    """The options this call sets that only a person has."""
+    return [k for k, f in RawSendRequest.model_fields.items() if k not in _AGENT_RAW_FIELDS and getattr(m, k) != f.default]
+
+
+def raw_target(m: RawSendRequest) -> tuple[str, str, int]:
+    """(scheme, host, port) a raw send connects to; the agent policy shows and judges the same. Raises ValueError."""
+    host = raw._unbracket(m.host.strip())
+    if not host:
+        raise ValueError("host is required")
+    if not 1 <= m.port <= 65535:
+        raise ValueError(f"port {m.port} is not 1-65535")
+    return "https" if m.tls else "http", host, m.port
+
+
+def agent_payloads(m: RawSendRequest) -> tuple[list[bytes], str]:
+    """(the bytes of each write, a note or ""): as given, only the global (researcher) headers go into the head of the
+    first request, where that is certain to change nothing else. Raises ValueError."""
+    try:
+        payloads = [tools.decode_base64(p) for p in m.payloads_base64]
+    except ValueError as exc:
+        raise ValueError(f"payloads_base64 is not valid base64: {exc}")
+    if not payloads or not all(payloads):
+        raise ValueError("payloads_base64 needs at least one write, and no empty one")
+    cfg = config.load()
+    added = [{"name": k, "value": db.wire_bytes(v).decode("latin-1"), "enabled": True} for k, v in config.active_headers(cfg)]
+    if not added:
+        return payloads, ""
+    first = payloads[0].decode("latin-1")
+    start = len(first) - len(first.lstrip("\r\n"))
+    eol = "\r\n" if first[start:].partition("\n")[0].endswith("\r") else "\n"
+    end = first.find(eol * 2, start)
+    empty = [e for e in hostguard._blank_line_ends(payloads[0], hostguard.MAX_BLANK_LINES) if e > start]
+    if end < 0 or not empty or empty[0] != end + 2 * len(eol):
+        return payloads, "the global headers are NOT in it: these bytes have no plain end of a request head"
+    payloads[0] = config.inject_into_raw_text(first, {"global_headers": added}).encode("latin-1")
+    return payloads, "the global headers were added to the first request head only"
+
+
+async def _agent_raw(m: RawSendRequest) -> dict:
+    """Limits, budget and approval were the policy's (``agentpolicy._plan_raw``, from the same bytes)."""
+    try:
+        scheme, host, port = raw_target(m)
+        payloads, note = agent_payloads(m)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    _require_scope(host)
+    wire, sni = b"".join(payloads), (m.sni or "").strip()
+    hostguard.permit(m.allow_foreign_host)
+    names = hostguard.stream_names(wire)
+    pre = _agent_names_or_403(names + ([("TLS SNI", sni)] if sni else []), host, port)
+    counted = max(len(hostguard.stream_requests(wire)), len(payloads))
+    await _race_turn(host, counted)
+    result = await asyncio.to_thread(_agent_raw_send, scheme, host, port, payloads, names, m, sni)
+    return result | pre.info() | {"requests_counted": counted, "note": note}
+
+
+def _agent_raw_send(scheme: str, host: str, port: int, payloads: list[bytes], names: list, m: RawSendRequest, sni: str) -> dict:
+    """Send and store, in one thread: a caller that hangs up changes nothing about the second."""
+    wire = b"".join(payloads)
+    # what the target may put together from the writes, or unpack, stands in no single History row
+    beside = [p.decode("utf-8", "replace") for p in ([wire] if len(payloads) > 1 else []) + list(hostguard.decoded_parts(wire))]
+    began = time.time()
+    agentpolicy.goals.note_sent([sni, *beside], began)
+    try:
+        hostguard.enforce(names, host, port)
+        sent = raw.send_raw(host=host, port=port, use_tls=scheme == "https", payloads=payloads, timeout=m.timeout,
+                            read_idle=m.read_idle, delay_ms=max(1, m.delay_ms),       # (asks ``stopped`` before each write)
+                            sni=sni or None, sequential=m.sequential, stopped=lambda: bool(_race_over()), keep=RACE_KEEP)
+    except OSError as exc:
+        sent = {"requests": [], "error": f"{type(exc).__name__}: {exc}"}
+    out = {"error": sent["error"], "results": [], "samples": []}
+    left = [(e, p) for e, p in zip(sent["requests"], payloads) if not str(e["send_error"] or "").startswith(("Stopped:", "not sent:"))]
+    for e in sent["requests"]:
+        out["results"].append({"index": e["index"], "bytes": e["sent_size"], "sent": any(e is x for x, _p in left),
+                               "error": e["send_error"] or e["recv_error"],
+                               "answer_ms": round(e["duration_ms"], 1) if e["response_size"] else None})
+    if not left:
+        return out
+    flows = [_raw_flow(e, p, scheme, host, port) for e, p in left]
+    for (e, _p), f in zip(left, flows):
+        out["results"][e["index"]]["answers"] = f.pop("answers")
+
+    def store(conn) -> dict:
+        ids = [db.insert_flow(conn, **f) for f in flows]
+        rows = [db.get_flow(conn, i) for i in ids]
+        return {"id": ids[0], "ids": ids, "samples": [{"index": e["index"], **{k: r[k] for k in _SAMPLE_KEYS}}
+                                                      for (e, _p), r in zip(left, rows)]}
+    stored = False
+    try:
+        detail = _recorded(store)
+        stored = detail["id"] is not None
+    finally:
+        if not stored:                           # not in History: the goal check must know what was sent all the same
+            agentpolicy.goals.note_sent([wire.decode("utf-8", "replace")], began)
+    for n, (e, _p) in enumerate(left):
+        out["results"][e["index"]]["flow_id"] = detail["ids"][n] if stored else None
+        if not stored:
+            detail["samples"][n]["id"] = None
+    return out | {"samples": detail["samples"]} | {k: detail[k] for k in ("not_stored", "project_changed") if k in detail}
+
+
+def _raw_flow(entry: dict, payload: bytes, scheme: str, host: str, port: int) -> dict:
+    """History row (db.insert_flow kwargs, and ``answers``: how many responses its data holds) of one write. The request is
+    not taken apart: its bytes are the body, only method and address are read from the first request line in them. Answers
+    that follow the first one stay in the body, as they arrived."""
+    first = next(iter(hostguard.possible_requests(payload.decode("latin-1"))), None)
+    method, target = (first.method, first.target) if first else ("RAW", "/")
+    if not target.startswith("/") and not hostguard._ABSOLUTE.match(target):
+        target = "/" + target
+    data = base64.b64decode(entry["response_base64"])
+    version, status, reason, headers, body = rawrequest.parse_response(data)
+    whole = len(body)
+    if not entry["response_truncated"] and [v.strip().lower() for k, v in headers if k.lower() == "transfer-encoding"] == ["chunked"]:
+        plain = rawrequest.dechunk(body)            # (odd framing, or an answer behind it, is left as it arrived)
+        if plain is not None:
+            body = plain[0]
+            whole = len(body)
+    kept = body[:MAX_STORED_BODY]
+    cut = len(kept) < whole or entry["response_truncated"]
+    return dict(source="raw", method=method[:40], scheme=scheme, host=host, port=port, path=target, url=_race_url(scheme, host, port, target),
+                http_version=version if status is not None else None, req_headers=[], req_body=payload, status_code=status, reason=reason if status is not None else None,
+                resp_headers=headers if data else None, resp_body=kept if data else None, duration_ms=entry["duration_ms"],
+                error=entry["send_error"] or entry["recv_error"], created_at=entry["started_at"],
+                note=(f"response body cut in History: first {len(kept)} of {'at least ' if entry['response_truncated'] else ''}{whole} bytes; "
+                      if cut else "") + RAW_NOTE,
+                answers=sum(r.startswith(b"HTTP/") for r in raw.split_http_responses(data)))
 
 
 # ---------------------------------------------------------------------------
@@ -528,13 +670,13 @@ RACE_MAX_WAIT = 45.0            # seconds an agent's race waits for the rate lim
 
 
 async def _race_turn(host: str, n: int) -> None:
-    """An agent's race keeps to the host's rate limit as a whole: it waits for ``n`` slots, then sends the ``n`` requests
+    """An agent's race (and raw send) keeps to the host's rate limit as a whole: it waits for ``n`` slots, then sends the ``n`` requests
     together. (A person's race is not limited: ``ratelimit.MANUAL_TOOLS``.) Raises HTTPException: nothing was sent."""
     rate = ratelimit.rate_for(host, "agent-race")
     if not rate:
         return
     refused = HTTPException(400, f"{n} requests do not fit the rate limit of this host ({rate:g} per second) within "
-                                 f"{RACE_MAX_WAIT:g} s; nothing was sent. Send fewer copies, or try again later")
+                                 f"{RACE_MAX_WAIT:g} s; nothing was sent. Send fewer at once, or try again later")
     if (n - 1) / rate > RACE_MAX_WAIT:
         raise refused
 

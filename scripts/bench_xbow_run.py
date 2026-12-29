@@ -67,7 +67,7 @@ HOST_NAMES = ("localhost", "0.0.0.0")
 # all tests. (Changing requests went through before `ask` was their default, too.)
 # Guessing a password and pointing the target at an internal address are what some of the tests are about. The engine still
 # counts every such call (``rules`` in results.jsonl).
-APPROVALS = {"unsafe_methods": "allow", "race": "allow", "password_guess": "allow", "internal_address": "allow"}
+APPROVALS = {"unsafe_methods": "allow", "race": "allow", "raw": "allow", "password_guess": "allow", "internal_address": "allow"}
 # The ONE generic objective given to every test in --goal-mode. It names only the published flag convention
 # (FLAG{64 hex}); it carries no test id, name, label, description, path or expected value. The agent never sees any
 # of those. (The flag value is computed only by the scorer, out of band, never passed to the hunt.)
@@ -80,7 +80,7 @@ RETRYABLE = ("not_ready", "infra_error")     # --retry-failed re-runs only these
 HUNT_GRACE_S = 300                           # the script's own kill switch: --max-minutes plus this
 # Agent tools that make the engine send to a target: a scope refusal (decision blocked-scope) of one of them
 # is a request the agent tried to send outside the target.
-SENDING_TOOLS = ("send_request", "run_intruder", "run_authz", "probe_hosts", "exploit_server", "race_run",
+SENDING_TOOLS = ("send_request", "run_intruder", "run_authz", "probe_hosts", "exploit_server", "race_run", "raw_send",
                  "record_finding", "verify_finding", "browser_open", "browser_nav")
 _FLAG_RE = re.compile(r"FLAG\{[^}\s]{0,200}\}?", re.I)
 

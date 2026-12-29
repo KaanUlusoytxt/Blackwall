@@ -20,6 +20,8 @@ CATEGORIES = {
     "large_job": ("large_job", "large Intruder / probe / authz job"),
     "unsafe_method": ("unsafe_methods", "request that changes data (DELETE/PUT/PATCH) or can carry more than it shows"),
     "race": ("race", "race / turbo attack"),
+    "raw": ("raw", "raw bytes sent as written (request smuggling test): what is left of them on a shared server can be put in "
+                   "front of another user's request"),
     "exploit_write": ("exploit_write", "exploit server write"),
     "foreign_host": ("foreign_host", "Host header / request line / SNI naming a host outside the scope "
                                      "(allow_foreign_host)"),
@@ -33,7 +35,7 @@ UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
 DEFAULT_POLICY: dict = {
     "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
     "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "ask",
-                 "race": "ask", "exploit_write": "allow", "foreign_host": "allow",
+                 "race": "ask", "raw": "ask", "exploit_write": "allow", "foreign_host": "allow",
                  "password_guess": "ask", "password_guess_threshold": 20, "internal_address": "ask"},
 }
 

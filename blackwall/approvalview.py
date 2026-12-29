@@ -122,9 +122,52 @@ def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
             "masked": masked, "rewritten": anew, "truncated": len(body) > _WINDOW or len(raw) > limit}
 
 
+_LINES = re.compile(r"([^\r\n]*)(\r\n|\r|\n|\Z)")
+_BYTE = {i: f"\\x{i:02x}" for i in [*range(32), *range(127, 256)]} | {9: "\\t", 92: "\\\\"}
+
+
+def _wire(payloads: list[bytes], limit: int) -> dict:
+    """All bytes of a raw send, one character per plain ASCII byte, every other one written out (``\\r\\n``, ``\\x00``; a
+    backslash as two). Masked line by line, so that no mask reaches over a line end, and what can be a request line keeps
+    everything but the values in its query. A line of dashes that are no bytes stands between two writes."""
+    from blackwall import hostguard
+    out, masked = [], False
+    for n, p in enumerate(payloads, 1):
+        if len(payloads) > 1:
+            out.append(f"{chr(10) if n > 1 else ''}\u2500\u2500 {n}/{len(payloads)} \u2500\u2500\n")
+        secret = False
+        for m in _LINES.finditer(p.decode("latin-1")):
+            line, end = m.groups()
+            shown = line
+            folded = secret and line[:1] in (" ", "\t")
+            secret = folded or line.partition(":")[0].strip().lower() in ap._SECRET_HEADERS
+            if line.strip() and ap.MASK not in line:        # (bytes that look like a mask stay what they are)
+                if hostguard.possible_requests(line):
+                    shown = _mask_line(line)
+                elif folded:
+                    shown = f" {REDACTED}"
+                else:
+                    text, _masked, anew = _mask_body(line)
+                    shown = line if anew else text
+            masked = masked or shown != line
+            if shown != line:
+                shown = shown.replace(ap.MASK, "\ue000")
+            out.append(shown.translate(_BYTE).replace("\ue000", ap.MASK) + end.replace("\r", "\\r").replace("\n", "\\n")
+                       + ("\n" if end else ""))
+    text = "".join(out)
+    return {"encoding": "text", "text": text[:limit], "size": sum(map(len, payloads)), "masked": masked, "rewritten": False,
+            "truncated": len(text) > limit}
+
+
 def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
     """(one request as shown, characters it took of ``room``)."""
     url, headers, body = fact["raw"]
+    if fact.get("wire"):
+        u = _field(url, _mask_line(url), min(MAX_URL, room))
+        b = _wire(fact["wire"], max(0, room - len(u["text"])))
+        return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
+                "state_changing": True, "notes": [*fact["why"], *fact.get("adds", ())], "headers": [], "headers_total": 0,
+                "headers_truncated": False, "body": b, "raw": True}, len(u["text"]) + len(b["text"])
     u = _field(url, _mask_line(url), min(MAX_URL, room))
     used = len(u["text"])
     rows: list[dict] = []

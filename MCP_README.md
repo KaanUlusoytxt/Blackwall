@@ -24,7 +24,7 @@ python3 -m venv .venv
 
 ## Security — read this first
 
-The tools that send traffic to a target — `send_request`, `run_intruder`, `run_race`, `run_authz`, `exploit_server`,
+The tools that send traffic to a target — `send_request`, `run_intruder`, `run_race`, `send_raw`, `run_authz`, `exploit_server`,
 `probe_hosts`, `crawl`, `discover_content`, `record_finding` (its URL),
 `verify_finding` and `retest_finding` (the finding's host), `browser_open` and `browser_nav` — are
 gated by an allow-list, to prevent accidentally attacking the wrong host:
@@ -52,7 +52,7 @@ export BLACKWALL_ALLOWED_HOSTS="0a1b00.web-security-academy.net, *.web-security-
 
 ## Tools
 
-The full list (38 tools, one line each) is the table in [docs/mcp.md](docs/mcp.md#tools);
+The full list (39 tools, one line each) is the table in [docs/mcp.md](docs/mcp.md#tools);
 each tool's description, as the model sees it, is its docstring in `blackwall/mcp_tools/`. The Raw sender is
 not exposed as an MCP tool.
 
