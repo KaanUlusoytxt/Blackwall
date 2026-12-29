@@ -290,6 +290,25 @@ ROOT = Path(__file__).resolve().parent.parent
 
 _PORTS_PER_WORKER = 400
 _ports = None
+_port_locks: dict = {}
+
+
+def _claim(port: int) -> bool:
+    """Whether this process now holds the port's lock file (no lock on Windows: one run at a time there)."""
+    try:
+        import fcntl
+    except ImportError:
+        return True
+    where = Path(tempfile.gettempdir()) / f"blackwall-test-ports-{os.getuid()}"
+    where.mkdir(mode=0o700, exist_ok=True)
+    fh = open(where / str(port), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    _port_locks[port] = fh
+    return True
 
 
 def _free_port() -> int:
@@ -297,7 +316,9 @@ def _free_port() -> int:
 
     Asking the OS for one (bind to 0) is not enough when test files run in parallel: between closing it and the
     start of the process it is meant for, another worker's server can be handed the same port. So every worker has
-    its own range below the ephemeral ports (32768 up), where bind-to-0 servers and outgoing connections live."""
+    its own range below the ephemeral ports (32768 up), where bind-to-0 servers and outgoing connections live.
+    A second pytest run on the same machine has the same ranges: a lock file per port, held until this process ends,
+    keeps the two apart."""
     global _ports
     if _ports is None:
         worker = int(re.sub(r"\D", "", os.environ.get("PYTEST_XDIST_WORKER", "")) or 0) % 30
@@ -306,6 +327,8 @@ def _free_port() -> int:
         _ports = itertools.cycle([first + (start + i) % _PORTS_PER_WORKER for i in range(_PORTS_PER_WORKER)])
     for _ in range(_PORTS_PER_WORKER):
         port = next(_ports)
+        if port not in _port_locks and not _claim(port):
+            continue
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", port))

@@ -216,6 +216,7 @@ def test_passthrough_tunnel_requires_tls_with_matching_sni(agent):
 
 def test_passthrough_tunnel_is_not_recorded_in_history(agent):
     from blackwall import db
+    db.init_db()
     conn = db.connect()
     n = conn.execute("SELECT COUNT(*) FROM flows").fetchone()[0]
     agent["start"](passthrough=("pass.example",))
