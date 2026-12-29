@@ -5,7 +5,7 @@ import re
 import time
 from typing import Any, Optional
 
-from blackwall.agentpolicy.base import BadArgs, CATEGORIES, RuleRefused, policy
+from blackwall.agentpolicy.base import BadArgs, CATEGORIES, OUT_OF_SCOPE, RuleRefused, policy
 from blackwall.agentpolicy.conduct import Seen, internal, over_limit
 from blackwall.agentpolicy.facts import _engine, _fact, _url_target
 from blackwall.agentpolicy.masking import _url_summary
@@ -119,10 +119,15 @@ def _gets(urls: list[str]) -> list[dict]:
 
 
 def page_refusal(url: str) -> Optional[str]:
-    """The category for which ``send_request`` would not send this ``GET`` without a human (or not at all), None when it
-    would. For the pages a crawl finds: the target writes their addresses, so a link to ``/fetch?url=http://10.0.0.5/`` must
-    not do what the agent itself may not. A password or code in the URL counts as tried, as for every call."""
+    """The category for which ``send_request`` would not send this ``GET`` without a human (or not at all; ``out_of_scope``:
+    the host was taken out of the scope meanwhile), None when it would. For the pages a crawl finds: the target writes their
+    addresses, so a link to ``/fetch?url=http://10.0.0.5/`` must not do what the agent itself may not. A password or code in
+    the URL counts as tried, as for every call."""
+    from blackwall import config
     fact, cur = _gets([url])[0], current.get()
+    if not config.host_in_strict_scope(config.bare_host(fact["connect"].rpartition("://")[2])):     # taken out while the crawl runs
+        note(get_run(*cur) if cur else None, [OUT_OF_SCOPE], "refused")
+        return OUT_OF_SCOPE
     found, appr = fact["found"], policy()["approval"]
     cats = ["unsafe_method"] * fact["unsafe"] + ["password_guess"] * bool(found.unread)
     cats += ["internal_address"] * bool(found.unread or internal([fact]))

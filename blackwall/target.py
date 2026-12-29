@@ -29,8 +29,9 @@ from blackwall.htmlread import short_refs
 
 WORDLIST_DIR = Path(__file__).resolve().parent / "wordlists"
 # (not "exit": as a part of other words and page names (exit-intent, /exits) it is common, as a logout address rare)
-DEFAULT_EXCLUDE = (r"(?i)log[-_]?out|sign[-_]?out|log[-_]?off|sign[-_]?off|delete|remove|destroy|deactivate|unsubscribe|"
-                   r"close[-_]?account")
+# "log-off" and the like not behind a letter, "logoff" not before "er" / "ic": /blog-offers and /design-office are pages.
+DEFAULT_EXCLUDE = (r"(?i)(?<![a-z])(?:log|sign)[-_](?:out|off)|(?:log|sign)(?:out|off(?!er|ic))|delete|remove|destroy|"
+                   r"deactivate|unsubscribe|close[-_]?account")
 MAX_PARSE = 2_000_000        # bytes of a response body parsed for links
 MAX_ROBOTS_CHARS = 500_000   # of a robots.txt read for paths (Google's own limit is 500 KiB)
 MAX_ROBOTS_PATHS = 2000      # content discovery requests every one of them

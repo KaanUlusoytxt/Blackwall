@@ -191,6 +191,7 @@ def get_probe_job(job_id: str, live_only: bool = False) -> dict:
 MAX_SITEMAP_NODES = 100        # site map nodes returned per call (the rest: narrow with path_prefix)
 MAX_TARGET_ROWS = 50           # crawled pages / discovery hits returned per call: every row is paid for on each later turn
 MAX_CELL = 300                 # characters of one URL, redirect target or error in such a row
+MAX_NAME = 80                  # characters of one parameter name
 JOB_WAIT_MAX_S = 45.0          # get_target_job(wait_s=...); many MCP clients give a call up after 60 s
 
 
@@ -232,7 +233,7 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     limit, offset = max(1, min(int(max_nodes), 2000)), max(0, int(offset))
     rows = [{k: _clip(n.get(k)) for k in ("path", "scheme", "port", "requested", "methods", "statuses", "count", "last_id",
                                    "kind")
-             if n.get(k) not in (None, [], "")} | ({"params": [_clip(p) for p in n["params"][:20]]} if n.get("params") else {})
+             if n.get(k) not in (None, [], "")} | ({"params": [_clip(p, MAX_NAME) for p in n["params"][:20]]} if n.get("params") else {})
             for n in nodes[offset:offset + limit]]
     out: dict[str, Any] = {"host": data.get("host"), "nodes": rows, "total": len(nodes), **unread}
     more = len(nodes) - offset - limit
@@ -242,9 +243,9 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     return out
 
 
-def _clip(v: Any) -> Any:
+def _clip(v: Any, limit: int = MAX_CELL) -> Any:
     """A text of the target in a row: a URL can be as long as the target likes. The whole one is in the flow."""
-    return v if not isinstance(v, str) or len(v) <= MAX_CELL else f"{v[:MAX_CELL]}... (+{len(v) - MAX_CELL} characters)"
+    return v if not isinstance(v, str) or len(v) <= limit else f"{v[:limit]}... (+{len(v) - limit} characters)"
 
 
 def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:

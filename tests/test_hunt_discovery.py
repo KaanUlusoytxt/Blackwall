@@ -285,9 +285,11 @@ def test_a_page_that_cannot_be_judged_is_not_sent(lab, monkeypatch):  # noqa: F8
 
 def test_more_names_of_the_end_of_a_session_or_an_account_are_excluded():
     out = target.exclude_matcher(target.DEFAULT_EXCLUDE)
-    for p in ("signoff", "sign-off", "log_out", "sign_out", "log-off", "account/deactivate", "unsubscribe?u=1", "close-account", "closeAccount"):
+    for p in ("signoff", "sign-off", "log_out", "sign_out", "log-off", "account/deactivate", "unsubscribe?u=1", "close-account", "closeAccount",
+              "logout", "doLogout", "user_log_out", "auth/sign-out", "logoff.aspx", "doSignOff", "a?do=log-off", "x%2Flog-out"):
         assert out("http://a.test/" + p), p
-    for p in ("exit-intent", "exits", "login", "signup", "design", "blog", "catalog/offers", "active", "account"):
+    for p in ("exit-intent", "exits", "login", "signup", "design", "blog", "catalog/offers", "active", "account",
+              "blog-offers", "catalog-offers", "blog-official", "design-office", "blog_offline", "blogoffers", "designoffice", "blog-outline"):
         assert not out("http://a.test/" + p), p
     page = (Path(target.__file__).parent / "web/static/index.html").read_text("utf-8")
     assert f'value="{target.DEFAULT_EXCLUDE}"' in page          # the form of the UI starts with the same rule
@@ -314,6 +316,15 @@ def test_long_texts_of_the_target_are_cut_in_the_rows():
     assert len(json.dumps(out)) < 1500
     page = {"url": long, "status": None, "error": "E: " + long, "depth": 1}
     assert len(json.dumps(discovery._target_compact({"id": "j", "kind": "crawl", "state": "done", "start_url": "http://a/", "pages": [page]}))) < 1200
+
+
+def test_long_parameter_names_are_cut_in_the_site_map(mcp_engine, monkeypatch):  # noqa: F811
+    from blackwall.mcp_tools import engine
+    m, _calls = mcp_engine
+    data = {"host": "a", "nodes": [{"path": "/", "params": ["p" * 5000, "q" * 80]}]}
+    monkeypatch.setattr(engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json=data))))
+    assert m.get_sitemap("a")["nodes"][0]["params"] == ["p" * 80 + "... (+4920 characters)", "q" * 80]
 
 
 def test_the_prompt_says_that_the_session_is_not_sent():

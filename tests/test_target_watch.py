@@ -40,6 +40,8 @@ def lab(monkeypatch):
             if look and box.refuse:
                 return httpx.Response(box.refuse, json={"detail": "no"})
             got = box.up(body["url"], body)
+            if isinstance(got, str) and got.startswith("->"):
+                return httpx.Response(200, json={"id": 7, "status_code": 302, "resp_headers": [["Location", got[2:]]], "resp_body": {"text": "", "size": 0}})
             if got is not True:
                 return httpx.Response(200, json={"id": 7, "status_code": None, "error": got or REFUSED})
             return httpx.Response(200, json={"id": 7, "status_code": 200, "resp_headers": [], "resp_body": {"text": "ok", "size": 2}})
@@ -133,10 +135,37 @@ def test_the_origin_the_target_moved_to_is_watched(lab, monkeypatch):
     monkeypatch.setenv("BLACKWALL_WATCH_TARGET", "http://app.test/start?a=1")
     m.send_request("http://app.test/")                    # leads to https, which answers from then on
     m.send_request("https://app.test./x")
-    lab.up = lambda url, body: url.startswith("http:")    # (the redirect of the front server still works)
+    lab.up = lambda url, body: "->https://app.test/start" if url.startswith("http:") else False      # (the front server still works)
     for _ in range(3):
         out = m.send_request("https://app.test/x")
-    assert out["target_state"]["answering"] is False and {b["url"] for b in lab.looks} == {"https://app.test./start?a=1"}
+    assert out["target_state"]["answering"] is False and {b["url"] for b in lab.looks} == {"https://app.test./start?a=1", "http://app.test/start?a=1"}
+    assert sum(lab.slept) >= 30
+
+
+def test_a_dead_port_beside_a_target_that_answers_is_not_a_dead_target(lab):
+    m.send_request("http://app.test:9000/")
+    lab.up = lambda url, body: ":9000" not in url
+    said = [m.send_request("http://app.test:9000/x").get("target_state") for _ in range(12)]
+    assert [s for s in said if s] == [said[2]] and said[2]["answering"] is True and ":9000 gives no answer" in said[2]["note"]
+    assert not lab.slept and len(lab.looks) == 8          # two looks for every three requests, no wait
+    lab.up = _down                                        # now the target itself is gone as well
+    said = [m.send_request("http://app.test:9000/x").get("target_state") for _ in range(3)]
+    assert said[2]["answering"] is False
+
+
+def test_a_redirect_of_the_target_to_another_place_is_an_answer(lab):
+    m.send_request("http://app.test:9000/")
+    lab.up = lambda url, body: False if ":9000" in url else "->/login"
+    for _ in range(3):
+        out = m.send_request("http://app.test:9000/x")
+    assert out["target_state"]["answering"] is True and not lab.slept
+
+
+def test_two_dead_origins_asked_in_turn_are_noticed(lab):
+    m.send_request("http://app.test:9000/")
+    lab.up = _down
+    said = [m.send_request(f"http://app.test:{p}/x").get("target_state") for p in (8080, 9000, 8080)]
+    assert said[:2] == [None, None] and said[2]["answering"] is False and said[2]["unanswered_in_a_row"] == 3
 
 
 def test_a_dot_at_the_end_of_the_host_changes_nothing(lab, monkeypatch):

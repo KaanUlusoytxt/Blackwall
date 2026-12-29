@@ -145,18 +145,35 @@ def test_agent_context_is_set_inside_the_background_crawl(lab, monkeypatch):
     assert seen and not any(seen)                                   # a human crawl: human rules
 
 
-def test_agent_crawl_uses_strict_scope_for_every_request(lab):
+@pytest.mark.parametrize("when", ["before the next page is judged", "after it was judged"])
+def test_agent_crawl_uses_strict_scope_for_every_request(lab, monkeypatch, when):
     """The scope is re-checked (strictly) for every request of the running job: when the human turns the
-    scope OFF mid-crawl (for a human that means everything is in scope) the agent's crawl sends nothing more."""
-    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, delay_ms=600, concurrency=1)
+    scope OFF mid-crawl (for a human that means everything is in scope) the agent's crawl sends nothing more, and the job
+    says why, wherever the change meets it: between two pages, or between the judgement of a page and its request."""
+    def scope_off():
+        config.save(dict(config.load(), scope_enabled=False))
+    if when.startswith("before"):
+        answer = lab.inn.respond
+        lab.inn.respond = lambda req: (scope_off(), answer(req))[1]             # while the start page is on its way
+    else:
+        paced, real = [], target._pace
+
+        async def pace(job, lock):                      # the last thing before the request
+            await real(job, lock)
+            paced.append(1)
+            if len(paced) == 2:
+                scope_off()
+        monkeypatch.setattr(target, "_pace", pace)
+    r = _crawl(lab.api, lab.origin + "/", max_pages=20, max_depth=3, concurrency=1)
     assert r.status_code == 200, r.text
-    end = time.time() + 5
-    while lab.inn.hits < 1 and time.time() < end:
-        time.sleep(0.01)
-    config.save(dict(config.load(), scope_enabled=False))
     job = _wait(lab.human, r.json()["job_id"], timeout=30)
     assert lab.inn.hits == 1, _paths(lab.inn)
-    assert any(p.get("error") for p in job["pages"])
+    errors = [p["error"] for p in job["pages"] if p.get("error")]
+    assert set(job["skipped_by_policy"]) == {"out_of_scope"}, job
+    if when.startswith("before"):
+        assert not errors and job["done"] == 1
+    else:
+        assert len(errors) == 1 and errors[0].startswith("OutOfScope: "), errors
     # a human crawl in the same situation goes on (scope off = everything in scope for a human)
     n = lab.inn.hits
     h = lab.human.post("/api/target/crawl", json={"start_url": lab.origin + "/", "max_pages": 3, "robots": False})

@@ -408,7 +408,9 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   silent at the end, also when the agent finished by itself; with a goal, `finish` is then taken at once and no new attempt
   starts; only a claim that the goal is reached may be corrected twice, as the answers are still in History. Nothing is asked while a proof is being replayed. A server that only gets slow, or answers with errors
   (`502`), counts as answering. The host is what counts: when it moves
-  from `http` to `https` or to another port that has answered, that one is watched. A crawl or content discovery (also
+  from `http` to `https` or to another port that has answered, that one is watched too.
+  When only such another port falls silent and the target URL itself still answers (with more than a redirect to that port),
+  the agent is told once to leave the port alone, and the run goes on. A crawl or content discovery (also
   yours, in the UI) ends after 10 refused or timed-out requests in a row, in at least three rounds one after the other: that
   the requests of one moment fail together does not end it.
 - **Load on the target.** The agent is told to run only short, bounded, read-only commands or queries where it can execute

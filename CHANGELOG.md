@@ -10,14 +10,14 @@ Short notes per release; the full text of each is on the
 - Findings: a new proof kind `smuggling` lets the engine prove request smuggling that an agent found with `send_raw` (CL.TE, TE.CL and CL.0). The engine sends its own version of the attack with a harmless hidden request, six times (three each way round), with controls in between in a random order, and waits after each until the server gives its normal answers again. It needs the `raw` approval: **on a site with other users it can give them wrong answers for a while**. It shows that the request behind the attack got the hidden request's answer, not that a certain page can be reached. See [docs/agent-safety.md](docs/agent-safety.md#the-smuggling-proof).
 - MCP: `list_findings(wait_s=45)` waits for a proof that is still running, instead of being asked again and again.
 - `blackwall hunt`: the agent has `discover_content`, `crawl`, `get_sitemap`, `get_target_job` and `cancel_target_job`, so it no longer guesses names with hundreds of Intruder requests. They stay on the target's host like its other tools, and what still runs when the agent ends is stopped.
-- `blackwall hunt`: when the target gives no answer any more, the tool waits for it (up to 45 s) and tells the agent, instead of one turn per refused connection. A run whose target stays silent ends with stop reason `error`; `target_down` in `run.json` and the report say it. The agent is also told to run only short, bounded, read-only commands on a target. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
+- `blackwall hunt`: when the target gives no answer any more, the tool waits for it (up to 45 s) and tells the agent, instead of one turn per refused connection. A run whose target stays silent ends with stop reason `error`; `target_down` in `run.json` and the report say it. Another port of the host that falls silent while the target itself answers does not end the run. The agent is also told to run only short, bounded, read-only commands on a target. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
 - MCP: `get_target_job(wait_s=45)` waits for the end of a crawl or content discovery. `get_agent_status` lists the run's running jobs.
 
 ### Changed
 
 - MCP: `crawl`, `discover_content` and `get_target_job` return at most 50 rows by default (was 200) and `get_sitemap` 100 (was 200); the result says how many more there are and how to get them.
 - Crawler and content discovery: a job ends with an error after 10 requests in a row that were refused or timed out, in at least three rounds one after the other, instead of going through the rest of its list. A short standstill in which everything under way fails together does not end it.
-- Crawler: the default exclusion also covers `sign-off`, `log_out`, `deactivate`, `unsubscribe` and `close-account`.
+- Crawler: the default exclusion also covers `sign-off`, `log_out`, `deactivate`, `unsubscribe` and `close-account`, and no longer takes a page like `/blog-outline` for a logout.
 - Agent crawl: every page it finds is judged like a `send_request`. One that would need an approval or be refused (an internal address in a parameter, too many passwords) is left out and counted in `skipped_by_policy`.
 
 ### Fixed
