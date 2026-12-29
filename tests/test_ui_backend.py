@@ -127,8 +127,10 @@ def test_masking_cannot_hide_the_rest_of_the_request():
     # mask_passwords writes JSON anew, which drops the first of two equal keys: a target may read that one
     assert text(b'{"role":"admin","password":"x","role":"user"}') == '{"role":"admin","password":"«masked»","role":"user"}'
     assert '"role":"admin"' in text(b'{"a":"cookie: ","role":"admin"}')
-    odd = _view(b'{"password":{"a":"s3cret"},"b":1}')["requests"][0]["body"]
+    odd = _view(b'{"password":{"$in":["s3cret"]},"b":1}')["requests"][0]["body"]
     assert "s3cret" not in odd["text"] and odd["rewritten"] and odd["masked"]
+    # only the value itself: what an agent puts under the name by another name is for the human to see
+    assert '"to":"someone"' in text(b'{"password":{"to":"someone"},"b":1}')
     assert "12345" not in text(b'{"pin":1,"password":12345}')
     assert text("a\u202eb\x00".encode()) == "a\\u202eb\\u0000"            # written out, not removed
     q = _view(headers=[("X-A\u202e", "1\r\nX-B: 2")])["requests"][0]["headers"][0]
