@@ -18,7 +18,8 @@ LIMIT = 5
 
 @pytest.fixture
 def agent(agent_api, scope):  # noqa: F811
-    _set_policy(agent_api, approval={"password_guess_threshold": LIMIT})
+    # (jobs are started one after the other here: on a slow machine more than four may still run)
+    _set_policy(agent_api, approval={"password_guess_threshold": LIMIT}, budget={"max_concurrent_jobs": 0})
     return agent_api
 
 
