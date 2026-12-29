@@ -511,7 +511,8 @@ def api_goal_check(body: GoalIn, request: Request):
             if not goals.count_check(key):
                 raise proof.ProofError(f"this run has used its {goals.MAX_CHECKS} goal checks")
             if goals.busy(key):
-                raise proof.ProofError("a request or job of this run is still going on: wait for it, then ask again")
+                raise proof.ProofError("a request or job of this run is still going on: wait for it (or stop a crawl / content "
+                                       "discovery with cancel_target_job), then ask again")
             if body.inferred:
                 why = proof.goal.check_inferred(target, body.flow_ids, body.text, pattern, owner)
             else:

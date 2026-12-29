@@ -148,6 +148,7 @@ Paths are under `blackwall/`.
 | Module | What it holds |
 |---|---|
 | `app.py`, `engine.py`, `render.py` | Server object; client of the engine and the allow-list; what the agent sees of traffic |
+| `targetwatch.py` | Whether the target of a hunt still answers |
 | `history.py`, `send.py`, `intruder.py`, `authz.py`, `crafting.py`, `findings.py`, `browser.py`, `discovery.py` | The tools, by subject |
 
 **Sending, capturing, scanning, storing**

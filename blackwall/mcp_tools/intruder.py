@@ -8,7 +8,7 @@ from typing import Optional, Union
 
 import httpx
 
-from blackwall.mcp_tools import engine
+from blackwall.mcp_tools import engine, targetwatch
 from blackwall.mcp_tools.app import mcp
 
 
@@ -251,7 +251,8 @@ def run_intruder(
         **({"scheme_note": scheme_note} if scheme_note else {}),
     }
     out.update(_intruder_rows(results))
-    return out
+    return targetwatch.saw(out, f"{scheme}://[{host}]:{port}/" if ":" in host else f"{scheme}://{host}:{port}/",
+                           [not targetwatch.unanswered(r["status"], r["error"]) for r in results])
 
 
 CANCEL_GRACE = 15.0               # longest wait (s) for the answers still on the wire after max_wait

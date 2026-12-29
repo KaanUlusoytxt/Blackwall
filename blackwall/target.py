@@ -437,15 +437,37 @@ def _running(job: dict) -> bool:
     return job["state"] == "running"
 
 
+SILENT_STOP = 10             # requests in a row without an answer that end a crawl or a content discovery
+
+
+def _no_answer(job: dict, url: str, exc: Exception) -> None:
+    """Nobody listens at the job's own origin, or it no longer keeps up: the rest of the list would not help it. A reset of
+    one request (a filter that drops ``/.git``) is not counted, nor what Blackwall itself refused."""
+    from blackwall import netguard
+    if (not isinstance(exc, (httpx.ConnectError, httpx.TimeoutException)) or str(exc).startswith(netguard.BLOCKED_PREFIX)
+            or urlsplit(url).netloc != urlsplit(job.get("start_url") or job.get("base_url") or "").netloc):
+        return
+    job["no_answer_in_a_row"] = job.get("no_answer_in_a_row", 0) + 1
+    if job["no_answer_in_a_row"] >= SILENT_STOP and job["state"] == "running":
+        job["state"] = "error"
+        job["error"] = (f"stopped at {url}: the target gave no answer {job['no_answer_in_a_row']} times in a row "
+                        f"({type(exc).__name__}). What came after it was not requested.")
+
+
 async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
     """GET for a job. ``httpsend.SendCancelled`` when the job was cancelled before the request went out."""
     from blackwall import httpsend, session
     if not _running(job):           # cancelled while it waited for its turn (semaphore, delay)
         raise httpsend.SendCancelled("cancelled before the request was sent")
     headers = [("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Blackwall"), ("Accept", "*/*")]
-    resp, req, _raw, _notes = await session.send_async(
-        client, tool=tool, method="GET", url=url, headers=headers, body=None,
-        follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
+    try:
+        resp, req, _raw, _notes = await session.send_async(
+            client, tool=tool, method="GET", url=url, headers=headers, body=None,
+            follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
+    except httpx.TransportError as exc:
+        _no_answer(job, url, exc)
+        raise
+    job["no_answer_in_a_row"] = 0
     return resp, req
 
 

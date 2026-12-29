@@ -391,8 +391,9 @@ def read_result(work_dir: Path) -> dict | None:
             out[key] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
         except OverflowError:
             out[key] = None
-    if raw.get("cost_incomplete") is True:
-        out["cost_incomplete"] = True
+    for key in ("cost_incomplete", "target_down"):
+        if raw.get(key) is True:
+            out[key] = True
     out["usage"] = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
     err = raw.get("error")
     out["error"] = str(err)[:2000] if err else None
@@ -672,6 +673,8 @@ def _summary(run: dict, run_dir: Path) -> None:
               + ": you can allow a name there, if you may test it (see report.md)", file=sys.stderr)
     if run.get("error"):
         print(f"blackwall hunt: {run['error']}", file=sys.stderr)
+    if run.get("target_down"):
+        print("blackwall hunt: the target gave no answer at the end of the run: check that it is up", file=sys.stderr)
     print(f"blackwall hunt: run directory {run_dir}", file=sys.stderr)
 
 

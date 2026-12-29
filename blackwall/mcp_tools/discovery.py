@@ -1,9 +1,11 @@
 """Tools that find targets: subdomains, host probe, site map, crawler, content discovery, and their jobs."""
 from __future__ import annotations
 
+import time
+from collections import Counter
 from typing import Any, Optional
 
-from blackwall.mcp_tools import engine
+from blackwall.mcp_tools import engine, targetwatch
 from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import (
     _allowed_hosts, _engine_scope, _host_allowed, _job_id_ok, _poll_job, _scope_mode, _url_host,
@@ -186,8 +188,9 @@ def get_probe_job(job_id: str, live_only: bool = False) -> dict:
 
 
 # -- Target: site map, crawler, content discovery ----------------------------------------------------
-MAX_SITEMAP_NODES = 200        # site map nodes returned per call (the rest: narrow with path_prefix)
-MAX_TARGET_ROWS = 200          # crawled pages / discovery hits returned per call
+MAX_SITEMAP_NODES = 100        # site map nodes returned per call (the rest: narrow with path_prefix)
+MAX_TARGET_ROWS = 50           # crawled pages / discovery hits returned per call: every row is paid for on each later turn
+JOB_WAIT_MAX_S = 45.0          # get_target_job(wait_s=...); many MCP clients give a call up after 60 s
 
 
 @mcp.tool()
@@ -209,7 +212,7 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     Args:
         host: a host from the list (exact name, as listed); "name:port" shows only the paths of that port.
         path_prefix: only paths starting with this (e.g. "/api/").
-        max_nodes: most paths returned (default 200, at most 2000); the result says how many more there are.
+        max_nodes: most paths returned (default 100, at most 2000); the result says how many more there are.
         offset: paths to skip (paging; the hint gives the next value).
     """
     from blackwall.coverage import _split_host_arg
@@ -254,7 +257,11 @@ def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
         masked.update(names)
     if masked:
         out["masked_fields"] = sorted(masked)
-    out[key] = [{k: r.get(k) for k in fields if r.get(k) not in (None, "")} for r in rows[:max(1, int(max_items))]]
+    limit = max(1, int(max_items))
+    if kind != "crawl" and len(rows) > limit:        # the answers many words share (403 for every ".ht...") come last
+        same = Counter((r.get("status"), r.get("length")) for r in rows)
+        rows = sorted(rows, key=lambda r: same[(r.get("status"), r.get("length"))])
+    out[key] = [{k: r.get(k) for k in fields if r.get(k) not in (None, "")} for r in rows[:limit]]
     out[f"{key}_total"] = len(rows)
     if len(rows) > len(out[key]):
         out[f"{key}_more"] = len(rows) - len(out[key])
@@ -269,8 +276,12 @@ def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
     if job.get("state") == "running":
         out["hint"] = (f"still running; do NOT call {'crawl' if kind == 'crawl' else 'discover_content'} again "
                        f"(that starts a new job and sends every request again): call get_target_job('{job.get('id')}') "
-                       f"for the result")
-    return out
+                       f"for the result (wait_s=45 waits for it)")
+    elif f"{key}_more" in out:
+        out["hint"] = f"{out[f'{key}_more']} more: get_target_job('{job.get('id')}', max_items={len(rows)}) shows all"
+    # (only what the job says about the end of its run: an older answer of the target says nothing about now)
+    return targetwatch.saw(out, str(job.get("start_url") or job.get("base_url") or ""),
+                           [False] * int(job.get("no_answer_in_a_row") or 0))
 
 
 def _start_target_job(path: str, body: dict, timeout: float, max_items: int) -> dict:
@@ -372,7 +383,7 @@ def discover_content(
 
 
 @mcp.tool()
-def get_target_job(job_id: str, max_items: int = MAX_TARGET_ROWS) -> dict:
+def get_target_job(job_id: str, max_items: int = MAX_TARGET_ROWS, wait_s: float = 0) -> dict:
     """Current result of a crawl / discover_content job (same output), e.g. after they returned state
     "running". Sends nothing: use it instead of starting the job again.
 
@@ -385,13 +396,20 @@ def get_target_job(job_id: str, max_items: int = MAX_TARGET_ROWS) -> dict:
     Args:
         job_id: the job_id crawl / discover_content returned.
         max_items: most pages / hits returned.
+        wait_s: answer once the job has ended, at the latest after so many seconds (up to 45); use it instead of asking
+            again and again.
     """
     _job_id_ok(job_id, "crawl / discover_content")
     engine._check_blackwall_running()
+    end = time.monotonic() + min(max(float(wait_s), 0.0), JOB_WAIT_MAX_S)       # (NaN: no wait)
     with engine._client() as c:
-        r = c.get(f"/api/target/job/{job_id}")
-    engine._raise_for(r)
-    job = r.json()
+        while True:
+            r = c.get(f"/api/target/job/{job_id}")
+            engine._raise_for(r)
+            job = r.json()
+            if job.get("state") != "running" or not (left := end - time.monotonic()) > 0:
+                break
+            time.sleep(min(left, 1.0))
     job.setdefault("id", job_id)
     return _target_compact(job, max_items)
 

@@ -27,6 +27,8 @@ Environment variables:
                              enabled, its allow-list is non-empty and the host is in scope by the
                              engine's own rules (excluded_hosts win). Engine unreachable or scope
                              off/empty -> everything is refused (fail closed).
+    BLACKWALL_WATCH_TARGET   the one target URL of an unattended run (set by ``blackwall hunt``): the
+                             tools say when it stopped answering. Empty: nothing is watched.
 """
 from __future__ import annotations
 

@@ -6,7 +6,7 @@ from typing import Any, Optional, Union
 
 import httpx
 
-from blackwall.mcp_tools import engine
+from blackwall.mcp_tools import engine, targetwatch
 from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import _origin, _url_host
 from blackwall.mcp_tools.render import _agent_body, _binary_label, _clip, _mask_header_urls, _mask_set_cookies
@@ -98,7 +98,10 @@ def send_raw(
         r = c.post("/api/raw/send", json=payload)
         engine._raise_for(r)
         result = r.json()
-    return _raw_result(result, b"".join(writes), max_body_chars, reveal_set_cookie)
+    out = _raw_result(result, b"".join(writes), max_body_chars, reveal_set_cookie)
+    # (bytes that left and got no answer are what a smuggling test looks for: only a failed connection counts)
+    seen = [True] if out["answers_seen"] else [False] if not out["sent"] and targetwatch.unanswered(None, result.get("error")) else []
+    return targetwatch.saw(out, target, seen)
 
 
 def _raw_result(data: dict, wire: bytes, max_body_chars: int, reveal_set_cookie: bool) -> dict:

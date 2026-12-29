@@ -379,15 +379,37 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   engine's strict scope. Hunt never widens scope.
 - **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
   `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `send_request`,
-  `run_intruder`, `run_race`, `send_raw`, `run_authz`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
+  `run_intruder`, `run_race`, `send_raw`, `run_authz`, `get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
+  `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
   host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
   strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
   `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
   links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
-  The discovery and coverage tools (`get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
-  `get_coverage`) and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
+  `get_coverage` and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
-  `get_history` / `get_flow` can still show the model captured flows of other hosts.
+  `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts.
+- **Crawl and content discovery** stay on the start URL's host name, also when your scope holds more hosts: links, forms,
+  `<base>`, redirects and `robots.txt` paths that lead elsewhere are not requested. As for every tool, the scope is about
+  the host: a link to **another port** of it is followed. The crawler never opens links that look like logout or delete, but
+  it does open other links that change something on a `GET`, and only its first page is judged by the
+  [conduct rules](#conduct-rules). The requests are charged before they start (`max_pages` in full, also when the site is
+  smaller) and are in History as the run's own (a discovery stores its hits only). Such a flow can be listed as evidence of a
+  finding; a proof and the goal check take it only after the agent has sent the request again itself. What still runs when
+  the agent ends, or when a new attempt begins, is stopped before the last proofs are waited for.
+- **A target that stops answering.** After three requests in a row to the target without any HTTP answer, the tool itself
+  asks the target URL (a plain `GET`, up to 5 times in at most 45 s, charged like other requests) before it returns. If
+  that is answered at once, nothing is said: a time-based payload gets no answer on purpose, and so may raw bytes, which
+  count only when the connection fails. If not, the result says so (`target_state`), and that the agent should record what it
+  has and finish. When four answers of the model in a row met the silence, the run ends with stop reason `error` and "the target
+  stopped answering". `target_down: true` in `run.json` and `result.json`, and a line in the report, say that the target was
+  silent at the end, also when the agent finished by itself; with a goal, `finish` is then taken at once and no new attempt
+  starts. Nothing is asked while a proof is being replayed. A server that only gets slow, or answers with errors
+  (`502`), counts as answering. A crawl or content discovery (also yours, in the UI) ends after 10 refused or timed-out
+  requests in a row.
+- **Load on the target.** The agent is told to run only short, bounded, read-only commands or queries where it can execute
+  code or SQL: no recursive search of the whole file system or of `/proc`, `/sys`, `/dev`, no heavy query, no endless loop.
+  That is an **instruction to the model, not an enforced limit**: Blackwall cannot tell what a payload costs the server. On a
+  system that must not go down, stay with the run or test a copy.
 - **Goal (optional).** `--goal "TEXT"` gives the agent an objective for the run, as a trusted instruction: it is
   pushed to drive a finding through to that objective rather than stop at the first proven bug. The goal **relaxes
   nothing**: the single host, request budget, approvals, cage and the rule never to touch real users' data all still

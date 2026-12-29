@@ -27,6 +27,8 @@ def status(key: str) -> dict:
             "note": "limit null = unlimited. A human raises limits in Blackwall's Agent and approvals screen (a token's own "
                     "budget can only be tighter than the policy).",
         }
+        if run.jobs:                    # (what runs now: ``_running_jobs`` has just dropped the others)
+            out["running_jobs"] = [{"kind": k, "id": j} for k, j in run.jobs]
         out["approvals"] = [_public(a) for a in _approvals.values() if a["key"] == key]
     return out
 

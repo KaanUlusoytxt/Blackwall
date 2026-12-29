@@ -8,7 +8,7 @@ from typing import Any, Optional, Union
 
 import httpx
 
-from blackwall.mcp_tools import engine
+from blackwall.mcp_tools import engine, targetwatch
 from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import _origin, _url_host
 from blackwall.mcp_tools.render import _agent_body, _binary_label, _clip, _mask_header_urls, _mask_set_cookies
@@ -174,7 +174,7 @@ def run_race(
     if any(e["session_from_flow_id"] is not None for e in entries):
         out["session_headers_from_flow"] = sorted(borrowed_names)
         out["cookies_skipped_bot_check"] = sorted(bot_skipped)
-    return out
+    return targetwatch.saw(out, entries[0]["url"], [not targetwatch.unanswered(r["status"], r.get("error")) for r in out["results"]])
 
 
 def _race_result(data: dict, http_version: str, asked: int, max_body_chars: int, keep_headers: Optional[set[str]],

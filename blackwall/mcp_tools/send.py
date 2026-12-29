@@ -7,7 +7,7 @@ from typing import Any, Optional, Union
 
 import httpx
 
-from blackwall.mcp_tools import engine
+from blackwall.mcp_tools import engine, targetwatch
 from blackwall.mcp_tools.app import mcp
 from blackwall.mcp_tools.engine import _origin, _url_host
 from blackwall.mcp_tools.render import (
@@ -313,7 +313,7 @@ def send_request(
     for k in ("foreign_host", "virtual_host", "host_note"):     # the names the request addressed (engine: hostguard)
         if f.get(k):
             extra[k] = f[k]
-    return {
+    return targetwatch.saw({
         "flow_id": f.get("id"),
         "redirects": shown_redirects,
         **extra,
@@ -326,7 +326,7 @@ def send_request(
         "body": _clip(body_text, max_body_chars) if body_text is not None
                 else (_binary_label(body_obj, "") if body_obj.get("size") else ""),
         **({"body_decoding": body_dec} if body_dec and body_text is not None else {}),
-    }
+    }, url, [not targetwatch.unanswered(f.get("status_code"), f.get("error"))])
 
 
 def _response_header_filter(spec) -> Optional[set[str]]:

@@ -44,6 +44,7 @@ from typing import Any, Optional
 
 agent_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("blackwall_agent_ctx", default=False)
 
+BLOCKED_PREFIX = "Blocked by Blackwall: "       # how each of these begins
 REASON = "Blocked by Blackwall: agent traffic may not reach internal addresses"
 OWN_REASON = "Blocked by Blackwall: agent traffic may not connect to Blackwall itself (engine / proxy ports)"
 SCOPE_REASON = "Blocked by Blackwall: agent traffic needs a defined scope that contains the host"
