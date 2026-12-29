@@ -3,7 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## v1.2.0 — 2026-12-29
+
+### Before you upgrade
+- Close Blackwall first and keep a copy of its data directory. Reconnect your AI agent afterwards, so that it starts the new `blackwall-mcp`.
+- An agent may now ask you more often: for many passwords at one login, for internal addresses in a request, for deletes sent as `POST`, and for a plain text body with a whole HTTP request line in it. The categories are in the Agent and approvals screen.
+- A command in `blackwall cage` gets `DEEPSEEK_API_KEY` only with `--env-keep`.
 
 ### Added
 
