@@ -190,6 +190,7 @@ def get_probe_job(job_id: str, live_only: bool = False) -> dict:
 # -- Target: site map, crawler, content discovery ----------------------------------------------------
 MAX_SITEMAP_NODES = 100        # site map nodes returned per call (the rest: narrow with path_prefix)
 MAX_TARGET_ROWS = 50           # crawled pages / discovery hits returned per call: every row is paid for on each later turn
+MAX_CELL = 300                 # characters of one URL, redirect target or error in such a row
 JOB_WAIT_MAX_S = 45.0          # get_target_job(wait_s=...); many MCP clients give a call up after 60 s
 
 
@@ -229,9 +230,9 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     if port is not None:
         nodes = [n for n in nodes if n.get("port") == port]
     limit, offset = max(1, min(int(max_nodes), 2000)), max(0, int(offset))
-    rows = [{k: n.get(k) for k in ("path", "scheme", "port", "requested", "methods", "statuses", "count", "last_id",
+    rows = [{k: _clip(n.get(k)) for k in ("path", "scheme", "port", "requested", "methods", "statuses", "count", "last_id",
                                    "kind")
-             if n.get(k) not in (None, [], "")} | ({"params": n["params"][:20]} if n.get("params") else {})
+             if n.get(k) not in (None, [], "")} | ({"params": [_clip(p) for p in n["params"][:20]]} if n.get("params") else {})
             for n in nodes[offset:offset + limit]]
     out: dict[str, Any] = {"host": data.get("host"), "nodes": rows, "total": len(nodes), **unread}
     more = len(nodes) - offset - limit
@@ -241,12 +242,17 @@ def get_sitemap(host: Optional[str] = None, path_prefix: Optional[str] = None,
     return out
 
 
+def _clip(v: Any) -> Any:
+    """A text of the target in a row: a URL can be as long as the target likes. The whole one is in the flow."""
+    return v if not isinstance(v, str) or len(v) <= MAX_CELL else f"{v[:MAX_CELL]}... (+{len(v) - MAX_CELL} characters)"
+
+
 def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
     """The agent's view of a crawl / content discovery job (crawl, discover_content, get_target_job)."""
     kind = job.get("kind")
     out: dict[str, Any] = {"job_id": job.get("id"), "kind": kind, "state": job.get("state"), "done": job.get("done")}
     if job.get("error"):
-        out["error"] = job["error"]
+        out["error"] = _clip(job["error"])
     key = "pages" if kind == "crawl" else "hits"
     fields = (("url", "status", "length", "depth", "flow_id", "error") if kind == "crawl"
               else ("url", "status", "length", "location", "flow_id", "via"))
@@ -261,16 +267,18 @@ def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
     if kind != "crawl" and len(rows) > limit:        # the answers many words share (403 for every ".ht...") come last
         same = Counter((r.get("status"), r.get("length")) for r in rows)
         rows = sorted(rows, key=lambda r: same[(r.get("status"), r.get("length"))])
-    out[key] = [{k: r.get(k) for k in fields if r.get(k) not in (None, "")} for r in rows[:limit]]
+    out[key] = [{k: _clip(r.get(k)) for k in fields if r.get(k) not in (None, "")} for r in rows[:limit]]
     out[f"{key}_total"] = len(rows)
     if len(rows) > len(out[key]):
         out[f"{key}_more"] = len(rows) - len(out[key])
     if kind == "crawl":
         out.update({k: job.get(k) for k in ("start_url", "max_pages", "queued", "skipped")})
+        if job.get("skipped_by_policy"):        # found, but send_request would need an approval for them
+            out["skipped_by_policy"] = job["skipped_by_policy"]
     else:
         out.update({k: job.get(k) for k in ("base_url", "total", "error_count")})
         if job.get("errors"):
-            out["errors"] = job["errors"][-5:]
+            out["errors"] = [_clip(e) for e in job["errors"][-5:]]
     if job.get("robots_truncated"):
         out["robots_truncated"] = True          # a very long robots.txt: not every path in it was read
     if job.get("state") == "running":
@@ -314,7 +322,9 @@ def crawl(
 
     Enforced by the engine (not by this tool): start_url and every request need the host in the engine's
     scope (a link to another host is never followed); no browser crawler and no POST form is ever submitted;
-    links matching the default exclusion (logout, sign-out, delete, remove, destroy) are never fetched (your
+    links matching the default exclusion (logout, sign-out, sign-off, delete, remove, destroy, deactivate,
+    unsubscribe, close-account) are never fetched, nor is a found URL for which send_request would need an
+    approval (an internal address in a parameter, too many passwords: skipped_by_policy counts them) (your
     ``exclude`` terms are added to it, never replace it); max_pages is at most 300 (more is refused). Budget:
     max_pages (+1 for robots.txt) is charged up front; the call is refused before anything is sent when the
     budget cannot cover it.

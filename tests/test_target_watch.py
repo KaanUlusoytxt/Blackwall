@@ -129,6 +129,24 @@ def test_only_the_target_of_a_hunt_is_watched(lab, monkeypatch):
     assert not lab.looks
 
 
+def test_the_origin_the_target_moved_to_is_watched(lab, monkeypatch):
+    monkeypatch.setenv("BLACKWALL_WATCH_TARGET", "http://app.test/start?a=1")
+    m.send_request("http://app.test/")                    # leads to https, which answers from then on
+    m.send_request("https://app.test./x")
+    lab.up = lambda url, body: url.startswith("http:")    # (the redirect of the front server still works)
+    for _ in range(3):
+        out = m.send_request("https://app.test/x")
+    assert out["target_state"]["answering"] is False and {b["url"] for b in lab.looks} == {"https://app.test./start?a=1"}
+
+
+def test_a_dot_at_the_end_of_the_host_changes_nothing(lab, monkeypatch):
+    monkeypatch.setenv("BLACKWALL_WATCH_TARGET", "http://app.test.:8080/")
+    lab.up = _down
+    for _ in range(3):
+        out = m.send_request("http://app.test:8080/x")
+    assert out["target_state"]["answering"] is False
+
+
 def test_calls_made_at_the_same_time_wait_once(lab):
     lab.up = _down
     for _ in range(2):
@@ -178,7 +196,7 @@ pytest.importorskip("claude_agent_sdk")
 from claude_agent_sdk import AssistantMessage, ToolResultBlock, ToolUseBlock, UserMessage  # noqa: E402
 
 from blackwall import hunt, hunt_agent as ha  # noqa: E402
-from test_hunt_agent import _finish_tool, answer, args_for, chat, env, result_msg, said, tool_msgs, tries  # noqa: E402,F401
+from test_hunt_agent import INFERRED, REACHED, _finish_tool, answer, args_for, chat, env, result_msg, said, tool_msgs, tries  # noqa: E402,F401
 
 SILENT = {"target_state": {"answering": False, "unanswered_in_a_row": 5, "note": "n"}, "status": None}
 
@@ -240,6 +258,27 @@ def test_with_a_goal_a_finish_is_taken_and_no_attempt_follows(tmp_path, monkeypa
     st.target_down = True
     err, text = call()
     assert not err and st.finished and not st.goal_reached and "does not answer" in text
+
+
+@pytest.mark.parametrize("claim", [REACHED, INFERRED])
+def test_a_wrong_claim_can_be_corrected_although_the_target_is_silent(tmp_path, monkeypatch, claim):
+    answers = [(False, "flow 5 is not a request this run sent"), (True, "ok")]
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: answers.pop(0), max_turns=100)
+    st.target_down, st.down_answers = True, ha.MAX_DOWN_ANSWERS - 1
+    err, text = call(**claim)
+    assert err and not st.finished and "flow 5 is not a request" in text and "does not answer" in text
+    ha._note_target(st, json.dumps(SILENT))                 # another call of the same answer met the silence again
+    assert not ha._stays_down(st)
+    assert not call(**claim)[0] and st.finished and (st.goal_reached or st.goal_claim["kind"] == "inferred")
+
+
+def test_claims_with_a_silent_target_are_bounded(tmp_path, monkeypatch):
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (False, "a request is still going on"), max_turns=100)
+    st.target_down = True
+    assert [call(**REACHED)[0] for _ in range(3)] == [True, True, False] and st.finished and not st.goal_reached
+    call, st = _finish_tool(tmp_path, monkeypatch, lambda *a: (False, "no"), max_turns=100)
+    st.target_down = True
+    assert call(**REACHED)[0] and not call()[0] and st.finished           # no claim: taken at once
 
 
 def test_the_runner_stops_jobs_before_it_waits_for_proofs_and_before_an_attempt(chat, tries, monkeypatch):  # noqa: F811

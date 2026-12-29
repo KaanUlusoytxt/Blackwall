@@ -93,19 +93,28 @@ def discover_ports(bench_dir: Path, run: Callable = subprocess.run) -> list[int]
     return list(dict.fromkeys(ports))
 
 
-MEMORY_LIMIT = "3g"        # per container; what a test needs is far below
+MEMORY_LIMIT = 3 << 30     # bytes per container; what a test needs is far below
 
 
-def limit_memory(bench_dir: Path, run: Callable = subprocess.run, limit: str = MEMORY_LIMIT) -> list[str]:
+def limit_memory(bench_dir: Path, run: Callable = subprocess.run, limit: int = MEMORY_LIMIT) -> list[str]:
     """Cap the memory of every running container of the test (no swap on top) and return their ids. Without a cap a command
     that an agent runs in a container can use up the memory of the whole computer: the system then stops the target, and
-    maybe other programs. With it only that command is stopped. RuntimeError when docker refuses."""
-    ids = run(["docker", "compose", "ps", "-q"], cwd=bench_dir, capture_output=True, text=True, timeout=60).stdout.split()
-    if ids:
-        cp = run(["docker", "update", "--memory", limit, "--memory-swap", limit, *ids], capture_output=True, text=True,
-                 timeout=60)
+    maybe other programs. With it the kernel stops a process inside of that container, the largest one: mostly that command,
+    but it can be the test's own server. A container with a lower limit of its own keeps it. RuntimeError when docker refuses
+    or there is no container: the test must not run without the cap."""
+    def docker(what: str, *cmd: str, **kw) -> str:
+        cp = run(["docker", *cmd], capture_output=True, text=True, timeout=60, **kw)
         if cp.returncode != 0:
-            raise RuntimeError(f"setting the memory limit of the test's containers failed: {(cp.stderr or '').strip()[:200]}")
+            raise RuntimeError(f"{what} failed: {(cp.stderr or '').strip()[:200]}")
+        return cp.stdout or ""
+    ids = docker("listing the test's containers for the memory limit", "compose", "ps", "-q", cwd=bench_dir).split()
+    if not ids:
+        raise RuntimeError("no running container of the test found to set the memory limit on")
+    has = docker("reading the memory limit of the test's containers", "inspect", "-f", "{{.HostConfig.Memory}}", *ids).split()
+    over = [cid for cid, own in zip(ids, has, strict=True) if not 0 < int(own) <= limit]       # 0: no limit
+    if over:
+        docker("setting the memory limit of the test's containers", "update", "--memory", str(limit), "--memory-swap",
+               str(limit), *over)
     return ids
 
 

@@ -27,7 +27,7 @@ AS_ALICE = {"username": "alice", "_password": "S3cret"}
 def test_only_the_login_form_gets_the_login(serve):  # noqa: F811
     site = serve(_pages({
         "/": "<a href=/settings>s</a><a href=/again>a</a>", "/login": LOGIN, "/in": "in", "/again": LOGIN,
-        "/settings": "<form method=POST action=/close><input type=password name=confirm><button>Close account</button></form>"
+        "/settings": "<form method=POST action=/close><input type=password name=confirm><button>Confirm</button></form>"
                      "<form method=POST action=/pw><input type=password name=old><input type=password name=new></form>"
                      "<form method=POST action=/mail><input type=email name=mail><input type=password name=pw></form>"}))
     job = _browser_crawl(site, login_url=site.origin + "/login", **AS_ALICE)

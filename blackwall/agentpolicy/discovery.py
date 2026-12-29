@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any, Optional
 
-from blackwall.agentpolicy.base import BadArgs, RuleRefused
-from blackwall.agentpolicy.conduct import Seen
+from blackwall.agentpolicy.base import BadArgs, CATEGORIES, RuleRefused, policy
+from blackwall.agentpolicy.conduct import Seen, internal, over_limit
 from blackwall.agentpolicy.facts import _engine, _fact, _url_target
 from blackwall.agentpolicy.masking import _url_summary
+from blackwall.agentpolicy.runs import _lock, current, get_run, note
 from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS
 
 # The rules below hold for AGENT callers only (a human's crawl / discovery is unchanged). They are checked
@@ -116,9 +118,30 @@ def _gets(urls: list[str]) -> list[dict]:
     return [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
 
 
+def page_refusal(url: str) -> Optional[str]:
+    """The category for which ``send_request`` would not send this ``GET`` without a human (or not at all), None when it
+    would. For the pages a crawl finds: the target writes their addresses, so a link to ``/fetch?url=http://10.0.0.5/`` must
+    not do what the agent itself may not. A password or code in the URL counts as tried, as for every call."""
+    fact, cur = _gets([url])[0], current.get()
+    found, appr = fact["found"], policy()["approval"]
+    cats = ["unsafe_method"] * fact["unsafe"] + ["password_guess"] * bool(found.unread)
+    cats += ["internal_address"] * bool(found.unread or internal([fact]))
+    run = get_run(*cur) if cur else None
+    with _lock:
+        now = time.time()
+        if found.guesses and (run is None or over_limit(run.tried, found.guesses, appr["password_guess_threshold"], now)):
+            cats.append("password_guess")
+        why = next((c for c in cats if appr[CATEGORIES[c][0]] != "allow"), None)
+        if found.guesses and run and not why:
+            run.tried.append((now, found.guesses))
+    note(run, [why] if why else cats, "refused" if why else "allowed")
+    return why
+
+
 def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
     """(cost, summary, the requests known now) of an agent crawl / content discovery; RuleRefused if the agent rules refuse
-    it. Known are the first page of a crawl and every try of a discovery; not the links a crawl finds."""
+    it. Known are the first page of a crawl and every try of a discovery; the links a crawl finds are judged one by one
+    (``page_refusal``)."""
     if tool == "crawl":
         why = crawl_refusal(b)
         if why:

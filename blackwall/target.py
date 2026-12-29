@@ -28,7 +28,9 @@ import httpx
 from blackwall.htmlread import short_refs
 
 WORDLIST_DIR = Path(__file__).resolve().parent / "wordlists"
-DEFAULT_EXCLUDE = r"(?i)log-?out|sign-?out|logoff|delete|remove|destroy"
+# (not "exit": as a part of other words and page names (exit-intent, /exits) it is common, as a logout address rare)
+DEFAULT_EXCLUDE = (r"(?i)log[-_]?out|sign[-_]?out|log[-_]?off|sign[-_]?off|delete|remove|destroy|deactivate|unsubscribe|"
+                   r"close[-_]?account")
 MAX_PARSE = 2_000_000        # bytes of a response body parsed for links
 MAX_ROBOTS_CHARS = 500_000   # of a robots.txt read for paths (Google's own limit is 500 KiB)
 MAX_ROBOTS_PATHS = 2000      # content discovery requests every one of them
@@ -437,10 +439,13 @@ def _running(job: dict) -> bool:
     return job["state"] == "running"
 
 
-SILENT_STOP = 10             # requests in a row without an answer that end a crawl or a content discovery
+# Requests in a row without an answer that end a crawl or a content discovery, in at least so many rounds. A request that
+# was already under way when one failed is of the same round: all that run at once fail together when the target stands
+# still for a moment.
+SILENT_STOP, SILENT_ROUNDS = 10, 3
 
 
-def _no_answer(job: dict, url: str, exc: Exception) -> None:
+def _no_answer(job: dict, url: str, exc: Exception, began: float) -> None:
     """Nobody listens at the job's own origin, or it no longer keeps up: the rest of the list would not help it. A reset of
     one request (a filter that drops ``/.git``) is not counted, nor what Blackwall itself refused."""
     from blackwall import netguard
@@ -448,7 +453,9 @@ def _no_answer(job: dict, url: str, exc: Exception) -> None:
             or urlsplit(url).netloc != urlsplit(job.get("start_url") or job.get("base_url") or "").netloc):
         return
     job["no_answer_in_a_row"] = job.get("no_answer_in_a_row", 0) + 1
-    if job["no_answer_in_a_row"] >= SILENT_STOP and job["state"] == "running":
+    if began >= job.get("_round_over", 0.0):
+        job["_rounds"], job["_round_over"] = job.get("_rounds", 0) + 1, time.monotonic()
+    if job["no_answer_in_a_row"] >= SILENT_STOP and job["_rounds"] >= SILENT_ROUNDS and job["state"] == "running":
         job["state"] = "error"
         job["error"] = (f"stopped at {url}: the target gave no answer {job['no_answer_in_a_row']} times in a row "
                         f"({type(exc).__name__}). What came after it was not requested.")
@@ -460,14 +467,15 @@ async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
     if not _running(job):           # cancelled while it waited for its turn (semaphore, delay)
         raise httpsend.SendCancelled("cancelled before the request was sent")
     headers = [("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Blackwall"), ("Accept", "*/*")]
+    began = time.monotonic()
     try:
         resp, req, _raw, _notes = await session.send_async(
             client, tool=tool, method="GET", url=url, headers=headers, body=None,
             follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
     except httpx.TransportError as exc:
-        _no_answer(job, url, exc)
+        _no_answer(job, url, exc, began)
         raise
-    job["no_answer_in_a_row"] = 0
+    job["no_answer_in_a_row"] = job["_rounds"] = 0
     return resp, req
 
 
@@ -624,6 +632,21 @@ async def crawl(job: dict) -> None:
     conn = db.connect()
     init(conn)
 
+    def full() -> bool:
+        return job["done"] >= job["max_pages"] or job.get("_sent", 0) >= job["max_pages"]
+
+    async def not_for_an_agent(url: str) -> bool:
+        """A page the crawl found is judged like the agent's own request; nobody can be asked here, so it is left out."""
+        from blackwall import agentpolicy
+        try:
+            why = await asyncio.to_thread(agentpolicy.page_refusal, url)
+        except Exception:  # noqa: BLE001 — what cannot be judged is not sent, and does not end the crawl
+            why = "unreadable"
+        if why:
+            job["skipped"] += 1
+            job["skipped_by_policy"] = {**(was := job.get("skipped_by_policy", {})), why: was.get(why, 0) + 1}
+        return bool(why)
+
     async def worker(client):
         while job["state"] == "running":
             try:
@@ -634,7 +657,8 @@ async def crawl(job: dict) -> None:
                 continue
             job["_busy"] += 1
             try:
-                if job["done"] >= job["max_pages"] or job.get("_sent", 0) >= job["max_pages"]:
+                # (the start page was judged with the call itself, and may have been approved)
+                if full() or depth and job.get("agent") and await not_for_an_agent(url) or full():
                     continue
                 # a slot is taken BEFORE the first await: concurrent workers could otherwise all pass the
                 # check above and fetch more than max_pages (the agent budget charges exactly max_pages)

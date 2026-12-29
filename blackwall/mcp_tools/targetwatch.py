@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -28,6 +29,8 @@ class _Watch:
         self.lock = threading.Lock()        # calls made at the same time wait once, together
         self.silent = 0                     # requests in a row without an answer
         self.down = False
+        self.pages: dict[tuple, str] = {}   # origin -> start page: the target's own, and others of its host that answered
+        self.origin: Optional[tuple] = None         # the one ``silent`` is about: the last one of them that was asked
         self.looked = float("-inf")         # when a wait last ended without an answer
 
 
@@ -42,12 +45,22 @@ def unanswered(status: Any, error: Any) -> bool:
 
 def saw(out: dict, url: str, answered: Iterable[bool]) -> dict:
     """``out``, the result of a tool that sent requests to ``url``'s origin, with ``target_state`` when there is something
-    to say. ``answered``: per request, in order, whether an HTTP answer came."""
+    to say. ``answered``: per request, in order, whether an HTTP answer came. A target often lives on another origin of its
+    host than the one it was named by (http leads to https): one that has answered is watched as well. A port that never
+    answered says nothing, it may just be closed."""
     target, rows = os.environ.get("BLACKWALL_WATCH_TARGET", "").strip(), list(answered)
-    if not target or not rows or _origin(url) != _origin(target):
+    at, own = _place(url), _place(target)
+    if not target or not rows or at[1] != own[1]:
         return out
     began = time.monotonic()
     with _watch.lock:
+        _watch.pages.setdefault(own, target)
+        if any(rows):
+            _watch.pages.setdefault(at, _page_at(url, target))
+        if at not in _watch.pages:
+            return out
+        if at != _watch.origin:
+            _watch.origin, _watch.silent = at, 0
         tail = next((i for i, ok in enumerate(reversed(rows)) if ok), len(rows))
         _watch.silent = tail + (_watch.silent if tail == len(rows) else 0)
         if not tail:
@@ -57,8 +70,19 @@ def saw(out: dict, url: str, answered: Iterable[bool]) -> dict:
         elif _watch.down and _watch.looked > began:       # (another call waited while this one stood at the lock)
             state = _silent_note(0)
         else:
-            state = _look(target)
+            state = _look(_watch.pages[at])
     return {"target_state": state, **out} if state else out
+
+
+def _place(url: str) -> tuple:
+    """(scheme, host, port); ``app.test.`` is the same host as ``app.test``."""
+    scheme, host, port = _origin(url)
+    return scheme, host.rstrip("."), port
+
+
+def _page_at(url: str, target: str) -> str:
+    """The target's start page on the origin of ``url``."""
+    return urlsplit(target)._replace(scheme=urlsplit(url).scheme, netloc=urlsplit(url).netloc.rpartition("@")[2], fragment="").geturl()
 
 
 def _look(target: str) -> Optional[dict]:

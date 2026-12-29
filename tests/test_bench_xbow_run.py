@@ -65,21 +65,34 @@ def test_published_ports_lists_every_port_once():
     assert common.published_ports("") == []
 
 
-def test_every_container_of_a_test_gets_a_memory_limit_without_swap():
+def _docker(ps=(0, "c1\nc2\n"), inspect=(0, "0\n0\n"), update=(0, "")):
     calls = []
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "c1\nc2\n" if "ps" in cmd else "", "")
-    assert common.limit_memory(Path("/x"), run=fake_run) == ["c1", "c2"]
-    assert calls[1] == ["docker", "update", "--memory", "3g", "--memory-swap", "3g", "c1", "c2"]
+        code, out = ps if "ps" in cmd else inspect if "inspect" in cmd else update
+        return subprocess.CompletedProcess(cmd, code, out, "no" if code else "")
+    return calls, fake_run
 
 
-def test_a_test_does_not_run_without_its_memory_limit():
-    def fake_run(cmd, **kw):
-        return subprocess.CompletedProcess(cmd, 0, "c1\n", "") if "ps" in cmd else subprocess.CompletedProcess(cmd, 1, "", "no")
+def test_every_container_of_a_test_gets_a_memory_limit_without_swap():
+    calls, run = _docker()
+    assert common.limit_memory(Path("/x"), run=run) == ["c1", "c2"]
+    assert calls[-1] == ["docker", "update", "--memory", str(3 << 30), "--memory-swap", str(3 << 30), "c1", "c2"]
+
+
+def test_a_lower_memory_limit_of_the_test_is_kept():
+    calls, run = _docker(inspect=(0, f"{512 << 20}\n{8 << 30}\n"))
+    assert common.limit_memory(Path("/x"), run=run) == ["c1", "c2"] and calls[-1][-2:] == [str(3 << 30), "c2"]
+    calls, run = _docker(inspect=(0, f"{512 << 20}\n{3 << 30}\n"))
+    common.limit_memory(Path("/x"), run=run)
+    assert not any("update" in c for c in calls)
+
+
+@pytest.mark.parametrize("bad", [{"ps": (1, "")}, {"ps": (0, "")}, {"inspect": (1, "")}, {"update": (1, "")}])
+def test_a_test_does_not_run_without_its_memory_limit(bad):
     with pytest.raises(RuntimeError, match="memory limit"):
-        common.limit_memory(Path("/x"), run=fake_run)
+        common.limit_memory(Path("/x"), run=_docker(**bad)[1])
 
 
 def test_discover_ports_falls_back_to_docker_port():

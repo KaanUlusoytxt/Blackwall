@@ -103,7 +103,8 @@ This is for all agent sends (`send_request`, `run_intruder` with its payloads in
 
 These rules do not rely on what a model promises or was told: the engine reads them off the concrete requests of
 `send_request`, `run_intruder`, `run_race`, `send_raw`, `run_authz`, proof replays, agent-browser navigations, every try of
-`discover_content` and the first page of `crawl` before anything is sent.
+`discover_content` and the first page of `crawl` before anything is sent; the other pages of a crawl one by one, before each is
+requested (a page that would need an approval is left out).
 Your own requests (the UI, the human token) are never judged or counted.
 
 - **Guessing passwords and codes (`password_guess`, default `ask`).** More than `password_guess_threshold` (default 20)
@@ -390,9 +391,11 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts.
 - **Crawl and content discovery** stay on the start URL's host name, also when your scope holds more hosts: links, forms,
   `<base>`, redirects and `robots.txt` paths that lead elsewhere are not requested. As for every tool, the scope is about
-  the host: a link to **another port** of it is followed. The crawler never opens links that look like logout or delete, but
-  it does open other links that change something on a `GET`, and only its first page is judged by the
-  [conduct rules](#conduct-rules). The requests are charged before they start (`max_pages` in full, also when the site is
+  the host: a link to **another port** of it is followed. The crawler never opens links that look like logout, sign-off,
+  delete, deactivate, unsubscribe or close-account, but it does open other links that change something on a `GET` (`/exit`
+  too). Every page it finds (link, redirect, `robots.txt`, `GET` form) is judged by the [conduct rules](#conduct-rules)
+  before it is requested, like a `send_request`: where that would wait for you or be refused, the crawl leaves the page out
+  and counts it with the reason (`skipped_by_policy`). Neither tool sends the session the agent works with. The requests are charged before they start (`max_pages` in full, also when the site is
   smaller) and are in History as the run's own (a discovery stores its hits only). Such a flow can be listed as evidence of a
   finding; a proof and the goal check take it only after the agent has sent the request again itself. What still runs when
   the agent ends, or when a new attempt begins, is stopped before the last proofs are waited for.
@@ -403,9 +406,11 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   has and finish. When four answers of the model in a row met the silence, the run ends with stop reason `error` and "the target
   stopped answering". `target_down: true` in `run.json` and `result.json`, and a line in the report, say that the target was
   silent at the end, also when the agent finished by itself; with a goal, `finish` is then taken at once and no new attempt
-  starts. Nothing is asked while a proof is being replayed. A server that only gets slow, or answers with errors
-  (`502`), counts as answering. A crawl or content discovery (also yours, in the UI) ends after 10 refused or timed-out
-  requests in a row.
+  starts; only a claim that the goal is reached may be corrected twice, as the answers are still in History. Nothing is asked while a proof is being replayed. A server that only gets slow, or answers with errors
+  (`502`), counts as answering. The host is what counts: when it moves
+  from `http` to `https` or to another port that has answered, that one is watched. A crawl or content discovery (also
+  yours, in the UI) ends after 10 refused or timed-out requests in a row, in at least three rounds one after the other: that
+  the requests of one moment fail together does not end it.
 - **Load on the target.** The agent is told to run only short, bounded, read-only commands or queries where it can execute
   code or SQL: no recursive search of the whole file system or of `/proc`, `/sys`, `/dev`, no heavy query, no endless loop.
   That is an **instruction to the model, not an enforced limit**: Blackwall cannot tell what a payload costs the server. On a

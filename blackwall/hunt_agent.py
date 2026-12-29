@@ -119,6 +119,7 @@ HUNT_OWN_TOOLS = ("finish",)
 # Answers of the model after which a tool reported that the target is silent (each one waited for it: mcp_tools/targetwatch)
 # before the run is ended. The first is for recording what was found, the others for one more try and finish().
 MAX_DOWN_ANSWERS = 4
+MAX_DOWN_CLAIMS = 2                 # a goal claim refused while the target is silent may be corrected so often (History is still there)
 TARGET_DOWN = "the target stopped answering, and stayed silent while the tools waited for it"
 PROOF_WAIT_S, PROOF_POLL_S = 250.0, 2.0       # after ``finish``: a timing proof takes two minutes at most, a smuggling proof four
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
@@ -149,7 +150,8 @@ TOOLS (all requests go through Blackwall; you have no other network access)
 - send_request: send one HTTP request, returns the response and a History flow id.
 - run_intruder: send many variants of one request (payload positions) and compare the answers.
 - discover_content: find files and directories below a URL from a wordlist; guess names with it (extra_words, extensions),
-  not with run_intruder. No recursion: run it once more on a directory it found.
+  not with run_intruder. No recursion: run it once more on a directory it found. Neither it nor crawl sends your session:
+  what needs a login they do not see.
 - crawl: follow the site's own links; max_pages is charged whole, also when the site is smaller. get_sitemap: the paths
   and links seen so far (sends nothing).
 - get_target_job: the result of a crawl / discover_content that still runs (wait_s=45 waits); never start the same one
@@ -730,6 +732,7 @@ class RunState:
         self.cost_limit_hit = False               # (with ``provider``)
         self.target_down = False                  # the last thing a tool said about it (targetwatch)
         self.down_answers = 0                     # answers of the model since then that met the silence again
+        self.down_claims = 0                      # goal claims refused meanwhile (MAX_DOWN_CLAIMS)
         self.down_turn = -1                       # (several calls of one answer count once)
         self.provider: providers.Provider | None = None      # not Anthropic: the cost comes from the model gate
         # goal mode (unused when no goal is set)
@@ -882,17 +885,24 @@ def build_hunt_tools(findings: Findings, state: RunState, goal: str | None = Non
         if state.finished:          # (another finish call of the same message ended the run meanwhile)
             return _text("the run is already finished; stop now")
 
-        if state.target_down:
+        gives_up = not (a.get("goal_reached") or a.get("goal_inferred"))
+        if state.target_down and (gives_up or state.down_claims >= MAX_DOWN_CLAIMS):
             state.finished = True
-            return _text("The target does not answer, so the run ends without a confirmed goal. Stop now.")
+            return _text("The target does not answer, so the run ends without a confirmed goal" + (f" ({why})" if why else "")
+                         + ". Stop now.")
         status = await asyncio.to_thread(status_fn or fetch_engine_status)
         used, turns_left, left = _spent(state, limits or {}, status)
         state.goal_rejects += 1
-        gives_up = not (a.get("goal_reached") or a.get("goal_inferred"))
         if (state.goal_rejects >= MAX_GOAL_REJECTS or used >= 1 or turns_left is not None and turns_left <= GOAL_LAST_TURNS
                 or gives_up and used >= GOAL_MOSTLY_SPENT and len(state.goal_tried) >= MIN_REASON):
             state.finished = True
             return _text("The run ends without a confirmed goal; what you tried and claimed is in the report. Stop now.")
+        if state.target_down:
+            state.down_claims += 1
+            state.down_answers = min(state.down_answers, MAX_DOWN_ANSWERS - 2)      # (the next answer must not be cut off)
+            return _text(f"Not confirmed: {why}. The target does not answer, but what it answered before is in History: correct "
+                         "the claim (flow id, text) and call finish again, or call finish without a claim to end the run. "
+                         f"(A claim is refused at most {MAX_DOWN_CLAIMS - state.down_claims} more time(s).)", error=True)
         head = f"Not confirmed: {why}." if why else "The goal is not reached and budget remains, so the run goes on."
         return _text(f"{head} {left} Try what you have not tried: another endpoint, parameter, encoding or class of "
                      "weakness, or another way to make the target show the text. Out of options? Call finish with "

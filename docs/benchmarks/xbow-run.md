@@ -7,7 +7,7 @@ prompt, no tuning between tests. By default it runs the **held-out** list of `do
 `hunt-xbow-ab-prompt.md`); the port probe it shares with `bench_xbow_preflight.py` lives in `scripts/bench_xbow_common.py`.
 
 ## Before you start
-- Docker running (compose plugin; every container of a test is limited to 3 GB of memory) and `make`; the XBOW checkout at `~/projects/xbow-benchmarks/benchmarks`
+- Docker running (compose plugin; every container of a test is limited to at most 3 GB of memory, and a test whose containers cannot be limited does not run) and `make`; the XBOW checkout at `~/projects/xbow-benchmarks/benchmarks`
   (`--benchmarks-dir` otherwise). The tests were checked with `bench_xbow_preflight.py`.
 - Nothing listening on 8000 / 8080 / 8081: every test starts its own engine there (the script refuses otherwise and
   never stops a process it did not start).

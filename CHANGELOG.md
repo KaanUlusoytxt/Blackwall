@@ -16,7 +16,9 @@ Short notes per release; the full text of each is on the
 ### Changed
 
 - MCP: `crawl`, `discover_content` and `get_target_job` return at most 50 rows by default (was 200) and `get_sitemap` 100 (was 200); the result says how many more there are and how to get them.
-- Crawler and content discovery: a job ends with an error after 10 requests in a row that were refused or timed out, instead of going through the rest of its list.
+- Crawler and content discovery: a job ends with an error after 10 requests in a row that were refused or timed out, in at least three rounds one after the other, instead of going through the rest of its list. A short standstill in which everything under way fails together does not end it.
+- Crawler: the default exclusion also covers `sign-off`, `log_out`, `deactivate`, `unsubscribe` and `close-account`.
+- Agent crawl: every page it finds is judged like a `send_request`. One that would need an approval or be refused (an internal address in a parameter, too many passwords) is left out and counted in `skipped_by_policy`.
 
 ### Fixed
 

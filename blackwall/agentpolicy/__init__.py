@@ -84,7 +84,7 @@ from blackwall.agentpolicy.send_plan import (
 from blackwall.agentpolicy.discovery import (
     AGENT_MAX_CRAWL_PAGES, AGENT_MAX_DISCOVERY, AGENT_MAX_EXTRA_WORDS, AGENT_MAX_WORD_LEN,
     AGENT_MAX_EXCLUDE_TERMS, _EXCLUDE_TERM, agent_crawl_exclude, _delay_refusal, crawl_refusal, crawl_cost,
-    discover_refusal, _plan_target,
+    discover_refusal, page_refusal, _plan_target,
 )
 from blackwall.agentpolicy.describing import (
     _check_exploit, _exploit_fact, _describe, describe,

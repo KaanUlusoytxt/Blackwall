@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -150,20 +151,146 @@ def test_a_job_ends_when_nobody_listens_any_more(lab, kind):  # noqa: F811
     lab.inn.respond = respond
     job = _job(kind, lab.origin)
     asyncio.run(getattr(target, "crawl" if kind == "crawl" else "discover")(job))
-    assert job["state"] == "error" and "no answer 10 times in a row (ConnectError)" in job["error"]
-    assert job["done"] < 20 and job["no_answer_in_a_row"] == target.SILENT_STOP
+    assert job["state"] == "error" and "times in a row (ConnectError)" in job["error"]
+    assert job["done"] < 20 and job["no_answer_in_a_row"] >= target.SILENT_STOP
 
 
 def test_single_resets_other_ports_and_refusals_of_blackwall_do_not_end_a_job():
     job = _job("discover", "http://app.test")
     for _ in range(30):
-        target._no_answer(job, "http://app.test/.git", httpx.ReadError("reset"))                 # a filter's answer to a name
-        target._no_answer(job, "http://app.test:9/", httpx.ConnectError("refused"))              # another port of the host
-        target._no_answer(job, "http://app.test/", httpx.ConnectError("Blocked by Blackwall: agent traffic ..."))
+        target._no_answer(job, "http://app.test/.git", httpx.ReadError("reset"), time.monotonic())                 # a filter's answer to a name
+        target._no_answer(job, "http://app.test:9/", httpx.ConnectError("refused"), time.monotonic())              # another port of the host
+        target._no_answer(job, "http://app.test/", httpx.ConnectError("Blocked by Blackwall: agent traffic ..."), time.monotonic())
     assert job["state"] == "running" and not job.get("no_answer_in_a_row")
     for _ in range(target.SILENT_STOP):
-        target._no_answer(job, "http://app.test/a", httpx.ReadTimeout("slow"))
+        target._no_answer(job, "http://app.test/a", httpx.ReadTimeout("slow"), time.monotonic())
     assert job["state"] == "error"
+
+
+def test_a_short_standstill_of_a_busy_server_does_not_end_a_discovery():
+    """One thread, one slow page, ten requests at once: all of them time out together, and then the server goes on."""
+    import asyncio
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            if self.path == "/w20":
+                time.sleep(1.5)
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    class S(http.server.HTTPServer):
+        request_queue_size = 64
+
+        def handle_error(self, *a):
+            pass
+    srv = S(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        job = _job("discover", f"http://127.0.0.1:{srv.server_port}", concurrency=10, timeout=0.9, words=[f"w{i}" for i in range(120)])
+        asyncio.run(target.discover(job))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert job["state"] == "done" and job["done"] == 120 and len(job["errors"]) >= 10, job.get("error")
+
+
+def test_ten_requests_at_once_to_a_dead_target_still_end_soon():
+    import asyncio
+    import socket
+    s = socket.socket()                          # takes connections, never answers
+    s.bind(("127.0.0.1", 0))
+    s.listen(256)
+    job = _job("crawl", f"http://127.0.0.1:{s.getsockname()[1]}", concurrency=10, timeout=0.2)
+    job |= {"kind": "discover", "base_url": job["start_url"]}
+
+    async def go():
+        import itertools
+        n = itertools.count()
+
+        async def worker(client):
+            while job["state"] == "running":
+                with contextlib.suppress(Exception):
+                    await target._fetch(client, "discovery", f"{job['base_url']}{next(n)}", job)
+        async with target._client(job) as client:
+            await asyncio.wait_for(asyncio.gather(*(worker(client) for _ in range(10))), 10)
+        return next(n)
+    sent = asyncio.run(go())
+    s.close()
+    assert job["state"] == "error" and sent <= 45
+
+
+# -- what a crawl finds is judged like the agent's own request ---------------------------------------------------
+IMDS = "http://169.254.169.254/latest/meta-data/"
+
+
+@pytest.mark.parametrize("how", ["link", "redirect", "form", "robots"])
+def test_a_found_page_that_would_need_an_approval_is_left_out(lab, how):  # noqa: F811
+    bad = f"/fetch?url={IMDS}"
+    page = {"link": f'<a href="{bad}">x</a>', "redirect": '<a href="/go">x</a>', "robots": "",
+            "form": f'<form action="/fetch"><input name="url" value="{IMDS}"></form>'}[how] + '<a href="/inside">in</a>'
+
+    def respond(req: bytes) -> bytes:
+        path = req.split(b" ")[1].decode()
+        if path == "/go":
+            return Srv.reply(b"", "302 Found", f"Location: {bad}\r\n")
+        if path == "/robots.txt":
+            return Srv.reply(f"Disallow: {bad}\n".encode() if how == "robots" else b"", extra="Content-Type: text/plain\r\n")
+        return Srv.reply(page.encode() if path == "/" else b"leaf", extra="Content-Type: text/html\r\n")
+    lab.inn.respond = respond
+    assert lab.api.post("/api/repeater/send", json={"method": "GET", "url": lab.origin + bad}).status_code == 428
+    opts = {"max_pages": 20, "max_depth": 3, "robots": True, "submit_get_forms": True}
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", **opts).json()["job_id"])
+    sent = _paths(lab.inn)
+    assert job["state"] == "done" and any("/inside" in p for p in sent) and not any("url=" in p for p in sent)
+    assert job["skipped"] == 1 and job["skipped_by_policy"] == {"internal_address": 1}
+    assert discovery._target_compact(job)["skipped_by_policy"] == {"internal_address": 1}
+    # a human's crawl is as it was
+    job = _wait(lab.human, _crawl(lab.human, lab.origin + "/", **opts).json()["job_id"])
+    assert any("url=" in p for p in _paths(lab.inn)) and "skipped_by_policy" not in job
+
+
+def test_the_start_page_a_human_approved_or_the_policy_allows_is_crawled(lab):  # noqa: F811
+    r = lab.api.human.post("/api/agent/policy", json={"approval": {"internal_address": "allow"}})
+    assert r.status_code == 200
+    lab.inn.respond = lambda req: Srv.reply(f'<a href="/fetch?url={IMDS}">x</a>'.encode(), extra="Content-Type: text/html\r\n")
+    try:
+        job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=5, max_depth=1).json()["job_id"])
+    finally:
+        lab.api.human.post("/api/agent/policy", json={"approval": {"internal_address": "ask"}})
+    assert any("/fetch" in p for p in _paths(lab.inn)) and job["skipped"] == 0
+
+
+def test_passwords_in_links_count_as_tried(lab):  # noqa: F811
+    links = "".join(f'<a href="/login?user=a&password=pw{i}">x</a>' for i in range(30))
+    lab.inn.respond = lambda req: Srv.reply(links.encode() if req.startswith(b"GET / ") else b"x", extra="Content-Type: text/html\r\n")
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=100, max_depth=2).json()["job_id"])
+    assert sum("/login" in p for p in _paths(lab.inn)) == 20 and job["skipped_by_policy"] == {"password_guess": 10}
+    r = lab.api.post("/api/repeater/send", json={"method": "GET", "url": lab.origin + "/login?user=a&password=other"})
+    assert r.status_code == 428                 # the crawl's tries count for the agent's next one
+
+
+def test_a_page_that_cannot_be_judged_is_not_sent(lab, monkeypatch):  # noqa: F811
+    def broken(facts):
+        raise RuntimeError("no")
+    monkeypatch.setattr("blackwall.agentpolicy.discovery.internal", broken)
+    job = _wait(lab.api, _crawl(lab.api, lab.origin + "/", max_pages=5, max_depth=1).json()["job_id"])
+    assert lab.inn.hits == 1 and job["state"] == "done" and set(job["skipped_by_policy"]) == {"unreadable"}
+
+
+def test_more_names_of_the_end_of_a_session_or_an_account_are_excluded():
+    out = target.exclude_matcher(target.DEFAULT_EXCLUDE)
+    for p in ("signoff", "sign-off", "log_out", "sign_out", "log-off", "account/deactivate", "unsubscribe?u=1", "close-account", "closeAccount"):
+        assert out("http://a.test/" + p), p
+    for p in ("exit-intent", "exits", "login", "signup", "design", "blog", "catalog/offers", "active", "account"):
+        assert not out("http://a.test/" + p), p
+    page = (Path(target.__file__).parent / "web/static/index.html").read_text("utf-8")
+    assert f'value="{target.DEFAULT_EXCLUDE}"' in page          # the form of the UI starts with the same rule
 
 
 # -- short answers -----------------------------------------------------------------------------------------------
@@ -176,6 +303,21 @@ def test_many_hits_are_cut_and_the_rare_ones_come_first():
     assert len(json.dumps(out)) < 6000
     few = discovery._target_compact({"id": "j1", "kind": "discover", "state": "done", "done": 2, "base_url": "http://a/", "hits": hits[-2:]})
     assert [h["flow_id"] for h in few["hits"]] == [79, 99] and "hint" not in few
+
+
+def test_long_texts_of_the_target_are_cut_in_the_rows():
+    long = "http://a/" + "x" * 5000
+    hit = {"url": long, "status": 302, "length": 0, "flow_id": 7, "location": long + "?next=1"}
+    out = discovery._target_compact({"id": "j", "kind": "discover", "state": "done", "base_url": "http://a/", "hits": [hit], "errors": [long]})
+    row = out["hits"][0]
+    assert row["url"].startswith("http://a/xxx") and row["url"].endswith("... (+4709 characters)") and row["flow_id"] == 7
+    assert len(json.dumps(out)) < 1500
+    page = {"url": long, "status": None, "error": "E: " + long, "depth": 1}
+    assert len(json.dumps(discovery._target_compact({"id": "j", "kind": "crawl", "state": "done", "start_url": "http://a/", "pages": [page]}))) < 1200
+
+
+def test_the_prompt_says_that_the_session_is_not_sent():
+    assert "Neither it nor crawl sends your session" in ha.SYSTEM_PROMPT
 
 
 def test_get_target_job_can_wait_for_the_end(mcp_engine, monkeypatch):  # noqa: F811
