@@ -142,7 +142,7 @@ def _wire(payloads: list[bytes], limit: int) -> dict:
             folded = secret and line[:1] in (" ", "\t")
             secret = folded or line.partition(":")[0].strip().lower() in ap._SECRET_HEADERS
             if line.strip() and ap.MASK not in line:        # (bytes that look like a mask stay what they are)
-                if hostguard.possible_requests(line):
+                if next(hostguard.possible_requests(line), None):
                     shown = _mask_line(line)
                 elif folded:
                     shown = f" {REDACTED}"

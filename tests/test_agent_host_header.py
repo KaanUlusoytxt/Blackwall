@@ -11,6 +11,8 @@ name only when the same agent sent the original with ``allow_foreign_host``. The
 """
 from __future__ import annotations
 
+import re
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -597,6 +599,98 @@ def test_wire_h2_single_packet_body_is_judged(hlab):
         netguard.agent_ctx.reset(tok)
     assert "no parameter allows it" in (out.get("error") or ""), out
     assert hlab.inn.hits == 0
+
+
+# -- a request in the middle of a line: only where it is not clear where the body ends -------------------------
+GLUED = "x=1GET http://foreign.test/ HTTP/1.1\r\n\r\n"
+
+
+@pytest.mark.parametrize("call", [
+    {"headers": [["Transfer-Encoding", "chunked"]], "body_text": GLUED},
+    {"headers": [["Transfer-Encoding", "chunked"]], "body_text": "3\r\nx=1GET http://foreign.test/ HTTP/1.1\r\n\r\n"},
+    {"headers": [["Transfer_Encoding", "chunked"]], "raw_length": "3"}, {"raw_length": "3"}, {"raw_length": "0"}, {"raw_length": "+3"},
+    {"raw_length": "3\nContent-Length: 41"}, {"raw_length": "3\n X: y"}, {"raw_length": None}])
+def test_glued_request_is_judged_in_send_request(hlab, call):
+    if "raw_length" in call:
+        n = call["raw_length"]
+        lines = [f"Host: {hlab.hostport}", *(f"{k}: {v}" for k, v in call.get("headers", ())), *([] if n is None else [f"Content-Length: {n}"])]
+        send = {"raw": "POST / HTTP/1.1\n" + "\n".join(lines) + "\n\n" + GLUED, "target": f"http://{hlab.hostport}", "update_content_length": False}
+    else:
+        send = {"url": hlab.url, "method": "POST", **call}
+    r = hlab.api.post("/api/repeater/send", json=send)
+    assert r.status_code == 403 and FOREIGN in r.json()["detail"] and hlab.inn.hits == 0, r.text
+    r = hlab.api.post("/api/repeater/send", json={**send, "allow_foreign_host": True, "timeout": 2})
+    assert r.status_code == 200 and FOREIGN in r.json()["foreign_host"] and hlab.inn.hits == 1       # (its usual permission)
+    assert hlab.api.human.post("/api/repeater/send", json={**send, "timeout": 2}).status_code == 200 and hlab.inn.hits == 2
+
+
+def test_glued_request_is_charged(hlab):
+    used = lambda: hlab.api.get("/api/agent/status").json()["requests"]["used"]      # noqa: E731
+    raw = f"POST / HTTP/1.1\nHost: {hlab.hostport}\nContent-Length: %d\n\nx=1GET /a HTTP/1.1\n\n"
+    for length, cost in ((3, 2), (len("x=1GET /a HTTP/1.1\r\n\r\n"), 1)):
+        before = used()
+        assert _raw(hlab.api, hlab, raw % length, update_content_length=False, timeout=2).status_code == 200
+        assert used() - before == cost
+
+
+@pytest.mark.parametrize("http2", [False, True])
+def test_glued_request_is_judged_at_every_place_that_sends(http2):
+    """What httpx (Repeater, Intruder, authz, proofs, macros), an HTTP/1.1 and an HTTP/2 race ask right before they send."""
+    body = GLUED.encode()
+    names = lambda *h: [v for _l, v in hostguard.message_names("POST", "/", [("Host", "a.test"), *h], body, http2)]      # noqa: E731
+    assert names(("Content-Length", str(len(body)))) == ["a.test"]
+    for h in (("Content-Length", "3"), ("Transfer-Encoding", "chunked"), ("X", "a\rContent-Length: 3"), ("X ", "y")):
+        assert FOREIGN in names(h), h
+    assert (FOREIGN in names()) == (not http2)          # HTTP/2 frames say how long it is
+
+
+@pytest.mark.parametrize("framing", ["Content-Length: 3", "Transfer-Encoding: chunked"])
+def test_glued_request_in_intruder_race_and_replays_does_not_go_out(hlab, framing):
+    head = f"POST /§a§ HTTP/1.1\r\nHost: {hlab.hostport}\r\n{framing}\r\n\r\n"
+    _intruder(hlab.api, head + GLUED, ["1"], host="127.0.0.1", port=hlab.inn.port)
+    _allow_race(hlab.api)
+    hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "count": 1, "timeout": 2,
+                                         "request": head.replace("§a§", "2") + GLUED})
+    # a person's flow with such bytes, replayed by the agent's authorization test and by a proof
+    raw = f"POST /3 HTTP/1.1\nHost: {hlab.hostport}\nCookie: s=1\n{framing}\n\n" + GLUED
+    fid = hlab.api.human.post("/api/repeater/send", json={"raw": raw, "target": f"http://{hlab.hostport}", "update_content_length": False,
+                                                         "timeout": 2}).json()["id"]
+    mark = len(hlab.inn.requests)
+    _authz(hlab, fid)
+    try:
+        _replay_as_agent(hlab, fid, "o")
+    except proof.Stop:
+        pass
+    # Sent only where the engine wrote the right length itself: then the whole is one body (of a race's the server here
+    # does not wait for the last byte)
+    for q in hlab.inn.requests[:mark - 1] + hlab.inn.requests[mark:]:
+        head_, _, body = q.partition(b"\r\n\r\n")
+        said = re.findall(rb"content-length: (\d+)", head_.lower())
+        assert b"foreign.test" not in body or (len(said) == 1 and int(said[0]) >= len(body) and b"transfer-enc" not in head_.lower()), q
+
+
+@pytest.mark.parametrize("ctype, body", [
+    ("application/json", '{"log": "GET http://foreign.test/ HTTP/1.1", "n": 1}'),
+    ("application/x-www-form-urlencoded", "note=GET http://foreign.test/ HTTP/1.1&x=1"),
+    ("multipart/form-data; boundary=b", '--b\r\nContent-Disposition: form-data; name="n"\r\n\r\nsee GET http://foreign.test/ HTTP/1.1\r\n--b--\r\n')])
+def test_text_that_looks_like_a_request_may_stand_in_an_ordinary_body(hlab, ctype, body):
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "method": "POST", "headers": [["Content-Type", ctype]], "body_text": body})
+    assert r.status_code == 200 and hlab.inn.hits == 1, r.text
+    # as before: a line that is a request line as a whole counts there too (a server may ignore the length)
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "method": "POST", "headers": [["Content-Type", ctype]],
+                                                  "body_text": "GET http://foreign.test/ HTTP/1.1\r\n" + body})
+    assert r.status_code == 403 or "Blocked by Blackwall" in (r.json().get("error") or ""), r.text
+    # with Transfer-Encoding it is not clear where the body ends: the same text is refused
+    r = hlab.api.post("/api/repeater/send", json={"url": hlab.url, "method": "POST", "body_text": f"{len(body):x}\r\n{body}\r\n0\r\n\r\n",
+                                                  "headers": [["Content-Type", ctype], ["Transfer-Encoding", "chunked"]]})
+    assert r.status_code == 403 and hlab.inn.hits == 1
+
+
+@pytest.mark.parametrize("big", [b"GET / " * 200000, b"GET http://a.test " * 60000, b"CONNECT " * 150000, b"GET http://" * 100000])
+def test_a_long_line_of_requests_is_judged_quickly(big):
+    t = time.process_time()
+    hostguard.wire_names(b"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 3\r\n\r\n" + big)
+    assert time.process_time() - t < 10
 
 
 # -- a named third-party lookup (netguard.allow_unscoped: find_subdomains' sources) ---------------------------

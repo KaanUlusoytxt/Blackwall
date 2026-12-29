@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import threading
 import time
+import tracemalloc
 from urllib.parse import quote
 
 import pytest
@@ -169,7 +170,7 @@ def test_set_cookie_is_masked(agent, sink):
     ({"data": GET.decode(), "delay_ms": -1}, "delay_ms"),
     ({"data": [GET.decode()] * 6}, "at most 5 writes"), ({"data": GET.decode() + "a" * 16384}, "16384 bytes"),
     ({"data": [GET.decode()] * 5, "timeout": 13, "wait_for_answers": True}, "may wait 60 s"),
-    ({"data": GET.decode() * 21}, "at most 20"), ({"data": "hello"}, "no HTTP request line"),
+    ({"data": GET.decode() * 21}, "more than 20"), ({"data": "hello"}, "no HTTP request line"),
     ({"data": "\r\n" * 200 + GET.decode()}, "empty lines"),
     ({"data": GET.decode() + "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"}, "HTTP/2")])
 def test_what_is_refused_before_anything_goes_out(agent, sink, kw, why):
@@ -452,6 +453,18 @@ def test_no_input_makes_the_judging_slow_or_fail(big):
     except agentpolicy.RuleRefused:
         pass
     assert time.process_time() - t < 10
+
+
+def test_a_small_compressed_part_does_not_fill_the_memory():
+    """20000 requests on one unpacked line, each reaching to its end: it stops at the first one too many."""
+    data = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" + gzip.compress(b"GET / " * 20000)
+    tracemalloc.start()
+    try:
+        with pytest.raises(agentpolicy.RuleRefused, match="more than 20"):
+            _describe(data)
+        assert tracemalloc.get_traced_memory()[1] < 200 << 20
+    finally:
+        tracemalloc.stop()
 
 
 # -- a person's Raw screen ------------------------------------------------------------------------------------

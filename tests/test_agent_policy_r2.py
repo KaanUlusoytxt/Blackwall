@@ -275,7 +275,8 @@ def test_p8_an_approval_expires(lab):
 
 def test_p8_an_approval_does_not_cover_a_category_it_was_not_granted_for(lab, flow_cleanup):
     _set_policy(lab.api, approval={"large_job": "ask", "large_job_threshold": 1, "unsafe_methods": "allow"})
-    body = {"host": "127.0.0.1", "low_headers": "Cookie: s=2"}
+    # a path of its own: a host-wide run also takes what earlier tests left in History (one to an internal address, say)
+    body = {"host": "127.0.0.1", "path_prefix": "/p8-users", "low_headers": "Cookie: s=2"}
     r = lab.api.post("/api/authz", json=body)
     assert r.status_code == 428
     aid = r.json()["approval_id"]
@@ -284,7 +285,7 @@ def test_p8_an_approval_does_not_cover_a_category_it_was_not_granted_for(lab, fl
     # the History gains a DELETE flow and the human now wants to approve those
     conn = db.connect()
     db.insert_flow(conn, source="proxy", method="DELETE", scheme="http", host="127.0.0.1", port=lab.inn.port,
-                   path="/users/7", url=f"{_url(lab)}/users/7", http_version="HTTP/1.1", req_headers=[("Cookie", "s=1")],
+                   path="/p8-users/7", url=f"{_url(lab)}/p8-users/7", http_version="HTTP/1.1", req_headers=[("Cookie", "s=1")],
                    req_body=None, status_code=200, reason="OK", resp_headers=[], resp_body=b"x", duration_ms=1.0, error=None)
     conn.close()
     _set_policy(lab.api, approval={"unsafe_methods": "ask"})

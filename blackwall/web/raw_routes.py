@@ -447,7 +447,7 @@ async def _agent_raw(m: RawSendRequest) -> dict:
     hostguard.permit(m.allow_foreign_host)
     names = hostguard.stream_names(wire)
     pre = _agent_names_or_403(names + ([("TLS SNI", sni)] if sni else []), host, port)
-    counted = max(len(hostguard.stream_requests(wire)), len(payloads))
+    counted = max(sum(1 for _ in hostguard.stream_requests(wire)), len(payloads))
     await _race_turn(host, counted)
     result = await asyncio.to_thread(_agent_raw_send, scheme, host, port, payloads, names, m, sni)
     return result | pre.info() | {"requests_counted": counted, "note": note}
@@ -502,7 +502,7 @@ def _raw_flow(entry: dict, payload: bytes, scheme: str, host: str, port: int) ->
     """History row (db.insert_flow kwargs, and ``answers``: how many responses its data holds) of one write. The request is
     not taken apart: its bytes are the body, only method and address are read from the first request line in them. Answers
     that follow the first one stay in the body, as they arrived."""
-    first = next(iter(hostguard.possible_requests(payload.decode("latin-1"))), None)
+    first = next(hostguard.possible_requests(payload.decode("latin-1")), None)
     method, target = (first.method, first.target) if first else ("RAW", "/")
     if not target.startswith("/") and not hostguard._ABSOLUTE.match(target):
         target = "/" + target

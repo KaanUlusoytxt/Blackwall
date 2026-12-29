@@ -36,6 +36,7 @@ first so a refusal is a clean 403 with nothing sent and nothing written. Human t
 from __future__ import annotations
 
 import contextvars
+import itertools
 import logging
 import re
 from dataclasses import dataclass, field
@@ -295,13 +296,12 @@ def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[s
     return list(dict.fromkeys(out))
 
 
-def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
-    """Every name the bytes of a request (or several) address: the first head's Host lines and request line,
+def _line_names(wire: bytes) -> list[tuple[str, str]]:
+    """The names the bytes of a request (or several) address, read line by line: the first head's Host lines and request line,
     then every Host line / absolute-form request line after it (``body_names``)."""
     method, target, hosts = _split_head(wire)
     names = request_names(method, target, hosts)
-    raw = wire.encode("latin-1", "replace") if isinstance(wire, str) else bytes(wire)
-    raw = raw.lstrip(b"\r\n")
+    raw = wire.lstrip(b"\r\n")
     end = _blank_line_ends(raw, 1)
     if end and end[0] < len(raw):
         names += body_names(raw[end[0]:])
@@ -329,16 +329,15 @@ class PossibleRequest(NamedTuple):
     glued: bool         # something stands in front of it on its line
 
 
-def possible_requests(text: str) -> list[PossibleRequest]:
-    """Every place in ``text`` where a server could begin to read a request: a word that can be (or end in) a method, a
-    target behind it and ``HTTP/`` later on the line, or without a version an upper-case method in front of a path or a
-    full URL. Linear in the text."""
-    out, at = [], 0
-    for eol in [*_LINE_END.finditer(text), None]:
+def _request_starts(text: str) -> Iterator[tuple[int, int, str, int, int, bool]]:
+    """``possible_requests`` as offsets (method, end of the line, its name, target from / to, glued): a long line can hold
+    very many, and each one's target reaches to the end of it."""
+    at = 0
+    for eol in itertools.chain(_LINE_END.finditer(text), (None,)):
         end = eol.start() if eol else len(text)
         words = [(m.start(), m.group()) for m in _WORD.finditer(text, at, end)]
         last = next((i for i in range(len(words) - 1, 0, -1) if words[i][1][:5].upper() == "HTTP/"), None)
-        found, fallback = [], None
+        found, fallback = False, None
         for i in range(len(words) - 1):
             pos, word = words[i]
             nxt_at, nxt = words[i + 1]
@@ -347,30 +346,51 @@ def possible_requests(text: str) -> list[PossibleRequest]:
             if not tail or not versioned and len(tail) < 3 or i + 1 == last:
                 continue
             method = next((m for m in _METHODS if tail.upper().endswith(m)), tail)
-            r = PossibleRequest(pos + len(word) - len(method), end, method,
-                                text[nxt_at:words[last][0] if versioned else end].strip(_BLANKS), len(method) < len(word) or i > 0)
+            r = (pos + len(word) - len(method), end, method, nxt_at, words[last][0] if versioned else end,
+                 len(method) < len(word) or i > 0)
             if nxt[0] == "/" or "://" in nxt or method == "CONNECT" or nxt[0] == "*" and versioned:
-                found.append(r)
+                found = True
+                yield r
             elif versioned:
                 fallback = r
-        out += found or ([fallback] if fallback else [])
+        if fallback and not found:
+            yield fallback
         at = eol.end() if eol else end
-    return out
 
 
-def stream_requests(wire: bytes) -> list[tuple[str, PossibleRequest, bool]]:
+def possible_requests(text: str) -> Iterator[PossibleRequest]:
+    """Every place in ``text`` where a server could begin to read a request: a word that can be (or end in) a method, a
+    target behind it and ``HTTP/`` later on the line, or without a version an upper-case method in front of a path or a
+    full URL. One after the other: take no more than are needed."""
+    for start, end, method, frm, to, glued in _request_starts(text):
+        yield PossibleRequest(start, end, method, text[frm:to].strip(_BLANKS), glued)
+
+
+def stream_requests(wire: bytes) -> Iterator[tuple[str, PossibleRequest, bool]]:
     """(text, request in it, only after decoding?) for every request that can be read in ``wire``, as sent and in its
-    decoded parts (there only what the bytes as sent do not show)."""
-    text = wire.decode("latin-1")
-    out = [(text, r, False) for r in possible_requests(text)]
-    known = {text[r.start:r.end] for _t, r, _d in out}
+    decoded parts (there only what the bytes as sent do not show). One after the other, like ``possible_requests``."""
+    text, known = wire.decode("latin-1"), set()
+    for r in possible_requests(text):
+        known.add(text[r.start:r.end])
+        yield text, r, False
     for part in decoded_parts(wire):
         text = part.decode("latin-1")
         for r in possible_requests(text):
             if (line := text[r.start:r.end]) not in known:
                 known.add(line)
-                out.append((text, r, True))
-    return out
+                yield text, r, True
+
+
+_AUTHORITY = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://([^/?#]*)")
+
+
+def _request_authorities(text: str) -> Iterator[str]:
+    """The host every request that could begin in ``text`` names in its request line (a full URL, or CONNECT's target)."""
+    for _start, _end, method, frm, to, _glued in _request_starts(text):
+        if m := _AUTHORITY.match(text, frm, to):
+            yield m.group(1).strip(_BLANKS)
+        elif method == "CONNECT":
+            yield _WORD.match(text, frm, to).group()
 
 
 def _loose_hosts(text: str) -> list[str]:
@@ -389,14 +409,74 @@ def _loose_hosts(text: str) -> list[str]:
     return out
 
 
-def stream_names(wire: bytes) -> list[tuple[str, str]]:
-    """``wire_names`` for bytes sent as they are, plus the names of every request that could begin anywhere in them."""
-    names = wire_names(wire)
+def _hidden_names(wire: bytes, names: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """What a server could read as a name in ``wire`` by any reading, without the values in ``names``."""
     known = {v.strip(" \t") for _label, v in names}
-    more = [(f"request line {BODY_LABEL}", _target_name(r.method, r.target)) for _t, r, _d in stream_requests(wire)]
-    for text in (wire, *decoded_parts(wire)):
-        more += [(f"Host header {BODY_LABEL}", v) for v in _loose_hosts(text.decode("latin-1"))]
-    return names + [(label, v) for label, v in dict.fromkeys(more) if v is not None and v.strip(" \t") not in known]
+    more: dict[tuple[str, str], None] = {}
+    for part in itertools.chain((wire,), decoded_parts(wire)):
+        text = part.decode("latin-1")
+        more.update(((f"request line {BODY_LABEL}", v), None) for v in _request_authorities(text))
+        more.update(((f"Host header {BODY_LABEL}", v), None) for v in _loose_hosts(text))
+    return [(label, v) for label, v in more if v.strip(" \t") not in known]
+
+
+def stream_names(wire: bytes) -> list[tuple[str, str]]:
+    """Every name in bytes sent as they are, wherever in them a request or a ``Host`` line could begin."""
+    names = _line_names(wire)
+    return names + _hidden_names(wire, names)
+
+
+_PLAIN_LINE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+ [\x21-\x7e\x80-\xff]+ HTTP/1\.[01]")
+_PLAIN_HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[^\x00-\x08\x0a-\x1f\x7f]*")
+
+
+def _ordinary(line: str, headers: list[str], body: bytes, http2: bool = False) -> bool:
+    """Is it clear where this request ends? A well-formed head, no Transfer-Encoding, and the one Content-Length is the
+    length of the body. A server then reads the body as a whole, or (ignoring it) as requests from its first byte on: a
+    request in the middle of a line of it is text. ``http2``: the frames carry the length, a header for it is optional."""
+    if not _PLAIN_LINE.fullmatch(line) or not all(map(_PLAIN_HEADER.fullmatch, headers)):
+        return False
+    lengths = []
+    for h in headers:
+        name, _, value = h.partition(":")
+        name = name.lower().replace("_", "-")               # (some servers read the one as the other)
+        if name == "transfer-encoding":
+            return False
+        if name == "content-length":
+            lengths.append(value.strip(" \t"))
+    return lengths == [str(len(body))] or not lengths and (http2 or not body)
+
+
+def _ordinary_wire(raw: bytes) -> bool:
+    head, end, body = raw.partition(b"\r\n\r\n")
+    line, *headers = head.decode("latin-1").split("\r\n")
+    return bool(end) and _ordinary(line, headers, body)
+
+
+def requests_within(wire: bytes) -> int:
+    """How many requests a server may read in ``wire``: 1 in an ordinary one, else every place where one can begin."""
+    if _ordinary_wire(wire):
+        return 1
+    return max(sum(1 for _ in _request_starts(p.decode("latin-1"))) for p in itertools.chain((wire,), decoded_parts(wire)))
+
+
+def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
+    """Every name the bytes of a request (or several) address. In an ordinary request (``_ordinary``) a line of the body
+    counts when it is a Host line or a request line as a whole; in any other bytes a request can begin anywhere
+    (``stream_names``)."""
+    raw = wire.encode("latin-1", "replace") if isinstance(wire, str) else bytes(wire)
+    return _line_names(raw) if _ordinary_wire(raw) else stream_names(raw)
+
+
+def message_names(method: str, target: str, headers, body: Optional[bytes], http2: bool = False) -> list[tuple[str, str]]:
+    """``wire_names`` of a request that is given in parts."""
+    from blackwall import db
+    names = header_names(method, target, headers) + body_names(body or b"")
+    s = lambda x: (x if isinstance(x, (bytes, bytearray)) else db.wire_bytes(str(x))).decode("latin-1")      # noqa: E731
+    line, lines, body = f"{s(method)} {s(target)} HTTP/1.1", [f"{s(k)}: {s(v)}" for k, v in headers], body or b""
+    if _ordinary(line, lines, body, http2):
+        return names
+    return names + _hidden_names("\r\n".join([line, *lines, "", ""]).encode("latin-1") + body, names)
 
 
 def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
@@ -754,10 +834,7 @@ def _core_names(request) -> tuple[list[tuple[str, str]], str, int]:
     method = request.method.decode("latin-1") if isinstance(request.method, bytes) else str(request.method)
     target = url.target.decode("latin-1") if isinstance(url.target, bytes) else str(url.target)
     host = url.host.decode("latin-1") if isinstance(url.host, bytes) else str(url.host)
-    names = header_names(method, target, request.headers)
-    body = _stream_bytes(request.stream)
-    if body:
-        names += body_names(body)
+    names = message_names(method, target, request.headers, _stream_bytes(request.stream))
     port = url.port or {b"https": 443, "https": 443}.get(url.scheme, 80)
     if port in netguard.own_ports():        # behind an upstream proxy no address is dialled that netguard could judge
         names.append(("address", f"[{host}]:{port}" if ":" in host else f"{host}:{port}"))

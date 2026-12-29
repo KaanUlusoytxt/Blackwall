@@ -972,9 +972,10 @@ def race_single_packet(
         from blackwall import hostguard
         try:
             for r in group:
-                names = hostguard.header_names(r.get("method") or "GET", r.get("path") or "/", r.get("headers") or [])
+                # (H2 downgrade: a request in the body)
+                names = hostguard.message_names(r.get("method") or "GET", r.get("path") or "/", r.get("headers") or [],
+                                                r.get("body"), http2=True)
                 names.append((":authority", r.get("authority") or url_host(host)))
-                names += hostguard.body_names(r.get("body") or b"")      # H2 downgrade: a request in the body
                 hostguard.enforce(names, host, port)
         except hostguard.HostRefused as exc:
             return _finalize_race([], error=str(exc))

@@ -1,6 +1,7 @@
 """Cost and approval text of ``send_request``, ``run_intruder`` and the race tool, from the requests the engine builds."""
 from __future__ import annotations
 
+import itertools
 import re
 import uuid
 from typing import Optional
@@ -155,8 +156,9 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
         # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
-        # in the body or after a zero Content-Length): charge every request line found in it
-        cost = max(1, len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
+        # in the body or after a zero Content-Length): charge every request line found in it, and every place where one
+        # can begin when it is not clear where the body ends
+        cost = max(1, hostguard.requests_within(wire), len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
     else:
         headers = _as_sent(plan["headers"], plan["body"])
         import httpx
@@ -382,12 +384,12 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
         raise RuleRefused("these bytes switch to HTTP/2, whose frames cannot be judged")
     if any(len(p) > 16 * AGENT_MAX_RAW_BYTES for p in parts):
         raise RuleRefused("a compressed part is too large once unpacked to be judged")
-    found = hostguard.stream_requests(wire)
+    found = list(itertools.islice(hostguard.stream_requests(wire), AGENT_MAX_RAW_REQUESTS + 1))
     if not found:
         raise RuleRefused("no HTTP request line can be read in these bytes")
     if len(found) > AGENT_MAX_RAW_REQUESTS:
-        raise RuleRefused(f"{len(found)} requests can be read in these bytes; an agent's raw send may hold at most "
-                          f"{AGENT_MAX_RAW_REQUESTS}")
+        raise RuleRefused(f"more than {AGENT_MAX_RAW_REQUESTS} requests can be read in these bytes; that is the most an agent's "
+                          "raw send may hold")
     try:
         text = wire.decode("utf-8")
     except UnicodeDecodeError:
