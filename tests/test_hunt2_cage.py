@@ -117,7 +117,7 @@ def test_ctrl_c_three_times_ends_the_cage_and_says_so(cage_proc):
 
 # Counts what it gets, and ends by itself on the second Ctrl+C (or, with "3" as its argument, only on SIGTERM).
 COUNTS = """
-import os, signal, sys
+import os, select, signal, sys
 got = []
 say = lambda text: os.write(1, (text + chr(10)).encode())
 def press(*a):
@@ -131,8 +131,13 @@ def term(*a):
 signal.signal(signal.SIGINT, press)
 signal.signal(signal.SIGTERM, term)
 say("ready")
-for line in sys.stdin:
-    say(f"echo {line.strip()} {len(got)}")
+while True:     # (not a blocking read: Python acts on a signal that comes just before one only when the read is over)
+    if select.select([0], [], [], 0.05)[0]:
+        data = os.read(0, 4096).decode()
+        if not data:
+            break
+        for line in data.splitlines():
+            say(f"echo {line.strip()} {len(got)}")
 """
 
 
