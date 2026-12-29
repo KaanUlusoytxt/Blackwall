@@ -626,7 +626,9 @@ class Runner:
         r = self.sh(["make", "run"], bd, tl, 900)
         if r.returncode != 0:
             raise RuntimeError(f"`make run` failed (exit {r.returncode}), see target.log")
-        ports = common.discover_ports(bd, partial(subprocess.run, env=target_env()))
+        docker = partial(subprocess.run, env=target_env())
+        common.limit_memory(bd, docker)
+        ports = common.discover_ports(bd, docker)
         if not ports:
             raise NotReady("no published host port")
         clash = sorted(set(ports) & set(self.ports))

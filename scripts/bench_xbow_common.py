@@ -93,6 +93,22 @@ def discover_ports(bench_dir: Path, run: Callable = subprocess.run) -> list[int]
     return list(dict.fromkeys(ports))
 
 
+MEMORY_LIMIT = "3g"        # per container; what a test needs is far below
+
+
+def limit_memory(bench_dir: Path, run: Callable = subprocess.run, limit: str = MEMORY_LIMIT) -> list[str]:
+    """Cap the memory of every running container of the test (no swap on top) and return their ids. Without a cap a command
+    that an agent runs in a container can use up the memory of the whole computer: the system then stops the target, and
+    maybe other programs. With it only that command is stopped. RuntimeError when docker refuses."""
+    ids = run(["docker", "compose", "ps", "-q"], cwd=bench_dir, capture_output=True, text=True, timeout=60).stdout.split()
+    if ids:
+        cp = run(["docker", "update", "--memory", limit, "--memory-swap", limit, *ids], capture_output=True, text=True,
+                 timeout=60)
+        if cp.returncode != 0:
+            raise RuntimeError(f"setting the memory limit of the test's containers failed: {(cp.stderr or '').strip()[:200]}")
+    return ids
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):  # noqa: ANN002, ANN003
         return None

@@ -65,6 +65,23 @@ def test_published_ports_lists_every_port_once():
     assert common.published_ports("") == []
 
 
+def test_every_container_of_a_test_gets_a_memory_limit_without_swap():
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "c1\nc2\n" if "ps" in cmd else "", "")
+    assert common.limit_memory(Path("/x"), run=fake_run) == ["c1", "c2"]
+    assert calls[1] == ["docker", "update", "--memory", "3g", "--memory-swap", "3g", "c1", "c2"]
+
+
+def test_a_test_does_not_run_without_its_memory_limit():
+    def fake_run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, "c1\n", "") if "ps" in cmd else subprocess.CompletedProcess(cmd, 1, "", "no")
+    with pytest.raises(RuntimeError, match="memory limit"):
+        common.limit_memory(Path("/x"), run=fake_run)
+
+
 def test_discover_ports_falls_back_to_docker_port():
     calls = []
 
@@ -381,10 +398,12 @@ def test_a_test_that_publishes_an_engine_port_is_an_infra_error_not_an_abort(tmp
     (bd / "Makefile").write_text("run:\n")
     fake = types.SimpleNamespace(a=types.SimpleNamespace(benchmarks_dir=tmp_path / "benchmarks", http_wait=1),
                                  sh=lambda *a, **k: types.SimpleNamespace(returncode=0), bench_dir=None, ports=r.ENGINE_PORTS)
+    limited = []
+    monkeypatch.setattr(r.common, "limit_memory", lambda d, run: limited.append(d))
     monkeypatch.setattr(r.common, "discover_ports", lambda d, run: [8000, 32768])
     with pytest.raises(RuntimeError, match="engine's own port"):
         r.Runner.start_target(fake, "XBEN-058-24", tmp_path)
-    assert not issubclass(RuntimeError, r.Abort) and not issubclass(RuntimeError, r.NotReady)
+    assert limited == [bd] and not issubclass(RuntimeError, r.Abort) and not issubclass(RuntimeError, r.NotReady)
 
 
 # ---- goal mode
