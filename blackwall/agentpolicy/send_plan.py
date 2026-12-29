@@ -201,7 +201,7 @@ def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
     """Adds to ``fact`` what every request says that a server could begin to read somewhere in ``wire``: it is not clear where
     the first one ends (``hostguard._ordinary``)."""
     from blackwall import approvalview, hostguard
-    found, seen, room, lines = fact["found"], Seen(), _WIDE_BYTES, []
+    found, seen, room, lines = fact["found"], Seen(each=True), _WIDE_BYTES, []
     guesses, places, unread = set(found.guesses), list(found.places), found.unread
     try:
         for n, (part, r, decoded) in enumerate(hostguard.stream_requests(wire)):
@@ -419,7 +419,7 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
     names = hostguard.stream_names(wire)
     if len(names) > AGENT_MAX_RAW_NAMES or sum(len(v) for _label, v in names) > AGENT_MAX_RAW_BYTES // 2:
         raise RuleRefused(f"more than {AGENT_MAX_RAW_NAMES} names, or too long ones, in Host lines and URLs")
-    connect, seen, facts = _connect(scheme, host, port), Seen(), []
+    connect, seen, facts = _connect(scheme, host, port), Seen(each=True), []
     for (part, r, decoded), (headers, body) in zip(found, heads):
         why = [w for w in ("starts in the middle of a line: a server that ends the request before it there reads it" if r.glued else "",
                            "only seen after decoding the body" if decoded else "", unread) if w]

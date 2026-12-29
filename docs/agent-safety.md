@@ -90,8 +90,10 @@ This is for all agent sends (`send_request`, `run_intruder` with its payloads in
 - **Clear length** (one fitting `Content-Length`, a well-formed head): text in a body is text. Only a line that is a request line
   *as a whole* counts (`DELETE /admin/1 HTTP/1.1`, also with a bare CR or VT for the spaces; or `GET /path` alone), because a server
   that does not read the body answers it. Its host must be in the scope, `unsafe_methods` and the conduct rules look at it, and it
-  stands on the card; it is not charged. More than 5000 such lines count as a name outside the scope. So a plain text with an HTTP example on lines of its own can ask for an approval or
-  be refused; the same example inside JSON, in quotes, in a log line or behind other words is not affected.
+  stands on the card; it is not charged. Such a request can have a body of its own, and the next one stands right behind its last
+  byte. So behind the first such line a request is looked for in the middle of a line too (`x=1DELETE /admin/1 HTTP/1.1`). What cannot be read there
+  (more than about 1600 lines that are requests, or more than 2 MB) counts as a name outside the scope. So a plain text with an HTTP example on lines of its own can ask for an approval or
+  be refused; without such a line the same example inside JSON, in quotes, in a log line or behind other words is not affected.
 - **No clear length** (`Transfer-Encoding`, a wrong or repeated length, a malformed head): a request can begin anywhere. More than
   200 requests, 200 names, 1000 header lines, 64 empty lines or 2 MB (also once decoded) are refused: that is too much to judge.
 - **One large call at a time.** While a call of more than 64 KB (with what is unpacked from it) is taken in and judged, another such call of

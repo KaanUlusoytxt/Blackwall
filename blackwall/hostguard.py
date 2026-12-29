@@ -458,7 +458,7 @@ def _loose_target(text: str, frm: int = 0, to: Optional[int] = None) -> Optional
 
 _B, _T = f"[{_BLANKS}]", "[" + re.escape(_TOKEN_CHARS) + "]"
 _NOT_B = f"[^{_BLANKS}]"
-_BLANK_RUN = re.compile(f"{_B}*+")
+_BLANK, _BLANK_RUN = re.compile(_B), re.compile(f"{_B}*+")
 _HTTP_WORD = re.compile(rf"(?<!{_NOT_B})HTTP/", re.IGNORECASE)
 _KNOWN = "(?i:" + "|".join(_METHODS) + ")"
 # the end of a word that can be a method, in front of what can be a target; ``HTTP/`` stands behind it on the line ...
@@ -489,11 +489,11 @@ def _starts_by(text: str, line_end, http: list[int], bare: list[int], looks: _Lo
             return max(lo, text.rfind("\r\n", lo, at) + 2)
         return max(lo, *(text.rfind(c, lo, at) + 1 for c in _ENDS[line_end]))
 
-    def found(word_from: int, word_to: int, lo: int, end: int, to: int) -> tuple[int, int, str, int, int, bool]:
+    def found(word_from: int, word_to: int, text_from: int, end: int, to: int) -> tuple[int, int, str, int, int, bool]:
         method = text[max(word_from, word_to - 7):word_to].upper()
         method = next((m for m in _METHODS if method.endswith(m)), None) or text[word_from:word_to]
         start = word_to - len(method)
-        return start, end, method, _BLANK_RUN.match(text, word_to).end(), to, start > _BLANK_RUN.match(text, lo).end()
+        return start, end, method, _BLANK_RUN.match(text, word_to).end(), to, start > text_from
     lo = n = 0
     while n < len(http):
         looks.one()
@@ -502,14 +502,15 @@ def _starts_by(text: str, line_end, http: list[int], bare: list[int], looks: _Lo
         end = eol.start() if eol else len(text)
         n = bisect.bisect_left(http, end)
         to, none = http[n - 1], True                        # (the last one on the line)
+        text_from = _BLANK_RUN.match(text, lo).end()
         for m in _VERSIONED.finditer(text, lo, to):
             none = False
             looks.one()
-            yield found(*m.span(), lo, end, to)
+            yield found(*m.span(), text_from, end, to)
         if none and (m := _ANY_KNOWN.search(text, lo, to) or _ANY_WORD.search(text, lo, to)):
-            yield found(*m.span(), lo, end, to)
+            yield found(*m.span(), text_from, end, to)
         lo = eol.end() if eol else end
-    lo = end = after = 0
+    lo = end = after = text_from = 0
     for at in bare:
         looks.one()
         if at < after or line_end.search(text, at, _BLANK_RUN.match(text, at).end()):
@@ -519,13 +520,14 @@ def _starts_by(text: str, line_end, http: list[int], bare: list[int], looks: _Lo
             eol = line_end.search(text, at)
             end = eol.start() if eol else len(text)
             n = bisect.bisect_left(http, end)
+            text_from = _BLANK_RUN.match(text, lo).end()
         if n and http[n - 1] > at:                          # it has a version: seen above
             after = http[n - 1]
             continue
         word = at
         while word > lo and text[word - 1] in _UPPER:
             word -= 1
-        yield found(word, at, lo, end, end)
+        yield found(word, at, text_from, end, end)
 
 
 def _request_starts(text: str) -> Iterator[tuple[int, int, str, int, int, bool]]:
@@ -683,9 +685,27 @@ _WHOLE_LINES = {_LINE_END: _whole_line(r"[\r\n]", _blanks_but("\r\n"), r"[\r\n]"
                 _ODD_LINE_END: _whole_line(f"[{_ODD_ENDS}]", _blanks_but(_ODD_ENDS), f"[{_ODD_ENDS}]")}
 
 
-def whole_line_requests(text: str) -> Iterator[tuple[int, int, str, str]]:
+_MAX_LINE = 1 << 16         # no server reads a longer request line
+
+
+@functools.lru_cache(maxsize=4)     # (asked for the names and for the conduct rules)
+def _starts_behind(text: str) -> tuple[list[tuple], Optional[str]]:
+    """(``_request_starts``, why not all of them were read)."""
+    out: list[tuple] = []
+    if len(text) > MAX_UNCLEAR:
+        return out, f"more than {MAX_UNCLEAR} bytes behind a line that is a request"
+    try:
+        for r in _request_starts(text):
+            out.append(r)
+    except TooMuchPacked as exc:
+        return out, str(exc)
+    return out, None
+
+
+def whole_line_requests(text: str, behind: bool = True) -> Iterator[tuple[int, int, str, str]]:
     """(start, end, method, target) of every line that is a request line as a whole, in one of the ``_readings``: a server that
-    does not read a body answers it."""
+    does not read a body answers it. ``behind``: then also every request that can begin behind the first of them, in the
+    middle of a line too: that one can have a body, and the next stands right behind its last byte. Raises TooMuchPacked."""
     seen: set[int] = set()
     for line_end in _readings(text):
         for rx, sign in zip(_WHOLE_LINES[line_end], ("HTTP/", "GET")):
@@ -693,6 +713,19 @@ def whole_line_requests(text: str) -> Iterator[tuple[int, int, str, str]]:
                 if m.start("method") not in seen:
                     seen.add(m.start("method"))
                     yield m.start("method"), m.end("target"), m["method"], m["target"]
+    if not seen or not behind:
+        return
+    first = min(seen)
+    rest = text[first:]
+    starts, too_much = _starts_behind(rest)
+    for start, end, method, frm, to, _glued in starts:
+        if first + start in seen:
+            continue
+        target = rest[frm:min(to, frm + _MAX_LINE)].strip(_BLANKS)
+        if to < end or method == "GET" and not _BLANK.search(target):       # (without a version: as in ``_whole_line``)
+            yield first + start, first + to, method, target
+    if too_much:
+        raise TooMuchPacked(too_much)
 
 
 def _whole_line_names(text: str, where: str) -> list[tuple[str, str]]:
@@ -701,15 +734,17 @@ def _whole_line_names(text: str, where: str) -> list[tuple[str, str]]:
         return target if method.upper() == "CONNECT" else _loose_target(target)
     found: dict[str, None] = {}
     lines, more = 0, []
-    for _start, _end, method, target in whole_line_requests(text):
-        lines += 1
-        if lines > _MAX_LOOKS:
-            more = [(f"a part {where} that was not read", f"(more than {_MAX_LOOKS} lines that are requests)")]
-            break
-        if (v := name(method, target)) is not None:
-            found[v] = None
-            if len(found) > MAX_NAMES:
-                break
+    try:
+        for _start, _end, method, target in whole_line_requests(text):
+            lines += 1
+            if lines > _MAX_LOOKS:
+                raise TooMuchPacked(f"more than {_MAX_LOOKS} lines that are requests")
+            if (v := name(method, target)) is not None:
+                found[v] = None
+                if len(found) > MAX_NAMES:
+                    break
+    except TooMuchPacked as exc:
+        more = [(f"a part {where} that was not read", f"({exc})")]
     out = [(f"request line {where}", v) for v in found] + more
     if lines:
         try:

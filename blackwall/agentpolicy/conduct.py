@@ -200,7 +200,8 @@ def _read(kind: str, piece) -> Read:
 class Seen:
     """The pieces already read for one call. It holds what the requests hold, so it lives no longer than the call's plan."""
 
-    def __init__(self) -> None:
+    def __init__(self, each: bool = False) -> None:
+        self.each = each            # the plan gives every request that can begin in the bytes on its own
         self.kinds: dict[str, tuple[set, dict]] = {}
         self.size = 0
 
@@ -495,7 +496,13 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
     unread = None
     text = body[:MAX_BODY].decode("latin-1")
     # a server that does not read the body (or was sent more than one request) answers each of these lines
-    lines = sorted(islice(hostguard.whole_line_requests(text), 101))
+    lines: list = []
+    try:
+        for r in islice(hostguard.whole_line_requests(text, behind=not seen.each), 101):
+            lines.append(r)
+    except hostguard.TooMuchPacked:
+        unread = _TOO_MUCH
+    lines.sort()
     for (_start, at, verb, target), end in zip(lines[:100], [*(n[0] for n in lines[1:]), len(text)]):
         try:
             pairs, rest = hostguard.raw_head(text[at:end])

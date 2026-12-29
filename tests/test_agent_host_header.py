@@ -953,6 +953,89 @@ def test_such_a_line_in_a_recorded_request_is_judged_when_an_agent_replays_it(hl
     assert not [q for q in hlab.inn.requests[mark:] if b"foreign.test" in q]
 
 
+# -- ... and what stands right behind the body of such a request --------------------------------------------------
+INNER = "POST /a HTTP/1.1\r\nContent-Length: 3\r\n\r\nx=1"
+
+
+@pytest.mark.parametrize("tool", ["send_request", "run_intruder", "race_run"])
+def test_a_request_behind_the_body_of_an_inner_request_is_judged(tool):
+    for line in _lines("DELETE", "/admin/1", "HTTP/1.1"):
+        d = _judge(tool, INNER + line + "\r\n\r\n")
+        assert "unsafe_method" in d["categories"] and "DELETE /admin/1" in "\n".join(d["detail"]), repr(line)
+    for line in ("GET /f?url=http://169.254.169.254/ HTTP/1.1", "GET /f?url=http://169.254.169.254/"):
+        assert "internal_address" in _judge(tool, INNER + line + "\r\n\r\n")["categories"], line
+    logins = "".join(f"POST /login HTTP/1.1\r\nContent-Length: 11\r\n\r\npassword={i}" for i in range(10, 70))
+    assert len(_judge(tool, logins)["guesses"]) >= 60
+    # what is put in between does not hide it: it is found, or the call is not taken as read
+    for filler in ("HTTP/ " * 6000, "HTTP/\n" * 6000, "GET /b " * 6000, " " * 6000):
+        d = _judge(tool, INNER + filler + "DELETE /admin/1 HTTP/1.1\r\n\r\n")
+        assert "unsafe_method" in d["categories"], filler[:7]
+
+
+@pytest.mark.parametrize("behind", [
+    "GET http://foreign.test/ HTTP/1.1\r\n\r\n", "GET\rhttp://foreign.test/\rHTTP/1.1\r\n\r\n", "GET @foreign.test/ HTTP/1.1\r\n\r\n",
+    "GET http://foreign.test/\r\n", "CONNECT foreign.test:443 HTTP/1.1\r\n\r\n", "GET /b HTTP/1.1\r\nHost: foreign.test\r\n\r\n",
+    "GET /b HTTP/1.1\r\nX: a\x0bHost: foreign.test\r\n\r\n", "HTTP/\n" * 6000 + "GET http://foreign.test/ HTTP/1.1\r\n\r\n"])
+def test_its_name_must_be_in_the_scope(hlab, behind):
+    from test_agent_policy_review import _set_policy
+    _set_policy(hlab.api, approval={k: "allow" for k in ("unsafe_methods", "password_guess", "internal_address", "race")})
+    body = INNER + behind
+    r = hlab.api.post("/api/repeater/send", json=_call(body, url=hlab.url, headers=[]))
+    assert r.status_code == 403 or "Blocked by Blackwall" in (r.json().get("error") or ""), r.text
+    _intruder(hlab.api, f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\n§a§", [body], host="127.0.0.1", port=hlab.inn.port)
+    _allow_race(hlab.api)
+    hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "count": 1, "timeout": 2,
+                                         "request": f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\n{body}"})
+    assert not hlab.inn.requests
+    fid = hlab.api.human.post("/api/repeater/send", json=_call(body, url=hlab.url, headers=[["Cookie", "s=1"]])).json()["id"]
+    mark = len(hlab.inn.requests)
+    assert mark == 1
+    _authz(hlab, fid)
+    try:
+        _replay_as_agent(hlab, fid, "o")
+    except proof.Stop:
+        pass
+    assert len(hlab.inn.requests) == mark
+
+
+def test_the_authz_plan_reads_it_too(hlab):
+    from test_agent_policy_review import _set_policy
+    _set_policy(hlab.api, approval={"unsafe_methods": "ask"})
+    for body, status in ((INNER.replace("POST", "GET") + "DELETE /admin/1 HTTP/1.1\r\n\r\n", 428), (INNER.replace("POST", "GET"), 200)):
+        fid = hlab.api.human.post("/api/repeater/send", json={"url": hlab.url, "headers": [["Cookie", "s=1"]], "body_text": body}).json()["id"]
+        r = hlab.api.post("/api/authz", json={"flow_ids": [fid], "unauth": True, "low_headers": "Cookie: s=low"})
+        assert r.status_code == status, r.text
+
+
+def test_a_raw_send_does_not_count_it_twice():
+    """There every request that can begin in the bytes is a request of the plan already."""
+    import base64
+    import json
+    wire = f"POST / HTTP/1.1\r\nHost: a.test\r\nContent-Length: 9\r\n\r\n{INNER}DELETE /admin/1 HTTP/1.1\r\n\r\n"
+    d = agentpolicy.describe("raw_send", "POST", "/api/raw/send", "", json.dumps({"host": "a.test", "port": 80, "payloads_base64": [base64.b64encode(wire.encode()).decode()]}).encode())
+    assert d["cost"] == 3 and d["summary"]["methods"] == {"DELETE": 1, "POST": 2}
+
+
+@pytest.mark.parametrize("unit", ["HTTP/ ", "HTTP/\n", "GET /a ", "x DELETE /a HTTP/1.1\n", "x\rGET\r/a\rHTTP/1.1\r", "CONNECT ", "a ", "x\x0bGET /a\x0b", "GET /a\n"])
+def test_looking_behind_an_inner_request_is_bounded(monkeypatch, unit):
+    """Counted in places looked at and in scans, not in seconds."""
+    looks, scans, one, starts = [0], [], hostguard._Looks.one, hostguard._request_starts
+
+    def count(self):
+        looks[0] += 1
+        one(self)
+    monkeypatch.setattr(hostguard._Looks, "one", count)
+    monkeypatch.setattr(hostguard, "_request_starts", lambda text: scans.append(len(text)) or starts(text))
+    hostguard._starts_behind.cache_clear()
+    for size in (1 << 19, 3 << 20):
+        looks[0], scans[:] = 0, []
+        _judge("send_request", INNER + unit * (size // len(unit)))
+        # one for the names and the conduct rules (these read at most their first megabyte)
+        assert looks[0] <= 3 * (hostguard._MAX_LOOKS + 1) and len(scans) <= 1 and sum(scans) <= hostguard.MAX_UNCLEAR
+    names = [v for _l, v in hostguard.body_names(INNER + "a" * hostguard.MAX_UNCLEAR)]
+    assert any("behind a line that is a request" in v for v in names)
+
+
 HTTP_TEXT = "GET http://foreign.test/ HTTP/1.1"
 
 
@@ -960,7 +1043,7 @@ HTTP_TEXT = "GET http://foreign.test/ HTTP/1.1"
     '{"log": "DELETE /a HTTP/1.1\\r\\nHost: foreign.test", "q": "mutation { a }"}', "note=DELETE /a HTTP/1.1&b=2", f"see {HTTP_TEXT}\nfor more",
     f'1.2.3.4 - - "{HTTP_TEXT}" 200\n' * 50, "> DELETE /a HTTP/1.1\n> X: y\n", "- DELETE /users/1\n- PUT /users/1\nDELETE /users/1\n", "NOTE me@foreign.test\n",
     "It needs plain HTTP/1.1 here\nplain HTTP/1.1\n", "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nsee DELETE /a HTTP/1.1\r\n--b--\r\n",
-    "GET\r\n/a\r\nHTTP/1.1\r\n", "Lorem GET it /now ipsum\n" * 40000])
+    "GET\r\n/a\r\nHTTP/1.1\r\n", f"x=1{HTTP_TEXT}\r\nHello\r\n\r\nx=1DELETE /a HTTP/1.1\r\n", "Lorem GET it /now ipsum\n" * 40000])
 def test_other_text_with_http_in_it_stays_free(body):
     for tool in ("send_request", "race_run"):
         d = _judge(tool, body)
@@ -1039,13 +1122,15 @@ def test_a_body_of_very_many_requests_is_refused_after_a_bounded_look(monkeypatc
 def test_very_many_request_lines_in_an_ordinary_body_are_not_read_to_the_end(monkeypatch):
     seen, every = [0], hostguard.whole_line_requests
 
-    def count(text):
-        for r in every(text):
+    def count(text, **kw):
+        for r in every(text, **kw):
             seen[0] += 1
             yield r
     monkeypatch.setattr(hostguard, "whole_line_requests", count)
     names = lambda n: [v for _l, v in hostguard.body_names("GET /a HTTP/1.1\r\n" * n)]      # noqa: E731
-    assert names(hostguard._MAX_LOOKS) == []
+    # (what stands behind the first line is looked at too: up to three looks for a line)
+    assert names(hostguard._MAX_LOOKS // 3) == []
+    assert "places to look at" in names(hostguard._MAX_LOOKS // 3 + 1)[0]
     seen[0] = 0
     assert "that are requests" in names(100_000)[0] and seen[0] == hostguard._MAX_LOOKS + 1
 
