@@ -579,7 +579,7 @@ def test_an_older_settings_file_asks():
 def test_the_hunt_writes_the_counts_down(tmp_path, capsys):
     (tmp_path / "work").mkdir()
     rules = {"password_guess": {"allowed": 0, "asked": 2, "refused": 1}, "race": {"allowed": 3, "asked": 0, "refused": 0}}
-    run = hunt.finish({"model": "m"}, tmp_path, 1, {"requests": {"used": 1, "limit": 2}, "blocked": 1, "rules": rules})
+    run = hunt.finish({"model": "m", "provider": "anthropic"}, tmp_path, 1, {"requests": {"used": 1, "limit": 2}, "blocked": 1, "rules": rules})
     assert json.loads((tmp_path / "run.json").read_text())["engine"]["rules"] == rules == run["engine"]["rules"]
     hunt._summary(run, tmp_path)
     err = capsys.readouterr().err
