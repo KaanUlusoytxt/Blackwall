@@ -7,11 +7,13 @@ import datetime
 import gzip
 import json
 import pickle
+import random
 import shutil
 import subprocess
 import time
 import tracemalloc
 import types
+import zlib
 from pathlib import Path
 from urllib.parse import quote, quote_plus, unquote_plus
 
@@ -193,6 +195,8 @@ _ARGS = b"cos\nsystem\nq\1(" + b"N" * 90_000 + b"tq\0"
 @pytest.mark.parametrize("data", [
     _names(11_000, 150_000), b"\x80\x04" + _BIG + b"(h\0h\0h\0h\0h\0tq\1" + b"h\1h\1R0" * 60_000 + b"N.", b"\x80\x04" + _ARGS + b"h\1h\0R0" * 20_000 + b"N.",
     b"\x80\x04" + _ARGS + b"h\1h\0\x81" * 20_000 + b".", b"\x80\x04" + _BIG + b"}(" + b"".join(b"\x8c\x04%04xh\0" % i for i in range(20_000)) + b"u.",
+    b"\x80\x04B\x80\x1a\6\0" + b"\xff" * 400_000 + b"q\0](" + b"h\0" * 3000 + b"e.", b"\x80\x04B\x80\x1a\6\0" + b"\xff" * 400_000 + b"q\0}(" + b"h\0N" * 3000 + b"u.",
+    b"\x80\x04B\x80\x1a\6\0" + b"\xff" * 400_000 + b"q\0(" + b"h\0" * 20 + b"tq\1cos\nsystem\nq\2" + b"h\2h\1R0" * 3000 + b"N.",
     b"\x80\x04](" + b"N" * 50_000 + b"eq\0}(" + b"".join(b"\x8c\x04%04xh\0" % i for i in range(20_000)) + b"u."])
 def test_a_small_pickle_cannot_use_much_memory_or_time(data):
     """One large value named again and again in two bytes: 31 KB of text took 1.6 GB."""
@@ -447,6 +451,39 @@ def test_ordinary_large_objects_ask_nothing():
     assert not _look(body=b"d=" + quote(_b64(php(4000))).encode())[0].unread
     for data in (php(2000), pickle.dumps([str(i) for i in range(6000)]), pickle.dumps(list(range(9000)))):
         assert not _look(body=data)[0].unread and not _look(body=b"d=" + quote(_b64(data)).encode())[0].unread
+
+
+BROKEN_PHP = ['O:4:"User":1:{s:4:"name";s:3:"wiener";}', 'O:4:"User":2:{s:8:"username";s:6:"wiener";s:12:"access_token";s:32:"FUZZ";}', 'a:1:{s:4:"name";s:6:"wie',
+              "i:1;i:2;i:3;i:4;i:5;", "N;N;N;N;N;"]
+
+
+@pytest.mark.parametrize("text", BROKEN_PHP)
+def test_php_that_cannot_be_read_asks_nothing_by_itself(agent, scope, text):  # noqa: F811
+    for v in (text, _b64(text), build("php", class_name="A", fields={"x": _b64(text)})["forms"]["base64"]):
+        r = agent.post("/api/repeater/send", json={"method": "GET", "url": f"{scope.origin}/", "headers": [["Cookie", f"s={quote(v)}"]]})
+        assert r.status_code == 200, v
+
+
+def test_an_internal_address_in_php_that_cannot_be_read_still_asks(agent, scope):  # noqa: F811
+    inside = build("pickle", proof="command", command="curl http://10.1.2.3/")["forms"]["base64"]
+    for text in ('O:4:"User":1:{s:3:"url";s:3:"http://10.1.2.3/";}', 'a:1:{s:4:"addr";s:99:"nc 10.1.2.3 80', f'O:4:"User":1:{{s:1:"d";s:3:"{inside}";}}',
+                 f'N;s:{len(inside)}:"{inside}";', f"!!python/object:a.B\nd: {inside}\n"):
+        r = agent.post("/api/repeater/send", json={"method": "GET", "url": f"{scope.origin}/", "headers": [["Cookie", f"s={quote(_b64(text))}"]]})
+        assert r.status_code == 428, text
+
+
+def test_what_follows_a_php_value_is_read_too():
+    for text in ('N;a:1:{s:8:"password";s:1:"z";}', 'N;i:1;i:2;i:3;i:4;a:1:{s:8:"password";s:1:"z";}tail', "N;" + _b64('a:1:{s:8:"password";s:1:"z";}')):
+        assert _look(headers=FORM, body=b"d=" + quote(_b64(text)).encode())[0].guesses, text
+        assert inner(text)[0] == inner(_b64(text))[0]
+
+
+def test_a_large_packed_value_that_begins_with_another_wrapping_asks():
+    noise = random.Random(1).randbytes(300_000)
+    data = pickle.dumps({"a": noise, "u": "10.0.0.5"}, 4)
+    php = b'a:1:{s:1:"u";s:300008:"10.0.0.5' + b"a" * 300_000 + b'";}'
+    for packed in (base64.b64encode(data), base64.encodebytes(data), gzip.compress(data), zlib.compress(data), quote(data).encode(), base64.b64encode(php), quote(php).encode()):
+        assert _look(body=b"d=" + quote(_b64(gzip.compress(packed))).encode())[0].unread and _look(body=gzip.compress(packed))[0].unread
 
 
 P4 = pickle.dumps(_Touches("curl 10.0.0.5"), 4)

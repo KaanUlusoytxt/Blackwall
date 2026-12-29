@@ -79,6 +79,12 @@ def _clip(s: str, n: int = MAX_TEXT) -> str:
     return s if len(s) <= n else s[:n] + f"... ({len(s)} characters)"
 
 
+def _shown(s: str, n: int = MAX_TEXT) -> str:
+    """``_clip`` and ``_safe``, cut first: a pickle can show one large value on thousands of lines."""
+    t = _safe(s[:n])
+    return t if len(s) <= n and len(t) <= n else t[:n] + f"... ({len(s)} characters)"
+
+
 def _walk(row, kids, root) -> Iterator[dict]:
     """The lines of a tree, parents first. ``kids(node)``: its (what ``row`` needs to know, node) one after the other, so that
     nothing is made for lines that nobody asks for."""
@@ -659,9 +665,9 @@ def _is_pickle(data: bytes, cut: bool = False) -> bool:
 def _py_row(node: _Py, path: list, name: str, holds_itself: Optional[bool]) -> dict:
     row: dict = {"path": path, "name": name, "type": node.kind}
     if node.cls:
-        row["class"] = _clip(_safe(node.cls), 300)
+        row["class"] = _shown(node.cls, 300)
     if node.text or node.kind in ("string", "bytes"):
-        row["value"] = _clip(_safe(node.text))
+        row["value"] = _shown(node.text)
     if node.items is not None:
         row["count"] = len(node.items)
         if holds_itself:
@@ -672,7 +678,7 @@ def _py_row(node: _Py, path: list, name: str, holds_itself: Optional[bool]) -> d
 def _py_kids(node: _Py, above: tuple) -> Iterator[tuple]:
     if id(node) not in above:
         for i, (k, v) in enumerate(node.items or ()):
-            name = _clip(_safe(k or str(i)), 200)
+            name = _shown(k or str(i), 200)
             yield name, name, id(v) in above or v is node, v
 
 
@@ -741,14 +747,14 @@ def _json_row(node: Any, path: list, name: str, _extra) -> dict:
     if isinstance(node, (dict, list)):
         return row | {"type": "object" if isinstance(node, dict) else "array", "count": len(node)}
     if isinstance(node, str) and node.startswith(_NODE_MARK):
-        return row | {"type": "function", "value": _clip(_safe(node[len(_NODE_MARK):])), "called": node.rstrip("; \t\r\n").endswith(")")}
+        return row | {"type": "function", "value": _shown(node[len(_NODE_MARK):]), "called": node.rstrip("; \t\r\n").endswith(")")}
     return row | {"type": {str: "string", bool: "bool", type(None): "null"}.get(type(node), "number"),
-                  "value": _clip(_safe(node if isinstance(node, str) else json.dumps(node)))}
+                  "value": _shown(node if isinstance(node, str) else json.dumps(node))}
 
 
 def _json_kids(node: Any, _above: tuple) -> Iterator[tuple]:
     for k, v in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
-        name = _clip(_safe(str(k)), 200)
+        name = _shown(str(k), 200)
         yield name, name, None, v
 
 
@@ -920,7 +926,7 @@ def read(text: str, edits: Optional[list[dict]] = None) -> dict:
     elif fmt == "pickle":
         p = _pickle_read(data if data[:1] == b"\x80" else data.lstrip(b" \t\r\n"))
         out |= {"version": f"protocol {p['protocol']}", "classes": _once(_safe(n) for n in p["names"])}
-        out["calls"] = [{"callable": _clip(_safe(name), 200), "args": [_clip(_safe(a.text or a.kind), 300) for a in args[:20]]} for name, args in p["calls"]]
+        out["calls"] = [{"callable": _shown(name, 200), "args": [_shown(a.text or a.kind, 300) for a in args[:20]]} for name, args in p["calls"]]
         if p["error"]:
             out |= {"error": f"the pickle breaks off: {p['error']}", "error_tr": f"pickle yarıda kesiliyor: {p['error']}"}
         notes += ["calls"] * bool(p["calls"]) + ["trailing"] * (p["end"] is not None and bool(data.lstrip(b" \t\r\n")[p["end"]:].strip()))
@@ -949,7 +955,7 @@ _RUN = re.compile(rb"[\x20-\x7e]{6,}")
 _VERSION = re.compile(rb"Version=\d+(?:\.\d+){1,3}")
 _B64 = rb"[A-Za-z0-9+/_\-]"
 # How data begins that may be serialized: a cheap look before everything else. The last two: Base64 (also in lines) and URL encoding.
-_WORTH = re.compile(rb"[aOCEsS]:\+?\d|[c(\]})]|\x80|\xac\xed|\xff\x01|\x04\x08|\0|\x1f\x8b|\x78"
+_WORTH = re.compile(rb"[aOCEsS]:\+?\d|N;|[bid]:[-+.\d]|[c(\]})]|\x80|\xac\xed|\xff\x01|\x04\x08|\0|\x1f\x8b|\x78"
                     rb"|[NIJKMLFSTUBCVXG\x88-\x8f\x95\x96](?=[^\0-\x1f\x80-\xff]*[\0-\x1f\x80-\xff])|[\[{].*\$ND_FUNC"
                     rb"|(?=.{12})(?:" + _B64 + rb"++\s*+)++[=\s]*+\Z|[^%]*+%[0-9A-Fa-f]{2}", re.S)
 # Base64 of the same beginnings inside a longer text (Bearer ..., "...", data.signature, a JSON or XML value)
@@ -976,27 +982,43 @@ def _strings(root: Any, kids) -> Iterator[tuple[str, Any]]:
 _INNER_KEY = re.compile(r"\$.*|\d*", re.S)
 
 
-def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple[str, str]], bool]:
+def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple[str, str]], bool, int, str]:
+    """(the texts, all of them?, how many of them, from the first, can be serialized data of their own, what is left to be
+    searched for Base64 only). The others would be taken for the same format again: lines of YAML, PHP that cannot be read."""
     out: list[tuple[str, str]] = []
+    own, rest = None, b""
     if fmt == "php" and not isinstance(parsed, SerialError):
-        root, rest = parsed
-        for name, v in _strings(root, lambda n: None if n.items is None else [(_exact(_php_name(k)[0]), x) for k, x in n.items]):
-            if isinstance(v, str):
-                out.append((name, v))
-            elif v.data or v.kind == "int":
-                out.append(("command" if v.kind == "custom" or v is root else name, _exact(v.data) if v.data else v.num.decode("ascii")))
-        out += [("command", _exact(rest))] if rest.strip() else []
+        values, after = [parsed[0]], parsed[1]
+        for _ in range(50):                 # more values one after the other
+            got = _parsed(fmt, after) if _PHP_START.match(after.lstrip(b" \t\r\n")) else None
+            if not got or isinstance(got, SerialError):
+                break
+            values.append(got[0])
+            after = got[1]
+        for root in values:
+            for name, v in _strings(root, lambda n: None if n.items is None else [(_exact(_php_name(k)[0]), x) for k, x in n.items]):
+                if isinstance(v, str):
+                    out.append((name, v))
+                elif v.data or v.kind == "int":
+                    out.append(("command" if v.kind == "custom" or v is root else name, _exact(v.data) if v.data else v.num.decode("ascii")))
+        own = len(out)
+        if after.strip():
+            out.append(("command", _exact(after)))
+            if _PHP_START.match(after.lstrip(b" \t\r\n")):
+                rest = after
+            else:
+                own += 1
     elif fmt == "pickle":
         p = _pickle_read(data if data[:1] == b"\x80" else data.lstrip(b" \t\r\n"))
         out = p["pairs"] + [("command", s) for s in p["strings"]]
         if p["error"] == _TOO_MANY:
-            return out[:limit], False
+            return out[:limit], False, 0, ""
     elif fmt == "node":
         for name, v in _strings(_json(data), lambda n: n.items() if isinstance(n, dict) else [("", x) for x in n] if isinstance(n, list) else None):
             if v is not None and not isinstance(v, bool):
                 out.append(("command" if isinstance(v, str) and v.startswith(_NODE_MARK) else name, v if isinstance(v, str) else str(v)))
     elif fmt == "yaml":
-        out = [("command", line) for line in _text(data).splitlines()]
+        out, own, rest = [("command", line) for line in _text(data).splitlines()], 0, data
     else:
         # A ViewState can hold thousands of labels: only what can be an address, several in one text. A text stands behind its
         # length, which can look like its first letter: so also without that. An assembly's version is no address.
@@ -1010,50 +1032,62 @@ def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple
                 lines += [run, run[1:]]
                 size += 2 * len(run) + 2
         out += [("command", "\n".join(lines))] if lines else []
-        if isinstance(parsed, SerialError) and parsed.limit:            # PHP that is only too large for this reader
-            return out[:limit], False
+        if isinstance(parsed, SerialError):
+            if parsed.limit:            # PHP that is only too large for this reader
+                return out[:limit], False, 0, ""
+            own, rest = 0, data
     room = 1 << 20              # characters: a pickle can give one large text a thousand names
     for n, (_name, v) in enumerate(out):
         room -= len(v)
         if n >= limit or room < 0 and n:
-            return out[:n], False
-    return out, True
+            return out[:n], False, 0, ""
+    return out, True, len(out) if own is None else own, _exact(rest)
 
 
-def inner(value, most: int = 1 << 18, limit: int = MAX_VALUES, tokens: bool = True) -> tuple[list[tuple[str, str]], bool, bool]:
-    """([(name, text)] in serialized data, was all of it read?, can there be more serialized data in these texts?). A text
-    that code may get (an argument, a string without a name) is called ``command``. ``tokens``: also look for Base64 inside a
-    longer text. Nothing for a value that is no such data."""
+# What may be a wrapping of its own: gzip, zlib, URL encoding, nothing but Base64
+_WRAPPED = re.compile(rb"\x1f\x8b|\x78[\x01\x5e\x9c\xda]|[\w.\-~+/]{0,1000}%[0-9A-Fa-f]{2}|(?:" + _B64 + rb"++\s*+)++[=\s]*+\Z")
+
+
+def inner(value, most: int = 1 << 18, limit: int = MAX_VALUES, tokens: bool = True, whole: bool = True) -> tuple[
+        list[tuple[str, str]], bool, list[tuple[str, str, bool]]]:
+    """([(name, text)] in serialized data, was all of it read?, [(name, text, ``whole``)] to look into in the same way). A text
+    that code may get (an argument, a string without a name) is called ``command``. ``whole``: the value itself can be such data;
+    ``tokens``: Base64 inside a longer text can. Nothing for a value that is no such data."""
     data = value if isinstance(value, bytes) else octets(value)
-    if len(data) < 6:
-        return [], True, False
-    whole = data.lstrip(b" \t\r\n")
     out: list[tuple[str, str]] = []
-    read_, more = True, False
+    again: list[tuple[str, str, bool]] = []
+    if len(data) < 6:
+        return out, True, again
+    read_, start = True, data.strip(b" \t\r\n")
 
     def look(d: bytes) -> bool:
-        nonlocal read_, more
+        nonlocal read_
         try:
             fmt, _layers, d, parsed = unwrap(d, most)
         except _TooLarge as exc:            # what is seen to be something else (a large JSON text) is no matter
-            read_ = read_ and not detect(exc.start, cut=True)
+            begin = exc.start.lstrip(b" \t\r\n")
+            read_ = read_ and not (_WRAPPED.match(begin) or detect(exc.start, cut=True))
             return True
         if fmt is None:
             return False
-        got, all_ = _content(fmt, d, parsed, limit - len(out))
+        got, all_, own, rest = _content(fmt, d, parsed, limit - len(out))
         out.extend(got)
-        read_, more = read_ and all_, more or fmt != "yaml"
+        again.extend((name, text, True) for name, text in got[:own])
+        if rest:
+            again.append(("command", rest, False))
+        read_ = read_ and all_
         return True
-    tried = bool(_WORTH.match(whole) or _YAML_HINT.search(data))
+    tried = whole and bool(_WORTH.match(start) or _YAML_HINT.search(data))
     if not (tried and look(data)) and tokens:
+        size = len(start.rstrip(b"= \t\r\n"))
         for n, m in enumerate(_TOKEN.finditer(data)):
             if n >= MAX_TOKENS or len(out) >= limit:
-                return out, False, more
-            if tried and len(m[0]) == len(whole.rstrip(b"= \t\r\n")):      # that was the whole value
+                return out, False, again
+            if tried and len(m[0]) == size:         # that was the whole value
                 break
             token = b"".join(m[0].split())
             look(token[:-1] if len(token) % 4 == 1 else token)
-    return out, read_, more
+    return out, read_, again
 
 
 # -- building test data ------------------------------------------------------------------------------------------

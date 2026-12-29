@@ -213,17 +213,18 @@ def _unpacked(fields: Iterable[Field], tokens: bool = True) -> tuple[list[Field]
     """(what stands in the serialized data that these fields carry, was it read whole?), also in Base64, URL encoding or gzip
     (``serialized.inner``): the target reads it there. It has left its header or cookie, so it is judged like a field of a body."""
     out: list[Field] = []
-    todo = [(f, 0) for f in fields]
-    for f, level in todo:                   # (grows: serialized data in serialized data)
-        found, whole, more = serialized.inner(f.value, tokens=tokens) if len(f.value) > 5 else ((), True, False)
+
+    def field(f: Field, name: str, value: str) -> Field:
+        return Field("body", name if name != "command" else f"{f.name}.command", value)
+    todo = [(f, 0, tokens, True) for f in fields]
+    for f, level, inside, itself in todo:           # (grows: serialized data in serialized data)
+        found, whole, again = serialized.inner(f.value, tokens=inside, whole=itself) if len(f.value) > 5 else ((), True, ())
         if not found and whole:
             continue
-        new = [Field("body", name if name != "command" else f"{f.name}.command", value) for name, value in found]
-        out += new
+        out += [field(f, name, value) for name, value in found]
         if not whole or level >= MAX_NESTED or len(out) > MAX_INSIDE:
             return out, False
-        if more:
-            todo += [(n, level + 1) for n in new]
+        todo += [(field(f, name, value), level + 1, True, itself) for name, value, itself in again]
     return out, True
 
 
