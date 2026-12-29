@@ -124,3 +124,30 @@ def test_docstrings_explain_the_proof_kinds():
         assert k in doc
     assert "regex" in doc and "no regex" in doc and "start an OAST session first" not in doc
     assert "cannot start" in m.check_oast.__doc__ and "first DNS label" in m.check_oast.__doc__
+
+
+@pytest.mark.parametrize("wait_s, ends_after, asked, waited", [
+    (60, 3, 4, 3.0),            # until the proof is through
+    (60, None, 61, 60.0),       # ... at most as long as asked for
+    (9999, None, 61, 60.0),     # ... and never over the maximum
+    (0, None, 1, 0.0), (-5, None, 1, 0.0), (float("nan"), None, 1, 0.0),
+])
+def test_list_findings_waits_for_a_proof_that_still_runs(monkeypatch, wait_s, ends_after, asked, waited):
+    from types import SimpleNamespace
+    from blackwall.mcp_tools import findings
+    clock, calls = [100.0], []
+
+    def handler(req):
+        if req.url.path == "/api/flows":
+            return httpx.Response(200, json=[])
+        calls.append(1)
+        runs = ends_after is None or len(calls) <= ends_after
+        return httpx.Response(200, json={"findings": [
+            {"id": 1, "status": "candidate" if runs else "proven", "proof_result": {"state": "verifying"} if runs else {"passed": True}},
+            {"id": 2, "status": "candidate", "proof_result": None}]})
+    monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(findings, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
+    out = m.list_findings(wait_s=wait_s)
+    assert (len(calls), clock[0] - 100.0) == (asked, waited)
+    assert out["findings"][0]["status"] == ("candidate" if ends_after is None else "proven")

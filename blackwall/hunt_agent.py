@@ -187,7 +187,7 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   own in place of your hidden request and sends no cookies, so
   it proves the smuggling, not what you did with it (put that in evidence). followup_flow_id: a plain GET of
   yours whose status differs from an unknown path's (default: GET /). It can take four minutes ("verifying"); do not attack
-  the site in the minute before it.
+  the site in the minute before it, and send it nothing while it runs.
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.
@@ -207,6 +207,9 @@ Rules the engine enforces:
 - The engine verifies each proof up to 3 times per finding.
 record_finding returns the status and, if the proof failed, the reason; fix it and call verify_finding,
 or record the finding again with a corrected proof.
+
+While a proof is "verifying", do not ask for it again and again: every answer costs a turn. Wait with
+list_findings(wait_s=60), or call finish: the run waits for a proof that is still running.
 
 FINISHING
 Call finish(summary) when you are done.
@@ -1526,8 +1529,8 @@ def _ignore_interrupts() -> None:
 
 
 def _wait_for_proofs(findings: Findings, fetch_fn, end: float) -> None:
-    """A slow proof (timing, smuggling) runs on in the engine after the agent has finished: its result belongs in the
-    report. Ctrl+C ends the wait, not the report."""
+    """A slow proof (timing, smuggling) runs on in the engine after the agent has finished or its turns are used up: its
+    result belongs in the report. Ctrl+C ends the wait, not the report."""
     end = min(end, time.monotonic() + PROOF_WAIT_S)
     enough: list[int] = []
     before = {}
@@ -1549,7 +1552,9 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     if state.provider:
         _take_gate_cost(state)        # (also what was cut short)
     findings.refresh(fetch_fn)        # every path (done, budget, interrupted, error): the engine holds the findings
-    if (state.finished or any(e["stop_reason"] == "done" for e in state.attempt_log)) and not interrupted:
+    # (out of turns or money: the proof was charged before and needs neither)
+    if (state.finished or state.max_turns_hit or state.cost_limit_hit
+            or any(e["stop_reason"] == "done" for e in state.attempt_log)) and not interrupted:
         limit = getattr(args, "max_minutes", None)
         _wait_for_proofs(findings, fetch_fn, t0 + float(limit) * 60 if limit else float("inf"))
     reason = _stop_reason(state, interrupted)

@@ -1,6 +1,7 @@
 """Tools that record, list, verify and retest findings."""
 from __future__ import annotations
 
+import time
 from typing import Any, Optional
 
 from blackwall.mcp_tools import engine
@@ -13,6 +14,8 @@ from blackwall.mcp_tools.engine import _url_host
 # ---------------------------------------------------------------------------
 _FINDING_LIST_KEYS = ("id", "title", "vuln_class", "url", "status", "confidence", "flow_ids",
                       "proof", "proof_result")
+
+WAIT_MAX_S, WAIT_POLL_S = 60.0, 1.0        # list_findings(wait_s=...)
 
 
 @mcp.tool()
@@ -36,7 +39,7 @@ def record_finding(
     an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
     proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
     A slow proof (timing, smuggling) that takes more than ~25 s runs on the engine in the background and returns
-    ``status: "verifying"`` at once: keep testing and poll ``list_findings`` for the result (``proven``,
+    ``status: "verifying"`` at once: keep testing, or wait with ``list_findings(wait_s=60)``, for the result (``proven``,
     or ``candidate`` with a reason); do not call ``verify_finding`` again meanwhile (it answers "busy").
     A failed proof is not a reason to stop: keep testing the rest and leave
     the finding recorded as a candidate with your evidence.
@@ -182,7 +185,7 @@ def record_finding(
             One round, control or plain answer that does not fit ends it as a candidate. Do not attack the
             site in the minute before. Needs the ``raw`` approval (one for the whole set of at most 77
             writes, charged as up to 101 requests; what is not sent is refunded). It waits for the server to recover after every attack, so it can take
-            four minutes: poll ``list_findings``. It proves the smuggling, not the page you reached with it:
+            four minutes: wait with ``list_findings(wait_s=60)``. It proves the smuggling, not the page you reached with it:
             put that in ``evidence``. Not covered: HTTP/2 downgrade, 0.CL, two Content-Length lines, attacks
             in several writes.
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
@@ -207,25 +210,31 @@ def record_finding(
 
 
 @mcp.tool()
-def list_findings(status: Optional[str] = None, run: Optional[str] = None) -> dict:
+def list_findings(status: Optional[str] = None, run: Optional[str] = None, wait_s: float = 0) -> dict:
     """List the findings you recorded in this run, with their status and proof result.
 
     ``status`` filters: "proven", "candidate" or "false_positive" (default: all). ``run``: your run id
     (``BLACKWALL_AGENT_RUN``); only needed on a shared token, whose older runs' findings would otherwise
     be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
     carries ``proof_result.reason`` saying why it is not proven yet; ``proof_result.state == "verifying"``
-    means the engine is still replaying the proof in the background (poll again later). Call this before
+    means the engine is still replaying the proof in the background. ``wait_s`` (up to 60): answer once no proof is
+    being replayed any more, at the latest after so many seconds; use it instead of asking again and again. Call this before
     finishing: each candidate should be proven (fix the proof, then ``verify_finding``) or left recorded
     with your evidence.
     """
     engine._check_blackwall_running()
-    with engine._client() as c:
-        params = {k: v for k, v in (("status", status), ("run", run)) if v}
-        r = c.get("/api/agent/findings", params=params or None)
-    engine._raise_for(r)
-    d = r.json()
-    items = d.get("findings", []) if isinstance(d, dict) else []
-    return {"findings": [_finding_row(f) for f in items if isinstance(f, dict)]}
+    params = {k: v for k, v in (("status", status), ("run", run)) if v}
+    end = time.monotonic() + min(max(float(wait_s), 0.0), WAIT_MAX_S)       # (NaN: no wait)
+    while True:
+        with engine._client() as c:
+            r = c.get("/api/agent/findings", params=params or None)
+        engine._raise_for(r)
+        d = r.json()
+        items = [f for f in (d.get("findings", []) if isinstance(d, dict) else []) if isinstance(f, dict)]
+        left = end - time.monotonic()
+        if not (left > 0 and any((f.get("proof_result") or {}).get("state") == "verifying" for f in items)):
+            return {"findings": [_finding_row(f) for f in items]}
+        time.sleep(min(left, WAIT_POLL_S))
 
 
 def _finding_row(f: dict) -> dict:

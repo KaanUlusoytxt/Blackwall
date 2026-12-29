@@ -362,7 +362,7 @@ def _run_in_background(f: dict, key: str, label: str, p: dict, ids: list[int], r
         res = {"passed": False, "state": VERIFYING, "replay_flow_ids": [],
                "reason": (f"verifying: the {p['kind']} proof of finding #{fid} takes a while and runs on the engine in "
                           "the background. Its result (proven, or candidate with the reason) will appear in "
-                          "list_findings. Keep testing meanwhile; do not call verify_finding or record_finding for "
+                          "list_findings (wait_s=60 waits for it). Keep testing meanwhile; do not call verify_finding or record_finding for "
                           "it again until then.")}
         # a proven finding keeps its evidence in the row: a verification that is interrupted gives it back
         kept = {"previous": f["proof_result"]} if f["status"] == "proven" else {}

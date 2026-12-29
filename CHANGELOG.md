@@ -8,10 +8,12 @@ Short notes per release; the full text of each is on the
 ### Added
 
 - Findings: a new proof kind `smuggling` lets the engine prove request smuggling that an agent found with `send_raw` (CL.TE, TE.CL and CL.0). The engine sends its own version of the attack with a harmless hidden request, six times (three each way round), with controls in between in a random order, and waits after each until the server gives its normal answers again. It needs the `raw` approval: **on a site with other users it can give them wrong answers for a while**. It shows that the request behind the attack got the hidden request's answer, not that a certain page can be reached. See [docs/agent-safety.md](docs/agent-safety.md#the-smuggling-proof).
+- MCP: `list_findings(wait_s=60)` waits for a proof that is still running, instead of being asked again and again.
 
 ### Fixed
 
 - Intruder: a job whose task was ended from outside no longer keeps saying "running" (it was polled forever and kept one of the agent's job slots).
+- `blackwall hunt`: a proof that is still running when the agent's turns or its money are used up is waited for (up to 250 s) and no longer cut off.
 
 ## v1.2.0 — 2026-12-29
 

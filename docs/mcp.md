@@ -55,7 +55,7 @@ first-class tool calls and help you work a target end to end:
 | `jwt_sign` | Create a JWT: `alg:none`, HS256 with a secret, or RS256 with an embedded JWK (or your own key and `jku`). |
 | `check_oast` | Status of the running OAST session and the out-of-band interactions it captured (a human starts the session). With `interaction=<index>`: the request that came in (request line, headers, body), for payloads made with "Generate new subdomain" in the OAST tab. Passwords in named fields are masked; cookies and tokens are not. |
 | `record_finding` | Record a finding with a proof; the engine replays it and marks it `proven` only if the proof holds (see [Proven findings](agent-safety.md#proven-findings)). |
-| `list_findings` | Your findings with their status and proof result. |
+| `list_findings` | Your findings with their status and proof result; `wait_s` (up to 60) waits for a proof that is still running. |
 | `verify_finding` | Re-run the stored proof of one of your findings. |
 | `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable`, `fixed` or `inconclusive`, with the reason. |
 | `browser_open` | Open (or reuse) a visible Chromium window on the agent proxy listener; `session_from_flow_id` hands over a History flow's cookies. |

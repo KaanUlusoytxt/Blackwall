@@ -181,3 +181,24 @@ def test_an_interrupt_ends_the_wait_for_a_proof_and_the_report_is_written(tmp_pa
     finally:
         signal.signal(signal.SIGINT, before)
     assert (tmp_path / "report.md").exists() and (tmp_path / "result.json").exists()
+
+
+@pytest.mark.parametrize("why, waits", [("finished", True), ("max_turns_hit", True), ("cost_limit_hit", True), ("error", False)])
+def test_a_proof_that_still_runs_is_waited_for_also_when_the_turns_are_used_up(tmp_path, monkeypatch, why, waits):
+    """A run that ended on its last turn cut the proof off that it had asked for: the finding stayed a candidate."""
+    monkeypatch.setattr(hunt_agent, "PROOF_POLL_S", 0.0)
+    calls = []
+
+    def fetch():
+        calls.append(1)
+        through = len(calls) > 3
+        return [{"id": 1, "status": "proven" if through else "candidate", "title": "t",
+                 "proof_result": {"passed": True} if through else {"state": "verifying"}}]
+    state = hunt_agent.RunState()
+    setattr(state, why, "it broke" if why == "error" else True)
+    args = SimpleNamespace(target="http://t.test/", out=str(tmp_path), max_minutes=None)
+    hunt_agent._finish(args, str(tmp_path), time.monotonic(), state, hunt_agent.Findings(str(tmp_path), hunt_agent.Redactor()),
+                       hunt_agent.Redactor(), {"assistant": 1}, False, fetch)
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["findings_proven"] == (1 if waits else 0)
+    assert result["stop_reason"] == {"finished": "done", "max_turns_hit": "max_turns", "error": "error"}.get(why, result["stop_reason"])
