@@ -19,7 +19,9 @@ from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from blackwall import netguard
 from blackwall.agentpolicy.base import clean_text
-from blackwall.agentpolicy.masking import _FORM_PAIR_RE, _PART_NAME_RE, MASK, is_password_field
+from blackwall.agentpolicy.masking import (
+    _FORM_PAIR_RE, _PART_NAME_RE, BLOCK_CHAR, INNER_KEY_RE, LINE_CHAR, MASK, graphql_code, is_password_field,
+)
 
 GUESS_WINDOW_S = 3600           # a value counts against its login this long
 _KEY = os.urandom(16)           # digests of this process only: a four-digit code would be found from a plain hash
@@ -45,6 +47,7 @@ class Read(NamedTuple):
     secrets: tuple = ()                         # digests of the passwords and codes in it
     places: tuple = ()
     changes: Optional[str] = None
+    port: bool = False                          # a field that names a port
     variables: tuple = ()                       # (GraphQL variable, name of the password argument it is given to)
     fields: int = 0
 
@@ -52,17 +55,18 @@ class Read(NamedTuple):
 # What is looked at in one request. More is not passed over in silence: ``Found.unread``.
 MAX_BODY = 1 << 20
 MAX_FIELDS = 5000
+MAX_HOSTS = 1 << 18             # characters of what stands where a host is due: a text of "http:" is thousands of long ones
 MAX_KEPT = 16 << 20             # characters of pieces an Intruder plan remembers (``Seen``)
 _TOO_MUCH = f"too large to be read whole (more than {MAX_BODY >> 20} MB or {MAX_FIELDS} fields)"
 
 
 # -- the pieces of a request -------------------------------------------------------------------------
-_STRING = r"""(?:\\+"([^"\\]{0,4096})|\"{3}((?:[^"]|"(?!"")){0,4096})|"((?:[^"\\]|\\.){0,4096})|'((?:[^'\\]|\\.){0,4096}))"""
-_PAIR = re.compile(r"""(?<![\w.\-\[\]$])([\w.\-\[\]$]{1,64})\\*["']?\s{0,8}(?:[:=]\s{0,8}""" + _STRING + r"""|:\s{0,8}(-?\d[\w.]{0,40}))""", re.S)
+_STRING = rf"""(?:\\+"([^"\\]{{0,4096}})|\"{{3}}({BLOCK_CHAR}{{0,4096}})|"({LINE_CHAR}{{0,4096}})|'((?:[^'\\]|\\.){{0,4096}}))"""
+_PAIR = re.compile(r"""(?<![\w.\-\[\]$])([\w.\-\[\]$]{1,64})\\*["']?\s{0,8}(?:[:=][\s,]{0,64}+""" + _STRING + r"""|:[\s,]{0,64}+(-?\d[\w.]{0,40}))""", re.S)
 _ELEMENT = re.compile(r"<([\w:.\-]{1,64})(?:\s[^<>]{0,1024})?>\s{0,64}(?:<!\[CDATA\[((?:[^\]]|\](?!\]>)){1,4096})|([^<>]{1,4096})<)")
-_GQL_VARIABLE = re.compile(r"(?<![\w$])(\w{1,64})\s{0,8}:\s{0,8}\$(\w{1,64})")
+_GQL_VARIABLE = re.compile(r"(?<![\w$])(\w{1,64})\s{0,8}:[\s,]{0,64}+\$(\w{1,64})")
 _GQL_DEFAULT = re.compile(r"\$(\w{1,64})\s{0,8}:\s{0,8}[\w!\[\]]{1,64}\s{0,8}=\s{0,8}" + _STRING, re.S)
-_ESCAPED = re.compile(r"\\+u([0-9a-fA-F]{4})")
+_ESCAPED = re.compile(r"(?<!\\)\\++u([0-9a-fA-F]{4})")
 # A body that is (also) read as one text; anything else with a "=" in it is a form and nothing more
 _DOCUMENT = re.compile(r"""\s*(?:[<{\["]|(?:query|mutation|subscription|fragment)\b(?!\s*=)|[\w.\-]{1,64}\s*:)""")
 
@@ -76,7 +80,7 @@ def _json_values(node: Any, name: str, out: list) -> None:
         return
     if isinstance(node, _Pairs):
         for k, v in node:
-            _json_values(v, name if _INNER_KEY.fullmatch(k) else k, out)            # {"password": {"$in": ["a", "b"]}}
+            _json_values(v, name if INNER_KEY_RE.fullmatch(k) else k, out)            # {"password": {"$in": ["a", "b"]}}
             if ":" in k or "/" in k:
                 out.append(("", k))
     elif isinstance(node, list):
@@ -184,6 +188,7 @@ def _read(kind: str, piece) -> Read:
     places = _places(fields)
     return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
                 next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,
+                any(f.where in ("query", "body") and f.value.isdigit() and _PORT_WORD.search(_words(f.name)) for f in fields),
                 tuple(v for f in fields for v in _variables(f.value)), len(fields) + len(places))
 
 
@@ -200,7 +205,7 @@ class Seen:
         for piece in set(pieces).difference(known):
             r = _read(kind, piece)
             known.add(piece)
-            if any(r[:4]) or r.fields > 20:
+            if any(r[:5]) or r.fields > 20:
                 telling[piece] = r
             self.size += len(piece) if isinstance(piece, str) else len(piece[0]) + len(piece[1])
         found = telling.keys() & pieces if telling else ()
@@ -226,20 +231,24 @@ def _path(url: str, fold: bool = True) -> str:
 
 # -- passwords and codes -----------------------------------------------------------------------------
 _SECRET_NAME = re.compile(r"(?:(?:password|passwd|passwort|passphrase|passcode|passwrd|pwd|pass|senha|parola|sifre|contrasena|"
-                          r"motdepasse)\d?|^pw)$")
+                          r"motdepasse)[\ds]?|^pw)$")
 _CODE_NAME = re.compile(r"(?:otp|totp|pin|2fa|(?:mfa|2fa|otp|totp|pin|twofactor|onetime|verification|verify|confirmation|"
                         r"security|sms|auth|authentication|login|access|reset|recovery|backup)code|(?:mfa|2fa|otp|totp|onetime)token|"
                         r"pinnumber|onetimepassword|^mfa)$")
 # the password a form sets, not one it checks: a word of the name (new_password, newPassword, newpassword; not newsletter_password)
 _NOT_A_TRY = re.compile(r"(?:^|_)(?:new|confirm|repeat|retype|again)(?:_|$|(?=pass|pwd|pin|senha|parola|sifre))")
 _NO_SECRET = ("bypass", "compass", "spin")
-_INNER_KEY = re.compile(r"\$.*|\d*", re.S)                                 # says how or which, not what: password[$in][0]
 _CODE_VALUE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+
+
+def _words(name: str) -> str:
+    """``dbHost``, ``db-host`` -> ``db_host``"""
+    return re.sub(r"[^a-z0-9]+", "_", re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower())
 
 
 def _secret(name: str) -> tuple[Optional[str], str]:
     """("password", "code", "digits" or None, the field's own name): ``user[password][$eq]`` is a ``password``."""
-    parts = [p for p in re.split(r"[\[\]]|\.(?=\$|\d+(?:\.|$))", name) if not _INNER_KEY.fullmatch(p)]
+    parts = [p for p in re.split(r"[\[\]]|\.(?=\$|\d+(?:\.|$))", name) if not INNER_KEY_RE.fullmatch(p)]
     own = parts[-1] if parts else ""
     n = re.sub(r"[^a-z0-9]", "", own.lower())
     if n in _NO_SECRET:
@@ -251,7 +260,7 @@ def _secret(name: str) -> tuple[Optional[str], str]:
 def guessable(name: str) -> Optional[str]:
     """Is a field of this name a password ("password"), a PIN or one-time code ("code"), or perhaps one ("digits")?"""
     kind, own = _secret(name)
-    return None if kind and _NOT_A_TRY.search(re.sub(r"[^a-z0-9]+", "_", re.sub(r"(?<=[a-z])(?=[A-Z])", "_", own).lower())) else kind
+    return None if kind and _NOT_A_TRY.search(_words(own)) else kind
 
 
 def concealed(name: str, value: Optional[str] = None) -> bool:
@@ -264,6 +273,7 @@ def concealed(name: str, value: Optional[str] = None) -> bool:
 
 
 _DIGITS = re.compile(r"\d{4,8}")
+_MARKUP = re.compile(r"""[<>"'{}]""")           # XML or JSON that was also read as a form: its fields are found as what they are
 
 
 def _tried(fields: Iterable[Field]) -> list[str]:
@@ -271,7 +281,7 @@ def _tried(fields: Iterable[Field]) -> list[str]:
     code: the name is used for much else."""
     out = []
     for f in fields:
-        if f.value and f.where != "path" and (kind := guessable(f.name)) \
+        if f.value and f.where != "path" and not _MARKUP.search(f.name) and (kind := guessable(f.name)) \
                 and (kind != "digits" or f.where == "body" and _DIGITS.fullmatch(f.value)):
             out.append(f.value)
     return out
@@ -323,11 +333,17 @@ _PART = r"(?:0x[0-9a-f]{1,2}|[0-9]{1,4})"
 _BARE = re.compile(rf"(?i)({_PART}(?:\.{_PART}){{3}}|\[[0-9a-f:.]{{2,45}}\]|(?:[\w-]{{1,63}}\.)*localhost|metadata\.google\.internal)"
                    r"(:\d{1,5})?")
 _ADDRESS_NAME = re.compile(r"(?:ur[il]|host|hostname|server|domain|addr|address|proxy|endpoint|webhook|callback|upstream|"
-                           r"backend|(?:^|[^a-z])ip)s?$")
-_HOST_NAME = re.compile(r"(?:host|hostname|server|proxy|upstream|backend)$")          # one word there is a name: host=redis
+                           r"backend|(?:^|_)ip)s?$")
+# One word is the name of a host only where the request says so: a word of the field's name asks for an address and the value
+# is a usual service (host=redis, url=redis:6379), or the field is a host and a port is given (host=billing:8080, or port=8080)
+_ADDRESS_WORD = re.compile(r"(?:^|_)(?:ur[il]|host|hostname|server|domain|addr|address|proxy|endpoint|webhook|callback|upstream|backend|ip)s?$")
+_HOST_WORD = re.compile(r"(?:^|_)(?:host|hostname|server|proxy|upstream|backend)$")
+_PORT_WORD = re.compile(r"(?:^|_)port$")
+_SERVICE = re.compile(r"(?i)(?:redis|db|database|mysql|postgres|mongo|elasticsearch|kibana|rabbitmq|kafka|memcached|consul|vault|etcd|"
+                      r"minio|jenkins|grafana|prometheus|backend|internal|admin|metadata|instance-data)(?:[-_]?\d{1,3})?")
 _NO_HOST = frozenset({"true", "false", "none", "null", "on", "off", "yes", "no", "auto", "default"})
-_POSTAL_NAME = re.compile(r"(?:address|callback)(?:es|s)?$")                         # a bare number there is a house or a phone
-_VERSION_NAME = re.compile(r"(?:version|build|release|revision|(?:^|[^a-z])ver)$")
+_POSTAL_NAME = re.compile(r"(?<!ip_)(?<!server_)(?<!host_)(?<!remote_)(?<!bind_)(?:address|callback)(?:es|s)?$")                         # a bare number there is a house or a phone
+_VERSION_NAME = re.compile(r"(?:version|build|release|revision|(?:^|_)(?:ver|os))$")
 _COMMAND_NAME = re.compile(r"(?:cmd|command|exec)$")
 _COMMAND = re.compile(r"""[\s'")]{0,4}[;|&`$\n]""")                                  # x=;nc 10.0.0.5 80
 _IP_INSIDE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w]|\.\w)")
@@ -344,7 +360,8 @@ _IP_IN_NAME = re.compile(r"(?:^|[.\-])(\d{1,3})[.\-](\d{1,3})[.\-](\d{1,3})[.\-]
 _METADATA_NAMES = ("metadata.google.internal", "metadata", "instance-data")
 
 
-def _places(fields: Iterable[Field]) -> list[tuple[str, str, bool]]:
+def _places(fields: Iterable[Field]) -> list[tuple[str, str, Optional[bool]]]:
+    """See ``Found.places``; the last value is None where one word is a host only if the request has a port of its own."""
     from blackwall import hostguard
     out = []
     for f in fields:
@@ -356,7 +373,7 @@ def _places(fields: Iterable[Field]) -> list[tuple[str, str, bool]]:
         name = clean_text(f.name, 60)
         at = {"header": f"header {name}", "path": "the path"}.get(f.where) or (
             f"parameter '{name}'" if name else f"the {f.where}")
-        named = f.name.lower()
+        named = _words(f.name)
         addressed = f.where != "path" and bool(_ADDRESS_NAME.search(named))
         plain = value.isascii() and "%" not in value
         for v in (value,) if plain else hostguard._bases(value):
@@ -364,7 +381,7 @@ def _places(fields: Iterable[Field]) -> list[tuple[str, str, bool]]:
                 for m in islice(_URL.finditer(v), MAX_FIELDS):
                     slashes, web = len(m[2]), bool(_WEB.fullmatch(m[1]))
                     if slashes >= 2 or web:                 # http:/127.0.0.1 and http:127.0.0.1 work in some clients
-                        name_only = _NAMESPACE_NAME.search(named) or _NAMESPACE.search(v, max(0, m.start() - 90), m.start())
+                        name_only = _NAMESPACE_NAME.search(f.name) or _NAMESPACE.search(v, max(0, m.start() - 90), m.start())
                         out.append((at, m[3], slashes >= 2 and web and not name_only))
             if m := _NO_SCHEME.match(v):
                 out.append((at, m[1], False))
@@ -376,11 +393,15 @@ def _places(fields: Iterable[Field]) -> list[tuple[str, str, bool]]:
             elif ":" in bare[:-1] and re.fullmatch(r"[0-9a-fA-F:.]{3,45}", bare) and netguard.parse_ip(bare) is not None:
                 out.append((at, f"[{bare}]", False))
             elif addressed and re.fullmatch(r"(?i)[0-9][0-9a-fx.]{3,20}(:\d{1,5})?", bare):
-                if ("." in bare or len(bare) >= 8) and not _POSTAL_NAME.search(named):
+                if ("." in bare or len(bare) >= 8) and (bare[:2].lower() == "0x" or not _POSTAL_NAME.search(named)):
                     out.append((at, bare, False))                    # 2130706433, 127.1, 0x7f000001 where an address is due
             elif addressed and (m := re.fullmatch(r"([A-Za-z_][\w.\-]{0,252})(:\d{1,5})?", bare)):      # redis, db.corp:5432
-                if "." in bare or m[2] or _HOST_NAME.search(named) and bare.lower() not in _NO_HOST:
+                if "." in bare:
+                    out.append((at, bare, False))
+                elif _ADDRESS_WORD.search(named) and _SERVICE.fullmatch(m[1]) or m[2] and _HOST_WORD.search(named):
                     out.append((at, bare, True))
+                elif _HOST_WORD.search(named) and bare.lower() not in _NO_HOST:
+                    out.append((at, bare, None))
             elif f.where != "path" and (addressed or _COMMAND_NAME.search(named) or _COMMAND.match(v)):
                 out += [(at, m[0], False) for m in _IP_INSIDE.finditer(v)]
     return out
@@ -433,7 +454,13 @@ def internal(facts: Iterable[dict]) -> list[str]:
 
 # -- a deletion written as a POST ----------------------------------------------------------------------
 _DELETES = re.compile(r"(?i:(?:^|[_\-.])(?:delete|destroy)(?:[_\-.]|$))|^(?:delete|destroy)[A-Z]")
-_GQL_DELETE = re.compile(r"(?i)\bmutation\b[^\"'(){}]{0,200}(?:\([^(){}]{0,512}\))?[^\"']{0,512}?[{\s:](?:delete|destroy)\w*\s*[({]")
+_MUTATION = re.compile(r"(?i)\bmutation\b")
+_GQL_DELETE = re.compile(r"(?i)(?:^|[{}\s:,)])(?:delete|destroy)\w{0,64}+\s{0,64}+[({]")
+
+
+def _deletes(text: str) -> bool:
+    """A GraphQL mutation that calls ``delete...``, outside its strings and comments."""
+    return bool(_MUTATION.search(text) and (m := _MUTATION.search(code := graphql_code(text))) and _GQL_DELETE.search(code, m.end()))
 
 
 def _path_changes(path: str) -> Optional[str]:
@@ -447,7 +474,7 @@ def _field_changes(f: Field) -> Optional[str]:
         return f"form-field method override (_method={f.value.strip().upper()})"
     if name in ("action", "op", "operation", "cmd", "do") and len(f.value) < 100 and _DELETES.search(f.value):
         return f"POST with {name}=delete"
-    return "GraphQL mutation that deletes" if f.where == "body" and _GQL_DELETE.search(f.value) else None
+    return "GraphQL mutation that deletes" if f.where == "body" and _deletes(f.value) else None
 
 
 # -- one request -------------------------------------------------------------------------------------
@@ -469,12 +496,14 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
     unread = len(requests) > 100
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
-        login, secrets, variables = f"{host}{_path(target)}", [], {}
+        login, secrets, variables, port = f"{host}{_path(target)}", [], {}, False
+        found: list = []
         why = _path_changes(_path(target, fold=False))
         for kind, items in pieces:
             for r in seen.read(kind, items[:MAX_FIELDS]):
                 secrets += r.secrets
-                places += r.places
+                found += r.places
+                port = port or r.port
                 why = why or r.changes
                 variables.update(r.variables)
                 fields += r.fields
@@ -485,6 +514,13 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
                      for f in _piece_fields(kind, i) if f.name in variables]
             secrets += [_digest(v) for v in _tried(given)]
         guesses |= {(login, v) for v in secrets}
+        places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
         changes = changes or (why if verb.strip().upper() == "POST" else None)
         unread = unread or large or fields > MAX_FIELDS
-    return Found(frozenset(guesses), tuple(dict.fromkeys(places)), changes, _TOO_MUCH if unread else None)
+    places, room = list(dict.fromkeys(places)), MAX_HOSTS
+    for n, (_at, text, _one_label) in enumerate(places):
+        room -= len(text)
+        if room < 0:
+            places, unread = places[:n], True
+            break
+    return Found(frozenset(guesses), tuple(places), changes, _TOO_MUCH if unread else None)

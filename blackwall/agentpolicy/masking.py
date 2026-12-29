@@ -38,9 +38,9 @@ PASSWORD_FIELDS = frozenset({
     "password1", "password2", "passwordconfirmation", "passwordconfirm", "confirmpassword",
     "repeatpassword", "passwordrepeat", "retypepassword", "verifypassword",
 })
-_JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)"((?:[^"\\]|\\.)*)"')
-_JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200})"\s*:')
-_FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64})=([^&\s]*)')
+_JSON_PAIR_RE = re.compile(r'"((?:[^"\\]|\\.){1,64}+)"(\s*+:\s*+)"((?:[^"\\]|\\.)*+)"')
+_JSON_KEY_RE = re.compile(r'"((?:[^"\\]|\\.){1,200}+)"\s*+:')
+_FORM_PAIR_RE = re.compile(r'(?<![^\s&?;])([^=&\s]{1,64}+)=([^&\s]*+)')
 _PART_NAME_RE = re.compile(r"""(?i)\bname\*?=(?:"([^"\r\n]{1,64})"|'?([^\s;"']{1,64}(?:''[^\s;"']{1,64})?))""")
 # The text is the target's or the agent's choice: every quantifier below is bounded, possessive or cannot meet its own
 # text again, and what a search has passed over is used up, so that the time stays proportional to the length.
@@ -59,7 +59,7 @@ _KEY_RE = re.compile(r"""
 """, re.X)
 _OPEN_QUOTE_RE = re.compile(r"""(\\*+)(\"{3}|["'])""")
 _NUMBER_RE = re.compile(r"-?\d[\w.+\-]*+")
-_BRACKET_RE = re.compile(r"""\\*+["']|[\[\]{}]""")
+_BRACKET_RE = re.compile(r"""(?<!\\)\\*+["']|[\[\]{}]""")
 _DISPOSITION_RE = re.compile(r"(?i)form-data\s*+;")
 _CLOSE_RE = {'"': re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+', re.S), "'": re.compile(r"[^'\\]*+(?:\\.[^'\\]*+)*+", re.S)}
 _STOP_RE = {"": re.compile(r"[&\s]|\Z"), '"': re.compile(r'[&\r\n"]|\Z'), "'": re.compile(r"[&\r\n']|\Z")}
@@ -69,6 +69,7 @@ _PAIR_SIGN_RE = re.compile(r"[=:<%]|&lt;")
 _PASS_WORD_RE = re.compile(r"(?i)pass|pwd")
 # Without one of these there is no field of that name in a text, however it is written (escaped, URL-encoded)
 _MAYBE_RE = re.compile(r"(?i)p[\s_.\-]*+(?:a[\s_.\-]*+s[\s_.\-]*+s|w[\s_.\-]*+d)|\\u|%")
+INNER_KEY_RE = re.compile(r"\$.*|\d*", re.S)       # says how or which, not what: password[$in][0]
 MAX_NESTING = 8         # JSON in a string in JSON ...: opened up to this depth
 
 
@@ -218,9 +219,11 @@ def _mask_json(text: str, depth: Optional[int], named=_named_password) -> Option
     masked: list[str] = []
 
     def walk(node, field: Optional[str]):
-        """``field``: the password field this node sits under (everything below it is masked)."""
+        """``field``: the password field this node sits under (for an agent everything below it is masked)."""
         if isinstance(node, dict):
-            return {k: walk(v, k if named(k) and (field is None or depth is None) else field) for k, v in node.items()}
+            if depth is None:           # for a human: what stands under "pass" by another name is shown
+                return {k: walk(v, k if named(k) else field if INNER_KEY_RE.fullmatch(k) else None) for k, v in node.items()}
+            return {k: walk(v, field or (k if named(k) else None)) for k, v in node.items()}
         if isinstance(node, list):
             return [walk(v, field) for v in node]
         if field is not None and isinstance(node, (str, int, float)) and not isinstance(node, bool) and node != "" \
@@ -435,18 +438,41 @@ def _mask_text(text: str, masked: list[str]) -> str:
 
 
 _GRAPHQL_RE = re.compile(r"\s*(?:\{|#|(?:query|mutation|subscription|fragment)\b(?!\s*=))")
-_LITERAL = r'"""[^"\r\n]*+"""|"(?:[^"\\\r\n]|\\.)*+"'
-# strings and comments are passed over whole: a label inside one is no label
-_ARGUMENT_RE = re.compile(rf"#[^\r\n]*+|(?<![\w$])(?P<name>\w{{1,64}}+)(?P<sep>\s*+:\s*+)(?P<value>{_LITERAL})|{_LITERAL}")
+# The strings of GraphQL, for what is masked here and what ``conduct`` judges: a character of a block string and of a plain one
+BLOCK_CHAR = r'(?:[^"\\]|\\"""|\\|"(?!""))'
+LINE_CHAR = r'(?:[^"\\\r\n]|\\[^\r\n])'
+# A comment or a string, passed over whole: a label inside one is no label. One that never ends is taken to its end too, or
+# each quote in it would be a new start; ``end`` and ``stop`` are empty then.
+_TOKEN_RE = re.compile(rf'''#[^\r\n]*+|(?:(?<![\w$])(?P<name>\w{{1,64}}+)(?P<sep>[\s,]*+:[\s,]*+))?+
+    (?:"""(?P<block>{BLOCK_CHAR}*+)(?P<end>"""|)|"(?P<line>{LINE_CHAR}*+)(?P<stop>"|))'''.replace("\n    ", ""))
+
+
+def graphql_code(text: str) -> str:
+    """A GraphQL document without its comments and strings; as it is when a string in it never ends."""
+    whole = True
+
+    def blank(m: re.Match) -> str:
+        nonlocal whole
+        whole = whole and not _open(m)
+        return (m["name"] or "") + (m["sep"] or "") + " "
+    out = _TOKEN_RE.sub(blank, text)
+    return out if whole else text
+
+
+def _open(m: re.Match) -> bool:
+    return m[0][0] != "#" and not (m["end"] or m["stop"])
+
+
 _XML_TEXT_RE = re.compile(r"(<(?:[\w.\-]{1,64}+:)?([\w.\-]{1,64}+)(?:\s[^<>]{0,1024}+)?>)([^<>&\r\n]++|<!\[CDATA\[[^<>&\]\r\n]*+\]\]>)(?=</)")
 
 
 def _mask_literals(text: str, masked: list[str], named) -> str:
     """The narrow rules for a GraphQL document or XML: a string literal given to an argument, or the text of an element,
-    of such a name, on one line. Each is read as the target reads it, so nothing around the value goes with it."""
+    of such a name, on one line. Each is read as the target reads it, so nothing around the value goes with it; where a
+    string never ends nobody knows what is around it, and nothing is masked."""
     def argument(m: re.Match) -> str:
-        value, amp, rest = (m["value"] or "").strip('"').partition("&")         # (in a form another field follows it)
-        if not value or not named(m["name"], value):
+        value, amp, rest = (m["block"] or m["line"] or "").partition("&")         # (in a form another field follows it)
+        if not m["name"] or not value or "\n" in m[0] or "\r" in m[0] or not named(m["name"], value):
             return m[0]
         masked.append(m["name"])
         return f'{m["name"]}{m["sep"]}"{MASK}{amp}{rest}"'
@@ -458,7 +484,9 @@ def _mask_literals(text: str, masked: list[str], named) -> str:
         return m[1] + MASK
     if text.lstrip()[:1] == "<":
         return _XML_TEXT_RE.sub(element, text)
-    return _ARGUMENT_RE.sub(argument, text) if _GRAPHQL_RE.match(text) else text
+    if not _GRAPHQL_RE.match(text) or any(map(_open, _TOKEN_RE.finditer(text))):
+        return text
+    return _TOKEN_RE.sub(argument, text)
 
 
 def mask_named(text: str, multipart: bool = False, named=_named_password) -> tuple[str, list[str]]:

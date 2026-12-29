@@ -57,7 +57,9 @@ Your own requests (the UI, the human token) are never judged or counted.
   only `code` or `token` counts in a body when it holds 4 to 8 digits.
 - **Internal addresses (`internal_address`, default `ask`).** A request whose target, path, parameters, body, cookies or headers
   carry a loopback, private, link-local or cloud-metadata address, `localhost`, or an internal name (`*.internal`, `*.local`,
-  `http://redis:6379/`, and without a scheme where the field asks for an address: `host=redis`, `url=db.corp:5432`). Percent-encoding (also double), decimal, hex, octal and short IPv4, IPv6 forms, full-width digits,
+  `http://redis:6379/`, and without a scheme where the field asks for an address: `url=db.corp:5432`). One word without a scheme is
+  taken for a host only when it is a usual service name in a field that asks for an address (`host=redis`, `url=db-1`, also
+  `admin`, `backend`, `internal`), or when a field like `host` or `server` has a port with it (`host=billing:8080`, or `port=8080` beside it). Percent-encoding (also double), decimal, hex, octal and short IPv4, IPv6 forms, full-width digits,
   `user@host` tricks, `nip.io`-like names, and gzip or chunked bodies are read as a server may read them. An address or name
   **listed in the scope** is not internal here, so a local lab works; when `127.0.0.1` is listed, `localhost` is meant too. Not
   judged: `Origin` and the headers that only say where a request comes from (`X-Forwarded-For: 127.0.0.1`), and `Host`, which has
@@ -82,7 +84,8 @@ neither: they are kept only as keyed digests in memory. An approval shows them m
 forms, multipart, JSON, and in a GraphQL or XML body or a GraphQL query inside JSON. Only the field's own value is hidden, never the
 same word elsewhere, and a code only when it is one word of letters, digits, `-` and `_`. **Shown as it is**, because masking it could
 hide something else from you: a GraphQL variable under another name (`$q`), GraphQL, XML or JSON inside a form value, JSON inside a JSON string, a list
-in JSON that does not parse, a value over several lines, and the rest of a value after an `&`.
+in JSON that does not parse, what stands under another name inside a password object (`{"pass": {"to": "x"}}`), everything in a GraphQL
+document with a string that never ends, a value over several lines, and the rest of a value after an `&`.
 
 **Limits of these rules.**
 
@@ -97,10 +100,12 @@ in JSON that does not parse, a value over several lines, and the rest of a value
   held to the scope and to `unsafe_methods`, not to the two rules on guessing and internal addresses.
 - Guessing is not noticed: spread over more than an hour (at most the threshold per hour and login), over other paths or host names
   that lead to the same login, with one password for many user names, in a field with an unusual name or in the path
-  (`/verify/1234`), or in HTTP Digest, encrypted or hashed values.
+  (`/verify/1234`), in a form written one field per line (`text/plain`) or inside a JSON string, in GraphQL with a comment between the
+  argument and its value, or in HTTP Digest, encrypted or hashed values.
 - Not noticed as internal: a public name whose DNS points inside, a redirect on another server, an address put together by the
   target or written base64-encoded, in a signed token or in another encoding of the application, a bare number, short IP or
-  name in a field whose name does not suggest an address, an IP in running text (it is found in a field named like an address or a
+  name in a field whose name does not suggest an address (`dbhost` in one word does not for a one-word name; `db_host` and `dbHost` do), a
+  host of your own by its bare name (`host=billing`), an IP in running text (it is found in a field named like an address or a
   command, and in a value that begins with a shell separator), and an IP in a field named like a version.
 - A security test's payloads in a password field count as passwords, since the engine cannot tell them apart. Raise the threshold
   or choose `allow` for a target where that is acceptable.

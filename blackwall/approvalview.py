@@ -26,7 +26,7 @@ _WINDOW = 256 * 1024          # of a longer body only this much is read (masking
 MAX_MARKS = 4                 # combining marks on one character; written languages use up to three or four
 REDACTED = "[redacted]"
 
-_NUMBER_PAIR = re.compile(r'"((?:[^"\\]|\\.){1,64})"(\s*:\s*)(-?\d[\d.eE+-]*)')
+_NUMBER_PAIR = re.compile(r'"((?:[^"\\]|\\.){1,64}+)"(\s*+:\s*+)(-?\d[\d.eE+-]*)')
 # user:password@ of a URL. Anchored on "://", not on the scheme: a scheme scan is quadratic on a long "a.a.a." header.
 _USERINFO = re.compile(r"(?i)([a-z0-9+.-]://)[^/?#\s]*@")
 # a credential header line of a request inside the body: whole lines only, or `{"a":"cookie: ","role":"admin"}` would
