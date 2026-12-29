@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -56,8 +57,13 @@ def lab(agent_api):
     conn = db.connect()
     conn.execute("DELETE FROM flows")
     conn.close()
+    # Seen once in a full run: a job of an earlier test file still said "running", and every test here waited 15 s for it.
+    # Only this test's own jobs are waited for; the other one is named, so that its test can be found.
+    old = {id(j) for j in _running()}
+    for j in _running():
+        warnings.warn(f"a job of an earlier test still runs: { {k: str(j.get(k))[:80] for k in ('id', 'kind', 'attack', 'host', 'done', 'total')} }")
     yield srv.server_address[1]
-    _wait(lambda: not _running())
+    _wait(lambda: not [j for j in _running() if id(j) not in old])
     srv.shutdown()
     srv.server_close()
     config.save(before)
