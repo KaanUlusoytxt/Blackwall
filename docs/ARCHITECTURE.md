@@ -128,6 +128,7 @@ Paths are under `blackwall/`.
 | `checks.py` | Static rules, before anything is sent |
 | `planning.py`, `replay.py`, `slots.py` | Requests and cost; sending and comparing; concurrency |
 | `kinds.py`, `retesting.py` | One function per kind and `run`; replay after a fix |
+| `smuggling.py`, `smuggle_run.py` | The `smuggling` kind: the bytes it sends and their cost; the run |
 | `store.py` | The `agent_findings` table |
 
 **Engine API (`web/`)**

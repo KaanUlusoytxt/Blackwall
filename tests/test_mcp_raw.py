@@ -535,7 +535,7 @@ def test_a_proof_does_not_rest_on_a_raw_flow(agent, sink):
 
 # -- hunt -----------------------------------------------------------------------------------------------------
 def test_a_hunt_has_it_on_its_one_host_only(agent, monkeypatch):
-    assert "mcp__blackwall__send_raw" in hunt_agent.ALLOWED_TOOLS and hunt_agent.SYSTEM_PROMPT.count("send_raw") == 1
+    assert "mcp__blackwall__send_raw" in hunt_agent.ALLOWED_TOOLS and hunt_agent.SYSTEM_PROMPT.count("\n- send_raw: ") == 1
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
     with pytest.raises(ValueError, match="not in the allow-list"):
         mcp_server.send_raw("http://localhost:9", GET.decode())

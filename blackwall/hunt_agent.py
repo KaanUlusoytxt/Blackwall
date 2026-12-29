@@ -110,7 +110,7 @@ HUNT_DROPPED_BLACKWALL_TOOLS = (
     "retest_finding",      # a hunt finds bugs; retesting a fix is a later, separate step
 )
 HUNT_OWN_TOOLS = ("finish",)
-PROOF_WAIT_S, PROOF_POLL_S = 180.0, 2.0       # after ``finish``: a timing proof takes about two minutes at most
+PROOF_WAIT_S, PROOF_POLL_S = 250.0, 2.0       # after ``finish``: a timing proof takes two minutes at most, a smuggling proof four
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
                  + tuple(f"mcp__hunt__{t}" for t in HUNT_OWN_TOOLS))
 DISALLOWED_BUILTINS = [
@@ -180,6 +180,12 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   (Cookie: TrackingId=abc' AND 1=1--; session=x), every other cookie and header byte-identical, no double
   quotes. Other headers
   (User-Agent, Referer, X-Forwarded-For) cannot carry these proofs.
+- smuggling: {flow_id, followup_flow_id?}. Request smuggling found with send_raw only (vuln_class "request
+  smuggling"). flow_id: the raw flow of ONE write that holds the whole attack: one plain Content-Length, and
+  Transfer-Encoding in any spelling (CL.TE, TE.CL) or none (CL.0: the body is the hidden request); no
+  Connection: close. The engine puts its own harmless GET of a random path in place of your hidden request, so
+  it proves the smuggling, not what you did with it (put that in evidence). followup_flow_id: a plain GET of
+  yours whose status differs from an unknown path's (default: GET /). It can take four minutes ("verifying").
 - No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
   access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.
@@ -1220,6 +1226,8 @@ def _proof_line(f: dict) -> str:
         line += f" (replay flow ids: {_inline(', '.join(str(i) for i in replay), 200)})"
     if pr.get("diff"):                      # what differs between exploit and control: a human judges it
         line += f"; differs: {_inline(pr['diff'], 200)}"
+    if pr.get("recovered") is False:
+        line += "; THE SERVER DID NOT RECOVER while the engine watched: tell its owner"
     if pr.get("order_checked") is False:
         line += "; order not checked (one round, no reset flow)"
     return line
@@ -1516,8 +1524,8 @@ def _ignore_interrupts() -> None:
 
 
 def _wait_for_proofs(findings: Findings, fetch_fn, end: float) -> None:
-    """A slow proof (timing) runs on in the engine after the agent has finished: its result belongs in the report. Ctrl+C
-    ends the wait, not the report."""
+    """A slow proof (timing, smuggling) runs on in the engine after the agent has finished: its result belongs in the
+    report. Ctrl+C ends the wait, not the report."""
     end = min(end, time.monotonic() + PROOF_WAIT_S)
     enough: list[int] = []
     before = {}

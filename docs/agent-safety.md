@@ -66,7 +66,7 @@ The engine cannot know how the target reads such bytes, so it does not rely on o
   a line that can be a request line is never hidden as a whole. A word that no server knows as a method and that ends a masked value
   is masked too (`Cookie: s=SECRET`, LF, `/x HTTP/1.1`).
 - **History** (source `raw`): one row per write that left, its request body is the exact bytes. Method and address are those of the first
-  request line and only a label. Which answer belongs to which request is not certain, so a proof cannot rest on these rows. The goal check of a hunt can use an answer in them; what the agent
+  request line and only a label. Which answer belongs to which request is not certain, so no proof rests on these rows, except that a `smuggling` proof takes its attack from one ([below](#proven-findings)). The goal check of a hunt can use an answer in them; what the agent
   sent, put together and decoded, is known to it.
 
 Known limits: a server can still read something out of the bytes that is not covered here (another encoding, or a front end
@@ -517,7 +517,7 @@ A finding without a proof, or whose proof fails, stays a candidate and is shown 
 and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
-differential rounds, two reads after the exploit action); and a **witness**, a request the fix does not touch (baseline, original,
+differential rounds, two reads after the exploit action, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
 control, or for `state_change` the control action and the first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id` (on the Agent and approvals screen: the number of a History flow in the retest's *flow #* box), a fresh GET of a page only a logged-in user sees, by the same user on the same origin, whose Cookie / Authorization / CSRF headers
@@ -535,6 +535,7 @@ Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](plans/pro
 | `oast` | A fresh out-of-band label, swapped into the replayed request, produces an interaction on the running OAST session (a human must start it). |
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them, the second by at least *d*/2 more than the first (a fixed delay for any odd value is not proof); the same status throughout. One query / body parameter or one cookie's value changes. |
 | `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter (query, body or one cookie's value; `timing` too) give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders), three rounds with fresh literals each: the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
+| `smuggling` | Request smuggling found with `send_raw` (CL.TE, TE.CL, also with an oddly spelled `Transfer-Encoding`, and CL.0): a request hidden in the body was answered by a server behind the first one. See [below](#the-smuggling-proof). |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action (without a reset flow 10 reads, so that a rotating text does not pass by chance). |
 
 No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
@@ -544,13 +545,46 @@ Limits:
 - Every proof flow must be one the agent's own token sent in this run; the flows of a proof must be the same request apart from what the kind allows.
 - An agent gets at most 3 replaying verifications per finding (a human's do not count; a proven finding stays proven at the limit), one at a time per token, and at most 100 findings per token. Replays are charged to
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
-- A `timing` proof can take up to about two minutes; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
+- A `timing` proof can take up to about two minutes, a `smuggling` proof four; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
   candidate with `proof_result.state: "verifying"` until it finishes. `blackwall hunt` waits for such a proof after the
-  agent has finished (at most three minutes, and never past `--max-minutes`) before it writes the report.
+  agent has finished (at most about four minutes, and never past `--max-minutes`) before it writes the report.
 - A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
   data is shown to another identity as its own and not to the exploit identity on its own view; it still cannot tell users apart (two accounts
   of one person look like two identities) or tell whether the data is private, and whether the behaviour is a vulnerability is for a human to
   judge. Known gaps, such as a control that is a non-existent object or a read page that itself changes state, are listed in the plan.
+
+### The smuggling proof
+
+`{"kind": "smuggling", "flow_id": <raw flow with the attack>, "followup_flow_id": <an ordinary GET, optional>}`, for findings of the class
+request smuggling only. The engine does not send the agent's hidden request. It keeps the head and the framing of the attack, hides a complete
+`GET /<random path>` of its own in the body (a new path every time, no cookies) and counts the lengths again. What it cannot rebuild for
+certain it refuses with the reason: no or several `Content-Length` lines, an attack in several writes, `Connection: close`, HTTP/2 downgrade, 0.CL.
+
+1. **What the site normally answers.** An unknown path and the ordinary request (`GET /`, or the path of `followup_flow_id`), three times
+   each: the statuses must be stable and different (tried again after a pause: the agent's own attack may still be felt). An unknown path answered with 401, 403, 429 or 5xx is refused: a block page would look the same.
+2. **Does the server answer what is already there?** Two ordinary requests in one write, and the attack's own head with a body both readings agree
+   on and one more request behind it, must each get two answers at once. A server that lets waiting bytes lie would make any late answer look
+   like a hidden request. The slowest answer sets how long the engine waits before it calls a connection quiet (3 times that, at least 1 s, at most 8 s).
+3. **Three rounds**, each on new connections: the same body without the ambiguity, then the attack. The attack must get exactly one answer, and the
+   ordinary request sent after it on the same connection exactly one: that of the unknown path. A hidden request that is answered at once, two answers, a
+   lost or closed connection or a timeout is no proof. All rounds must agree. (CL.0 has no version of the same body without the ambiguity: its
+   control has no body.)
+4. **Back to normal after every attack.** A hidden request leaves the connection behind the front end one answer behind until the server closes
+   it. The engine looks with ordinary requests on new connections, with pauses of up to 30 s, and sends no further attack before the normal answers are
+   back. If they do not come back, the finding says **NOT RECOVERED**.
+
+**While it runs, other visitors of the site can get answers that belong to other requests.** The proof follows the rules of `send_raw`: the
+categories `raw` and `unsafe_methods` (both "ask" by default), scope and names before every write, rate limit, budget. One approval covers the fixed
+set of sends of one verification (about 70 requests at most; what is not sent is given back). The card shows each kind of send with all its bytes and how often it goes out. The requests are in
+History with source `raw` and a note.
+
+What it does not show: that a certain page can be reached with it, or that other users were reached. What it can miss: a front end with many
+connections to the back end, one that drops unexpected answers, a busy site where someone else gets the hidden answer, a site whose pages all need a login, a TLS name (`sni`) other than the host.
+One false proof is possible in theory: a single server that lets waiting bytes lie only after a request with conflicting lengths (or, for CL.0, after a body
+it ignored) and then answers one waiting request per new write. Step 2 cannot see that, because the engine sends the ambiguity only in the attack.
+
+A retest runs the same steps in at most about two minutes. `fixed` needs all three attack rounds without effect while the attack itself is still answered with the
+same kind of status as when it was stored; a front end that now refuses it is `inconclusive`.
 
 ## What it does not do
 

@@ -35,7 +35,7 @@ def record_finding(
     ("no proof given"). If the proof fails, read ``proof_result.reason``, fix its cause (e.g. wait for
     an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
     proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
-    A slow proof (timing) that takes more than ~25 s runs on the engine in the background and returns
+    A slow proof (timing, smuggling) that takes more than ~25 s runs on the engine in the background and returns
     ``status: "verifying"`` at once: keep testing and poll ``list_findings`` for the result (``proven``,
     or ``candidate`` with a reason); do not call ``verify_finding`` again meanwhile (it answers "busy").
     A failed proof is not a reason to stop: keep testing the rest and leave
@@ -44,7 +44,7 @@ def record_finding(
     per token.
 
     BINDING (all kinds): proof flows must be flows YOU sent yourself in this run (send_request /
-    run_intruder / run_race; not browser, scanner, authz or human traffic). The primary flow must have the same
+    run_intruder / run_race, for ``smuggling`` send_raw; not browser, scanner, authz or human traffic). The primary flow must have the same
     scheme, host, port and path as ``url``. The flows of one proof must have the same method, parameter
     NAMES and headers, and differ only as each kind below says. Refusals name the exact difference.
 
@@ -170,6 +170,19 @@ def record_finding(
             data: every verification re-sends the exploit (at most 3 verifications per finding). Every
             state_change replay changes state on the target, so it ALWAYS follows the unsafe_methods
             policy (allow/ask/deny), whatever the HTTP method.
+          - ``smuggling`` (HTTP request smuggling found with send_raw; vuln_class "request smuggling"):
+            ``{"kind": "smuggling", "flow_id": N, "followup_flow_id": F?}``. ``N``: your raw flow that holds the
+            WHOLE attack in one write: one plain Content-Length and one Host, Transfer-Encoding in any
+            spelling (CL.TE, TE.CL) or none (CL.0: the body is the hidden request), no ``Connection: close``.
+            ``F``: a plain GET you sent with send_request, whose status differs from an unknown path's
+            (default ``GET /``; only its path is used). The engine never sends your hidden request: it keeps
+            the attack's head and framing and hides a GET of a random path in it. In 3 rounds the
+            ordinary request behind it must get that path's answer, and its own without the
+            ambiguity. Needs the ``raw`` approval (one for the whole set of up to about 70 requests; what
+            is not sent is refunded). It waits for the server to recover after every attack, so it can take
+            four minutes: poll ``list_findings``. It proves the smuggling, not the page you reached with it:
+            put that in ``evidence``. Not covered: HTTP/2 downgrade, 0.CL, two Content-Length lines, attacks
+            in several writes.
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
           follow the agent policy exactly as send_request does: the finding stays a candidate with
           "verification needs approval <id>" until a human approves; the approval shows each request.
@@ -243,7 +256,7 @@ def verify_finding(id: int) -> dict:
     approved a pending replay) and return ``{"id", "status", "proof_result"}``.
 
     A finding becomes "proven" only when the engine's replay passes; a failing result returns the
-    reason to act on. ``status: "verifying"`` means a slow (timing) proof runs on the engine in the
+    reason to act on. ``status: "verifying"`` means a slow (timing, smuggling) proof runs on the engine in the
     background: its result will appear in ``list_findings``; keep testing instead of calling this again
     ("verification busy" means a verification of yours is still running, not that it is stuck). The
     proof is the one stored with the finding; to change it, record the finding again with the
@@ -281,7 +294,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change). (3) A WITNESS: a request the fix does not touch answers exactly as it did
+        (state_change), the ordinary request getting its own answer in 3 attack rounds (smuggling, whose
+        own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the

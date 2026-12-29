@@ -45,8 +45,8 @@ def send_raw(
 
     The result: `writes` has one row per write with its History `flow_id`; `answers` shows what came back.
     `answers_seen` counts the responses in the data. Which answer belongs to which request is NOT certain when a
-    server reads the bytes in its own way: compare with a plain request before you call it a finding. A finding's
-    proof cannot use these flows.
+    server reads the bytes in its own way: compare with a plain request before you call it a finding. Of the proof
+    kinds of record_finding only `smuggling` takes such a flow: send the whole attack in one write for it.
 
     Args:
         target: where to connect: http(s)://host or http(s)://host:port (no path). Must be in BLACKWALL_ALLOWED_HOSTS.
