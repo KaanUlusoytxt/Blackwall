@@ -127,12 +127,13 @@ def test_docstrings_explain_the_proof_kinds():
 
 
 @pytest.mark.parametrize("wait_s, ends_after, asked, waited", [
-    (60, 3, 4, 3.0),            # until the proof is through
-    (60, None, 61, 60.0),       # ... at most as long as asked for
-    (9999, None, 61, 60.0),     # ... and never over the maximum
+    (45, 3, 5, 3.0),            # until the proof is through, then the answer
+    (10, None, 11, 10.0),       # ... at most as long as asked for
+    (9999, None, 46, 45.0),     # ... and never over the maximum
     (0, None, 1, 0.0), (-5, None, 1, 0.0), (float("nan"), None, 1, 0.0),
 ])
-def test_list_findings_waits_for_a_proof_that_still_runs(monkeypatch, wait_s, ends_after, asked, waited):
+@pytest.mark.parametrize("status", [None, "proven"])
+def test_list_findings_waits_for_a_proof_that_still_runs(monkeypatch, wait_s, ends_after, asked, waited, status):
     from types import SimpleNamespace
     from blackwall.mcp_tools import findings
     clock, calls = [100.0], []
@@ -142,12 +143,15 @@ def test_list_findings_waits_for_a_proof_that_still_runs(monkeypatch, wait_s, en
             return httpx.Response(200, json=[])
         calls.append(1)
         runs = ends_after is None or len(calls) <= ends_after
-        return httpx.Response(200, json={"findings": [
+        want = req.url.params.get("status")
+        return httpx.Response(200, json={"findings": [f for f in [
             {"id": 1, "status": "candidate" if runs else "proven", "proof_result": {"state": "verifying"} if runs else {"passed": True}},
-            {"id": 2, "status": "candidate", "proof_result": None}]})
+            {"id": 2, "status": "candidate", "proof_result": None}] if want in (None, f["status"])]})
     monkeypatch.setattr(mcp_engine, "_client", lambda: httpx.Client(base_url="http://engine", transport=httpx.MockTransport(handler)))
     monkeypatch.setattr(findings, "time", SimpleNamespace(
         monotonic=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s)))
-    out = m.list_findings(wait_s=wait_s)
+    out = m.list_findings(status=status, wait_s=wait_s)
     assert (len(calls), clock[0] - 100.0) == (asked, waited)
-    assert out["findings"][0]["status"] == ("candidate" if ends_after is None else "proven")
+    rows = [(f["id"], f["status"]) for f in out["findings"]]
+    first = (1, "candidate" if ends_after is None else "proven")
+    assert rows == ([first, (2, "candidate")] if status is None else [first] if ends_after else [])

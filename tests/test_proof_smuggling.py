@@ -939,6 +939,7 @@ def test_a_long_one_goes_on_in_the_background(agent, attack, monkeypatch):  # no
     monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.05)
     got = attack()
     assert got["status"] == "verifying"
+    assert "Send the site nothing" in got["proof_result"]["reason"] and "Keep testing" not in got["proof_result"]["reason"]
     ended = [t for t in threading.enumerate() if t.name == f"verify-{got['id']}"]
     go.set()
     for t in ended:

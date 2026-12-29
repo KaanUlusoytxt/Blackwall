@@ -209,7 +209,7 @@ record_finding returns the status and, if the proof failed, the reason; fix it a
 or record the finding again with a corrected proof.
 
 While a proof is "verifying", do not ask for it again and again: every answer costs a turn. Wait with
-list_findings(wait_s=60), or call finish: the run waits for a proof that is still running.
+list_findings(wait_s=45), or call finish: the run waits for a proof that is still running.
 
 FINISHING
 Call finish(summary) when you are done.
@@ -1529,7 +1529,7 @@ def _ignore_interrupts() -> None:
 
 
 def _wait_for_proofs(findings: Findings, fetch_fn, end: float) -> None:
-    """A slow proof (timing, smuggling) runs on in the engine after the agent has finished or its turns are used up: its
+    """A slow proof (timing, smuggling) runs on in the engine after the agent has ended, however it ended: its
     result belongs in the report. Ctrl+C ends the wait, not the report."""
     end = min(end, time.monotonic() + PROOF_WAIT_S)
     enough: list[int] = []
@@ -1552,9 +1552,7 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     if state.provider:
         _take_gate_cost(state)        # (also what was cut short)
     findings.refresh(fetch_fn)        # every path (done, budget, interrupted, error): the engine holds the findings
-    # (out of turns or money: the proof was charged before and needs neither)
-    if (state.finished or state.max_turns_hit or state.cost_limit_hit
-            or any(e["stop_reason"] == "done" for e in state.attempt_log)) and not interrupted:
+    if not interrupted:               # however the agent ended: a proof that runs was charged before and needs no model
         limit = getattr(args, "max_minutes", None)
         _wait_for_proofs(findings, fetch_fn, t0 + float(limit) * 60 if limit else float("inf"))
     reason = _stop_reason(state, interrupted)

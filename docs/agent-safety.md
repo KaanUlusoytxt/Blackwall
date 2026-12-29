@@ -547,7 +547,7 @@ Limits:
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
 - A `timing` proof can take up to about two minutes, a `smuggling` proof four; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
   candidate with `proof_result.state: "verifying"` until it finishes. `blackwall hunt` waits for such a proof after the
-  agent has finished (at most about four minutes, and never past `--max-minutes`) before it writes the report.
+  agent has ended, also when its turns or its money are used up (at most about four minutes, and never past `--max-minutes`) before it writes the report.
 - A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
   data is shown to another identity as its own and not to the exploit identity on its own view; it still cannot tell users apart (two accounts
   of one person look like two identities) or tell whether the data is private, and whether the behaviour is a vulnerability is for a human to

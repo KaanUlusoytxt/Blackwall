@@ -15,7 +15,7 @@ from blackwall.mcp_tools.engine import _url_host
 _FINDING_LIST_KEYS = ("id", "title", "vuln_class", "url", "status", "confidence", "flow_ids",
                       "proof", "proof_result")
 
-WAIT_MAX_S, WAIT_POLL_S = 60.0, 1.0        # list_findings(wait_s=...)
+WAIT_MAX_S, WAIT_POLL_S = 45.0, 1.0        # list_findings(wait_s=...); many MCP clients give a call up after 60 s
 
 
 @mcp.tool()
@@ -39,8 +39,8 @@ def record_finding(
     an approval, retry when "verification busy") and call ``verify_finding(id)`` to re-run it; if the
     proof itself was wrong (wrong marker or flow), record the finding again with the corrected ``proof``.
     A slow proof (timing, smuggling) that takes more than ~25 s runs on the engine in the background and returns
-    ``status: "verifying"`` at once: keep testing, or wait with ``list_findings(wait_s=60)``, for the result (``proven``,
-    or ``candidate`` with a reason); do not call ``verify_finding`` again meanwhile (it answers "busy").
+    ``status: "verifying"`` at once: wait with ``list_findings(wait_s=45)`` for the result (``proven``, or ``candidate`` with a reason), or keep
+    testing meanwhile (not while a smuggling proof runs: send that site nothing until it is through); do not call ``verify_finding`` again meanwhile (it answers "busy").
     A failed proof is not a reason to stop: keep testing the rest and leave
     the finding recorded as a candidate with your evidence.
     Replays are stored in History as normal flows and count against your budget. At most 100 findings
@@ -185,7 +185,7 @@ def record_finding(
             One round, control or plain answer that does not fit ends it as a candidate. Do not attack the
             site in the minute before. Needs the ``raw`` approval (one for the whole set of at most 77
             writes, charged as up to 101 requests; what is not sent is refunded). It waits for the server to recover after every attack, so it can take
-            four minutes: wait with ``list_findings(wait_s=60)``. It proves the smuggling, not the page you reached with it:
+            four minutes: send the site nothing meanwhile and wait with ``list_findings(wait_s=45)``. It proves the smuggling, not the page you reached with it:
             put that in ``evidence``. Not covered: HTTP/2 downgrade, 0.CL, two Content-Length lines, attacks
             in several writes.
           State-changing or non-standard requests (DELETE/PUT/PATCH, Transfer-Encoding, verbatim path)
@@ -217,24 +217,27 @@ def list_findings(status: Optional[str] = None, run: Optional[str] = None, wait_
     (``BLACKWALL_AGENT_RUN``); only needed on a shared token, whose older runs' findings would otherwise
     be listed too. Reading findings is free (no budget, still works when the run's time is up). Every candidate
     carries ``proof_result.reason`` saying why it is not proven yet; ``proof_result.state == "verifying"``
-    means the engine is still replaying the proof in the background. ``wait_s`` (up to 60): answer once no proof is
-    being replayed any more, at the latest after so many seconds; use it instead of asking again and again. Call this before
+    means the engine is still replaying the proof in the background. ``wait_s`` (up to 45): answer once no proof
+    is being replayed any more (whatever ``status`` asks for), at the latest after so many seconds; use it instead of asking again and again. Call this before
     finishing: each candidate should be proven (fix the proof, then ``verify_finding``) or left recorded
     with your evidence.
     """
     engine._check_blackwall_running()
     params = {k: v for k, v in (("status", status), ("run", run)) if v}
     end = time.monotonic() + min(max(float(wait_s), 0.0), WAIT_MAX_S)       # (NaN: no wait)
-    while True:
-        with engine._client() as c:
-            r = c.get("/api/agent/findings", params=params or None)
-        engine._raise_for(r)
-        d = r.json()
-        items = [f for f in (d.get("findings", []) if isinstance(d, dict) else []) if isinstance(f, dict)]
-        left = end - time.monotonic()
-        if not (left > 0 and any((f.get("proof_result") or {}).get("state") == "verifying" for f in items)):
-            return {"findings": [_finding_row(f) for f in items]}
+    every = {k: v for k, v in params.items() if k != "status"}       # a proof that runs is a candidate: "proven" would hide it
+    while (left := end - time.monotonic()) > 0 and any(
+            (f.get("proof_result") or {}).get("state") == "verifying" for f in _fetch_findings(every)):
         time.sleep(min(left, WAIT_POLL_S))
+    return {"findings": [_finding_row(f) for f in _fetch_findings(params)]}
+
+
+def _fetch_findings(params: dict) -> list[dict]:
+    with engine._client() as c:
+        r = c.get("/api/agent/findings", params=params or None)
+    engine._raise_for(r)
+    d = r.json()
+    return [f for f in (d.get("findings", []) if isinstance(d, dict) else []) if isinstance(f, dict)]
 
 
 def _finding_row(f: dict) -> dict:
@@ -268,7 +271,7 @@ def verify_finding(id: int) -> dict:
 
     A finding becomes "proven" only when the engine's replay passes; a failing result returns the
     reason to act on. ``status: "verifying"`` means a slow (timing, smuggling) proof runs on the engine in the
-    background: its result will appear in ``list_findings``; keep testing instead of calling this again
+    background: its result will appear in ``list_findings`` (``wait_s=45`` waits for it); do not call this again meanwhile
     ("verification busy" means a verification of yours is still running, not that it is stuck). The
     proof is the one stored with the finding; to change it, record the finding again with the
     corrected ``proof``. Every verification applies today's rules: a finding proven under older ones
