@@ -446,6 +446,38 @@ def test_an_attack_that_is_answered_otherwise_than_the_same_request_is_not_prove
     assert not res["passed"] and "treats the two differently" in res["reason"]
 
 
+@pytest.mark.parametrize("slow", [15, 25, 40])
+def test_one_slow_answer_in_any_round_ends_it(monkeypatch, slow):
+    site = Site("cl", "te")
+    site.delay = lambda path, piped: 0.9 if len(site.writes) == slow else 0.0
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and re.search("an answer took (?:0.9|1.8) s", res["reason"]), res["reason"]
+    assert len(site.writes) < slow + 8                              # (the look whether the server recovered may follow)
+
+
+def test_an_ordinary_answer_between_the_rounds_counts_too(monkeypatch):
+    monkeypatch.setattr(smuggle_run, "_rng", type("Top", (), {"shuffle": staticmethod(lambda t: None), "randint": staticmethod(lambda a, b: b)}))
+    site = Site("cl", "te")
+    alone = re.compile(rb"GET / HTTP/1.1\r\n(?:[^\r]+\r\n)+\r\n")
+    odd = []
+
+    def second_of_two(data):
+        if len(site.writes) > 12 and alone.fullmatch(data) and alone.fullmatch(site.writes[-1]):
+            odd.append(len(site.writes))
+    site.on_write = second_of_two
+    site.status = lambda path: 404 if odd and odd[-1] == len(site.writes) - 1 else 0
+    res = _run(monkeypatch, site)
+    assert not res["passed"] and "does not answer the same way every time" in res["reason"], res["reason"]
+
+
+def test_a_server_that_remembers_the_odd_head_is_not_measured(monkeypatch):
+    site = Site("cl", "te")
+    site.status = lambda path: 404 if len(site.writes) == 10 and path == "/" else 0      # the ordinary request behind that head
+    res = _run(monkeypatch, site)
+    assert b"ransfer-" in site.writes[8] and len(site.writes) == 10
+    assert not res["passed"] and "treats a connection differently" in res["reason"], res["reason"]
+
+
 def test_an_unstable_site_gets_no_second_try(monkeypatch):
     n = iter(range(10 ** 6))
     site = Site("cl", "te", status=lambda path: 404 if path == "/" and next(n) == 1 else 0)
