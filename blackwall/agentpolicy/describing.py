@@ -1,5 +1,6 @@
 """``describe``: what a call would do (cost, categories, approval text), whatever the tool."""
 from __future__ import annotations
+import hashlib
 
 from typing import Optional
 
@@ -178,7 +179,9 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     if facts and (cats or guesses):
         refused = name_refusal(tool, m, facts)
     return {"cost": cost, "refused": refused, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
-            "canon": b if m is not None else None, "authz_judged": judged,
+            # (an approval of raw bytes is for the bytes on its card: global headers a person changes later ask again)
+            "canon": b | {"sent": [hashlib.sha256(p).hexdigest() for p in facts[0]["wire"]]} if tool == "raw_send"
+                     else b if m is not None else None, "authz_judged": judged,
             "guesses": guesses, "outside": outside,
             "shown": facts if facts is not None and shown is None else shown or [],
             "count": len(shown or facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}

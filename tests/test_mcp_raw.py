@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import base64
 import gzip
+import http.server
+import io
 import json
+import random
 import socket
 import sqlite3
 import threading
@@ -404,9 +407,17 @@ def test_masking_hides_no_request():
     wire = (b"GET / HTTP/1.1\r\nCookie: a=1\r\n GET /folded HTTP/1.1\r\nAuthorization: Bearer x\nDELETE /lf HTTP/1.1\rDELETE /cr HTTP/1.1\r\n\r\n"
             b"password=GET /pw HTTP/1.1\r\npassword=xDELETE /glued HTTP/1.1\r\n" + approvalview.REDACTED.encode() + b"\r\n")
     text = approvalview._wire([wire], 10**6)["text"]
-    for path in ("/folded", "/lf", "/cr", "/pw", "/glued"):
-        assert path in text, (path, text)
+    for line in ("GET /folded", "DELETE /lf", "DELETE /cr", "GET /pw", "DELETE /glued"):
+        assert line in text, (line, text)
     assert "a=1" not in text and "Bearer x" not in text
+
+
+@pytest.mark.parametrize("blank", list("\x00\t\r\n\x0b\x0c\x1c\x1f\x85\xa0") + ["\r\r"])
+def test_masking_hides_no_request_behind_odd_blanks(blank):
+    """The method too, glued to a value that is masked."""
+    for front in ("password=secret1", "Cookie: a=secret1", "GET /?password=secret1 HTTP/1.1 ", "GET /?password=secret1" + blank):
+        text = approvalview._wire([blank.join((front + "DELETE", "/admin", "HTTP/1.1")).encode("latin-1")], 10**6)["text"]
+        assert "DELETE" in text and "/admin" in text and "secret1" not in text, (front, text)
 
 
 def test_one_line_of_the_card_is_one_line_of_the_bytes():
@@ -536,3 +547,223 @@ def test_the_answer_of_one_write_is_read_up_to_keep(sink):
     assert e["response_size"] == 1000 and e["response_truncated"] and e["started_at"]
     e = raw.send_raw(host="127.0.0.1", port=sink.port, use_tls=False, payloads=[GET], read_idle=0.2)["requests"][0]
     assert e["response_size"] == 300000 and "started_at" not in e and "response_truncated" not in e
+
+
+# -- bytes that servers read in more than one way ---------------------------------------------------------------
+class _PythonServer(http.server.BaseHTTPRequestHandler):
+    """What Python's http.server reads in ``data``: (method, target, Host values, body) of each request."""
+    protocol_version = "HTTP/1.1"
+
+    def __init__(self, data: bytes) -> None:
+        self.rfile, self.wfile, self.seen, self.client_address = io.BytesIO(data), io.BytesIO(), [], ("", 0)
+        self.handle()
+
+    def __getattr__(self, name):
+        if not name.startswith("do_"):
+            raise AttributeError(name)
+        return self._any
+
+    def _any(self) -> None:
+        n = self.headers.get("Content-Length") or ""
+        body = self.rfile.read(int(n) if n.isdigit() else 0)
+        self.seen.append((self.command, self.path, getattr(self.headers, "get_all", lambda k: None)("Host") or [], body))
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *a) -> None:
+        pass
+
+
+def _h11_reads(data: bytes) -> list:
+    h11 = pytest.importorskip("h11")
+    c, out = h11.Connection(h11.SERVER), []
+    c.receive_data(data)
+    c.receive_data(b"")
+    try:
+        while True:
+            e = c.next_event()
+            if isinstance(e, h11.Request):
+                out.append([e.method.decode(), e.target.decode("latin-1"), [v.decode("latin-1") for k, v in e.headers if k == b"host"], b""])
+            elif isinstance(e, h11.Data):
+                out[-1][3] += bytes(e.data)
+            elif isinstance(e, h11.EndOfMessage):
+                c.send(h11.Response(status_code=200, headers=[("content-length", "0")]))
+                c.send(h11.EndOfMessage())
+                c.start_next_cycle()
+            else:
+                return out
+    except h11.ProtocolError:
+        return out
+
+
+def _chunks(data: bytes, step=4, ext=b"", digits=1) -> bytes:
+    return b"".join(b"%0*x%s\r\n%s\r\n" % (digits, len(data[i:i + step]), ext, data[i:i + step])
+                    for i in range(0, len(data), step)) + b"0\r\n\r\n"
+
+
+def _some_requests(rnd: random.Random, plain: bool) -> bytes:
+    """One to three requests; ``plain``: with the blanks and line ends that a strict parser takes too."""
+    out, pick = b"", rnd.choice
+    blanks = [b" "] if plain else [b" ", b" ", b" ", b"\r", b"\t", b"\x0b", b"\x0c", b"\x1c", b"\x1f", b"\x85", b"\xa0", b"\r\r"]
+    ends = [b"\r\n"] if plain else [b"\r\n", b"\r\n", b"\r\n", b"\n", b"\r\r\n", b"\r"]
+    for _ in range(rnd.randint(1, 3)):
+        body, end = pick([b"", b"x=1", b"password=1"]), pick(ends)
+        head = pick([b"Host: a.test", b"Host:b.test", b"host: c.test"] + ([] if plain else [
+            b"Host : d.test", b"Host:\r\n e.test", b"X: 1\rHost: f.test", b"Host:\x0bg.test", b"Host: a.test\r\nHost: h.test", b"X: 1"]))
+        if rnd.random() < 0.5:
+            head += pick(ends) + b"Content-Length: %d" % (len(body) if plain else max(0, len(body) + pick([0, 0, 0, -2, 1, 3])))
+        else:
+            inner = body + pick([b"", b"DELETE\r/in\rHTTP/1.1\r\n\r\n"])
+            head += pick(ends) + b"Transfer-Encoding: chunked"
+            body = _chunks(inner, rnd.randint(1, 6), pick([b"", b";a=b", b";" + b"x" * 5000, b" ", b";a\rb"]), pick([1, 18]))
+        line = pick(blanks).join([pick([b"GET", b"POST", b"DELETE", b"get", b"FOO"]),
+                                  pick([b"/a", b"//b/c", b"http://i.test/x", b"j.test:80", b"@k.test/", b"/a?u=http://z/"]), b"HTTP/1.1"])
+        out += pick([b"", b"" if plain else b"zz"]) + line + end + head + end + (pick(ends) if not plain else end) + body
+    return out
+
+
+@pytest.mark.parametrize("plain", [False, True])
+def test_what_real_parsers_read_is_judged(plain):
+    """Every request, Host value and decoded body that http.server or h11 finds is among what the rules look at."""
+    pytest.importorskip("h11")
+    rnd, read = random.Random(7), 0
+    for _ in range(600):
+        data = _some_requests(rnd, plain)
+        judged = [(r.method.upper(), r.target) for _t, r, _d in hostguard.stream_requests(data)]
+        names = {v.strip() for _l, v in hostguard.stream_names(data)}
+        parts = [data, *hostguard.decoded_parts(data)]
+        for method, target, hosts, body in _PythonServer(data).seen + _h11_reads(data):
+            read += 1
+            m = method.upper()
+            # (letters of a body in front of a method, or a method that a wrong length cut: the longer one is judged; http.server
+            # reads // as /)
+            assert any(t in (target, "/" + target) and (m.endswith(j) or j.endswith(m)) for j, t in judged), (method, target, data)
+            assert {h.strip() for h in hosts} <= names, (hosts, data)
+            assert any(body in p for p in parts), (body, data)
+    assert read > 300
+
+
+@pytest.mark.parametrize("blank", ["\r", "\r\r", "\t\r", "\x0b", "\x0c", "\x1c", "\x1f", "\x85", "\xa0"])
+def test_a_bare_cr_between_the_words_hides_no_request(agent, sink, blank):
+    line = blank.join(("DELETE", "/admin/1", "HTTP/1.1")).encode("latin-1") + b"\r\n\r\n"
+    d = _describe(GET + line)
+    assert d["cost"] == 2 and "DELETE /admin/1 HTTP/1.1" in json.dumps(d["summary"])
+    url = blank.join(("GET", "http://evil.test/", "HTTP/1.1")).encode("latin-1")
+    r = agent.post("/api/raw/send", json=_body(sink.port, GET + url + b"\r\n\r\n"))
+    assert r.status_code == 403 and "evil.test" in r.text and not sink.got
+    logins = b"".join(blank.join(("POST", "/login", "HTTP/1.1")).encode("latin-1") + b"\r\nContent-Length: 11\r\n\r\npassword=%02d" % i
+                      for i in range(10))
+    assert len([g for g in _describe(GET + logins)["guesses"] if g[0].endswith("/login")]) == 10
+
+
+FORM = b"POST /login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.mark.parametrize("how", [{}, {"digits": 18}, {"digits": 300}, {"ext": b";" + b"a" * 4500, "step": 30}, {"ext": b";a\rb"}, {"ext": b";a\nb"},
+                                 {"ext": b" \t"}])
+def test_chunks_are_read_however_their_size_is_written(how):
+    body = _chunks(b"password=1234&url=http://169.254.169.254/", **how)
+    d = _describe(FORM + body)
+    assert len(d["guesses"]) == 1 and "internal_address" in d["categories"]
+    call = {"method": "POST", "url": "http://a.test/login", "body_base64": base64.b64encode(body).decode(),
+            "headers": [["Host", "a.test"], ["Content-Type", "application/x-www-form-urlencoded"], ["Transfer-Encoding", "chunked"]]}
+    d = agentpolicy.describe("send_request", "POST", "/api/repeater/send", "", json.dumps(call).encode())
+    assert len(d["guesses"]) == 1 and "internal_address" in d["categories"]
+
+
+@pytest.mark.parametrize("body, asks", [
+    (b"5\r\nhello\r\nzz\r\n", True), (b"3\r\nhello\r\n0\r\n\r\n", True), (b"0x5\r\nhello\r\n0\r\n\r\n", True), (b"+5\r\nhello\r\n0\r\n\r\n", True),
+    (b"5\r\nhello\r\n0\r\n\r\n", False), (b"0\r\n\r\nGET /x HTTP/1.1\r\nX: y", False), (b"5\r\nhel", False), (b"x=1", False), (b'{"a": 1}\r\n', False)])
+def test_chunks_that_break_off_ask_a_person(body, asks):
+    head = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    assert ("password_guess" in _describe(head + body)["categories"]) is asks
+
+
+def test_the_goal_check_knows_padded_chunks(agent_api, web, mcp):  # noqa: F811
+    mcp(agent_api)
+    web.page = lambda *a: FAKE
+    wire = b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n" + _chunks(b"q=" + FAKE.encode(), 3, digits=18)
+    out = mcp_server.send_raw(web.origin, data_base64=base64.b64encode(wire).decode())
+    ok, why = _check(agent_api, web, out["writes"][0]["flow_id"])
+    assert not ok and "your own request" in why
+
+
+def test_what_grows_too_large_is_refused_early(agent, sink):
+    twice = lambda b: gzip.compress(gzip.compress(b * (4 << 20)))         # noqa: E731
+    wire = GET[:-2] + b"".join(b"\n\n" + twice(bytes([i + 1])) for i in range(40))
+    assert len(wire) < agentpolicy.AGENT_MAX_RAW_BYTES
+    tracemalloc.start()
+    try:
+        r = agent.post("/api/raw/send", json=_body(sink.port, wire))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert r.status_code == 400 and "once unpacked" in r.text and not sink.got and _used(agent) == 0
+    assert peak < 60 << 20
+    r = agent.post("/api/raw/send", json=_body(sink.port, GET[:-2] + b"".join(b"Host: 127.0.0.1:%d\r\n" % i for i in range(200)) + b"\r\n"))
+    assert r.status_code == 400 and "names" in r.text
+
+
+def test_the_bytes_are_not_judged_on_the_event_loop(agent, sink, monkeypatch):
+    where = []
+    for name in ("stream_names", "stream_requests"):
+        real = getattr(hostguard, name)
+        monkeypatch.setattr(hostguard, name, lambda *a, _real=real: (where.append(threading.current_thread().name), _real(*a))[1])
+    assert agent.post("/api/raw/send", json=_body(sink.port, GET)).status_code == 200
+    assert where and not [w for w in where if not w.startswith(("asyncio_", "AnyIO worker"))]         # (threads of a pool)
+
+
+def test_an_approval_is_for_the_bytes_on_its_card(agent, sink):
+    _set_policy(agent, approval={"raw": "ask", "unsafe_methods": "ask"})
+    send = lambda *w: agent.post("/api/raw/send", json=_body(sink.port, *(w or (GET,))))          # noqa: E731
+    agentpolicy.decide(send().json()["approval_id"], True)
+    config.save(dict(config.load(), global_headers=[{"name": "Transfer-Encoding", "value": "chunked", "enabled": True}]))
+    r = send()
+    assert r.status_code == 428 and not sink.got
+    assert "Transfer-Encoding: chunked" in json.dumps(agentpolicy.list_approvals("pending", True))
+    config.save(dict(config.load(), global_headers=[]))
+    assert send(GET[:9], GET[9:]).status_code == 428 and not sink.got         # the same bytes in two writes are another send
+    assert send().status_code == 200 and sink.got == [GET]
+
+
+@pytest.mark.parametrize("line, refused", [
+    (b"GET @evil.test/ HTTP/1.1", True), (b"GET http:/evil.test/ HTTP/1.1", True), (b"GET http:\\\\evil.test/ HTTP/1.1", True),
+    (b"GET http:evil.test/ HTTP/1.1", True), (b"GET evil.test:80 HTTP/1.1", True), (b"GET @evil.test/", True),
+    (b"GET / HTTP/1.1\r\nHost\r\n : evil.test", True), (b"GET / HTTP/1.1\r\nHost\r\n: evil.test", True),
+    (b"GET / HTTP/1.1\r\nX: a\x0bHost: evil.test", True), (b"GET / HTTP/1.1\r\nHost:\revil.test", True),
+    (b"GET //evil.test/ HTTP/1.1", False), (b"GET /@evil.test/ HTTP/1.1", False), (b"GET /a:80 HTTP/1.1", False), (b"GET /?u=a@evil.test HTTP/1.1", False)])
+def test_loose_forms_of_a_name(agent, sink, line, refused):
+    r = agent.post("/api/raw/send", json=_body(sink.port, GET + line + b"\r\n\r\n", read_idle=0.05))
+    assert (r.status_code == 403 and not sink.got) if refused else r.status_code == 200, r.text
+
+
+def test_the_same_line_again_is_another_request():
+    inner = b"GET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" * 12
+    head = b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    costs = [_describe(head + _chunks(inner, n))["cost"] for n in (16, 50, 1000)]
+    assert min(costs) >= 13 and costs[-1] == 13             # (small chunks leave pieces of lines that count too)
+
+
+@pytest.mark.parametrize("data, cost", [
+    (b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 37\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /admin HTTP/1.1\r\nX-Ignore: X", 2),
+    (b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-length: 4\r\nTransfer-Encoding: chunked\r\nTransfer-encoding: cow\r\n\r\n"
+     b"2b\r\nGPOST / HTTP/1.1\r\nContent-Length: 15\r\n\r\nx=1\r\n0\r\n\r\n", 2),
+    (b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 200\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nPOST /post/comment HTTP/1.1\r\n"
+     b"Cookie: session=abc\r\nContent-Length: 400\r\n\r\ncsrf=1&postId=5&comment=test", 2),
+    (b"GET / HTTP/1.1\nHost: 127.0.0.1\nX: y\n\n", 1),
+    (b'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: a"/><script>alert(1)</script>\r\n\r\n', 1)])
+def test_usual_smuggling_tests_go_out(agent, sink, data, cost):
+    r = agent.post("/api/raw/send", json=_body(sink.port, data, read_idle=0.05))
+    assert r.status_code == 200 and r.json()["requests_counted"] == cost and sink.got == [data], r.text
+
+
+@pytest.mark.parametrize("headers, body", [
+    ([["Content-Type", "application/json"]], '{"log": "DELETE /a HTTP/1.1 from a@b.test, GET http://other.test/", "n": "x\\ry"}'),
+    ([["Content-Type", "text/plain"]], "one\rtwo\x0bGET /a\n5\r\nzz a.test:80"),
+    ([["Content-Type", "multipart/form-data; boundary=b"]], '--b\r\nContent-Disposition: form-data; name="f"\r\n\r\nGET /a\r\n--b--\r\n')])
+def test_ordinary_requests_stay_ordinary(headers, body):
+    call = {"method": "POST", "url": "http://a.test/x", "headers": [["Host", "a.test"], *headers], "body_text": body}
+    d = agentpolicy.describe("send_request", "POST", "/api/repeater/send", "", json.dumps(call).encode())
+    assert d["cost"] == 1 and not {"password_guess", "internal_address", "unsafe_method"} & set(d["categories"])
+    names = [v for _l, v in hostguard.message_names("POST", "/x", [("Host", "a.test"), ("Content-Length", str(len(body)))], body.encode())]
+    assert names == ["a.test"]

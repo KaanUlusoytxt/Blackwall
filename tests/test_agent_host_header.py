@@ -620,6 +620,9 @@ def test_glued_request_is_judged_in_send_request(hlab, call):
     r = hlab.api.post("/api/repeater/send", json=send)
     assert r.status_code == 403 and FOREIGN in r.json()["detail"] and hlab.inn.hits == 0, r.text
     r = hlab.api.post("/api/repeater/send", json={**send, "allow_foreign_host": True, "timeout": 2})
+    if call.get("body_text", "").startswith("3"):       # chunks that break off: nobody knows what is read, so a person is asked
+        assert r.status_code == 428 and hlab.inn.hits == 0, r.text
+        return
     assert r.status_code == 200 and FOREIGN in r.json()["foreign_host"] and hlab.inn.hits == 1       # (its usual permission)
     assert hlab.api.human.post("/api/repeater/send", json={**send, "timeout": 2}).status_code == 200 and hlab.inn.hits == 2
 

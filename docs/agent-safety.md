@@ -70,7 +70,15 @@ The engine cannot know how the target reads such bytes, so it does not rely on o
 
 Known limits: a server can still read something out of the bytes that is not covered here (another encoding, or a front end
 that rewrites them on the way). A method the engine does not know that is glued to other letters is judged with those letters
-in front.
+in front. A path that starts with `//` (`GET //other/`) is judged as a path, not as another host. A request without a version
+(HTTP/0.9) is seen only when its method is in capitals and its target is a path, a full URL or a `host:port`; one whose method and
+target stand on two lines (CRLF between them) is not seen as one. `Host: localhost` in a smuggled request needs `localhost` in the
+scope list; `allow_foreign_host` does not open it.
+
+A bare CR, a bare LF and the other characters some parsers split at (VT, FF, NEL, 0x1C to 0x1F) are read both as a line end and as
+a space. Data in chunks is decoded however the sizes are written; a body that starts like chunks but cannot be read to its end asks a
+person, also in `send_request`. Bytes that become more than 1 MB once decoded are refused. An approval covers the bytes on its card:
+when a global header changes before the call is repeated, it asks again.
 
 ### Conduct rules
 

@@ -8,6 +8,7 @@ cannot hide a part of itself from the person who approves it.
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import json
 import re
@@ -128,35 +129,41 @@ _BYTE = {i: f"\\x{i:02x}" for i in [*range(32), *range(127, 256)]} | {9: "\\t", 
 
 def _wire(payloads: list[bytes], limit: int) -> dict:
     """All bytes of a raw send, one character per plain ASCII byte, every other one written out (``\\r\\n``, ``\\x00``; a
-    backslash as two). Masked line by line, so that no mask reaches over a line end, and what can be a request line keeps
-    everything but the values in its query. A line of dashes that are no bytes stands between two writes."""
+    backslash as two). Masked piece by piece: a piece ends with its line and in front of every place where a request can
+    begin (``hostguard.possible_requests``, over all writes together), and such a request keeps everything but the values in
+    its query. So no mask covers a line end or a request. A line of dashes that are no bytes stands between two writes."""
     from blackwall import hostguard
-    out, masked = [], False
+    out, masked, at = [], False, 0
+    starts = {r[0] for r in hostguard._request_starts(b"".join(payloads).decode("latin-1"))}
     for n, p in enumerate(payloads, 1):
         if len(payloads) > 1:
             out.append(f"{chr(10) if n > 1 else ''}\u2500\u2500 {n}/{len(payloads)} \u2500\u2500\n")
-        secret = False
-        for m in _LINES.finditer(p.decode("latin-1")):
+        text, secret = p.decode("latin-1"), False
+        cuts = sorted(x - at for x in starts if at <= x < at + len(p))
+        for m in _LINES.finditer(text):
             line, end = m.groups()
-            shown = line
             folded = secret and line[:1] in (" ", "\t")
             secret = folded or line.partition(":")[0].strip().lower() in ap._SECRET_HEADERS
-            if line.strip() and ap.MASK not in line:        # (bytes that look like a mask stay what they are)
-                if next(hostguard.possible_requests(line), None):
-                    shown = _mask_line(line)
-                elif folded:
-                    shown = f" {REDACTED}"
-                else:
-                    text, _masked, anew = _mask_body(line)
-                    shown = line if anew else text
-            masked = masked or shown != line
-            if shown != line:
-                shown = shown.replace(ap.MASK, "\ue000")
-            out.append(shown.translate(_BYTE).replace("\ue000", ap.MASK) + end.replace("\r", "\\r").replace("\n", "\\n")
-                       + ("\n" if end else ""))
-    text = "".join(out)
-    return {"encoding": "text", "text": text[:limit], "size": sum(map(len, payloads)), "masked": masked, "rewritten": False,
-            "truncated": len(text) > limit}
+            inside = cuts[bisect.bisect_left(cuts, m.start()):bisect.bisect_left(cuts, m.end())]
+            edges = [m.start(), *(x for x in inside if x > m.start()), m.start() + len(line)]
+            for a, b in zip(edges, edges[1:]):
+                piece = shown = text[a:b]
+                if piece.strip() and ap.MASK not in piece:        # (bytes that look like a mask stay what they are)
+                    if a + at in starts:
+                        shown = _mask_line(piece)
+                    elif folded:
+                        shown = f" {REDACTED}"
+                    else:
+                        got, _masked, anew = _mask_body(piece)
+                        shown = piece if anew else got
+                if shown != piece:
+                    masked, shown = True, shown.replace(ap.MASK, "\ue000")
+                out.append(shown.translate(_BYTE).replace("\ue000", ap.MASK))
+            out.append(end.replace("\r", "\\r").replace("\n", "\\n") + ("\n" if end else ""))
+        at += len(p)
+    shown = "".join(out)
+    return {"encoding": "text", "text": shown[:limit], "size": at, "masked": masked, "rewritten": False,
+            "truncated": len(shown) > limit}
 
 
 def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:

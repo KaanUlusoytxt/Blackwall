@@ -57,6 +57,7 @@ MAX_BODY = 1 << 20
 MAX_FIELDS = 5000
 MAX_HOSTS = 1 << 18             # characters of what stands where a host is due: a text of "http:" is thousands of long ones
 MAX_KEPT = 16 << 20             # characters of pieces an Intruder plan remembers (``Seen``)
+_NOT_CHUNKED = "Transfer-Encoding, but the body cannot be read as chunks to its end: what the server reads is not known"
 _TOO_MUCH = f"too large to be read whole (more than {MAX_BODY >> 20} MB or {MAX_FIELDS} fields)"
 
 
@@ -136,32 +137,35 @@ def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
     return out
 
 
-def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], bool]:
-    """(the request as [(kind, pieces)], was it too large?). What a piece says does not depend on the others, so that one
-    that thousands of requests share is read once (``Seen``)."""
+def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], Optional[str]]:
+    """(the request as [(kind, pieces)], why a part of it was not read or None). What a piece says does not depend on the others,
+    so that one that thousands of requests share is read once (``Seen``)."""
     from blackwall import hostguard
     rest, _, query = url.partition("?")
     path = _path(rest, fold=False)
     pairs, cookies = [], []
-    packed = types = ""
+    packed = chunked = types = ""
     for k, v in headers or ():
         name, v = str(k).strip().lower(), str(v).strip()
         if name == "cookie":
             cookies += [(n.strip(), unquote(x)) for n, _, x in (p.partition("=") for p in v.split(";"))]
-        elif name in ("content-encoding", "transfer-encoding"):
+        elif name.replace("_", "-") in ("content-encoding", "transfer-encoding"):
             packed += v.lower()
+            chunked = chunked or name[0] == "t"
         else:
             types = v if name == "content-type" else types
             pairs.append((name, v))
     out = [("path", [path, *filter(None, path.split("/"))]), ("query", query.split("&", MAX_FIELDS + 1) if query else []),
            ("header", pairs), ("cookie", cookies)]
-    bodies = [body] if body else []
+    bodies, clean = [body] if body else [], True
     if body and packed:
-        plain = hostguard._dechunk(body)
-        bodies += [b for b in (plain, hostguard._inflate(body), plain and hostguard._inflate(plain)) if b]
+        plain, clean = hostguard.dechunked(body)
+        bodies += plain + [b for b in (hostguard._inflate(p, MAX_BODY + 1) for p in (body, *plain)) if b]
     for b in bodies:
         out += _body_pieces(b[:MAX_BODY], types)
-    return out, any(len(b) > MAX_BODY for b in bodies) or sum(len(items) for _kind, items in out) > MAX_FIELDS
+    if any(len(b) > MAX_BODY for b in bodies) or sum(len(items) for _kind, items in out) > MAX_FIELDS:
+        return out, _TOO_MUCH
+    return out, _NOT_CHUNKED if chunked and not clean else None
 
 
 def _piece_fields(kind: str, piece) -> list[Field]:
@@ -494,7 +498,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
             verb, target = m[0].split()[:2]
             requests.append((verb, target, [(k, v) for k, c, v in (ln.partition(":") for ln in head.split("\n")) if c], rest.encode("latin-1")))
     guesses, places, changes, fields = set(), [("the target", connect.rpartition("://")[2], False)], None, 0
-    unread = len(requests) > 100
+    unread = _TOO_MUCH if len(requests) > 100 else None
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
         login, secrets, variables, port = f"{host}{_path(target)}", [], {}, False
@@ -517,11 +521,11 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         guesses |= {(login, v) for v in secrets}
         places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
         changes = changes or (why if verb.strip().upper() == "POST" else None)
-        unread = unread or large or fields > MAX_FIELDS
+        unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else None)
     places, room = list(dict.fromkeys(places)), MAX_HOSTS
     for n, (_at, text, _one_label) in enumerate(places):
         room -= len(text)
         if room < 0:
-            places, unread = places[:n], True
+            places, unread = places[:n], _TOO_MUCH
             break
-    return Found(frozenset(guesses), tuple(places), changes, _TOO_MUCH if unread else None)
+    return Found(frozenset(guesses), tuple(places), changes, unread)

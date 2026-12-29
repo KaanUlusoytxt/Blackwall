@@ -445,9 +445,12 @@ async def _agent_raw(m: RawSendRequest) -> dict:
     _require_scope(host)
     wire, sni = b"".join(payloads), (m.sni or "").strip()
     hostguard.permit(m.allow_foreign_host)
-    names = hostguard.stream_names(wire)
-    pre = _agent_names_or_403(names + ([("TLS SNI", sni)] if sni else []), host, port)
-    counted = max(sum(1 for _ in hostguard.stream_requests(wire)), len(payloads))
+
+    def judge() -> tuple:                       # (in a thread: the screen goes on meanwhile)
+        names = hostguard.stream_names(wire)
+        return (names, _agent_names_or_403(names + ([("TLS SNI", sni)] if sni else []), host, port),
+                max(sum(1 for _ in hostguard.stream_requests(wire)), len(payloads)))
+    names, pre, counted = await asyncio.to_thread(judge)
     await _race_turn(host, counted)
     result = await asyncio.to_thread(_agent_raw_send, scheme, host, port, payloads, names, m, sni)
     return result | pre.info() | {"requests_counted": counted, "note": note}

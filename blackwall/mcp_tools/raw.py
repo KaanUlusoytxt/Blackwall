@@ -62,7 +62,8 @@ def send_raw(
         read_idle: an answer without a clear end is over after so many quiet seconds (0.01 to 10).
         max_body_chars: clip each body in `answers` (1 to 10000; get_flow has the whole one).
         reveal_set_cookie: True = show the real Set-Cookie values (default «N chars»), see send_request.
-        allow_foreign_host: Host header injection test only, see send_request.
+        allow_foreign_host: Host header injection test only, see send_request. It does not open localhost: for a smuggled
+            request with "Host: localhost" a human must put localhost in the scope list.
     """
     if (data is None) == (data_base64 is None):
         raise ValueError("give data or data_base64 (one of them)")
