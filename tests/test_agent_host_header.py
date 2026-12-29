@@ -1119,6 +1119,16 @@ def test_a_body_of_very_many_requests_is_refused_after_a_bounded_look(monkeypatc
     assert looks[0] <= 4 * hostguard._MAX_LOOKS and reads[0] <= 4 * hostguard.MAX_REQUESTS
 
 
+@pytest.mark.parametrize("decoy", ["GET a", "GET /a", "GET /a GET b", "xPUT /a"])
+@pytest.mark.parametrize("target", ["admin/1", "/admin/1"])
+def test_a_decoy_in_front_on_the_same_line_hides_no_request(decoy, target):
+    line = f"{decoy} DELETE {target} HTTP/1.1\r\n\r\n"
+    found = [(m, line[frm:to].strip()) for _s, _e, m, frm, to, _g in hostguard._request_starts(line)]
+    assert ("DELETE", target) in found and len(found) == len(set(found)) == decoy.count("/a") + decoy.count("GET a") + decoy.count("GET b") + 1
+    body = f"POST /a HTTP/1.1\r\nContent-Length: 9\r\n\r\n{line}"
+    assert ("DELETE", target) in [(r[2], r[3]) for r in hostguard.whole_line_requests(body)]
+
+
 def test_very_many_request_lines_in_an_ordinary_body_are_not_read_to_the_end(monkeypatch):
     seen, every = [0], hostguard.whole_line_requests
 

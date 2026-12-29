@@ -501,13 +501,18 @@ def _starts_by(text: str, line_end, http: list[int], bare: list[int], looks: _Lo
         eol = line_end.search(text, http[n])
         end = eol.start() if eol else len(text)
         n = bisect.bisect_left(http, end)
-        to, none = http[n - 1], True                        # (the last one on the line)
+        to, ends = http[n - 1], set()                       # (the last one on the line)
         text_from = _BLANK_RUN.match(text, lo).end()
         for m in _VERSIONED.finditer(text, lo, to):
-            none = False
+            ends.add(m.end())
             looks.one()
             yield found(*m.span(), text_from, end, to)
-        if none and (m := _ANY_KNOWN.search(text, lo, to) or _ANY_WORD.search(text, lo, to)):
+        for m in _ANY_KNOWN.finditer(text, lo, to):         # a target without a slash, behind another one too
+            if m.end() not in ends:
+                ends.add(m.end())
+                looks.one()
+                yield found(*m.span(), text_from, end, to)
+        if not ends and (m := _ANY_WORD.search(text, lo, to)):
             yield found(*m.span(), text_from, end, to)
         lo = eol.end() if eol else end
     lo = end = after = text_from = 0
