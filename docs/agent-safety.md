@@ -428,13 +428,14 @@ device id, the operating system and the path of the run's work directory.
 - **The cost is an estimate**, marked so in `run.json` (`cost_kind: "estimate"`), the report and the summary. The gate counts the
   tokens the answers report and takes the highest published rate of the day (`prices` in `run.json`, with their date). An answer
   that does not report them, or reports far too few output tokens for what came, is counted high, from its size, up to its `max_tokens`
-  (`model_gate.usage.answers_without_usage`); a packed answer is refused and counted with its whole `max_tokens`. When no answer
-  comes at all, or the connection ends before it, only the input is counted: what the provider bills for such a request can be more.
+  (`model_gate.usage.answers_without_usage`); a packed answer is refused and counted with its whole `max_tokens`. So
+  is a request whose answer does not come or is cut short: the provider may have written, and bill, all of it.
   Your bill is what the provider says.
 - **`--max-usd` can be passed by one request.** The gate sends one request at a time, knows its cost before the next, and sends
   none once the limit is reached. One request asks for at most 64,000 output tokens (the gate refuses more; Claude Code asks for
   32,000). With a full context of 1M tokens that is at most about 0.38 USD over the limit on `deepseek-flash` and 1.57 USD on
-  `deepseek-v4-pro`, usually a few cents. Not in this: what is billed for requests without an answer (above). For a model without a price in `providers.py` the cost
+  `deepseek-v4-pro`, usually a few cents. This rests on the provider's own numbers: only output that
+  is far too low for what came is noticed. For a model without a price in `providers.py` the cost
   is `unknown`, `--max-usd` is refused, and the run has no cost limit: turns, time and the gate's request limit still hold.
 
 **Not tried:** all this was tested with the real Claude Code against a local stand-in, not with DeepSeek itself. Not known, among

@@ -577,7 +577,7 @@ class _Meter:
         self.charged = dict.fromkeys(TOKEN_KINDS, 0)
         self.model, self.complete = "", False       # complete: the closing event said how long the output was
         self.content = 0                            # bytes of text, thinking and tool input that came
-        self.most, self.packed = most, False        # max_tokens; an answer that cannot be read
+        self.most, self.whole = most, False         # max_tokens; the answer came to its end, and can be read
 
     def feed(self, data: bytes) -> None:
         for i, part in enumerate(data.split(b"\n") if self._stream else [data]):
@@ -624,7 +624,7 @@ class _Meter:
             got["input"] = up // 3 + 1
         ended = self.complete and got["output"] * self.BYTES_PER_TOKEN >= self.content
         if not ended:
-            got["output"] = max(got["output"], self.most if self.packed else min(down // 3, self.most))
+            got["output"] = max(got["output"], min(down // 3, self.most) if self.whole else self.most)
         return got, told and ended
 
 
@@ -1003,7 +1003,6 @@ class Gate:
                 raise _Failed(f"the model API did not answer ({type(exc).__name__})") from None
             with contextlib.closing(resp):
                 if meter and resp.status < 300 and (resp.getheader("content-encoding") or "identity").lower() != "identity":
-                    meter.packed = True
                     raise _Failed("the model API sent a packed answer, which cannot be counted", retry=False)
                 self._relay(client, req, resp, gone, meter if resp.status < 300 else None, secret)
         finally:
@@ -1078,6 +1077,7 @@ class Gate:
             if meter:
                 meter.feed(data)
                 if meter.complete or req.down == size:      # before the client has it: its next question is what this cost
+                    meter.whole = True
                     self._charge(meter, req)
             client.sendall(data if size is not None else b"%x\r\n%b\r\n" % (len(data), data))
         if gone.is_set() or self._closed or (size is not None and req.down != size):
@@ -1085,6 +1085,7 @@ class Gate:
             raise ConnectionAbortedError(req.reason)
         if size is None:
             if meter:
+                meter.whole = True
                 self._charge(meter, req)
             client.sendall(b"0\r\n\r\n")
 

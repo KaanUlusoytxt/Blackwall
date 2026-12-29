@@ -295,6 +295,23 @@ def test_requests_at_the_same_time_pass_the_limit_by_one_at_most(raw, gate):
     assert g.stats["usage"]["cost_usd"] == pytest.approx(0.3 + 0.072)
 
 
+def test_hanging_up_does_not_make_a_request_free(raw, gate):
+    """The provider may go on writing, and bill it: such a request is counted in full, so the limit holds."""
+    hold = threading.Event()
+    srv = raw(200, [b"{}"], hold=hold)
+    g = gate(max_usd=0.01)
+    body = json.dumps({"model": FLASH, "max_tokens": 64_000, "messages": [{"role": "user", "content": "hi"}]}).encode()
+    for _ in range(4):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(g._path)
+            s.sendall(f"POST /v1/messages HTTP/1.1\r\nHost: x\r\nx-api-key: {PH}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            time.sleep(0.4)
+    hold.set()
+    time.sleep(0.3)
+    used = g.stats["usage"]
+    assert srv.n == 1 and used["tokens"]["output"] == 64_000 and used["answers_without_usage"] == 1
+
+
 def test_closing_waits_for_the_count_of_a_request_on_its_way(raw, gate):
     hold = threading.Event()
     srv = raw(200, [b"{}"], hold=hold)
