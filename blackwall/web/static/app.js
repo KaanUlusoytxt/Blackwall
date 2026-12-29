@@ -5500,6 +5500,12 @@ function agRequest(c, q, i, one) {
 const AG_NOTES = [
   [/^raw bytes: what is left of them on a shared server can be put in front of another user's request$/, "ag.n.raw"],
   [/^(\d+) requests can be read in these bytes$/, "ag.n.rawMany"],
+  [/^smuggling proof, the attack: up to (\d+) times\. (\S+) stands for a random path, new each time; the second write goes out once the first is answered$/, "ag.n.smAttack"],
+  [/^smuggling proof, the same without the ambiguity: up to (\d+) times$/, "ag.n.smControl"],
+  [/^smuggling proof, both readings agree, one more request in the same write: once$/, "ag.n.smAgree"],
+  [/^smuggling proof, two ordinary requests in one write: once$/, "ag.n.smTwo"],
+  [/^smuggling proof, an unknown path: up to (\d+) times$/, "ag.n.smUnknown"],
+  [/^smuggling proof, the ordinary request: up to (\d+) times$/, "ag.n.smOwn"],
   [/^bytes that are not text: what they say to the server is not known$/, "ag.n.rawUnread"],
   [/^starts in the middle of a line: a server that ends the request before it there reads it$/, "ag.n.rawGlued"],
   [/^only seen after decoding the body$/, "ag.n.rawDecoded"],
