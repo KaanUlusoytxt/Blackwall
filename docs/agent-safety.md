@@ -585,7 +585,7 @@ extensions, trailers, control characters, a bare CR or LF, an encoded line break
 
 **While it runs, other visitors of the site can get answers that belong to other requests.** The proof follows the rules of `send_raw`: the
 categories `raw` and `unsafe_methods` (both "ask" by default), scope and names before every write, rate limit, budget. One approval covers the fixed
-set of sends of one verification: at most 77 writes, about 60 as a rule (a write can hold two or three requests, and each is charged; what is not sent is given back). The card shows each kind
+set of sends of one verification: at most 77 writes, about 60 as a rule (77 writes hold about 100 requests, and each request is charged; what is not sent is given back). The card shows each kind
 of send with all its bytes and how often it goes out. The requests are in History with source `raw` and a note. It takes about 100 s where the server closes the connection
 after 10 idle seconds, and is stopped after four minutes: a server that needs 30 s each time to recover may not get to the end and then stays a candidate.
 
