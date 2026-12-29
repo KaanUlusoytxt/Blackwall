@@ -600,7 +600,7 @@ def test_real_agent_listener_end_to_end(wire, tmp_path, tmp_path_factory, monkey
     import socket
     import subprocess  # noqa: F401
     import time
-    from conftest import _free_port, start_mitm
+    from conftest import _free_port, start_mitm, stop_mitm
     from blackwall import db
     port, agent_port = _free_port(), _free_port()
     monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
@@ -664,15 +664,14 @@ def test_real_agent_listener_end_to_end(wire, tmp_path, tmp_path_factory, monkey
             conn.close()
         assert any(r[0] == "/nav" for r in rows) and all(config.BLOCKED_REASON in (r[1] or "") for r in rows)
     finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+        stop_mitm(proc)
         config.save(before)
 
 
 @pytest.mark.skipif(browser.find_browser() is None, reason="needs Chromium")
 def test_real_agent_listener_blocks_everything_without_scope(wire, tmp_path, tmp_path_factory, monkeypatch):
     """No scope defined: the agent listener lets nothing out, not even a fake in-scope-looking host."""
-    from conftest import _free_port, start_mitm
+    from conftest import _free_port, start_mitm, stop_mitm
     port, agent_port = _free_port(), _free_port()
     monkeypatch.setenv("AGENT_PROXY_PORT", str(agent_port))
     before = dict(config.load())
@@ -691,8 +690,7 @@ def test_real_agent_listener_blocks_everything_without_scope(wire, tmp_path, tmp
             s.close()
         assert wire.requests == [], [r[:60] for r in wire.requests]
     finally:
-        proc.terminate()
-        proc.wait(timeout=10)
+        stop_mitm(proc)
         config.save(before)
 
 
@@ -703,7 +701,7 @@ def test_blocked_https_target_gets_no_connection_at_all(tmp_path, tmp_path_facto
     import socket
     import threading
     import time
-    from conftest import _free_port, start_mitm
+    from conftest import _free_port, start_mitm, stop_mitm
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(5)
@@ -736,6 +734,5 @@ def test_blocked_https_target_gets_no_connection_at_all(tmp_path, tmp_path_facto
         assert hits == []
     finally:
         srv.close()
-        proc.terminate()
-        proc.wait(timeout=10)
+        stop_mitm(proc)
         config.save(before)

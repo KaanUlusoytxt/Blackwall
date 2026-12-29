@@ -159,7 +159,7 @@ def direct(port, path, headers=b"", until=b"\r\n\r\nok", tls_name=None):
 # -- proxy-0, proxy-2, proxy-6: the upstream proxy ---------------------------------------------------------------------
 def test_the_upstream_password_never_reaches_a_target_nor_history(proxy, network, upstream, origin, conn, tmp_path):  # noqa: F811
     """Reverse listeners go through the upstream as well, with the client's own Authorization."""
-    plain, secure, r1, r2 = origin(r=[OK]), origin(s=[OK]), free(), free()
+    plain, secure, r1, r2 = origin(r=[OK]), origin(**{"up-s": [OK]}), free(), free()       # (paths of its own: the rows are looked up by path)
     secure.tls = tls(tmp_path)
     up = {"upstream": f"http://127.0.0.1:{upstream.port}", "upstream_auth": AUTH, "verify_upstream_tls": False,
           "reverse": [f"http://127.0.0.1:{plain.port}@{r1}", f"https://localhost:{secure.port}@{r2}"]}
@@ -171,15 +171,15 @@ def test_the_upstream_password_never_reaches_a_target_nor_history(proxy, network
     row = rows(conn, "/u1")[0]
     assert BASIC.decode() not in row["req_headers"]
 
-    assert direct(r1, b"r", mine).endswith(b"ok")
+    assert direct(r1, b"up-r", mine).endswith(b"ok")
     head = upstream.heads[-1]
-    assert head.startswith(b"GET http://127.0.0.1:%d/r HTTP/1.1\r\nProxy-Authorization: %s\r\n" % (plain.port, BASIC))
+    assert head.startswith(b"GET http://127.0.0.1:%d/up-r HTTP/1.1\r\nProxy-Authorization: %s\r\n" % (plain.port, BASIC))
     assert mine in head and not plain.seen
 
-    assert direct(r2, b"s", mine).endswith(b"ok")
+    assert direct(r2, b"up-s", mine).endswith(b"ok")
     assert upstream.heads[-1].startswith(b"CONNECT localhost:%d " % secure.port) and BASIC in upstream.heads[-1]
     assert mine in secure.seen[-1] and BASIC not in secure.seen[-1]
-    for path in ("/r", "/s"):
+    for path in ("/up-r", "/up-s"):
         assert "Bearer MINE" in rows(conn, path)[0]["req_headers"] and BASIC.decode() not in rows(conn, path)[0]["req_headers"]
 
     # a host inside a CONNECT to port 80 and the like: the upstream has its credentials with the CONNECT

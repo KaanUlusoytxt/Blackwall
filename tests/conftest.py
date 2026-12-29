@@ -367,6 +367,16 @@ def start_mitm(confdir, port: int, agent_port: int):
     return proc
 
 
+def stop_mitm(proc) -> None:
+    """End it as launch.py does: under load mitmdump can take long to close its connections."""
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
 @pytest.fixture(scope="session")
 def proxy(tmp_path_factory):
     """mitmdump with Blackwall's addon (normal + agent listener), writing to the test DB."""
@@ -376,8 +386,7 @@ def proxy(tmp_path_factory):
     os.environ["PROXY_PORT"] = str(port)
     os.environ["AGENT_PROXY_PORT"] = str(agent_port)
     yield port
-    proc.terminate()
-    proc.wait(timeout=10)
+    stop_mitm(proc)
     for k, v in old.items():
         if v is None:
             os.environ.pop(k, None)
