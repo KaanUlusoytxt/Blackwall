@@ -8,6 +8,7 @@ import sqlite3
 from typing import Optional
 
 from blackwall import agentpolicy
+from blackwall.proof import smuggling
 from blackwall.proof.base import ProofError, REQUEST_TIMEOUT_S
 from blackwall.proof.spec import schedule
 from blackwall.proof.flows import IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _shown, describe_state_diff
@@ -70,6 +71,8 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says. The
     requests the engine builds itself (the owner's view as the exploit identity, a differential's own probe) are
     planned from the request they send and get a line of their own in the approval text."""
+    if proof["kind"] == "smuggling":
+        return smuggling.plan(proof, rows)
     per: dict[int, tuple[int, dict]] = {}
     for fid in dict.fromkeys(schedule(proof)):
         try:
@@ -133,6 +136,8 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
 def approval_notes(proof: dict, rows: dict) -> list[str]:
     """Extra lines for the approval text of a state_change proof: WHAT changes (the one parameter, control vs exploit
     value) and what the reset does. Scrubbed single lines."""
+    if proof["kind"] == "smuggling":
+        return smuggling.notes(smuggling.build(proof, rows))
     if proof["kind"] == "differential":
         return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
                 f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "

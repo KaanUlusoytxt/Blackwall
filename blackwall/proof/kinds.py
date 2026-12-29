@@ -24,6 +24,7 @@ from blackwall.proof.planning import _owner_rows
 from blackwall.proof.replay import (
     GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
 )
+from blackwall.proof.smuggle_run import run_smuggling
 
 _rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
 
@@ -632,18 +633,19 @@ def _state_change(p: dict, rp: Replayer) -> dict:
 
 
 _RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "differential": _differential,
-        "state_change": _state_change}
+        "state_change": _state_change, "smuggling": run_smuggling}
 
 
 def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None,
         total_cap: Optional[float] = None, costs: Optional[dict[int, int]] = None,
-        stopped: Optional[Callable[[], str]] = None) -> dict:
+        stopped: Optional[Callable[[], str]] = None, built=None) -> dict:
     """Execute a normalized proof against flows that were already checked. Returns
     {passed, reason, replay_flow_ids, requests_sent}; never raises for an expected failure (it is a candidate with a
-    reason). An unexpected error is a failed proof too, with the requests it already cost counted."""
+    reason). An unexpected error is a failed proof too, with the requests it already cost counted. ``built``: what
+    ``plan`` made for a smuggling proof."""
     rp = Replayer(rows, send, total_cap if total_cap is not None else cap_for(proof), costs, proof, stopped)
     try:
-        res = _RUN[proof["kind"]](proof, rp)
+        res = _RUN[proof["kind"]](proof, rp, **({"built": built} if built else {}))
     except Rewritten as exc:
         res = {"passed": False, "reason": str(exc), "replay_flow_ids": rp.flow_ids} | NOT_RUN
     except Stop as exc:

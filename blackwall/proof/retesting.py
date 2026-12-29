@@ -7,7 +7,7 @@ import time
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, Stop
+from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, SMUGGLING_RETEST_CAP_S, Stop
 from blackwall.proof.spec import cap_for, primary_flow, schedule
 from blackwall.proof.flows import (
     _body_params, _col, _cookies_of, _headers_of, _params_of, _scrub, _session_identity, _set_cookie,
@@ -507,12 +507,41 @@ def _summary(seen: list[tuple[int, dict]]) -> list[dict]:
     return out
 
 
+def _retest_smuggling(proof: dict, rows: dict, stopped: Optional[Callable[[], str]], built) -> dict:
+    """``retest`` of a smuggling proof. Its own controls are the witness (an ordinary page, an unknown path and the same body
+    without the ambiguity, in every round). "fixed": in all attack rounds the ordinary request got its own answer, and the
+    attack itself was answered as when it was stored (a front end that refuses it now is a fix or a block page)."""
+    rp = Replayer(rows, None, SMUGGLING_RETEST_CAP_S, {}, proof, stopped)
+    try:
+        res = _RUN["smuggling"](proof, rp, built=built, every=True)
+        before = _cls(_col(rows[proof["flow_id"]], "status_code"))
+        if res.get("passed"):
+            verdict, reason = "still_vulnerable", f"the proof passes again: {res['reason']}"
+        elif not res.get("gone"):
+            verdict, reason = "inconclusive", f"the proof did not pass, but not because its evidence is gone: {res['reason']}"
+        elif any(_cls(s) != before for s in res["outer_statuses"]):
+            verdict, reason = "inconclusive", (f"no hidden request was answered, but the attack itself is answered "
+                                               f"{', '.join(map(str, res['outer_statuses']))} now (stored: "
+                                               f"{_col(rows[proof['flow_id']], 'status_code')}): a fix or a block page, check it by hand")
+        else:
+            verdict, reason = "fixed", (f"{res['reason']}; this proof no longer passes, which does not mean the vulnerability class "
+                                        f"is closed on the target (another path, framing or spelling may still work)")
+    except Stop as exc:
+        verdict, reason = "inconclusive", f"the retest could not run to the end: {exc}"
+    except Exception as exc:  # noqa: BLE001 - as in ``retest``
+        verdict, reason = "inconclusive", f"the retest failed unexpectedly ({type(exc).__name__}); nothing was concluded"
+    return {"verdict": verdict, "reason": reason, "replay_flow_ids": rp.flow_ids, "responses": rp.answers[:30],
+            "requests_sent": rp.sent_cost}
+
+
 def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Optional[dict[int, int]] = None,
-           fresh_session: bool = False, sess_row=None, stopped: Optional[Callable[[], str]] = None) -> dict:
+           fresh_session: bool = False, sess_row=None, stopped: Optional[Callable[[], str]] = None, built=None) -> dict:
     """Replay a proven finding's proof (``rows``: already checked, a fresh session already in them) and judge it.
     ``sess_row``: the session_from_flow_id flow (replayed once as the witness when the proof needs it).
     ``stopped``: why the agent it runs for may send no more ("" = it may), asked before every replay.
     -> {verdict, reason, replay_flow_ids, responses, requests_sent}. Never raises for an expected failure."""
+    if proof["kind"] == "smuggling":
+        return _retest_smuggling(proof, rows, stopped, built)
     seen: list[tuple[int, dict]] = []
     inner = send or replay._engine_send
 

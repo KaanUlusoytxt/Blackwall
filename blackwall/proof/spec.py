@@ -5,7 +5,8 @@ import re
 from typing import Any, Optional
 
 from blackwall.proof.base import (
-    KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, TOTAL_CAP_S,
+    KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, SMUGGLING_CAP_S,
+    TOTAL_CAP_S,
 )
 
 
@@ -89,6 +90,11 @@ def normalize(proof: Any) -> dict:
         if not isinstance(marker, str) or not MIN_MARKER <= len(marker) <= MAX_MARKER:
             raise ProofError(f"proof.marker must be a string of {MIN_MARKER} to {MAX_MARKER} characters")
         out["marker"] = marker
+    elif kind == "smuggling":
+        out["flow_id"] = _flow_id(proof, "flow_id")
+        out["followup_flow_id"] = _flow_id(proof, "followup_flow_id", required=False)
+        if out["followup_flow_id"] == out["flow_id"]:
+            raise ProofError("proof.followup_flow_id must be another flow than flow_id (an ordinary GET)")
     else:
         out["original_flow_id"] = _flow_id(proof, "original_flow_id")
         for k in ("true_flow_ids", "false_flow_ids"):
@@ -104,7 +110,7 @@ def normalize(proof: Any) -> dict:
 STATE_READS = 3             # state_change without a reset: reads before and after the control; one more after the exploit
 _STATE_KEYS = ("action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id")
 _ID_KEYS = ("flow_id", "control_flow_id", "owner_flow_id", "baseline_flow_id", "double_flow_id",
-            "original_flow_id") + _STATE_KEYS
+            "original_flow_id", "followup_flow_id") + _STATE_KEYS
 
 
 def proof_flow_ids(proof: dict) -> list[int]:
@@ -122,6 +128,8 @@ def primary_flow(proof: dict) -> int:
 def schedule(proof: dict) -> list[int]:
     """The flows of one verification in the order they are replayed (one entry per request)."""
     k = proof["kind"]
+    if k == "smuggling":
+        return proof_flow_ids(proof)                    # not replayed as they are: see smuggling.exchanges
     if k == "replay_marker":
         # access mode, per round: exploit, control (when given), the owner's own view as the owner, then the same
         # view as the exploit identity (built from the owner flow: charged as one more owner request); in round 1
@@ -156,6 +164,8 @@ def cap_for(proof: dict) -> float:
     follows the claimed delay; the per-request timeout (2 d + 5) always fits inside it."""
     if proof["kind"] == "timing":
         return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
+    if proof["kind"] == "smuggling":
+        return SMUGGLING_CAP_S
     if proof["kind"] == "state_change" and not proof.get("reset_flow_id"):
         return 2 * TOTAL_CAP_S                       # 12 requests (the MCP client waits 150 s)
     return TOTAL_CAP_S

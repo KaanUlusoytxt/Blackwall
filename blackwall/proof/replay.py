@@ -106,6 +106,7 @@ class Replayer:
         self.cap = total_cap
         self.deadline = time.monotonic() + total_cap
         self.costs = costs or {}
+        self.answers: list[dict] = []        # smuggling: a line per write for a retest's ``responses``
         self.flow_ids: list[int] = []        # the replays' own flow ids (History), in order
         self.sent = 0                        # replays made
         self.sent_cost = 0                   # requests they cost (what the gate would have charged)
@@ -134,7 +135,8 @@ class Replayer:
                               f"finished its answer")
         return box["detail"]
 
-    def replay(self, flow_id: int, timeout: float = REQUEST_TIMEOUT_S, row=None) -> dict:
+    def may_send(self) -> float:
+        """The seconds left, or Moved / Ended / Stop: asked before anything is sent."""
         from blackwall import project
         if project.changed():
             self.flow_ids.clear()                    # they would name other requests now
@@ -144,6 +146,10 @@ class Replayer:
         left = self.remaining()
         if left < 1.0:
             raise Stop(f"time cap of {self.cap:g} s reached before replay {self.sent + 1}")
+        return left
+
+    def replay(self, flow_id: int, timeout: float = REQUEST_TIMEOUT_S, row=None) -> dict:
+        left = self.may_send()
         r = row if row is not None else self.rows[flow_id]
         cost = self.costs.get(flow_id, 1)
         try:

@@ -1,6 +1,7 @@
 """What is charged outside ``handle``: the replays of a proof and the extra requests of a call (login macros)."""
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Optional
 
@@ -15,7 +16,7 @@ from blackwall.agentpolicy.runs import current, get_run, refund
 
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
                         facts: list[dict], notes: Optional[list[str]] = None, tool: str = "verify_finding",
-                        extra: Optional[dict] = None) -> tuple[str, Optional[str], Optional[str]]:
+                        extra: Optional[dict] = None, shown: Optional[list[dict]] = None) -> tuple[str, Optional[str], Optional[str]]:
     """Charge the replays of a proof to the token's budget and apply the approval policy when a replayed
     request is state-changing / non-standard. ``facts``: one ``_fact`` per request the verification will send,
     from ``_plan_send_request`` (the send_request gate's own plan), so the cost, the unsafe decision and the
@@ -23,7 +24,9 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     Returns (decision, reason, approval id): decision 'allowed' (``cost`` charged), 'pending' (needs approval),
     'denied' or 'blocked-budget'. The same ``_decide`` as every other call, so the budget, the pending-approval
     table and the audit see one rule. An audit row is written for a refusal. ``tool`` is ``retest_finding`` for a
-    retest (its own approvals); ``extra`` (ids only, e.g. the session flow) joins the summary and the fingerprint."""
+    retest (its own approvals); ``extra`` (ids only, e.g. the session flow) joins the summary and the fingerprint.
+    ``shown``: the cards of a proof that sends raw bytes (each with all bytes of one connection); it needs the ``raw``
+    approval as well, like send_raw."""
     action = "retest" if tool == "retest_finding" else "verify"
     lines, summ = _render(facts)
     unsafe = summ["unsafe_requests"]
@@ -43,16 +46,17 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     if inside:
         detail.insert(0, f"INTERNAL ADDRESS: {'; '.join(inside[:20])}")
     unread = any(f["found"].unread for f in facts)
-    d = {"cost": cost, "categories": ["unsafe_method"] * bool(unsafe) + ["password_guess"] * unread + ["internal_address"] * bool(inside or unread),
+    d = {"cost": cost, "categories": ["raw"] * bool(shown) + ["unsafe_method"] * bool(unsafe) + ["password_guess"] * unread + ["internal_address"] * bool(inside or unread),
          "guesses": frozenset().union(*(f["found"].guesses for f in facts)), "job": False, "detail": detail,
-         "shown": facts, "count": len(facts),
+         "shown": shown or facts, "count": len(shown or facts),
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
                      "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}
     # the ids alone do not name the requests: another project gives them to other flows
     from blackwall import approvalview
     fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/{action}", b"",
                      {"proof": proof, "flows": flow_ids, "plan": lines,
-                      "wire": [approvalview.digest(f) for f in facts], **(extra or {})})
+                      "wire": [approvalview.digest(f) for f in facts],
+                      **({"bytes": [hashlib.sha256(p).hexdigest() for f in shown for p in f["wire"]]} if shown else {}), **(extra or {})})
     run = get_run(key, label)
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     if decision != "allowed":

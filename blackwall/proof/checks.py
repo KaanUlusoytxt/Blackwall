@@ -9,6 +9,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.proof.base import MAX_BODY, ProofError
+from blackwall.proof import smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
@@ -47,14 +48,16 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
     proof flows must be flows that token / run sent with its own request tools), None for a human. Raises ProofError."""
     ids = proof_flow_ids(proof)
     prim = primary_flow(proof)
+    raw_flow = proof["flow_id"] if proof["kind"] == "smuggling" else None        # the only flow of a proof that may be raw bytes
     if owner is not None:
         for i in ids:
             o = rows[i]["owner"] if "owner" in rows[i].keys() else None
             src = str(rows[i]["source"])
-            if o == owner and src == "raw":
+            if o == owner and src == "raw" and i != raw_flow:
                 raise ProofError(f"flow {i} was sent with send_raw: which answer belongs to which request is not certain, and "
-                                 f"the engine does not replay raw bytes. Use send_request / run_intruder / run_race flows")
-            if o == owner and src not in _PROOF_SOURCES:
+                                 f"the engine does not replay raw bytes. Use send_request / run_intruder / run_race flows "
+                                 f"(only the smuggling proof takes a raw flow, as its flow_id)")
+            if o == owner and src not in _PROOF_SOURCES and i != raw_flow:
                 raise ProofError(f"flow {i} was produced by an automated tool (source {src}), not sent by you with "
                                  f"send_request / run_intruder / run_race: resend it")
             if o != owner:
@@ -71,6 +74,8 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
             raise ProofError(f"flow {prim} is {got[0]}://{got[1]}:{got[2]}{got[3]}, the finding is "
                              f"{scheme}://{host}:{port}{path}: the proof must replay the finding's own request")
     kind = proof["kind"]
+    if kind == "smuggling":
+        return _check_smuggling(proof, rows, vuln_class)
     if kind in ("timing", "differential"):
         _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
@@ -89,6 +94,24 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         hay = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")]).lower()
         if proof["oast_id"].lower() not in hay:
             raise ProofError(f"proof.oast_id {proof['oast_id']} does not appear in the request of flow {proof['flow_id']}")
+
+
+def _check_smuggling(proof: dict, rows: dict, vuln_class: str) -> None:
+    """The attack is a raw flow the engine can rebuild; the follow-up is an ordinary GET of the same origin."""
+    if not smuggling.is_smuggling(vuln_class):
+        raise ProofError("the smuggling proof is only for request smuggling findings (vuln_class containing 'request "
+                         "smuggling'): it shows nothing about another class")
+    fid, other = proof["flow_id"], proof.get("followup_flow_id")
+    if str(rows[fid]["source"]) != "raw":
+        raise ProofError(f"proof.flow_id: flow {fid} was not sent with send_raw. The smuggling proof needs the raw flow that "
+                         f"holds the attack")
+    if other:
+        a, b = ((str(r["scheme"]).lower(), str(r["host"]).lower(), int(r["port"])) for r in (rows[fid], rows[other]))
+        if a != b:
+            raise ProofError(f"proof.followup_flow_id: flow {other} went to another origin than the attack")
+        if str(rows[other]["source"]) == "raw":
+            raise ProofError(f"proof.followup_flow_id: flow {other} is a raw flow; give an ordinary GET (send_request)")
+    smuggling.build(proof, rows)
 
 
 def _check_one_param(proof: dict, rows: dict) -> None:

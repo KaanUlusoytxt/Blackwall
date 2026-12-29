@@ -23,7 +23,7 @@ from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_ho
 router = APIRouter()
 
 VERIFYING = "verifying"                 # state / status of a proof that still runs on the engine (background)
-BACKGROUND_KINDS = ("timing",)          # proof kinds that sleep through delays: too slow to hold an HTTP request open
+BACKGROUND_KINDS = ("timing", "smuggling")  # proof kinds that wait: too slow to hold an HTTP request open
 VERIFY_WAIT_S = 25.0                    # how long a request waits for a background proof (HTTP_TIMEOUT of the MCP is 150 s)
 
 
@@ -223,6 +223,10 @@ def _store_result(f: dict, status: str, res: dict) -> None:
             "finding #%s: the project changed while it was verified; the result was dropped", f["id"])
 
 
+def _shown(pl: dict) -> dict:
+    return {"shown": pl["shown"]} if "shown" in pl else {}
+
+
 def _candidate(reason: str, ids: Optional[list[int]] = None) -> dict:
     return {"passed": False, "reason": reason, "replay_flow_ids": ids or []}
 
@@ -391,14 +395,14 @@ def _charge_and_run(f: dict, agent: bool, key: str, label: str, p: dict, ids: li
     charged_at = time.time()
     if agent:
         decision, reason, approval_id = agentpolicy.charge_verification(key, label, f["id"], p, ids, cost, pl["facts"],
-                                                                        proof.approval_notes(p, rows))
+                                                                        proof.approval_notes(p, rows), **_shown(pl))
         if decision == "pending":
             return _candidate(f"verification needs approval {approval_id}") | NOT_RUN
         if decision != "allowed":
             return _candidate(reason or f"verification refused ({decision})") | NOT_RUN
     sent, res = cost, None                             # a run that breaks off: how much it sent is unknown
     try:
-        res = proof.run(p, rows, costs=pl["costs"], **({"stopped": lambda: agentpolicy.over(key)} if agent else {}))
+        res = proof.run(p, rows, costs=pl["costs"], **({"built": pl["built"]} if "built" in pl else {}), **({"stopped": lambda: agentpolicy.over(key)} if agent else {}))
         sent = res.get("requests_sent", 0)             # stays in res: the callers count the attempt by it
     finally:
         if agent:                                      # pay for what was sent, give the rest back
@@ -667,7 +671,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
             extra = {"session_from_flow_id": sess_id} if sess_id is not None else {}
             decision, reason, approval_id = agentpolicy.charge_verification(
                 key, label, f["id"], p, ids, cost, facts, proof.approval_notes(p, rows), tool="retest_finding",
-                extra=extra)
+                extra=extra, **_shown(pl))
             if decision == "pending":
                 return base | _inconclusive(f"the retest needs approval {approval_id}: a human must approve it in "
                                             f"Blackwall's Agent and approvals screen, then call retest_finding again; nothing was "
@@ -677,7 +681,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
                     "recorded": False}
         res = None
         try:
-            res = proof.retest(p, rows, costs=costs, fresh_session=sess_id is not None, sess_row=sess,
+            res = proof.retest(p, rows, costs=costs, fresh_session=sess_id is not None, sess_row=sess, **({"built": pl["built"]} if "built" in pl else {}),
                                stopped=(lambda: agentpolicy.over(key)) if agent else None)
         finally:
             if agent:

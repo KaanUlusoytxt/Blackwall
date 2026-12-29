@@ -1,7 +1,7 @@
 """Proven findings: the ENGINE re-runs the proof an agent claims for a finding (docs/plans/proof.md).
 
 A finding an agent reports is a *candidate* until this module has reproduced its proof with the engine's own
-re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Five kinds:
+re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Six kinds:
 
 ``replay_marker``  flow_id, control_flow_id, marker, reflection?   access mode: the control is the SAME request with
                                                                     another identity and the same kind of answer;
@@ -24,6 +24,12 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
                                                                     CONSEQUENCE, in no request) shows up only after
                                                                     the exploit, on a separate read of the same
                                                                     identity; the control differs in ONE parameter
+``smuggling``      flow_id (send_raw), followup_flow_id?            the only kind that takes a raw flow, and it does not
+                                                                    replay it: the engine keeps the attack's head and
+                                                                    framing and hides its own GET of a random path in
+                                                                    it; an ordinary request behind it on the same
+                                                                    connection must get that path's answer
+                                                                    (smuggling.py: the bytes, smuggle_run.py: the run)
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
 and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
@@ -40,7 +46,7 @@ from __future__ import annotations
 # changes nothing inside the package: patch the module that uses it.
 from blackwall.proof.base import (
     KINDS, TOTAL_CAP_S, REQUEST_TIMEOUT_S, OAST_WAIT_S, MIN_MARKER, MAX_MARKER, MIN_DELAY_S, MAX_DELAY_S, MAX_BODY,
-    MAX_FINDINGS_PER_TOKEN, MAX_VERIFICATIONS, MAX_PARALLEL_ENGINE, MAX_RETESTS, MAX_RETEST_HISTORY,
+    SMUGGLING_CAP_S, SMUGGLING_RETEST_CAP_S, MAX_FINDINGS_PER_TOKEN, MAX_VERIFICATIONS, MAX_PARALLEL_ENGINE, MAX_RETESTS, MAX_RETEST_HISTORY,
     REFLECTION_CHARS, ProofError, Stop, Busy,
 )
 from blackwall.proof.store import (
@@ -67,6 +73,7 @@ from blackwall.proof.boolean import (
     _b_shape, _span, SSTI_EXAMPLE, TRUE_ADDS_NOTHING, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
     _with_value, _in_cookie, _order_pieces, _OP_ENCODINGS, _probe_rows, _fit_length, _diff_info,
 )
+from blackwall.proof import smuggling, smuggle_run
 from blackwall.proof.checks import (
     _PROOF_SOURCES, _num_in, check_proof_flows, _check_one_param, _check_marker, OWNER_HOWTO, OWNER_REQUIRED,
     _TOKEN_PARAM, _check_state,
