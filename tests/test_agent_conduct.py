@@ -212,7 +212,8 @@ def _card(body=b"", headers=(), url="http://app.test/x") -> str:
     (b"pin=1' OR role=admin&role=admin", "role=admin"), (b"amount=9999&to=attacker&pin=attacker", "to=attacker"),
     (b'{"to": "attacker", "otp": "attacker"}', "attacker"), (b"note=password:\"&role=admin&x=\"", "role=admin"),
     (b'{"query": "mutation { note(a: \\"password:\\", b: \\"x\\") drop(a: \\"y\\") }"}', "drop("),
-    (b'{&x=password:"&role=admin&y="', "role=admin"), (b'{"pass": {"to": "attacker", "amount": "9999"}}', "attacker"),
+    (b'{&x=password:"&role=admin&y="', "role=admin"), (b"""{'a':'password:"', 'role':'admin', 'b':'"'}""", "admin"),
+    (b'{;a=password:";role=admin;b="', "role=admin"), (b'{"pass": {"to": "attacker", "amount": "9999"}}', "attacker"),
     (b'{"pin": {"action": "deleteAll", "0": "1234"}}', "deleteAll"), (b'{"a": "password: ", "role": "admin", "b": "x"}', "admin")])
 def test_only_the_value_of_a_secret_field_is_hidden_from_the_human(body, seen):
     assert seen in _card(body)
@@ -405,7 +406,8 @@ def test_an_internal_name_without_a_scheme(app_scope, value):
 @pytest.mark.parametrize("query,inside", [
     ("host=acme", 0), ("server=eu1", 0), ("ghost=casper", 0), ("cohost=redis", 0), ("url=item:42", 0), ("endpoint=users:1", 0), ("proxy=direct", 0),
     ("proxy=true&port=80", 0), ("backend=stripe", 0), ("dbHost=postgres", 1), ("db_host=billing&db_port=5432", 1), ("host=billing&port=8080", 1),
-    ("host=billing&port=left", 0), ("title=billing&port=8080", 0), ("url=redis:6379", 1), ("u=http://billing/", 1), ("upstream=billing:80", 1)])
+    ("host=billing&port=left", 0), ("title=billing&port=8080", 0), ("url=redis:6379", 1), ("u=http://billing/", 1), ("hosts=redis", 1), ("url=metadata", 1),
+    ("url=admin", 0), ("url=db/x", 0), ("next_url=internal/a", 0), ("callback=admin", 0), ("domain=database", 0), ("proxy=admin/x", 1), ("upstream=billing:80", 1)])
 def test_when_one_word_is_the_name_of_a_host(app_scope, query, inside):
     assert bool(_inside(url=f"http://app.test/x?{query}")) is bool(inside)
     assert bool(_inside(body=query.encode())) is bool(inside)
@@ -534,6 +536,12 @@ def test_requests_outside_the_scope_are_counted_once_per_call(agent, scope):  # 
     ("/graphql", b'{"query": "mutation($s: String = \\"a\\") { deleteUser(id: 5) { id } }"}', True),
     ("/graphql", b'mutation{a(x:"1") deleteUser(id:1){id}}', True), ("/graphql", b'{"query": "mutation { note(text: \\"delete(x)\\") { id } }"}', False),
     ("/graphql", b'{"query": "mutation { deleteUser # why\\n (id: 5) { id } }"}', True),
+    *(("/graphql", json.dumps({"query": q}).encode(), True) for q in (
+        "mutation{deleteAccount}", "mutation{a deleteAll @include(if:true)}", "mutation{deleteUser,(id:1){id}}", "mutation{deleteUser" + " " * 70 + "(id:1){id}}",
+        "fragment F on Root{deleteUser(id:1){id}} mutation{...F}", "mutation # x\n M{x:destroyAll}")),
+    *(("/graphql", json.dumps({"query": q}).encode(), False) for q in (
+        "mutation{a(delete:true){deletedId}}", "mutation($delete:ID){a(id:$delete){id}}", "query{delete}")),
+    ("/comment", b"text=a mutation may delete cells", False),
     ("/deleted-items", b"", False), ("/users/5", b"name=x", False), ("/comment", b"text=please+delete+this", False),
     ("/graphql", b'{"query": "query { deletedUsers { id } }"}', False)])
 def test_a_post_that_says_it_deletes_counts_as_a_change(url, body, unsafe):

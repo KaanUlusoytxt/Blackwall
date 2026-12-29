@@ -438,6 +438,7 @@ def _mask_text(text: str, masked: list[str]) -> str:
 
 
 _GRAPHQL_RE = re.compile(r"\s*(?:\{|#|(?:query|mutation|subscription|fragment)\b(?!\s*=))")
+_NOT_GRAPHQL_RE = re.compile(r"[';/*<%+]")         # outside strings and comments: other quotes hold here ({'a': 'x:"'})
 # The strings of GraphQL, for what is masked here and what ``conduct`` judges: a character of a block string and of a plain one
 BLOCK_CHAR = r'(?:[^"\\]|\\"""|\\|"(?!""))'
 LINE_CHAR = r'(?:[^"\\\r\n]|\\[^\r\n])'
@@ -484,7 +485,7 @@ def _mask_literals(text: str, masked: list[str], named) -> str:
         return m[1] + MASK
     if text.lstrip()[:1] == "<":
         return _XML_TEXT_RE.sub(element, text)
-    if not _GRAPHQL_RE.match(text) or any(map(_open, _TOKEN_RE.finditer(text))):
+    if not _GRAPHQL_RE.match(text) or any(map(_open, _TOKEN_RE.finditer(text))) or _NOT_GRAPHQL_RE.search(graphql_code(text)):
         return text
     return _TOKEN_RE.sub(argument, text)
 

@@ -334,10 +334,10 @@ _BARE = re.compile(rf"(?i)({_PART}(?:\.{_PART}){{3}}|\[[0-9a-f:.]{{2,45}}\]|(?:[
                    r"(:\d{1,5})?")
 _ADDRESS_NAME = re.compile(r"(?:ur[il]|host|hostname|server|domain|addr|address|proxy|endpoint|webhook|callback|upstream|"
                            r"backend|(?:^|_)ip)s?$")
-# One word is the name of a host only where the request says so: a word of the field's name asks for an address and the value
-# is a usual service (host=redis, url=redis:6379), or the field is a host and a port is given (host=billing:8080, or port=8080)
+# One word is the name of a host only where the request says so: the field is a host and the value a usual service (host=redis)
+# or a port is given (host=billing:8080, or port=8080), or another address field has both (url=redis:6379; url=admin is a path)
 _ADDRESS_WORD = re.compile(r"(?:^|_)(?:ur[il]|host|hostname|server|domain|addr|address|proxy|endpoint|webhook|callback|upstream|backend|ip)s?$")
-_HOST_WORD = re.compile(r"(?:^|_)(?:host|hostname|server|proxy|upstream|backend)$")
+_HOST_WORD = re.compile(r"(?:^|_)(?:host|hostname|server|proxy|upstream|backend)s?$")
 _PORT_WORD = re.compile(r"(?:^|_)port$")
 _SERVICE = re.compile(r"(?i)(?:redis|db|database|mysql|postgres|mongo|elasticsearch|kibana|rabbitmq|kafka|memcached|consul|vault|etcd|"
                       r"minio|jenkins|grafana|prometheus|backend|internal|admin|metadata|instance-data)(?:[-_]?\d{1,3})?")
@@ -398,7 +398,8 @@ def _places(fields: Iterable[Field]) -> list[tuple[str, str, Optional[bool]]]:
             elif addressed and (m := re.fullmatch(r"([A-Za-z_][\w.\-]{0,252})(:\d{1,5})?", bare)):      # redis, db.corp:5432
                 if "." in bare:
                     out.append((at, bare, False))
-                elif _ADDRESS_WORD.search(named) and _SERVICE.fullmatch(m[1]) or m[2] and _HOST_WORD.search(named):
+                elif (m[2] or _SERVICE.fullmatch(m[1])) and _HOST_WORD.search(named) or _ADDRESS_WORD.search(named) and (
+                        m[2] and _SERVICE.fullmatch(m[1]) or m[1].lower() in _METADATA_NAMES):
                     out.append((at, bare, True))
                 elif _HOST_WORD.search(named) and bare.lower() not in _NO_HOST:
                     out.append((at, bare, None))
@@ -454,13 +455,13 @@ def internal(facts: Iterable[dict]) -> list[str]:
 
 # -- a deletion written as a POST ----------------------------------------------------------------------
 _DELETES = re.compile(r"(?i:(?:^|[_\-.])(?:delete|destroy)(?:[_\-.]|$))|^(?:delete|destroy)[A-Z]")
-_MUTATION = re.compile(r"(?i)\bmutation\b")
-_GQL_DELETE = re.compile(r"(?i)(?:^|[{}\s:,)])(?:delete|destroy)\w{0,64}+\s{0,64}+[({]")
+_MUTATION = re.compile(r"(?i)\bmutation\b[\s,]*+\w*+[\s,]*+[({@]")          # not the word in a sentence
+_GQL_DELETE = re.compile(r"(?i)(?<![\w$@.])(?:delete(?!d)|destroy(?!ed))\w*+(?![\s,]*+[:)=])")      # deleteAll, not deletedId or x(delete: 1)
 
 
 def _deletes(text: str) -> bool:
-    """A GraphQL mutation that calls ``delete...``, outside its strings and comments."""
-    return bool(_MUTATION.search(text) and (m := _MUTATION.search(code := graphql_code(text))) and _GQL_DELETE.search(code, m.end()))
+    """A document with a GraphQL mutation that names ``delete...``, also in a fragment, outside its strings and comments."""
+    return "mutation" in text.lower() and bool(_MUTATION.search(code := graphql_code(text)) and _GQL_DELETE.search(code))
 
 
 def _path_changes(path: str) -> Optional[str]:
