@@ -52,15 +52,20 @@ class Read(NamedTuple):
     port: bool = False                          # a field that names a port
     variables: tuple = ()                       # (GraphQL variable, name of the password argument it is given to)
     fields: int = 0
+    inside: int = 0                             # values in serialized data; more than MAX_INSIDE when it was not read whole
 
 
 # What is looked at in one request. More is not passed over in silence: ``Found.unread``.
 MAX_BODY = 1 << 20
 MAX_FIELDS = 5000
+MAX_INSIDE = 20_000             # values in serialized data
+MAX_NESTED = 3                  # serialized objects inside each other
 MAX_HOSTS = 1 << 18             # characters of what stands where a host is due: a text of "http:" is thousands of long ones
 MAX_KEPT = 16 << 20             # characters of pieces an Intruder plan remembers (``Seen``)
 _NOT_CHUNKED = "Transfer-Encoding, but the body cannot be read as chunks to its end: what the server reads is not known"
 _TOO_MUCH = f"too large to be read whole (more than {MAX_BODY >> 20} MB or {MAX_FIELDS} fields)"
+_NOT_OPENED = (f"holds serialized data too large to be read whole (more than {MAX_INSIDE} values, {MAX_NESTED} objects inside each other "
+               "or 256 KB once unpacked)")
 
 
 # -- the pieces of a request -------------------------------------------------------------------------
@@ -114,19 +119,28 @@ def _variables(text: str) -> list[tuple[str, str]]:
     return [(var, name) for name, var in _GQL_VARIABLE.findall(text) if guessable(name)] if "$" in text else []
 
 
+def _clean(text: str) -> str:
+    """Bytes that are no UTF-8 are kept (``surrogateescape``) only to look for serialized data; everything else reads, and a
+    human sees, the usual replacement character."""
+    return text if text.isascii() else re.sub("[\udc80-\udcff]", "\ufffd", text)
+
+
+# a form, whatever stands in it: no serialized data begins like this and has no control character
+_FORM = re.compile(r"[\w.\-\[\]%]{1,200}=[^=\s][^\0-\x1f]*\Z")
+
+
 def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
-    text, kind = body.decode("utf-8", "replace"), content_type.lower()
+    text, kind = body.decode("utf-8", "surrogateescape"), content_type.lower()
     if (boundary := re.search(r'(?i)boundary="?([^";,\s]+)', content_type)) and "multipart" in kind:
-        out = []
+        out, exact = [], []
         for part in text.split("--" + boundary[1], MAX_FIELDS + 1)[1:]:
             head, _, value = part.replace("\r\n", "\n").partition("\n\n")
             named = _PART_NAME_RE.search(head)
             out.append(((named[1] or named[2]) if named else "", value.removesuffix("\n")))
-        return [("value", out)]
+            if "\r\n" in (value := part.partition("\r\n\r\n")[2].removesuffix("\r\n")):         # two bytes of binary data
+                exact.append(value)
+        return [("value", out), ("whole", exact)]
     out, data = [], None
-    found, whole = serialized.inner(body)               # serialized data as it is: as text or a form its bytes would be lost
-    if found or not whole:
-        out.append(("value", found if whole else found + [("", "")] * MAX_FIELDS))
     if body.lstrip()[:1] in (b"{", b"[", b'"') or b"\0" in body[:4]:          # (UTF-16 / 32 JSON has zero bytes)
         try:
             data = json.loads(body, object_pairs_hook=_Pairs)
@@ -139,6 +153,8 @@ def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
         out.append(("form", text.split("&", MAX_FIELDS + 1)))
     if data is None and (not form or _DOCUMENT.match(text)):
         out += [("text", [text]), ("field", [f[1:] for f in _text_fields(text)])]
+    elif not _FORM.match(text):
+        out.append(("whole", [text]))
     return out
 
 
@@ -153,14 +169,15 @@ def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], Opt
     for k, v in headers or ():
         name, v = str(k).strip().lower(), str(v).strip()
         if name == "cookie":
-            cookies += [(n.strip(), unquote(x)) for n, _, x in (p.partition("=") for p in v.split(";"))]
+            cookies += [(n.strip(), unquote(x, errors="surrogateescape")) for n, _, x in (p.partition("=") for p in v.split(";"))]
         elif name.replace("_", "-") in ("content-encoding", "transfer-encoding"):
             packed += v.lower()
             chunked = chunked or name[0] == "t"
         else:
             types = v if name == "content-type" else types
             pairs.append((name, v))
-    out = [("path", [path, *filter(None, path.split("/"))]), ("query", query.split("&", MAX_FIELDS + 1) if query else []),
+    whole = [_path("/" + p, fold=False)[1:] for p in rest.split("/") if "%2f" in p.lower()]          # a "/" that is part of the data
+    out = [("path", [path, *filter(None, path.split("/")), *whole]), ("query", query.split("&", MAX_FIELDS + 1) if query else []),
            ("header", pairs), ("cookie", cookies)]
     bodies, clean = [body] if body else [], True
     if body and packed:
@@ -176,14 +193,14 @@ def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], Opt
 def _piece_fields(kind: str, piece) -> list[Field]:
     if kind == "path":
         return [Field("path", "", piece)]
-    if kind in ("text", "field"):
+    if kind in ("text", "field", "whole"):
         return [Field("body", *piece)] if kind == "field" else [Field("body", "", piece)]
     if kind in ("header", "cookie"):
         return [Field(kind, *piece)]
     if kind == "value":                             # of a JSON document or a multipart body: a text of its own
         return [Field("body", *piece), *_text_fields(piece[1])]
     where, out = "query" if kind == "query" else "body", []
-    for name, value in parse_qsl(piece, keep_blank_values=True, errors="replace"):
+    for name, value in parse_qsl(piece, keep_blank_values=True, errors="surrogateescape"):
         out.append(Field(where, name.strip(), value))
         if ":" in name or "/" in name:                  # ?http://host/ has no "="
             out.append(Field(where, "", name))
@@ -192,35 +209,44 @@ def _piece_fields(kind: str, piece) -> list[Field]:
     return out
 
 
-def _unpacked(fields: Iterable[Field]) -> list[Field]:
-    """What stands in the serialized data that these fields carry, also in Base64, URL encoding or gzip (``serialized.inner``):
-    the target reads it there. One that unpacks to too much makes the request one that was not read whole."""
+def _unpacked(fields: Iterable[Field], tokens: bool = True) -> tuple[list[Field], bool]:
+    """(what stands in the serialized data that these fields carry, was it read whole?), also in Base64, URL encoding or gzip
+    (``serialized.inner``): the target reads it there. It has left its header or cookie, so it is judged like a field of a body."""
     out: list[Field] = []
     todo = [(f, 0) for f in fields]
     for f, level in todo:                   # (grows: serialized data in serialized data)
-        found, whole = serialized.inner(f.value) if f.value else ([], True)
-        new = [Field("body" if f.where == "path" else f.where, name if name != "command" else f"{f.name}.command", value) for name, value in found]
+        found, whole, more = serialized.inner(f.value, tokens=tokens) if len(f.value) > 5 else ((), True, False)
+        if not found and whole:
+            continue
+        new = [Field("body", name if name != "command" else f"{f.name}.command", value) for name, value in found]
         out += new
-        if not whole or level > 2 and found or len(out) > MAX_FIELDS:
-            return out + [Field("body", "", "")] * MAX_FIELDS
-        todo += [(n, level + 1) for n in new]
-    return out
+        if not whole or level >= MAX_NESTED or len(out) > MAX_INSIDE:
+            return out, False
+        if more:
+            todo += [(n, level + 1) for n in new]
+    return out, True
+
+
+def _cleaned(fields: Iterable[Field]) -> list[Field]:
+    return [f if f.value.isascii() and f.name.isascii() else Field(f.where, _clean(f.name), _clean(f.value)) for f in fields]
 
 
 def handed(values: Iterable[tuple[str, str]]) -> Found:
     """What a call says that only builds data for a later request (``serialized_build``): its addresses, judged as if they were sent."""
     fields = [Field("body", name, value) for name, value in values]
-    return Found(places=tuple(dict.fromkeys(_places(fields + _unpacked(fields)))))
+    return Found(places=tuple(dict.fromkeys(_places(_cleaned(fields + _unpacked(fields)[0])))))
 
 
 def _read(kind: str, piece) -> Read:
-    fields = _piece_fields(kind, piece)
-    fields += _unpacked(fields)
+    own = _piece_fields(kind, piece)
+    inside, whole = _unpacked(own, tokens=kind != "whole")
+    own = [] if kind == "whole" else own            # its fields are pieces of their own
+    fields = _cleaned(own + list(dict.fromkeys(inside)))
     places = _places(fields)
     return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
                 next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,
                 any(f.where in ("query", "body") and f.value.isdigit() and _PORT_WORD.search(_words(f.name)) for f in fields),
-                tuple(v for f in fields for v in _variables(f.value)), len(fields) + len(places))
+                tuple(v for f in fields for v in _variables(f.value)), len(own) + len(places), len(inside) if whole else MAX_INSIDE + 1)
 
 
 class Seen:
@@ -237,7 +263,7 @@ class Seen:
         for piece in set(pieces).difference(known):
             r = _read(kind, piece)
             known.add(piece)
-            if any(r[:5]) or r.fields > 20:
+            if any(r[:5]) or r.fields > 20 or r.inside:
                 telling[piece] = r
             self.size += len(piece) if isinstance(piece, str) else len(piece[0]) + len(piece[1])
         found = telling.keys() & pieces if telling else ()
@@ -254,7 +280,7 @@ def _path(url: str, fold: bool = True) -> str:
     if (m := re.match(r"[A-Za-z][A-Za-z0-9+.-]*://[^/]*", path)):
         path = path[m.end():]
     for _ in range(3):
-        path = unquote(path)
+        path = unquote(path, errors="replace" if fold else "surrogateescape")
     if not fold:
         return path
     path = "/".join(p.partition(";")[0] for p in re.sub(r"[\0-\x1f]", "", path).replace("\\", "/").lower().split("/"))
@@ -537,7 +563,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         requests.append((verb, target, pairs, rest.encode("latin-1")))
         if method_is_unsafe(verb) or override_unsafe(pairs):
             inside.append(f"{verb} {target}")
-    guesses, places, changes, fields = set(), [("the target", connect.rpartition("://")[2], False)], None, 0
+    guesses, places, changes, fields, packed = set(), [("the target", connect.rpartition("://")[2], False)], None, 0, 0
     unread = _TOO_MUCH if len(lines) > 100 else unread
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
@@ -552,6 +578,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
                 why = why or r.changes
                 variables.update(r.variables)
                 fields += r.fields
+                packed += r.inside
             if kind == "header":
                 guesses |= {(f"{host} (HTTP Basic)", _digest(v)) for v in _basic(items)}
         if variables:
@@ -561,7 +588,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         guesses |= {(login, v) for v in secrets}
         places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
         changes = changes or (why if verb.strip().upper() == "POST" else None)
-        unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else None)
+        unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else _NOT_OPENED if packed > MAX_INSIDE else None)
     places, room = list(dict.fromkeys(places)), MAX_HOSTS
     for n, (_at, text, _one_label) in enumerate(places):
         room -= len(text)

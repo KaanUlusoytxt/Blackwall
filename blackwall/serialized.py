@@ -7,6 +7,7 @@ cannot be read raises ``SerialError``. Built data is text and bytes for a reques
 from __future__ import annotations
 
 import base64
+import functools
 import gzip
 import itertools
 import json
@@ -27,6 +28,7 @@ MAX_ROWS = 2000             # lines of the tree that are given back ...
 MAX_SHOWN = 2_000_000       # ... and characters in them
 MAX_TEXT = 2000             # characters shown of one value
 MAX_NAMES = 100
+MAX_MEMBERS = 20            # gzip files in one
 MAX_DELAY_S = 20
 
 FORMATS = {"php": "PHP serialize", "pickle": "Python pickle", "java": "Java object stream", "dotnet": ".NET BinaryFormatter",
@@ -47,6 +49,7 @@ class SerialError(ValueError):
     def __init__(self, en: str, tr: str) -> None:
         super().__init__(en)
         self.tr = tr
+        self.limit = False              # too large for this reader, not wrong
 
 
 def _text(b: bytes) -> str:
@@ -54,9 +57,22 @@ def _text(b: bytes) -> str:
     return b.decode("utf-8", "backslashreplace")
 
 
+def octets(s: str) -> bytes:
+    """The bytes of a text that was decoded with ``surrogateescape``: those that are no UTF-8 come back as they were."""
+    try:
+        return s.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:              # half a surrogate pair of its own
+        return s.encode("utf-8", "surrogatepass")
+
+
+def _exact(b: bytes) -> str:
+    """The other way round: a text that keeps every byte, for looking further into it."""
+    return b.decode("utf-8", "surrogateescape")
+
+
 def _safe(s: str) -> str:
-    """A text JSON can carry (a pickle may hold half a surrogate pair)."""
-    return s.encode("utf-8", "backslashreplace").decode("utf-8")
+    """A text JSON can carry (a pickle may hold half a surrogate pair, or bytes)."""
+    return s if s.isascii() else _text(octets(s))
 
 
 def _clip(s: str, n: int = MAX_TEXT) -> str:
@@ -100,6 +116,9 @@ _PHP_START = re.compile(rb'(?:N;|b:[01];|[id]:[-+.\dIN]|[sS]:\+?\d+:"|a:\+?\d+:\
 _PHP_KINDS = {b"s": "string", b"S": "escaped", b"O": "object", b"C": "custom", b"E": "enum"}
 
 
+_pattern = functools.cache(re.compile)            # (re's own cache costs more than most of these matches)
+
+
 class _PhpReader:
     def __init__(self, data: bytes) -> None:
         self.d, self.i, self.n = data, 0, 0
@@ -109,7 +128,7 @@ class _PhpReader:
         return SerialError(f"not valid PHP serialize at byte {self.i}: {en}", f"geçerli PHP serialize değil, {self.i}. bayt: {tr}")
 
     def take(self, rx: bytes) -> "re.Match[bytes]":
-        m = re.compile(rx).match(self.d, self.i)
+        m = _pattern(rx).match(self.d, self.i)
         if not m:
             raise self.fail(f"unexpected {_text(self.d[self.i:self.i + 12])!r}", f"beklenmeyen {_text(self.d[self.i:self.i + 12])!r}")
         self.i = m.end()
@@ -127,7 +146,9 @@ class _PhpReader:
     def value(self, depth: int = 0, key: bool = False) -> _Php:
         self.n += 1
         if depth > MAX_DEPTH or self.n > MAX_VALUES:
-            raise self.fail("too deep or too many values", "çok derin ya da çok fazla değer")
+            exc = self.fail("too deep or too many values", "çok derin ya da çok fazla değer")
+            exc.limit = True
+            raise exc
         t = self.d[self.i:self.i + 1]
         if key and t not in (b"i", b"s", b"S"):
             raise self.fail("a key must be an integer or a string", "anahtar tam sayı ya da metin olmalı")
@@ -214,12 +235,14 @@ def _php_read(data: bytes) -> tuple[_Php, bytes]:
 def _php_write(root: _Php) -> bytes:
     numbers: dict[int, int] = {}
 
-    def number(node: _Php) -> None:
+    def number(node: _Php, depth: int) -> None:
+        if depth > MAX_DEPTH:                   # several edits, each inside the one before
+            raise SerialError(f"the value is nested too deeply (more than {MAX_DEPTH} levels)", f"değer çok derin iç içe ({MAX_DEPTH} düzeyden fazla)")
         if node.kind != "ref":
             numbers[id(node)] = len(numbers) + 1
         for _k, v in node.items or ():
-            number(v)
-    number(root)
+            number(v, depth + 1)
+    number(root, 0)
     out: list[bytes] = []
 
     def write(node: _Php) -> None:
@@ -455,10 +478,12 @@ _PY_VALUES = {"INT": "int", "BININT": "int", "BININT1": "int", "BININT2": "int",
               "STRING": "string", "BINSTRING": "string", "SHORT_BINSTRING": "string", "UNICODE": "string", "SHORT_BINUNICODE": "string",
               "BINUNICODE": "string", "BINUNICODE8": "string", "BINBYTES": "bytes", "SHORT_BINBYTES": "bytes", "BINBYTES8": "bytes",
               "BYTEARRAY8": "bytes", "FLOAT": "float", "BINFLOAT": "float", "NONE": "null", "NEWTRUE": "bool", "NEWFALSE": "bool"}
+_PY_TEXTS = ("string", "bytes", "int")
 _PY_NEW = {"EMPTY_LIST": "list", "EMPTY_DICT": "dict", "EMPTY_SET": "set", "EMPTY_TUPLE": "tuple"}
 _PY_MARKED = {"LIST": "list", "TUPLE": "tuple", "FROZENSET": "set"}
 _MARK = _Py("mark")
 _TOO_MANY = "too many opcodes"
+_PY_NAME = re.compile(r"[^\W\d][\w.]*\.[^\W\d][\w.<>]*")
 _BROKEN = (ValueError, IndexError, KeyError, struct.error, EOFError, OverflowError, UnicodeError)
 
 
@@ -469,18 +494,24 @@ def _py_scalar(op: str, arg: Any) -> _Py:
     if kind == "bool" or isinstance(arg, bool):
         return _Py("bool", "true" if arg or op == "NEWTRUE" else "false")
     if kind == "bytes":
-        return _Py("bytes", _text(bytes(arg)))
+        return _Py("bytes", _exact(bytes(arg)))
     if kind == "int" and arg.bit_length() > 4096:
         return _Py("int", f"(an integer of {arg.bit_length()} bits)")
-    return _Py(kind, _safe(str(arg)))
+    if op in ("BINSTRING", "SHORT_BINSTRING"):          # (pickletools gives the bytes of Python 2 as latin-1)
+        return _Py(kind, _exact(arg.encode("latin-1")))
+    return _Py(kind, str(arg))
 
 
 def _pickle_read(data: bytes) -> dict:
-    """{"root", "protocol", "names": globals, "calls": [(name, arguments)], "strings", "pairs": string items of dicts, "end",
-    "error"}. After an error the parts before it count: a loader runs them before it fails."""
+    """{"root", "protocol", "names": globals, "calls": [(name, arguments)], "strings", "pairs": [(key, text or integer)] of dicts, "end",
+    "error", "ran": was something called, "ops"}. After an error the parts before it count: a loader runs them before it fails.
+    A pickle can name one large value again and again in two bytes, so nothing here may copy or join a value it was given:
+    names are clipped first, and the items that must be copied are counted (``copied``)."""
     stack: list[_Py] = []
     memo: dict[int, _Py] = {}
-    out: dict = {"root": None, "protocol": 0, "names": {}, "calls": [], "strings": [], "pairs": [], "end": None, "error": None, "ops": set()}
+    out: dict = {"root": None, "protocol": 0, "names": {}, "calls": [], "strings": [], "pairs": [], "end": None, "error": None,
+                 "ran": False, "ops": set()}
+    room = MAX_OPS
 
     def to_mark() -> list[_Py]:
         at = len(stack) - 1
@@ -497,14 +528,25 @@ def _pickle_read(data: bytes) -> dict:
             raise IndexError("a mark where a value is due")
         return stack.pop()
 
-    def named(name: str) -> _Py:
-        out["names"][name] = None
-        return _Py("global", name)
+    def copied(items) -> list:
+        nonlocal room
+        room -= len(items or ())
+        if room < 0:
+            raise ValueError(_TOO_MANY)
+        return list(items or ())
+
+    def named(module: str, name: str) -> _Py:
+        full = f"{_clip(module, 200)}.{_clip(name, 200)}"
+        if len(out["names"]) < MAX_NAMES:
+            out["names"][full] = None
+        return _Py("global", full)
 
     def call(fn: _Py, args: list[_Py], kind: str = "call") -> _Py:
-        name = fn.text or _clip(f"{fn.cls}({', '.join(a.text or a.cls or a.kind for _n, a in (fn.items or ())[:5])})", 300)      # getattr(x, y)(...)
+        name = fn.text[:500] if fn.kind == "global" else _clip(             # getattr(x, y)(...)
+            f"{fn.cls or fn.kind}({', '.join(_clip(a.text or a.cls or a.kind, 60) for _n, a in (fn.items or ())[:5])})", 300)
+        out["ran"] = out["ran"] or (bool(_PY_NAME.fullmatch(name)) if fn.kind == "global" else fn.kind in ("extension", "persistent id"))
         if kind == "call" and name in ("copy_reg._reconstructor", "copyreg._reconstructor") and args and args[0].text:
-            kind, name, args = "object", args[0].text, []
+            kind, name, args = "object", args[0].text[:500], []
         if kind == "call" and len(out["calls"]) < MAX_NAMES:
             out["calls"].append((name, args))
         return _Py(kind, cls=name, items=[(str(n), a) for n, a in enumerate(args)])
@@ -516,7 +558,9 @@ def _pickle_read(data: bytes) -> dict:
 
     def entries(flat: list[_Py]) -> list[tuple[str, _Py]]:
         got = [(k.text or k.kind, v) for k, v in zip(flat[::2], flat[1::2])]
-        out["pairs"] += [(k, v.text) for k, v in got if v.kind in ("string", "bytes")]
+        for k, v in got:
+            inside = [x for _n, x in copied(v.items)] if v.kind in ("list", "tuple", "set") else (v,)
+            out["pairs"] += [(k, x.text) for x in inside if x.kind in _PY_TEXTS]
         return got
 
     n = 0
@@ -558,22 +602,22 @@ def _pickle_read(data: bytes) -> dict:
             elif op == "DUP":
                 stack.append(stack[-1])
             elif op == "GLOBAL":
-                stack.append(named(_safe(arg).replace(" ", ".", 1)))
+                stack.append(named(*arg.split(" ", 1)))
             elif op == "STACK_GLOBAL":
                 name, module = pop(), pop()
-                stack.append(named(f"{module.text}.{name.text}"))
+                stack.append(named(module.text, name.text))
             elif op == "INST":
-                stack.append(call(named(_safe(arg).replace(" ", ".", 1)), to_mark()))
+                stack.append(call(named(*arg.split(" ", 1)), to_mark()))
             elif op == "OBJ":
                 fn, *args = to_mark()
                 stack.append(call(fn, args))
             elif op == "REDUCE":
                 args, fn = pop(), pop()
-                stack.append(call(fn, [v for _n, v in args.items or ()]))
+                stack.append(call(fn, [v for _n, v in copied(args.items)]))
             elif op in ("NEWOBJ", "NEWOBJ_EX"):
                 extra = [pop()] if op == "NEWOBJ_EX" else []
                 args, fn = pop(), pop()
-                stack.append(call(fn, [v for _n, v in args.items or ()] + extra, "object"))
+                stack.append(call(fn, [v for _n, v in copied(args.items)] + extra, "object"))
             elif op == "BUILD":
                 state = pop()
                 put(stack[-1], [("(state)", state)])
@@ -594,27 +638,30 @@ def _pickle_read(data: bytes) -> dict:
     return out
 
 
-_PY_TELLING = {"GLOBAL", "INST", "STACK_GLOBAL"}
 _PY_CONTAINER = {"MARK", "EMPTY_LIST", "EMPTY_DICT", "EMPTY_TUPLE", "EMPTY_SET"}
+_CUT_SHORT = re.compile(r"expected \d{1,8} bytes|not enough|no newline|pickle exhausted")
 
 
-def _is_pickle(data: bytes) -> bool:
-    """Protocol 2 and up begin with 0x80. The older ones are text: one that ends properly and holds a container, or names a
-    global (it runs as soon as it is read, whatever comes later)."""
-    if data[:1] == b"\x80":
-        return data[1:2] in (b"\2", b"\3", b"\4", b"\5")
-    if data[:1] not in (b"c", b"(", b"]", b"}", b")", b"i"):
-        return False
+def _is_pickle(data: bytes, cut: bool = False) -> bool:
+    """Protocol 2 and up begin with 0x80. The older ones are text and may begin with any value (``N0`` before it changes
+    nothing): one is a pickle when it calls something (it runs as soon as it is read, whatever comes later), or ends properly
+    and holds a dict, or a container and nothing after it. ``cut``: only the beginning is here, so when nothing speaks against it."""
+    if data[:1] == b"\x80" and data[1:2] in (b"\2", b"\3", b"\4", b"\5"):
+        return True
     p = _pickle_read(data)
-    return bool(p["ops"] & _PY_TELLING and p["names"]) or p["end"] is not None and not data[p["end"]:].strip() and bool(p["ops"] & _PY_CONTAINER)
+    if p["ran"] or p["error"] == _TOO_MANY:
+        return True
+    if cut and _CUT_SHORT.search(p["error"] or "") and (p["ops"] or data[:1] in b"VSTXB\x80\x8d\x8e\x95\x96"):
+        return True
+    return p["end"] is not None and bool(p["pairs"] or not data[p["end"]:].strip() and p["ops"] & _PY_CONTAINER)
 
 
 def _py_row(node: _Py, path: list, name: str, holds_itself: Optional[bool]) -> dict:
     row: dict = {"path": path, "name": name, "type": node.kind}
     if node.cls:
-        row["class"] = _clip(node.cls, 300)
+        row["class"] = _clip(_safe(node.cls), 300)
     if node.text or node.kind in ("string", "bytes"):
-        row["value"] = _clip(node.text)
+        row["value"] = _clip(_safe(node.text))
     if node.items is not None:
         row["count"] = len(node.items)
         if holds_itself:
@@ -625,7 +672,7 @@ def _py_row(node: _Py, path: list, name: str, holds_itself: Optional[bool]) -> d
 def _py_kids(node: _Py, above: tuple) -> Iterator[tuple]:
     if id(node) not in above:
         for i, (k, v) in enumerate(node.items or ()):
-            name = _clip(k or str(i), 200)
+            name = _clip(_safe(k or str(i)), 200)
             yield name, name, id(v) in above or v is node, v
 
 
@@ -638,8 +685,10 @@ _DOTNET_LIBRARY = re.compile(rb"\x0c.{4}([\1-\x7f]|[\x80-\xff][\1-\x0f])(?=[A-Za
 _RUBY_CLASS = re.compile(rb"(?:[oSuUeC]:|[cmM])([\6-\x7f])(?=[A-Z])")
 _RUBY_START = re.compile(rb"\x04\x08(?:[0TF]\Z|[i\[{}\"/:;IocmMSuUeCfld])")
 _NODE_MARK = "_$$ND_FUNC$$_"
-_YAML_TAG = re.compile(r"(?:^|(?<=[\s\[{,:\-?]))(?:!<(tag:[^>\s]{3,200})>|(!(?:!(?:python|ruby|perl|php|java|javax|System)[/.:]|!(?:[A-Za-z_]\w*\.)+[A-Za-z_]"
-                       r"|(?:ruby|python|php|perl)/)[^\s,\[\]{}]{0,200}))", re.M)
+_YAML_TAG = re.compile(r"(?:^|(?<=[\s\[{,:\-?]))(?:!<(tag:[^>\s]{3,200})>|(!(?:!(?:python|ruby|perl|php|java|javax|System)[/.:]"
+                       r"|(?:ruby|python|php|perl)/)[^\s,\[\]{}]{0,200}"
+                       r"|!!(?:[A-Za-z_][\w$]*\.)+[A-Z][\w$]*+(?=\s*$|[ \t]+(?!&&|\|\||[=?;:)+*]))))", re.M)       # a class, not ``!!user.isAdmin``
+_YAML_HINT = re.compile(rb"!(?:!|<tag:|(?:ruby|python|php|perl)/)")
 _YAML_PLAIN = re.compile(r"!!python/(?:none|bool|bytes|str|unicode|int|long|float|complex|list|tuple|dict)$")
 
 
@@ -704,8 +753,8 @@ def _json_kids(node: Any, _above: tuple) -> Iterator[tuple]:
 
 
 # -- recognising it, also inside Base64, URL encoding and gzip -------------------------------------------------
-def detect(d: bytes) -> Optional[str]:
-    """The format these bytes are in, by how they begin (``FORMATS``)."""
+def detect(d: bytes, cut: bool = False) -> Optional[str]:
+    """The format these bytes are in, by how they begin (``FORMATS``). ``cut``: they are only the beginning of what there is."""
     if d[:4] == b"\xac\xed\0\5":
         return "java"
     if _BINARY_HEADER.match(d):
@@ -715,15 +764,15 @@ def detect(d: bytes) -> Optional[str]:
     if _RUBY_START.match(d):
         return "ruby"
     if d[:1] == b"\x80":
-        return "pickle" if _is_pickle(d) else None
+        return "pickle" if _is_pickle(d, cut) else None
     d = d.lstrip(b" \t\r\n")
     if _PHP_START.match(d):
         return "php"
     if d[:1] in (b"{", b"[") and b"$ND_FUNC$$_" in d and isinstance(_json(d), (dict, list)):
         return "node"
-    if b"!" in d and any(not _YAML_PLAIN.fullmatch(t) for t in _yaml_tags(d)):
+    if _YAML_HINT.search(d) and any(not _YAML_PLAIN.fullmatch(t) for t in _yaml_tags(d)):
         return "yaml"
-    return "pickle" if _is_pickle(d) else None
+    return "pickle" if _is_pickle(d, cut) else None
 
 
 def _yaml_tags(d: bytes) -> list[str]:
@@ -737,15 +786,26 @@ def _yaml_tags(d: bytes) -> list[str]:
 _BASE64 = re.compile(rb"[A-Za-z0-9+/_\-]+={0,2}")
 
 
+class _TooLarge(SerialError):
+    def __init__(self, start: bytes, most: int) -> None:
+        super().__init__(f"it unpacks to more than {most} bytes", f"açılınca {most} bayttan büyük")
+        self.start = start
+
+
 def _unzip(d: bytes, wbits: int, most: int) -> Optional[bytes]:
-    z = zlib.decompressobj(wbits)
-    try:
-        out = z.decompress(d, most + 1)
-    except zlib.error:
-        return None
-    if len(out) > most:
-        raise SerialError(f"it unpacks to more than {most} bytes", f"açılınca {most} bayttan büyük")
-    return out or None
+    out = b""
+    for _ in range(MAX_MEMBERS):                # a gzip file may be several, one after the other
+        z = zlib.decompressobj(wbits)
+        try:
+            out += z.decompress(d, most + 1 - len(out))
+        except zlib.error:
+            return out or None
+        if len(out) > most:
+            raise _TooLarge(out, most)
+        d = z.unused_data.lstrip(b"\0") if wbits == 31 else b""
+        if not d:
+            return out or None
+    raise _TooLarge(out, most)
 
 
 def _peel(d: bytes, most: int) -> Iterator[tuple[str, bytes]]:
@@ -767,28 +827,30 @@ def _peel(d: bytes, most: int) -> Iterator[tuple[str, bytes]]:
         yield name, base64.b64decode(plain.translate(bytes.maketrans(b"-_", b"+/")) + b"=" * (-len(plain) % 4))
 
 
-def _broken(fmt: str, d: bytes) -> Optional[SerialError]:
-    if fmt == "php":
-        try:
-            _php_read(d.lstrip(b" \t\r\n"))
-        except SerialError as exc:
-            return exc
-    return None
+def _parsed(fmt: str, d: bytes) -> Any:
+    """A PHP value with what follows it, or the SerialError that says why it cannot be read. None for the other formats."""
+    if fmt != "php":
+        return None
+    try:
+        return _php_read(d.lstrip(b" \t\r\n"))
+    except SerialError as exc:
+        return exc
 
 
-def unwrap(d: bytes, most: int = MAX_INPUT) -> tuple[Optional[str], list[str], bytes]:
-    """(format or None, the wrappings from the outside in, the bytes in them)."""
+def unwrap(d: bytes, most: int = MAX_INPUT) -> tuple[Optional[str], list[str], bytes, Any]:
+    """(format or None, the wrappings from the outside in, the bytes in them, ``_parsed``)."""
     second = None
     todo = [([], d)]
     while todo:
         layers, data = todo.pop()
         if fmt := detect(data):
-            if not _broken(fmt, data):
-                return fmt, layers, data
-            second = second or (fmt, layers, data)
+            got = _parsed(fmt, data)
+            if not isinstance(got, SerialError):
+                return fmt, layers, data, got
+            second = second or (fmt, layers, data, got)
         elif len(layers) < MAX_LAYERS:
             todo += reversed([([*layers, name], inner) for name, inner in _peel(data, most)])
-    return second or (None, [], d)
+    return second or (None, [], d, None)
 
 
 def _wrap(d: bytes, layers: list[str]) -> bytes:
@@ -826,7 +888,7 @@ def _bytes(text: str) -> bytes:
 
 def read(text: str, edits: Optional[list[dict]] = None) -> dict:
     """What serialized data in ``text`` holds. With ``edits`` (PHP only) the edited value is what is shown, and ``forms`` has it."""
-    fmt, layers, data = unwrap(_bytes(text))
+    fmt, layers, data, parsed = unwrap(_bytes(text))
     if fmt is None:
         raise SerialError("no serialized data was recognised (PHP serialize, pickle, Java, .NET, Ruby Marshal, node-serialize, YAML tags)",
                           "serileştirilmiş veri tanınmadı (PHP serialize, pickle, Java, .NET, Ruby Marshal, node-serialize, YAML etiketleri)")
@@ -838,14 +900,13 @@ def read(text: str, edits: Optional[list[dict]] = None) -> dict:
     rows: Iterator[dict] = iter(())
     if fmt == "php":
         lead = data[:len(data) - len(data.lstrip(b" \t\r\n"))]
-        try:
-            root, rest = _php_read(data[len(lead):])
-        except SerialError as exc:
+        if isinstance(parsed, SerialError):
             if edits:
-                raise
-            out |= {"error": str(exc), "error_tr": exc.tr}
+                raise parsed
+            out |= {"error": str(parsed), "error_tr": parsed.tr}
             out["classes"] = _once(_text(m[1]) for m in re.finditer(rb'[OC]:\+?\d+:"([^"]{1,200})"', data))
         else:
+            root, rest = parsed
             if edits:
                 out["edited"] = [_php_edit(root, e) for e in edits]
                 data = lead + _php_write(root) + rest
@@ -858,8 +919,8 @@ def read(text: str, edits: Optional[list[dict]] = None) -> dict:
             rows = _walk(_php_row, _php_kids, root)
     elif fmt == "pickle":
         p = _pickle_read(data if data[:1] == b"\x80" else data.lstrip(b" \t\r\n"))
-        out |= {"version": f"protocol {p['protocol']}", "classes": _once(iter(p["names"]))}
-        out["calls"] = [{"callable": _clip(name, 200), "args": [_clip(a.text or a.kind, 300) for a in args[:20]]} for name, args in p["calls"]]
+        out |= {"version": f"protocol {p['protocol']}", "classes": _once(_safe(n) for n in p["names"])}
+        out["calls"] = [{"callable": _clip(_safe(name), 200), "args": [_clip(_safe(a.text or a.kind), 300) for a in args[:20]]} for name, args in p["calls"]]
         if p["error"]:
             out |= {"error": f"the pickle breaks off: {p['error']}", "error_tr": f"pickle yarıda kesiliyor: {p['error']}"}
         notes += ["calls"] * bool(p["calls"]) + ["trailing"] * (p["end"] is not None and bool(data.lstrip(b" \t\r\n")[p["end"]:].strip()))
@@ -886,43 +947,54 @@ def read(text: str, edits: Optional[list[dict]] = None) -> dict:
 # -- what a request carries, for the agent policy ----------------------------------------------------------------
 _RUN = re.compile(rb"[\x20-\x7e]{6,}")
 _VERSION = re.compile(rb"Version=\d+(?:\.\d+){1,3}")
-_WORTH = re.compile(rb"(?:[aOCEsS]:\+?\d|[c(\]}]|\x80|\xac\xed|\xff\x01|\x04\x08|\0|\x1f\x8b|\x78|.*!|[\[{].*\$ND_FUNC)|[A-Za-z0-9+/_\-]{12,}[=\s]*\Z|[^%]*%", re.S)
+_B64 = rb"[A-Za-z0-9+/_\-]"
+# How data begins that may be serialized: a cheap look before everything else. The last two: Base64 (also in lines) and URL encoding.
+_WORTH = re.compile(rb"[aOCEsS]:\+?\d|[c(\]})]|\x80|\xac\xed|\xff\x01|\x04\x08|\0|\x1f\x8b|\x78"
+                    rb"|[NIJKMLFSTUBCVXG\x88-\x8f\x95\x96](?=[^\0-\x1f\x80-\xff]*[\0-\x1f\x80-\xff])|[\[{].*\$ND_FUNC"
+                    rb"|(?=.{12})(?:" + _B64 + rb"++\s*+)++[=\s]*+\Z|[^%]*+%[0-9A-Fa-f]{2}", re.S)
+# Base64 of the same beginnings inside a longer text (Bearer ..., "...", data.signature, a JSON or XML value)
+_TOKEN = re.compile(rb"[gHreBATYQKcXfI/](?<![A-Za-z0-9].)(?:(?<=g)A[A-X]|(?<=r)O0AB|(?<=H)4sI|(?<=e)(?:[JNAF]|yJ)|(?<=B)Ah|(?<=/)wE|(?<=A)AEAAAD"
+                    rb"|(?<=T)zo|(?<=Y)(?:To|[23])|(?<=Q)zo|(?<=c)zo|(?<=K)[EFG]|(?<=X)X|(?<=f)X|(?<=I)SE)" + _B64 + rb"{6,}+(?:[\r\n]+[ \t]*" + _B64 + rb"++)*+")
+MAX_TOKENS = 5000
 
 
-def inner(value, most: int = 1 << 18, limit: int = 5000) -> tuple[list[tuple[str, str]], bool]:
-    """([(name, text)] in serialized data, was all of it read?). A text that code may get (an argument, a string without a
-    name) is called ``command``. Nothing for a value that is no such data."""
-    data = value if isinstance(value, bytes) else value.encode("utf-8", "surrogatepass")
-    if len(data) < 6 or not _WORTH.match(data.lstrip(b" \t\r\n")):
-        return [], True
-    try:
-        fmt, layers, data = unwrap(data, most)
-    except SerialError:             # unpacks to more than is looked at
-        return [], False
-    if fmt is None:
-        return [], True
+def _strings(root: Any, kids) -> Iterator[tuple[str, Any]]:
+    """[(name, leaf)] of a tree. A value in a list, or under a key such as ``$in``, has the name of what it is in; a key that
+    can be an address is a value too."""
+    todo = [("", root)]
+    while todo:
+        name, node = todo.pop()
+        if (items := kids(node)) is None:
+            yield name, node
+            continue
+        for key, v in items:
+            if ":" in key or "/" in key:
+                yield "command", key
+            todo.append(((name or key) if _INNER_KEY.fullmatch(key) else key, v))
+
+
+_INNER_KEY = re.compile(r"\$.*|\d*", re.S)
+
+
+def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple[str, str]], bool]:
     out: list[tuple[str, str]] = []
-    if fmt == "php" and not _broken(fmt, data):
-        root, rest = _php_read(data.lstrip(b" \t\r\n"))
-        for node in _php_all(root):
-            out += [(_text(_php_name(k)[0]), _text(v.data) if v.data else v.num.decode("ascii")) for k, v in node.items or () if v.data or v.kind == "int"]
-            if node.kind == "custom":
-                out.append(("command", _text(node.data)))
-        out += [("command", _text(root.data))] if root.data else []
-        out += [("command", _text(rest))] if rest.strip() else []
+    if fmt == "php" and not isinstance(parsed, SerialError):
+        root, rest = parsed
+        for name, v in _strings(root, lambda n: None if n.items is None else [(_exact(_php_name(k)[0]), x) for k, x in n.items]):
+            if isinstance(v, str):
+                out.append((name, v))
+            elif v.data or v.kind == "int":
+                out.append(("command" if v.kind == "custom" or v is root else name, _exact(v.data) if v.data else v.num.decode("ascii")))
+        out += [("command", _exact(rest))] if rest.strip() else []
     elif fmt == "pickle":
         p = _pickle_read(data if data[:1] == b"\x80" else data.lstrip(b" \t\r\n"))
         out = p["pairs"] + [("command", s) for s in p["strings"]]
-        if len(p["strings"]) > limit or p["error"] == _TOO_MANY:
+        if p["error"] == _TOO_MANY:
             return out[:limit], False
     elif fmt == "node":
-        todo = [("", _json(data))]
-        while todo:
-            name, node = todo.pop()
-            if isinstance(node, (dict, list)):
-                todo += [(str(k), v) for k, v in (node.items() if isinstance(node, dict) else enumerate(node))]
-            elif isinstance(node, str):
-                out.append(("command" if node.startswith(_NODE_MARK) else name, node))
+        for name, v in _strings(_json(data), lambda n: n.items() if isinstance(n, dict) else [("", x) for x in n] if isinstance(n, list) else None):
+            if v is not None and not isinstance(v, bool):
+                out.append(("command" if isinstance(v, str) and v.startswith(_NODE_MARK) else name, v if isinstance(v, str) else str(v)))
     elif fmt == "yaml":
         out = [("command", line) for line in _text(data).splitlines()]
     else:
@@ -938,7 +1010,50 @@ def inner(value, most: int = 1 << 18, limit: int = 5000) -> tuple[list[tuple[str
                 lines += [run, run[1:]]
                 size += 2 * len(run) + 2
         out += [("command", "\n".join(lines))] if lines else []
-    return out[:limit + 1], len(out) <= limit
+        if isinstance(parsed, SerialError) and parsed.limit:            # PHP that is only too large for this reader
+            return out[:limit], False
+    room = 1 << 20              # characters: a pickle can give one large text a thousand names
+    for n, (_name, v) in enumerate(out):
+        room -= len(v)
+        if n >= limit or room < 0 and n:
+            return out[:n], False
+    return out, True
+
+
+def inner(value, most: int = 1 << 18, limit: int = MAX_VALUES, tokens: bool = True) -> tuple[list[tuple[str, str]], bool, bool]:
+    """([(name, text)] in serialized data, was all of it read?, can there be more serialized data in these texts?). A text
+    that code may get (an argument, a string without a name) is called ``command``. ``tokens``: also look for Base64 inside a
+    longer text. Nothing for a value that is no such data."""
+    data = value if isinstance(value, bytes) else octets(value)
+    if len(data) < 6:
+        return [], True, False
+    whole = data.lstrip(b" \t\r\n")
+    out: list[tuple[str, str]] = []
+    read_, more = True, False
+
+    def look(d: bytes) -> bool:
+        nonlocal read_, more
+        try:
+            fmt, _layers, d, parsed = unwrap(d, most)
+        except _TooLarge as exc:            # what is seen to be something else (a large JSON text) is no matter
+            read_ = read_ and not detect(exc.start, cut=True)
+            return True
+        if fmt is None:
+            return False
+        got, all_ = _content(fmt, d, parsed, limit - len(out))
+        out.extend(got)
+        read_, more = read_ and all_, more or fmt != "yaml"
+        return True
+    tried = bool(_WORTH.match(whole) or _YAML_HINT.search(data))
+    if not (tried and look(data)) and tokens:
+        for n, m in enumerate(_TOKEN.finditer(data)):
+            if n >= MAX_TOKENS or len(out) >= limit:
+                return out, False, more
+            if tried and len(m[0]) == len(whole.rstrip(b"= \t\r\n")):      # that was the whole value
+                break
+            token = b"".join(m[0].split())
+            look(token[:-1] if len(token) % 4 == 1 else token)
+    return out, read_, more
 
 
 # -- building test data ------------------------------------------------------------------------------------------

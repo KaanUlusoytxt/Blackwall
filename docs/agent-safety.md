@@ -128,11 +128,18 @@ Your own requests (the UI, the human token) are never judged or counted.
   its own stricter rules above. This rule is about where the *target* is sent; where Blackwall itself connects is the
   internal-address guard's, which no setting of this rule opens. When an approved Intruder call takes its payloads from the
   answers (recursive grep), only the addresses the approval named may go out.
-- **Serialized data.** Both rules above also look into serialized objects (PHP, pickle, Java, .NET, Ruby Marshal, node-serialize, YAML tags) that
-  a request carries raw or in Base64, URL encoding or gzip, up to three objects inside each other (deeper ones count as too large to check). `serialized_build` and the `edits`
-  of `serialized_read` judge the command, fields and values already when the data is made, and the audit row names the command.
+- **Serialized data.** The rules look into serialized objects that a request carries raw (also as binary data in a form, cookie, query or
+  multipart part), in Base64 (also in lines, or inside a longer text such as `Bearer ...`, `"..."`, `data.signature` or an XML element), URL
+  encoding or gzip. The **internal address** rule covers PHP, pickle, Java, .NET, Ruby Marshal, node-serialize and YAML tags. The **password** rule covers
+  PHP, pickle and node-serialize only: in the others the engine does not know which field a value belongs to. `serialized_build` and the `edits` of
+  `serialized_read` judge the command, fields and values already when the data is made, and the audit row names the command.
+  A request asks for approval when such data cannot be read whole: more than 3 objects inside each other, 20,000 values
+  (a PHP array counts keys and values, so 10,000 entries) or 200,000 pickle opcodes, more than 1 MB of text once a pickle's repeated values are written out, or
+  a gzip of serialized data that unpacks to more than 256 KB. Packed data that begins like something else (a large JSON text) does not ask.
   **Not seen:** what the command or the object puts together itself (`echo aHR0... | base64 -d | sh`, an address joined from parts), other
-  encodings (hex, encryption, a second program's format), and a plain command in Base64 that is in no serialized object. **No rule judges what a
+  encodings (hex, encryption, a second program's format, Base64 with foreign characters in it, `\x31` escapes in a YAML string), raw binary data in a header or as
+  characters of a JSON string, a pickle that begins with a meaningless value and stands in Base64 inside a longer text, a YAML tag or node function that
+  comes only after the first 256 KB of packed data, and a plain command in Base64 that is in no serialized object. **No rule judges what a
   command does**, wrapped or not: that it is short and read-only is an instruction to the agent, not a lock.
 - **Outside the scope.** Refused as before; now also counted (`out_of_scope`), once per call.
 - **Changing somebody's data (`unsafe_methods`).** The engine **cannot know whose data a request changes**, and does not claim to.
@@ -141,8 +148,8 @@ Your own requests (the UI, the human token) are never judged or counted.
   A 307 / 308 redirect that would carry a `POST` to such an address is not followed.
   **Any other `POST` (an edit, a transfer, a comment in another user's name) and a `GET` that changes something go without asking.**
   Use test accounts of your own; the rule never to touch real users' data is otherwise an instruction to the agent, not a lock.
-- **Too large to check.** A request with more than 1 MB of body (also after decompression) or 5000 fields is not read whole. It
-  is not let through on that account: it counts as `unsafe_method`, `password_guess` and `internal_address`, and the approval says why.
+- **Too large to check.** A request with more than 1 MB of body (also after decompression) or 5000 fields, or with serialized data
+  over the limits above, is not read whole. It is not let through on that account: it counts as `unsafe_method`, `password_guess` and `internal_address`, and the approval says why.
 
 **Counts.** `get_agent_status` shows `rules`: per category how many calls were `allowed` (ran, also after an approval), `asked`
 (a new approval was opened) and `refused`. All categories are in it. `blackwall hunt` writes it to `run.json` (`engine.rules`) and
