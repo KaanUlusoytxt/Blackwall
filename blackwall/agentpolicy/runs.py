@@ -94,6 +94,7 @@ class Run:
         self.blocked = 0
         self.rules: dict[str, dict[str, int]] = {}      # category -> {allowed, asked, refused} (``note``)
         self.tried: list[tuple[float, frozenset]] = []  # passwords / codes of the admitted calls (``conduct.over_limit``)
+        self.reading = threading.Lock()         # held while a large call is judged (``gate.Reading``)
         self.goal_checks = 0                    # goal checks asked for (goals.MAX_CHECKS)
 
 

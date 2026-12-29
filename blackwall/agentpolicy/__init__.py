@@ -48,6 +48,7 @@ from __future__ import annotations
 # package: patch the module that uses it.
 # fastapi is imported inside functions only: config loads this package in the proxy too.
 from blackwall.agentpolicy.base import (
+    _METHOD_TOKEN, OVERRIDE_HEADERS, method_is_unsafe, override_unsafe,
     RUN_HEADER, DEFAULT_RUN, MODES, MAX_RUNS, MAX_PENDING_PER_TOKEN, MAX_APPROVALS, APPROVAL_TTL, CATEGORIES,
     OUT_OF_SCOPE, UNSAFE_METHODS, DEFAULT_POLICY, _nonneg, whole, normalize, policy, BadArgs, RuleRefused, _BAD_CHARS, clean_text,
 )
@@ -69,8 +70,7 @@ from blackwall.agentpolicy.runs import (
 )
 from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, concealed, guessable, inspect, internal, over_limit
 from blackwall.agentpolicy.facts import (
-    _engine, _json, _int, _read_model, _METHOD_TOKEN, method_is_unsafe, _FRAMING, OVERRIDE_HEADERS,
-    override_unsafe, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,
+    _engine, _json, _int, _read_model, _FRAMING, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, _MAX_SAFE_GROUPS,
     _MAX_UNSAFE_GROUPS, _render, _hops,
 )
 from blackwall.agentpolicy.authz_plan import (

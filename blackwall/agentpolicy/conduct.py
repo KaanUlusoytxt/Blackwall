@@ -18,7 +18,7 @@ from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from blackwall import netguard
-from blackwall.agentpolicy.base import clean_text
+from blackwall.agentpolicy.base import clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.masking import (
     _FORM_PAIR_RE, _PART_NAME_RE, BLOCK_CHAR, INNER_KEY_RE, LINE_CHAR, MASK, graphql_code, is_password_field,
 )
@@ -40,6 +40,7 @@ class Found(NamedTuple):
     places: tuple = ()                          # (where a human finds it, host text, may a one-label name count?)
     changes: Optional[str] = None               # why a POST counts as a change of data
     unread: Optional[str] = None                # why a part of the request was not looked at: then a human is asked
+    inside: tuple = ()                          # state-changing requests that stand in its body as whole lines
 
 
 class Read(NamedTuple):
@@ -486,19 +487,25 @@ def _field_changes(f: Field) -> Optional[str]:
 def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) -> Found:
     """Everything this module knows about one concrete request; ``raw``: its (url, headers, body). ``seen``: one for all
     requests of a plan."""
+    from blackwall import hostguard
     url, headers, body = raw
     seen, body = seen or Seen(), bytes(body or b"")
     host = re.sub(r":(?:80|443)$", "", connect.rpartition("://")[2]).lower()
-    requests = [(method, str(url), headers, body)]
-    if b"HTTP/" in body:                    # sent byte for byte, a body can hold more requests
-        text = body[:MAX_BODY].decode("latin-1").replace("\r\n", "\n")
-        lines = list(islice(_REQUEST_LINE.finditer(text), 100))
-        for m, end in zip(lines, [*(n.start() for n in lines[1:]), len(text)]):
-            head, _, rest = text[m.end():end].lstrip("\n").partition("\n\n")
-            verb, target = m[0].split()[:2]
-            requests.append((verb, target, [(k, v) for k, c, v in (ln.partition(":") for ln in head.split("\n")) if c], rest.encode("latin-1")))
+    requests, inside = [(method, str(url), headers, body)], []
+    unread = None
+    text = body[:MAX_BODY].decode("latin-1")
+    # a server that does not read the body (or was sent more than one request) answers each of these lines
+    lines = sorted(islice(hostguard.whole_line_requests(text), 101))
+    for (_start, at, verb, target), end in zip(lines[:100], [*(n[0] for n in lines[1:]), len(text)]):
+        try:
+            pairs, rest = hostguard.raw_head(text[at:end])
+        except hostguard.TooMuchPacked:
+            pairs, rest, unread = [], text[at:end], _TOO_MUCH
+        requests.append((verb, target, pairs, rest.encode("latin-1")))
+        if method_is_unsafe(verb) or override_unsafe(pairs):
+            inside.append(f"{verb} {target}")
     guesses, places, changes, fields = set(), [("the target", connect.rpartition("://")[2], False)], None, 0
-    unread = _TOO_MUCH if len(requests) > 100 else None
+    unread = _TOO_MUCH if len(lines) > 100 else unread
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
         login, secrets, variables, port = f"{host}{_path(target)}", [], {}, False
@@ -528,4 +535,4 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         if room < 0:
             places, unread = places[:n], _TOO_MUCH
             break
-    return Found(frozenset(guesses), tuple(places), changes, unread)
+    return Found(frozenset(guesses), tuple(places), changes, unread, tuple(inside))

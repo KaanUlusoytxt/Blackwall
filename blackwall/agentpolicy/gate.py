@@ -212,6 +212,47 @@ def _nothing_sent(tool: str, status_code: int, detail: Any) -> bool:
     return status_code in (403, 404)
 
 
+class Busy(BadArgs):
+    """The token has another large call that is still being judged."""
+
+    def __init__(self) -> None:
+        super().__init__("Another large call of this token is still being judged: send large requests one after the other, then "
+                         "call again.")
+
+
+class Reading:
+    """What taking in and judging one call costs. A large one takes the interpreter from everybody, so a token has one at a
+    time, from its arrival until it is judged."""
+
+    def __init__(self, run) -> None:
+        self.run, self.size, self.held, self.started, self.over = run, 0, False, False, False
+
+    def __call__(self, size: int) -> None:
+        """``size`` more bytes are read for this call. Raises ``Busy`` at once when that makes it the second large one."""
+        from blackwall import hostguard
+        self.size += size
+        if self.size > hostguard.LARGE and not self.held and not self.over:
+            if not self.run.reading.acquire(blocking=False):
+                raise Busy()
+            self.held = True
+
+    def release(self) -> None:
+        self.over = True
+        with _lock:
+            held, self.held = self.held, False
+        if held:
+            self.run.reading.release()
+
+    def describe(self, tool: str, method: str, path: str, query: str, body: bytes) -> dict:
+        """In its thread to the end, also when the caller has hung up."""
+        self.started = True
+        try:
+            self(len(body or b""))
+            return describe(tool, method, path, query, body)
+        finally:
+            self.release()
+
+
 async def handle(request, call_next, key: str, label: str = ""):
     """Policy gate for one agent call; the app's middleware calls this instead of ``call_next``.
     ``key`` is the token's budget key; ``label`` (the run header) only names the call in the audit log."""
@@ -234,7 +275,12 @@ async def handle(request, call_next, key: str, label: str = ""):
         return _refuse(403, msg)
     tool, quiet = r
     quiet = quiet or (tool == "get_history" and request.url.query == "limit=1")   # MCP health check
-    body = await request.body() if method not in ("GET", "HEAD") else b""
+    async def busy():
+        msg = f"{Busy()} Nothing was sent."
+        row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path, "summary": {"token": key},
+               "decision": "denied", "reason": msg, "status": 429}
+        await asyncio.to_thread(_audit_insert, row)
+        return _refuse(429, msg, limit="reading")
     if tool.endswith("_cancel"):
         m = _CANCEL_ID.fullmatch(path.rstrip("/"))
         jid = next((g for g in (m.groups() if m else ()) if g), "")
@@ -264,8 +310,16 @@ async def handle(request, call_next, key: str, label: str = ""):
                    "summary": {"token": key}, "decision": "denied", "reason": msg, "status": 403}
             await asyncio.to_thread(_audit_insert, row)
             return _refuse(403, msg)
+    reading = Reading(run)
+    hostguard.spend.set(reading)
+    said = request.headers.get("content-length") or ""
     try:
-        d = await asyncio.to_thread(describe, tool, method, path, request.url.query, body)
+        if said.isdecimal() and len(said) < 19 and int(said) > hostguard.LARGE:
+            reading(int(said))              # before the body of a call is taken in that would be refused anyway
+        body = await request.body() if method not in ("GET", "HEAD") else b""
+        d = await asyncio.to_thread(reading.describe, tool, method, path, request.url.query, body)
+    except Busy:
+        return await busy()
     except BadArgs as exc:
         rule = isinstance(exc, RuleRefused)      # only this one was stopped; the others are typing errors, not "blocked"
         if rule:
@@ -275,7 +329,10 @@ async def handle(request, call_next, key: str, label: str = ""):
                "summary": {"token": key, **({"rule": True} if rule else {})}, "decision": "denied", "reason": msg, "status": 400}
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(400, msg)
-    fp = fingerprint(method, path, body, d.get("canon"))
+    finally:
+        if not reading.started:             # (else its thread does it)
+            reading.release()
+    fp = await asyncio.to_thread(fingerprint, method, path, body, d.get("canon"))
     charged_at = time.time()
     decision, refusal, reason, approval_id = _decide(run, tool, d, fp)
     row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path,

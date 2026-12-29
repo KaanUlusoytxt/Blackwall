@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 from blackwall import netguard
-from blackwall.agentpolicy.base import BadArgs, UNSAFE_METHODS, clean_text
+from blackwall.agentpolicy.base import BadArgs, clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.conduct import Found, hide, inspect
 from blackwall.agentpolicy.masking import redact
 
@@ -59,31 +59,9 @@ def _read_model(tool: str, body: bytes):
     return m, m.model_dump(mode="json")
 
 
-_METHOD_TOKEN = re.compile(r"[A-Za-z]+")
-
-
-def method_is_unsafe(method: str) -> bool:
-    """DELETE / PUT / PATCH, or a method that is not a plain token (it can hide one). The single rule used
-    by the engine's policy and by the proxy addon."""
-    m = (method or "").strip()
-    return bool(m) and (m.upper() in UNSAFE_METHODS or _METHOD_TOKEN.fullmatch(m) is None)
 
 
 _FRAMING = ("content-length", "transfer-encoding")
-OVERRIDE_HEADERS = ("x-http-method-override", "x-method-override", "x-http-method")
-
-
-def override_unsafe(headers) -> Optional[str]:
-    """First method-override header (any value of it, comma lists included) that asks for a state-changing
-    method, as "name: value"; None when there is none. ``headers``: (name, value) pairs. The one rule for the
-    engine's policy and the proxy addon. Form-field overrides (``_method=DELETE``) are not covered."""
-    for k, v in headers or ():
-        name = str(k).strip().lower()
-        if name in OVERRIDE_HEADERS:
-            for part in str(v).split(","):
-                if method_is_unsafe(part):
-                    return f"{name}: {part.strip()[:20]}"
-    return None
 
 
 def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), raw=None, seen=None) -> dict:
@@ -96,6 +74,8 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     why = list(why)
     found = inspect(method or "", connect, raw, seen) if raw else Found()
     why += [w for w in (found.changes, found.unread) if w]
+    why += [f"a line of the body is a request of its own for a server that does not read the body: {clean_text(redact(hide(x), 200))}"
+            for x in found.inside[:5]] + ([f"... and {len(found.inside) - 5} more"] if len(found.inside) > 5 else [])
     framing = []
     for k, v in headers or ():
         n = str(k).strip().lower()

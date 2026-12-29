@@ -127,6 +127,37 @@ _LINES = re.compile(r"([^\r\n]*)(\r\n|\r|\n|\Z)")
 _BYTE = {i: f"\\x{i:02x}" for i in [*range(32), *range(127, 256)]} | {9: "\\t", 92: "\\\\"}
 
 
+def secret_method(text: str, r, wire: bytes = b"") -> bool:
+    """Is the method of this ``hostguard.PossibleRequest`` a word no server knows, at the end of a value that the card masks?
+    (``Cookie: s=SECRET\\n/x HTTP/1.1``, for a server that takes the LF for a space). ``wire``: the bytes that ``text`` was decoded from; what is secret there is secret here."""
+    from blackwall import hostguard
+    if r.method in hostguard._METHODS:
+        return False
+    if wire:
+        whole, at = wire.decode("latin-1"), -1
+        for _ in range(20):
+            if (at := whole.find(r.method, at + 1)) < 0:
+                break
+            if secret_method(whole, r._replace(start=at)):
+                return True
+    ends = [m.end() for m in re.finditer(r"\r\n|\r|\n", text[max(0, r.start - 8192):r.start])][-100:]
+    starts = [0, *ends]
+    before = text[max(0, r.start - 8192):r.start + len(r.method)]
+    line = before[starts[-1]:]
+    while starts[1:] and before[starts[-1]:][:1] in (" ", "\t"):         # a folded line belongs to the header above it
+        starts.pop()
+    if before[starts[-1]:].partition(":")[0].strip().lower() in ap._SECRET_HEADERS:
+        return True
+    return any(r.method not in _mask_body(line + end)[0][-len(r.method) - 2:] for end in ("", '"', '"}'))
+
+
+def request_text(text: str, r, wire: bytes = b"") -> str:
+    """The request line of a ``hostguard.PossibleRequest`` with one space between its words, without a secret for a method."""
+    from blackwall import hostguard
+    words = hostguard._WORD.findall(text[r.start:r.end])
+    return " ".join([REDACTED if secret_method(text, r, wire) else words[0], *words[1:]])
+
+
 def _wire(payloads: list[bytes], limit: int) -> dict:
     """All bytes of a raw send, one character per plain ASCII byte, every other one written out (``\\r\\n``, ``\\x00``; a
     backslash as two). Masked piece by piece: a piece ends with its line and in front of every place where a request can
@@ -134,12 +165,15 @@ def _wire(payloads: list[bytes], limit: int) -> dict:
     its query. So no mask covers a line end or a request. A line of dashes that are no bytes stands between two writes."""
     from blackwall import hostguard
     out, masked, at = [], False, 0
-    starts = {r[0] for r in hostguard._request_starts(b"".join(payloads).decode("latin-1"))}
+    whole = b"".join(payloads).decode("latin-1")
+    requests = list(hostguard.possible_requests(whole))
+    starts = {r.start for r in requests}
+    secrets = {x for r in requests if secret_method(whole, r) for x in range(r.start, r.start + len(r.method))}
     for n, p in enumerate(payloads, 1):
         if len(payloads) > 1:
             out.append(f"{chr(10) if n > 1 else ''}\u2500\u2500 {n}/{len(payloads)} \u2500\u2500\n")
         text, secret = p.decode("latin-1"), False
-        cuts = sorted(x - at for x in starts if at <= x < at + len(p))
+        cuts = sorted(x - at for x in starts | {x + 1 for x in secrets if x + 1 not in secrets} if at <= x < at + len(p))
         for m in _LINES.finditer(text):
             line, end = m.groups()
             folded = secret and line[:1] in (" ", "\t")
@@ -149,7 +183,9 @@ def _wire(payloads: list[bytes], limit: int) -> dict:
             for a, b in zip(edges, edges[1:]):
                 piece = shown = text[a:b]
                 if piece.strip() and ap.MASK not in piece:        # (bytes that look like a mask stay what they are)
-                    if a + at in starts:
+                    if a + at in secrets:
+                        shown = REDACTED
+                    elif a + at in starts:
                         shown = _mask_line(piece)
                     elif folded:
                         shown = f" {REDACTED}"

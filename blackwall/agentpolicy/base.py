@@ -2,8 +2,9 @@
 module of the package."""
 from __future__ import annotations
 
+import re
 import unicodedata
-from typing import Any
+from typing import Any, Optional
 
 from blackwall import config
 
@@ -106,3 +107,29 @@ def clean_text(s: Any, limit: int = 0) -> str:
     format characters removed (they could reorder or hide what is shown), lone surrogates too; optionally clipped."""
     out = "".join(c for c in str(s if s is not None else "") if unicodedata.category(c) not in _BAD_CHARS)
     return out if not limit or len(out) <= limit else out[:limit] + "..."
+
+
+_METHOD_TOKEN = re.compile(r"[A-Za-z]+")
+
+
+def method_is_unsafe(method: str) -> bool:
+    """DELETE / PUT / PATCH, or a method that is not a plain token (it can hide one). The single rule used
+    by the engine's policy and by the proxy addon."""
+    m = (method or "").strip()
+    return bool(m) and (m.upper() in UNSAFE_METHODS or _METHOD_TOKEN.fullmatch(m) is None)
+
+
+OVERRIDE_HEADERS = ("x-http-method-override", "x-method-override", "x-http-method")
+
+
+def override_unsafe(headers) -> Optional[str]:
+    """First method-override header (any value of it, comma lists included) that asks for a state-changing
+    method, as "name: value"; None when there is none. ``headers``: (name, value) pairs. The one rule for the
+    engine's policy and the proxy addon. Form-field overrides (``_method=DELETE``) are not covered."""
+    for k, v in headers or ():
+        name = str(k).strip().lower()
+        if name in OVERRIDE_HEADERS:
+            for part in str(v).split(","):
+                if method_is_unsafe(part):
+                    return f"{name}: {part.strip()[:20]}"
+    return None

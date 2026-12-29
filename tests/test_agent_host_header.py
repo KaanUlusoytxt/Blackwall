@@ -886,3 +886,250 @@ def test_a_loopback_name_listed_in_the_scope_can_be_addressed_but_not_connected_
     assert r.status_code == 200 and not r.json().get("error"), r.text
     r = _send(hlab.api, "localhost", url=f"http://localhost:{local.port}/")
     assert r.json()["error"] and not local.hits
+
+
+# -- a whole line of an ordinary body that is a request line ----------------------------------------------------
+def _lines(*parts: str) -> list[str]:
+    return [blank.join(parts) for blank in (" ", "\r", "\x0b", "\t\r")]
+
+
+def _call(body: str, **more) -> dict:
+    return {"method": "POST", "url": "http://a.test/x", "headers": [["Host", "a.test"], ["Content-Type", "text/plain"]], "body_text": body} | more
+
+
+def _judge(tool: str, body: str) -> dict:
+    """``describe`` of the same body as a request of each tool."""
+    import json
+    text = f"POST /x HTTP/1.1\r\nHost: a.test\r\nContent-Type: text/plain\r\nContent-Length: {len(body)}\r\n\r\n"
+    path, call = {"send_request": ("/api/repeater/send", _call(body)),
+                  "run_intruder": ("/api/intruder/start", {"request_text": text + "§a§", "payload_sets": [[body]], "host": "a.test", "port": 80,
+                                                         "scheme": "http"}),
+                  "race_run": ("/api/race/run", {"host": "a.test", "port": 80, "count": 2, "request": text + body})}[tool]
+    return agentpolicy.describe(tool, "POST", path, "", json.dumps(call).encode())
+
+
+@pytest.mark.parametrize("tool", ["send_request", "run_intruder", "race_run"])
+def test_a_line_that_is_a_request_is_judged_in_an_ordinary_body(tool):
+    for line in _lines("DELETE", "/admin/1", "HTTP/1.1"):
+        d = _judge(tool, "a=1\r\n" + line + "\r\n\r\n")
+        assert "unsafe_method" in d["categories"] and "DELETE /admin/1" in "\n".join(d["detail"]), repr(line)
+    for line in [*_lines("GET", "/f?url=http://169.254.169.254/", "HTTP/1.1"), "GET /f?url=http://169.254.169.254/"]:
+        assert "internal_address" in _judge(tool, line + "\r\n\r\n")["categories"], repr(line)
+    for blank in (" ", "\r", "\x0b"):
+        d = _judge(tool, "".join(blank.join(("GET", f"/login?password={i}", "HTTP/1.1\r\n\r\n")) for i in range(30)))
+        assert len(d["guesses"]) >= 30
+    assert "unsafe_method" in _judge(tool, "GET /a HTTP/1.1\r\nX-HTTP-Method-Override: DELETE\r\n\r\n")["categories"]
+
+
+@pytest.mark.parametrize("line", [
+    *_lines("GET", "http://foreign.test/x", "HTTP/1.1"), *_lines("GET", "@foreign.test/", "HTTP/1.1"), "GET http:/foreign.test/ HTTP/1.1",
+    "GET http:\\\\foreign.test/ HTTP/1.1", "GET foreign.test:80 HTTP/1.1", "GET @foreign.test/", "GET / HTTP/1.1\r\nHost\r\n : foreign.test",
+    "GET / HTTP/1.1\r\nX: a\x0bHost: foreign.test"])
+def test_the_name_in_such_a_line_must_be_in_the_scope(hlab, line):
+    body = line + "\r\n\r\n"
+    assert [v for _l, v in hostguard.body_names(body) if FOREIGN in v]
+    r = hlab.api.post("/api/repeater/send", json=_call(body, url=hlab.url, headers=[]))
+    assert r.status_code == 403 or "Blocked by Blackwall" in (r.json().get("error") or ""), r.text
+    assert hlab.inn.hits == 0
+    _intruder(hlab.api, f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\n§a§", [body], host="127.0.0.1", port=hlab.inn.port)
+    _allow_race(hlab.api)
+    hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "count": 1, "timeout": 2,
+                                         "request": f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\n{body}"})
+    assert not [q for q in hlab.inn.requests if b"foreign.test" in q]
+
+
+def test_such_a_line_in_a_recorded_request_is_judged_when_an_agent_replays_it(hlab):
+    from test_agent_policy_review import _set_policy
+    _set_policy(hlab.api, approval={"unsafe_methods": "ask"})
+    ids = [hlab.api.human.post("/api/repeater/send", json={"url": hlab.url, "method": "GET", "headers": [["Cookie", "s=1"]], "body_text": b}).json()["id"]
+           for b in ("DELETE\r/admin/1\rHTTP/1.1\r\n\r\n", "GET\rhttp://foreign.test/\rHTTP/1.1\r\n\r\n", "hello")]
+    asks = [hlab.api.post("/api/authz", json={"flow_ids": [i], "unauth": True, "low_headers": "Cookie: s=low"}).status_code for i in ids]
+    assert asks[0] == 428 and asks[2] == 200, asks
+    mark = len(hlab.inn.requests)
+    try:
+        _replay_as_agent(hlab, ids[1], "o")
+    except proof.Stop:
+        pass
+    assert not [q for q in hlab.inn.requests[mark:] if b"foreign.test" in q]
+
+
+HTTP_TEXT = "GET http://foreign.test/ HTTP/1.1"
+
+
+@pytest.mark.parametrize("body", [
+    '{"log": "DELETE /a HTTP/1.1\\r\\nHost: foreign.test", "q": "mutation { a }"}', "note=DELETE /a HTTP/1.1&b=2", f"see {HTTP_TEXT}\nfor more",
+    f'1.2.3.4 - - "{HTTP_TEXT}" 200\n' * 50, "> DELETE /a HTTP/1.1\n> X: y\n", "- DELETE /users/1\n- PUT /users/1\nDELETE /users/1\n", "NOTE me@foreign.test\n",
+    "It needs plain HTTP/1.1 here\nplain HTTP/1.1\n", "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nsee DELETE /a HTTP/1.1\r\n--b--\r\n",
+    "GET\r\n/a\r\nHTTP/1.1\r\n", "Lorem GET it /now ipsum\n" * 40000])
+def test_other_text_with_http_in_it_stays_free(body):
+    for tool in ("send_request", "race_run"):
+        d = _judge(tool, body)
+        assert not {"unsafe_method", "password_guess", "internal_address"} & set(d["categories"]) and not d["guesses"], body[:80]
+    assert _judge("send_request", body)["cost"] == 1
+    assert not hostguard.body_names(body)
+
+
+def test_what_a_server_that_ignores_bodies_answers_is_judged():
+    """A short random comparison with Python's http.server: every line of a body that it takes for a request is found."""
+    import http.server
+    import io
+    import random
+    seen: list = []
+
+    class Server(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def __init__(self, data):
+            self.rfile, self.wfile, self.client_address = io.BytesIO(data), io.BytesIO(), ("", 0)
+            self.handle()
+
+        def _any(self):
+            seen.append((self.command, self.path))
+            self.send_response(200)
+            self.end_headers()
+        do_GET = do_POST = do_DELETE = _any
+
+        def log_message(self, *a):
+            pass
+    rnd, pick, read = random.Random(3), None, 0
+    pick = rnd.choice
+    for _ in range(400):
+        body = "".join(pick(["", "", " "]) + pick([" ", "\r", "\t", "\x0b", "\x1c", "\x85", "\xa0", "\r\r"]).join(
+            [pick(["GET", "POST", "DELETE"]), pick(["/a", "http://b.test/", "@c.test/", "d.test:80"]), "HTTP/1.1"])
+            + pick(["", " ", "\r"]) + pick(["\r\n", "\n"]) + pick(["", "X: y\r\n"]) + "\r\n" for _ in range(2))
+        seen.clear()
+        Server(body.encode("latin-1"))
+        read += len(seen)
+        found = {(m, t) for _s, _e, m, t in hostguard.whole_line_requests(body)}
+        assert set(seen) <= found, (seen, body)
+    assert read > 400
+
+
+# -- what judging may cost --------------------------------------------------------------------------------------
+UNCLEAR = [["Host", "a.test"], ["Transfer-Encoding", "chunked"]]
+
+
+@pytest.mark.parametrize("unit", ["GET http:a ", "GET / ", "GET /a\n", "GET\r/a\rHTTP/1.1\r", "GET\n/a\n", "x HTTP/\r", "HTTP/\n", "Host:a.test\r", "Host:a\r\n b\r",
+                                  "\r\n", "1\r\na\r\n", "\r\n\r\n1\r\na", "GET a@b HTTP/1.1 \x85"])
+def test_a_body_of_very_many_requests_is_refused_after_a_bounded_look(monkeypatch, unit):
+    """Counted in places looked at, not in seconds."""
+    import json
+    looks, reads = [0], [0]
+    one, starts = hostguard._Looks.one, hostguard._request_starts
+
+    def count(self):
+        looks[0] += 1
+        one(self)
+
+    def start(text):
+        for r in starts(text):
+            reads[0] += 1
+            yield r
+    monkeypatch.setattr(hostguard._Looks, "one", count)
+    monkeypatch.setattr(hostguard, "_request_starts", start)
+    call = json.dumps(_call(unit * ((1 << 20) // len(unit)), headers=UNCLEAR)).encode()
+    try:
+        d = agentpolicy.describe("send_request", "POST", "/api/repeater/send", "", call)
+        assert d["cost"] <= hostguard.MAX_REQUESTS
+    except agentpolicy.RuleRefused as exc:
+        assert "very much" in str(exc)
+    assert looks[0] <= 4 * hostguard._MAX_LOOKS and reads[0] <= 4 * hostguard.MAX_REQUESTS
+
+
+def test_very_many_request_lines_in_an_ordinary_body_are_not_read_to_the_end(monkeypatch):
+    seen, every = [0], hostguard.whole_line_requests
+
+    def count(text):
+        for r in every(text):
+            seen[0] += 1
+            yield r
+    monkeypatch.setattr(hostguard, "whole_line_requests", count)
+    names = lambda n: [v for _l, v in hostguard.body_names("GET /a HTTP/1.1\r\n" * n)]      # noqa: E731
+    assert names(hostguard._MAX_LOOKS) == []
+    seen[0] = 0
+    assert "that are requests" in names(100_000)[0] and seen[0] == hostguard._MAX_LOOKS + 1
+
+
+def test_the_bytes_are_read_once_for_plan_endpoint_and_send(hlab):
+    hostguard._read.cache_clear()
+    body = "3\r\nabc\r\n0\r\n\r\n"
+    assert hlab.api.post("/api/repeater/send", json=_call(body, url=hlab.url, headers=[["Transfer-Encoding", "chunked"]])).status_code == 200
+    assert hostguard._read.cache_info().misses == 1 and hostguard._read.cache_info().hits >= 2
+
+
+def test_a_token_has_one_large_call_judged_at_a_time(hlab):
+    import gzip
+    send = lambda body, **kw: hlab.api.post("/api/repeater/send", json=_call("", url=hlab.url, headers=[], **kw) | body)     # noqa: E731
+    big, small = {"body_text": "a" * 100_000}, {"body_text": "a" * 1000}
+    packed = {"body_base64": __import__("base64").b64encode(gzip.compress(b"a" * 500_000)).decode(), "headers": [["Transfer-Encoding", "chunked"]]}
+    assert send(big).status_code == 200
+    run = next(r for r in agentpolicy._runs.values() if r.requests)
+    with run.reading:                       # as while another large call of this token is judged
+        used = run.requests
+        for r in (send(big), send(packed)):
+            assert r.status_code == 429 and r.json()["limit"] == "reading"
+        assert run.requests == used
+        assert send(small).status_code == 200
+        _allow_race(hlab.api)
+        r = hlab.api.post("/api/race/run", json={"host": "127.0.0.1", "port": hlab.inn.port, "count": 5, "timeout": 2,
+                                                 "request": f"POST / HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\nx"})
+        assert r.status_code == 200
+    assert send({"body_text": 5, "x": "a" * 100_000}).status_code in (400, 422)      # an error gives the place back too
+    assert send(big).status_code == 200 and not run.reading.locked()
+
+
+def test_a_second_large_call_is_refused_before_its_body_is_taken_in(hlab):
+    """... and a call that ends before it is judged (the caller hung up) gives its place back."""
+    import asyncio
+    from starlette.requests import Request
+    from blackwall.agentpolicy import gate
+    run, taken = agentpolicy.get_run("tok-x", "r"), []
+
+    def call(size, more):
+        async def receive():
+            taken.append(1)
+            return await more()
+        head = {"type": "http", "method": "POST", "path": "/api/repeater/send", "query_string": b"", "scheme": "http", "server": ("a", 80),
+                "headers": [(b"content-length", str(size).encode())], "root_path": ""}
+        return asyncio.run(gate.handle(Request(head, receive), None, "tok-x", "r"))
+
+    async def gone():
+        return {"type": "http.disconnect"}
+
+    async def text():
+        return {"type": "http.request", "body": b"{", "more_body": False}
+    with run.reading:
+        assert call(hostguard.LARGE + 1, text).status_code == 429 and not taken
+        assert call(1, text).status_code == 400 and taken          # (not JSON)
+    with pytest.raises(Exception):
+        call(hostguard.LARGE + 1, gone)
+    assert not run.reading.locked()
+    assert call(hostguard.LARGE + 1, text).status_code == 400 and not run.reading.locked()
+
+
+def test_a_large_body_is_scanned_once_for_judging_and_sending(hlab, monkeypatch):
+    scans, scan = [], hostguard._body_names
+    monkeypatch.setattr(hostguard, "_body_names", lambda raw, where: scans.append(len(raw)) or scan(raw, where))
+    hostguard._large_names.cache_clear()
+    assert hlab.api.post("/api/repeater/send", json=_call("b" * 100_000, url=hlab.url, headers=[])).status_code == 200
+    assert scans.count(100_000) == 1 and hlab.inn.hits == 1
+
+
+# -- what an approval is for ------------------------------------------------------------------------------------
+@pytest.mark.parametrize("tool", ["send_request", "run_intruder", "race_run"])
+def test_a_global_header_added_after_the_approval_asks_again(hlab, tool):
+    from test_agent_policy_review import _set_policy
+    _set_policy(hlab.api, approval={"unsafe_methods": "ask", "race": "ask"})
+    text = f"DELETE /x HTTP/1.1\r\nHost: {hlab.hostport}\r\n\r\n"
+    at = {"host": "127.0.0.1", "port": hlab.inn.port}
+    path, call = {"send_request": ("/api/repeater/send", {"url": hlab.url + "x", "method": "DELETE"}),
+                  "run_intruder": ("/api/intruder/start", {"request_text": text.replace("/x", "/§x§"), "payload_sets": [["1"]], "scheme": "http", **at}),
+                  "race_run": ("/api/race/run", {"request": text, "count": 2, "timeout": 2, **at})}[tool]
+    send = lambda: hlab.api.post(path, json=call)               # noqa: E731
+    agentpolicy.decide(send().json()["approval_id"], True)
+    config.save(dict(config.load(), global_headers=[{"name": "X-HTTP-Method-Override", "value": "PUT", "enabled": True}]))
+    r = send()
+    assert r.status_code == 428 and hlab.inn.hits == 0
+    assert "X-HTTP-Method-Override" in str(agentpolicy.list_approvals("pending", True))
+    config.save(dict(config.load(), global_headers=[]))
+    assert send().status_code == 200                            # what was approved is still approved

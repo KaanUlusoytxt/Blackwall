@@ -767,3 +767,21 @@ def test_ordinary_requests_stay_ordinary(headers, body):
     assert d["cost"] == 1 and not {"password_guess", "internal_address", "unsafe_method"} & set(d["categories"])
     names = [v for _l, v in hostguard.message_names("POST", "/x", [("Host", "a.test"), ("Content-Length", str(len(body)))], body.encode())]
     assert names == ["a.test"]
+
+
+@pytest.mark.parametrize("line", [
+    "Cookie: s=TOPSECRET /x HTTP/1.1", "Cookie: tok=TOPSECRET\n/y HTTP/1.1", "Cookie: a=1; tok=TOPSECRET\rX: y HTTP/1.1", "Authorization: Bearer TOPSECRET /x HTTP/1.1",
+    "Cookie: a=1;\r\n TOPSECRET /x HTTP/1.1", "password=TOPSECRET\x0b/x HTTP/1.1", '{"password":"TOPSECRET /x HTTP/1.1"}', "X-Api-Key: TOPSECRET\n\n/z"])
+def test_a_secret_is_not_shown_as_a_method(line):
+    d = _describe(b"GET / HTTP/1.1\r\nHost: a.test\r\n" + line.encode("latin-1") + b"\r\n\r\n", host="a.test")
+    card = approvalview.view(d["shown"], d["count"], 20)
+    assert "TOPSECRET" not in json.dumps([card, d["detail"], d["summary"]])
+    call = {"method": "POST", "url": "http://a.test/", "headers": [["Host", "a.test"], ["Transfer-Encoding", "chunked"]], "body_text": line}
+    d = agentpolicy.describe("send_request", "POST", "/api/repeater/send", "", json.dumps(call).encode())
+    assert "TOPSECRET" not in json.dumps([d["detail"], d["summary"]])
+
+
+def test_an_unknown_method_outside_a_secret_is_shown():
+    d = _describe(GET + b"x=1PURGE /cache HTTP/1.1\r\n\r\nLOCK /b HTTP/1.1\r\n\r\n")
+    text = approvalview.view(d["shown"], d["count"], 20)["requests"][0]["body"]["text"]
+    assert "PURGE /cache" in text and "LOCK /b" in text and "PURGE /cache" in json.dumps(d["summary"])

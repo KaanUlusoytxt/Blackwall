@@ -58,6 +58,14 @@ def _exploit_fact(m, action: str) -> dict:
     return _fact(method, "", _url_target(url), len(body), headers, why, (url, headers, body))
 
 
+def _sent(facts: list[dict]) -> dict:
+    """What an approval is for besides the arguments: the requests on its card (raw bytes: each write). Global headers that a
+    person changes later ask again; what is only known when it is sent (cookie jar, macros) is not in it."""
+    from blackwall import approvalview
+    parts = facts[0].get("wire") or [(f.get("same") or approvalview.digest(f)).encode() for f in facts]
+    return {"sent": hashlib.sha256(b"".join(hashlib.sha256(p).digest() for p in parts)).hexdigest()}
+
+
 def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dict:
     m, b = (None, {}) if method == "GET" else _read_model(tool, body)
     cost, cats, summ, facts = 0, [], {}, None
@@ -179,9 +187,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
     if facts and (cats or guesses):
         refused = name_refusal(tool, m, facts)
     return {"cost": cost, "refused": refused, "categories": cats, "summary": summ, "job": tool in _JOB_TOOLS, "detail": detail,
-            # (an approval of raw bytes is for the bytes on its card: global headers a person changes later ask again)
-            "canon": b | {"sent": [hashlib.sha256(p).hexdigest() for p in facts[0]["wire"]]} if tool == "raw_send"
-                     else b if m is not None else None, "authz_judged": judged,
+            "canon": b | _sent(facts) if facts and isinstance(b, dict) else b if m is not None else None, "authz_judged": judged,
             "guesses": guesses, "outside": outside,
             "shown": facts if facts is not None and shown is None else shown or [],
             "count": len(shown or facts) if facts is not None else len(shown or ()) if tool == "run_authz" else cost}

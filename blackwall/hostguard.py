@@ -35,11 +35,15 @@ first so a refusal is a clean 403 with nothing sent and nothing written. Human t
 """
 from __future__ import annotations
 
+import asyncio
+import bisect
 import contextlib
 import contextvars
+import functools
 import itertools
 import logging
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator, NamedTuple, Optional, Union
@@ -196,56 +200,59 @@ _HOST_LINE = re.compile(r"[ \t]*host[ \t]*:(.*)", re.IGNORECASE | re.DOTALL)
 _REQUEST_LINE = re.compile(r"[ \t]*(?:([A-Za-z][A-Za-z0-9_-]*)[ \t]+(\S+)[ \t]+HTTP/\S*|([A-Z][A-Z0-9_-]*)[ \t]+(\S+))"
                            r"[ \t]*", re.DOTALL)
 _EOL_BYTES = re.compile(rb"\r\n|\n|\r")
-_MAX_DECODED = 8 << 20          # bytes of one decoded body that are searched (decompression bombs)
+_MAX_DECODED = 4 << 20          # bytes of one decoded body that are searched (decompression bombs)
 _MAX_SEGMENTS = 64
+_MAX_CHUNKS = 50_000            # chunks that are put together for one request
+_HOST_HINT = re.compile(r"(?:\A|(?<=[\r\n]))[ \t]*+host[ \t]*+:", re.IGNORECASE)
+# ``_REQUEST_LINE`` as a whole line of a text, where its target can name a host
+_NAMING_LINE = re.compile(r"(?:\A|(?<=[\r\n]))[ \t]*+(?=[A-Za-z][A-Za-z0-9_-]*+[ \t]++\S*?://|(?i:connect)[ \t])"
+                          + _REQUEST_LINE.pattern + r"(?=[\r\n]|\Z)")
+_EMPTY_LINE = re.compile(rb"(?>\r\n|\n|\r)(?=[ \t]*+((?>\r\n|\n|\r)))")
 
 
 def _scan_lines(text: str, where: str) -> list[tuple[str, str]]:
     """Host lines (with obs-fold continuations) and absolute-form / CONNECT request lines anywhere in ``text``."""
-    out: list[tuple[str, list[str]]] = []
-    last_host = False
-    for ln in _LINE_END.split(text):
-        if last_host and ln[:1] in (" ", "\t"):
-            out[-1][1].append(ln.strip())
+    out: dict[tuple[str, str], None] = {}
+    after = 0                                               # (a folded line belongs to the Host line above it)
+    for hint in _HOST_HINT.finditer(text):
+        if hint.start() < after:
             continue
-        m = _HOST_LINE.match(ln)
-        last_host = bool(m)
-        if m:
-            out.append((f"Host header {where}", [m.group(1)]))
-            continue
-        m = _REQUEST_LINE.fullmatch(ln)
-        if m:
-            t = _target_name(m.group(1) or m.group(3), m.group(2) or m.group(4))
-            if t is not None:
-                out.append((f"request line {where}", [t]))
-    return [(label, " ".join(parts)) for label, parts in out]
+        end = _LINE_END.search(text, hint.end())
+        value = [text[hint.end():end.start() if end else len(text)]]
+        while end and text[end.end():end.end() + 1] in (" ", "\t"):
+            at = end.end()
+            end = _LINE_END.search(text, at)
+            value.append(text[at:end.start() if end else len(text)].strip())
+        after = end.start() if end else len(text)
+        out[f"Host header {where}", " ".join(value)] = None
+    for m in _NAMING_LINE.finditer(text):
+        t = _target_name(m.group(1) or m.group(3), m.group(2) or m.group(4))
+        if t is not None:
+            out[f"request line {where}", t] = None
+    return list(out)
 
 
 def _blank_line_ends(raw, limit: int) -> list[int]:
     """Offsets just after each empty line (a line end is CRLF, LF or a lone CR - the same reading as ``_split_head``; a line
     of blanks is one too), at most ``limit``."""
-    out, prev = [], None
-    for m in _EOL_BYTES.finditer(raw):
-        if prev is not None and not raw[prev:m.start()].strip(b" \t"):
-            out.append(m.end())
-            if len(out) >= limit:
-                break
-        prev = m.end()
-    return out
+    return [m.end(1) for m in itertools.islice(_EMPTY_LINE.finditer(raw), limit)]
 
 
 _CHUNK_SIZE = re.compile(rb"[ \t]*([0-9A-Fa-f]+)([ \t\r]*(?:;.*)?\Z)?", re.DOTALL)
+_CHUNK_FIRST = re.compile(rb"[ \t]*+([+_-]?)[0-9A-Fa-f]")
 
 
-def _dechunk_by(data: bytes, line_end) -> tuple[Optional[bytes], bool]:
-    """``data`` as a chunked body whose size lines end at ``line_end``: (what is in it or None, could it be read to its end
-    without a guess?). The end is the last chunk, or the end of ``data``."""
-    out, i, n, clean = bytearray(), 0, 0, True
+def _dechunk_by(data: bytes, at: int, line_end, room: list[int]) -> tuple[Optional[bytes], bool]:
+    """``data`` from ``at`` on as a chunked body whose size lines end at ``line_end``: (what is in it or None, could it be read
+    to its end without a guess?). The end is the last chunk, or the end of ``data``. ``room``: [chunks that may still be read]."""
+    first = _CHUNK_FIRST.match(data, at)
+    if not first or first[1]:                               # no chunks at all; int() takes +5
+        return None, not first
+    out, i, n, clean = bytearray(), at, 0, True
     while m := line_end.search(data, i):
         size_line = _CHUNK_SIZE.match(data, i, m.start())
         if not size_line:
-            clean = clean and not n and data[i:i + 1] not in (b"+", b"-", b"_")   # (no chunks at all; int() takes +5)
-            return bytes(out) if n else None, clean
+            return bytes(out) if n else None, clean and not n
         clean = clean and size_line[2] is not None          # (0x10, 1_0, 5foo: read in more than one way)
         digits = size_line[1].lstrip(b"0")
         i = m.end()
@@ -255,6 +262,9 @@ def _dechunk_by(data: bytes, line_end) -> tuple[Optional[bytes], bool]:
         out += data[i:i + size]
         i += size
         n += 1
+        room[0] -= 1
+        if room[0] < 0:
+            return bytes(out), False
         if end := _EOL_BYTES.match(data, i):
             i = end.end()
         else:
@@ -263,85 +273,125 @@ def _dechunk_by(data: bytes, line_end) -> tuple[Optional[bytes], bool]:
 
 
 _CHUNK_LINE_ENDS = (_EOL_BYTES, re.compile(rb"\n"), re.compile(rb"\r\n"))
+_BARE_BYTES = re.compile(rb"\r(?!\n)|(?<!\r)\n")
 
 
-def dechunked(data: bytes) -> tuple[list[bytes], bool]:
-    """(the different contents of ``data`` as a chunked body, is there a reading without a guess?): an extension may hold a
-    bare CR or LF, which ends the line for one server and not for another."""
-    ends = _CHUNK_LINE_ENDS if data.count(b"\r\n") * 2 != data.count(b"\r") + data.count(b"\n") else _CHUNK_LINE_ENDS[:1]
-    read = [_dechunk_by(data, e) for e in ends]
+def dechunked(data: bytes, at: int = 0, room: Optional[list[int]] = None, bare: Optional[bool] = None) -> tuple[list[bytes], bool]:
+    """(the different contents of ``data`` from ``at`` on as a chunked body, is there a reading without a guess?): an extension
+    may hold a bare CR or LF (``bare``: does ``data``?), which ends the line for one server and not for another."""
+    room = room or [_MAX_CHUNKS]
+    bare = bool(_BARE_BYTES.search(data)) if bare is None else bare
+    ends = _CHUNK_LINE_ENDS if bare else _CHUNK_LINE_ENDS[:1]
+    read = [_dechunk_by(data, at, e, room) for e in ends]
     return list(dict.fromkeys(out for out, _clean in read if out)), any(clean for _out, clean in read)
 
 
-def _inflate(data: bytes, most: int = _MAX_DECODED) -> Optional[bytes]:
-    """gzip / zlib / raw-deflate data decompressed (at most ``most`` bytes), else None."""
+def _inflate(data, most: int = _MAX_DECODED, spent: Optional[list[int]] = None) -> Optional[bytes]:
+    """gzip / zlib / raw-deflate data decompressed (at most ``most`` bytes), else None. ``spent``: what was unpacked in vain is
+    added there."""
     import zlib
+    view = memoryview(data)
     for wbits in (47, -15):
+        d, out = zlib.decompressobj(wbits), bytearray()
         try:
-            d = zlib.decompressobj(wbits)
-            out = d.decompress(data, most)
+            for i in range(0, len(view), 1 << 16):          # (in steps: what an error at the end cost is known)
+                out += d.decompress(view[i:i + (1 << 16)], most - len(out))
+                if d.eof or len(out) >= most:
+                    break
             if out:
-                return out
+                return bytes(out)
         except zlib.error:
-            continue
+            if spent is not None:
+                spent[0] += len(out)
     return None
 
 
 class TooMuchPacked(ValueError):
-    """Decoding stopped at its limit: a part of the bytes was not looked at."""
+    """Reading stopped at its limit: a part of the bytes was not looked at."""
+
+
+# What the reading of one agent call has cost so far (``agentpolicy.gate``): called with the bytes that decoding made
+spend: contextvars.ContextVar = contextvars.ContextVar("blackwall_reading", default=None)
 
 
 def decoded_parts(raw: bytes, most: int = _MAX_DECODED) -> Iterator[bytes]:
     """Every part of ``raw`` that starts after an empty line (each pipelined request's body), chunk / gzip / deflate
     decoded; what is no such data is left out. Raises TooMuchPacked after ``most`` bytes in all, or too many parts."""
     seen: set[bytes] = set()
-    room = most
+    room, chunks, wasted, view, cost = most, [_MAX_CHUNKS], [0], memoryview(raw), spend.get()
 
     def new(part: Optional[bytes]) -> Iterator[bytes]:
         nonlocal room
+        used, wasted[0] = wasted[0], 0
+        room -= used
         if part and part not in seen:
             seen.add(part)
             room -= len(part)
+            used += len(part)
+            if cost:
+                cost(used)
             yield part
-            if room < 0:
-                raise TooMuchPacked(f"more than {most} bytes once unpacked")
-    starts = _blank_line_ends(raw, _MAX_SEGMENTS + 1)
+        if room < 0:
+            raise TooMuchPacked(f"more than {most} bytes once unpacked")
+    starts, bare = _blank_line_ends(raw, _MAX_SEGMENTS + 1), bool(_BARE_BYTES.search(raw))
     for st in [0, *starts[:_MAX_SEGMENTS]]:
-        seg = raw[st:]
-        for plain in dechunked(seg)[0]:
+        for plain in dechunked(raw, st, chunks, bare)[0]:
             yield from new(plain)
-            yield from new(_inflate(plain, room + 1))           # chunked + gzip
-        packed = _inflate(seg, room + 1)
+            yield from new(_inflate(plain, room + 1, wasted))           # chunked + gzip
+        if chunks[0] < 0:
+            raise TooMuchPacked(f"more than {_MAX_CHUNKS} chunks")
+        packed = _inflate(view[st:], room + 1, wasted)
         yield from new(packed)
         if packed:
-            yield from new(_inflate(packed, room + 1))
+            yield from new(_inflate(packed, room + 1, wasted))
     if len(starts) > _MAX_SEGMENTS:
         raise TooMuchPacked(f"more than {_MAX_SEGMENTS} empty lines")
 
 
+LARGE = 1 << 16             # bytes; judging more than this takes the interpreter from everybody for a moment ...
+_one_large = threading.Lock()       # ... so the sends of a process do it one after the other
+
+
 def body_names(body: Union[str, bytes], where: str = BODY_LABEL) -> list[tuple[str, str]]:
-    """The names a body (or the bytes after the first request head) addresses: as sent and decoded
+    """The names a body (or the bytes after the first request head) addresses: as sent (also where a whole line is a request
+    line in one of the ways of ``_readings``: a server that does not read the body answers it) and decoded
     (``decoded_parts``)."""
     raw = body.encode("latin-1", "replace") if isinstance(body, str) else bytes(body or b"")
     if not raw:
         return []
-    out = _scan_lines(raw.decode("latin-1"), where)
+    if len(raw) <= LARGE:
+        return _body_names(raw, where)
+    with _one_large:
+        return list(_large_names(raw, where))
+
+
+@functools.lru_cache(maxsize=4)     # read when the call is judged and again when it is sent
+def _large_names(raw: bytes, where: str) -> tuple[tuple[str, str], ...]:
+    return tuple(_body_names(raw, where))
+
+
+def _body_names(raw: bytes, where: str) -> list[tuple[str, str]]:
+    text = raw.decode("latin-1")
+    out = _scan_lines(text, where)
+    known = {v.strip(" \t") for _label, v in out}
+    out += [(label, v) for label, v in _whole_line_names(text, where) if v.strip(" \t") not in known]
     with contextlib.suppress(TooMuchPacked):
         for part in decoded_parts(raw):
             out += _scan_lines(part.decode("latin-1"), where)
-    return list(dict.fromkeys(out))
+    return _few(out)
 
 
-def _line_names(wire: bytes) -> list[tuple[str, str]]:
-    """The names the bytes of a request (or several) address, read line by line: the first head's Host lines and request line,
-    then every Host line / absolute-form request line after it (``body_names``)."""
-    method, target, hosts = _split_head(wire)
-    names = request_names(method, target, hosts)
+def _few(names: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Without repeats. No request needs very many names: the rest is one that no scope holds."""
+    out = list(dict.fromkeys(names))
+    return out if len(out) <= MAX_NAMES else [*out[:MAX_NAMES], (f"a part {BODY_LABEL} that was not read", f"(more than {MAX_NAMES} names)")]
+
+
+def _head_names(wire: bytes) -> tuple[list[tuple[str, str]], bytes]:
+    """(the names in the first head's Host lines and request line, the bytes behind it)."""
     raw = wire.lstrip(b"\r\n")
     end = _blank_line_ends(raw, 1)
-    if end and end[0] < len(raw):
-        names += body_names(raw[end[0]:])
-    return names
+    return request_names(*_split_head(raw[:end[0]] if end else raw)), raw[end[0]:] if end else b""
 
 
 # -- bytes an agent sends as they are (Raw) --------------------------------------------------------
@@ -353,15 +403,20 @@ def _line_names(wire: bytes) -> list[tuple[str, str]]:
 # another (``GET\\r/admin\\rHTTP/1.1`` is a request for Python's http.server), and some also split at VT, FF, NEL ...
 # So the text is read in every one of these ways (``_readings``), and what any of them shows counts.
 _BLANKS = " \t\r\n\x0b\x0c\x00\x1c\x1d\x1e\x1f\x85\xa0"         # what some parser takes for a space
-_ODD_LINE_END = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85]")      # str.splitlines
+_ODD_ENDS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85"
+_ODD_LINE_END = re.compile(f"\r\n|[{_ODD_ENDS}]")      # str.splitlines
 _BARE = re.compile(r"\r(?!\n)|(?<!\r)\n")
+
+
+_CRLF, _LF = re.compile(r"\r\n"), re.compile(r"\r?\n")
+_ENDS = {_LINE_END: "\r\n", _LF: "\n", _ODD_LINE_END: _ODD_ENDS}        # the last character of each
 
 
 def _readings(text: str) -> list["re.Pattern[str]"]:
     """What may end a line in ``text``, the usual reading first; only those that differ for it."""
     out = [_LINE_END]
     if _BARE.search(text):
-        out += [re.compile(r"\r?\n"), re.compile(r"\r\n")]
+        out += [_LF, _CRLF]
     if re.search("[\x0b\x0c\x1c\x1d\x1e\x85]", text):
         out.append(_ODD_LINE_END)
     return out
@@ -371,6 +426,11 @@ _WORD = re.compile(f"[^{_BLANKS}]+")
 _UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _TOKEN_CHARS = "!#$%&'*+-.^_`|~0123456789" + _UPPER + _UPPER.lower()
 _METHODS = ("OPTIONS", "CONNECT", "DELETE", "PATCH", "TRACE", "POST", "HEAD", "PUT", "GET")
+MAX_REQUESTS = 200              # that one send of an agent may be read as; more is not judged but refused
+MAX_NAMES = 200                 # different ones
+_MAX_LOOKS = 5000               # places that are looked at for a request, and Host lines
+_MAX_HEAD_LINES = 1000
+MAX_UNCLEAR = 2 << 20           # bytes that are read at every place, as sent and again decoded
 HTTP2_PREFACE = b"PRI * HTTP/2"
 MAX_BLANK_LINES = _MAX_SEGMENTS
 
@@ -381,73 +441,6 @@ class PossibleRequest(NamedTuple):
     method: str
     target: str
     glued: bool         # something stands in front of it on its line
-
-
-def _starts_by(text: str, line_end) -> Iterator[tuple[int, int, str, int, int, bool]]:
-    at = 0
-    for eol in itertools.chain(line_end.finditer(text), (None,)):
-        end = eol.start() if eol else len(text)
-        words = [(m.start(), m.group()) for m in _WORD.finditer(text, at, end)]
-        last = next((i for i in range(len(words) - 1, 0, -1) if words[i][1][:5].upper() == "HTTP/"), None)
-        found, fallback = False, None
-        for i in range(len(words) - 1):
-            pos, word = words[i]
-            nxt_at, nxt = words[i + 1]
-            versioned = last is not None and i < last       # else HTTP/0.9: "GET /path" is a whole request
-            tail = word[len(word.rstrip(_TOKEN_CHARS if versioned else _UPPER)):]
-            if not tail or not versioned and len(tail) < 3 or i + 1 == last:
-                continue
-            method = next((m for m in _METHODS if tail.upper().endswith(m)), tail)
-            r = (pos + len(word) - len(method), end, method, nxt_at, words[last][0] if versioned else end,
-                 len(method) < len(word) or i > 0)
-            if (nxt[0] == "/" or "://" in nxt or method == "CONNECT" or nxt[0] == "*" and versioned
-                    or not versioned and _LOOSE_AUTHORITY.match(nxt)):
-                found = True
-                yield r
-            elif versioned and (fallback is None or method in _METHODS and fallback[2] not in _METHODS):
-                fallback = r
-        if fallback and not found:
-            yield fallback
-        at = eol.end() if eol else end
-
-
-def _request_starts(text: str) -> Iterator[tuple[int, int, str, int, int, bool]]:
-    """``possible_requests`` as offsets (method, end of the line, its name, target from / to, glued): a long line can hold
-    very many, and each one's target reaches to the end of it. Each start once, whichever reading shows it."""
-    seen: set[int] = set()
-    for line_end in _readings(text):
-        for r in _starts_by(text, line_end):
-            if r[0] not in seen:
-                seen.add(r[0])
-                yield r
-
-
-def possible_requests(text: str) -> Iterator[PossibleRequest]:
-    """Every place in ``text`` where a server could begin to read a request: a word that can be (or end in) a method, a
-    target behind it and ``HTTP/`` later on the line, or without a version an upper-case method in front of a path or a
-    full URL. One after the other: take no more than are needed."""
-    for start, end, method, frm, to, glued in _request_starts(text):
-        yield PossibleRequest(start, end, method, text[frm:to].strip(_BLANKS), glued)
-
-
-def stream_requests(wire: bytes, most: int = _MAX_DECODED) -> Iterator[tuple[str, PossibleRequest, bool]]:
-    """(text, request in it, only after decoding?) for every request that can be read in ``wire``, as sent and in its
-    decoded parts (there only what is not known yet; the same line twice is two requests). One after the other, like
-    ``possible_requests``. Raises TooMuchPacked."""
-    text = wire.decode("latin-1")
-    known: Counter = Counter()
-    for r in possible_requests(text):
-        known[text[r.start:r.end]] += 1
-        yield text, r, False
-    for part in decoded_parts(wire, most):
-        text = part.decode("latin-1")
-        here: Counter = Counter()
-        for r in possible_requests(text):
-            line = text[r.start:r.end]
-            here[line] += 1
-            if here[line] > known[line]:
-                known[line] += 1
-                yield text, r, True
 
 
 _AUTHORITY = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://([^/?#]*)")
@@ -463,56 +456,281 @@ def _loose_target(text: str, frm: int = 0, to: Optional[int] = None) -> Optional
     return None
 
 
-def _request_authorities(text: str) -> Iterator[str]:
-    """The host every request that could begin in ``text`` names in its request line (a full URL, or CONNECT's target)."""
-    for _start, _end, method, frm, to, _glued in _request_starts(text):
-        if method == "CONNECT":
-            yield _WORD.match(text, frm, to).group()
-        elif (name := _loose_target(text, frm, to)) is not None:
-            yield name
+_B, _T = f"[{_BLANKS}]", "[" + re.escape(_TOKEN_CHARS) + "]"
+_NOT_B = f"[^{_BLANKS}]"
+_BLANK_RUN = re.compile(f"{_B}*+")
+_HTTP_WORD = re.compile(rf"(?<!{_NOT_B})HTTP/", re.IGNORECASE)
+_KNOWN = "(?i:" + "|".join(_METHODS) + ")"
+# the end of a word that can be a method, in front of what can be a target; ``HTTP/`` stands behind it on the line ...
+_VERSIONED = re.compile(rf"(?<!{_T})(?:{_T}++(?={_B}++(?:[/*]|{_NOT_B}*?://))|{_T}*?(?i:CONNECT)(?={_B}++{_NOT_B}))")
+_ANY_KNOWN = re.compile(rf"(?<!{_T}){_T}*?{_KNOWN}(?={_B}++{_NOT_B})")
+_ANY_WORD = re.compile(rf"(?<!{_T}){_T}++(?={_B}++{_NOT_B})")
+# ... or does not: HTTP/0.9, where "GET /path" is a whole request
+_BARE_REQUEST = re.compile(rf"(?<![A-Z])(?:[A-Z]{{3,}}+(?={_B}++(?:/|{_NOT_B}*?://))|[A-Z]*?CONNECT(?={_B}++{_NOT_B})"
+                           rf"|[A-Z]*?GET(?={_B}++(?i:{_LOOSE_AUTHORITY.pattern})))")
+
+
+class _Looks:
+    """How many places were looked at. Raises TooMuchPacked when there are too many."""
+
+    def __init__(self) -> None:
+        self.n = 0
+
+    def one(self) -> None:
+        self.n += 1
+        if self.n > _MAX_LOOKS:
+            raise TooMuchPacked(f"more than {_MAX_LOOKS} places to look at for a request")
+
+
+def _starts_by(text: str, line_end, http: list[int], bare: list[int], looks: _Looks) -> Iterator[tuple[int, int, str, int, int, bool]]:
+    """One reading of ``_request_starts``. ``http``: where a word begins with HTTP/, ``bare``: where ``_BARE_REQUEST`` ends."""
+    def line_start(lo: int, at: int) -> int:
+        if line_end is _CRLF:
+            return max(lo, text.rfind("\r\n", lo, at) + 2)
+        return max(lo, *(text.rfind(c, lo, at) + 1 for c in _ENDS[line_end]))
+
+    def found(word_from: int, word_to: int, lo: int, end: int, to: int) -> tuple[int, int, str, int, int, bool]:
+        method = text[max(word_from, word_to - 7):word_to].upper()
+        method = next((m for m in _METHODS if method.endswith(m)), None) or text[word_from:word_to]
+        start = word_to - len(method)
+        return start, end, method, _BLANK_RUN.match(text, word_to).end(), to, start > _BLANK_RUN.match(text, lo).end()
+    lo = n = 0
+    while n < len(http):
+        looks.one()
+        lo = line_start(lo, http[n])
+        eol = line_end.search(text, http[n])
+        end = eol.start() if eol else len(text)
+        n = bisect.bisect_left(http, end)
+        to, none = http[n - 1], True                        # (the last one on the line)
+        for m in _VERSIONED.finditer(text, lo, to):
+            none = False
+            looks.one()
+            yield found(*m.span(), lo, end, to)
+        if none and (m := _ANY_KNOWN.search(text, lo, to) or _ANY_WORD.search(text, lo, to)):
+            yield found(*m.span(), lo, end, to)
+        lo = eol.end() if eol else end
+    lo = end = after = 0
+    for at in bare:
+        looks.one()
+        if at < after or line_end.search(text, at, _BLANK_RUN.match(text, at).end()):
+            continue
+        if at >= end:
+            lo = line_start(max(lo, end), at)
+            eol = line_end.search(text, at)
+            end = eol.start() if eol else len(text)
+            n = bisect.bisect_left(http, end)
+        if n and http[n - 1] > at:                          # it has a version: seen above
+            after = http[n - 1]
+            continue
+        word = at
+        while word > lo and text[word - 1] in _UPPER:
+            word -= 1
+        yield found(word, at, lo, end, end)
+
+
+def _request_starts(text: str) -> Iterator[tuple[int, int, str, int, int, bool]]:
+    """``possible_requests`` as offsets (method, end of the line, its name, target from / to, glued): a long line can hold
+    very many, and each one's target reaches to the end of it. Each start once, whichever reading shows it. Raises
+    TooMuchPacked."""
+    seen: set[int] = set()
+    looks = _Looks()
+    http = [m.start() for m in _HTTP_WORD.finditer(text)]
+    bare = [m.end() for m in itertools.islice(_BARE_REQUEST.finditer(text), _MAX_LOOKS + 1)]
+    for line_end in _readings(text):
+        for r in _starts_by(text, line_end, http, bare, looks):
+            if r[0] not in seen:
+                seen.add(r[0])
+                yield r
+
+
+def possible_requests(text: str) -> Iterator[PossibleRequest]:
+    """Every place in ``text`` where a server could begin to read a request: a word that can be (or end in) a method, a
+    target behind it and ``HTTP/`` later on the line, or without a version an upper-case method in front of a path or a
+    full URL. One after the other: take no more than are needed. Raises TooMuchPacked."""
+    for start, end, method, frm, to, glued in _request_starts(text):
+        yield PossibleRequest(start, end, method, text[frm:to].strip(_BLANKS), glued)
+
+
+def raw_head(text: str, at: int = 0) -> tuple[list[tuple[str, str]], str]:
+    """(header lines, everything after them) from the end of a request line on, read leniently: a line ends at CRLF, LF or
+    CR (and in the other ways of ``_readings``: what any of them shows is in it), a folded line is both part of the value
+    above it and a line of its own, and a line of blanks may already end the head. "Everything": where the body ends is the
+    server's decision. Raises TooMuchPacked."""
+    read = [_head_by(text, at, line_end) for line_end in _readings(text)]
+    return list(dict.fromkeys(p for pairs, _body in read for p in pairs)), text[min(body for _pairs, body in read):]
+
+
+def _head_by(text: str, at: int, line_end) -> tuple[list[tuple[str, str]], int]:
+    pairs: list[tuple[str, str]] = []
+    first, body_at = True, None
+    for n, eol in enumerate(line_end.finditer(text, at)):
+        if n > _MAX_HEAD_LINES:
+            raise TooMuchPacked(f"more than {_MAX_HEAD_LINES} header lines")
+        line, at = text[at:eol.start()], eol.end()
+        if not first and not line.strip():
+            body_at = at if body_at is None else body_at
+            if not line:
+                return pairs, body_at
+        first = False
+        if line[:1] in (" ", "\t") and pairs and len(pairs[-1][1]) < 1 << 16:
+            pairs[-1] = (pairs[-1][0], f"{pairs[-1][1]} {line.strip()}")
+        name, colon, value = line.partition(":")
+        if colon:
+            pairs.append((name.strip(), value.strip()))
+    name, colon, value = text[at:].partition(":")
+    return pairs + ([(name.strip(), value.strip())] if colon and not first else []), len(text) if body_at is None else body_at
+
+
+class Reading(NamedTuple):
+    """Bytes read at every place where a request could begin, as sent and decoded."""
+    requests: list[tuple[str, tuple, bool]]                 # (text, ``_request_starts`` offsets, only after decoding?)
+    names: list[tuple[str, str]]
+    too_much: Optional[str]                                 # why a part was not read
+
+
+@functools.lru_cache(maxsize=4)                             # (a call asks more than once: its plan, its endpoint, the send)
+def _read(wire: bytes, most: int) -> Reading:
+    requests: list = []
+    names: dict[tuple[str, str], None] = {}
+    known: Counter = Counter()
+    try:
+        if len(wire) > most:
+            raise TooMuchPacked(f"more than {most} bytes")
+        for n, part in enumerate(itertools.chain((wire,), decoded_parts(wire, most))):
+            text, here = part.decode("latin-1"), Counter()
+            for r in _request_starts(text):
+                line = (r[1] - r[0], text[r[0]:min(r[1], r[0] + 2000)])
+                here[line] += 1
+                if n and here[line] <= known[line]:         # (the same line twice is two requests)
+                    continue
+                known[line] = max(known[line], here[line])
+                if len(requests) >= MAX_REQUESTS:
+                    raise TooMuchPacked(f"more than {MAX_REQUESTS} requests")
+                requests.append((text, r, n > 0))
+                if (name := _authority(text, r[2], r[3], r[4])) is not None:
+                    names[f"request line {BODY_LABEL}", name] = None
+            for v in _loose_hosts(text):
+                names[f"Host header {BODY_LABEL}", v] = None
+                if len(names) > MAX_NAMES:
+                    break
+            for name in _scan_lines(text, BODY_LABEL):
+                names[name] = None
+            if len(names) > MAX_NAMES:
+                raise TooMuchPacked(f"more than {MAX_NAMES} names")
+    except TooMuchPacked as exc:
+        return Reading(requests, list(names)[:MAX_NAMES], str(exc))
+    return Reading(requests, list(names), None)
+
+
+def stream_requests(wire: bytes, most: int = MAX_UNCLEAR) -> Iterator[tuple[str, PossibleRequest, bool]]:
+    """(text, request in it, only after decoding?) for every request that can be read in ``wire``, as sent and in its
+    decoded parts (there only what is not known yet). Raises TooMuchPacked behind the last one that was read."""
+    read = _read(wire, most)
+    for text, (start, end, method, frm, to, glued), decoded in read.requests:
+        yield text, PossibleRequest(start, end, method, text[frm:to].strip(_BLANKS), glued), decoded
+    if read.too_much:
+        raise TooMuchPacked(read.too_much)
+
+
+def _authority(text: str, method: str, frm: int, to: int) -> Optional[str]:
+    """The host a request names in its request line (a full URL, or CONNECT's target)."""
+    return _WORD.match(text, frm, to).group() if method == "CONNECT" else _loose_target(text, frm, to)
+
+
+_JUNK = r"[\x00-\x20\x7f\x85\xa0]"
+_LOOSE_HOST = re.compile(rf"(?:\A|(?<!{_JUNK})(?={_JUNK}))({_JUNK}*+)h{_JUNK}*+o{_JUNK}*+s{_JUNK}*+t{_JUNK}*+:", re.IGNORECASE)
+_ANY_END = re.compile(f"[{_ODD_ENDS}]")
 
 
 def _loose_hosts(text: str) -> Iterator[str]:
     """The values of all lines that a lenient server could take for a ``Host`` header (blanks and control characters
-    around or in the name, folded lines, a line break in front of the colon)."""
-    def bare(x: str) -> str:
-        return "".join(ch for ch in x[:4096] if ch > " " and ch not in "\x7f\x85\xa0").lower()
-    for n, line_end in enumerate(_readings(text)):
-        value: Optional[list[str]] = None
-        before = ""
-        for ln in itertools.chain(line_end.split(text), ("",)):
-            if value is not None:
-                if ln[:1] in (" ", "\t"):
-                    value.append(ln.strip())
-                    continue
-                whole = " ".join(value)         # (what is no line end in this reading still ends the name)
-                yield _ODD_LINE_END.split(whole.strip(_BLANKS), maxsplit=1)[0] if n else whole
-                value = None
-            k, c, v = ln.partition(":")
-            name = bare(k)
-            if c and (name or before) == "host":
-                value = [v]
-            before = "" if c else name
+    around or in the name, folded lines, a line break in front of the colon). Raises TooMuchPacked."""
+    readings, looks = _readings(text), _Looks()
+    for m in _LOOSE_HOST.finditer(text):
+        if m.start(1) and not _ANY_END.search(text, *m.span(1)):
+            continue                                        # (not at the start of a line)
+        looks.one()
+        for n, line_end in enumerate(readings):
+            if m.start(1) and not line_end.search(text, *m.span(1)):
+                continue
+            value, at, size = [], m.end(), 0
+            while True:
+                end = line_end.search(text, at, at + 1000)
+                value.append(text[at:end.start() if end else at + 1000])
+                size += len(value[-1])
+                if not end or size > 1000 or text[end.end():end.end() + 1] not in (" ", "\t"):
+                    break                                   # (no name is that long: what is left of it is no name either)
+                at = end.end()
+            whole = " ".join([value[0], *(v.strip() for v in value[1:])])
+            # (what is no line end in this reading still ends the name)
+            yield _ODD_LINE_END.split(whole.strip(_BLANKS), maxsplit=1)[0] if n else whole
 
 
-def _hidden_names(wire: bytes, names: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """What a server could read as a name in ``wire`` by any reading, without the values in ``names``."""
+def _whole_line(start: str, blank: str, end: str) -> tuple["re.Pattern[str]", "re.Pattern[str]"]:
+    """A line that is a request line as a whole: exactly method, target and version, or GET and a target. One pair for each of
+    the ``_readings``."""
+    head, tail = rf"(?:\A|(?<={start})){blank}*+", rf"{blank}*+(?={end}|\Z)"
+    return (re.compile(rf"{head}(?P<method>{_T}++){blank}++(?P<target>{_NOT_B}++){blank}++(?i:HTTP/){_NOT_B}*+{tail}"),
+            re.compile(rf"{head}(?P<method>GET){blank}++(?=/|{_NOT_B}*?://|(?i:{_LOOSE_AUTHORITY.pattern}))(?P<target>{_NOT_B}++){tail}"))
+
+
+def _blanks_but(ends: str) -> str:
+    return "[" + "".join(c for c in _BLANKS if c not in ends) + "]"
+
+
+_WHOLE_LINES = {_LINE_END: _whole_line(r"[\r\n]", _blanks_but("\r\n"), r"[\r\n]"), _LF: _whole_line(r"\n", _blanks_but("\n"), r"\n"),
+                _CRLF: _whole_line(r"\r\n", rf"(?:{_blanks_but(chr(13) + chr(10))}|\r(?!\n)|(?<!\r)\n)", r"\r\n"),
+                _ODD_LINE_END: _whole_line(f"[{_ODD_ENDS}]", _blanks_but(_ODD_ENDS), f"[{_ODD_ENDS}]")}
+
+
+def whole_line_requests(text: str) -> Iterator[tuple[int, int, str, str]]:
+    """(start, end, method, target) of every line that is a request line as a whole, in one of the ``_readings``: a server that
+    does not read a body answers it."""
+    seen: set[int] = set()
+    for line_end in _readings(text):
+        for rx, sign in zip(_WHOLE_LINES[line_end], ("HTTP/", "GET")):
+            for m in rx.finditer(text) if sign in text or sign == "HTTP/" and "http/" in text.lower() else ():
+                if m.start("method") not in seen:
+                    seen.add(m.start("method"))
+                    yield m.start("method"), m.end("target"), m["method"], m["target"]
+
+
+def _whole_line_names(text: str, where: str) -> list[tuple[str, str]]:
+    """The names of ``whole_line_requests``, and of the loosely written Host lines in a text that holds one."""
+    def name(method: str, target: str) -> Optional[str]:
+        return target if method.upper() == "CONNECT" else _loose_target(target)
+    found: dict[str, None] = {}
+    lines, more = 0, []
+    for _start, _end, method, target in whole_line_requests(text):
+        lines += 1
+        if lines > _MAX_LOOKS:
+            more = [(f"a part {where} that was not read", f"(more than {_MAX_LOOKS} lines that are requests)")]
+            break
+        if (v := name(method, target)) is not None:
+            found[v] = None
+            if len(found) > MAX_NAMES:
+                break
+    out = [(f"request line {where}", v) for v in found] + more
+    if lines:
+        try:
+            out += [(f"Host header {where}", v) for v in _loose_hosts(text)]
+        except TooMuchPacked as exc:
+            out.append((f"a part {where} that was not read", f"({exc})"))
+    return out
+
+
+def _with_hidden(wire: bytes, names: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """``names`` and what else a server could read as a name in ``wire`` by any reading."""
+    read = _read(wire, MAX_UNCLEAR)
     known = {v.strip(" \t") for _label, v in names}
-    more: dict[tuple[str, str], None] = {}
-    try:
-        for part in itertools.chain((wire,), decoded_parts(wire)):
-            text = part.decode("latin-1")
-            more.update(((f"request line {BODY_LABEL}", v), None) for v in _request_authorities(text))
-            more.update(((f"Host header {BODY_LABEL}", v), None) for v in _loose_hosts(text))
-    except TooMuchPacked as exc:            # no host[:port]: counts as a name outside the scope
-        more[f"a part {BODY_LABEL} that was not read", f"({exc})"] = None
-    return [(label, v) for label, v in more if v.strip(" \t") not in known]
+    # (no host[:port]: counts as a name outside the scope)
+    unread = [(f"a part {BODY_LABEL} that was not read", f"({read.too_much})")] if read.too_much else []
+    return names + [(label, v) for label, v in read.names if v.strip(" \t") not in known] + unread
 
 
 def stream_names(wire: bytes) -> list[tuple[str, str]]:
     """Every name in bytes sent as they are, wherever in them a request or a ``Host`` line could begin."""
-    names = _line_names(wire)
-    return names + _hidden_names(wire, names)
+    return _with_hidden(wire, _head_names(wire)[0])
 
 
 _PLAIN_LINE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+ [\x21-\x7e\x80-\xff]+ HTTP/1\.[01]")
@@ -543,14 +761,9 @@ def _ordinary_wire(raw: bytes) -> bool:
 
 
 def requests_within(wire: bytes) -> int:
-    """How many requests a server may read in ``wire``: 1 in an ordinary one, else every place where one can begin."""
-    if _ordinary_wire(wire):
-        return 1
-    n = 0
-    with contextlib.suppress(TooMuchPacked):
-        n = sum(1 for _ in itertools.islice(stream_requests(wire), 200))
-    # (more than that: counted without a look at what is there twice)
-    return n if n < 200 else max(n, sum(1 for _ in _request_starts(wire.decode("latin-1"))))
+    """How many requests a server may read in ``wire``: 1 in an ordinary one, else every place where one can begin. Raises
+    TooMuchPacked for more than ``MAX_REQUESTS``."""
+    return 1 if _ordinary_wire(wire) else sum(1 for _ in stream_requests(wire))
 
 
 def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
@@ -558,18 +771,21 @@ def wire_names(wire: Union[str, bytes]) -> list[tuple[str, str]]:
     counts when it is a Host line or a request line as a whole; in any other bytes a request can begin anywhere
     (``stream_names``)."""
     raw = wire.encode("latin-1", "replace") if isinstance(wire, str) else bytes(wire)
-    return _line_names(raw) if _ordinary_wire(raw) else stream_names(raw)
+    if not _ordinary_wire(raw):
+        return stream_names(raw)
+    names, body = _head_names(raw)
+    return names + body_names(body)
 
 
 def message_names(method: str, target: str, headers, body: Optional[bytes], http2: bool = False) -> list[tuple[str, str]]:
     """``wire_names`` of a request that is given in parts."""
     from blackwall import db
-    names = header_names(method, target, headers) + body_names(body or b"")
+    names = header_names(method, target, headers)
     s = lambda x: (x if isinstance(x, (bytes, bytearray)) else db.wire_bytes(str(x))).decode("latin-1")      # noqa: E731
     line, lines, body = f"{s(method)} {s(target)} HTTP/1.1", [f"{s(k)}: {s(v)}" for k, v in headers], body or b""
     if _ordinary(line, lines, body, http2):
-        return names
-    return names + _hidden_names("\r\n".join([line, *lines, "", ""]).encode("latin-1") + body, names)
+        return names + body_names(body)
+    return _with_hidden("\r\n".join([line, *lines, "", ""]).encode("latin-1") + bytes(body), names)
 
 
 def header_names(method: str, target: str, headers) -> list[tuple[str, str]]:
@@ -610,6 +826,9 @@ def formed(value: str) -> Optional[str]:
     return config.bare_host(v) or None
 
 
+_PERCENT = re.compile("(?:%[0-9A-Fa-f]{2})+")
+
+
 def _bases(value: str) -> list[str]:
     """The value as servers may read it: as is, its bytes as UTF-8, percent-decoded (repeatedly), NFKC-mapped with IDNA's ignored
     characters dropped."""
@@ -622,7 +841,7 @@ def _bases(value: str) -> list[str]:
             pass
     for v in list(out):
         for _ in range(3):
-            u = unquote(v, errors="surrogateescape")
+            u = _PERCENT.sub(lambda m: unquote(m[0], errors="surrogateescape"), v)       # (unquote is slow on binary data)
             if u == v:
                 break
             out.append(u)
@@ -957,8 +1176,7 @@ def install() -> None:
     orig_sync = httpcore.ConnectionPool.handle_request
     orig_async = httpcore.AsyncConnectionPool.handle_async_request
 
-    def _guard(request) -> None:
-        names, host, port = _core_names(request)
+    def _guard(names, host: str, port: int) -> None:
         try:
             enforce(names, host, port)
         except HostRefused as exc:
@@ -966,12 +1184,13 @@ def install() -> None:
 
     def handle_request(self, request):
         if netguard.agent_ctx.get():
-            _guard(request)
+            _guard(*_core_names(request))
         return orig_sync(self, request)
 
     async def handle_async_request(self, request):
         if netguard.agent_ctx.get():
-            _guard(request)
+            large = len(_stream_bytes(request.stream) or b"") > LARGE
+            _guard(*(await asyncio.to_thread(_core_names, request) if large else _core_names(request)))
         return await orig_async(self, request)
 
     httpcore.ConnectionPool.handle_request = handle_request

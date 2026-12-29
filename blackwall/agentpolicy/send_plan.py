@@ -148,6 +148,15 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         target = rawrequest.line_target(line)
         if line.split(" ") != [parts[0].upper(), target, "HTTP/1.1"]:        # the card's title does not say it
             why.append(_line_note(line))
+        # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
+        # in the body or after a zero Content-Length): charge every request line found in it, and every place where one
+        # can begin when it is not clear where the body ends
+        try:
+            within = hostguard.requests_within(wire)
+        except hostguard.TooMuchPacked as exc:
+            raise RuleRefused(f"it is not clear where this request ends (Transfer-Encoding, or a Content-Length that is not the "
+                              f"length of the body), and a server could read very much in it: {exc}. Send less, or with the right length")
+        cost = max(1, within, len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
         fact = _fact(parts[0], line, connect, len(sent_body),
                      [(k, v) for k, c, v in (h.partition(":") for h in lines) if c], why,
                      # every line as it is, one without a colon too
@@ -157,10 +166,6 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
             _read_widely(fact, wire, connect)
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
         facts = [fact]
-        # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
-        # in the body or after a zero Content-Length): charge every request line found in it, and every place where one
-        # can begin when it is not clear where the body ends
-        cost = max(1, hostguard.requests_within(wire), len(_REQUEST_LINE.findall(wire.decode("latin-1").replace("\r\n", "\n"))))
     else:
         headers = _as_sent(plan["headers"], plan["body"])
         import httpx
@@ -179,6 +184,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         facts[0]["adds"] = _Extras("repeater", m.use_jar, m.follow_redirects).notes(plan["url"], headers)
         facts[0]["names"] = _header_names(
             plan["method"], httpsend.raw_target(plan["url"]).decode("ascii", "replace"), headers)
+        if len(plan["body"] or b"") > hostguard.LARGE:
+            hostguard.body_names(plan["body"])          # judged at the send; read here, where a token has one large call at a time
     f0 = facts[0]
     summ = {"connect": f0["connect"], "method": f0["method"], "url": _url_summary(m.url or m.target or ""),
             "headers": sorted({str(h[0]) for h in (m.headers or []) if h})[:20], "body_bytes": f0["body"],
@@ -187,19 +194,20 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     return cost, facts, summ
 
 
-_WIDE_BYTES = 4 << 20        # what is read again for the requests that can begin inside another one
+_WIDE_BYTES = 1 << 19        # what is read again for the requests that can begin inside another one
 
 
 def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
     """Adds to ``fact`` what every request says that a server could begin to read somewhere in ``wire``: it is not clear where
     the first one ends (``hostguard._ordinary``)."""
-    from blackwall import hostguard
+    from blackwall import approvalview, hostguard
     found, seen, room, lines = fact["found"], Seen(), _WIDE_BYTES, []
     guesses, places, unread = set(found.guesses), list(found.places), found.unread
     try:
-        for n, (part, r, _decoded) in enumerate(hostguard.stream_requests(wire)):
-            headers, body = _raw_head(part, r.end)
-            room -= len(part) - r.end
+        for n, (part, r, decoded) in enumerate(hostguard.stream_requests(wire)):
+            headers, body = hostguard.raw_head(part, r.end)
+            body = "" if not n and body.encode("latin-1") == fact["raw"][2] else body        # (read already)
+            room -= len(body)
             if n >= AGENT_MAX_RAW_REQUESTS or room < 0:
                 raise hostguard.TooMuchPacked("too many requests can be read in these bytes")
             f = inspect(r.method, connect, (_full_url(connect, r.target), headers, body.encode("latin-1")), seen)
@@ -207,7 +215,7 @@ def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
             places += f.places
             unread = unread or f.unread
             if n:
-                lines.append(clean_text(redact(hide(" ".join(hostguard._WORD.findall(part[r.start:r.end]))), 300)))
+                lines.append(clean_text(redact(hide(approvalview.request_text(part, r, wire if decoded else b"")), 300)))
     except hostguard.TooMuchPacked as exc:
         unread = unread or f"not read whole: {exc}"
     fact["found"] = found._replace(guesses=frozenset(guesses), places=tuple(dict.fromkeys(places)), unread=unread)
@@ -362,39 +370,10 @@ AGENT_MAX_RAW_SECONDS = 60.0        # all waits for answers and between writes t
 _NOT_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
-def _raw_head(text: str, at: int) -> tuple[list[tuple[str, str]], str]:
-    """(header lines, everything after them) from the end of a request line on, read leniently: a line ends at CRLF, LF or
-    CR (and in the other ways of ``hostguard._readings``: what any of them shows is in it), a folded line is both part of
-    the value above it and a line of its own, and a line of blanks may already end the head. "Everything": where the body
-    ends is the server's decision."""
-    from blackwall import hostguard
-    read = [_head_by(text, at, line_end) for line_end in hostguard._readings(text)]
-    return list(dict.fromkeys(p for pairs, _body in read for p in pairs)), max((body for _pairs, body in read), key=len)
-
-
-def _head_by(text: str, at: int, line_end) -> tuple[list[tuple[str, str]], str]:
-    pairs: list[tuple[str, str]] = []
-    first, body_at = True, None
-    for eol in line_end.finditer(text, at):
-        line, at = text[at:eol.start()], eol.end()
-        if not first and not line.strip():
-            body_at = at if body_at is None else body_at
-            if not line:
-                return pairs, text[body_at:]
-        first = False
-        if line[:1] in (" ", "\t") and pairs:
-            pairs[-1] = (pairs[-1][0], f"{pairs[-1][1]} {line.strip()}")
-        name, colon, value = line.partition(":")
-        if colon:
-            pairs.append((name.strip(), value.strip()))
-    name, colon, value = text[at:].partition(":")
-    return pairs + ([(name.strip(), value.strip())] if colon and not first else []), "" if body_at is None else text[body_at:]
-
-
 def _plan_raw(m) -> tuple[int, list[dict], dict]:
     """(cost, facts, summary) of an agent's raw send. No parser here knows where the target ends one request and begins the
     next, so every place where one can begin is a request of its own: judged, shown and charged as one."""
-    from blackwall import hostguard
+    from blackwall import approvalview, hostguard
     from blackwall.web import raw_routes
     if closed := raw_routes.not_for_agents(m):
         raise RuleRefused(f"{', '.join(closed)}: not open to an agent, which sends payloads_base64 over HTTP/1.1, once")
@@ -422,7 +401,11 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
         raise RuleRefused(f"{exc}: too much to be judged")
     if any(hostguard.HTTP2_PREFACE in p for p in (wire, *parts)):
         raise RuleRefused("these bytes switch to HTTP/2, whose frames cannot be judged")
-    found = list(itertools.islice(hostguard.stream_requests(wire), AGENT_MAX_RAW_REQUESTS + 1))
+    try:
+        found = list(itertools.islice(hostguard.stream_requests(wire), AGENT_MAX_RAW_REQUESTS + 1))
+        heads = [hostguard.raw_head(part, r.end) for part, r, _decoded in found]
+    except hostguard.TooMuchPacked as exc:
+        raise RuleRefused(f"{exc}: too much to be judged")
     if not found:
         raise RuleRefused("no HTTP request line can be read in these bytes")
     if len(found) > AGENT_MAX_RAW_REQUESTS:
@@ -437,12 +420,13 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
     if len(names) > AGENT_MAX_RAW_NAMES or sum(len(v) for _label, v in names) > AGENT_MAX_RAW_BYTES // 2:
         raise RuleRefused(f"more than {AGENT_MAX_RAW_NAMES} names, or too long ones, in Host lines and URLs")
     connect, seen, facts = _connect(scheme, host, port), Seen(), []
-    for part, r, decoded in found:
-        headers, body = _raw_head(part, r.end)
+    for (part, r, decoded), (headers, body) in zip(found, heads):
         why = [w for w in ("starts in the middle of a line: a server that ends the request before it there reads it" if r.glued else "",
                            "only seen after decoding the body" if decoded else "", unread) if w]
-        fact = _fact(r.method, " ".join(hostguard._WORD.findall(part[r.start:r.end])), connect, len(body), headers, why,
+        fact = _fact(r.method, approvalview.request_text(part, r, wire if decoded else b""), connect, len(body), headers, why,
                      (_full_url(connect, r.target), headers, body.encode("latin-1")), seen)
+        if approvalview.secret_method(part, r, wire if decoded else b""):
+            fact["method"] = fact["sent_method"] = approvalview.REDACTED
         fact["unsafe"] = True                           # as for a request sent byte for byte: it may carry more
         if unread:
             fact["found"] = fact["found"]._replace(unread=unread)
