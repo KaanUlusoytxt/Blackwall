@@ -492,9 +492,10 @@ def test_a_block_page_with_status_200_is_no_fix(site):
     f = _reflected(site, _echo)
     again = lambda g: site.api.post(f"/api/agent/findings/{g['id']}/retest", json={}).json()      # noqa: E731
     block = "<!doctype html><title>Blocked</title><h1>Request blocked by the firewall</h1><p>Reference 123</p>"
-    site.pages["/s"] = lambda r: block if "<img" in r.q["q"] else _echo(r)
-    got = again(f)
-    assert got["verdict"] == "inconclusive" and "block page" in got["reason"], got
+    for word in ("<img", "onerror"):                # the second one stops the control without punctuation too
+        site.pages["/s"] = lambda r, word=word: block if word in r.q["q"] else _echo(r)
+        got = again(f)
+        assert got["verdict"] == "inconclusive" and "block page" in got["reason"], got
     _board(site)
     a, v = site.send("/add", "POST", "text=" + quote(IMG)), site.send("/board")
     f = site.record(a, "/add", view_flow_id=v).json()

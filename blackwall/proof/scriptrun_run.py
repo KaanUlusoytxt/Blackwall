@@ -347,11 +347,12 @@ def _no_witness(p: dict, rp: Replayer, silent: list[Look], controls: list[Look])
     was = before(page)
     if max(_page_similarity(x.body, was) for x in controls) < WITNESS_SIMILARITY:
         return "the page is not the one it was when the flow was stored (a login or block page, or other content)"
-    if any(max(_page_similarity(x.body, b) for b in (was, *(c.body for c in controls))) < WITNESS_SIMILARITY for x in silent):
+    like = [was, *(c.body for c in controls if _page_similarity(c.body, was) >= WITNESS_SIMILARITY)]     # (a filter may block a control too)
+    if any(max(_page_similarity(x.body, b) for b in like) < WITNESS_SIMILARITY for x in silent):
         return "the payload is answered with another page than the stored one (a filter's block page?): another payload may still run"
     for x in silent:
         if x.stored is not None and max(_page_similarity(_body(x.stored), b) for b in (
-                before(store), *(_body(c.stored) for c in controls if c.stored is not None))) < WITNESS_SIMILARITY:
+                before(store), *(_body(c.stored) for c in controls if c.stored is not None and c.echoed))) < WITNESS_SIMILARITY:
             return "storing the payload is answered otherwise than before and than storing harmless text (a filter's block page?)"
     if p.get("view_flow_id") and not any(x.echoed for x in controls):
         return "the harmless control text does not show on the page either: nothing was stored, or it is shown elsewhere now"
