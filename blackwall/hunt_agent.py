@@ -212,8 +212,14 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   it proves the smuggling, not what you did with it (put that in evidence). followup_flow_id: a plain GET of
   yours whose status differs from an unknown path's (default: GET /). It can take four minutes ("verifying"); do not attack
   the site in the minute before it, and send it nothing while it runs.
-- No proof kind exists for: file read / path traversal / file or template include, LDAP injection, and
-  access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
+- file_read: {flow_id, control_flow_id?}. Path traversal, LFI, any file read, also SSRF / XXE with file:// (say so in
+  vuln_class). flow_id: your request that reads /etc/passwd, /etc/group or /etc/os-release (Windows: windows/win.ini)
+  and shows its lines (text, HTML, JSON or base64). It names the file once (query, body, cookie, header or path); your
+  ../, encoding, wrapper and suffix stay and the engine puts other harmless files and names that do not exist in
+  its place. control_flow_id: the same request with an ordinary value (needed for a later retest). A file from another server, data:,
+  php://input or text you sent yourself is no proof. Prove it with one of these files first, then go on to what matters.
+- No proof kind exists for: a file or template include that shows no file, a read limited to one folder, LDAP injection,
+  and access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.
 - state_change: {action_flow_id, control_action_flow_id, check_flow_id, marker, reset_flow_id?}. The
   exploit action, the same action differing in exactly ONE parameter (control), and a separate GET

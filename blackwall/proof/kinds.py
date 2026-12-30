@@ -25,6 +25,7 @@ from blackwall.proof.replay import (
     GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
 )
 from blackwall.proof.smuggle_run import run_smuggling
+from blackwall.proof.fileread_run import run_file_read
 
 _rng: Any = random.SystemRandom()       # the literals of the engine's own probe (tests put a seeded Random here)
 
@@ -633,7 +634,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
 
 
 _RUN = {"replay_marker": _replay_marker, "oast": _oast, "timing": _timing, "differential": _differential,
-        "state_change": _state_change, "smuggling": run_smuggling}
+        "state_change": _state_change, "smuggling": run_smuggling, "file_read": run_file_read}
 
 
 def run(proof: dict, rows: dict[int, sqlite3.Row], send: Optional[Callable] = None,

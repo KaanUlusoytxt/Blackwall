@@ -14,7 +14,7 @@ from blackwall.proof.flows import (
     one_param_variant, plain_read, shared_login,
 )
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
-from blackwall.proof import replay
+from blackwall.proof import fileread, replay
 from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
 from blackwall.proof.boolean import TRUE_ADDS_NOTHING
 from blackwall.proof.kinds import _RUN, _oast_unpolled, _same_answer
@@ -87,7 +87,7 @@ def needs_session_witness(proof: dict, rows: dict) -> bool:
     """The proof has no flow of the finding's own identity that a fix leaves alone (an access-mode replay_marker, an
     oast) and that identity carries a session: the session flow of ``session_from_flow_id`` is the only witness."""
     k = proof["kind"]
-    return (k == "oast" or (k == "replay_marker" and not proof.get("reflection"))) and bool(
+    return (k == "oast" or (k == "file_read" and not proof.get("control_flow_id")) or (k == "replay_marker" and not proof.get("reflection"))) and bool(
         _session_identity(rows[primary_flow(proof)]))
 
 
@@ -95,6 +95,9 @@ def _changed_param(proof: dict, rows: dict) -> Optional[str]:
     """The one parameter a differential / timing proof changes (``query:id``, ``cookie:TrackingId``, ...), None for
     other kinds or when its flows no longer differ in exactly one value."""
     k = proof["kind"]
+    if k == "file_read":
+        at = fileread.locate(rows[proof["flow_id"]]).param
+        return at if at.partition(":")[0] not in ("path", "header") else None
     if k == "differential":
         a, b = proof["original_flow_id"], proof["true_flow_ids"][0]
     elif k == "timing":
@@ -114,6 +117,12 @@ def _still_one_param(proof: dict, rows: dict) -> Optional[str]:
         base, others = proof["original_flow_id"], [*proof["true_flow_ids"], *proof["false_flow_ids"]]
     elif k == "timing":
         base, others = proof["baseline_flow_id"], [proof["flow_id"], proof["double_flow_id"]]
+    elif k == "file_read":
+        try:
+            fileread.locate(rows[proof["flow_id"]])
+        except ProofError as exc:
+            return str(exc)
+        return None
     else:
         return None
     names = set()
@@ -368,6 +377,8 @@ def _witness_flows(p: dict, rows: dict) -> list[tuple[int, bool]]:
         # action. A check flow stored AFTER the exploit shows the changed state: the first read is not like it
         kid, ctl = p["check_flow_id"], (p["control_action_flow_id"], False)
         return [ctl] if _shows_marker(p, rows[kid]) else [(kid, True), ctl]
+    if k == "file_read":                         # the same request with an ordinary value; without one there is no witness
+        return [(p["control_flow_id"], False)] if p.get("control_flow_id") else []
     if k == "replay_marker":                     # reflection: the benign control; access without a session: the
         if p.get("control_flow_id"):             # control, or (no control given) the owner's own view
             return [(p["control_flow_id"], False)]
@@ -417,6 +428,9 @@ def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]
                           f"only a logged-in user sees (its profile, its orders)")
         return None
     whys = []
+    if not _witness_flows(p, rows):
+        return pre + ("this proof was recorded without control_flow_id (the same request with an ordinary value), the only "
+                      "request a fix leaves alone. Check the replays by hand")
     for fid, first in _witness_flows(p, rows):
         ds = [d for i, d in seen if i == fid][:1 if first else None]
         if not ds:
@@ -481,6 +495,14 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
         return "fixed", (f"none of the 6 payload / double-delay replays (3 rounds) was delayed: the slowest was "
                          f"{gap:+.2f} s against the slowest baseline ({max(base):.2f} s), under {0.5 * d:.2f} s "
                          f"(0.5 x {d:g} s)")
+    if kind == "file_read":
+        fid = p["flow_id"]
+        at = fileread.locate(rp.rows[fid])
+        d = rp.replay(fid)
+        if any(v for k, v in fileread.contents(_body(d), at.os, fileread.FILES[at.file]).items() if k != "live"):
+            return "inconclusive", f"the file was gone from one replay of flow {fid} and there in the next: neither proven nor gone"
+        return "fixed", (f"two replays of flow {fid} no longer show {fileread.shown(fileread.FILES[at.file], at.os)}, and none of the "
+                         f"other files the engine asked for came back")
     if kind == "differential":
         return "fixed", ("two stable rounds: the false variants now answer like the original and the true ones "
                          f"({res['reason']})")

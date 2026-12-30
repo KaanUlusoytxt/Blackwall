@@ -95,6 +95,11 @@ def normalize(proof: Any) -> dict:
         out["followup_flow_id"] = _flow_id(proof, "followup_flow_id", required=False)
         if out["followup_flow_id"] == out["flow_id"]:
             raise ProofError("proof.followup_flow_id must be another flow than flow_id (an ordinary GET)")
+    elif kind == "file_read":
+        out["flow_id"] = _flow_id(proof, "flow_id")
+        out["control_flow_id"] = _flow_id(proof, "control_flow_id", required=False)
+        if out["control_flow_id"] == out["flow_id"]:
+            raise ProofError("proof.control_flow_id must be another flow than flow_id (the same request with an ordinary value)")
     else:
         out["original_flow_id"] = _flow_id(proof, "original_flow_id")
         for k in ("true_flow_ids", "false_flow_ids"):
@@ -130,6 +135,8 @@ def schedule(proof: dict) -> list[int]:
     k = proof["kind"]
     if k == "smuggling":
         return proof_flow_ids(proof)                    # not replayed as they are: see smuggling.exchanges
+    if k == "file_read":
+        return proof_flow_ids(proof)                    # the requests the engine builds from them: fileread.planned
     if k == "replay_marker":
         # access mode, per round: exploit, control (when given), the owner's own view as the owner, then the same
         # view as the exploit identity (built from the owner flow: charged as one more owner request); in round 1
@@ -166,6 +173,6 @@ def cap_for(proof: dict) -> float:
         return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
     if proof["kind"] == "smuggling":
         return SMUGGLING_CAP_S
-    if proof["kind"] == "state_change" and not proof.get("reset_flow_id"):
-        return 2 * TOTAL_CAP_S                       # 12 requests (the MCP client waits 150 s)
+    if proof["kind"] == "file_read" or proof["kind"] == "state_change" and not proof.get("reset_flow_id"):
+        return 2 * TOTAL_CAP_S                       # 12 to 22 requests (the MCP client waits 150 s)
     return TOTAL_CAP_S

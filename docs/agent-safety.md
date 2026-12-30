@@ -563,7 +563,7 @@ A finding without a proof, or whose proof fails, stays a candidate and is shown 
 and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
-differential rounds, two reads after the exploit action, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
+differential rounds, two reads after the exploit action, two replays without the file and none of the engine's other files either, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
 control, or for `state_change` the control action and the first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id` (on the Agent and approvals screen: the number of a History flow in the retest's *flow #* box), a fresh GET of a page only a logged-in user sees, by the same user on the same origin, whose Cookie / Authorization / CSRF headers
@@ -582,9 +582,10 @@ Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](plans/pro
 | `timing` | A payload asking for a delay of *d* seconds, and one asking for 2*d*, are slower than a baseline replayed alongside them, the second by at least *d*/2 more than the first (a fixed delay for any odd value is not proof); the same status throughout. One query / body parameter or one cookie's value changes. |
 | `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter (query, body or one cookie's value; `timing` too) give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders), three rounds with fresh literals each: the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
 | `smuggling` | Request smuggling found with `send_raw` (CL.TE, TE.CL, also with an oddly spelled `Transfer-Encoding`, and CL.0): the request sent behind the attack got the answer of a request hidden in its body, both ways round. See [below](#the-smuggling-proof). |
+| `file_read` | Path traversal, local file inclusion or any other file read, also SSRF and XXE that read `file://`: the engine reads harmless system files of its own choice through the agent's request. See [below](#the-file-read-proof). |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action (without a reset flow 10 reads, so that a rotating text does not pass by chance). |
 
-No proof kind covers, at present: file read / path traversal / file or template include, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
+No proof kind covers, at present: a file or template include that shows no file, a read limited to one folder, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
 
 Limits:
 
@@ -650,6 +651,58 @@ False proofs that remain possible:
 A retest runs the same steps in at most about two minutes. `fixed` needs all six attack rounds without effect, no wrong answer to any other request at any time, and the attack itself answered with the
 same status as when it was stored (the engine sends no cookies: where the agent's attack had some, that can differ); a front end that now refuses it is `inconclusive`. If other requests got wrong answers, it is
 `inconclusive` and may still be open. A front end with several connections to the back end, or several back ends of which one is not fixed yet, can hide the fault for the whole retest: `fixed` says so.
+
+### The file read proof
+
+`{"kind": "file_read", "flow_id": <request that reads a known file>, "control_flow_id": <the same request with an ordinary value, optional>}`, for
+findings of the classes file read, path traversal, LFI / file inclusion, SSRF and XXE. The agent's request must read `/etc/passwd`, `/etc/group` or
+`/etc/os-release` (Windows: `win.ini`, `system.ini`) and name it exactly once, in a query or body parameter, a cookie, a header or the path. The engine
+replaces only the name of the file. What stands before and after it stays: `../`, `....//`, `..%252f`, `file:///`,
+`php://filter/convert.base64-encode/resource=`, `%00.png`; a value packed in base64 is unpacked and packed again.
+
+**What it reads, and nothing else:** `/etc/passwd`, `/etc/group`, `/etc/os-release`, `/usr/lib/os-release` and `/proc/sys/kernel/random/uuid`; on Windows
+`win.ini`, `system.ini` and `drivers\etc\protocol`. All are short, harmless and readable by every user. No password hashes, keys, logs or
+application files. The answers are in History like every replay; the finding keeps only the names of the files.
+
+1. **A first look**, in a random order: the agent's own request, the other files, the kernel's random file, and a random name that does not exist.
+2. **Two rounds**, each in a random order: the files again in another spelling of the path (`/etc/./group`, `/etc//group`), the random file again, and three
+   names that do not exist: the agent's file in a random folder, and that file and the random file with random letters behind the name.
+
+Proven when all of this holds:
+
+- Two files at least, the agent's among them, come back **whole and each with its own structure** (a list of accounts with root as 0, a list of groups, `KEY=value`
+  lines with `ID` and `NAME`), the same content every time, and **at one place of the page** (the same characters around it, the same encoding: text, HTML, JSON or base64).
+- **The page reads a machine and not a list of texts.** Either `/proc/sys/kernel/random/uuid` gives a new value at each of three reads, at that same place.
+  Or, where it cannot be read (some web servers send as many bytes as the size on disk says, which is 0 there), all three files come back, the accounts'
+  groups are in the group list, and `/usr/lib/os-release` has the content of `/etc/os-release`. On Windows, which has no such file: all three files, also in mixed letter case
+  and with a dot behind the folder name, which only Windows takes for the same path.
+- The names that do not exist show no such content.
+- No line of the contents was in any request the agent sent to that host, plain, encoded or compressed: an upload that is read back is no file read.
+
+Refused before anything is sent: an address of another server in the value or in another parameter (`http://`, `//host/`, `host.example/etc/passwd`), `data:`, `php://input`, and
+PHP filters that can build text. A file fetched from elsewhere proves nothing about the target.
+
+At most 22 requests, 17 or 18 as a rule; what is not sent is given back. They follow the agent policy like the agent's own request: a method that changes data or a path sent
+byte for byte asks first, and the card says for each request which file it reads.
+
+What it shows is that the request reads files of the target's machine (or container) that the sender names. It does **not** show:
+
+- **that this is a fault.** An administrator's file manager or a log viewer may do that by design. Severity and impact are for a human.
+- that files with secrets can be read, that an included file is run, or, for SSRF, that other addresses can be reached.
+
+What it can miss (a candidate, a human confirms): a read limited to one folder or to files with a fixed ending, a filter that lets only one of the files through, a server without `/proc`
+content and without `/usr/lib/os-release` (some minimal images, macOS, BSD), a page that shows only part of the file or puts it at another place each time, content written another way
+(hex, compressed, one line per table row), blind reads, a file name in an encoding the engine does not know. The Windows part was tested against a stand-in only, not a real Windows machine.
+
+False proofs that remain possible:
+
+- **A site made to deceive** (a honeypot, a training site with an invented file system) that resolves paths, knows which names do not exist and makes up a new random value at each
+  read, or keeps the whole set of files that fit together. From outside it is the same as a real one. A sandbox with its own copy of these files is really read; that nothing of value is in it, the
+  proof does not say.
+- **The agent's own text brought in another way:** inside an uploaded archive, through another host, by a command that runs on the target, or by a server that the target asks without an address in this request.
+
+`fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file; none of the engine's other files either; no 401, 403, 429 or
+5xx; and a witness, the control request (or, without one, a session flow) answering as before. Without a witness it is `inconclusive`.
 
 ## What it does not do
 

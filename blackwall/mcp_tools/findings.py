@@ -53,7 +53,7 @@ def record_finding(
 
     Args:
         title: short name of the bug.
-        vuln_class: e.g. sqli, xss, idor, ssrf, auth, info-leak.
+        vuln_class: e.g. sqli, xss, idor, ssrf, xxe, path traversal, auth, info-leak.
         url: affected URL; its host must be the allowed target host.
         flow_ids: History flow ids (from your tool results) that demonstrate the bug.
         evidence: what you sent, what came back, why that is a vulnerability.
@@ -148,8 +148,26 @@ def record_finding(
             every round must answer like the trues and like the falses, so
             a page that reacts to the characters (a loosely parsed number, a search for the tokens
             or their count, a filter) is not proven.
-          - No proof kind exists for content a value fetches (file read, path traversal, file or
-            template include), for LDAP injection, or for access without a session: record those
+          - ``file_read`` (path traversal, LFI, any file read; also SSRF and XXE that read ``file://``):
+            ``{"kind": "file_read", "flow_id": N, "control_flow_id": M?}``. ``N``: your request that reads
+            ``/etc/passwd``, ``/etc/group`` or ``/etc/os-release`` (Windows: ``windows/win.ini``,
+            ``windows/system.ini``), whose answer shows whole lines of it (as text, HTML, JSON or base64).
+            It names that file ONCE, in a query / body parameter, a cookie, a header or the path; what is
+            before and after it stays (``../``, ``....//``, ``..%252f``, ``file:///``,
+            ``php://filter/convert.base64-encode/resource=``, ``%00.png``; a base64 value is unpacked).
+            The engine puts files of its own choice there: ``/etc/passwd``, ``/etc/group``,
+            ``/etc/os-release``, ``/usr/lib/os-release``, ``/proc/sys/kernel/random/uuid`` (another value at
+            every read), the same in other spellings (``/etc/./group``), and names that do not exist, which
+            must show nothing. Proven when your file and another come back at the same place of the page and
+            the random value is new each time, or, where ``/proc`` cannot be read, when all of them come
+            back and fit together. Up to 22 requests, what is not sent is refunded. ``M`` (give it: without
+            it a retest cannot say ``fixed``): the SAME request with an ordinary value (``file=logo.png``).
+            Refused: a file from another server (``http://``, ``//host/``), ``data:``, ``php://input`` and
+            other PHP filters. No line of the files may ever have been sent to the host by you (an upload
+            read back is no file read). It proves the read, not its impact: put what else can be read in
+            ``evidence``.
+          - No proof kind exists for template or code include that shows no file, a read limited to one
+            folder, LDAP injection, or access without a session: record those
             WITHOUT a proof (a candidate), put what you saw in ``evidence``; a human confirms them.
             Do not spend verifications on them.
           - ``state_change`` (mass assignment, privilege change, taking over an object, then reading the
@@ -308,13 +326,13 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling, whose
+        (state_change), two replays without the file and none of the engine's other files either (file_read), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling, whose
         own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the
         baseline (timing), the original (differential), the first read and the control action
-        (state_change), the control (reflection XSS; an access proof whose exploit carries no
+        (state_change), the control (reflection XSS; file_read, only when it was given; an access proof whose exploit carries no
         session; without a control: the owner flow), the request itself (oast without a session). An access-mode replay_marker or an
         oast whose request carries a session has no such request: there ``fixed`` needs
         ``session_from_flow_id`` (a GET without a body of a page only a logged-in user sees: replayed

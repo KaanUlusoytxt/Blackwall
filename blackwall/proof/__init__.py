@@ -1,7 +1,7 @@
 """Proven findings: the ENGINE re-runs the proof an agent claims for a finding (docs/plans/proof.md).
 
 A finding an agent reports is a *candidate* until this module has reproduced its proof with the engine's own
-re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Six kinds:
+re-send path (``POST /api/repeater/send``: the replays land in History with source ``proof``). Seven kinds:
 
 ``replay_marker``  flow_id, control_flow_id, marker, reflection?   access mode: the control is the SAME request with
                                                                     another identity and the same kind of answer;
@@ -30,6 +30,9 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
                                                                     request behind it on the same connection must
                                                                     get the hidden one's answer, both ways round
                                                                     (smuggling.py: the bytes, smuggle_run.py: the run)
+``file_read``      flow_id, control_flow_id?                        the request names a known harmless file; the engine puts
+                                                                    others of its own choice in that place (fileread.py: the
+                                                                    requests and the files, fileread_run.py: the run)
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
 and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
@@ -73,7 +76,7 @@ from blackwall.proof.boolean import (
     _b_shape, _span, SSTI_EXAMPLE, TRUE_ADDS_NOTHING, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
     _with_value, _in_cookie, _order_pieces, _OP_ENCODINGS, _probe_rows, _fit_length, _diff_info,
 )
-from blackwall.proof import smuggling, smuggle_run
+from blackwall.proof import smuggling, smuggle_run, fileread, fileread_run
 from blackwall.proof.checks import (
     _PROOF_SOURCES, _num_in, check_proof_flows, _check_one_param, _check_marker, OWNER_HOWTO, OWNER_REQUIRED,
     _TOKEN_PARAM, _check_state,

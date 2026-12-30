@@ -9,7 +9,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.proof.base import MAX_BODY, ProofError
-from blackwall.proof import smuggling
+from blackwall.proof import fileread, smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
@@ -76,6 +76,8 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
     kind = proof["kind"]
     if kind == "smuggling":
         return _check_smuggling(proof, rows, vuln_class)
+    if kind == "file_read":
+        return fileread.check(proof, rows, vuln_class)
     if kind in ("timing", "differential"):
         _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)

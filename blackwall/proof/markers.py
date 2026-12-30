@@ -134,6 +134,38 @@ def _carries(r, marker: str) -> bool:
     return marker_in_request(r, marker)
 
 
+_PACKED = re.compile(r"[A-Za-z0-9+/_-]{16,}")
+
+
+def lines_sent(lines: set[str], a, owner_key: Optional[str], idents: list) -> Optional[int]:
+    """The id of a flow to the host / port of ``a`` whose request carries one of ``lines`` (raw, decoded, base64, or in a
+    compressed body), among the flows of ``_sent_rows``; 0 when it is one without an owner (not to be told which). None when
+    there is none."""
+    want = {x.lower() for x in lines}
+
+    def carries(r) -> bool:
+        body = bytes(r["req_body"] or b"")
+        plain, _enc, too_large = db.decode_body(body, _headers_of(r)) if body else (b"", None, False)
+        if too_large:
+            return True                                 # not readable: it may be in there
+        for part in {str(r["url"]), str(r["req_headers"] or ""), body.decode("utf-8", "replace"),
+                     bytes(plain or b"").decode("utf-8", "replace")}:
+            forms = _decodings(part) if any(c in part for c in "%\\+") else {part}
+            forms |= {html.unescape(t) for t in forms if "&" in t}
+            for tok in {m for t in forms for m in _PACKED.findall(t)}:
+                t = tok.replace("-", "+").replace("_", "/")
+                t = t[:len(t) - (len(t) % 4 == 1)]
+                forms.add(base64.b64decode(t + "=" * (-len(t) % 4)).decode("utf-8", "replace"))
+            if any(x in f.lower() for f in forms for x in want):
+                return True
+        return False
+    cols = "id, method, url, req_headers, req_body"
+    own = next((int(r["id"]) for r in _sent_rows(a, owner_key, idents, cols) if carries(r)), None)
+    if own is not None or owner_key is None:
+        return own
+    return 0 if any([carries(r) for r in _sent_rows(a, "", [], cols, ownerless=True)]) else None
+
+
 # Headers whose values are transport / client plumbing, not data a tester writes into an account (the Host name, a
 # content type, "keep-alive"): their values would only refuse markers that mention them.
 _PLUMBING_HEADERS = frozenset({

@@ -1,7 +1,7 @@
 """The limits of a proof (times, sizes, counts), the proof kinds and the exceptions the other modules raise."""
 from __future__ import annotations
 
-KINDS = ("replay_marker", "oast", "timing", "differential", "state_change", "smuggling")
+KINDS = ("replay_marker", "oast", "timing", "differential", "state_change", "smuggling", "file_read")
 TOTAL_CAP_S = 60.0          # all replays of one verification (timing: see cap_for)
 SMUGGLING_CAP_S = 240.0     # smuggling: it waits for the server to give its normal answers again
 SMUGGLING_RETEST_CAP_S = 130.0      # ... in a retest, which holds the request open (the MCP client waits 150 s)
