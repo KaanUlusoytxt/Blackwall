@@ -162,8 +162,10 @@ def record_finding(
             the random value is new each time, or, where ``/proc`` cannot be read, when all of them come
             back and fit together. Up to 22 requests, what is not sent is refunded. ``M`` (give it: without
             it a retest cannot say ``fixed``): the SAME request with an ordinary value (``file=logo.png``).
-            Refused: a file from another server (``http://``, ``//host/``), ``data:``, ``php://input`` and
-            other PHP filters. No line of the files may ever have been sent to the host by you (an upload
+            Refused: anything in front of the file but ``/``, ``../``, ``file:///`` and plain folder names
+            (``http://``, ``host.example/``, ``data:``, ``php://input``, other PHP filters, a command such as
+            ``cat``), and any other server named elsewhere in the request (a parameter, cookie, header, the
+            body): leave out what is not needed. For XXE and XInclude write ``file:///``. No line of the files may ever have been sent to the host by you (an upload
             read back is no file read). It proves the read, not its impact: put what else can be read in
             ``evidence``.
           - No proof kind exists for template or code include that shows no file, a read limited to one

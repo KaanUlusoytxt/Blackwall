@@ -102,6 +102,7 @@ def _url(v: str, fs=FS):
     return fs.read(u.path) if u.scheme == "file" else None
 
 
+XINCLUDE = '<foo xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include parse="text" href="file:///etc/passwd"/></foo>'
 HONEST = {              # page -> (what it does with the value, the agent's value)
     "plain": (lambda v: _or(FS.read(v)), "/etc/passwd"),
     "joined": (lambda v: _page(FS.read(BASE + v)), "../../etc/passwd"),
@@ -123,7 +124,9 @@ HONEST = {              # page -> (what it does with the value, the agent's valu
     "no_proc": (lambda v: _page(NO_PROC.read(v)), "/etc/passwd"),
     "no_proc_normalised": (lambda v: _or(NO_PROC.read(posixpath.normpath(BASE + v))), "../../etc/passwd"),
     "no_passwd": (lambda v: "blocked" if "passwd" in v else _page(FS.read(v)), "/etc/group"),
-    "command": (lambda v: _page(FS.read(v.split("cat ", 1)[-1])), "x; cat /etc/passwd"),
+    "php_read": (lambda v: _page(_php(v)), "php://filter/read=convert.base64-encode/resource=/etc/passwd"),
+    "dotted_folder": (lambda v: _page(FS.read(BASE + re.sub(r"^img\.v2/", "", v))), "img.v2/../../etc/passwd"),
+    "xinclude": (lambda v: _page(FS.read(re.search(r'href="file://([^"]*)"', v)[1])), XINCLUDE),
     "win": (lambda v: _page(Files.windows(v)), "..\\..\\windows\\win.ini"),
     "win_drive": (lambda v: _or(Files.windows(v)), "C:/Windows/win.ini"),
 }
@@ -316,12 +319,17 @@ def test_a_page_that_only_looks_like_a_read_stays_a_candidate(agent_api, site, p
     assert r.status_code == 200 and r.json()["status"] == "candidate", r.text
 
 
-@pytest.mark.parametrize("packed", ["plain", "gzip", "base64"])
+@pytest.mark.parametrize("packed", ["plain", "gzip", "base64", "hex", "utf-16", "base64 twice"])
 def test_what_the_agent_wrote_itself_is_no_file(agent_api, site, packed):
     """A store that gives back what was put in, with the whole set of files that fit together."""
     for path, text in (*KNOWN.items(), ("/usr/lib/os-release", RELEASE)):
         if packed == "base64":              # (the site unpacks it: here it is just put in)
             _send(agent_api, site, "/", "POST", body=json.dumps({"n": path, "data": base64.b64encode(b"x" + text.encode()).decode()[:-4]}))
+            site.store[path] = text
+        elif packed in ("hex", "utf-16", "base64 twice"):
+            raw = text.encode()
+            body = {"hex": raw.hex().encode(), "utf-16": text.encode("utf-16"), "base64 twice": base64.b64encode(base64.b64encode(raw))}[packed]
+            assert agent_api.post("/api/repeater/send", json={"method": "POST", "url": f"{site.origin}/", "body_base64": base64.b64encode(body).decode()}).status_code == 200
             site.store[path] = text
         else:
             body = text.encode() if packed == "plain" else gzip.compress(text.encode())
@@ -331,6 +339,15 @@ def test_what_the_agent_wrote_itself_is_no_file(agent_api, site, packed):
             assert r.status_code == 200, r.text
     r = _record(agent_api, site, _get(agent_api, site, "store", "/etc/passwd"))
     assert r.json()["status"] == "candidate" and "was sent to this host before" in r.json()["proof_result"]["reason"], r.text
+
+
+def test_the_search_for_own_text_keeps_to_the_time_limit(agent_api, site):
+    from blackwall.proof.markers import lines_sent
+    conn = db.connect()
+    row = db.get_flow_raw(conn, _get(agent_api, site, "plain", "/etc/passwd"))
+    conn.close()
+    with pytest.raises(proof.base.Stop):
+        lines_sent({"root:x:0:0:root"}, row, row["owner"], [], 0.0)
 
 
 def test_the_same_store_filled_by_nobody_known_is_the_documented_limit(agent_api, site):
@@ -379,6 +396,71 @@ def test_class_control_and_fields_are_checked(agent_api, site):
     human = agent_api.human.post("/api/repeater/send", json={"method": "GET", "url": f"{site.origin}/plain?f=/etc/passwd"}).json()["id"]
     assert "sent yourself" in _record(agent_api, site, human).text
     _proven(_record(agent_api, site, fid, _get(agent_api, site, "plain", "logo.png")))
+
+
+FORM, XML, JSON = ([("Content-Type", t)] for t in ("application/x-www-form-urlencoded", "application/xml", "application/json"))
+PARTS = [("Content-Type", "multipart/form-data; boundary=BB")]
+PART = '--BB\r\nContent-Disposition: form-data; name="{}"\r\n\r\n{}\r\n'
+ENTITY = '<!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+SVG = ('<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [<!ENTITY x SYSTEM '
+       '"file:///etc/passwd">]><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><text>&x;</text></svg>')
+
+
+def _asks(value):
+    return _row("http://a.example/x?f=" + quote(value, safe=""))
+
+
+@pytest.mark.parametrize("value", [
+    "http://files.example/?p=" + base64.b64encode(b"/etc/passwd").decode(), "[::1]:81/etc/passwd", "10.0.0.9:81?/etc/passwd", "10.0.0.9/?x=/etc/passwd",
+    "///files.example/etc/passwd", "/\t/files.example/etc/passwd", "files.example./etc/passwd", ".files.example/etc/passwd", "files\u3002example/etc/passwd",
+    "2130706433/etc/passwd", "0x7f000001/etc/passwd", "127.1/etc/passwd", "x=//files.example/etc/passwd", "file:///\\files.example/etc/passwd",
+    "https:files.example/etc/passwd", "php://filter/resource=//files.example/etc/passwd", "/etc/passwd#@files.example/", "a/files.example/etc/passwd",
+    "files.e../xample/etc/passwd", "files.example/../../etc/passwd", "\\\\.\\UNC\\files\\windows\\win.ini", "file:///./UNC/files/windows/win.ini",
+    '<!ENTITY x "file:///etc/passwd"><host>files.example</host>', "x; rm a; cat /etc/passwd", "a >> /etc/passwd", "a > /etc/passwd", "tee\t/etc/passwd",
+    "tee '/etc/passwd'", "/etc/passwd; rm a", "/etc/passwd&rm a", "x INTO OUTFILE '/etc/passwd'", "put('/etc/passwd', 1)", "data:text/plain,'/etc/passwd'",
+])
+def test_only_a_path_of_the_same_machine_may_stand_around_the_file(value):
+    with pytest.raises(proof.ProofError):
+        fileread.locate(_asks(value))
+
+
+@pytest.mark.parametrize("row", [
+    dict(url="/x?target=10.0.0.9:81&f=/etc/passwd"), dict(url="/x?ip=[::1]:81&f=/etc/passwd"), dict(url="/x?u=//files.example&f=/etc/passwd"),
+    dict(url="/x?host=files&f=/etc/passwd"), dict(url="/x?u=2130706433&f=/etc/passwd"), dict(url="/x?f=files.example&f=/etc/passwd"),
+    dict(url="/x?u=%2568ttp%253a%252f%252ffiles&f=/etc/passwd"), dict(url="/proxy/10.0.0.9:81?f=/etc/passwd"), dict(url="/proxy/http://files/?f=/etc/passwd"),
+    dict(url="/proxy/files.example/etc/passwd"), dict(url="/x?f=/etc/passwd", headers=[("Cookie", "a=1; backend=10.0.0.9:81")]),
+    dict(url="/etc/passwd", headers=[("Host", "files.example")]), dict(url="/x?f=/etc/passwd", headers=[("X-Forwarded-Host", "files.example")]),
+    dict(headers=XML, body="<r><host>10.0.0.9:81</host><path>/etc/passwd</path></r>"), dict(headers=XML, body="<r><host>files</host><path>/etc/passwd</path></r>"),
+    dict(headers=PARTS, body=PART.format("host", "10.0.0.9:81") + PART.format("path", "/etc/passwd") + "--BB--\r\n"),
+    dict(headers=PARTS, body=PART.format("to", "http://files.example/") + PART.format("doc", ENTITY + "<r>&x;</r>") + "--BB--\r\n"),
+    dict(headers=JSON, body='{"u": "files\\u3002example", "f": "/etc/passwd"}'), dict(headers=JSON, body='{"ip": 2130706433, "f": "/etc/passwd"}'), dict(headers=[], body="f=php://filter/convert.iconv.UTF8.UTF7/resource=/etc/passwd"),
+])
+def test_no_other_value_may_name_another_server(row):
+    with pytest.raises(proof.ProofError, match="another server"):
+        fileread.locate(_row("http://a.example" + row.get("url", "/x"), "POST" if "body" in row else "GET", row.get("headers", ()), row.get("body", "").encode()))
+
+
+def test_a_target_that_is_an_ipv6_address_is_not_another_server():
+    row = dict(_row("http://[2001:db8::1]:81/x?f=/etc/passwd&next=http://[2001:db8::1]:81/", headers=[("Host", "[2001:db8::1]:81")]), host="2001:db8::1", port=81)
+    assert fileread.locate(row).param == "query:f"
+
+
+@pytest.mark.parametrize("row,param", [
+    (dict(url="/index.php?v=1.2.3&name=report.pdf&email=a@b.example&next=https://a.example/x&d=a.example&n=12&s=GA1.1.1234567890.17&f=/etc/passwd"), "query:f"),
+    (dict(url="/x?f=/etc/passwd", headers=[("Host", "a.example"), ("Referer", "http://a.example/"), ("User-Agent", "Mozilla/5.0 Chrome/120.0.0.0"),
+                                           ("Cookie", "PHPSESSID=0a1b2c3d; jwt=eyJhIjoxfQ.eyJiIjoyfQ.c2lnbmF0dXJlMTIz; lang=en-US")]), "query:f"),
+    (dict(headers=XML, body=SVG), "body"), (dict(headers=XML, body=ENTITY + "<r><link>https://shop.example/a</link>&x;</r>"), "body"),
+    (dict(headers=XML, body='<e:Envelope xmlns:e="http://schemas.xmlsoap.org/soap/envelope/"><f>/etc/passwd</f></e:Envelope>'), "body"),
+    (dict(headers=PARTS, body=PART.format("n", "a.txt") + PART.format("doc", SVG) + "--BB--\r\n"), "body"),
+    (dict(headers=FORM, body="id=1&xml=" + quote(SVG)), "body:xml"), (dict(headers=FORM, body="id=" + quote(XINCLUDE)), "body:id"),
+    (dict(url="/@fs/etc/passwd"), "path"), (dict(url="/assets/app.js/..%2f..%2fetc/passwd"), "path"), (dict(url="/lib/jquery-3.7.1/..%2f..%2fetc/passwd"), "path"),
+    (dict(url="/static../etc/passwd"), "path"), (dict(url="/cgi-bin/.%2e/.%2e/etc/passwd"), "path"), (dict(url="/icons/.%%32%65/.%%32%65/etc/passwd"), "path"),
+    (dict(url="/x?f=load_file('/etc/passwd')"), "query:f"), (dict(url="/x?f=..;/..;/etc/passwd"), "query:f"),
+    (dict(headers=JSON, body='{"a":' + "[" * 5000 + '"/etc/passwd"' + "]" * 5000 + "}"), "body"),
+])
+def test_ordinary_requests_are_accepted(row, param):
+    r = _row("http://a.example" + row.get("url", "/x"), "POST" if "body" in row else "GET", row.get("headers", ()), row.get("body", "").encode())
+    assert fileread.locate(r).param == param
 
 
 # -- what goes out -------------------------------------------------------------------------------------------------------------
@@ -483,6 +565,22 @@ def test_retest(agent_api, site, after, verdict):
     assert _used(agent_api) - before == len(site.seen) - n
 
 
+@pytest.mark.parametrize("shown", [
+    lambda t: "<ol>" + "".join(f"<li>{x}</li>\n" for x in t.split("\n")) + "</ol>", lambda t: "\n".join(t.split("\n")[:2]) + "...",
+    lambda t: "<table>" + "".join("<tr><td>" + x.replace(":", "</td><td>") + "</td></tr>" for x in t.split("\n")) + "</table>",
+    lambda t: json.dumps(t.split("\n")), lambda t: base64.encodebytes(t.encode()).decode(), lambda t: t.encode().hex(" "), lambda t: t.encode("utf-16").decode("latin-1"),
+])
+def test_a_file_shown_in_another_form_is_not_gone(agent_api, site, shown):
+    f = _proven(_record(agent_api, site, _get(agent_api, site, "joined", "../../etc/passwd"), _get(agent_api, site, "joined", "logo.png")))
+
+    def after(v):
+        t = FS.read(BASE + v)
+        return 200, _page(t if t is None or _ordinary(v) else shown(t))
+    site.fixed = after
+    r = _retest(agent_api, f["id"])
+    assert r["verdict"] == "inconclusive" and "traces" in r["reason"], r
+
+
 def test_without_a_control_a_retest_never_says_fixed(agent_api, site):
     f = _proven(_record(agent_api, site, _get(agent_api, site, "joined", "../../etc/passwd")))
     site.fixed = lambda v: (200, _page(None))
@@ -555,7 +653,24 @@ def test_large_and_odd_answers_are_read_quickly():
         t = time.process_time()
         for o in ("posix", "windows"):
             fileread.contents(text, o, ("etc", "passwd"))
-        assert time.process_time() - t < 60, text[:20]
+            fileread.traces(text)
+        assert time.process_time() - t < 10, text[:20]
+
+
+def test_large_requests_are_read_quickly():
+    import time
+    xml = [("Content-Type", "application/xml")]
+    for row in (_row(method="POST", headers=xml, body=b"a." * 40_000 + b" /etc/passwd"), _row("http://a.example/x?f=/etc/passwd&host=" + "a." * 40_000),
+                _row(method="POST", headers=xml, body=b"\n xmlns:a=" * 8_000 + b'"/etc/passwd"'), _row("http://a.example/x?f=" + "../" * 26_000 + "etc/passwd"),
+                _row(method="POST", headers=xml, body=b"<a " * 26_000 + b'>"/etc/passwd"'), _row("http://a.example/x?f=" + "%25" * 26_000 + "2fetc%2fpasswd"),
+                _row("http://a.example/x?f=/etc/passwd&host=[" + ":" * 80_000), _row("http://a.example/x?f=/etc/passwd&host=" + "a" * 80_000 + "!"),
+                _row(method="POST", headers=xml, body=b'name=""\n' * 10_000 + b'"/etc/passwd"')):
+        t = time.process_time()
+        try:
+            fileread.locate(row)
+        except proof.ProofError:
+            pass
+        assert time.process_time() - t < 5, row["url"][:60]
 
 
 def test_the_report_names_the_files_and_not_their_content(agent_api, site):

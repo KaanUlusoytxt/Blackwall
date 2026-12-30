@@ -499,7 +499,8 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
         fid = p["flow_id"]
         at = fileread.locate(rp.rows[fid])
         d = rp.replay(fid)
-        if any(v for k, v in fileread.contents(_body(d), at.os, fileread.FILES[at.file]).items() if k != "live"):
+        if fileread.traces(_body(d)) or any(
+                v for k, v in fileread.contents(_body(d), at.os, fileread.FILES[at.file]).items() if k != "live"):
             return "inconclusive", f"the file was gone from one replay of flow {fid} and there in the next: neither proven nor gone"
         return "fixed", (f"two replays of flow {fid} no longer show {fileread.shown(fileread.FILES[at.file], at.os)}, and none of the "
                          f"other files the engine asked for came back")

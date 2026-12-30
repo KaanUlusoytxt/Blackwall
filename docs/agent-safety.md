@@ -674,13 +674,26 @@ Proven when all of this holds:
   lines with `ID` and `NAME`), the same content every time, and **at one place of the page** (the same characters around it, the same encoding: text, HTML, JSON or base64).
 - **The page reads a machine and not a list of texts.** Either `/proc/sys/kernel/random/uuid` gives a new value at each of three reads, at that same place.
   Or, where it cannot be read (some web servers send as many bytes as the size on disk says, which is 0 there), all three files come back, the accounts'
-  groups are in the group list, and `/usr/lib/os-release` has the content of `/etc/os-release`. On Windows, which has no such file: all three files, also in mixed letter case
+  groups are in the group list, and `/usr/lib/os-release` has the content of `/etc/os-release`. (On most distributions one is a link to the other. Some keep two different files; there, without `/proc`,
+  a real read stays a candidate.) On Windows, which has no such file: all three files, also in mixed letter case
   and with a dot behind the folder name, which only Windows takes for the same path.
 - The names that do not exist show no such content.
-- No line of the contents was in any request the agent sent to that host, plain, encoded or compressed: an upload that is read back is no file read.
+- No line of the contents was in any request the agent sent to that host, plain, encoded (URL, JSON, hex, UTF-16, base64 up to twice) or compressed: an upload that is read back
+  is no file read. Of a long list about 200 lines per file are looked for.
 
-Refused before anything is sent: an address of another server in the value or in another parameter (`http://`, `//host/`, `host.example/etc/passwd`), `data:`, `php://input`, and
-PHP filters that can build text. A file fetched from elsewhere proves nothing about the target.
+**Refused before anything is sent**, because a file that comes from the agent's own server proves nothing about the target. The request is read with every layer of encoding taken off.
+
+- *In front of the file* only this is accepted: `/`, `../` and its spellings (`....//`, `..;/`), a drive letter, `file:///`, `php://filter/resource=` with or without
+  `convert.base64-encode`, and folder names that can be no server (`images/`, `/@fs/`, `img.v2/`, `app.js/`). `my.site/../../etc/passwd` is refused: `../` does not leave a server.
+  The path may stand in quotes or a tag (`{"file": "/etc/passwd"}`, `<path>/etc/passwd</path>`). A value with a command in it (`; rm x`, `>> `, `cat /etc/passwd`) is refused, since
+  the engine repeats the request many times.
+- *Everywhere else in the request* (the URL's path, every other parameter whatever its name, each cookie, the other headers, the text of an XML or multipart body, `Host`) no server but the target
+  may be named: a URL, `//name`, an IPv4 or IPv6 address, a number that is one (2130706433), a dotted name whose last part can be a top-level domain; in a field called host, server,
+  backend, upstream, proxy, remote or endpoint any name at all. Versions (`1.2.3`), file names (`report.pdf`, `index.php`), mail addresses in a field for one, session cookies and XML namespaces pass.
+- An XML entity (`SYSTEM "file:///etc/passwd"`) or an XInclude of `file:///` is read by the XML parser itself, so its own document may hold links and a public DTD.
+
+In doubt it refuses, and the agent can send the request without the value. That costs real reads where the value is needed: a script called `download.do`, `view.pl` or `view.py` (all three endings are
+top-level domains), a user number between 16777216 and 4294967295, a version with four parts, a name like `john.smith`.
 
 At most 22 requests, 17 or 18 as a rule; what is not sent is given back. They follow the agent policy like the agent's own request: a method that changes data or a path sent
 byte for byte asks first, and the card says for each request which file it reads.
@@ -691,7 +704,7 @@ What it shows is that the request reads files of the target's machine (or contai
 - that files with secrets can be read, that an included file is run, or, for SSRF, that other addresses can be reached.
 
 What it can miss (a candidate, a human confirms): a read limited to one folder or to files with a fixed ending, a filter that lets only one of the files through, a server without `/proc`
-content and without `/usr/lib/os-release` (some minimal images, macOS, BSD), a page that shows only part of the file or puts it at another place each time, content written another way
+content and without a `/usr/lib/os-release` that is the same as `/etc/os-release` (some minimal images and distributions, macOS, BSD), a server that cuts its answer short for a file that does not exist, a page that shows only part of the file or puts it at another place each time, content written another way
 (hex, compressed, one line per table row), blind reads, a file name in an encoding the engine does not know. The Windows part was tested against a stand-in only, not a real Windows machine.
 
 False proofs that remain possible:
@@ -699,9 +712,12 @@ False proofs that remain possible:
 - **A site made to deceive** (a honeypot, a training site with an invented file system) that resolves paths, knows which names do not exist and makes up a new random value at each
   read, or keeps the whole set of files that fit together. From outside it is the same as a real one. A sandbox with its own copy of these files is really read; that nothing of value is in it, the
   proof does not say.
-- **The agent's own text brought in another way:** inside an uploaded archive, through another host, by a command that runs on the target, or by a server that the target asks without an address in this request.
+- **The agent's own server, named where the check does not see it:** stored on the target by an earlier request, or in this request in the name of a parameter, inside base64 or a signed token, in
+  `User-Agent`, `Accept` or `Sec-*`, as a short number (`127.1`) outside the path, as a name of one word (`files`) in a field that is not called host or the like or as a folder in front of the file
+  (only a machine of the target's own network can have such a name), as the domain of a mail address in a mail field, or as a name with an ending the check takes for a file (`.php`, `.json`).
+- **The agent's own text brought in another way:** inside an uploaded archive, in pieces shorter than a line, encoded in a way not listed above, through another host, or by a command that runs on the target.
 
-`fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file; none of the engine's other files either; no 401, 403, 429 or
+`fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file and without any trace of one (a single `root` line, a table or list of the accounts, base64, hex: then it is `inconclusive`); none of the engine's other files either; no 401, 403, 429 or
 5xx; and a witness, the control request (or, without one, a session flow) answering as before. Without a witness it is `inconclusive`.
 
 ## What it does not do

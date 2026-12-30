@@ -46,20 +46,21 @@ def run_file_read(p: dict, rp: Replayer) -> dict:
             return bad(f"the control flow {cid} shows the content of such a file too: it does not depend on the file that is asked for")
     _rng.shuffle(first)
     seen: dict[str, dict] = {}
-    statuses = []
+    statuses, trace = [], False
     for s in first:
         d, got = ask(s)
         if got is None and (s.want in (own, "")):
             return bad(f"the request for {shown(s.segs, at.os)} got no complete response: {_failed(d)}")
         statuses.append(d.get("status_code"))
+        trace = trace or fileread.traces(_body(d))
         seen[s.want] = got or {k: {} for k in (*kinds, "live")}
     if any(seen[""][k] for k in kinds):
         return bad("a file that does not exist gives the content of a known file too: the page shows it by itself")
     mine = seen[own][own]
     if not mine:
-        clean = not any(got[k] for got in seen.values() for k in kinds) and \
-            all(c is not None and c < 500 and c not in (401, 403, 429) for c in statuses)
-        return bad(f"the answer of flow {fid} no longer shows {shown(FILES[own], at.os)}", GONE if clean else {})
+        clean = not trace and all(c is not None and c < 500 and c not in (401, 403, 429) for c in statuses)
+        return bad(f"the answer of flow {fid} no longer shows {shown(FILES[own], at.os)}"
+                   + (" as whole lines, but an answer still holds traces of such a file" if trace else ""), GONE if clean else {})
 
     def at_place(k: tuple) -> list[str]:
         return [f for f in kinds if k in seen[f][f]]
@@ -114,13 +115,16 @@ def run_file_read(p: dict, rp: Replayer) -> dict:
             still = {k for k in where if got[kind].get(k) == text[kind][k]}
             if not still:
                 return bad(f"round {reads - 1}: {name}, written another way, did not give the same content at the same place"
-                           if s.want != "twin" else f"round {reads - 1}: {name} did not give the content of /etc/os-release, which it "
-                                                    f"is on a real machine")
+                           if s.want != "twin" else f"round {reads - 1}: {name} did not give the content of /etc/os-release "
+                                                    f"(on some distributions the two differ, then this cannot be proven without /proc)")
             where = still
     row = rp.rows[fid]
     owner = _col(row, "owner")
-    lines = {x.strip() for f in files for t in text[f].values() for x in t.split("\n")}
-    sent = lines_sent({x for x in lines if len(x) >= 12} | values, row, owner, [_session_identity(row)])
+    lines = set(values)
+    for f in files:                                     # some hundred of a long list: who sent the file sent these too
+        own_lines = sorted({x.strip() for t in text[f].values() for x in t.split("\n") if len(x.strip()) >= 12})
+        lines |= set(own_lines[::len(own_lines) // 200 + 1])
+    sent = lines_sent(lines, row, owner, [_session_identity(row)], rp.deadline)
     if sent is not None:
         return bad(f"a line of the content was sent to this host before{f' (flow {sent})' if sent else ''}: the target may only give "
                    f"back what was written to it")

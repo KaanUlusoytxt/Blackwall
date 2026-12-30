@@ -217,7 +217,7 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   and shows its lines (text, HTML, JSON or base64). It names the file once (query, body, cookie, header or path); your
   ../, encoding, wrapper and suffix stay and the engine puts other harmless files and names that do not exist in
   its place. control_flow_id: the same request with an ordinary value (needed for a later retest). A file from another server, data:,
-  php://input or text you sent yourself is no proof. Prove it with one of these files first, then go on to what matters.
+  php://input or text you sent yourself is no proof: name no other server anywhere in the request, and send a path, not a command (cat ...). Prove it with one of these files first, then go on to what matters.
 - No proof kind exists for: a file or template include that shows no file, a read limited to one folder, LDAP injection,
   and access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.

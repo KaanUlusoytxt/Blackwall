@@ -12,11 +12,12 @@ from typing import NamedTuple, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 from blackwall.htmlread import unescape
+from blackwall.proof import fileread_local
 from blackwall.proof.base import MAX_BODY, ProofError
 from blackwall.proof.boolean import _fit_length
 from blackwall.proof.flows import (
-    _all_headers, _cookie_spans, _cookies_of, _headers_of, _params_of, _plain_values, _scrub, _session_identity,
-    one_param_variant, plain_read, same_host,
+    _all_headers, _cookie_spans, _cookies_of, _headers_of, _params_of, _scrub, _session_identity,
+    one_param_variant, plain_read,
 )
 
 # name -> its path in pieces (a drive or root in front of it stays as the agent wrote it)
@@ -169,7 +170,7 @@ def locate(row) -> Place:
     if len(changed) != 1:
         raise ProofError(f"the engine cannot tell which parameter names the file: {HOWTO}")
     at = at._replace(param=changed[0])
-    if (why := _not_local(row, at)):
+    if (why := fileread_local.problem(row, at, _NAMED[at.file][1])):
         raise ProofError(why)
     return at
 
@@ -177,95 +178,6 @@ def locate(row) -> Place:
 def _changed(a, b) -> list[str]:
     pa, pb = _params_of(a), _params_of(b)
     return [k for k in pa.keys() | pb.keys() if pa.get(k) != pb.get(k)]
-
-
-def value_of(row, param: str) -> object:
-    """What ``row`` sends as the parameter of ``Place.param``."""
-    kind, _, name = param.partition(":")
-    if kind == "path":
-        return urlsplit(str(row["url"])).path
-    if kind == "header":
-        return [v for k, v in _headers_of(row) if k.lower() == name]
-    return bytes(row["req_body"] or b"") if param == "body" else _plain_values(row, param)
-
-
-# -- the file must be one of the target's own machine -------------------------------------------------------------------------
-_LOCAL_SCHEMES = {"file", "netdoc", "local_file", "url", "php"}
-_PHP_OK = re.compile(r"php://filter/(?:read=)?(?:convert\.base64-encode/)?resource=(?!.*php:)", re.I | re.S)
-_OTHER_URL = re.compile(r"\b(?:https?|ftps?|sftp|tftp|smb|gopher|dict|ldaps?)://([^/\\\s\"'<>?#]*)", re.I)
-_HOSTLIKE = re.compile(r"(?:[\w-]+\.)+[\w-]+(?::\d+)?|[^/\\]*@[^/\\]*|[\w.-]*:\d+|localhost", re.I)
-_NAMESPACES = re.compile(r"""\b(?:xmlns(?::[\w.-]+)?|[\w.-]+:(?:noNamespaceS|s)chemaLocation)\s*=\s*(?:"[^"]*"|'[^']*')""")
-_SERVER_FIELD = re.compile(r"host|server|domain|url|base|backend|upstream|origin|remote|proxy|mirror|cdn|addr", re.I)
-_NO_URL_HEADERS = {"user-agent", "referer", "origin", "host", "accept", "accept-language", "accept-encoding"}
-REMOTE = ("a file fetched from another server proves nothing about the target's own files (what that server answers may be the "
-          "agent's own text)")
-
-
-def _levels(text: str) -> list[str]:
-    out = [text.replace("\\/", "/")]
-    for _ in range(4):
-        out.append(unquote(out[-1]))
-    return list(dict.fromkeys(out + [unescape(t) for t in out]))
-
-
-def _not_local(row, at: Place) -> Optional[str]:
-    """Why what is read may be something else than a local file of the target: a URL of another server, a wrapper that hands
-    back what is in the request. "" / None when nothing says so."""
-    host = (urlsplit(str(row["url"])).hostname or "").lower()
-    if at.param == "body":
-        texts = [_NAMESPACES.sub("", bytes(row["req_body"] or b"").decode("utf-8", "replace"))]
-    elif at.b64:
-        texts = [at.b64[0]]
-    elif at.param == "path":
-        texts = [urlsplit(str(row["url"])).path]
-    else:
-        texts = [str(v) for v in value_of(row, at.param)]       # type: ignore[attr-defined]
-    names = [rx for _f, (_o, rx) in _NAMED.items()]
-    for t in (x for text in texts for x in _levels(text)):
-        schemes = re.findall(r"(?<![\w+.-])([a-z][a-z0-9+._-]+)" + ("://" if at.param == "body" else ":"), t, re.I)
-        schemes += re.findall(r"\b(data|expect|jar|phar|zip|zlib|glob):", t, re.I)
-        if (bad := next((s for s in schemes if s.lower() not in _LOCAL_SCHEMES), None)):
-            return f"the value holds {_scrub(bad)[:30]}: before or around the file: {REMOTE}. Use a plain path or file:///"
-        if re.search(r"\bphp:", t, re.I) and not _PHP_OK.search(t):
-            return ("of PHP's wrappers only php://filter/resource= and php://filter/convert.base64-encode/resource= are accepted: "
-                    "others can hand back or build text that is in no file")
-        for m in re.finditer(r"\bfile:([/\\]*)([^/\\\"'<>\s]*)", t, re.I):
-            if len(m[1]) == 2 and m[2].strip(".") and m[2].lower() not in ("localhost", "127.0.0.1") or len(m[1]) > 3:
-                return f"file:{_scrub(m[1] + m[2])[:40]} can name another machine: {REMOTE}. Use file:///"
-        if at.param == "body":
-            if re.search(r"""["'][/\\]{2}[^/\\.]""", t):
-                return f"the body holds an address that starts with //: {REMOTE}"
-            continue
-        ends = [m.start("f") for rx in names for m in rx.finditer(t)]
-        before = t if at.b64 or not ends else t[:min(ends)]
-        if at.param == "path":
-            words = [p + "/" for p in re.split(r"[/\\]", before) if re.search(r"\.[a-z]{2,}(?::\d+)?$|(?:\d+\.){3}\d|[@:]", p, re.I)]
-        else:
-            words = re.split(r"[\s;|&`$()<>'\"=,]+", before)
-            if re.match(r"\s*[/\\]{2}[^/\\.]", before):
-                words.append(before.lstrip().lstrip("/\\"))
-                if re.search(r"[/\\]", words[-1]):
-                    return f"the value starts with // and a name, which can be another server: {REMOTE}. Use one / or ../"
-        for w in words:
-            head = re.match(r"([^/\\]+)[/\\]", w)
-            if head and _HOSTLIKE.fullmatch(head[1]) and not (at.param != "path" and re.fullmatch(r"[A-Za-z]:", head[1])):
-                return (f"{_scrub(head[1])[:60]!r} in front of the file can be the name of a server: {REMOTE}. Start the value "
-                        f"with / or ../")
-    if at.param != "body":                              # another field may say where the path is fetched from
-        others = {k: vs for k, vs in _params_of(row).items() if k not in (at.param, "body")}
-        others |= {k: (v,) for k, v in _headers_of(row) if k.lower() not in _NO_URL_HEADERS}
-        others["body"] = (bytes(row["req_body"] or b"").decode("utf-8", "replace"),) if at.field != "req_body" else ()
-        for k, vs in others.items():
-            texts = [t.strip().strip('"') for v in vs for t in _levels(str(v))]
-            named = [m[1] for t in texts for m in _OTHER_URL.finditer(t)]
-            if _SERVER_FIELD.search(k.partition(":")[2] or k):          # backend=files.example, X-Forwarded-Host
-                named += [h for t in texts if _HOSTLIKE.fullmatch(h := re.split(r"[/\\]", t.lstrip("/\\"))[0])]
-            for h in named:
-                name = re.sub(r":\d*$", "", h.rpartition("@")[2])
-                if not same_host(name, host):
-                    return (f"{_scrub(k)[:40]} holds the address of another server, which may be where the file comes from: {REMOTE}. "
-                            f"Send the request without it")
-    return None
 
 
 # -- the requests ------------------------------------------------------------------------------------------------------------
@@ -420,6 +332,26 @@ def contents(body: bytes, os_name: str, segs) -> dict[str, dict[tuple, str]]:
                 if (r := _RUNS[k].match(inner)) and not inner[r.end():].strip() and _is(k, inner):
                     out[k].setdefault((view + "+base64", *_around(views[view], m.start(), m.end(), segs)), inner)
     return out
+
+
+# Any trace of one of the files, however the page shows it: one line, a table, a list. Only for "it is gone", never for "it is read".
+_TRACE = re.compile(r"\broot\W{1,20}(?:[x*!]\W{1,20})?0\b|\w:[x*!]{1,2}:\d{1,10}:|/nologin\b|/bin/(?:ba|da|z|a)?sh\b|"
+                    r"\b(?:PRETTY_NAME|VERSION_ID|ID_LIKE|VERSION_CODENAME|BUG_REPORT_URL|HOME_URL|ANSI_COLOR)\b|"
+                    r"16-bit app support|\[(?:fonts|mci|mci extensions|386enh)\]|\bicmp\W{1,20}1\b", re.I)
+_NEEDLES = (b"root:x:0:", b"root:*:0:", b"root::0:0:", b":/usr/sbin/nologin", b"PRETTY_NAME=", b"VERSION_ID=", b"for 16-bit app support")
+_PACKED = tuple({n.hex() for n in _NEEDLES} | {base64.b64encode(b"\0" * k + n)[(4 if k else 0):-4].decode().lower() for n in _NEEDLES for k in (0, 1, 2)})
+
+
+def traces(body: bytes) -> bool:
+    """Can something of one of the files still be in this answer? Read loosely on purpose: a page that shows the file in
+    another form than before is not repaired."""
+    if len(body) > MAX_BODY:
+        return True                                     # not all of it is read
+    text = body.decode("utf-8", "replace").replace("\0", "")
+    if any(_TRACE.search(t) for v in set(_views(text).values()) for t in (v, re.sub(r"<[^<>]*>", " ", v))):
+        return True
+    packed = re.sub(r"<[^<>]*>|\\[nr/]|[\s\"',:]+", "", text).lower().replace("0x", "").replace("\\x", "")
+    return any(n in packed for n in _PACKED)
 
 
 def same_machine(passwd: str, group: str) -> bool:

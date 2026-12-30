@@ -86,6 +86,9 @@ def _headers_of(row) -> list[tuple[str, str]]:
     return db.resend_headers(row["source"], hs) if "source" in row.keys() else hs
 
 
+MAX_DEPTH = 200
+
+
 def _json_keys(v: Any, prefix: str = "") -> list[str]:
     if isinstance(v, dict):
         out: list[str] = []
@@ -110,7 +113,12 @@ def _body_params(ctype: str, body: bytes) -> tuple[str, frozenset]:
         return "multipart", frozenset(re.findall(r'name="([^"]+)"', text))
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
+        return "raw", frozenset()
+    level = [data]
+    for _ in range(MAX_DEPTH):
+        level = [x for v in level if isinstance(v, (dict, list)) for x in (v.values() if isinstance(v, dict) else v)]
+    if level:                                            # nested deeper than can be walked: one opaque value
         return "raw", frozenset()
     if isinstance(data, (dict, list)):
         return "json", frozenset(_json_keys(data))

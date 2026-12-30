@@ -6,10 +6,12 @@ import codecs
 import html
 import json
 import re
+import time
 from typing import Optional
 from urllib.parse import unquote, unquote_plus
 
 from blackwall import db
+from blackwall.proof.base import Stop
 from blackwall.proof.flows import _body_params, _cookie_spans, _headers_of, _json_leaves, _params_of, _session_identity
 
 
@@ -47,7 +49,7 @@ def _request_variants(r) -> list[str]:
     try:
         out.add("\n".join(v for _, v in _json_leaves(json.loads(body))))
         out.add("\n".join(json.loads(v) if v.startswith('"') else v for _, v in _json_leaves(json.loads(body))))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         pass
     return [x.lower() for x in out]
 
@@ -135,15 +137,18 @@ def _carries(r, marker: str) -> bool:
 
 
 _PACKED = re.compile(r"[A-Za-z0-9+/_-]{16,}")
+_HEX = re.compile(r"(?:[0-9a-fA-F]{2}){12,}")
 
 
-def lines_sent(lines: set[str], a, owner_key: Optional[str], idents: list) -> Optional[int]:
-    """The id of a flow to the host / port of ``a`` whose request carries one of ``lines`` (raw, decoded, base64, or in a
-    compressed body), among the flows of ``_sent_rows``; 0 when it is one without an owner (not to be told which). None when
-    there is none."""
+def lines_sent(lines: set[str], a, owner_key: Optional[str], idents: list, deadline: float) -> Optional[int]:
+    """The id of a flow to the host / port of ``a`` whose request carries one of ``lines`` (raw, decoded, UTF-16, hex, base64 up
+    to twice, or in a compressed body), among the flows of ``_sent_rows``; 0 when it is one without an owner (not to be told which). None when
+    there is none. Raises Stop at ``deadline``: what was not read may hold one."""
     want = {x.lower() for x in lines}
 
     def carries(r) -> bool:
+        if time.monotonic() > deadline:
+            raise Stop("the time limit was reached while the agent's own requests were searched for the content")
         body = bytes(r["req_body"] or b"")
         plain, _enc, too_large = db.decode_body(body, _headers_of(r)) if body else (b"", None, False)
         if too_large:
@@ -152,11 +157,17 @@ def lines_sent(lines: set[str], a, owner_key: Optional[str], idents: list) -> Op
                      bytes(plain or b"").decode("utf-8", "replace")}:
             forms = _decodings(part) if any(c in part for c in "%\\+") else {part}
             forms |= {html.unescape(t) for t in forms if "&" in t}
-            for tok in {m for t in forms for m in _PACKED.findall(t)}:
-                t = tok.replace("-", "+").replace("_", "/")
-                t = t[:len(t) - (len(t) % 4 == 1)]
-                forms.add(base64.b64decode(t + "=" * (-len(t) % 4)).decode("utf-8", "replace"))
-            if any(x in f.lower() for f in forms for x in want):
+            new = forms
+            for _ in range(2):
+                found = {bytes.fromhex(m) for t in new for m in _HEX.findall(t)}
+                for tok in {m for t in new for m in _PACKED.findall(t)}:
+                    t = tok.replace("-", "+").replace("_", "/")
+                    t = t[:len(t) - (len(t) % 4 == 1)]
+                    found.add(base64.b64decode(t + "=" * (-len(t) % 4)))
+                new = {b.decode("utf-8", "replace") for b in found}
+                forms = forms | new
+            low = "\n".join(forms).replace("\0", "").lower()         # \0: UTF-16
+            if any(x in low for x in want):
                 return True
         return False
     cols = "id, method, url, req_headers, req_body"

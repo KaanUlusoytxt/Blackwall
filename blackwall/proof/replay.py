@@ -71,9 +71,9 @@ def _guard(proof: Optional[dict], rows: dict) -> Callable:
             return _other_target(row, sent)
         return who
     if kind == "file_read":
-        from blackwall.proof import fileread
+        from blackwall.proof import fileread, fileread_local
         at = fileread.locate(rows[proof["flow_id"]]).param
-        return lambda row, sent: (f"the value of {_scrub(at)}" if fileread.value_of(row, at) != fileread.value_of(sent, at)
+        return lambda row, sent: (f"the value of {_scrub(at)}" if fileread_local.value_of(row, at) != fileread_local.value_of(sent, at)
                                   else _other_target(row, sent))
     param, read = None, _plain_values
     if kind == "state_change":
