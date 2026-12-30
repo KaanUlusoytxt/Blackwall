@@ -515,7 +515,7 @@ def test_a_page_that_was_still_loading_is_no_fix(site, monkeypatch, slow):
     monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
     monkeypatch.setattr(headless, "QUIET_S", 1.0)
     late, free = [], threading.Event()
-    js = lambda text: lambda r: (free.wait(8) if r.path in late else None, (200, {"Content-Type": "text/javascript"}, text))[1]      # noqa: E731
+    js = lambda text: lambda r: (free.wait(60) if r.path in late else None, (200, {"Content-Type": "text/javascript"}, text))[1]      # noqa: E731
     site.pages |= {"/a.js": js("addEventListener('load', () => { const s = document.createElement('script'); s.src = '/b.js'; document.body.append(s) })"),
                    "/b.js": js(f"o.innerHTML = {Q}")}
     f = _reflected(site, lambda r: PAGE % '<b id=o></b><script src="/a.js"></script>')
