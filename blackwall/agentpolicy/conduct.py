@@ -243,7 +243,8 @@ def handed(values: Iterable[tuple[str, str]]) -> Found:
     """What a call says that only builds data for a later request (``serialized_build``): its addresses, judged as if they were sent."""
     fields = [Field("body", name, value) for name, value in values]
     with serialized.budget(MAX_COST):
-        return Found(places=tuple(dict.fromkeys(_places(_cleaned(fields + _unpacked(fields)[0])))))
+        inside, whole = _unpacked(fields)
+    return Found(places=tuple(dict.fromkeys(_places(_cleaned(fields + inside)))), unread=None if whole else _NOT_OPENED)
 
 
 def _read(kind: str, piece, look_inside: bool = True) -> Read:

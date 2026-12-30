@@ -135,7 +135,7 @@ Your own requests (the UI, the human token) are never judged or counted.
   `serialized_read` judge the command, fields and values already when the data is made, and the audit row names the command.
   A request asks for approval when such data cannot be read whole: more than 3 objects inside each other, 20,000 values
   (a PHP array counts itself, keys and values, so 9,999 entries) or 200,000 pickle opcodes, more than 1 MB of text once a pickle's repeated values are written out, or
-  a gzip of serialized data that unpacks to more than 256 KB, or more than 50 further PHP values one after the other. All serialized data of one request shares one
+  a gzip of serialized data that unpacks to more than 256 KB, more than 20 gzip members, or more than 50 further PHP values one after the other. All serialized data of one request shares one
   budget: 2 MB, counting what is unpacked and the texts found in it, with 5 bytes for each PHP value or opcode (each reading of it counts); one call (an Intruder list) has
   100 times that. Packed data that begins like something else (a large JSON text) does not ask, but a gzip that unpacks to more than 256 KB of plain Base64, hex or text without
   punctuation does: it could be another wrapping.

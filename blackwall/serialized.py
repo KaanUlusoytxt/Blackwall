@@ -857,6 +857,7 @@ def _unzip(d: bytes, wbits: int, most: int) -> Optional[bytes]:
         if not d:
             _spend(len(out))
             return out or None
+    _spend(len(out))
     raise _TooLarge(out, most)
 
 

@@ -513,6 +513,19 @@ def test_all_serialized_data_of_a_request_shares_one_budget(kind):
         assert found.unread and time.process_time() - start < 8          # (the tracing makes it several times slower)
 
 
+def test_a_gzip_of_many_members_costs_what_it_unpacks_to():
+    text = gzip.compress(b" !!a.b" * 36_000) + gzip.compress(b"") * 21
+    start = time.process_time()
+    assert _look(headers=[], body=" ".join(["x:"] + [_b64(text + bytes(i % 3)) for i in range(300)]).encode())[0].unread
+    assert time.process_time() - start < 2
+
+
+def test_what_is_built_from_too_much_is_not_taken_as_read():
+    heavy = [("a", _b64(gzip.compress(HEAVY["pickle"](i)))) for i in range(6)]
+    assert conduct.handed([*heavy, ("b", _b64(pickle.dumps({"u": "10.0.0.5"})))]).unread
+    assert not conduct.handed(heavy[:1]).unread
+
+
 def test_the_budget_says_the_same_whatever_was_read_before(monkeypatch):
     def body(*numbers) -> tuple:
         values = "&".join(f"a{n}={quote(_b64(gzip.compress(HEAVY['pickle'](n))))}" for n in numbers)
