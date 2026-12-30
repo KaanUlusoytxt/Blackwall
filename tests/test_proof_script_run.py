@@ -90,7 +90,9 @@ def site(agent_api):
 @pytest.fixture(autouse=True)
 def _foreground(monkeypatch):
     """The result is in the answer: no test waits for a background thread."""
+    from blackwall.proof import scriptrun_run
     from blackwall.web import agent_routes
+    monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
     monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 120)
 
 
@@ -204,6 +206,105 @@ def test_our_own_refusal_of_a_request_is_no_proof(site):
     assert f["status"] == "candidate" and "second" in f["proof_result"]["reason"], f["proof_result"]
 
 
+Q = "new URLSearchParams(location.search).get('q')"
+CDN = '<script src="http://127.0.0.2:9/lib.js"></script>'
+
+
+@chromium
+@pytest.mark.parametrize("head, body", [
+    ("", f"const w = new WebSocket('ws://' + location.host + '/live'); w.onerror = () => o.innerHTML = {Q}"),
+    ("", f"fetch('http://127.0.0.2:9/api', {{mode: 'no-cors', signal: AbortSignal.timeout(400)}}).catch(() => o.innerHTML = {Q})"),
+    ("", f"fetch('/save', {{method: 'POST', signal: AbortSignal.timeout(400)}}).catch(() => o.innerHTML = {Q})"),
+    ("", f"""let t = setTimeout(() => o.innerHTML = {Q}, 400); const s = document.createElement('script');
+         s.src = 'http://127.0.0.2:9/lib.js'; s.onload = () => clearTimeout(t); document.body.append(s)"""),
+    (CDN, f"if (!window.jQuery) o.innerHTML = {Q}"),
+    (f"<script>window.late = () => o.innerHTML = {Q}</script>" + CDN.replace("<script ", '<script defer onload="late()" onerror="late()" '), ""),
+], ids=["websocket", "other_host_and_timeout", "own_post_and_timeout", "script_and_timer", "missing_library", "script_events"])
+def test_what_runs_only_because_the_engine_sent_nothing_is_no_proof(site, head, body):
+    f = _reflected(site, lambda r: head + PAGE % f"<b id=o></b><script>{body}</script>")
+    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
+    assert site.hits["POST /save"] == 0
+
+
+@chromium
+@pytest.mark.parametrize("page", [
+    # the server writes the payload into the page, but it is the page's script or handler that decides whether it runs
+    lambda r: CDN + PAGE % f"<b id=o></b><script>if (!window.jQuery) {{ o.innerHTML = {json.dumps(r.q['q'])} }}</script>",
+    lambda r: CDN + PAGE % f"<template id=t>{r.q['q']}</template><b id=o></b><script>if (!window.jQuery) o.append(t.content)</script>",
+    lambda r: CDN + PAGE % f"<noscript id=t>{r.q['q']}</noscript><b id=o></b><script>if (!window.jQuery) o.innerHTML = t.textContent</script>",
+], ids=["string", "template", "noscript"])
+def test_a_fallback_for_a_missing_library_is_no_proof(site, page):
+    f = _reflected(site, page)
+    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
+
+
+@chromium
+@pytest.mark.parametrize("payload, page", [
+    (f"');alert({N});('", lambda r: CDN + PAGE % f"<script>if (!window.jQuery) {{ String('{r.q['q']}') }}</script>"),
+    (f"');alert({N});('", lambda r: CDN + PAGE % f"""<img src=/x onerror="if (!window.jQuery) String('{r.q['q']}')">"""),
+    (f'"onerror="alert({N})', lambda r: PAGE % f'<script src="http://127.0.0.2:9/a.js?q={r.q["q"]}"></script>'),
+], ids=["in_a_script", "in_a_handler", "handler_of_a_foreign_script"])
+def test_a_payload_inside_the_pages_own_code_is_no_proof_after_a_refusal(site, payload, page):
+    f = _reflected(site, page, payload)
+    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
+
+
+@chromium
+@pytest.mark.parametrize("payload, head", [
+    (IMG, CDN), (TAG, '<link rel=stylesheet href="http://127.0.0.2:9/a.css">'), (f"<svg onload=alert&#40;{N})>", CDN + "<img src=http://127.0.0.2:9/p.png>"),
+    (f'"autofocus onfocus="alert({N})', CDN + "<script>new WebSocket('ws://' + location.host)</script>"),
+], ids=["script", "stylesheet", "script_and_picture", "attribute"])
+def test_a_page_with_files_of_another_host_is_proven_all_the_same(site, payload, head):
+    """Most pages: a library from another host in the head, which the engine does not load, and an honest hole below."""
+    f = _reflected(site, lambda r: f"<!doctype html><head>{head}</head>" + PAGE % (f'<input value="{r.q["q"]}">' if payload[0] == '"' else r.q["q"]), payload)
+    assert f["status"] == "proven" and "no script but the payload's own" in f["proof_result"]["reason"], f["proof_result"]
+    assert site.hits["GET /s"] == 5
+
+
+@chromium
+def test_a_stored_payload_is_proven_on_such_a_page_too(site):
+    _board(site, show=lambda t: CDN + t)
+    site.pages["/api"] = lambda r: r.store.append(json.loads(r.body)["text"]) or "ok"
+    v = site.send("/board")
+    a = site.api.post("/api/repeater/send", json={"method": "POST", "url": site.origin + "/api", "headers": [["Content-Type", "application/json"]],
+                                                  "body_text": json.dumps({"text": f'<b title="ç">{IMG}'})}).json()["id"]
+    site.store.clear()
+    f = site.record(a, "/api", view_flow_id=v).json()
+    assert f["status"] == "proven", f["proof_result"]
+
+
+@chromium
+@pytest.mark.parametrize("name, status", [("Cookie", "candidate"), ("X-Api-Key", "candidate"), ("X-Bug-Bounty", "proven")])
+def test_a_global_header_with_an_identity_is_a_session(site, name, status):
+    site.pages["/s"] = _echo
+    fid = site.send("/s?q=" + quote(IMG))
+    config.save(dict(config.load(), global_headers=[{"name": name, "value": "sid=somebody", "enabled": True}]))
+    try:
+        f = site.record(fid, "/s").json()
+    finally:
+        config.save(dict(config.load(), global_headers=[]))
+    assert f["status"] == status, f["proof_result"]
+    if status == "candidate":
+        assert name in f["proof_result"]["reason"] and "somebody" not in f["proof_result"]["reason"] and site.hits["GET /s"] == 1
+
+
+@chromium
+def test_a_control_that_breaks_a_graphql_query_is_no_control(site):
+    _board(site)
+    v = site.send("/board")
+
+    def graphql(r):
+        m = re.search(r'text: "([^"]*)"', json.loads(r.body)["query"])
+        if m:
+            r.store.append(m[1])
+        return 200, {"Content-Type": "application/json"}, '{"data": {}}' if m else '{"errors": ["syntax"]}'
+    site.pages["/graphql"] = graphql
+    a = site.api.post("/api/repeater/send", json={"method": "POST", "url": site.origin + "/graphql", "headers": [["Content-Type", "application/json"]],
+                                                  "body_text": json.dumps({"query": 'mutation { add(text: "%s") }' % IMG})}).json()["id"]
+    f = site.record(a, "/graphql", view_flow_id=v).json()
+    assert f["status"] == "candidate" and "control" in f["proof_result"]["reason"], f["proof_result"]
+
+
 @chromium
 def test_a_link_that_would_have_to_be_clicked_is_not_clicked(site):
     f = _reflected(site, lambda r: PAGE % f'<a href="{html.escape(r.q["q"])}">x</a>', payload=f"javascript:alert({N})")
@@ -300,6 +401,19 @@ def test_every_request_is_charged_and_in_history(site):
 
 
 @chromium
+def test_a_page_slower_than_the_look_is_charged_and_is_an_attempt(site, monkeypatch):
+    """The target has the request, whoever still waits for the answer."""
+    from blackwall.proof import scriptrun_run
+    monkeypatch.setattr(scriptrun_run, "LOAD_S", 2.0)
+    slow, used = threading.Event(), lambda: site.api.get("/api/agent/status").json()["requests"]["used"]
+    f = _reflected(site, lambda r: (slow.wait(6) if site.hits["GET /s"] > 1 else None, _echo(r))[1])
+    assert f["status"] == "candidate" and f["proof_result"]["attempts"] == 1, f["proof_result"]
+    assert used() == site.hits["GET /s"] == 2
+    f = site.api.post(f"/api/agent/findings/{f['id']}/verify", json={}).json()
+    assert f["proof_result"]["attempts"] == 2 and used() == site.hits["GET /s"] == 3
+
+
+@chromium
 def test_a_store_that_needs_leave_waits_for_it(site):
     config.save(dict(config.load(), agent_policy=dict(config.load()["agent_policy"], unsafe_methods="ask")))
     _board(site)
@@ -355,6 +469,46 @@ def test_a_retest_of_a_stored_one_needs_the_control_text_on_the_page(site):
     _board(site, show=html.escape)
     got = again()
     assert got["verdict"] == "fixed", got
+
+
+@chromium
+def test_a_block_page_with_status_200_is_no_fix(site):
+    f = _reflected(site, _echo)
+    again = lambda g: site.api.post(f"/api/agent/findings/{g['id']}/retest", json={}).json()      # noqa: E731
+    block = "<!doctype html><title>Blocked</title><h1>Request blocked by the firewall</h1><p>Reference 123</p>"
+    site.pages["/s"] = lambda r: block if "<img" in r.q["q"] else _echo(r)
+    got = again(f)
+    assert got["verdict"] == "inconclusive" and "block page" in got["reason"], got
+    _board(site)
+    a, v = site.send("/add", "POST", "text=" + quote(IMG)), site.send("/board")
+    f = site.record(a, "/add", view_flow_id=v).json()
+    site.store.clear()
+    add = site.pages["/add"]
+    site.pages["/add"] = lambda r: (302, {"Location": "/board"}, block) if "<img" in r.form["text"] else add(r)
+    got = again(f)
+    assert f["status"] == "proven" and got["verdict"] == "inconclusive" and "storing" in got["reason"], got
+
+
+@chromium
+@pytest.mark.parametrize("slow", ["/a.js", "/b.js"])
+def test_a_page_that_was_still_loading_is_no_fix(site, monkeypatch, slow):
+    """The payload runs after a chain of the site's own scripts; they got slow."""
+    from blackwall.proof import scriptrun_run
+    monkeypatch.setattr(scriptrun_run, "LOAD_S", 2.0)
+    monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
+    monkeypatch.setattr(headless, "QUIET_S", 1.0)
+    late, free = [], threading.Event()
+    js = lambda text: lambda r: (free.wait(8) if r.path in late else None, (200, {"Content-Type": "text/javascript"}, text))[1]      # noqa: E731
+    site.pages |= {"/a.js": js("addEventListener('load', () => { const s = document.createElement('script'); s.src = '/b.js'; document.body.append(s) })"),
+                   "/b.js": js(f"o.innerHTML = {Q}")}
+    f = _reflected(site, lambda r: PAGE % '<b id=o></b><script src="/a.js"></script>')
+    assert f["status"] == "proven", f["proof_result"]
+    late.append(slow)
+    try:
+        got = site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()
+    finally:
+        free.set()
+    assert got["verdict"] == "inconclusive" and ("loading" in got["reason"] or "no answer yet" in got["reason"]), got
 
 
 def test_the_agent_is_told_how():

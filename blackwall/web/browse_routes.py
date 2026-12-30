@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from collections import Counter
 from typing import Any, Callable, Literal, Optional
@@ -24,6 +25,7 @@ MAX_PAGE_REQUESTS = 80
 MAX_STEPS = 10
 MAX_ELEMENTS = 60
 MAX_TEXT = 20000
+MAX_OUT = 100_000               # characters of the whole answer
 SEND_TIMEOUT_S = 20.0
 
 
@@ -63,10 +65,23 @@ def as_repeater(r: headless.Request, timeout: float) -> RepeaterRequest:
                            use_jar=False, timeout=timeout)
 
 
-def page_fetch(allowed: Optional[list[str]], count: Counter, over: Callable[[], str],
+class Tally:
+    """How many requests of a page went out. Counted just before the send: the target has a request whose answer nobody waits for."""
+
+    def __init__(self) -> None:
+        self.sent = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, n: int) -> None:
+        with self._lock:
+            self.sent += n
+
+
+def page_fetch(allowed: Optional[list[str]], count: Callable[[int], None], over: Callable[[], str],
                paid: bool = False) -> Callable[[headless.Request], headless.Answer]:
     """Sends what a page asks for by the rules of ``send_request``, each request judged by itself, and at the pace of the
-    automated tools (a page asks for many things at once). ``over``: a text when the page is gone and nothing more is sent.
+    automated tools (a page asks for many things at once). ``count`` gets 1 right before a send, -1 when that did certainly
+    not go out. ``over``: a text when the page is gone and nothing more is sent.
     ``paid``: a proof's own page, judged and charged with the proof."""
     def fetch(r: headless.Request) -> headless.Answer:
         host = httpx.URL(r.url).host
@@ -86,21 +101,18 @@ def page_fetch(allowed: Optional[list[str]], count: Counter, over: Callable[[], 
             raise headless.Refused(why)
         if key:
             agentpolicy.goals.sending(key, 1)
+        count(1)
+        r.sending()
         try:
             detail = send_for_page(m)
         except HTTPException as exc:
             if exc.status_code in (403, 404):       # before anything was sent
                 give_back()
-            else:
-                count["sent"] += 1
+                count(-1)
             raise headless.Refused(str(getattr(exc, "detail_en", "") or exc.detail)) from exc
-        except BaseException:
-            count["sent"] += 1
-            raise
         finally:
             if key:
                 agentpolicy.goals.sending(key, -1)
-        count["sent"] += 1
         return answer_of(detail)
 
     def guarded(r: headless.Request) -> headless.Answer:
@@ -128,7 +140,7 @@ def _grouped(rows: list[dict]) -> tuple[list[dict], int]:
     n: Counter = Counter()
     first: dict[tuple, str] = {}
     for r in rows:
-        at = headless.host_of(r["url"]) or r["url"][:60], r["reason"]
+        at = headless.host_of(r["url"])[:255] or r["url"][:60], r["reason"]
         n[at] += 1
         first.setdefault(at, r["url"])
     out = [{"host": h, "requests": k, "reason": why[:600], "url": first[h, why][:300]} for (h, why), k in n.most_common(15)]
@@ -158,7 +170,7 @@ def api_browse(b: BrowseIn):
 
     def stopped() -> str:
         return "another project was opened" if project.changed() else agentpolicy.over(key) if key else ""
-    count: Counter = Counter()
+    count = Tally()
     try:
         with project.bound():
             h = headless.Headless(page_fetch(b.allowed_hosts, count, lambda: h.over()), total_s=TOTAL_S, max_requests=MAX_PAGE_REQUESTS, stopped=stopped)
@@ -172,9 +184,23 @@ def api_browse(b: BrowseIn):
     except cdp.CDPError as exc:
         raise HTTPException(502, f"Browser error: {exc}")
     finally:
-        agentpolicy.audit_page(b.url, count["sent"])
-    out["requests_sent"] = count["sent"]
-    return _masked(out)
+        agentpolicy.audit_page(b.url, count.sent)
+    out["requests_sent"] = count.sent
+    return _bounded(_masked(out))
+
+
+def _bounded(out: dict) -> dict:
+    """At most ``MAX_OUT`` characters: the longest list gives up its last rows, and ``cut`` says how many."""
+    cut: Counter = Counter()
+    while len(json.dumps(out, ensure_ascii=False, default=str)) > MAX_OUT:
+        name = max((k for k, v in out.items() if isinstance(v, list) and v), default="",
+                   key=lambda k: len(json.dumps(out[k], ensure_ascii=False, default=str)))
+        if not name:
+            break
+        keep = len(out[name]) * 3 // 4
+        cut[name] += len(out[name]) - keep
+        out[name] = out[name][:keep]
+    return out | ({"cut": dict(cut)} if cut else {})
 
 
 def _masked(out: dict) -> dict:
@@ -235,7 +261,7 @@ def _visit(h: headless.Headless, b: BrowseIn, cookies: Any, out: dict) -> None:
 def _seen(h: headless.Headless, out: dict) -> dict:
     rows, more = _grouped(h.blocked)
     asked = [a for a in dict.fromkeys(h.dead_end.asked)]
-    got: dict[str, Any] = {"requests": h.requests, "blocked": rows, "console": h.console, "dialogs": h.dialogs, "popups": h.popups}
+    got: dict[str, Any] = {"requests": [*h.requests, *({**w, "error": "no answer when the page was closed"} for w in h.waiting())], "blocked": rows, "console": h.console, "dialogs": h.dialogs, "popups": h.popups}
     if more:
         got["blocked_more"] = more
     if asked:

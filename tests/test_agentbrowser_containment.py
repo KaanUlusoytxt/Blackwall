@@ -3,6 +3,7 @@ the robustness fixes (event marks, JS dialogs, viewport bounds, forget, log rota
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 
 import pytest
@@ -345,6 +346,46 @@ def test_marks_are_absolute_beyond_5000_events(monkeypatch, tmp_path):
     assert len(b.events_since(0)[0]) == cdp.MAX_EVENTS
     got, m2 = b.wait_events(new, 0.05)
     assert got == [] and m2 == new
+    # ... and what they weigh together is limited too; the newest stays, however large
+    for size in (cdp.MAX_EVENT_BYTES // 2, cdp.MAX_EVENT_BYTES // 2 + 1, 10, cdp.MAX_EVENT_BYTES * 2):
+        b._push({"method": "Big", "params": {"n": size}}, size)
+        assert b._events[-1]["params"]["n"] == size and b._weight == sum(b._sizes) and len(b._sizes) == len(b._events)
+    assert len(b._events) == 1 and b.mark() == new + 4 and len(b.events_since(new + 3)[0]) == 1
+    b.close()
+
+
+def test_a_long_text_of_the_page_is_cut_when_it_arrives(tmp_path, monkeypatch):
+    import os
+    import subprocess
+
+    class P:
+        returncode = None
+        def poll(self): return None
+        def wait(self, timeout=None): ...
+        def kill(self): ...
+    monkeypatch.setattr(subprocess, "Popen", lambda args, **k: P())
+    monkeypatch.setattr(cdp.Browser, "call", lambda self, *a, **k: {})
+    b = cdp.Browser(None, binary="/x", profile_dir=str(tmp_path / "p"))
+    r, w = os.pipe()
+    b._reader_thread.join(5)
+    b._r.close()
+    b._r = os.fdopen(r, "rb", buffering=0)
+    big = "x" * 300_000
+
+    def write():
+        for m in ({"method": "Runtime.consoleAPICalled", "params": {"args": [{"value": big}]}},
+                  {"method": "Fetch.requestPaused", "params": {"postData": big}}, {"method": "Page.loadEventFired"}):
+            data = json.dumps(m).encode() + b"\0"
+            while data:
+                data = data[os.write(w, data):]
+        os.close(w)
+    t = threading.Thread(target=write)
+    t.start()
+    b._reader()
+    t.join()
+    said, paused, load = b._events
+    assert len(said["params"]["args"][0]["value"]) == cdp.MAX_PAGE_WORDS and paused["params"]["postData"] == big
+    assert load["method"] == "Page.loadEventFired" and b._weight < 400_000
     b.close()
 
 

@@ -15,6 +15,7 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -25,6 +26,9 @@ from blackwall import browser, paths
 
 
 MAX_EVENTS = 5000             # kept events; marks are absolute sequence numbers, so trimming is safe
+MAX_EVENT_BYTES = 64 * 1024 * 1024      # ... and what they may weigh together, as the browser wrote them
+MAX_PAGE_WORDS = 20000        # characters kept of one text a page says by itself (console, exception, dialog)
+_PAGE_WORDS = frozenset({"Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Page.javascriptDialogOpening"})
 COLD_START_TIMEOUT = 90.0     # seconds the first answer may take (cold start)
 
 
@@ -109,6 +113,28 @@ def _whole_text(value: Any) -> Any:
     return value
 
 
+def _short_texts(value: Any) -> Any:
+    """``value`` with every text in it cut to ``MAX_PAGE_WORDS``."""
+    if isinstance(value, str):
+        return value[:MAX_PAGE_WORDS]
+    if isinstance(value, list):
+        return [_short_texts(v) for v in value]
+    if isinstance(value, dict):
+        return {k[:MAX_PAGE_WORDS]: _short_texts(v) for k, v in value.items()}
+    return value
+
+
+def _delete_profile(path: str) -> None:
+    """Helper processes of a browser that was killed go on writing for a moment, and put a folder back that was just deleted."""
+    end = time.monotonic() + 5
+    while True:
+        shutil.rmtree(path, ignore_errors=True)
+        time.sleep(0.05)
+        if not os.path.lexists(path) or time.monotonic() > end:
+            return
+        time.sleep(0.1)
+
+
 def _proxy_host(proxy: str) -> str:
     """Host part of a ``--proxy-server`` value (``[scheme://]host:port``)."""
     hostport = proxy.split("://", 1)[-1].split("/", 1)[0]
@@ -133,13 +159,15 @@ class Browser:
     def __init__(self, proxy: Optional[str] = None, *, binary: Optional[str] = None,
                  extra_args: Optional[list[str]] = None, timeout: float = 20.0,
                  headless: bool = True, profile_dir: Optional[str] = None,
-                 isolate_services: bool = True, spki: Optional[str] = None, dismiss_dialogs: bool = False) -> None:
+                 isolate_services: bool = True, spki: Optional[str] = None, dismiss_dialogs: bool = False,
+                 start_timeout: Optional[float] = None) -> None:
         """``headless=False`` opens a visible window (user and agent share it); ``profile_dir``
         makes the profile persistent (kept on close); ``isolate_services=False`` sends the
         browser's Google service hosts through the proxy too instead of blocking them.
         ``spki`` (base64 SHA-256 of the mitmproxy CA's public key) trusts only that CA instead
         of ignoring every certificate error. ``dismiss_dialogs`` answers every JavaScript dialog at once
-        (nobody sits in front of a scan; an open dialog freezes the page until it is answered)."""
+        (nobody sits in front of a scan; an open dialog freezes the page until it is answered).
+        ``start_timeout``: the longest wait for the browser's first answer (else ``COLD_START_TIMEOUT`` or more)."""
         self.dismiss_dialogs = dismiss_dialogs
         self.binary = binary or browser.find_browser()
         if not self.binary:
@@ -229,8 +257,20 @@ class Browser:
                 if not os.path.lexists(os.path.join(tools, name)):
                     os.symlink(nothing, os.path.join(tools, name))
             env["PATH"] = tools + os.pathsep + env.get("PATH", os.defpath)
-        self.proc = subprocess.Popen(args, env=env, close_fds=False, preexec_fn=child_fds,
-                                     stdin=subprocess.DEVNULL, stdout=self._log, stderr=self._log)
+        # A browser of ours alone is a process group of its own: a page's process that is busy in a loop outlives it otherwise.
+        self._group = headless and not self.persistent
+        try:
+            self.proc = subprocess.Popen(args, env=env, close_fds=False, preexec_fn=child_fds, start_new_session=self._group,
+                                         stdin=subprocess.DEVNULL, stdout=self._log, stderr=self._log)
+        except BaseException as exc:            # not a program, no memory, ...: nothing of it stays
+            for fd in (to_child_r, to_child_w, from_child_r, from_child_w):
+                os.close(fd)
+            self._log.close()
+            if not self.persistent:
+                shutil.rmtree(self.profile, ignore_errors=True)
+            if isinstance(exc, (OSError, subprocess.SubprocessError)):
+                raise CDPError(f"browser did not start: {exc}") from exc
+            raise
         _running.add(self)
         os.close(to_child_r)
         os.close(from_child_w)
@@ -241,6 +281,8 @@ class Browser:
         self._pending: dict[int, dict] = {}
         self._waiting: set[int] = set()     # calls someone still waits for; a later answer is dropped
         self._events: list[dict] = []
+        self._sizes: list[int] = []         # of the events, in bytes
+        self._weight = 0                    # their sum
         self._base = 0      # absolute sequence number of _events[0]: marks stay valid after trimming
         self._cond = threading.Condition()
         self._closed = False
@@ -251,7 +293,7 @@ class Browser:
         # to answer before the first real command, and say why if it does not.
         started = time.monotonic()
         try:
-            self.call("Browser.getVersion", timeout=max(COLD_START_TIMEOUT, timeout))
+            self.call("Browser.getVersion", timeout=start_timeout or max(COLD_START_TIMEOUT, timeout))
             # No downloads: a page (or the agent's browser_eval) could otherwise write files into the
             # user's ~/Downloads without asking (<a download> on a Blob / data: URL, an attachment).
             # Browser-wide, so every tab and popup of this browser is covered. A browser that cannot
@@ -267,7 +309,7 @@ class Browser:
 
     # -- transport ------------------------------------------------------------------
     def _reader(self) -> None:
-        buf = b""
+        parts: list[bytes] = []                 # of a message whose end has not come
         while True:
             try:
                 chunk = self._r.read(65536)
@@ -278,18 +320,25 @@ class Browser:
                     self._closed = True
                     self._cond.notify_all()
                 return
-            buf += chunk
-            while b"\0" in buf:
-                raw, buf = buf.split(b"\0", 1)
+            *whole, rest = chunk.split(b"\0")
+            for piece in whole:
+                raw = b"".join([*parts, piece])
+                parts = []
                 try:
                     msg = json.loads(raw)
                 except ValueError:
                     continue
+                size = len(raw)
+                if size > MAX_PAGE_WORDS and msg.get("method") in _PAGE_WORDS:
+                    msg = _short_texts(msg)
+                    size = min(size, len(json.dumps(msg)))
                 if b"\\ud" in raw.lower():       # an escaped surrogate: a half emoji, or a whole one
                     msg = _whole_text(msg)
-                self._push(msg)
+                self._push(msg, size)
                 if self.dismiss_dialogs and msg.get("method") == "Page.javascriptDialogOpening":
                     self._dismiss(msg)
+            if rest:
+                parts.append(rest)
 
     def _dismiss(self, ev: dict) -> None:
         """Answer a dialog without waiting for the reply: this runs in the thread that reads the replies. "Leave
@@ -302,16 +351,23 @@ class Browser:
             with contextlib.suppress(OSError, ValueError):       # the browser is gone
                 self._w.write(json.dumps(msg).encode("utf-8") + b"\0")
 
-    def _push(self, msg: dict) -> None:
+    def _push(self, msg: dict, size: int = 0) -> None:
         with self._cond:
             if "id" in msg:
                 if msg["id"] in self._waiting:
                     self._pending[msg["id"]] = msg
             else:
                 self._events.append(msg)
-                if len(self._events) > MAX_EVENTS:
-                    drop = len(self._events) - MAX_EVENTS
-                    del self._events[:drop]
+                self._sizes.append(size)
+                self._weight += size
+                drop = max(0, len(self._events) - MAX_EVENTS)
+                left = self._weight - sum(self._sizes[:drop])
+                while left > MAX_EVENT_BYTES and drop < len(self._events) - 1:      # (the newest one always stays)
+                    left -= self._sizes[drop]
+                    drop += 1
+                if drop:
+                    self._weight = left
+                    del self._events[:drop], self._sizes[:drop]
                     self._base += drop
             self._cond.notify_all()
 
@@ -413,7 +469,11 @@ class Browser:
         try:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            self.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=5)
+        if self._group:
+            self.kill()             # what is left of it
         # The browser is gone, so the reader sees the end of the pipe: let it finish before its file is closed.
         self._reader_thread.join(timeout=2)
         with self._lock:      # not under a call() of another thread that is writing right now
@@ -423,8 +483,15 @@ class Browser:
             with contextlib.suppress(OSError):
                 f.close()
         if not self.persistent:
-            shutil.rmtree(self.profile, ignore_errors=True)
+            _delete_profile(self.profile)
         _running.discard(self)
+
+    def kill(self) -> None:
+        with contextlib.suppress(OSError):          # nothing is left
+            if self._group:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            else:
+                self.proc.kill()
 
     def alive(self) -> bool:
         return self.proc.poll() is None and not self._closed

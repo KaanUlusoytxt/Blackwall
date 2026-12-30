@@ -32,6 +32,9 @@ WORKERS = 6                     # requests of one page sent at the same time, as
 MAX_PAGE_BODY = 8 * 1024 * 1024
 QUIET_S = 6.0                   # the longest wait for a page to stop asking for things, after its load and after each step
 HOLD_S = 5.0                    # after the deadline: the browser is killed, whatever it is doing
+LATE_S = 1.0                    # a request the engine kept waiting longer than this was answered late because of us
+NEAR_S = 0.05                   # two reports of the browser this close to each other may come in the wrong order
+MAX_URL, MAX_WORD = 2000, 40    # characters kept of an address, and of a method, as the page made them
 SKIPPED_TYPES = ("Font", "Media")           # they show nothing to a reader of text and cost a request each
 _NOT_PASSED = frozenset({"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"})
 _slots = threading.BoundedSemaphore(MAX_AT_ONCE)
@@ -51,6 +54,7 @@ class Request(NamedTuple):
     headers: list[tuple[str, str]]
     body: Optional[bytes]
     kind: str                   # CDP resource type: Document, Script, XHR, ...
+    sending: Callable[[], None] = lambda: None      # ``fetch`` says with it: the next thing that happens is the send
 
 
 class Answer(NamedTuple):
@@ -65,6 +69,7 @@ class DeadEnd:
 
     def __init__(self) -> None:
         self.asked: list[str] = []
+        self.first: Optional[float] = None      # when something was asked for the first time
         self._free = threading.BoundedSemaphore(32)
         self._sock = socket.socket()
         self._sock.bind(("127.0.0.1", 0))
@@ -88,8 +93,10 @@ class DeadEnd:
             with conn, contextlib.suppress(OSError):
                 conn.settimeout(5)
                 words = conn.recv(4096).split(b"\r\n", 1)[0].decode("latin-1").split(" ")
-                if len(words) > 1 and len(self.asked) < 50:     # (an idle preconnect says nothing)
-                    self.asked.append(" ".join(words[:2])[:300])
+                if len(words) > 1:                              # (an idle preconnect says nothing)
+                    self.first = self.first or time.monotonic()
+                    if len(self.asked) < 50:
+                        self.asked.append(" ".join(words[:2])[:300])
                 conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         finally:
             self._free.release()
@@ -122,12 +129,14 @@ STATE_JS = r"""
   const cut = (s, n) => { s = String(s || "").replace(/\s+/g, " ").trim(); return s.length > n ? s.slice(0, n) + "…" : s; };
   const one = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (e) { return false; } };
   const path = (e) => {
-    if (e.id && one("#" + CSS.escape(e.id))) return "#" + CSS.escape(e.id);
+    const id = (n) => typeof n.id === "string" && n.id && n.id.length <= 200 && one("#" + CSS.escape(n.id)) ? "#" + CSS.escape(n.id) : "";
+    if (id(e)) return id(e);
     const name = e.getAttribute("name"), tag = e.localName;
-    if (name && one(`${tag}[name=${JSON.stringify(name)}]`)) return `${tag}[name=${JSON.stringify(name)}]`;
+    if (name && name.length <= 200 && tag.length <= 60 && one(`${tag}[name=${JSON.stringify(name)}]`)) return `${tag}[name=${JSON.stringify(name)}]`;
     const parts = [];
     for (let n = e; n && n.nodeType === 1 && parts.length < 12; n = n.parentElement) {
-      if (n.id && one("#" + CSS.escape(n.id))) { parts.unshift("#" + CSS.escape(n.id)); break; }
+      if (id(n)) { parts.unshift(id(n)); break; }
+      if (n.localName.length > 60) { parts.unshift(n.parentElement ? `:nth-child(${[...n.parentElement.children].indexOf(n) + 1})` : "*"); continue; }
       const same = n.parentElement ? [...n.parentElement.children].filter((c) => c.localName === n.localName) : [n];
       parts.unshift(CSS.escape(n.localName) + (same.length > 1 ? `:nth-of-type(${same.indexOf(n) + 1})` : ""));
     }
@@ -140,7 +149,7 @@ STATE_JS = r"""
     const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
     if (!r.width || !r.height || cs.visibility === "hidden") continue;
     if (items.length >= maxItems) { more++; continue; }
-    const o = { tag: e.localName, selector: path(e) };
+    const o = { tag: cut(e.localName, 60), selector: path(e) };
     for (const k of ["type", "name", "placeholder", "href"]) { const v = e.getAttribute(k); if (v) o[k] = cut(v, 200); }
     const text = cut(e.innerText || e.getAttribute("aria-label") || e.getAttribute("title"), 80);
     if (text) o.text = text;
@@ -148,9 +157,31 @@ STATE_JS = r"""
     items.push(o);
   }
   const text = document.body ? document.body.innerText : "";
-  return { url: location.href, title: cut(document.title, 200), text: text.slice(0, maxText), chars: text.length,
+  return { url: location.href.slice(0, 2000), title: cut(document.title, 200), text: text.slice(0, maxText), chars: text.length,
            elements: items, more, frames: [...document.querySelectorAll("iframe, frame")].slice(0, 20).map((f) => cut(f.src || "(srcdoc)", 300)) };
 })(%d, %d)
+"""
+
+
+# The script a page's own markup holds around a text of ours: whole handlers (``onerror=...``) and whole inline scripts. The page
+# is only parsed, in a document that runs and loads nothing. Left out: what a parser with scripting does not make an element of
+# (noscript, template), and handlers that our treatment of a request could start (of things that load a file of their own).
+SPOTS_JS = r"""
+((data, charset, type, literal) => {
+  const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0)), out = new Set(), E = Element.prototype;
+  let text;
+  try { text = new TextDecoder(charset).decode(bytes); } catch (e) { text = new TextDecoder().decode(bytes); }
+  const doc = new DOMParser().parseFromString(text, type);
+  for (const e of Document.prototype.querySelectorAll.call(doc, "*")) {
+    if (E.closest.call(e, "noscript, template")) continue;
+    const tag = Object.getOwnPropertyDescriptor(E, "localName").get.call(e), get = (n) => E.getAttribute.call(e, n) || "";
+    if (tag === "script" && e.textContent.includes(literal)) out.add(e.textContent);
+    if (/^(script|link|style|iframe|frame|object|embed)$/.test(tag)) continue;
+    for (const n of E.getAttributeNames.call(e))
+      if (/^on/i.test(n) && !/^onsecuritypolicyviolation$/i.test(n) && !(/^(img|image|input)$/.test(tag) && /^onload/i.test(n)) && get(n).includes(literal)) out.add(get(n));
+  }
+  return [...out].slice(0, 20);
+})
 """
 
 
@@ -174,6 +205,9 @@ class Headless:
         self.calls: list[dict] = []             # of the binding: {payload, origin}, the origin as the browser says it
         self.ended = ""                         # why the visit was broken off
         self.asked = 0
+        self.loaded = False                     # the page said it has loaded
+        self._sends: list[dict] = []            # every request handed to ``fetch``: {url, method, kind, asked, sent, done}
+        self._unsent: Optional[tuple[float, str]] = None        # the first request the site never got from us, or not whole
         self._context = contextvars.copy_context()
         self._lock = threading.Lock()
         self._done = threading.Event()
@@ -198,7 +232,8 @@ class Headless:
         return self
 
     def _start(self) -> None:
-        self.b = cdp.Browser(self.dead_end.address, timeout=max(5.0, self.left()), dismiss_dialogs=True)
+        self.b = cdp.Browser(self.dead_end.address, timeout=max(5.0, self.left()), dismiss_dialogs=True,
+                             start_timeout=max(5.0, self.left()))
         self._killer = threading.Timer(max(0.0, self.left()) + HOLD_S, self._kill)
         self._killer.daemon = True
         self._killer.start()
@@ -223,8 +258,7 @@ class Headless:
     def _kill(self) -> None:
         self.ended = self.ended or "out of time"
         if self.b is not None:
-            with contextlib.suppress(OSError):
-                self.b.proc.kill()
+            self.b.kill()
 
     def close(self) -> None:
         self._done.set()
@@ -250,6 +284,23 @@ class Headless:
     def over(self) -> str:
         """Why nothing more may be sent for this page ("" = it is still open)."""
         return self.ended or ("the page was closed" if self._done.is_set() else "")
+
+    def waiting(self) -> list[dict]:
+        """What was sent and has no answer yet."""
+        with self._lock:
+            return [{k: s[k] for k in ("method", "url", "kind")} for s in self._sends if s["sent"] and not s["done"]]
+
+    def doubt(self, at: float) -> str:
+        """What the page may have done at ``at`` only because of us: a request before it that was not sent, that failed, or that
+        the engine kept waiting. "" = nothing of ours came before it."""
+        first = [self._unsent] if self._unsent else []
+        if self.dead_end.first:
+            first.append((self.dead_end.first, "a connection that is not possible in this browser"))
+        with self._lock:
+            for s in self._sends[1:]:                   # (while the page itself was waiting, nothing ran)
+                if (s["sent"] or s["done"] or at) - s["asked"] > LATE_S:
+                    first.append((s["asked"] + LATE_S, f"a request that the engine kept waiting: {s['url'][:200]}"))
+        return next((why for t, why in sorted(first) if t <= at + NEAR_S), "")
 
     def left(self) -> float:
         return self.deadline - time.monotonic()
@@ -287,9 +338,10 @@ class Headless:
             if t.get("type") == "page" and t.get("openerId"):       # a window a click opened: reported, not followed
                 self.b.call("Target.closeTarget", {"targetId": t["targetId"]}, timeout=3)
         elif method == "Page.windowOpen":
-            self._keep(self.popups, str(p.get("url") or ""), 10)
+            self._keep(self.popups, str(p.get("url") or "")[:MAX_URL], 10)
+            self._not_sent("a window that was not opened")
         elif method == "Page.javascriptDialogOpening":
-            self._keep(self.dialogs, {"type": p.get("type"), "message": str(p.get("message") or "")[:500], "url": p.get("url")}, 20)
+            self._keep(self.dialogs, {"type": p.get("type"), "message": str(p.get("message") or "")[:500], "url": str(p.get("url") or "")[:MAX_URL]}, 20)
         elif method == "Runtime.consoleAPICalled":
             words = [str(a.get("value", a.get("description", a.get("unserializableValue", a.get("type"))))) for a in p.get("args") or ()]
             self._keep(self.console, {"level": p.get("type"), "text": " ".join(words)[:500]}, 40)
@@ -300,9 +352,10 @@ class Headless:
             self._block(str(p.get("url")), "WebSocket", "WebSocket connections are not possible in this browser")
         elif method == "Runtime.executionContextCreated":
             c = p.get("context") or {}
-            self._worlds[session, c.get("id")] = str(c.get("origin"))
+            self._worlds[session, c.get("id")] = str(c.get("origin"))[:MAX_URL]
         elif method == "Runtime.bindingCalled" and p.get("name") == self.binding:
-            self._keep(self.calls, {"payload": str(p.get("payload")), "origin": self._worlds.get((session, p.get("executionContextId")))}, 200)
+            self._keep(self.calls, {"payload": str(p.get("payload"))[:MAX_URL], "at": time.monotonic(),
+                                    "origin": self._worlds.get((session, p.get("executionContextId")))}, 200)
 
     @staticmethod
     def _keep(rows: list, row: Any, most: int) -> None:
@@ -320,9 +373,16 @@ class Headless:
         finally:
             self.b.call("Runtime.runIfWaitingForDebugger", {}, new, timeout=3)
 
-    def _block(self, url: str, kind: str, reason: str) -> None:
+    def _not_sent(self, what: str, at: Optional[float] = None) -> None:
+        at = at or time.monotonic()
         with self._lock:
-            self._keep(self.blocked, {"url": url, "kind": kind, "reason": reason}, 200)
+            if self._unsent is None or at < self._unsent[0]:
+                self._unsent = at, what
+
+    def _block(self, url: str, kind: str, reason: str, at: Optional[float] = None) -> None:
+        self._not_sent(f"a request that the engine did not send ({kind} {url[:200]})", at)
+        with self._lock:
+            self._keep(self.blocked, {"url": url[:MAX_URL], "kind": kind, "reason": reason}, 200)
 
     def _paused(self, p: dict, session: Optional[str]) -> None:
         r, rid, kind = p["request"], p["requestId"], str(p.get("resourceType"))
@@ -348,9 +408,14 @@ class Headless:
         elif r.get("hasPostData") and (parts or body is None):
             self._block(url, kind, "its body is a file or a stream, which cannot be read here")
             return self._refuse(rid, session)
-        req = Request(str(r["method"]), url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind)
+        note: dict[str, Any] = {"url": url[:MAX_URL], "method": str(r["method"])[:MAX_WORD], "kind": kind,
+                                "asked": time.monotonic(), "sent": None, "done": None}
+        req = Request(str(r["method"]), url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind,
+                      lambda: note.update(sent=time.monotonic()))
+        with self._lock:
+            self._sends.append(note)
         try:
-            job = self._pool.submit(self._context.copy().run, self._serve, req, rid, session)
+            job = self._pool.submit(self._context.copy().run, self._serve, req, rid, session, note)
         except RuntimeError:                    # closing
             return None
         with self._lock:
@@ -365,23 +430,27 @@ class Headless:
         with contextlib.suppress(cdp.CDPError):
             self.b.call("Fetch.failRequest", {"requestId": rid, "errorReason": reason}, session, timeout=5)
 
-    def _serve(self, req: Request, rid: str, session: Optional[str]) -> None:
-        row = {"method": req.method, "url": req.url, "kind": req.kind}
+    def _serve(self, req: Request, rid: str, session: Optional[str], note: dict) -> None:
+        row = {k: note[k] for k in ("method", "url", "kind")}
         try:
             if why := self.over():
                 raise Refused(why)
             a = self.fetch(req)
         except Refused as exc:
-            self._block(req.url, req.kind, str(exc))
+            note["done"] = time.monotonic()
+            self._block(req.url, req.kind, str(exc), note["asked"])
             return self._refuse(rid, session)
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the browser gets no answer and the page goes on
+            note["done"] = time.monotonic()
+            self._not_sent(f"a request without an answer ({req.kind} {req.url[:200]})")
             with self._lock:
                 self.requests.append(row | {"error": f"{type(exc).__name__}: {exc}"[:300]})
             return self._refuse(rid, session, "Failed")
+        note["done"] = time.monotonic()
         with self._lock:
             self.requests.append(row | {"status": a.status, "flow_id": a.flow_id})
         if len(a.body) > MAX_PAGE_BODY:
-            self._block(req.url, req.kind, f"its answer is larger than {MAX_PAGE_BODY} bytes")
+            self._block(req.url, req.kind, f"its answer is larger than {MAX_PAGE_BODY} bytes", note["asked"])
             return self._refuse(rid, session)
         lines = [k + b": " + v for k, v in a.headers if k.lower().decode("latin-1") not in _NOT_PASSED]
         with contextlib.suppress(cdp.CDPError):         # the page does not wait for it any more
@@ -406,9 +475,10 @@ class Headless:
         if res.get("errorText"):
             return str(res["errorText"])
         end = time.monotonic() + self._within(load_s)
-        while res.get("loaderId") and time.monotonic() < end and not self.ended and not until() \
-                and not self.b.wait_event("Page.loadEventFired", self.session, mark, 0.5):
-            pass
+        while res.get("loaderId") and time.monotonic() < end and not self.ended and not until():
+            if self.b.wait_event("Page.loadEventFired", self.session, mark, 0.5):
+                self.loaded = True
+                break
         if not until():
             self.settle(mark, load=False)
         return ""
@@ -443,6 +513,25 @@ class Headless:
     def state(self, max_text: int, max_items: int) -> dict:
         return self._run(STATE_JS % (max_text, max_items), world=self._world()).get("value") or {}
 
+    def spots(self, body: bytes, content_type: str, literal: str) -> list[str]:
+        """The scripts in the markup of ``body`` that hold ``literal`` (``SPOTS_JS``). Read in a tab of its own: the page's tab does
+        not answer while it waits for this very body."""
+        kind, _, rest = content_type.lower().partition(";")
+        kind = kind.strip() if kind.strip() in ("application/xhtml+xml", "image/svg+xml", "application/xml", "text/xml") else "text/html"
+        charset = rest.partition("charset=")[2].split(";")[0].strip(" \"'") or "utf-8"
+        args = ", ".join(json.dumps(x) for x in (base64.b64encode(body).decode("ascii"), charset, kind, literal))
+        tab = self.b.call("Target.createTarget", {"url": "about:blank", "background": True}, timeout=self._within(10))["targetId"]
+        try:
+            reader = self.b.call("Target.attachToTarget", {"targetId": tab, "flatten": True}, timeout=self._within(10))["sessionId"]
+            res = self.b.call("Runtime.evaluate", {"expression": f"{SPOTS_JS}({args})", "returnByValue": True}, reader, timeout=self._within(10))
+        finally:
+            with contextlib.suppress(cdp.CDPError):
+                self.b.call("Target.closeTarget", {"targetId": tab}, timeout=3)
+                self.b.call("Target.activateTarget", {"targetId": self.target}, timeout=3)      # (else nothing on it gets the focus)
+        if "exceptionDetails" in res:
+            raise HeadlessError("the markup of the page cannot be read")
+        return (res.get("result") or {}).get("value") or []
+
     def click(self, selector: str = "", text: str = "") -> dict:
         what = f"selector {selector!r}" if selector else f"text {text!r}"
         pos = self._run(_FIND_JS % (json.dumps(selector), json.dumps(text)), world=self._world()).get("value")
@@ -455,7 +544,7 @@ class Headless:
                             ("mouseReleased", {"button": "left", "clickCount": 1})):
             self.b.call("Input.dispatchMouseEvent", {"type": kind, "x": pos["x"], "y": pos["y"], **extra}, self.session, timeout=self._within(10))
         self.settle(mark)
-        return {"clicked": pos["tag"]} | ({"warning": f"<{str(pos['covered_by'])[:120]}> lies on it and got the click"} if pos.get("covered_by") else {})
+        return {"clicked": str(pos["tag"])[:60]} | ({"warning": f"<{str(pos['covered_by'])[:120]}> lies on it and got the click"} if pos.get("covered_by") else {})
 
     def type(self, text: str, selector: str = "", enter: bool = False) -> dict:
         """Replace what is in the field with ``text``."""
@@ -472,7 +561,7 @@ class Headless:
         if enter:
             self.press("enter")
         self.settle(mark)
-        return {"typed": len(text), "into": got.get("tag")}
+        return {"typed": len(text), "into": str(got.get("tag"))[:60]}
 
     def press(self, name: str) -> None:
         key, code, number, text = _KEYS[name]

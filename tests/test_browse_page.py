@@ -60,6 +60,18 @@ def _profiles() -> set:
     return set(glob.glob(os.path.join(tempfile.gettempdir(), "blackwall-crawl-*")))
 
 
+def _processes(word: str) -> list:
+    out = []
+    for f in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(f, "rb") as fh:
+                if word.encode() in fh.read():
+                    out.append(f)
+        except OSError:
+            pass
+    return out
+
+
 def _used(api) -> int:
     return api.get("/api/agent/status").json()["requests"]["used"]
 
@@ -309,6 +321,60 @@ def _cmdline(pid: str) -> bytes:
 
 
 @chromium
+def test_a_killed_browser_leaves_no_profile(site, monkeypatch):
+    monkeypatch.setattr(browse_routes, "TOTAL_S", 3.0)
+    monkeypatch.setattr(headless, "HOLD_S", 0.5)
+    site.pages["/"] = "<script>addEventListener('load', () => setTimeout(() => { for (;;); }, 200))</script>" + "".join(
+        f"<iframe src='/f{i}'></iframe>" for i in range(20))
+    before = _profiles()
+    for _ in range(3):
+        assert site.browse(script="1").json().get("error")
+    assert _profiles() == before
+    if os.path.isdir("/proc/self"):
+        assert not _processes(tempfile.gettempdir())
+
+
+@chromium
+def test_what_the_target_got_is_told_counted_and_audited(site):
+    """Also a request whose answer nobody waits for any more."""
+    free = threading.Event()
+    site.pages |= {"/": "<script>for (let i = 0; i < 3; i++) fetch('/slow' + i)</script>",
+                   **{f"/slow{i}": lambda req: (free.wait(20), "x")[1] for i in range(3)}}
+    try:
+        d = site.browse().json()
+    finally:
+        free.set()
+    assert d["requests_sent"] == _used(site.api) == len(site.inn.requests) == len(d["requests"]) == 4, d
+    assert sum("no answer" in x.get("error", "") for x in d["requests"]) == 3
+    assert sum(a["requests"] for a in _audit(site.api) if a["tool"] == "page_request") == 4
+
+
+@chromium
+def test_a_page_cannot_make_the_answer_long(site):
+    site.pages["/"] = """<body><script>
+      for (let i = 0; i < 60; i++) { const b = document.createElement("button"); b.id = "x".repeat(3e4) + i; b.name = "n".repeat(3e4) + i;
+        b.textContent = "t".repeat(500); b.setAttribute("placeholder", "p".repeat(500)); document.body.append(b); }
+      const long = document.createElement("x-" + "y".repeat(3e4)); long.setAttribute("onclick", "1"); long.textContent = "z"; document.body.prepend(long);
+      for (let i = 0; i < 30; i++) { fetch("/m" + i, {method: "M".repeat(3e4)}).catch(() => 0); console.log("c".repeat(3e4)); }
+      for (let i = 0; i < 5; i++) try { new WebSocket("ws://" + "h".repeat(60) + i + ".test/" + "w".repeat(3e4)); } catch (e) { }
+    </script>"""
+    r = site.browse(max_text=20000, script="'v'.repeat(1e6)")
+    d = r.json()
+    assert len(r.text) < browse_routes.MAX_OUT + 2000 and "error" not in d, (len(r.text), d.get("error"))
+    assert len(d["elements"][0]["tag"]) <= 61 and all(len(e["selector"]) < 1000 for e in d["elements"])
+    assert all(len(x["method"]) <= headless.MAX_WORD for x in d["requests"])
+    pick = d["elements"][1]["selector"]
+    assert site.browse(script=f"document.querySelectorAll({json.dumps(pick)}).length").json()["script_value"] == 1
+
+
+def test_an_answer_over_the_limit_loses_the_ends_of_its_longest_lists(monkeypatch):
+    monkeypatch.setattr(browse_routes, "MAX_OUT", 5000)
+    out = browse_routes._bounded({"text": "t" * 1000, "requests": [{"url": "u" * 100, "n": n} for n in range(80)], "console": ["c"]})
+    assert len(json.dumps(out)) < 5100 and out["console"] == ["c"] and out["requests"][0]["n"] == 0
+    assert out["cut"]["requests"] + len(out["requests"]) == 80
+
+
+@chromium
 def test_a_revoked_token_ends_the_page(site):
     """What runs for a token stops with it: no request is sent for it afterwards."""
     token = security.mint_agent_token("one-run")
@@ -336,6 +402,31 @@ def test_a_browser_that_does_not_start_leaves_nothing(site, monkeypatch, tmp_pat
     r = site.browse()
     assert r.status_code == 502 and "did not start" in r.json()["detail"] and _profiles() == before
     assert headless._slots._value == headless.MAX_AT_ONCE
+
+
+def test_a_browser_that_says_nothing_ends_with_the_call(site, monkeypatch, tmp_path):
+    silent = tmp_path / "chromium"
+    silent.write_text("#!/bin/sh\nexec sleep 120\n")
+    silent.chmod(0o755)
+    monkeypatch.setattr(browser, "find_browser", lambda: str(silent))
+    waits, call = [], cdp.Browser.call
+    monkeypatch.setattr(cdp.Browser, "call", lambda self, m, *a, timeout=None, **k: (waits.append(timeout), call(self, m, *a, timeout=0.5, **k))[1])
+    before = _profiles()
+    assert site.browse().status_code == 502 and waits[0] <= browse_routes.TOTAL_S
+    assert _profiles() == before
+
+
+def test_a_file_that_is_no_program_is_an_error_and_leaves_nothing(site, monkeypatch, tmp_path):
+    bad = tmp_path / "chromium"
+    bad.write_text("no program")
+    monkeypatch.setattr(browser, "find_browser", lambda: str(bad))
+    before, fds = _profiles(), len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0
+    for _ in range(5):
+        r = site.browse()
+        assert r.status_code == 502 and "did not start" in r.json()["detail"], r.text
+    assert _profiles() == before
+    if fds:
+        assert len(os.listdir("/proc/self/fd")) < fds + 10
 
 
 def test_without_chromium_the_answer_says_so(site, monkeypatch):

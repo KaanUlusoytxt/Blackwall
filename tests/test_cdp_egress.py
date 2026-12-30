@@ -89,6 +89,9 @@ def test_webrtc_flags_and_profile_preference(tmp_path, monkeypatch):
 
     def fake_popen(args, **kw):
         seen["args"] = list(args)
+        udd = next(a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir="))
+        with open(os.path.join(udd, "Default", "Preferences")) as f:
+            seen["prefs"], seen["profile"] = json.load(f), udd
         raise _Stop
 
     monkeypatch.setattr(cdp.subprocess, "Popen", fake_popen)
@@ -99,9 +102,8 @@ def test_webrtc_flags_and_profile_preference(tmp_path, monkeypatch):
         args = seen["args"]
         assert "--webrtc-ip-handling-policy=disable_non_proxied_udp" in args
         assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in args
-        udd = next(a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir="))
-        prefs = json.loads(open(os.path.join(udd, "Default", "Preferences")).read())
-        assert prefs["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+        assert seen["prefs"]["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+        assert os.path.exists(seen["profile"]) == (prof is not None)        # a browser that never ran leaves no profile
 
 
 def test_browser_resolves_no_names_itself(tmp_path, monkeypatch):

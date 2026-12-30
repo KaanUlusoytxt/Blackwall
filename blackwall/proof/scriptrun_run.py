@@ -4,19 +4,26 @@ Every look is a new, empty, headless browser (``headless``) whose requests the e
 the finding. A hook, set before the first script of every document, wraps ``alert``, ``confirm`` and ``prompt`` and tells
 the engine the argument and the origin of the document; the browser itself tells the origin of the calling context. Proven when
 - the payload with a fresh number makes the call with the decimal value of that number, in the origin of the page, twice;
-- in the second round whatever the engine did not send stays without an answer: no refusal of ours can start an error handler;
+- no refusal of ours can have led to the call. Either nothing had been refused, had failed or had been kept waiting before it; the second
+  round then leaves whatever the engine does not send without an answer. Or, when something had (a script of another host in the
+  head is enough), the second round is stricter: a Content-Security-Policy of the engine lets only those scripts of the page's own markup
+  run that are, whole, a piece of what the finding's request sent. No script of the page runs then, so none can react to a refusal.
+  Pictures of other hosts are an empty picture there, so that the page can finish loading;
 - neither control does (the number alone; the payload without its punctuation), and at least one was taken like the payload;
-- all without any session: what only the sender's own login shows stays a candidate."""
+- all without any session, a global header that carries one included: what only the sender's own login shows stays a candidate."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import html
 import json
 import secrets
 import time
-from collections import Counter
 from typing import Any, NamedTuple, Optional
+from urllib.parse import unquote, unquote_plus
 
 from blackwall.proof import scriptrun
-from blackwall.proof.flows import _col, _origin_of
+from blackwall.proof.flows import SESSION_HEADERS, _col, _headers_of, _origin_of
 from blackwall.proof.replay import (
     GONE, NOT_RUN, Replayer, Stop, WITNESS_SIMILARITY, _body, _fail, _failed, _ok, _page_similarity,
 )
@@ -26,6 +33,7 @@ LOOK_S = 40.0                   # one look at the page, the browser's start incl
 LOAD_S = 12.0
 DWELL_S = 3.0                   # after the page is quiet: timers
 MAX_PAGE_REQUESTS = 80
+EMPTY_PICTURE = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 READS = ("GET", "HEAD", "OPTIONS")
 HOOK_JS = """(() => {
   const name = %s, tell = globalThis[name];
@@ -48,6 +56,47 @@ class Look(NamedTuple):
     echoed: bool                # an answer of this look held the literal
     trouble: str                # why a silence says nothing ("" = it does)
     seconds: float
+    doubt: str = ""             # what the engine did not send before the call: the call may come from that
+
+
+def _sent_texts(row: dict) -> list[str]:
+    """What the finding's request sent, as a page may show it: as it is, decoded once and twice, with entities resolved."""
+    body = bytes(row.get("req_body") or b"").decode("utf-8", "replace")
+    texts = [str(row["url"]), body, *(v for _k, v in _headers_of(row))]
+
+    def strings(v: Any) -> None:
+        if isinstance(v, dict):
+            v = list(v.values())
+        if isinstance(v, list):
+            for e in v:
+                strings(e)
+        elif isinstance(v, str):
+            texts.append(v)
+    try:
+        strings(json.loads(body))
+    except (ValueError, RecursionError):
+        pass
+    for _ in range(2):
+        texts += [f(t) for t in texts for f in (unquote, unquote_plus)]
+        texts = list(dict.fromkeys(texts))
+    return list(dict.fromkeys(texts + [html.unescape(t) for t in texts]))
+
+
+def _only_the_payload(codes: list[str], visit: Visit) -> str:
+    """A policy under which only those of ``codes`` run that the sender wrote whole. ``onerror="show('` + payload + `')"`` is not one:
+    the page's own part of it could be what reacts to a refusal."""
+    lines = lambda t: t.replace("\r\n", "\n").replace("\r", "\n")         # noqa: E731 - (as the HTML parser reads them)
+    sent = [lines(t) for t in _sent_texts(visit.store or {**visit.page, "url": visit.url})]
+    own = [c for c in codes if any(lines(c).strip() in t for t in sent)]
+    allowed = ["'sha256-" + base64.b64encode(hashlib.sha256(lines(c).encode()).digest()).decode() + "'" for c in own]
+    allowed = [*allowed, "'unsafe-hashes'", "'unsafe-eval'"] if own else ["'none'"]
+    return f"script-src {' '.join(allowed)}; style-src 'unsafe-inline'; font-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'"
+
+
+def _identity_headers() -> list[str]:
+    """The user's global headers that log somebody in: with one, no look is a visitor's."""
+    from blackwall import config
+    return sorted({k for k, v in config.active_headers() if k.strip().lower() in SESSION_HEADERS and str(v).strip()})
 
 
 def _origin(url: str) -> str:
@@ -57,6 +106,7 @@ def _origin(url: str) -> str:
 
 
 def _calls(h, visit: Visit, origin: str) -> tuple[Optional[dict], str]:
+    """(the first call with the right number in the right origin, the origin of one elsewhere)."""
     other = ""
     for c in list(h.calls):
         try:
@@ -66,14 +116,15 @@ def _calls(h, visit: Visit, origin: str) -> tuple[Optional[dict], str]:
         if not isinstance(got, dict) or got.get("value") != visit.decimal:
             continue
         if got.get("origin") == origin and c["origin"] == origin:
-            return {"function": str(got.get("fn")), "frame": "page" if got.get("top") else "frame"}, ""
+            return {"function": str(got.get("fn")), "frame": "page" if got.get("top") else "frame", "at": c["at"]}, ""
         other = str(got.get("origin") if got.get("origin") != origin else c["origin"])[:200]
     return None, other
 
 
-def _look(rp: Replayer, p: dict, visit: Visit, count: Counter, *, hold: bool = False, cookies: Any = None, store: bool = True,
-          dwell: float = DWELL_S) -> Look:
-    """Store the text (when there is something to store), open the page, wait for the call."""
+def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False, alone: bool = False, cookies: Any = None,
+          store: bool = True, dwell: float = DWELL_S) -> Look:
+    """Store the text (when there is something to store), open the page, wait for the call. ``hold``: what is not sent stays without
+    an answer. ``alone``: and only the payload's own script may run."""
     from blackwall import cdp, config, headless
     from blackwall.web import browse_routes
     fid, page_id = p["flow_id"], p.get("view_flow_id") or p["flow_id"]
@@ -101,6 +152,8 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Counter, *, hold: bool = F
         if first:
             page["asked"] = True
         elsewhere = config.canon_host(headless.host_of(r.url)) != host
+        if alone and elsewhere and r.kind == "Image":
+            return headless.Answer(200, [(b"Content-Type", b"image/gif")], EMPTY_PICTURE)
         try:
             a = send(r, first)
         except headless.Refused as exc:
@@ -114,22 +167,25 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Counter, *, hold: bool = F
             page["echoed"] = True
         if first:
             page["answer"] = a
+        if alone and r.kind == "Document" and _cls(a.status) != 3:
+            kind = next((v.decode("latin-1") for k, v in a.headers if k.lower() == b"content-type"), "")
+            policy = _only_the_payload(h.spots(a.body, kind, visit.literal), visit)
+            a = a._replace(headers=[*a.headers, (b"Content-Security-Policy", policy.encode())])
         return a
 
     def send(r: headless.Request, first: bool) -> headless.Answer:
         if not first:
             return browse_routes.page_fetch([host], count, over)(r)
-        mine: Counter = Counter()           # the page itself is in the plan: judged, approved and charged already
-        try:
-            return browse_routes.page_fetch([host], mine, over, paid=True)(r)
-        finally:
-            rp.sent += mine["sent"]
-            rp.sent_cost += mine["sent"] * rp.costs.get(-page_id, 1)
+
+        def note(n: int) -> None:           # the page itself is in the plan: judged, approved and charged already
+            rp.sent += n
+            rp.sent_cost += n * rp.costs.get(-page_id, 1)
+        return browse_routes.page_fetch([host], note, over, paid=True)(r)
 
     name = "_" + secrets.token_hex(8)
     try:
         h = headless.Headless(fetch, total_s=min(LOOK_S, left), max_requests=MAX_PAGE_REQUESTS, stopped=rp.stopped or (lambda: ""),
-                              skip=(), frame_script=HOOK_JS % json.dumps(name), binding=name, hold=hold)
+                              skip=(), frame_script=HOOK_JS % json.dumps(name), binding=name, hold=hold or alone)
         with h:
             def called() -> bool:
                 return _calls(h, visit, origin)[0] is not None
@@ -139,12 +195,19 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Counter, *, hold: bool = F
             end = time.monotonic() + dwell
             while not err and not called() and not h.ended and time.monotonic() < end:
                 time.sleep(0.05)
+            if called():
+                time.sleep(2 * headless.NEAR_S)         # (a refusal reported a moment after the call may have come before it)
+            loaded, waiting = h.loaded, h.waiting()
         seconds = time.monotonic() - began
         call, other = _calls(h, visit, origin)
         if err:
             trouble.append(f"the page did not open ({err})")
         if h.ended:
             trouble.append(f"the page was broken off: {h.ended}")
+        elif not loaded:
+            trouble.append("the page did not finish loading in time")
+        elif waiting:
+            trouble.append(f"a request of the page had no answer yet when the look ended: {waiting[0]['url'][:200]}")
         if h.asked > MAX_PAGE_REQUESTS:
             trouble.append(f"the page wanted more than {MAX_PAGE_REQUESTS} requests")
     except (headless.HeadlessError, cdp.CDPError) as exc:
@@ -156,21 +219,32 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Counter, *, hold: bool = F
                        "bytes": len(a.body) if a else 0})
     rp.may_send()                           # another project, or the token ended meanwhile: nothing is concluded
     return Look(call, other, a and a.status, a.body if a else b"", stored, bool(page.get("echoed")),
-                trouble[0] if trouble else ("" if a else "the page was not answered"), seconds)
+                trouble[0] if trouble else ("" if a else "the page was not answered"), seconds,
+                h.doubt(call["at"]) if call else "")
 
 
 def _cls(status: Any) -> Optional[int]:
     return status // 100 if isinstance(status, int) else None
 
 
+def _graphql_errors(d: dict) -> bool:
+    """A 200 that says no: the values of an inline GraphQL query are replaced with the query around them."""
+    try:
+        got = json.loads(_body(d))
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(got, dict) and bool(got.get("errors"))
+
+
 def _taken(control: Look, payload: Look) -> bool:
     """The control was answered like the payload, so its silence says something."""
     return _cls(control.status) == _cls(payload.status) and (
         payload.stored is None or control.stored is not None
-        and _cls(control.stored.get("status_code")) == _cls(payload.stored.get("status_code")))
+        and _cls(control.stored.get("status_code")) == _cls(payload.stored.get("status_code"))
+        and _graphql_errors(control.stored) == _graphql_errors(payload.stored))
 
 
-def _with_session(p: dict, rp: Replayer, visit: Visit, count: Counter) -> bool:
+def _with_session(p: dict, rp: Replayer, visit: Visit, count: Any) -> bool:
     """The payload runs when the page is opened with the cookies of its flow."""
     from fastapi import HTTPException
     import httpx
@@ -184,22 +258,29 @@ def _with_session(p: dict, rp: Replayer, visit: Visit, count: Counter) -> bool:
     return bool(pairs) and _look(rp, p, visit, count, cookies=(origin, pairs), store=False).call is not None
 
 
+_LOGGED_IN = ("a global header of the user carries an identity ({}): every page would be opened with it, and this proof is about a "
+              "visitor without a session. The user can switch that header off for the proof")
+
+
 def run_script_run(p: dict, rp: Replayer, every: bool = False) -> dict:
     """``every`` (a retest): all four looks, also when the payload is silent, and ``gone`` only with a witness."""
     from blackwall import agentpolicy, browser
+    from blackwall.web.browse_routes import Tally
     if browser.find_browser() is None:
         return _fail("no Chromium/Chrome on Blackwall's machine: the engine cannot open the page", rp) | NOT_RUN
-    count: Counter = Counter()
+    if (names := _identity_headers()):
+        return _fail(_LOGGED_IN.format(", ".join(names)), rp) | NOT_RUN
+    count = Tally()
     first, value, words, second = scriptrun.build(p, rp.rows, scriptrun._rng)
     extra: dict[str, Any] = {"mode": "script_run", "stored": bool(p.get("view_flow_id")), "origin": _origin(first.url)}
     try:
         res = _run(p, rp, every, count, first, value, words, second)
     finally:
-        agentpolicy.audit_page(first.url, count["sent"])
-    return res | extra | {"page_requests": count["sent"]}
+        agentpolicy.audit_page(first.url, count.sent)
+    return res | extra | {"page_requests": count.sent}
 
 
-def _run(p: dict, rp: Replayer, every: bool, count: Counter, first: Visit, value: Visit, words: Visit, second: Visit) -> dict:
+def _run(p: dict, rp: Replayer, every: bool, count: Any, first: Visit, value: Visit, words: Visit, second: Visit) -> dict:
     a = _look(rp, p, first, count)
     if a.call is None and not every:
         if a.other:
@@ -218,40 +299,56 @@ def _run(p: dict, rp: Replayer, every: bool, count: Counter, first: Visit, value
         if got.call is not None or got.other:
             return _fail(f"the control also makes the call ({scriptrun.WHAT[c.what]}): the page evaluates what it is given, or the "
                          f"payload is not what runs", rp)
-    b = _look(rp, p, second, count, hold=True)
+    # a silent payload (a retest) is looked at once more as it was; one that ran is asked whether it ran because of us
+    b = _look(rp, p, second, count, hold=a.call is not None and not a.doubt, alone=bool(a.doubt))
     if a.call is not None and b.call is not None:
         if not any(_taken(c, a) for c in looks):
-            return _fail("neither control was answered like the payload (another status), so their silence says nothing", rp)
+            return _fail("neither control was answered like the payload (another status or an error), so their silence says nothing", rp)
+        if (names := _identity_headers()):              # switched on meanwhile
+            return _fail(_LOGGED_IN.format(", ".join(names)), rp)
         return _ok(f"a fresh random number of the engine's, put in the payload, was called with {a.call['function']}() in the origin of "
                    f"the page, twice, in an empty browser without a session; the number alone and the payload without its "
-                   f"punctuation did nothing. Whether the page may run scripts of its users by design is for a human to judge", rp,
+                   f"punctuation did nothing" + ("; the second time no script but the payload's own could run" if a.doubt else "")
+                   + ". Whether the page may run scripts of its users by design is for a human to judge", rp,
                    function=a.call["function"], frame=a.call["frame"])
     if a.call is not None:
-        return _fail("the payload ran in the first round and not in the second, in which requests to other hosts stay without an answer"
-                     + (f" ({b.trouble})" if b.trouble else ""), rp)
+        more = f" ({b.trouble})" if b.trouble else ""
+        if a.doubt:
+            return _fail(f"the payload ran in the first round, but only after {a.doubt}, and not in the second, in which only a script "
+                         f"that the payload brings along whole could run{more}: the page may have run it because of what the engine "
+                         f"did not send. A human checks it in a browser", rp)
+        return _fail(f"the payload ran in the first round and not in the second, in which requests to other hosts stay without an "
+                     f"answer{more}", rp)
     if b.call is not None:
         return _fail("the payload ran in one of two rounds", rp)
-    why = _no_witness(p, rp, [a, *looks, b], looks)
+    why = _no_witness(p, rp, [a, b], looks)
     return _fail(why or "the payload did not run in two rounds, and the page and the controls are answered as before", rp) | (
         {} if why else GONE)
 
 
-def _no_witness(p: dict, rp: Replayer, looks: list[Look], controls: list[Look]) -> str:
+def _no_witness(p: dict, rp: Replayer, silent: list[Look], controls: list[Look]) -> str:
     """Why the silence of a retest may be something else than a fix ("" = nothing found)."""
     page, store = rp.rows[p.get("view_flow_id") or p["flow_id"]], rp.rows[p["flow_id"]]
 
     def before(row) -> bytes:
         b = _col(row, "resp_plain")
         return bytes((b if b is not None else _col(row, "resp_body")) or b"")
-    for x in looks:
+    for x in [*silent, *controls]:
         if x.trouble or x.other:
             return x.trouble or f"the payload runs in the origin {x.other}"
         if _cls(x.status) != _cls(page["status_code"]):
             return f"the page answered {x.status} (stored: {page['status_code']})"
         if x.stored is not None and _cls(x.stored.get("status_code")) != _cls(store["status_code"]):
             return f"the storing request was answered {x.stored.get('status_code')} (stored: {store['status_code']})"
-    if max(_page_similarity(x.body, before(page)) for x in controls) < WITNESS_SIMILARITY:
+    was = before(page)
+    if max(_page_similarity(x.body, was) for x in controls) < WITNESS_SIMILARITY:
         return "the page is not the one it was when the flow was stored (a login or block page, or other content)"
+    if any(max(_page_similarity(x.body, b) for b in (was, *(c.body for c in controls))) < WITNESS_SIMILARITY for x in silent):
+        return "the payload is answered with another page than the stored one (a filter's block page?): another payload may still run"
+    for x in silent:
+        if x.stored is not None and max(_page_similarity(_body(x.stored), b) for b in (
+                before(store), *(_body(c.stored) for c in controls if c.stored is not None))) < WITNESS_SIMILARITY:
+            return "storing the payload is answered otherwise than before and than storing harmless text (a filter's block page?)"
     if p.get("view_flow_id") and not any(x.echoed for x in controls):
         return "the harmless control text does not show on the page either: nothing was stored, or it is shown elsewhere now"
     return ""
