@@ -127,14 +127,14 @@ MCP_TOOLS = [
     "decode", "jwt_decode", "jwt_sign", "serialized_read", "serialized_build", "exploit_server", "check_oast",
     "record_finding", "list_findings", "verify_finding", "retest_finding",
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
-    "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget",
+    "browser_screenshot", "browser_text", "browser_list", "browser_close", "browser_forget", "browse_page",
     "find_subdomains", "probe_hosts", "get_probe_job",
     "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job",
 ]
 
 
 def test_mcp_tools_and_their_order():
-    assert len(MCP_TOOLS) == 41
+    assert len(MCP_TOOLS) == 42
     assert [t.name for t in asyncio.run(mcp_server.mcp.list_tools())] == MCP_TOOLS
 
 

@@ -141,6 +141,7 @@ Paths are under `blackwall/`.
 | `agent_routes.py` | Tokens, policy, approvals, audit, findings |
 | `repeater_routes.py`, `intruder_routes.py`, `raw_routes.py`, `authz_routes.py` | The request tools |
 | `scan_routes.py`, `target_routes.py`, `tool_routes.py`, `oast_routes.py` | Scanner; crawl and discovery; recon, DOM scan, Param Miner and the list of the user's running jobs; OAST |
+| `browse_routes.py` | `browse_page`: one page in the headless browser; how each of its requests is judged and sent |
 | `traffic_routes.py`, `browser_routes.py`, `toolbox_routes.py` | History, WebSocket and Intercept; both browsers; decoder, JWT, PoC |
 | `settings_routes.py`, `project_routes.py` | Scope and other settings; projects, export, report |
 
@@ -164,7 +165,7 @@ Paths are under `blackwall/`.
 | `htmlread.py` | Where in a page an echo lands (HTML tokenizer states, JS strings); for the active scanner and the reflection proof |
 | `target.py`, `jscrawl.py`, `recon.py`, `coverage.py` | Site map, crawler and discovery; browser crawl; subdomains and probe; coverage |
 | `oast.py`, `collaborator.py` | Out-of-band clients |
-| `browser.py`, `agentbrowser.py`, `cdp.py` | Starting Chromium; the shared agent window; DevTools protocol |
+| `browser.py`, `agentbrowser.py`, `headless.py`, `cdp.py` | Starting Chromium; the shared agent window; a throw-away headless page without a network; DevTools protocol |
 | `db.py`, `paths.py`, `project.py` | SQLite; data directory; projects and report |
 | `h1scope.py`, `h1report.py` | Scope import and report draft for bug bounty programs |
 | `plugins.py`, `plugin_api.py` | Plugin loading; what a plugin imports |

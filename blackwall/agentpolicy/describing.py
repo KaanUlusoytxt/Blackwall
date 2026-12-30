@@ -145,6 +145,11 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
             shown = [_fact("GET", "", _url_target(b["url"]), 0, (), raw=(b["url"], [], b""))]
         if b.get("session_from_flow_id") is not None:     # the flow id only, never its cookies
             summ["session_from_flow_id"] = b["session_from_flow_id"]
+    elif tool == "browse_page":
+        # nothing is charged here: each request of the page is judged and charged when it is made (``charge_page_request``)
+        summ = {"url": _url_summary(b.get("url") or ""), "steps": [s.get("action") for s in b.get("steps") or ()],     # (never what is typed)
+                **({"script_chars": len(b["script"])} if b.get("script") else {}),
+                **({"session_from_flow_id": b["session_from_flow_id"]} if b.get("session_from_flow_id") is not None else {})}
     elif tool.startswith("browser_"):
         summ = {"session": b.get("name")}
         if tool == "browser_eval":

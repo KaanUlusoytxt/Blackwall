@@ -60,6 +60,7 @@ first-class tool calls and help you work a target end to end:
 | `list_findings` | Your findings with their status and proof result; `wait_s` (up to 45) waits for a proof that is still running. |
 | `verify_finding` | Re-run the stored proof of one of your findings. |
 | `retest_finding` | Replay a proven finding's proof after a fix: `still_vulnerable`, `fixed` or `inconclusive`, with the reason. |
+| `browse_page` | Open one page in a new, empty, invisible browser on Blackwall's machine, do up to 10 steps (click, type, wait), and return its text, elements, requests, console and dialogs, and the value of a script ([more](#browse_page)). |
 | `browser_open` | Open (or reuse) a visible Chromium window on the agent proxy listener; `session_from_flow_id` hands over a History flow's cookies. |
 | `browser_nav` | Navigate the session's current tab to an in-scope URL and wait for the load. |
 | `browser_eval` | Evaluate a JavaScript expression in the page (or in one iframe) and return its JSON value. |
@@ -71,6 +72,22 @@ first-class tool calls and help you work a target end to end:
 | `browser_list` | The open agent browser sessions with their URL and title. |
 | `browser_close` | Close a session's window; its profile and logins are kept. |
 | `browser_forget` | Close a session and delete its persistent profile (logins, cookies, history). |
+
+### `browse_page`
+
+For pages drawn by JavaScript and for what a script does with the URL (DOM XSS). It needs Chromium or Chrome on Blackwall's
+machine; without one it says so and the other tools work as before. It is not the shared window of the `browser_*` tools:
+nobody sees it, it starts empty and is deleted after the call.
+
+- **Every request of the page is sent by Blackwall**, not by the browser: same scope, allow-list, budget, rate limit and approvals as
+  a request of the agent ([rules](agent-safety.md#pages-in-the-headless-browser)). In History its source is `agent-page`.
+- **Log in:** `session_from_flow_id` puts the cookies of a History flow (same origin) into the browser. A token that the page keeps
+  in `localStorage` is not taken along; set it with a `script` in the same call, or fill in the login form with steps.
+- **Limits of one call:** 80 requests, 75 seconds, 10 steps, 20000 characters of text and of a script's value, 3 browsers at a time.
+- **Does not work:** WebSocket, server-sent events and other endless answers, file uploads, fonts, audio and video, answers over 8 MB,
+  windows the page opens (`popups` has the address). The page can tell that it is in a headless browser.
+- A request that waits for an approval is approved as it is: a page that puts a new token into it each time asks again. Send such
+  a request with `send_request`.
 
 ### Serialized objects
 
@@ -89,7 +106,7 @@ The MCP server is a thin client over the running Blackwall HTTP API; it runs ove
 
 **Security:** the tools that send to a target check its host against the `BLACKWALL_ALLOWED_HOSTS`
 allow-list: `send_request`, `run_intruder`, `run_race`, `send_raw`, `run_authz`, `exploit_server`, `probe_hosts`, `crawl`,
-`discover_content`, `record_finding` (its URL), `verify_finding` and `retest_finding` (the finding's host), `browser_open` and `browser_nav`; the other browser tools
+`discover_content`, `record_finding` (its URL), `verify_finding` and `retest_finding` (the finding's host), `browse_page`, `browser_open` and `browser_nav`; the other browser tools
 that act on a page refuse while the list is empty. If it is unset or empty, every target is refused — this
 prevents accidentally attacking the wrong host. Read-only and offline tools, and `browser_list` /
 `browser_close` / `browser_forget`, are not gated; the engine's strict scope still applies to everything an

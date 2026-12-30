@@ -23,11 +23,11 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from blackwall import (
-    __version__, agentbrowser, agentpolicy, browser, config, db, netcfg, netguard, passive, plugins, project, proof, security,
+    __version__, agentbrowser, agentpolicy, browser, cdp, config, db, netcfg, netguard, passive, plugins, project, proof, security,
     target, uiprefs,
 )
 from blackwall.web import (
-    agent_routes, authz_routes, browser_routes, intruder_routes, oast_routes, project_routes, raw_routes,
+    agent_routes, authz_routes, browse_routes, browser_routes, intruder_routes, oast_routes, project_routes, raw_routes,
     repeater_routes, scan_routes, settings_routes, target_routes, tool_routes, toolbox_routes, traffic_routes,
 )
 from blackwall.web.authz_routes import AuthzIn
@@ -69,6 +69,7 @@ netguard.install()
 app = FastAPI(title="Blackwall", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(agent_routes.router)
 app.include_router(authz_routes.router)
+app.include_router(browse_routes.router)
 app.include_router(browser_routes.router)
 app.include_router(intruder_routes.router)
 app.include_router(oast_routes.router)
@@ -256,6 +257,7 @@ def _shutdown() -> None:
     # On app shutdown, also close browsers launched via "Open Browser".
     browser.close_all()
     agentbrowser.manager.close_all()
+    cdp.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -482,5 +484,5 @@ AGENT_MODELS: dict[str, type] = {
     "record_finding": agent_routes.FindingIn, "retest_finding": agent_routes.RetestIn,
     "goal_check": agent_routes.GoalIn,
 }
-AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn})
+AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn, "browse_page": browse_routes.BrowseIn})
 security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid), agentpolicy.goals.drop(tid)))

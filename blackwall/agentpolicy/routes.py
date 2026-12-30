@@ -32,6 +32,7 @@ _ROUTES: list[tuple[str, "re.Pattern[str]", str, bool]] = [
         ("GET", r"/api/oast/interaction/\d+", "check_oast", False),
         ("GET", r"/api/agent-browser", "browser_list", False),
         ("POST", r"/api/agent-browser/(open|nav|eval|click|type|key|screenshot|text|forget|close)", "browser", False),
+        ("POST", r"/api/agent/browse", "browse_page", False),
         ("POST", r"/api/recon/subdomains", "find_subdomains", False),
         ("GET", r"/api/recon/subdomains/[\w-]+", "job_status", True),
         ("POST", r"/api/recon/probe", "probe_hosts", False),
@@ -58,6 +59,7 @@ _CANCEL_ID = re.compile(r"^/api/(?:intruder/cancel/([\w-]+)|tools/job/([\w-]+)/c
 # Which routes start a background job (for max_concurrent_jobs) and where its id is returned.
 _JOB_TOOLS = {"run_intruder": "intruder", "run_authz": "tool", "probe_hosts": "tool"}
 _JOB_TOOLS.update({"crawl": "target", "discover_content": "target"})
+_JOB_TOOLS["browse_page"] = "page"  # the same: a browser runs for the time of the call
 _JOB_TOOLS["raw_send"] = "raw"      # no job with an id: it takes one of the places while the call runs (it can wait long)
 # Crawl / content discovery jobs (``/api/target/job/<id>``): an agent reads and cancels only its own.
 _TARGET_JOB_ID = re.compile(r"^/api/target/job/([\w-]+)(?:/cancel)?$")

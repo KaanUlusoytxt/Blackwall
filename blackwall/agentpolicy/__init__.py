@@ -101,5 +101,5 @@ from blackwall.agentpolicy.gate import (
     _refuse, _short, _out_of_scope, _more_budget, stop_overdue, _decide, _nothing_sent, handle,
 )
 from blackwall.agentpolicy.charging import (
-    charge_verification, BudgetExceeded, charge_extra, refund_unsent,
+    charge_verification, BudgetExceeded, charge_extra, refund_unsent, charge_page_request, audit_page,
 )

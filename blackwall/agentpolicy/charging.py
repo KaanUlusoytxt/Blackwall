@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from blackwall.agentpolicy.approvals import fingerprint
 from blackwall.agentpolicy.audit import _audit_insert
 from blackwall.agentpolicy.base import clean_text
 from blackwall.agentpolicy.conduct import internal
+from blackwall.agentpolicy.masking import _url_summary
+from blackwall.agentpolicy.describing import describe
 from blackwall.agentpolicy.facts import _render
 from blackwall.agentpolicy.gate import _decide
-from blackwall.agentpolicy.runs import current, get_run, refund
+from blackwall.agentpolicy.runs import current, get_run, refund, take_back
 
 
 def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow_ids: list[int], cost: int,
@@ -65,6 +67,40 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
                        "summary": {**d["summary"], "token": key}, "decision": decision, "reason": reason,
                        "approval_id": approval_id, "status": refusal.status_code if refusal is not None else None})
     return decision, reason, approval_id
+
+
+PAGE_REQUEST = "/api/agent/browse/request"        # what an approval of a page's request is for (no route has this path)
+
+
+def charge_page_request(body: bytes) -> tuple[Optional[str], Callable[[], None]]:
+    """One request a page wants to make in the headless browser (``body``: its RepeaterRequest as JSON), judged and charged
+    like a ``send_request`` of the agent call in progress: time, budget, unsafe methods, passwords tried, internal addresses.
+    Returns (why it may not be sent or None, what gives the charge back when it was not sent after all). A refusal, and a
+    request that needed a category's leave, get an audit row; the others are counted in one row by ``audit_page``."""
+    cur = current.get()
+    if cur is None:                 # a person's call
+        return None, lambda: None
+    key, label = cur
+    d = describe("send_request", "POST", "/api/repeater/send", "", body)
+    run, at = get_run(key, label), time.time()
+    decision, refusal, reason, aid = _decide(run, "browse_page", d, fingerprint("POST", PAGE_REQUEST, body, d.get("canon")))
+    if decision != "allowed" or d["categories"]:
+        _audit_insert({"ts": at, "run_id": label or key, "tool": "page_request", "method": "POST", "path": PAGE_REQUEST,
+                       "summary": {**d["summary"], "token": key, **({"categories": d["categories"]} if d["categories"] else {})},
+                       "decision": decision, "reason": reason, "approval_id": aid, "requests": 0,
+                       "status": refusal.status_code if refusal is not None else None})
+
+    def give_back() -> None:
+        refund(key, d["cost"], at)
+        take_back(run, d)
+    return (reason or decision) if decision != "allowed" else None, give_back
+
+
+def audit_page(url: str, sent: int) -> None:
+    """One audit row with the number of requests a page made (each is in History)."""
+    if (cur := current.get()) is not None and sent:
+        _audit_insert({"ts": time.time(), "run_id": cur[1] or cur[0], "tool": "page_request", "method": "-", "path": "-",
+                       "summary": {"page": _url_summary(url), "token": cur[0]}, "decision": "allowed", "requests": sent})
 
 
 class BudgetExceeded(RuntimeError):

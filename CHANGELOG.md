@@ -3,6 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+
+### Added
+
+- MCP and `blackwall hunt`: `browse_page` opens one page in a new, empty, invisible Chromium, does up to ten steps (click, type, wait) and returns the text, elements, requests, console, dialogs and the value of a script, so an unattended agent can test sites drawn by JavaScript and see DOM XSS. The browser cannot reach the network itself: the engine judges, charges, sends and records every request of the page like one of the agent's own, and a hunt stays on its one host. Needs Chromium or Chrome on Blackwall's machine; without one the tool says so and everything else works. WebSocket does not work in it. See [docs/agent-safety.md](docs/agent-safety.md#pages-in-the-headless-browser).
+
 ## v1.3.0 — 2026-12-30
 
 ### Added

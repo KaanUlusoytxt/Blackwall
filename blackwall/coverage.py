@@ -35,7 +35,7 @@ from urllib.parse import parse_qsl, urlsplit
 from blackwall import config, db
 
 # -- source classes (the single place that decides what a History source means here) -----------------
-SEEN_SOURCES = ("proxy", "agent-proxy", "crawler", "crawler-js", "discovery", "probe", "import", "dom-scan")
+SEEN_SOURCES = ("proxy", "agent-proxy", "agent-page", "crawler", "crawler-js", "discovery", "probe", "import", "dom-scan")
 TEST_KINDS = {
     "scanner": "scan",
     "authz": "authz",

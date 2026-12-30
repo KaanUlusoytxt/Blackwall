@@ -7,7 +7,7 @@ What the engine enforces on an AI agent, in full: the policy, the cage, unattend
 Four checks are code in the engine (the web app), not instructions to a model. The details are in the sections below.
 
 - **Scope.** Your allow-list (hosts, `*.domain` wildcards, IP networks) and the out-of-scope list, which wins over it, are checked, once the scope is on, on every send path (proxy, Repeater, Intruder, Raw, Race, WebSocket Repeater and injection) and on every redirect hop; blocked requests show as `BLOCKED (out of scope)` in History. The active and DOM scanners do not start without a scope. For an agent the scope is **strict**: scope off or empty means nothing goes out; the address actually dialled is checked at connect time, so loopback, private, link-local and cloud-metadata addresses are refused unless listed explicitly (`blackwall/netguard.py`); and `blackwall cage` takes the network away from a shell agent so the proxy is its only way out.
-- **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the agent browser and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
+- **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the shared agent window and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
 - **Approval.** Large jobs, `DELETE` / `PUT` / `PATCH`, race attacks, raw bytes, exploit-server writes, many passwords or codes at one login and requests that point the target at an internal address are `allow`, `ask` or `deny` per category ([conduct rules](#conduct-rules)). With `ask` the engine sends nothing until a human approves the exact call on the Agent and approvals screen; there is no MCP tool to approve, and the agent token cannot change scope, policy or approvals. Every agent action is written to an audit log.
 - **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof/`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
 
@@ -98,6 +98,25 @@ This is for all agent sends (`send_request`, `run_intruder` with its payloads in
   200 requests, 200 names, 1000 header lines, 64 empty lines or 2 MB (also once decoded) are refused: that is too much to judge.
 - **One large call at a time.** While a call of more than 64 KB (with what is unpacked from it) is taken in and judged, another such call of
   the same token gets `429` at once and can be repeated. Small calls are not affected.
+
+### Pages in the headless browser
+
+`browse_page` opens a page in a Chromium that has no way to the network. The browser runs on the engine's side, also for an agent in the cage:
+the cage has no network and no browser, and what runs there is under the agent's control. It has its own sandbox, a new empty profile for
+every call, no window, and is ended with its profile after the call, at the time limit (75 s), when the token is revoked and when Blackwall stops.
+Your profiles, the agent window's profiles, your cookie jar and your session rules take no part.
+
+- **Every request is paused before it leaves**: pages, frames, scripts, `fetch`, workers, service workers, beacons, prefetch and every
+  single hop of a redirect. The engine judges it like a `send_request` of the same agent (scope, allow-list, internal addresses, budget, `unsafe_methods`,
+  passwords tried, `internal_address`), waits for the host's rate limit, sends it itself and gives the browser the answer. A refused request is not sent; the
+  agent sees the host and the reason, and the audit log has a row.
+- **What cannot be paused does not get out**: the browser's proxy is a socket of the engine that answers `403` to everything, names are not looked up by the
+  browser, and WebRTC may not send around the proxy. So WebSocket does not work, and is reported.
+- Only `http` and `https` are opened, by the agent and by the page: no `file:`, `data:` page, `chrome:` or `devtools:`.
+- The call itself costs nothing; each request the page makes costs one. The audit log has one row for the call, one with the number of
+  requests, and one for each request that was refused or needed a category's leave. All requests are in History (source `agent-page`).
+- What the page says is untrusted data, and it is cut. Passwords in addresses are masked; text and script values are shown as they are.
+- A click is judged by the request it makes, not by what the button says: a `GET` that changes something is as free as with `send_request`.
 
 ### Conduct rules
 
@@ -398,11 +417,12 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
 - **Limited to the target host.** The agent gets an explicit list of Blackwall tools (`get_agent_status`,
   `get_history`, `get_flow`, `get_authz_job`, `check_oast`, `decode`, `jwt_decode`, `jwt_sign`, `serialized_read`, `serialized_build`, `send_request`,
   `run_intruder`, `run_race`, `send_raw`, `run_authz`, `get_sitemap`, `crawl`, `discover_content`, `get_target_job`, `cancel_target_job`,
-  `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
+  `browse_page`, `record_finding`, `list_findings`, `verify_finding`) plus `finish`. The ones that send requests are pinned to the exact
   host of the URL (`BLACKWALL_ALLOWED_HOSTS=<host>`; no subdomains, no other host of your scope), and the engine's
-  strict scope is still enforced on top. Findings must be on that host. The **browser tools** (`browser_*`),
+  strict scope is still enforced on top. Findings must be on that host. Pages are opened with `browse_page`, in an empty browser whose every request the engine
+  checks against that one host ([below](#pages-in-the-headless-browser)). The tools of the **shared window** (`browser_*`),
   `probe_hosts`, `find_subdomains` and `exploit_server` are **not** available to a hunt: a page's own script or
-  links could reach other hosts of your scope through the browser, and the browser profiles hold your sessions.
+  links could reach other hosts of your scope through that window, and the browser profiles hold your sessions.
   `get_coverage` and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
   `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts.

@@ -92,6 +92,8 @@ MAX_ATTEMPTS = 3
 #                           robots.txt path only on that same host name, never a logout / delete link
 #           discover_content   allow-list checked on the base URL; every try is a path below it, redirects are not
 #                           followed, no recursion and no robots.txt
+#           browse_page     allow-list checked on the URL and by the engine on every request of the page (frames, scripts,
+#                           fetch, redirects); a new empty browser each time, never a profile of the human
 #           get_sitemap, get_target_job, cancel_target_job   read stored data / the run's own jobs, or stop one
 #           record_finding, list_findings, verify_finding   talk to the engine only; record_finding checks its
 #                           url against the allow-list, the proof replays are the engine's (scope + agent policy)
@@ -105,7 +107,7 @@ HUNT_BLACKWALL_TOOLS = (
     "get_agent_status", "get_history", "get_flow", "get_authz_job", "check_oast",
     "decode", "jwt_decode", "jwt_sign", "serialized_read", "serialized_build", "send_request", "run_intruder", "run_race", "send_raw",
     "run_authz", "record_finding", "list_findings", "verify_finding",
-    "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job",
+    "get_sitemap", "crawl", "discover_content", "get_target_job", "cancel_target_job", "browse_page",
 )
 HUNT_DROPPED_BLACKWALL_TOOLS = (
     "browser_open", "browser_nav", "browser_eval", "browser_click", "browser_type", "browser_key",
@@ -160,6 +162,9 @@ TOOLS (all requests go through Blackwall; you have no other network access)
 - send_raw: send exact bytes on one connection, for request smuggling and header ambiguity. What is left of them can
   hit another user's request: only where that is needed, and with the smallest harmless request.
 - run_authz: replay captured flows as another identity and compare (get_authz_job: its result).
+- browse_page: open one page in a new, empty browser: for a site drawn by JavaScript, what a script does with the URL
+  (DOM XSS), and to see which requests a page makes. Each request of the page costs one of your budget; use send_request
+  for everything it can show.
 - get_history, get_flow: list captured requests; read one flow in full.
 - decode: encode/decode/hash pipeline. jwt_decode, jwt_sign: read and forge JWTs.
 - serialized_read, serialized_build: read / edit serialized objects (PHP, pickle, Java ...); build harmless test data.

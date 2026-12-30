@@ -109,7 +109,8 @@ def _recorded(store: Callable[[sqlite3.Connection], dict]) -> dict:
         return detail | {"not_stored": str(exc)}
 
 
-def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exact_body: Optional[bytes] = None) -> dict:
+def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exact_body: Optional[bytes] = None,
+                            source: str = "repeater") -> dict:
     """Send the editor text byte for byte (rawrequest) and record it in History. ``exact_body``: the body of a
     structured call, sent as it is (its line endings are data, not an editor's)."""
     line = rawrequest._split(reqdata.raw)[0]
@@ -161,7 +162,7 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
 
     def store(conn: sqlite3.Connection) -> dict:
         flow_id = db.insert_flow(
-            conn, source="repeater", method=method, scheme=scheme, host=host, port=port,
+            conn, source=source, method=method, scheme=scheme, host=host, port=port,
             path=target, url=(origin if target.startswith("/") else "") + _BLANK.sub(lambda c: f"%{ord(c.group()):02X}", target),
             http_version=version, req_headers=sent_headers, req_body=body or None,
             status_code=status, reason=reason, resp_headers=resp_headers if data else None,
@@ -272,6 +273,17 @@ def api_repeater_send(reqdata: RepeaterRequest):
             hostguard.reset(tok)
 
 
+PAGE_SOURCE = "agent-page"            # History source of what a page asked for in the engine's own headless browser
+
+
+def send_for_page(reqdata: RepeaterRequest) -> dict:
+    """One request of a page in the engine's headless browser (``headless``): the Repeater's path, so scope, internal
+    addresses, global headers and History are the same. The browser has its own empty session, so no session
+    rule, login macro or cookie jar of the user takes part, and the answer's cookies do not reach the jar."""
+    with project.bound():
+        return _repeater_send(reqdata, PAGE_SOURCE)
+
+
 def _hop_flows(chain: list[httpx.Response], started: float) -> list[dict]:
     """``_hop_flow`` of a whole chain, each stored with the time its own answer was complete."""
     rows = [_hop_flow(r) for r in chain]
@@ -295,10 +307,10 @@ def _hop_flow(resp: httpx.Response) -> dict:
         duration_ms=resp.elapsed.total_seconds() * 1000.0, error=resp.extensions.get("bw_cut"))
 
 
-def _repeater_send(reqdata: RepeaterRequest):
+def _repeater_send(reqdata: RepeaterRequest, source: str = "repeater"):
     plan = _repeater_plan(reqdata)
     if plan["verbatim"]:
-        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"], plan.get("body"))
+        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"], plan.get("body"), source)
     method, url, headers, body = plan["method"], plan["url"], plan["headers"], plan["body"]
 
     try:
@@ -335,8 +347,9 @@ def _repeater_send(reqdata: RepeaterRequest):
             # (cookie jar / macros) when configured for Repeater.
             resp, sent_req, sent_raw, send_notes = session.send_sync(
                 client, tool="repeater", method=method, url=url,
-                headers=headers, body=body, follow_redirects=reqdata.follow_redirects,
-                verify_tls=reqdata.verify_tls, jar=reqdata.use_jar,
+                headers=headers if source == "repeater" else [*headers, (session.KEEP_COOKIE_HEADER, "*")],     # (no session rule, no jar)
+                body=body, follow_redirects=reqdata.follow_redirects,
+                verify_tls=reqdata.verify_tls, jar=reqdata.use_jar if source == "repeater" else False,
             )
             took = sent_req.extensions.get("bw_elapsed")
             notes += send_notes
@@ -366,7 +379,7 @@ def _repeater_send(reqdata: RepeaterRequest):
         else:
             detail = db.get_flow(conn, db.insert_flow(
                 conn,
-                source="repeater",
+                source=source,
                 method=method,
                 scheme=parsed.scheme or "http",
                 host=parsed.host or "",

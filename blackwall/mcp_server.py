@@ -77,7 +77,7 @@ from blackwall.mcp_tools.findings import (  # noqa: F401
     _FINDING_LIST_KEYS, _finding_row, list_findings, record_finding, retest_finding, verify_finding,
 )
 from blackwall.mcp_tools.browser import (  # noqa: F401
-    _AB_NOTE, browser_click, browser_close, browser_eval, browser_forget, browser_key, browser_list, browser_nav,
+    _AB_NOTE, browse_page, browser_click, browser_close, browser_eval, browser_forget, browser_key, browser_list, browser_nav,
     browser_open, browser_screenshot, browser_text, browser_type,
 )
 from blackwall.mcp_tools.discovery import (  # noqa: F401

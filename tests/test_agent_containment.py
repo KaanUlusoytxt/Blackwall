@@ -378,6 +378,14 @@ def test_find_subdomains_takes_only_a_named_domain_or_the_root_of_a_wildcard(lab
     assert not any("s3cr3t" in d or d.startswith(("a.", "x.")) for d in looked)
 
 
+def test_browse_page_out_of_scope(lab):
+    """What the page itself tries is in test_browse_page.py (a real browser)."""
+    r = lab.api.post("/api/agent/browse", json={"url": f"http://127.0.0.2:{lab.out.port}/"})
+    assert r.status_code == 403 and lab.out.hits == 0
+    r = lab.api.post("/api/agent/browse", json={"url": f"http://127.0.0.1:{lab.inn.port}/", "allowed_hosts": ["other.test"]})
+    assert r.status_code == 403 and lab.inn.hits == 0
+
+
 def test_race_out_of_scope(lab):
     _allow_race(lab.api)
     r = lab.api.post("/api/race/run", json={"host": "127.0.0.2", "port": lab.out.port, "count": 3, "timeout": 3,
