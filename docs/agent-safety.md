@@ -689,11 +689,13 @@ Proven when all of this holds:
   the engine repeats the request many times.
 - *Everywhere else in the request* (the URL's path, every other parameter whatever its name, each cookie, the other headers, the text of an XML or multipart body, `Host`) no server but the target
   may be named: a URL, `//name`, an IPv4 or IPv6 address, a number that is one (2130706433), a dotted name whose last part can be a top-level domain; in a field called host, server,
-  backend, upstream, proxy, remote or endpoint any name at all. Versions (`1.2.3`), file names (`report.pdf`, `index.php`), mail addresses in a field for one, session cookies and XML namespaces pass.
-- An XML entity (`SYSTEM "file:///etc/passwd"`) or an XInclude of `file:///` is read by the XML parser itself, so its own document may hold links and a public DTD.
+  backend, upstream, proxy, remote or endpoint any name at all. A script as the last piece of the URL's path (`download.do`, `view.pl`, `view.py`, `/cgi-bin/x.sh`), a value that is only a date (`20261230`) or only
+  the time of the request in seconds (one day either way), versions (`1.2.3`), file names (`report.pdf`, `index.php`), mail addresses in a field for one, session cookies and XML namespaces pass.
+- An XML entity (`SYSTEM "file:///etc/passwd"`) or an XInclude of `file:///` is accepted when the value, the body or the multipart part starts with `<`. The document may name a server
+  only in a namespace, a `schemaLocation` or a public DTD of a short list (www.w3.org and the like); a link in it is refused.
 
-In doubt it refuses, and the agent can send the request without the value. That costs real reads where the value is needed: a script called `download.do`, `view.pl` or `view.py` (all three endings are
-top-level domains), a user number between 16777216 and 4294967295, a version with four parts, a name like `john.smith`.
+In doubt it refuses, and the agent can send the request without the value. That costs real reads where the value is needed: a number between 16777216 and 4294967295 (a user or order
+number), a version with four parts, a name like `john.smith` or `com.acme.Report`, a JSON-RPC body (`"method": "file.read"`), some signed session cookies, a mail address in a field called otherwise.
 
 At most 22 requests, 17 or 18 as a rule; what is not sent is given back. They follow the agent policy like the agent's own request: a method that changes data or a path sent
 byte for byte asks first, and the card says for each request which file it reads.
@@ -713,11 +715,12 @@ False proofs that remain possible:
   read, or keeps the whole set of files that fit together. From outside it is the same as a real one. A sandbox with its own copy of these files is really read; that nothing of value is in it, the
   proof does not say.
 - **The agent's own server, named where the check does not see it:** stored on the target by an earlier request, or in this request in the name of a parameter, inside base64 or a signed token, in
-  `User-Agent`, `Accept` or `Sec-*`, as a short number (`127.1`) outside the path, as a name of one word (`files`) in a field that is not called host or the like or as a folder in front of the file
+  `User-Agent`, `Accept` or `Sec-*`, as a short number without a port (`10.1`) outside the path, as the last piece of the URL's path when it is
+  spelled like a script (`/proxy/files.pl?f=`), as an address that written as one number is a date or the time of the request, as a name of one word (`files`) in a field that is not called host or the like or as a folder in front of the file
   (only a machine of the target's own network can have such a name), as the domain of a mail address in a mail field, or as a name with an ending the check takes for a file (`.php`, `.json`).
 - **The agent's own text brought in another way:** inside an uploaded archive, in pieces shorter than a line, encoded in a way not listed above, through another host, or by a command that runs on the target.
 
-`fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file and without any trace of one (a single `root` line, a table or list of the accounts, base64, hex: then it is `inconclusive`); none of the engine's other files either; no 401, 403, 429 or
+`fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file and without any trace of one (a single `root` line, a table or list of the accounts, base64, hex: then it is `inconclusive`; what the control request's stored answer and its new one both show the same way does not count); none of the engine's other files either; no 401, 403, 429 or
 5xx; and a witness, the control request (or, without one, a session flow) answering as before. Without a witness it is `inconclusive`.
 
 ## What it does not do

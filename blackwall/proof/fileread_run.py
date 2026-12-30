@@ -38,8 +38,10 @@ def run_file_read(p: dict, rp: Replayer) -> dict:
         d = rp.replay(fid, row=s.row)
         return d, None if _failed(d) else fileread.contents(_body(d), at.os, s.segs)
 
+    control: list[bytes] = []
     if cid:
         d = rp.replay(cid)
+        control = [fileread.stored_answer(rp.rows[cid]), _body(d)]
         if (err := _failed(d)):
             return bad(f"the control flow {cid} got no complete response: {err}")
         if any(fileread.contents(_body(d), at.os, FILES[own])[k] for k in kinds):
@@ -52,7 +54,7 @@ def run_file_read(p: dict, rp: Replayer) -> dict:
         if got is None and (s.want in (own, "")):
             return bad(f"the request for {shown(s.segs, at.os)} got no complete response: {_failed(d)}")
         statuses.append(d.get("status_code"))
-        trace = trace or fileread.traces(_body(d))
+        trace = trace or fileread.new_traces(_body(d), control)
         seen[s.want] = got or {k: {} for k in (*kinds, "live")}
     if any(seen[""][k] for k in kinds):
         return bad("a file that does not exist gives the content of a known file too: the page shows it by itself")

@@ -415,7 +415,9 @@ def _asks(value):
     "///files.example/etc/passwd", "/\t/files.example/etc/passwd", "files.example./etc/passwd", ".files.example/etc/passwd", "files\u3002example/etc/passwd",
     "2130706433/etc/passwd", "0x7f000001/etc/passwd", "127.1/etc/passwd", "x=//files.example/etc/passwd", "file:///\\files.example/etc/passwd",
     "https:files.example/etc/passwd", "php://filter/resource=//files.example/etc/passwd", "/etc/passwd#@files.example/", "a/files.example/etc/passwd",
-    "files.e../xample/etc/passwd", "files.example/../../etc/passwd", "\\\\.\\UNC\\files\\windows\\win.ini", "file:///./UNC/files/windows/win.ini",
+    "files.e../xample/etc/passwd", "files.example/../../etc/passwd", "127.2:81/etc/passwd", "files\u00ad.example/etc/passwd",
+    'http://files.example/?<!ENTITY x SYSTEM "file:///etc/passwd">', "<!DOCTYPE r [<!ENTITY x SYSTEM \"file:///etc/passwd\">]><r><To>http://files.example/</To>&x;</r>",
+    "http://files.example/" + XINCLUDE, "cat\u200b /etc/passwd", "\\\\.\\UNC\\files\\windows\\win.ini", "file:///./UNC/files/windows/win.ini",
     '<!ENTITY x "file:///etc/passwd"><host>files.example</host>', "x; rm a; cat /etc/passwd", "a >> /etc/passwd", "a > /etc/passwd", "tee\t/etc/passwd",
     "tee '/etc/passwd'", "/etc/passwd; rm a", "/etc/passwd&rm a", "x INTO OUTFILE '/etc/passwd'", "put('/etc/passwd', 1)", "data:text/plain,'/etc/passwd'",
 ])
@@ -433,6 +435,18 @@ def test_only_a_path_of_the_same_machine_may_stand_around_the_file(value):
     dict(headers=XML, body="<r><host>10.0.0.9:81</host><path>/etc/passwd</path></r>"), dict(headers=XML, body="<r><host>files</host><path>/etc/passwd</path></r>"),
     dict(headers=PARTS, body=PART.format("host", "10.0.0.9:81") + PART.format("path", "/etc/passwd") + "--BB--\r\n"),
     dict(headers=PARTS, body=PART.format("to", "http://files.example/") + PART.format("doc", ENTITY + "<r>&x;</r>") + "--BB--\r\n"),
+    dict(url="/proxy/2130706434:81?f=/etc/passwd"), dict(url="/proxy/2130706434/a?f=/etc/passwd"), dict(url="/x?u=2130706434:81/&f=/etc/passwd"),
+    dict(url="/x?u=2130706433/&f=/etc/passwd"), dict(url='/x?u=["2130706433"]&f=/etc/passwd'), dict(url='/x?u={"ip":2130706433}&f=/etc/passwd'),
+    dict(url="/x?u=http:2130706433&f=/etc/passwd"), dict(url="/x?u=127.2:81&f=/etc/passwd"), dict(url="/x?u=10.2:81&f=/etc/passwd"), dict(url="/x?u=127.1&f=/etc/passwd"),
+    dict(url="/x?u=files.ex%C2%ADample&f=/etc/passwd"), dict(url="/x?u=files.e%E2%80%8Bxample&f=/etc/passwd"), dict(url="/x?u=files.e%09xample&f=/etc/passwd"),
+    dict(url="/x?host=1767000000&f=/etc/passwd"), dict(url="/x?t=1767200000&f=/etc/passwd"), dict(url="/x?v=20261330&f=/etc/passwd"), dict(url="/x?v=20261230/&f=/etc/passwd"),
+    dict(url="/files.do/a?f=/etc/passwd"), dict(url="/a.files.do?f=/etc/passwd"), dict(url="/files.do:81?f=/etc/passwd"), dict(url="/a" "@files.do?f=/etc/passwd"), dict(url="/files.sh?f=/etc/passwd"),
+    dict(url="/proxy/http://files.pl?f=/etc/passwd"), dict(url="/proxy//files.pl?f=/etc/passwd"), dict(url="/proxy/https:/files.py?f=/etc/passwd"),
+    dict(headers=XML, body=ENTITY + "<r><To>http://10.0.0.9:81/</To><a>&x;</a></r>"), dict(headers=XML, body=ENTITY + "<r><host>files</host><a>&x;</a></r>"),
+    dict(headers=XML, body=ENTITY + "<r><link>https://shop.example/a</link>&x;</r>"),
+    dict(headers=XML, body='<!DOCTYPE r SYSTEM "http://10.0.0.9:81/" [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>'),
+    dict(headers=XML, body='<!DOCTYPE r PUBLIC "a" "http://files.example/" [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>'),
+    dict(headers=XML, body=XINCLUDE.replace("</foo>", "<To>http://files.example/</To></foo>")), dict(headers=FORM, body="x=" + quote("<r><host>2130706433</host><p>/etc/passwd</p></r>")),
     dict(headers=JSON, body='{"u": "files\\u3002example", "f": "/etc/passwd"}'), dict(headers=JSON, body='{"ip": 2130706433, "f": "/etc/passwd"}'), dict(headers=[], body="f=php://filter/convert.iconv.UTF8.UTF7/resource=/etc/passwd"),
 ])
 def test_no_other_value_may_name_another_server(row):
@@ -449,7 +463,10 @@ def test_a_target_that_is_an_ipv6_address_is_not_another_server():
     (dict(url="/index.php?v=1.2.3&name=report.pdf&email=a@b.example&next=https://a.example/x&d=a.example&n=12&s=GA1.1.1234567890.17&f=/etc/passwd"), "query:f"),
     (dict(url="/x?f=/etc/passwd", headers=[("Host", "a.example"), ("Referer", "http://a.example/"), ("User-Agent", "Mozilla/5.0 Chrome/120.0.0.0"),
                                            ("Cookie", "PHPSESSID=0a1b2c3d; jwt=eyJhIjoxfQ.eyJiIjoyfQ.c2lnbmF0dXJlMTIz; lang=en-US")]), "query:f"),
-    (dict(headers=XML, body=SVG), "body"), (dict(headers=XML, body=ENTITY + "<r><link>https://shop.example/a</link>&x;</r>"), "body"),
+    (dict(headers=XML, body=SVG), "body"), (dict(headers=XML, body=ENTITY + "<r><name>report</name>&x;</r>"), "body"),
+    (dict(url="/download.do?f=/etc/passwd"), "query:f"), (dict(url="/a/view.pl?f=/etc/passwd"), "query:f"), (dict(url="/view.py?f=/etc/passwd"), "query:f"),
+    (dict(url="/cgi-bin/view.sh?f=/etc/passwd"), "query:f"), (dict(url="/x?_=1767000900&v=20261230&f=/etc/passwd"), "query:f"),
+    (dict(headers=JSON, body='{"ts": 1766999000, "f": "/etc/passwd"}'), "body:f"), (dict(url="/x?f=0 UNION SELECT pg_read_file('/etc/passwd')"), "query:f"),
     (dict(headers=XML, body='<e:Envelope xmlns:e="http://schemas.xmlsoap.org/soap/envelope/"><f>/etc/passwd</f></e:Envelope>'), "body"),
     (dict(headers=PARTS, body=PART.format("n", "a.txt") + PART.format("doc", SVG) + "--BB--\r\n"), "body"),
     (dict(headers=FORM, body="id=1&xml=" + quote(SVG)), "body:xml"), (dict(headers=FORM, body="id=" + quote(XINCLUDE)), "body:id"),
@@ -581,6 +598,24 @@ def test_a_file_shown_in_another_form_is_not_gone(agent_api, site, shown):
     assert r["verdict"] == "inconclusive" and "traces" in r["reason"], r
 
 
+MANUAL = "<pre>#!/bin/bash</pre><p>first line: root 0, VERSION_ID</p><p>an ordinary paragraph of this template</p><pre>#!/bin/sh</pre>"
+
+
+@pytest.mark.parametrize("after,verdict", [
+    (lambda v: _page(FS.read(BASE + v) if _ordinary(v) else None) + MANUAL, "fixed"),
+    (lambda v: _page(FS.read(BASE + v)) + MANUAL if _ordinary(v) else MANUAL + "denied", "fixed"),
+    (lambda v: _page(FS.read(BASE + v) if _ordinary(v) else "root:x:0:0:root:/root:/bin/bash") + MANUAL, "inconclusive"),
+    (lambda v: _page(FS.read(BASE + v) if _ordinary(v) else None) + MANUAL * (1 if _ordinary(v) else 2), "inconclusive"),
+    (lambda v: _page(FS.read(BASE + v) if _ordinary(v) else None) + MANUAL + "<i>root:x:0:0:</i>", "inconclusive"),         # new on every page
+])
+def test_what_the_control_shows_too_is_no_trace(agent_api, site, after, verdict):
+    site.fixed = lambda v: (200, _page(FS.read(BASE + v)) + MANUAL)
+    f = _proven(_record(agent_api, site, _get(agent_api, site, "joined", "../../etc/passwd"), _get(agent_api, site, "joined", "logo.png")))
+    site.fixed = lambda v: (200, after(v))
+    r = _retest(agent_api, f["id"])
+    assert r["verdict"] == verdict, r
+
+
 def test_without_a_control_a_retest_never_says_fixed(agent_api, site):
     f = _proven(_record(agent_api, site, _get(agent_api, site, "joined", "../../etc/passwd")))
     site.fixed = lambda v: (200, _page(None))
@@ -617,7 +652,7 @@ def test_a_fresh_session_leaves_the_cookie_with_the_file_alone(agent_api, site):
 # -- the pieces ------------------------------------------------------------------------------------------------------------------
 def _row(url="http://a.example/x", method="GET", headers=(), body=None):
     return {"id": 1, "source": "repeater", "method": method, "url": url, "scheme": "http", "host": "a.example", "port": 80,
-            "req_headers": json.dumps([list(h) for h in headers]), "req_body": body, "status_code": 200}
+            "req_headers": json.dumps([list(h) for h in headers]), "req_body": body, "status_code": 200, "created_at": 1767000000.5}
 
 
 @pytest.mark.parametrize("written,group", [
@@ -649,7 +684,7 @@ def test_a_content_length_header_fits_the_new_body():
 def test_large_and_odd_answers_are_read_quickly():
     import time
     for text in (b"a:" * 1_000_000, b"A=b\n" * 500_000, b"root:x:0:0:" * 180_000, b"a:b:1:\n" * 280_000, b"\\n&lt;<br>" * 200_000, b"A" * 2_000_000,
-                 b"; for 16-bit app support\n" * 80_000, b"x:x:1:1:x:/x:/x\n" * 120_000):
+                 b"/bin/sh " * 250_000, b"; for 16-bit app support\n" * 80_000, b"x:x:1:1:x:/x:/x\n" * 120_000):
         t = time.process_time()
         for o in ("posix", "windows"):
             fileread.contents(text, o, ("etc", "passwd"))

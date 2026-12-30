@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import json
 import re
+from collections import Counter
+from itertools import islice
 from typing import NamedTuple, Optional
 from urllib.parse import quote, unquote, urlsplit
 
@@ -339,19 +341,40 @@ _TRACE = re.compile(r"\broot\W{1,20}(?:[x*!]\W{1,20})?0\b|\w:[x*!]{1,2}:\d{1,10}
                     r"\b(?:PRETTY_NAME|VERSION_ID|ID_LIKE|VERSION_CODENAME|BUG_REPORT_URL|HOME_URL|ANSI_COLOR)\b|"
                     r"16-bit app support|\[(?:fonts|mci|mci extensions|386enh)\]|\bicmp\W{1,20}1\b", re.I)
 _NEEDLES = (b"root:x:0:", b"root:*:0:", b"root::0:0:", b":/usr/sbin/nologin", b"PRETTY_NAME=", b"VERSION_ID=", b"for 16-bit app support")
-_PACKED = tuple({n.hex() for n in _NEEDLES} | {base64.b64encode(b"\0" * k + n)[(4 if k else 0):-4].decode().lower() for n in _NEEDLES for k in (0, 1, 2)})
+_PACKED = re.compile("|".join(map(re.escape, sorted({n.hex() for n in _NEEDLES} | {base64.b64encode(b"\0" * k + n)[(4 if k else 0):-4].decode().lower() for n in _NEEDLES for k in (0, 1, 2)}))))
 
 
-def traces(body: bytes) -> bool:
-    """Can something of one of the files still be in this answer? Read loosely on purpose: a page that shows the file in
-    another form than before is not repaired."""
+def traces(body: bytes) -> Counter:
+    """What can still be something of one of the files in this answer, each with a few characters of its line or tag around it. Read loosely on
+    purpose: a page that shows the file in another form than before is not repaired."""
     if len(body) > MAX_BODY:
-        return True                                     # not all of it is read
+        return Counter([object()])                      # not all of it is read: like nothing else
+    out: Counter = Counter()
+
+    def add(t: str, spans, near: int) -> None:
+        found = list(islice(spans, 2000))
+        out.update(Counter() if len(found) < 2000 else [object()])
+        new = Counter((re.split(r"[\n<>]", t[max(0, s - near):s])[-1], t[s:e], re.split(r"[\n<>]", t[e:e + near])[0]) for s, e in found)
+        for k, n in new.items():
+            out[k] = max(out[k], n)
     text = body.decode("utf-8", "replace").replace("\0", "")
-    if any(_TRACE.search(t) for v in set(_views(text).values()) for t in (v, re.sub(r"<[^<>]*>", " ", v))):
-        return True
+    for t in {t for v in set(_views(text).values()) for t in (v, re.sub(r"<[^<>]*>", "\n", v))}:
+        add(t, (m.span() for m in _TRACE.finditer(t)), 12)
     packed = re.sub(r"<[^<>]*>|\\[nr/]|[\s\"',:]+", "", text).lower().replace("0x", "").replace("\\x", "")
-    return any(n in packed for n in _PACKED)
+    add(packed, (m.span() for m in _PACKED.finditer(packed)), 0)
+    return out
+
+
+def new_traces(body: bytes, control: list[bytes]) -> bool:
+    """Has an answer traces of a file besides those that every answer of ``control`` holds the same way (the control request's
+    stored answer and its new one: a script or a manual in the template)?"""
+    found = traces(body)
+    if found and control:
+        same = traces(control[0])
+        for b in control[1:]:
+            same &= traces(b)
+        found -= same
+    return bool(found)
 
 
 def same_machine(passwd: str, group: str) -> bool:
@@ -362,6 +385,11 @@ def same_machine(passwd: str, group: str) -> bool:
 
 
 # -- the static rules --------------------------------------------------------------------------------------------------------
+def stored_answer(row) -> bytes:
+    body = row["resp_plain"] if "resp_plain" in row.keys() and row["resp_plain"] is not None else row["resp_body"]
+    return bytes(body or b"")
+
+
 def check(proof: dict, rows: dict, vuln_class: str) -> None:
     """The flows of a file_read proof before anything is sent. Raises ProofError."""
     fid, cid = proof["flow_id"], proof.get("control_flow_id")
@@ -370,8 +398,7 @@ def check(proof: dict, rows: dict, vuln_class: str) -> None:
                          f"about another class")
     a = rows[fid]
     at = locate(a)
-    body = a["resp_plain"] if "resp_plain" in a.keys() and a["resp_plain"] is not None else a["resp_body"]
-    if not contents(bytes(body or b""), at.os, FILES[at.file])[at.file]:
+    if not contents(stored_answer(a), at.os, FILES[at.file])[at.file]:
         raise ProofError(f"the stored answer of flow {fid} does not show {shown(FILES[at.file], at.os)} (whole lines of it, as "
                          f"text, HTML, JSON or base64): give the request whose answer holds the file")
     if not cid:
