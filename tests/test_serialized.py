@@ -478,6 +478,57 @@ def test_what_follows_a_php_value_is_read_too():
         assert inner(text)[0] == inner(_b64(text))[0]
 
 
+def test_base64_with_padding_in_a_body_of_no_declared_type_is_no_form():
+    for n in range(3):
+        value = _b64(pickle.dumps({"a": "x" * n, "u": "http://10.0.0.5/"}, 4))
+        for body in (value, f"{value} and more", f"x: {value} {value}"):
+            assert "10.0.0.5" in _look(headers=[], body=body.encode())[1]
+
+
+def test_more_than_50_further_php_values_are_not_taken_as_read():
+    tail = 'a:1:{s:4:"host";S:8:"\\31\\30.0.0.5";}'
+    assert "10.0.0.5" in _look(headers=FORM, body=b"d=" + quote(_b64("N;" * 50 + tail)).encode())[1]
+    for n in (51, 200):
+        assert _look(headers=FORM, body=b"d=" + quote(_b64("N;" * n + tail)).encode())[0].unread
+    assert not _look(headers=FORM, body=b"d=" + quote(_b64("N;" * 51)).encode())[0].unread
+
+
+HEAVY = {"pickle": lambda i: b"\x80\4" + b"N0" * 90_000 + b"I%d\n." % i, "php": lambda i: b"N;" * 130_000 + b"i:%d;" % i,
+         "array": lambda i: b"a:9000:{" + b"".join(b"i:%d;i:1;" % (i + n) for n in range(9000)) + b"}", "broken": lambda i: b'a:1:{i:%d;s:3:"' % i + b"KGa " * 60_000}
+
+
+@pytest.mark.parametrize("kind", HEAVY)
+def test_all_serialized_data_of_a_request_shares_one_budget(kind):
+    """Each piece is within the limits: 900 KB of them took 151 seconds and 1.2 GB."""
+    values = [_b64(gzip.compress(HEAVY[kind](i))) for i in range(28)]
+    for body, headers in ((b'O:1:"A":1:{' + " ".join(values).encode(), []), (json.dumps(values).encode(), []),
+                          ("&".join(f"a{i}={quote(v)}" for i, v in enumerate(values)).encode(), FORM)):
+        start = time.process_time()
+        tracemalloc.start()
+        try:
+            found, inside = _look(headers=headers, body=body)
+            assert tracemalloc.get_traced_memory()[1] < 120_000_000
+        finally:
+            tracemalloc.stop()
+        assert found.unread and time.process_time() - start < 8          # (the tracing makes it several times slower)
+
+
+def test_the_budget_says_the_same_whatever_was_read_before(monkeypatch):
+    def body(*numbers) -> tuple:
+        values = "&".join(f"a{n}={quote(_b64(gzip.compress(HEAVY['pickle'](n))))}" for n in numbers)
+        return "http://app.test/", FORM, f"{values}&u=http://10.0.0.5/".encode()
+    light, heavy, seen = body(1), body(*range(5)), conduct.Seen()
+    for request, asks in ((light, False), (heavy, True), (heavy, True), (light, False), (body(3), False), (heavy, True)):
+        for s in (seen, None):
+            found = conduct.inspect("POST", "http://app.test:80", request, s)
+            assert bool(found.unread) == asks and "10.0.0.5" in "".join(p[1] for p in found.places)      # what is plain is read all the same
+    # requests add up only to the much larger budget of the call
+    seen = conduct.Seen()
+    assert not any(conduct.inspect("POST", "http://app.test:80", body(n), seen).unread for n in range(6))
+    monkeypatch.setattr(conduct, "MAX_COST_CALL", conduct.MAX_COST)
+    assert conduct.inspect("POST", "http://app.test:80", body(7), seen).unread
+
+
 def test_a_large_packed_value_that_begins_with_another_wrapping_asks():
     noise = random.Random(1).randbytes(300_000)
     data = pickle.dumps({"a": noise, "u": "10.0.0.5"}, 4)

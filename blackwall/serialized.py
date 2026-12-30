@@ -7,6 +7,8 @@ cannot be read raises ``SerialError``. Built data is text and bytes for a reques
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import functools
 import gzip
 import itertools
@@ -50,6 +52,38 @@ class SerialError(ValueError):
         super().__init__(en)
         self.tr = tr
         self.limit = False              # too large for this reader, not wrong
+
+
+class Spent(Exception):
+    """The reading of one request has cost what it may (``budget``)."""
+
+
+_left: contextvars.ContextVar = contextvars.ContextVar("blackwall_serialized", default=None)
+A_VALUE = 5                 # what one opcode or PHP value costs; a byte that was unpacked or is given back costs 1
+
+
+@contextlib.contextmanager
+def budget(most: int) -> Iterator[list[int]]:
+    """All that is read in here may cost ``most`` together, however many pieces it is in; then ``Spent`` is raised. What is
+    left is given back, below 0 when it was not enough."""
+    left = [most]
+    token = _left.set(left)
+    try:
+        yield left
+    finally:
+        _left.reset(token)
+
+
+def _spend(cost: int) -> None:
+    if (left := _left.get()) is not None:
+        left[0] -= cost
+        if left[0] < 0:
+            raise Spent
+
+
+def _values_left() -> int:
+    left = _left.get()
+    return 1 << 60 if left is None else max(0, left[0]) // A_VALUE
 
 
 def _text(b: bytes) -> str:
@@ -128,6 +162,7 @@ _pattern = functools.cache(re.compile)            # (re's own cache costs more t
 class _PhpReader:
     def __init__(self, data: bytes) -> None:
         self.d, self.i, self.n = data, 0, 0
+        self.most = _values_left()
         self.slots: list[_Php] = []             # what r:N / R:N count: every value but keys and R itself
 
     def fail(self, en: str, tr: str) -> SerialError:
@@ -151,6 +186,8 @@ class _PhpReader:
 
     def value(self, depth: int = 0, key: bool = False) -> _Php:
         self.n += 1
+        if self.n > self.most:
+            _spend(self.n * A_VALUE)
         if depth > MAX_DEPTH or self.n > MAX_VALUES:
             exc = self.fail("too deep or too many values", "çok derin ya da çok fazla değer")
             exc.limit = True
@@ -225,7 +262,10 @@ class _PhpReader:
 def _php_read(data: bytes) -> tuple[_Php, bytes]:
     """(the value, what follows it)."""
     r = _PhpReader(data)
-    root = r.value()
+    try:
+        root = r.value()
+    finally:
+        _spend(r.n * A_VALUE if r.n <= r.most else 0)
     todo = [root]
     while todo:
         node = todo.pop()
@@ -569,11 +609,13 @@ def _pickle_read(data: bytes) -> dict:
             out["pairs"] += [(k, x.text) for x in inside if x.kind in _PY_TEXTS]
         return got
 
-    n = 0
+    n, most = 0, _values_left()
     try:
         for opcode, arg, pos in pickletools.genops(data):
             op, n = opcode.name, n + 1
             out["ops"].add(op)
+            if n > most:
+                break
             if n > MAX_OPS:
                 raise ValueError(_TOO_MANY)
             if op == "PROTO":
@@ -641,6 +683,7 @@ def _pickle_read(data: bytes) -> dict:
                 stack.append(_Py("buffer"))
     except _BROKEN as exc:
         out["error"] = _safe(str(exc)) or type(exc).__name__
+    _spend(n * A_VALUE)
     return out
 
 
@@ -805,11 +848,14 @@ def _unzip(d: bytes, wbits: int, most: int) -> Optional[bytes]:
         try:
             out += z.decompress(d, most + 1 - len(out))
         except zlib.error:
+            _spend(len(out))
             return out or None
         if len(out) > most:
+            _spend(len(out))
             raise _TooLarge(out, most)
         d = z.unused_data.lstrip(b"\0") if wbits == 31 else b""
         if not d:
+            _spend(len(out))
             return out or None
     raise _TooLarge(out, most)
 
@@ -986,7 +1032,7 @@ def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple
     """(the texts, all of them?, how many of them, from the first, can be serialized data of their own, what is left to be
     searched for Base64 only). The others would be taken for the same format again: lines of YAML, PHP that cannot be read."""
     out: list[tuple[str, str]] = []
-    own, rest = None, b""
+    own, rest, whole = None, b"", True
     if fmt == "php" and not isinstance(parsed, SerialError):
         values, after = [parsed[0]], parsed[1]
         for _ in range(50):                 # more values one after the other
@@ -995,6 +1041,8 @@ def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple
                 break
             values.append(got[0])
             after = got[1]
+        else:
+            whole = not _PHP_START.match(after.lstrip(b" \t\r\n"))
         for root in values:
             for name, v in _strings(root, lambda n: None if n.items is None else [(_exact(_php_name(k)[0]), x) for k, x in n.items]):
                 if isinstance(v, str):
@@ -1041,7 +1089,8 @@ def _content(fmt: str, data: bytes, parsed: Any, limit: int) -> tuple[list[tuple
         room -= len(v)
         if n >= limit or room < 0 and n:
             return out[:n], False, 0, ""
-    return out, True, len(out) if own is None else own, _exact(rest)
+    _spend((1 << 20) - room)
+    return out, whole, len(out) if own is None else own, _exact(rest)
 
 
 # What may be a wrapping of its own: gzip, zlib, URL encoding, nothing but Base64
@@ -1085,6 +1134,7 @@ def inner(value, most: int = 1 << 18, limit: int = MAX_VALUES, tokens: bool = Tr
                 return out, False, again
             if tried and len(m[0]) == size:         # that was the whole value
                 break
+            _spend(20 * A_VALUE)
             token = b"".join(m[0].split())
             look(token[:-1] if len(token) % 4 == 1 else token)
     return out, read_, again

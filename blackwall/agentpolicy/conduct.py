@@ -53,19 +53,22 @@ class Read(NamedTuple):
     variables: tuple = ()                       # (GraphQL variable, name of the password argument it is given to)
     fields: int = 0
     inside: int = 0                             # values in serialized data; more than MAX_INSIDE when it was not read whole
+    cost: int = 0                               # what looking into serialized data has cost (``serialized.budget``)
 
 
 # What is looked at in one request. More is not passed over in silence: ``Found.unread``.
 MAX_BODY = 1 << 20
 MAX_FIELDS = 5000
 MAX_INSIDE = 20_000             # values in serialized data
+MAX_COST = 2_000_000            # ... and what reading them may cost, in bytes unpacked; a value or opcode counts as 5
+MAX_COST_CALL = 100 * MAX_COST  # the same for all requests of one call
 MAX_NESTED = 3                  # serialized objects inside each other
 MAX_HOSTS = 1 << 18             # characters of what stands where a host is due: a text of "http:" is thousands of long ones
 MAX_KEPT = 16 << 20             # characters of pieces an Intruder plan remembers (``Seen``)
 _NOT_CHUNKED = "Transfer-Encoding, but the body cannot be read as chunks to its end: what the server reads is not known"
 _TOO_MUCH = f"too large to be read whole (more than {MAX_BODY >> 20} MB or {MAX_FIELDS} fields)"
 _NOT_OPENED = (f"holds serialized data too large to be read whole (more than {MAX_INSIDE} values, {MAX_NESTED} objects inside each other "
-               "or 256 KB once unpacked)")
+               f"or 256 KB once unpacked, or {MAX_COST // 1_000_000} MB in all)")
 
 
 # -- the pieces of a request -------------------------------------------------------------------------
@@ -154,7 +157,8 @@ def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
     if data is None and (not form or _DOCUMENT.match(text)):
         out += [("text", [text]), ("field", [f[1:] for f in _text_fields(text)])]
     elif not _FORM.match(text):
-        out.append(("whole", [text]))
+        # "=" also ends Base64: what is not declared as a form may be a text with some in it, not a name and a value
+        out.append(("whole" if "urlencoded" in kind else "plain", [text]))
     return out
 
 
@@ -193,7 +197,7 @@ def _pieces(url: str, headers, body: bytes) -> tuple[list[tuple[str, list]], Opt
 def _piece_fields(kind: str, piece) -> list[Field]:
     if kind == "path":
         return [Field("path", "", piece)]
-    if kind in ("text", "field", "whole"):
+    if kind in ("text", "field", "whole", "plain"):
         return [Field("body", *piece)] if kind == "field" else [Field("body", "", piece)]
     if kind in ("header", "cookie"):
         return [Field(kind, *piece)]
@@ -218,7 +222,10 @@ def _unpacked(fields: Iterable[Field], tokens: bool = True) -> tuple[list[Field]
         return Field("body", name if name != "command" else f"{f.name}.command", value)
     todo = [(f, 0, tokens, True) for f in fields]
     for f, level, inside, itself in todo:           # (grows: serialized data in serialized data)
-        found, whole, again = serialized.inner(f.value, tokens=inside, whole=itself) if len(f.value) > 5 else ((), True, ())
+        try:
+            found, whole, again = serialized.inner(f.value, tokens=inside, whole=itself) if len(f.value) > 5 else ((), True, ())
+        except serialized.Spent:
+            return out, False
         if not found and whole:
             continue
         out += [field(f, name, value) for name, value in found]
@@ -235,19 +242,23 @@ def _cleaned(fields: Iterable[Field]) -> list[Field]:
 def handed(values: Iterable[tuple[str, str]]) -> Found:
     """What a call says that only builds data for a later request (``serialized_build``): its addresses, judged as if they were sent."""
     fields = [Field("body", name, value) for name, value in values]
-    return Found(places=tuple(dict.fromkeys(_places(_cleaned(fields + _unpacked(fields)[0])))))
+    with serialized.budget(MAX_COST):
+        return Found(places=tuple(dict.fromkeys(_places(_cleaned(fields + _unpacked(fields)[0])))))
 
 
-def _read(kind: str, piece) -> Read:
+def _read(kind: str, piece, look_inside: bool = True) -> Read:
     own = _piece_fields(kind, piece)
-    inside, whole = _unpacked(own, tokens=kind != "whole")
-    own = [] if kind == "whole" else own            # its fields are pieces of their own
+    with serialized.budget(MAX_COST) as left:
+        inside, whole = _unpacked(own, tokens=kind != "whole") if look_inside else ([], True)
+    cost = MAX_COST - left[0]
+    own = [] if kind in ("whole", "plain") else own            # its fields are pieces of their own
     fields = _cleaned(own + list(dict.fromkeys(inside)))
     places = _places(fields)
     return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
                 next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,
                 any(f.where in ("query", "body") and f.value.isdigit() and _PORT_WORD.search(_words(f.name)) for f in fields),
-                tuple(v for f in fields for v in _variables(f.value)), len(own) + len(places), len(inside) if whole else MAX_INSIDE + 1)
+                tuple(v for f in fields for v in _variables(f.value)), len(own) + len(places), len(inside) if whole else MAX_INSIDE + 1,
+                cost if cost > 100 else 0)
 
 
 class Seen:
@@ -256,22 +267,31 @@ class Seen:
     def __init__(self, each: bool = False) -> None:
         self.each = each            # the plan gives every request that can begin in the bytes on its own
         self.kinds: dict[str, tuple[set, dict]] = {}
-        self.size = 0
+        self.size = self.cost = 0
 
-    def read(self, kind: str, pieces: list) -> list[Read]:
-        """The readings of these pieces that say anything."""
+    def read(self, kind: str, pieces: list, room: int = MAX_COST) -> list[Read]:
+        """The readings of these pieces that say anything. ``room``: what looking into serialized data may still cost. When it is
+        used up (the costs in the answer are then more than it, also when they come from an earlier request), the other pieces are
+        read without that, and not remembered."""
         known, telling = self.kinds.setdefault(kind, (set(), {}))
+        rest: dict = {}
+        room -= sum(telling[p].cost for p in telling.keys() & pieces)
         for piece in set(pieces).difference(known):
+            if room < 0 or self.cost > MAX_COST_CALL:
+                rest[piece] = _read(kind, piece, look_inside=False)
+                continue
             r = _read(kind, piece)
+            room -= r.cost
+            self.cost += r.cost
             known.add(piece)
-            if any(r[:5]) or r.fields > 20 or r.inside:
+            if any(r[:5]) or r.fields > 20 or r.inside or r.cost:
                 telling[piece] = r
             self.size += len(piece) if isinstance(piece, str) else len(piece[0]) + len(piece[1])
         found = telling.keys() & pieces if telling else ()
         out = [telling[p] for p in (found if len(found) < 2 else dict.fromkeys(pieces)) if p in found]
         if self.size > MAX_KEPT:
             self.kinds, self.size = {}, 0
-        return out
+        return out + list(rest.values())
 
 
 def _path(url: str, fold: bool = True) -> str:
@@ -565,6 +585,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         if method_is_unsafe(verb) or override_unsafe(pairs):
             inside.append(f"{verb} {target}")
     guesses, places, changes, fields, packed = set(), [("the target", connect.rpartition("://")[2], False)], None, 0, 0
+    cost = 0
     unread = _TOO_MUCH if len(lines) > 100 else unread
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
@@ -572,7 +593,8 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         found: list = []
         why = _path_changes(_path(target, fold=False))
         for kind, items in pieces:
-            for r in seen.read(kind, items[:MAX_FIELDS]):
+            for r in seen.read(kind, items[:MAX_FIELDS], MAX_COST - cost):
+                cost += r.cost
                 secrets += r.secrets
                 found += r.places
                 port = port or r.port
@@ -589,7 +611,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         guesses |= {(login, v) for v in secrets}
         places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
         changes = changes or (why if verb.strip().upper() == "POST" else None)
-        unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else _NOT_OPENED if packed > MAX_INSIDE else None)
+        unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else _NOT_OPENED if packed > MAX_INSIDE or max(cost - MAX_COST, seen.cost - MAX_COST_CALL) > 0 else None)
     places, room = list(dict.fromkeys(places)), MAX_HOSTS
     for n, (_at, text, _one_label) in enumerate(places):
         room -= len(text)
