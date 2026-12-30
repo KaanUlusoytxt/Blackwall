@@ -90,10 +90,14 @@ def site(agent_api):
 @pytest.fixture(autouse=True)
 def _foreground(monkeypatch):
     """The result is in the answer: no test waits for a background thread."""
-    from blackwall.proof import scriptrun_run
     from blackwall.web import agent_routes
-    monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
     monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 120)
+
+
+@pytest.fixture(autouse=True)
+def _short_waits(monkeypatch):
+    from blackwall.proof import scriptrun_run
+    monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
 
 
 def _reflected(site, page, payload=IMG, path="/s", **kw):

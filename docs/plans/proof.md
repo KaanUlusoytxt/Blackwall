@@ -204,7 +204,7 @@ proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `
 | `timing` | every baseline replay |
 | `differential` | both original replays |
 | `file_read` | the control (`control_flow_id`); without one, and with a session, the `session_from_flow_id` flow; with neither no `fixed` |
-| `script_run` | a control page that is still the stored page; stored: also the control text on it, and the storing request answered with the stored status |
+| `script_run` | a control page that is still the stored page; and the payload answered with that page too, loaded, with no request open; stored: also the control text on it, and the storing request answered with the stored status and a like body |
 | `smuggling` | its own controls between the attack rounds, and no wrong answer at any time, and the attack answered with the stored status |
 
 Retest of a differential / timing proof whose value is a cookie: `session_from_flow_id` refreshes every session header and cookie EXCEPT that cookie, whose value each flow keeps (it is the parameter under test; the session identities are compared without it). A session flow carrying nothing besides that cookie, or whose Cookie header is not plain `name=value` pairs (a quoted value, a name twice, a piece without a name), is refused. Before any replay a retest checks that the flows are still the base request with one value changed (`_still_one_param`); if not (the payload would be gone, every variant the same request, the evidence "gone"), `inconclusive` with no request sent: never a false `fixed`.

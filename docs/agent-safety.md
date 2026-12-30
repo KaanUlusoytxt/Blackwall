@@ -111,11 +111,13 @@ Your profiles, the agent window's profiles, your cookie jar and your session rul
   passwords tried, `internal_address`), waits for the host's rate limit, sends it itself and gives the browser the answer. A refused request is not sent; the
   agent sees the host and the reason, and the audit log has a row.
 - **What cannot be paused does not get out**: the browser's proxy is a socket of the engine that answers `403` to everything, names are not looked up by the
-  browser, and WebRTC may not send around the proxy. So WebSocket does not work, and is reported.
+  browser, and WebRTC may not send around the proxy. So WebSocket does not work, and is reported. One thing leaves the machine: a page that gives WebRTC an
+  address ending in `.local` makes Chromium ask the local network by multicast DNS. It asks for the fixed word `~NOTFOUND`, never for the name the page chose.
 - Only `http` and `https` are opened, by the agent and by the page: no `file:`, `data:` page, `chrome:` or `devtools:`.
 - The call itself costs nothing; each request the page makes costs one. The audit log has one row for the call, one with the number of
   requests, and one for each request that was refused or needed a category's leave. All requests are in History (source `agent-page`).
-- What the page says is untrusted data, and it is cut. Passwords in addresses are masked; text and script values are shown as they are.
+- What the page says is untrusted data, and it is cut: each text, and the whole answer at 100,000 characters (`cut` says how many rows of which list are missing).
+- A request counts from the moment it is sent. One whose answer had not come when the page was closed is charged, audited and listed (`no answer when the page was closed`). Passwords in addresses are masked; text and script values are shown as they are.
 - A click is judged by the request it makes, not by what the button says: a `GET` that changes something is as free as with `send_request`.
 
 ### Conduct rules
@@ -757,11 +759,18 @@ The payload calls `alert`, `confirm` or `prompt` with a plain number that stands
 
 1. The engine puts a random number of its own in that place, as a JavaScript literal with a separator (`0x3f_9ac21`), and waits for a call with the
    **decimal** value. The page gets the literal only. `Number()` and `parseInt` do not read it: a script of the page that copies what it finds in the address never says the decimal.
-2. **Every look is a new, empty browser** without a window, a cookie or a login, with the rules of
+2. **Every look is a new, empty browser** without a window, a cookie or a login. While a global header carries an identity (`Cookie`, `Authorization`,
+   `X-Api-Key`, `X-Auth-Token` and the like), nothing is opened and nothing is proven, because each request would carry it; a researcher's header such as `X-Bug-Bounty` does not matter, and a login
+   under another name is not recognised. The browser has the rules of
    [headless pages](#pages-in-the-headless-browser). Its requests are only reads (`GET`, `HEAD`, `OPTIONS`) and go only to the host of the finding. Nothing is clicked, and only an `http(s)` address is opened.
-3. **Two controls**, in a random order: the number alone, and the payload without its punctuation. Neither may make the call, and at least one must be answered like the payload.
-4. **A second round** with another number. In it, what the engine does not send (a picture of another host) stays without any answer, so an `onerror` that runs only
-   because of our refusal is no proof.
+3. **Two controls**, in a random order: the number alone, and the payload without its punctuation. Neither may make the call, and at least one must be answered like the payload (same kind of status,
+   and no GraphQL `errors` where the payload had none: a payload written into the query text itself breaks both controls, so send it in `variables`).
+4. **A second round** with another number, to show that the payload did not run because of what the engine refuses to send. The engine knows what it had not sent, what had
+   failed and what it had kept waiting for more than a second before the call.
+   - Nothing of that came before the call: in the second round, what the engine does not send stays without any answer.
+   - Something did (a script, stylesheet or picture of another host, a `POST`, a WebSocket): in the second round the engine adds a `Content-Security-Policy` under which **only the
+     payload's own script runs**: whole `<script>` texts and `on...` handlers in the page's own markup that are, as they stand, a piece of what the finding's request sent. No
+     script of the page runs, so no fallback, timer or error handler of the page can be the reason. Without the call the finding is a candidate, and the reason names the request.
 5. The call counts only when the document itself and the browser both name **the origin of the page**. A sandboxed frame, a frame of another host or port and a page under
    `Content-Security-Policy: sandbox` have another one.
 
@@ -772,7 +781,8 @@ The payload calls `alert`, `confirm` or `prompt` with a plain number that stands
 | Stored | on a page that a visitor without a session gets | on a page that needs a login, or in a review by a person |
 
 When the payload does not run without a session and the flow has cookies, the engine looks once more with them. If it runs then, the finding stays a candidate and says so
-(`with_session`): whether anybody but the sender gets that page, the engine cannot tell. Also candidates: payloads that hide the number (`atob`, `fromCharCode`, backticks, quotes),
+(`with_session`): whether anybody but the sender gets that page, the engine cannot tell. Also candidates: on a page that asks for something the engine does not send, DOM XSS and a payload inside a script or handler of the page itself (`var q = "..."`), when they run after that request, and there also
+payloads in a `javascript:` address, a frame, or the `onload` of a picture; payloads that hide the number (`atob`, `fromCharCode`, backticks, quotes),
 a page that replaces `alert`, one that is blank without WebSocket or without a `POST` of its own, one whose load never ends without files of other hosts (when the payload waits for it), and sites that block a headless browser.
 
 **Cost:** four pages, one more with a session, and four stored texts for a stored XSS; these are on the approval card. What the page loads is judged and charged request by request. At most 130 seconds.
@@ -786,8 +796,9 @@ The stored texts stay on the target: harmless calls with a number, but any visit
 - **a site made to deceive**, with code that reads this kind of number itself and calls `alert`.
 - A server that takes the sender's IP address for a login shows the engine what it shows nobody else.
 
-`fixed` in a retest needs: no call in two rounds; the page and the storing request answered with the same kind of status as when they were stored, and every request of the page answered; a control page that is
-still the same page (80 % of its pieces); for a stored XSS also the harmless control text on the page. Else it is `inconclusive`.
+`fixed` in a retest needs: no call in two rounds; the page and the storing request answered with the same kind of status as when they were stored, the page loaded and every request of it answered; a control page that is
+still the same page (80 % of its pieces); the payload answered with that page too, and stored with a like answer, so a filter's block page with status 200 is no fix; for a stored XSS also the harmless control text on the page. Else it is `inconclusive`,
+also for a page that always has a request open (long polling). A payload that now runs later than about three seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
 
 ## What it does not do
 

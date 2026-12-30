@@ -122,7 +122,7 @@ def _calls(h, visit: Visit, origin: str) -> tuple[Optional[dict], str]:
 
 
 def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False, alone: bool = False, cookies: Any = None,
-          store: bool = True, dwell: float = DWELL_S) -> Look:
+          store: bool = True, dwell: float = 0.0) -> Look:
     """Store the text (when there is something to store), open the page, wait for the call. ``hold``: what is not sent stays without
     an answer. ``alone``: and only the payload's own script may run."""
     from blackwall import cdp, config, headless
@@ -192,7 +192,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
             if cookies:
                 h.set_cookies(*cookies)
             err = h.open(visit.url, LOAD_S, called)
-            end = time.monotonic() + dwell
+            end = time.monotonic() + max(dwell, DWELL_S)
             while not err and not called() and not h.ended and time.monotonic() < end:
                 time.sleep(0.05)
             if called():
@@ -294,7 +294,7 @@ def _run(p: dict, rp: Replayer, every: bool, count: Any, first: Visit, value: Vi
                      f"number, without a click, in a page that needs no login", rp)
     controls = [value, words]
     scriptrun._rng.shuffle(controls)
-    looks = [_look(rp, p, c, count, dwell=max(DWELL_S, min(10.0, 1.5 * a.seconds))) for c in controls]
+    looks = [_look(rp, p, c, count, dwell=min(10.0, 1.5 * a.seconds)) for c in controls]
     for c, got in zip(controls, looks):
         if got.call is not None or got.other:
             return _fail(f"the control also makes the call ({scriptrun.WHAT[c.what]}): the page evaluates what it is given, or the "

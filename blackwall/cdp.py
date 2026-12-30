@@ -302,6 +302,8 @@ class Browser:
         except CDPError as exc:
             tail = self.log_tail()
             alive = self.proc.poll() is None
+            if self._group:
+                self.kill()             # it does not answer: nothing to ask it
             self.close()
             raise CDPError(f"browser did not start after {time.monotonic() - started:.0f}s "
                            f"({'still running' if alive else f'exited {self.proc.returncode}'}): {exc}"
