@@ -798,7 +798,7 @@ The stored texts stay on the target: harmless calls with a number, but any visit
 
 `fixed` in a retest needs: no call in two rounds; the page and the storing request answered with the same kind of status as when they were stored, the page loaded and every request of it answered; a control page that is
 still the same page (80 % of its pieces); the payload answered with that page too, and stored with a like answer, so a filter's block page with status 200 is no fix; for a stored XSS also the harmless control text on the page. Else it is `inconclusive`,
-also for a page that always has a request open (long polling). A payload that now runs later than about three seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
+also for a page that always has a request open (long polling). A payload that now runs later than about ten seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
 
 ## What it does not do
 

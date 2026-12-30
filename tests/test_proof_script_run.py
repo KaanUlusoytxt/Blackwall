@@ -98,6 +98,7 @@ def _foreground(monkeypatch):
 def _short_waits(monkeypatch):
     from blackwall.proof import scriptrun_run
     monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
+    monkeypatch.setattr(scriptrun_run, "RETEST_DWELL_S", 1.5)
 
 
 def _reflected(site, page, payload=IMG, path="/s", **kw):
@@ -473,6 +474,17 @@ def test_a_retest_of_a_stored_one_needs_the_control_text_on_the_page(site):
     _board(site, show=html.escape)
     got = again()
     assert got["verdict"] == "fixed", got
+
+
+@chromium
+def test_a_retest_waits_longer_for_a_timer_than_the_proof_did(site, monkeypatch):
+    from blackwall.proof import scriptrun_run
+    monkeypatch.setattr(scriptrun_run, "RETEST_DWELL_S", 10.0)
+    ms = [200]
+    f = _reflected(site, lambda r: PAGE % f"<b id=o></b><script>setTimeout(() => o.innerHTML = {Q}, {ms[0]})</script>")
+    assert f["status"] == "proven", f["proof_result"]
+    ms[0] = 4000
+    assert site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()["verdict"] == "still_vulnerable"
 
 
 @chromium

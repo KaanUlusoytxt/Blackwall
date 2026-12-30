@@ -32,6 +32,7 @@ from blackwall.proof.scriptrun import Visit
 LOOK_S = 40.0                   # one look at the page, the browser's start included
 LOAD_S = 12.0
 DWELL_S = 3.0                   # after the page is quiet: timers
+RETEST_DWELL_S = 10.0           # ... of a retest, whose silence means "fixed"
 MAX_PAGE_REQUESTS = 80
 EMPTY_PICTURE = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 READS = ("GET", "HEAD", "OPTIONS")
@@ -281,7 +282,8 @@ def run_script_run(p: dict, rp: Replayer, every: bool = False) -> dict:
 
 
 def _run(p: dict, rp: Replayer, every: bool, count: Any, first: Visit, value: Visit, words: Visit, second: Visit) -> dict:
-    a = _look(rp, p, first, count)
+    patience = RETEST_DWELL_S if every else 0.0
+    a = _look(rp, p, first, count, dwell=patience)
     if a.call is None and not every:
         if a.other:
             return _fail(f"the payload runs, but in the origin {a.other}, not in that of the page: a sandboxed or foreign frame gives "
@@ -294,13 +296,15 @@ def _run(p: dict, rp: Replayer, every: bool, count: Any, first: Visit, value: Vi
                      f"number, without a click, in a page that needs no login", rp)
     controls = [value, words]
     scriptrun._rng.shuffle(controls)
-    looks = [_look(rp, p, c, count, dwell=min(10.0, 1.5 * a.seconds)) for c in controls]
+    again = min(10.0, 1.5 * a.seconds)          # what the payload needed, and some more
+    looks = [_look(rp, p, c, count, dwell=again) for c in controls]
     for c, got in zip(controls, looks):
         if got.call is not None or got.other:
             return _fail(f"the control also makes the call ({scriptrun.WHAT[c.what]}): the page evaluates what it is given, or the "
                          f"payload is not what runs", rp)
     # a silent payload (a retest) is looked at once more as it was; one that ran is asked whether it ran because of us
-    b = _look(rp, p, second, count, hold=a.call is not None and not a.doubt, alone=bool(a.doubt))
+    b = _look(rp, p, second, count, hold=a.call is not None and not a.doubt, alone=bool(a.doubt),
+              dwell=max(patience, again))
     if a.call is not None and b.call is not None:
         if not any(_taken(c, a) for c in looks):
             return _fail("neither control was answered like the payload (another status or an error), so their silence says nothing", rp)
