@@ -9,7 +9,7 @@ Four checks are code in the engine (the web app), not instructions to a model. T
 - **Scope.** Your allow-list (hosts, `*.domain` wildcards, IP networks) and the out-of-scope list, which wins over it, are checked, once the scope is on, on every send path (proxy, Repeater, Intruder, Raw, Race, WebSocket Repeater and injection) and on every redirect hop; blocked requests show as `BLOCKED (out of scope)` in History. The active and DOM scanners do not start without a scope. For an agent the scope is **strict**: scope off or empty means nothing goes out; the address actually dialled is checked at connect time, so loopback, private, link-local and cloud-metadata addresses are refused unless listed explicitly (`blackwall/netguard.py`); and `blackwall cage` takes the network away from a shell agent so the proxy is its only way out.
 - **Budget.** Each agent token has a request, wall-clock and concurrent-job budget (defaults 5000 requests, 7200 s, 4 jobs). The cost is taken from the concrete requests the engine will send, redirect hops included, and charged before sending; over the limit the engine answers `429`. The budget covers engine API calls (the MCP tools); the shared agent window and a caged agent's proxy traffic are held to the scope but not counted ([what the policy does not cover](#agent-policy)).
 - **Approval.** Large jobs, `DELETE` / `PUT` / `PATCH`, race attacks, raw bytes, exploit-server writes, many passwords or codes at one login and requests that point the target at an internal address are `allow`, `ask` or `deny` per category ([conduct rules](#conduct-rules)). With `ask` the engine sends nothing until a human approves the exact call on the Agent and approvals screen; there is no MCP tool to approve, and the agent token cannot change scope, policy or approvals. Every agent action is written to an audit log.
-- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof/`: marker vs. control, out-of-band, timing, boolean differential, state change). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
+- **Evidence.** An agent's finding is a candidate until the engine itself replays the stored requests and the proof holds (`blackwall/proof/`: marker vs. control, out-of-band, timing, boolean differential, state change, files read, script run in the engine's own browser). The model cannot mark a finding proven. A proof shows what a replay shows; whether it is a reportable vulnerability is a human judgement ([Proven findings](#proven-findings)).
 
 ## Agent policy
 
@@ -583,7 +583,7 @@ A finding without a proof, or whose proof fails, stays a candidate and is shown 
 and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
-differential rounds, two reads after the exploit action, two replays without the file and none of the engine's other files either, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
+differential rounds, two reads after the exploit action, two replays without the file and none of the engine's other files either, two silent looks at the page of a `script_run`, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
 control, or for `state_change` the control action and the first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
 expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
 `fixed` needs `session_from_flow_id` (on the Agent and approvals screen: the number of a History flow in the retest's *flow #* box), a fresh GET of a page only a logged-in user sees, by the same user on the same origin, whose Cookie / Authorization / CSRF headers
@@ -603,6 +603,7 @@ Proof kinds (`blackwall/proof/`, full rules in [`docs/plans/proof.md`](plans/pro
 | `differential` | Boolean-based injection only: two "true" and two "false" variants of one parameter (query, body or one cookie's value; `timing` too) give stable, distinguishable answers, and the variants are one payload whose only change is a literal comparison the engine evaluates itself (`1=1` / `1=2`, `'a'='a'` / `'a'='b'`, `7*7==49` / `7*7==50`; each true has a false twin, the four differ in at most 24 characters; each value its own literals; the original holds no comparison and each value starts with it). The engine then sends the payload again with random literals of its own (`N=N`, `N=M`; for two numbers also `N<M`, `M<N`, the same tokens in both orders), three rounds with fresh literals each: the page must follow the truth of the condition, not its characters or how many different terms it holds. Two file names, an existing vs a missing id, an empty vs a filled value or a padded payload are refused. |
 | `smuggling` | Request smuggling found with `send_raw` (CL.TE, TE.CL, also with an oddly spelled `Transfer-Encoding`, and CL.0): the request sent behind the attack got the answer of a request hidden in its body, both ways round. See [below](#the-smuggling-proof). |
 | `file_read` | Path traversal, local file inclusion or any other file read, also SSRF and XXE that read `file://`: the engine reads harmless system files of its own choice through the agent's request. See [below](#the-file-read-proof). |
+| `script_run` | XSS that runs: the engine opens the page in an empty browser of its own, without a session, and sees its own random number called by the payload in the origin of the page, twice; the number without the payload does nothing. See [below](#the-script-run-proof). |
 | `state_change` | A marker absent from reads before the exploit action, and after the control action, shows up in reads after the exploit action (without a reset flow 10 reads, so that a rotating text does not pass by chance). |
 
 No proof kind covers, at present: a file or template include that shows no file, a read limited to one folder, LDAP injection, access without a session, and the IDOR where every logged-in user reads every record. These stay candidates with their evidence; a human confirms them. Proven does not decide everything either: data open to A by design but closed to the third account (a friend, a team, the same tenant), an endpoint that evaluates expressions by design (a calculator, a filter language) and a marker written piece by piece over several requests can still be proven; `docs/plans/proof.md` lists these limits.
@@ -612,7 +613,7 @@ Limits:
 - Every proof flow must be one the agent's own token sent in this run; the flows of a proof must be the same request apart from what the kind allows.
 - An agent gets at most 3 replaying verifications per finding (a human's do not count; a proven finding stays proven at the limit), one at a time per token, and at most 100 findings per token. Replays are charged to
   the token's budget, stored in History, and follow the agent policy (state-changing replays can need approval; a pending approval leaves the finding a candidate).
-- A `timing` proof can take up to about two minutes, a `smuggling` proof four; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
+- A `timing` proof can take up to about two minutes, a `smuggling` proof four, a `script_run` proof two; one that takes longer than ~25 s runs in the background on the engine and the finding stays a
   candidate with `proof_result.state: "verifying"` until it finishes. `blackwall hunt` waits for such a proof after the
   agent has ended, also when its turns or its money are used up (at most about four minutes, and never past `--max-minutes`) before it writes the report.
 - A proof shows that this input or identity gets the result and the control does not. For access proofs the engine also requires that the
@@ -742,6 +743,51 @@ False proofs that remain possible:
 
 `fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file and without any trace of one (a single `root` line, a table or list of the accounts, base64, hex: then it is `inconclusive`; what the control request's stored answer and its new one both show the same way does not count); none of the engine's other files either; no 401, 403, 429 or
 5xx; and a witness, the control request (or, without one, a session flow) answering as before. Without a witness it is `inconclusive`.
+
+### The script run proof
+
+For findings of the class XSS. The engine opens the page in a browser of its own and must see the payload run; what the agent says or saw in its
+own page counts for nothing.
+
+- Reflected or DOM: `{"kind": "script_run", "flow_id": <GET with the payload in its query or path>, "number": 31337}`; for a payload behind the
+  `#` also `"fragment": "<the text>"`, and `flow_id` is the page.
+- Stored: `flow_id` is the request that stores the payload (a form, JSON or multipart field, the URL or a header), `"view_flow_id"` the GET of the page that shows it.
+
+The payload calls `alert`, `confirm` or `prompt` with a plain number that stands once in the request (`<img src=x onerror=alert(31337)>`).
+
+1. The engine puts a random number of its own in that place, as a JavaScript literal with a separator (`0x3f_9ac21`), and waits for a call with the
+   **decimal** value. The page gets the literal only. `Number()` and `parseInt` do not read it: a script of the page that copies what it finds in the address never says the decimal.
+2. **Every look is a new, empty browser** without a window, a cookie or a login, with the rules of
+   [headless pages](#pages-in-the-headless-browser). Its requests are only reads (`GET`, `HEAD`, `OPTIONS`) and go only to the host of the finding. Nothing is clicked, and only an `http(s)` address is opened.
+3. **Two controls**, in a random order: the number alone, and the payload without its punctuation. Neither may make the call, and at least one must be answered like the payload.
+4. **A second round** with another number. In it, what the engine does not send (a picture of another host) stays without any answer, so an `onerror` that runs only
+   because of our refusal is no proof.
+5. The call counts only when the document itself and the browser both name **the origin of the page**. A sandboxed frame, a frame of another host or port and a page under
+   `Content-Security-Policy: sandbox` have another one.
+
+| | Proven | Stays a candidate |
+|---|---|---|
+| Reflected | payload in the query or path of a `GET` that needs no login | in a `POST` answer, a header or a cookie (self-XSS unless somebody else can send it) |
+| DOM | from the query, path or fragment, on load or shortly after | from `postMessage`, storage, `window.name`, a referrer, or after a click or typing |
+| Stored | on a page that a visitor without a session gets | on a page that needs a login, or in a review by a person |
+
+When the payload does not run without a session and the flow has cookies, the engine looks once more with them. If it runs then, the finding stays a candidate and says so
+(`with_session`): whether anybody but the sender gets that page, the engine cannot tell. Also candidates: payloads that hide the number (`atob`, `fromCharCode`, backticks, quotes),
+a page that replaces `alert`, one that is blank without WebSocket or without a `POST` of its own, one whose load never ends without files of other hosts (when the payload waits for it), and sites that block a headless browser.
+
+**Cost:** four pages, one more with a session, and four stored texts for a stored XSS; these are on the approval card. What the page loads is judged and charged request by request. At most 130 seconds.
+The stored texts stay on the target: harmless calls with a number, but any visitor of that page sees the box. Use a test site or an object of your own.
+
+**What it does not show, and false proofs that remain possible:**
+
+- **that this is a fault**: a page builder or a code playground runs its users' scripts by design. Severity and impact are for a human.
+- **which input is at fault**, when the agent has already stored a working script on that page: such a script could read and run the text of another field. The site
+  does run foreign script then, but the finding may name the wrong field.
+- **a site made to deceive**, with code that reads this kind of number itself and calls `alert`.
+- A server that takes the sender's IP address for a login shows the engine what it shows nobody else.
+
+`fixed` in a retest needs: no call in two rounds; the page and the storing request answered with the same kind of status as when they were stored, and every request of the page answered; a control page that is
+still the same page (80 % of its pieces); for a stored XSS also the harmless control text on the page. Else it is `inconclusive`.
 
 ## What it does not do
 

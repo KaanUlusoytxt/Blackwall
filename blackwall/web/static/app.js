@@ -5658,6 +5658,8 @@ const AG_NOTES = [
   [/^file_read proof: reads (.+), which holds another random value at every read$/, "ag.n.frLive"],
   [/^file_read proof: reads (.+) again, written another way$/, "ag.n.frAgain"],
   [/^file_read proof: reads (.+)$/, "ag.n.frRead"],
+  [/^script_run proof: stores ([^]*)$/, "ag.n.srStore"], [/^script_run proof: opens the page in an empty browser, ([^]*)$/, "ag.n.srOpen"],
+  [/^script_run proof: opens the page once more with the session of the flow, when the payload did not run without it$/, "ag.n.srAgain"],
   [/^bytes that are not text: what they say to the server is not known$/, "ag.n.rawUnread"],
   [/^starts in the middle of a line: a server that ends the request before it there reads it$/, "ag.n.rawGlued"],
   [/^only seen after decoding the body$/, "ag.n.rawDecoded"],

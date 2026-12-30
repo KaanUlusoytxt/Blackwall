@@ -130,6 +130,7 @@ Paths are under `blackwall/`.
 | `kinds.py`, `retesting.py` | One function per kind and `run`; replay after a fix |
 | `smuggling.py`, `smuggle_run.py` | The `smuggling` kind: the bytes it sends and their cost; the run |
 | `fileread.py`, `fileread_local.py`, `fileread_run.py` | The `file_read` kind: the files, the requests and what the files look like; whether the request can bring them from another server; the run |
+| `scriptrun.py`, `scriptrun_run.py` | The `script_run` kind: the requests with the engine's number and the controls; the looks at the page in a headless browser |
 | `store.py` | The `agent_findings` table |
 
 **Engine API (`web/`)**

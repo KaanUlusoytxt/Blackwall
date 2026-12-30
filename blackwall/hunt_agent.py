@@ -223,6 +223,14 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   ../, encoding, wrapper and suffix stay and the engine puts other harmless files and names that do not exist in
   its place. control_flow_id: the same request with an ordinary value (needed for a later retest). A file from another server, data:,
   php://input or text you sent yourself is no proof: name no other server anywhere in the request, and send a path, not a command (cat ...). Prove it with one of these files first, then go on to what matters.
+- script_run: {flow_id, number, view_flow_id? | fragment?}. XSS (say "xss" in vuln_class): the engine opens the page in
+  an empty browser of its own and must see your payload run. The payload calls alert, confirm or prompt with a plain number
+  that stands once in the request: alert(31337) with number 31337 (no quotes, no base64, no document.domain); the engine
+  puts a random number there. Reflected / DOM: flow_id is a GET with the payload in its query or path; behind the #, give
+  the text as fragment and the page as flow_id. Stored: flow_id is the request that stores it (form, JSON, multipart or a
+  header), view_flow_id the GET of the page that shows it. The page must be readable WITHOUT a login and the payload must run
+  without a click; else it stays a candidate, and so does a payload in a POST answer, a header or a cookie: for those use
+  replay_marker with reflection.
 - No proof kind exists for: a file or template include that shows no file, a read limited to one folder, LDAP injection,
   and access without a session. Record those WITHOUT a proof (a candidate), put what you saw in evidence;
   a human confirms them. Do not spend verifications on them.

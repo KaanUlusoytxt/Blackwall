@@ -63,9 +63,11 @@ def as_repeater(r: headless.Request, timeout: float) -> RepeaterRequest:
                            use_jar=False, timeout=timeout)
 
 
-def page_fetch(allowed: Optional[list[str]], count: Counter, over: Callable[[], str]) -> Callable[[headless.Request], headless.Answer]:
+def page_fetch(allowed: Optional[list[str]], count: Counter, over: Callable[[], str],
+               paid: bool = False) -> Callable[[headless.Request], headless.Answer]:
     """Sends what a page asks for by the rules of ``send_request``, each request judged by itself, and at the pace of the
-    automated tools (a page asks for many things at once). ``over``: a text when the page is gone and nothing more is sent."""
+    automated tools (a page asks for many things at once). ``over``: a text when the page is gone and nothing more is sent.
+    ``paid``: a proof's own page, judged and charged with the proof."""
     def fetch(r: headless.Request) -> headless.Answer:
         host = httpx.URL(r.url).host
         if allowed is not None and not host_allowed(config.canon_host(host), allowed):
@@ -79,7 +81,7 @@ def page_fetch(allowed: Optional[list[str]], count: Counter, over: Callable[[], 
             raise headless.Refused(why)
         m = as_repeater(r, SEND_TIMEOUT_S)
         key = (agentpolicy.current.get() or ("", ""))[0]
-        why, give_back = agentpolicy.charge_page_request(m.model_dump_json().encode())
+        why, give_back = (None, lambda: None) if paid else agentpolicy.charge_page_request(m.model_dump_json().encode())
         if why:
             raise headless.Refused(why)
         if key:

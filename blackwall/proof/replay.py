@@ -75,6 +75,12 @@ def _guard(proof: Optional[dict], rows: dict) -> Callable:
         at = fileread.locate(rows[proof["flow_id"]]).param
         return lambda row, sent: (f"the value of {_scrub(at)}" if fileread_local.value_of(row, at) != fileread_local.value_of(sent, at)
                                   else _other_target(row, sent))
+    if kind == "script_run":
+        def number(row, sent) -> Optional[str]:
+            text = str(row["_literal"])
+            sent_text = f"{sent['url']} {sent['req_headers']} " + bytes(sent["req_body"] or b"").decode("latin-1")
+            return "the payload" if text not in sent_text else _other_target(row, sent)
+        return number
     param, read = None, _plain_values
     if kind == "state_change":
         ch, _ = state_param_diff(rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]])

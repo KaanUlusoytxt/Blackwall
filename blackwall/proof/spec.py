@@ -5,9 +5,10 @@ import re
 from typing import Any, Optional
 
 from blackwall.proof.base import (
-    KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, SMUGGLING_CAP_S,
+    KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, SCRIPT_CAP_S, SMUGGLING_CAP_S,
     TOTAL_CAP_S,
 )
+from blackwall.proof import scriptrun
 
 
 # -- validation ----------------------------------------------------------------------
@@ -100,6 +101,23 @@ def normalize(proof: Any) -> dict:
         out["control_flow_id"] = _flow_id(proof, "control_flow_id", required=False)
         if out["control_flow_id"] == out["flow_id"]:
             raise ProofError("proof.control_flow_id must be another flow than flow_id (the same request with an ordinary value)")
+    elif kind == "script_run":
+        out["flow_id"] = _flow_id(proof, "flow_id")
+        out["view_flow_id"] = _flow_id(proof, "view_flow_id", required=False)
+        if out["view_flow_id"] == out["flow_id"]:
+            raise ProofError("proof.view_flow_id must be another flow than flow_id (the page where the stored payload shows)")
+        n = proof.get("number")
+        if isinstance(n, bool) or not isinstance(n, int) or not scriptrun.MIN_NUMBER <= n <= scriptrun.MAX_NUMBER:
+            raise ProofError(f"proof.number must be a whole number of 5 to 9 digits: {scriptrun.HOWTO}")
+        out["number"] = n
+        frag = proof.get("fragment")
+        if frag is not None:
+            if not isinstance(frag, str) or not frag.lstrip("#") or len(frag) > scriptrun.MAX_FRAGMENT or not frag.isprintable():
+                raise ProofError(f"proof.fragment must be one line of text of at most {scriptrun.MAX_FRAGMENT} characters (what stands "
+                                 f"behind the # of the address)")
+            if out["view_flow_id"]:
+                raise ProofError("proof.fragment is for a payload in the address of the page; a stored XSS has view_flow_id instead")
+            out["fragment"] = frag.removeprefix("#")
     else:
         out["original_flow_id"] = _flow_id(proof, "original_flow_id")
         for k in ("true_flow_ids", "false_flow_ids"):
@@ -115,7 +133,7 @@ def normalize(proof: Any) -> dict:
 STATE_READS = 3             # state_change without a reset: reads before and after the control; one more after the exploit
 _STATE_KEYS = ("action_flow_id", "control_action_flow_id", "check_flow_id", "reset_flow_id")
 _ID_KEYS = ("flow_id", "control_flow_id", "owner_flow_id", "baseline_flow_id", "double_flow_id",
-            "original_flow_id", "followup_flow_id") + _STATE_KEYS
+            "original_flow_id", "followup_flow_id", "view_flow_id") + _STATE_KEYS
 
 
 def proof_flow_ids(proof: dict) -> list[int]:
@@ -135,6 +153,8 @@ def schedule(proof: dict) -> list[int]:
     k = proof["kind"]
     if k == "smuggling":
         return proof_flow_ids(proof)                    # not replayed as they are: see smuggling.exchanges
+    if k == "script_run":
+        return proof_flow_ids(proof)                    # not replayed as they are: see scriptrun.planned
     if k == "file_read":
         return proof_flow_ids(proof)                    # the requests the engine builds from them: fileread.planned
     if k == "replay_marker":
@@ -173,6 +193,8 @@ def cap_for(proof: dict) -> float:
         return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
     if proof["kind"] == "smuggling":
         return SMUGGLING_CAP_S
+    if proof["kind"] == "script_run":
+        return SCRIPT_CAP_S
     if proof["kind"] == "file_read" or proof["kind"] == "state_change" and not proof.get("reset_flow_id"):
         return 2 * TOTAL_CAP_S                       # 12 to 22 requests (the MCP client waits 150 s)
     return TOTAL_CAP_S

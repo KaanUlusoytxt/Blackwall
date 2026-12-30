@@ -33,6 +33,10 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
 ``file_read``      flow_id, control_flow_id?                        the request names a known harmless file; the engine puts
                                                                     others of its own choice in that place (fileread.py: the
                                                                     requests and the files, fileread_run.py: the run)
+``script_run``     flow_id, number, view_flow_id? | fragment?       XSS: the payload calls alert(number); the engine puts a
+                                                                    random number there, opens the page in an empty browser
+                                                                    of its own and must see the call in the page's origin
+                                                                    (scriptrun.py: the requests, scriptrun_run.py: the run)
 
 Binding (every kind): the proof flows are bound to the finding URL (same scheme/host/port/path as the primary flow)
 and to each other (same method, same parameter NAMES, headers; see the kind). Agents may only use flows their own
@@ -76,7 +80,7 @@ from blackwall.proof.boolean import (
     _b_shape, _span, SSTI_EXAMPLE, TRUE_ADDS_NOTHING, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
     _with_value, _in_cookie, _order_pieces, _OP_ENCODINGS, _probe_rows, _fit_length, _diff_info,
 )
-from blackwall.proof import smuggling, smuggle_run, fileread, fileread_run
+from blackwall.proof import smuggling, smuggle_run, fileread, fileread_run, scriptrun, scriptrun_run
 from blackwall.proof.checks import (
     _PROOF_SOURCES, _num_in, check_proof_flows, _check_one_param, _check_marker, OWNER_HOWTO, OWNER_REQUIRED,
     _TOKEN_PARAM, _check_state,

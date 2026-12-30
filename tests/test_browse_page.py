@@ -34,8 +34,9 @@ def _head(req: bytes, name: str) -> str:
 
 
 @pytest.fixture
-def site(agent_api):
+def site(agent_api, tmp_path, monkeypatch):
     """``pages``: path -> body, or (body, status, extra header lines), or a function of the request."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))          # the browsers of tests beside this one do not count
     pages: dict = {}
 
     def respond(req: bytes) -> bytes:

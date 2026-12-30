@@ -168,6 +168,17 @@ def record_finding(
             body): leave out what is not needed. For XXE and XInclude write ``file:///``. No line of the files may ever have been sent to the host by you (an upload
             read back is no file read). It proves the read, not its impact: put what else can be read in
             ``evidence``.
+          - ``script_run`` (XSS that really runs; vuln_class containing "xss"): ``{"kind": "script_run", "flow_id": N,
+            "number": 31337, "view_flow_id": V?, "fragment": "<text>"?}``. The payload calls ``alert``, ``confirm`` or
+            ``prompt`` with a plain number of 5 to 9 digits that stands ONCE in the request
+            (``<img src=x onerror=alert(31337)>``; not in quotes, base64 or backticks). The engine puts a random number of its
+            own there, opens the page in a new, empty browser without any session and must see the call in the origin of
+            the page, in two rounds; the number alone and the payload without its punctuation must do nothing.
+            Reflected or DOM XSS: ``N`` is a GET (send_request or browse_page) with the payload in its query or path; a payload behind the
+            ``#`` goes into ``fragment`` and ``N`` is the page. Stored: ``N`` is the request that stores it (the payload in a form,
+            JSON or multipart field, the URL or a header), ``V`` the GET of the page that shows it; four texts are stored.
+            Stays a candidate: a page that needs a login, a click, a payload in a POST answer, a header or a cookie of the
+            victim's own request, a sandboxed or foreign frame.
           - No proof kind exists for template or code include that shows no file, a read limited to one
             folder, LDAP injection, or access without a session: record those
             WITHOUT a proof (a candidate), put what you saw in ``evidence``; a human confirms them.
@@ -328,7 +339,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change), two replays without the file and none of the engine's other files either (file_read), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling, whose
+        (state_change), two replays without the file and none of the engine's other files either (file_read), a silent payload in two rounds with the page and a control as before (script_run), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling; its and script_run's
         own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is

@@ -9,7 +9,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.proof.base import MAX_BODY, ProofError
-from blackwall.proof import fileread, smuggling
+from blackwall.proof import fileread, scriptrun, smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
@@ -57,7 +57,7 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
                 raise ProofError(f"flow {i} was sent with send_raw: which answer belongs to which request is not certain, and "
                                  f"the engine does not replay raw bytes. Use send_request / run_intruder / run_race flows "
                                  f"(only the smuggling proof takes a raw flow, as its flow_id)")
-            if o == owner and src not in _PROOF_SOURCES and i != raw_flow:
+            if o == owner and src not in _PROOF_SOURCES and i != raw_flow and not (proof["kind"] == "script_run" and src == "agent-page"):
                 raise ProofError(f"flow {i} was produced by an automated tool (source {src}), not sent by you with "
                                  f"send_request / run_intruder / run_race: resend it")
             if o != owner:
@@ -78,6 +78,8 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         return _check_smuggling(proof, rows, vuln_class)
     if kind == "file_read":
         return fileread.check(proof, rows, vuln_class)
+    if kind == "script_run":
+        return scriptrun.check(proof, rows, vuln_class)
     if kind in ("timing", "differential"):
         _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)

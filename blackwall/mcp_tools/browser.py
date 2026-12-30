@@ -292,7 +292,7 @@ def browse_page(url: str, steps: Optional[list[dict[str, Any]]] = None, script: 
     Result: url, title, text, elements (what can be clicked or typed into, each with a selector for a next call), frames,
     requests ({method, url, kind, status, flow_id}), blocked, console, dialogs (alert / confirm / prompt, closed at once),
     popups (windows the page opened: not followed, call browse_page with the address), requests_sent. An alert you see here
-    is no proof yet: record the finding with a proof, which the engine runs itself.
+    is no proof yet: record the finding with a script_run proof, which the engine runs itself.
     """
     engine._require_allowed(_url_host(url))
     engine._check_blackwall_running()

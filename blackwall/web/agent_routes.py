@@ -23,7 +23,7 @@ from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_ho
 router = APIRouter()
 
 VERIFYING = "verifying"                 # state / status of a proof that still runs on the engine (background)
-BACKGROUND_KINDS = ("timing", "smuggling")  # proof kinds that wait: too slow to hold an HTTP request open
+BACKGROUND_KINDS = ("timing", "smuggling", "script_run")  # proof kinds that wait: too slow to hold an HTTP request open
 VERIFY_WAIT_S = 25.0                    # how long a request waits for a background proof (HTTP_TIMEOUT of the MCP is 150 s)
 
 

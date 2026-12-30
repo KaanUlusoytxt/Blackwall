@@ -157,13 +157,14 @@ STATE_JS = r"""
 class Headless:
     """Use as a context manager. ``fetch`` is called in worker threads, each in a copy of the context of the thread that
     made this object. ``stopped``: asked again and again; a text ends the visit. ``frame_script``: runs first in every
-    document, with the function ``binding`` in its window; what it is called with is in ``calls``."""
+    document, with the function ``binding`` in its window; what it is called with is in ``calls``. ``hold``: a request that is
+    not sent or failed stays without an answer, so that nothing on the page can take our refusal for an error of the site."""
 
     def __init__(self, fetch: Callable[[Request], Answer], *, total_s: float, max_requests: int,
                  stopped: Callable[[], str] = lambda: "", skip: tuple[str, ...] = SKIPPED_TYPES,
-                 frame_script: str = "", binding: str = "") -> None:
+                 frame_script: str = "", binding: str = "", hold: bool = False) -> None:
         self.fetch, self.max_requests, self.stopped, self.skip = fetch, max_requests, stopped, skip
-        self.frame_script, self.binding = frame_script, binding
+        self.frame_script, self.binding, self.hold = frame_script, binding, hold
         self.deadline = time.monotonic() + total_s
         self.requests: list[dict] = []          # what was sent, in the order of the answers
         self.blocked: list[dict] = []           # what was not: {url, kind, reason}
@@ -339,14 +340,14 @@ class Headless:
                 why = f"the limit of {self.max_requests} requests for one call is reached"
         if why:
             self._block(url, kind, why)
-            return self._fail(rid, session)
+            return self._refuse(rid, session)
         body: Optional[bytes] = (r.get("postData") or "").encode("utf-8", "surrogatepass") or None
         parts = r.get("postDataEntries") or []
         if parts and all(x.get("bytes") for x in parts):
             body = b"".join(base64.b64decode(x["bytes"]) for x in parts)
         elif r.get("hasPostData") and (parts or body is None):
             self._block(url, kind, "its body is a file or a stream, which cannot be read here")
-            return self._fail(rid, session)
+            return self._refuse(rid, session)
         req = Request(str(r["method"]), url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind)
         try:
             job = self._pool.submit(self._context.copy().run, self._serve, req, rid, session)
@@ -355,6 +356,10 @@ class Headless:
         with self._lock:
             self._work.add(job)
         job.add_done_callback(self._work.discard)
+
+    def _refuse(self, rid: str, session: Optional[str], reason: str = "BlockedByClient") -> None:
+        if not self.hold:
+            self._fail(rid, session, reason)
 
     def _fail(self, rid: str, session: Optional[str], reason: str = "BlockedByClient") -> None:
         with contextlib.suppress(cdp.CDPError):
@@ -368,16 +373,16 @@ class Headless:
             a = self.fetch(req)
         except Refused as exc:
             self._block(req.url, req.kind, str(exc))
-            return self._fail(rid, session)
+            return self._refuse(rid, session)
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the browser gets no answer and the page goes on
             with self._lock:
                 self.requests.append(row | {"error": f"{type(exc).__name__}: {exc}"[:300]})
-            return self._fail(rid, session, "Failed")
+            return self._refuse(rid, session, "Failed")
         with self._lock:
             self.requests.append(row | {"status": a.status, "flow_id": a.flow_id})
         if len(a.body) > MAX_PAGE_BODY:
             self._block(req.url, req.kind, f"its answer is larger than {MAX_PAGE_BODY} bytes")
-            return self._fail(rid, session)
+            return self._refuse(rid, session)
         lines = [k + b": " + v for k, v in a.headers if k.lower().decode("latin-1") not in _NOT_PASSED]
         with contextlib.suppress(cdp.CDPError):         # the page does not wait for it any more
             self.b.call("Fetch.fulfillRequest", {
@@ -391,8 +396,8 @@ class Headless:
         self.b.call("Storage.setCookies", {"cookies": [
             {"name": n, "value": v, "url": origin.rstrip("/") + "/", "path": "/", "secure": secure} for n, v in cookies]})
 
-    def open(self, url: str, load_s: float = 30.0) -> str:
-        """Open the page and wait until it is quiet. Returns why it did not open ("" = it did)."""
+    def open(self, url: str, load_s: float = 30.0, until: Callable[[], Any] = lambda: False) -> str:
+        """Open the page and wait until it is quiet, or ``until`` is true. Returns why it did not open ("" = it did)."""
         if not web_url(url):
             raise HeadlessError("only http and https addresses are opened")
         mark = self.b.mark()
@@ -401,10 +406,11 @@ class Headless:
         if res.get("errorText"):
             return str(res["errorText"])
         end = time.monotonic() + self._within(load_s)
-        while res.get("loaderId") and time.monotonic() < end and not self.ended \
+        while res.get("loaderId") and time.monotonic() < end and not self.ended and not until() \
                 and not self.b.wait_event("Page.loadEventFired", self.session, mark, 0.5):
             pass
-        self.settle(mark, load=False)
+        if not until():
+            self.settle(mark, load=False)
         return ""
 
     def settle(self, mark: int, load: Optional[bool] = None) -> None:

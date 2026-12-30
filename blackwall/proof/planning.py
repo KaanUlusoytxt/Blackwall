@@ -8,7 +8,7 @@ import sqlite3
 from typing import Optional
 
 from blackwall import agentpolicy
-from blackwall.proof import fileread, smuggling
+from blackwall.proof import fileread, scriptrun, smuggling
 from blackwall.proof.base import ProofError, REQUEST_TIMEOUT_S
 from blackwall.proof.spec import schedule
 from blackwall.proof.flows import IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _shown, describe_state_diff
@@ -131,6 +131,14 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
         built = [derived(r, r["_label"], fid) for r in fileread.planned(rows[fid])]
         out += built
         per[fid] = (max(c for c, _f in [per[fid], *built]), per[fid][1])
+    if proof["kind"] == "script_run":        # nothing is replayed as it is stored
+        out, unsafe = [], set()
+        for fid, r in scriptrun.planned(proof, rows):
+            out.append(one := derived(r, r["_label"], fid))
+            unsafe |= {fid} if one[1]["unsafe"] else set()
+            per[fid if r["id"] > 0 else -fid] = one
+        return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out], "unsafe_ids": sorted(unsafe),
+                "costs": {f: per[f][0] for f in per}}
     for i, r in rows.items():
         if i < 0:               # a retest's session witness asked without its session (retesting.with_session)
             out.append(derived(r, r["_label"], -i))
@@ -146,6 +154,9 @@ def approval_notes(proof: dict, rows: dict) -> list[str]:
     if proof["kind"] == "file_read":
         return ["file_read: the engine reads only the files listed here through the request, all harmless and readable by every "
                 "user of the machine; what is not needed is not sent"]
+    if proof["kind"] == "script_run":
+        return ["script_run: the engine opens the page in an empty browser of its own; what the page then loads from the same host "
+                "(reads only) is judged and counted request by request"]
     if proof["kind"] == "differential":
         return [f"differential: besides the five flows (twice), the engine sends flow {proof['true_flow_ids'][0]} again "
                 f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
