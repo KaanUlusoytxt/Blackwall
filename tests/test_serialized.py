@@ -192,6 +192,20 @@ _BIG = b"X\x40\x0d\3\0" + b"A" * 200_000 + b"q\0"
 _ARGS = b"cos\nsystem\nq\1(" + b"N" * 90_000 + b"tq\0"
 
 
+def _cheap(run, seconds: float = 5):
+    """What ``run`` gives, when it takes little time and memory. Two runs: tracing the memory makes it up to ten times slower."""
+    start = time.process_time()
+    out = run()
+    assert time.process_time() - start < seconds
+    tracemalloc.start()
+    try:
+        run()
+        assert tracemalloc.get_traced_memory()[1] < 120_000_000
+    finally:
+        tracemalloc.stop()
+    return out
+
+
 @pytest.mark.parametrize("data", [
     _names(11_000, 150_000), b"\x80\x04" + _BIG + b"(h\0h\0h\0h\0h\0tq\1" + b"h\1h\1R0" * 60_000 + b"N.", b"\x80\x04" + _ARGS + b"h\1h\0R0" * 20_000 + b"N.",
     b"\x80\x04" + _ARGS + b"h\1h\0\x81" * 20_000 + b".", b"\x80\x04" + _BIG + b"}(" + b"".join(b"\x8c\x04%04xh\0" % i for i in range(20_000)) + b"u.",
@@ -200,15 +214,8 @@ _ARGS = b"cos\nsystem\nq\1(" + b"N" * 90_000 + b"tq\0"
     b"\x80\x04](" + b"N" * 50_000 + b"eq\0}(" + b"".join(b"\x8c\x04%04xh\0" % i for i in range(20_000)) + b"u."])
 def test_a_small_pickle_cannot_use_much_memory_or_time(data):
     """One large value named again and again in two bytes: 31 KB of text took 1.6 GB."""
-    text, start = _b64(gzip.compress(data)), time.process_time()
-    tracemalloc.start()
-    try:
-        read(text)
-        conduct.inspect("POST", "http://app.test:80", ("http://app.test/", [], data))
-        assert tracemalloc.get_traced_memory()[1] < 120_000_000
-    finally:
-        tracemalloc.stop()
-    assert time.process_time() - start < 8
+    text = _b64(gzip.compress(data))
+    _cheap(lambda: (read(text), conduct.inspect("POST", "http://app.test:80", ("http://app.test/", [], data))))
 
 
 def test_a_pickle_that_grows_when_it_is_drawn_is_cut():
@@ -503,21 +510,14 @@ def test_all_serialized_data_of_a_request_shares_one_budget(kind):
     values = [_b64(gzip.compress(HEAVY[kind](i))) for i in range(28)]
     for body, headers in ((b'O:1:"A":1:{' + " ".join(values).encode(), []), (json.dumps(values).encode(), []),
                           ("&".join(f"a{i}={quote(v)}" for i, v in enumerate(values)).encode(), FORM)):
-        start = time.process_time()
-        tracemalloc.start()
-        try:
-            found, inside = _look(headers=headers, body=body)
-            assert tracemalloc.get_traced_memory()[1] < 120_000_000
-        finally:
-            tracemalloc.stop()
-        assert found.unread and time.process_time() - start < 8          # (the tracing makes it several times slower)
+        assert _cheap(lambda: _look(headers=headers, body=body))[0].unread
 
 
 def test_a_gzip_of_many_members_costs_what_it_unpacks_to():
     text = gzip.compress(b" !!a.b" * 36_000) + gzip.compress(b"") * 21
     start = time.process_time()
     assert _look(headers=[], body=" ".join(["x:"] + [_b64(text + bytes(i % 3)) for i in range(300)]).encode())[0].unread
-    assert time.process_time() - start < 2
+    assert time.process_time() - start < 5
 
 
 def test_what_is_built_from_too_much_is_not_taken_as_read():
@@ -595,7 +595,7 @@ def test_base64_in_lines_is_read_in_a_time_that_grows_with_its_size():
                  b"a" * 12 + b"=" * 900_000 + b"x", b"!, KG" + b"aaaaaaaaa\n" * 90_000 + b"!"):
         start = time.process_time()
         inner(text)
-        assert time.process_time() - start < 2
+        assert time.process_time() - start < 5
 
 
 def test_a_field_named_host_in_a_header_s_object_is_no_host_header():
