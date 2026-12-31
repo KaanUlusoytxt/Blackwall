@@ -28,6 +28,7 @@ from blackwall import browser, paths
 MAX_EVENTS = 5000             # kept events; marks are absolute sequence numbers, so trimming is safe
 MAX_EVENT_BYTES = 64 * 1024 * 1024      # ... and what they may weigh together, as the browser wrote them
 MAX_PAGE_WORDS = 20000        # characters kept of one text a page says by itself (console, exception, dialog)
+MAX_SENT_BODY = 1024 * 1024     # what a page may send in one request: more is not kept (the rules for changes read no more either)
 _PAGE_WORDS = frozenset({"Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Page.javascriptDialogOpening"})
 COLD_START_TIMEOUT = 90.0     # seconds the first answer may take (cold start)
 
@@ -124,8 +125,22 @@ def _short_texts(value: Any) -> Any:
     return value
 
 
+def _drop_long_body(request: dict) -> None:
+    """A request of a page whose body is longer than ``MAX_SENT_BODY`` loses it and is marked ``bodyDropped``."""
+    parts = [p.get("bytes") or "" for p in request.get("postDataEntries") or []]        # base64
+    if max(len(request.get("postData") or ""), sum(len(b) * 3 // 4 - b[-2:].count("=") for b in parts)) > MAX_SENT_BODY:
+        request.pop("postData", None)
+        request.pop("postDataEntries", None)
+        request["bodyDropped"] = True
+
+
 def _delete_profile(path: str) -> None:
-    """Helper processes of a browser that was killed go on writing for a moment, and put a folder back that was just deleted."""
+    """Helper processes of a browser that was killed go on writing for a moment, and put a folder back that was just deleted.
+    A killed one also leaves the folder of its lock, which it made beside the profile."""
+    with contextlib.suppress(OSError):
+        lock = os.path.dirname(os.readlink(os.path.join(path, "SingletonSocket")))
+        if os.path.basename(lock).startswith(("org.chromium.", "com.google.Chrome.")):
+            shutil.rmtree(lock, ignore_errors=True)
     end = time.monotonic() + 5
     while True:
         shutil.rmtree(path, ignore_errors=True)
@@ -333,6 +348,9 @@ class Browser:
                 size = len(raw)
                 if size > MAX_PAGE_WORDS and msg.get("method") in _PAGE_WORDS:
                     msg = _short_texts(msg)
+                    size = min(size, len(json.dumps(msg)))
+                elif size > MAX_SENT_BODY and msg.get("method") in ("Fetch.requestPaused", "Network.requestWillBeSent"):
+                    _drop_long_body(msg["params"].get("request") or {})
                     size = min(size, len(json.dumps(msg)))
                 if b"\\ud" in raw.lower():       # an escaped surrogate: a half emoji, or a whole one
                     msg = _whole_text(msg)

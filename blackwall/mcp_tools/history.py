@@ -12,6 +12,7 @@ from blackwall.mcp_tools.render import (
     _mask_url_fields,
 )
 
+MAX_METHOD = 40         # characters shown of a method: a page or a proxied client can make one of any length
 
 # ---------------------------------------------------------------------------
 # Tools
@@ -110,7 +111,7 @@ def get_history(
         path, url_masked = _mask_url_fields(f["path"] or "")     # password query values (the engine masks too)
         url_masked = sorted(set(url_masked) | set(f.get("masked_fields") or ()))
         row = {
-            "id": f["id"], "method": f["method"], "status": f.get("status_code"),
+            "id": f["id"], "method": (f["method"] or "")[:MAX_METHOD], "status": f.get("status_code"),
             "host": f["host"], "path": path,
             "source": f["source"], "size": f.get("resp_size"),
             "duration_ms": round(f["duration_ms"]) if f.get("duration_ms") is not None else None,
@@ -216,6 +217,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     # password values in the URL query too (same field names; History keeps them)
     f["url"], url_masked = _mask_url_fields(f.get("url"))
     f["path"], path_masked = _mask_url_fields(f.get("path"))
+    f["method"] = (f.get("method") or "")[:MAX_METHOD]
     url_masked = sorted(set(url_masked) | set(path_masked))
     # and in the headers whose value is a URL (Referer, Location): the same password as in the URL
     # the headers that fit the body shown: an agent sends them again as they are
@@ -402,6 +404,7 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     rows = []
     for e in data.get("endpoints", []):
         row = {k: v for k, v in e.items() if not (v is None or v is False or v == {} or v == [])}
+        row["method"] = str(row.get("method", ""))[:MAX_METHOD]
         if host and str(row.get("host", "")).lower() == host.strip().lower():
             row.pop("host")
         rows.append(row)

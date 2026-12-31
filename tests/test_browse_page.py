@@ -335,6 +335,49 @@ def test_a_killed_browser_leaves_no_profile(site, monkeypatch):
 
 
 @chromium
+def test_a_killed_browser_leaves_no_folder_of_its_lock(monkeypatch):
+    """Chromium makes it beside the profile and takes it away itself only when it ends in peace."""
+    with tempfile.TemporaryDirectory(prefix="bw", dir="/tmp") as d:        # (a short path: a socket lies in it)
+        monkeypatch.setenv("TMPDIR", d)
+        monkeypatch.setattr(tempfile, "tempdir", d)
+        b = cdp.Browser(None)
+        b.new_page()
+        b.kill()
+        b.close()
+        assert os.listdir(d) == []
+
+
+@chromium
+def test_a_page_cannot_send_a_huge_body_or_method(site):
+    site.pages |= {"/": f"""<script>(async () => {{ const big = "A".repeat({cdp.MAX_SENT_BODY + 1}), send = (u, o) => fetch(u, o).catch(() => 0);
+        await send("/fits", {{method: "POST", body: big.slice(1)}}); await send("/text", {{method: "POST", body: big}});
+        await send("/bytes", {{method: "POST", body: new Uint8Array(big.length)}}); await send("/word", {{method: "M".repeat(1e5)}});
+        document.title = "done" }})()</script>""", "/fits": "ok"}
+    d = site.browse(steps=[{"action": "wait", "seconds": 2}]).json()
+    assert d["title"] == "done" and site.paths() == ["/", "/fits"], d
+    assert len(_flows("path='/fits'")[0]["req_body"]) == cdp.MAX_SENT_BODY
+    assert [(b["reason"].split(" is ")[0], b["requests"]) for b in d["blocked"]] == [("its body", 2), ("its method", 1)]
+
+
+@chromium
+def test_events_that_were_dropped_before_they_were_read_are_told(site, monkeypatch):
+    monkeypatch.setattr(cdp, "MAX_EVENTS", 200)
+    real = cdp.Browser.wait_events
+    monkeypatch.setattr(cdp.Browser, "wait_events", lambda self, mark, t: (time.sleep(0.2), real(self, mark, t))[1])
+    site.pages["/"] = "<script>setTimeout(() => { for (let i = 0; i < 3000; i++) console.log(i); fetch('/x') }, 300)</script>"
+    d = site.browse(steps=[{"action": "wait", "seconds": 1}]).json()
+    assert any("a request may be missing" in b["reason"] for b in d["blocked"]), d
+
+
+@chromium
+@pytest.mark.parametrize("script", ["window", "(() => { let a = []; for (let i = 0; i < 900; i++) a = [a]; return a })()"], ids=["no_json", "too_deep"])
+def test_a_script_that_fails_does_not_keep_the_page_from_being_read(site, script):
+    site.pages["/"] = "<title>Shop</title><p>the important text</p>"
+    d = site.browse(script=script).json()
+    assert d["script_error"] and "error" not in d and d["text"] == "the important text" and d["requests"], d
+
+
+@chromium
 def test_what_the_target_got_is_told_counted_and_audited(site):
     """Also a request whose answer nobody waits for any more."""
     free = threading.Event()
@@ -362,7 +405,7 @@ def test_a_page_cannot_make_the_answer_long(site):
     d = r.json()
     assert len(r.text) < browse_routes.MAX_OUT + 2000 and "error" not in d, (len(r.text), d.get("error"))
     assert len(d["elements"][0]["tag"]) <= 61 and all(len(e["selector"]) < 1000 for e in d["elements"])
-    assert all(len(x["method"]) <= headless.MAX_WORD for x in d["requests"])
+    assert any("its method is longer" in b["reason"] for b in d["blocked"])
     pick = d["elements"][1]["selector"]
     assert site.browse(script=f"document.querySelectorAll({json.dumps(pick)}).length").json()["script_value"] == 1
 
@@ -372,6 +415,12 @@ def test_an_answer_over_the_limit_loses_the_ends_of_its_longest_lists(monkeypatc
     out = browse_routes._bounded({"text": "t" * 1000, "requests": [{"url": "u" * 100, "n": n} for n in range(80)], "console": ["c"]})
     assert len(json.dumps(out)) < 5100 and out["console"] == ["c"] and out["requests"][0]["n"] == 0
     assert out["cut"]["requests"] + len(out["requests"]) == 80
+
+
+def test_a_text_that_json_writes_longer_does_not_empty_the_lists(monkeypatch):
+    monkeypatch.setattr(browse_routes, "MAX_OUT", 5000)
+    out = browse_routes._bounded({"text": "\x01" * 2000, "requests": [{"n": n} for n in range(20)]})
+    assert len(json.dumps(out)) < 5100 and len(out["requests"]) == 20 and out["cut"] == {"text": 2000 - len(out["text"])}
 
 
 @chromium

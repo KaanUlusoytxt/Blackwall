@@ -78,3 +78,14 @@ def test_parts_rejects_unknown_names(mcp_agent, flow_db, bad):
     fid = flow_db(b"")
     with pytest.raises(ValueError, match="parts must be"):
         m.get_flow(fid, parts=bad)
+
+
+def test_a_method_of_any_length_does_not_fill_the_answers(mcp_agent, flow_db):
+    """A page can ask with one, and so can whatever goes through the proxy."""
+    fid = flow_db(b"")
+    conn = db.connect()
+    conn.execute("UPDATE flows SET method=? WHERE id=?", ("M" * 100_000, fid))
+    conn.commit()
+    conn.close()
+    shown = [m.get_history()[0]["method"], m.get_coverage()["endpoints"][0]["method"], m.get_flow(fid, parts=["request_body"])["method"]]
+    assert shown == ["M" * 40] * 3 and m.get_flow(fid)["request"].startswith("M" * 40 + " /api/x ")

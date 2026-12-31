@@ -31,7 +31,6 @@ from blackwall.jscrawl import _Page
 MAX_AT_ONCE = 3                 # browsers of this kind the engine runs at the same time
 WORKERS = 6                     # requests of one page sent at the same time, as a browser does per host
 MAX_PAGE_BODY = 8 * 1024 * 1024
-MAX_SENT_BODY = 1024 * 1024     # what a page may send in one request: it is held several times over on its way
 QUIET_S = 6.0                   # the longest wait for a page to stop asking for things, after its load and after each step
 HOLD_S = 5.0                    # after the deadline: the browser is killed, whatever it is doing
 LATE_S = 1.0                    # a page the engine kept waiting for an answer longer than this may do something because of us
@@ -421,8 +420,8 @@ class Headless:
             why = f"{kind.lower()} files are not loaded"
         if not why and len(method) > MAX_WORD:
             why = f"its method is longer than {MAX_WORD} characters"
-        if not why and max(len(r.get("postData") or ""), sum(len(x.get("bytes") or "") for x in parts) * 3 // 4) > MAX_SENT_BODY:
-            why = f"its body is larger than {MAX_SENT_BODY} bytes"
+        if not why and r.get("bodyDropped"):
+            why = f"its body is larger than {cdp.MAX_SENT_BODY} bytes"
         if not why and self.ended:
             why = self.ended
         if not why:

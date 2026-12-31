@@ -389,6 +389,17 @@ def test_a_long_text_of_the_page_is_cut_when_it_arrives(tmp_path, monkeypatch):
     b.close()
 
 
+def test_a_long_body_of_a_page_is_not_kept():
+    import base64
+    def req(body):
+        return {"postData": body, "postDataEntries": [{"bytes": base64.b64encode(body.encode()).decode()}], "hasPostData": True}
+    fits, long = req("a" * cdp.MAX_SENT_BODY), req("a" * (cdp.MAX_SENT_BODY + 1))
+    before = dict(fits)
+    cdp._drop_long_body(fits)
+    cdp._drop_long_body(long)
+    assert fits == before and long == {"hasPostData": True, "bodyDropped": True}
+
+
 def test_headless_args_have_webrtc_policy_and_spki(monkeypatch, tmp_path):
     import subprocess
     seen = {}

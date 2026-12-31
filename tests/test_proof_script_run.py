@@ -1,6 +1,6 @@
 """The script_run proof: the engine opens the page in a browser of its own and must see its own random number called.
 
-A small site on 127.0.0.1 with honest XSS holes and with pages that only look like one; the latter must stay candidates."""
+A small site on 127.0.0.1 with honest XSS holes. What only looks like one: test_script_run_doubt.py, after a fix: test_script_run_retest.py."""
 from __future__ import annotations
 
 import html
@@ -24,10 +24,12 @@ N = 31337
 IMG = f"<img src=x onerror=alert({N})>"
 TAG = f"<script>alert({N})</script>"
 PAGE = "<!doctype html><title>Shop</title><h1>Results of the search in our shop</h1><p>%s</p><p>Nothing else was found today.</p>"
+Q = "new URLSearchParams(location.search).get('q')"
+CDN = '<script src="http://127.0.0.2:9/lib.js"></script>'
 
 
 class Site:
-    """``pages``: path -> f(request) -> body or (status, headers, body); request: q (query), form, cookie, path, store."""
+    """``pages``: path -> f(request) -> body or (status, headers, body or its pieces); request: q (query), form, cookie, path, store."""
 
     def __init__(self):
         self.pages, self.hits, self.store = {}, Counter(), []
@@ -45,12 +47,18 @@ class Site:
                 f = site.pages.get(u.path) or next((v for k, v in site.pages.items() if k.endswith("*") and u.path.startswith(k[:-1])), None)
                 got = f(r) if f else (404, {}, "no such page")
                 status, headers, text = got if isinstance(got, tuple) else (200, {}, got)
-                data = text.encode()
+                data = text.encode() if isinstance(text, str) else b""
                 self.send_response(status)
                 for k, v in ({"Content-Type": "text/html; charset=utf-8"} | headers).items():
                     self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
+                if isinstance(text, str):
+                    self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
+                for piece in () if isinstance(text, str) else text:         # an answer that comes piece by piece
+                    try:
+                        self.wfile.write(piece.encode())
+                    except OSError:
+                        return
                 if self.command != "HEAD":
                     self.wfile.write(data)
             do_GET = do_POST = do_HEAD = _do
@@ -168,171 +176,6 @@ def test_a_stored_payload_in_json_or_a_header_is_proven_too(site):
     assert site.record(b, "/log", view_flow_id=v).json()["status"] == "proven"
 
 
-# -- it only looks like it ----------------------------------------------------------------------------------------------
-@chromium
-@pytest.mark.parametrize("page", [
-    lambda r: PAGE % html.escape(r.q["q"]),
-    lambda r: (200, {"Content-Type": "text/plain", "X-Content-Type-Options": "nosniff"}, r.q["q"]),
-    lambda r: (200, {"Content-Security-Policy": "default-src 'self'"}, PAGE % r.q["q"]),
-    lambda r: (200, {"Content-Security-Policy": "sandbox allow-scripts allow-modals"}, PAGE % r.q["q"]),
-    lambda r: PAGE % f'<iframe sandbox="allow-scripts allow-modals" srcdoc="{html.escape(r.q["q"])}"></iframe>',
-    lambda r: PAGE % f"<textarea>{r.q['q']}</textarea>",
-    # the page's own script reads the number and calls with it
-    lambda r: PAGE % "<script>alert(new URLSearchParams(location.search).get('q').match(/0x[0-9a-f_]+|[0-9]+/)[0])</script>",
-    lambda r: PAGE % "<script>const m = location.search.match(/0x[0-9a-f_]+|[0-9]+/g).pop(); alert(Number(m)); alert(parseInt(m)); alert(+m)</script>",
-    # ... or evaluates any number it is given
-    lambda r: PAGE % "<script>alert(eval(decodeURIComponent(location.search).match(/0x[0-9a-f_]+/) + ''))</script>",
-    lambda r: PAGE % f"<script>alert({(re.search('0x[0-9a-f_]+|[0-9]+', r.q['q']) or ['0'])[0]})</script>",
-], ids=["escaped", "plain_text", "csp", "csp_sandbox", "sandbox_frame", "textarea", "copies", "parses", "evals", "server_evals"])
-def test_what_only_looks_like_it_stays_a_candidate(site, page):
-    f = _reflected(site, page)
-    assert f["status"] == "candidate" and f["proof_result"]["passed"] is False, f["proof_result"]
-
-
-@chromium
-def test_a_frame_of_another_host_or_port_is_not_the_page(site):
-    other = Site()
-    try:
-        other.pages["/s"] = _echo
-        f = _reflected(site, lambda r: PAGE % f'<iframe src="{other.origin}/s?q={quote(r.q["q"])}"></iframe>')
-        assert f["status"] == "candidate" and other.origin in f["proof_result"]["reason"], f["proof_result"]
-        far = other.origin.replace("127.0.0.1", "127.0.0.2")
-        f = _reflected(site, lambda r: PAGE % f'<iframe src="{far}/s?q={quote(r.q["q"])}"></iframe>', path="/t")
-        assert f["status"] == "candidate", f["proof_result"]
-    finally:
-        other.srv.shutdown()
-        other.srv.server_close()
-
-
-@chromium
-def test_our_own_refusal_of_a_request_is_no_proof(site):
-    """The handler runs only because the engine does not load the picture of another host; for a visitor it never would."""
-    f = _reflected(site, lambda r: PAGE % f'<img src="http://127.0.0.2:9/logo.png" onerror="{html.escape(r.q["q"])}">', payload=f"alert({N})")
-    assert f["status"] == "candidate" and "second" in f["proof_result"]["reason"], f["proof_result"]
-
-
-Q = "new URLSearchParams(location.search).get('q')"
-CDN = '<script src="http://127.0.0.2:9/lib.js"></script>'
-
-
-@chromium
-@pytest.mark.parametrize("head, body", [
-    ("", f"const w = new WebSocket('ws://' + location.host + '/live'); w.onerror = () => o.innerHTML = {Q}"),
-    ("", f"fetch('http://127.0.0.2:9/api', {{mode: 'no-cors', signal: AbortSignal.timeout(400)}}).catch(() => o.innerHTML = {Q})"),
-    ("", f"fetch('/save', {{method: 'POST', signal: AbortSignal.timeout(400)}}).catch(() => o.innerHTML = {Q})"),
-    ("", f"""let t = setTimeout(() => o.innerHTML = {Q}, 400); const s = document.createElement('script');
-         s.src = 'http://127.0.0.2:9/lib.js'; s.onload = () => clearTimeout(t); document.body.append(s)"""),
-    (CDN, f"if (!window.jQuery) o.innerHTML = {Q}"),
-    (f"<script>window.late = () => o.innerHTML = {Q}</script>" + CDN.replace("<script ", '<script defer onload="late()" onerror="late()" '), ""),
-], ids=["websocket", "other_host_and_timeout", "own_post_and_timeout", "script_and_timer", "missing_library", "script_events"])
-def test_what_runs_only_because_the_engine_sent_nothing_is_no_proof(site, head, body):
-    f = _reflected(site, lambda r: head + PAGE % f"<b id=o></b><script>{body}</script>")
-    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
-    assert site.hits["POST /save"] == 0
-
-
-@chromium
-@pytest.mark.parametrize("page", [
-    # the server writes the payload into the page, but it is the page's script or handler that decides whether it runs
-    lambda r: CDN + PAGE % f"<b id=o></b><script>if (!window.jQuery) {{ o.innerHTML = {json.dumps(r.q['q'])} }}</script>",
-    lambda r: CDN + PAGE % f"<template id=t>{r.q['q']}</template><b id=o></b><script>if (!window.jQuery) o.append(t.content)</script>",
-    lambda r: CDN + PAGE % f"<noscript id=t>{r.q['q']}</noscript><b id=o></b><script>if (!window.jQuery) o.innerHTML = t.textContent</script>",
-], ids=["string", "template", "noscript"])
-def test_a_fallback_for_a_missing_library_is_no_proof(site, page):
-    f = _reflected(site, page)
-    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
-
-
-@chromium
-@pytest.mark.parametrize("payload, page", [
-    (f"');alert({N});('", lambda r: CDN + PAGE % f"<script>if (!window.jQuery) {{ String('{r.q['q']}') }}</script>"),
-    (f"');alert({N});('", lambda r: CDN + PAGE % f"""<img src=/x onerror="if (!window.jQuery) String('{r.q['q']}')">"""),
-    (f'"onerror="alert({N})', lambda r: PAGE % f'<script src="http://127.0.0.2:9/a.js?q={r.q["q"]}"></script>'),
-], ids=["in_a_script", "in_a_handler", "handler_of_a_foreign_script"])
-def test_a_payload_inside_the_pages_own_code_is_no_proof_after_a_refusal(site, payload, page):
-    f = _reflected(site, page, payload)
-    assert f["status"] == "candidate" and "only after" in f["proof_result"]["reason"], f["proof_result"]
-
-
-@chromium
-@pytest.mark.parametrize("payload, head", [
-    (IMG, CDN), (TAG, '<link rel=stylesheet href="http://127.0.0.2:9/a.css">'), (f"<svg onload=alert&#40;{N})>", CDN + "<img src=http://127.0.0.2:9/p.png>"),
-    (f'"autofocus onfocus="alert({N})', CDN + "<script>new WebSocket('ws://' + location.host)</script>"),
-], ids=["script", "stylesheet", "script_and_picture", "attribute"])
-def test_a_page_with_files_of_another_host_is_proven_all_the_same(site, payload, head):
-    """Most pages: a library from another host in the head, which the engine does not load, and an honest hole below."""
-    f = _reflected(site, lambda r: f"<!doctype html><head>{head}</head>" + PAGE % (f'<input value="{r.q["q"]}">' if payload[0] == '"' else r.q["q"]), payload)
-    assert f["status"] == "proven" and "no script but the payload's own" in f["proof_result"]["reason"], f["proof_result"]
-    assert site.hits["GET /s"] == 5
-
-
-@chromium
-def test_a_stored_payload_is_proven_on_such_a_page_too(site):
-    _board(site, show=lambda t: CDN + t)
-    site.pages["/api"] = lambda r: r.store.append(json.loads(r.body)["text"]) or "ok"
-    v = site.send("/board")
-    a = site.api.post("/api/repeater/send", json={"method": "POST", "url": site.origin + "/api", "headers": [["Content-Type", "application/json"]],
-                                                  "body_text": json.dumps({"text": f'<b title="ç">{IMG}'})}).json()["id"]
-    site.store.clear()
-    f = site.record(a, "/api", view_flow_id=v).json()
-    assert f["status"] == "proven", f["proof_result"]
-
-
-@chromium
-@pytest.mark.parametrize("name, status", [("Cookie", "candidate"), ("X-Api-Key", "candidate"), ("X-Bug-Bounty", "proven")])
-def test_a_global_header_with_an_identity_is_a_session(site, name, status):
-    site.pages["/s"] = _echo
-    fid = site.send("/s?q=" + quote(IMG))
-    config.save(dict(config.load(), global_headers=[{"name": name, "value": "sid=somebody", "enabled": True}]))
-    try:
-        f = site.record(fid, "/s").json()
-    finally:
-        config.save(dict(config.load(), global_headers=[]))
-    assert f["status"] == status, f["proof_result"]
-    if status == "candidate":
-        assert name in f["proof_result"]["reason"] and "somebody" not in f["proof_result"]["reason"] and site.hits["GET /s"] == 1
-
-
-@chromium
-def test_a_control_that_breaks_a_graphql_query_is_no_control(site):
-    _board(site)
-    v = site.send("/board")
-
-    def graphql(r):
-        m = re.search(r'text: "([^"]*)"', json.loads(r.body)["query"])
-        if m:
-            r.store.append(m[1])
-        return 200, {"Content-Type": "application/json"}, '{"data": {}}' if m else '{"errors": ["syntax"]}'
-    site.pages["/graphql"] = graphql
-    a = site.api.post("/api/repeater/send", json={"method": "POST", "url": site.origin + "/graphql", "headers": [["Content-Type", "application/json"]],
-                                                  "body_text": json.dumps({"query": 'mutation { add(text: "%s") }' % IMG})}).json()["id"]
-    f = site.record(a, "/graphql", view_flow_id=v).json()
-    assert f["status"] == "candidate" and "control" in f["proof_result"]["reason"], f["proof_result"]
-
-
-@chromium
-def test_a_link_that_would_have_to_be_clicked_is_not_clicked(site):
-    f = _reflected(site, lambda r: PAGE % f'<a href="{html.escape(r.q["q"])}">x</a>', payload=f"javascript:alert({N})")
-    assert f["status"] == "candidate", f["proof_result"]
-
-
-@chromium
-def test_what_needs_the_senders_session_stays_a_candidate(site):
-    f = _reflected(site, lambda r: _echo(r) if "sid=me" in r.cookie else PAGE % "please log in", cookie="sid=me")
-    assert f["status"] == "candidate" and f["proof_result"]["with_session"], f["proof_result"]
-    _board(site, guard=lambda r: "sid=me" in r.cookie)
-    a, v = site.send("/add", "POST", "text=" + quote(IMG), cookie="sid=me"), site.send("/board", cookie="sid=me")
-    f = site.record(a, "/add", view_flow_id=v).json()
-    assert f["status"] == "candidate" and "session" in f["proof_result"]["reason"], f["proof_result"]
-
-
-@chromium
-def test_the_page_may_only_read_and_only_from_its_host(site):
-    f = _reflected(site, lambda r: PAGE % (r.q["q"] + "<script>fetch('/del', {method: 'POST'}); fetch('/more')</script>"))
-    assert f["status"] == "proven", f["proof_result"]
-    assert site.hits["POST /del"] == 0 and site.hits["GET /more"] == f["proof_result"]["page_requests"] - site.hits["GET /x"] > 0
-
-
 # -- what is refused before anything is sent -----------------------------------------------------------------------------
 def test_proofs_that_cannot_show_it_are_refused(site):
     site.pages |= {"/s": _echo, "/add": lambda r: "ok"}
@@ -445,87 +288,6 @@ def test_a_run_that_is_over_ends_the_proof(site, monkeypatch):
     monkeypatch.setattr(headless.Headless, "__enter__", lambda self: (_ for _ in ()).throw(headless.HeadlessError("busy")))
     res = proof.run(p, rows, costs={})
     assert not res["passed"] and "busy" in res["reason"] and scriptrun_run.LOOK_S < 60
-
-
-# -- after a fix ----------------------------------------------------------------------------------------------------------
-@chromium
-def test_a_retest_tells_a_fix_from_a_login_page(site):
-    f = _reflected(site, _echo)
-    again = lambda: site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()      # noqa: E731
-    assert again()["verdict"] == "still_vulnerable"
-    site.pages["/s"] = lambda r: "<form>Log in to go on<input name=user></form>"
-    assert again()["verdict"] == "inconclusive"
-    site.pages["/s"] = lambda r: PAGE % html.escape(r.q["q"])
-    got = again()
-    assert got["verdict"] == "fixed", got
-    assert len(got["responses"]) == 4 and got["recorded"]
-
-
-@chromium
-def test_a_retest_of_a_stored_one_needs_the_control_text_on_the_page(site):
-    _board(site)
-    a, v = site.send("/add", "POST", "text=" + quote(IMG)), site.send("/board")
-    f = site.record(a, "/add", view_flow_id=v).json()
-    assert f["status"] == "proven"
-    again = lambda: site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()      # noqa: E731
-    site.store.clear()
-    site.pages["/add"] = lambda r: (302, {"Location": "/board"}, "")
-    assert again()["verdict"] == "inconclusive"
-    _board(site, show=html.escape)
-    got = again()
-    assert got["verdict"] == "fixed", got
-
-
-@chromium
-def test_a_retest_waits_longer_for_a_timer_than_the_proof_did(site, monkeypatch):
-    from blackwall.proof import scriptrun_run
-    monkeypatch.setattr(scriptrun_run, "RETEST_DWELL_S", 10.0)
-    ms = [200]
-    f = _reflected(site, lambda r: PAGE % f"<b id=o></b><script>setTimeout(() => o.innerHTML = {Q}, {ms[0]})</script>")
-    assert f["status"] == "proven", f["proof_result"]
-    ms[0] = 4000
-    assert site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()["verdict"] == "still_vulnerable"
-
-
-@chromium
-def test_a_block_page_with_status_200_is_no_fix(site):
-    f = _reflected(site, _echo)
-    again = lambda g: site.api.post(f"/api/agent/findings/{g['id']}/retest", json={}).json()      # noqa: E731
-    block = "<!doctype html><title>Blocked</title><h1>Request blocked by the firewall</h1><p>Reference 123</p>"
-    for word in ("<img", "onerror"):                # the second one stops the control without punctuation too
-        site.pages["/s"] = lambda r, word=word: block if word in r.q["q"] else _echo(r)
-        got = again(f)
-        assert got["verdict"] == "inconclusive" and "block page" in got["reason"], got
-    _board(site)
-    a, v = site.send("/add", "POST", "text=" + quote(IMG)), site.send("/board")
-    f = site.record(a, "/add", view_flow_id=v).json()
-    site.store.clear()
-    add = site.pages["/add"]
-    site.pages["/add"] = lambda r: (302, {"Location": "/board"}, block) if "<img" in r.form["text"] else add(r)
-    got = again(f)
-    assert f["status"] == "proven" and got["verdict"] == "inconclusive" and "storing" in got["reason"], got
-
-
-@chromium
-@pytest.mark.parametrize("slow", ["/a.js", "/b.js"])
-def test_a_page_that_was_still_loading_is_no_fix(site, monkeypatch, slow):
-    """The payload runs after a chain of the site's own scripts; they got slow."""
-    from blackwall.proof import scriptrun_run
-    monkeypatch.setattr(scriptrun_run, "LOAD_S", 2.0)
-    monkeypatch.setattr(scriptrun_run, "DWELL_S", 1.0)
-    monkeypatch.setattr(headless, "QUIET_S", 1.0)
-    late, free = [], threading.Event()
-    js = lambda text: lambda r: (free.wait(60) if r.path in late else None, (200, {"Content-Type": "text/javascript"}, text))[1]      # noqa: E731
-    site.pages |= {"/a.js": js("addEventListener('load', () => { const s = document.createElement('script'); s.src = '/b.js'; document.body.append(s) })"),
-                   "/b.js": js(f"o.innerHTML = {Q}")}
-    f = _reflected(site, lambda r: PAGE % '<b id=o></b><script src="/a.js"></script>')
-    assert f["status"] == "proven", f["proof_result"]
-    late.append(slow)
-    try:
-        got = site.api.post(f"/api/agent/findings/{f['id']}/retest", json={}).json()
-    finally:
-        free.set()
-    assert got["verdict"] == "inconclusive" and ("loading" in got["reason"] or "no answer yet" in got["reason"]), got
 
 
 def test_the_agent_is_told_how():

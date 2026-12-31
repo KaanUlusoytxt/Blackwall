@@ -191,10 +191,10 @@ def api_browse(b: BrowseIn):
 
 
 def _bounded(out: dict) -> dict:
-    """At most ``MAX_OUT`` characters: the longest list gives up its last rows, and ``cut`` says how many."""
+    """At most ``MAX_OUT`` characters: the longest list or text gives up its end, and ``cut`` says how many rows or characters."""
     cut: Counter = Counter()
     while len(json.dumps(out, ensure_ascii=False, default=str)) > MAX_OUT:
-        name = max((k for k, v in out.items() if isinstance(v, list) and v), default="",
+        name = max((k for k, v in out.items() if isinstance(v, (list, str)) and v), default="",
                    key=lambda k: len(json.dumps(out[k], ensure_ascii=False, default=str)))
         if not name:
             break
@@ -250,7 +250,7 @@ def _visit(h: headless.Headless, b: BrowseIn, cookies: Any, out: dict) -> None:
                 value = h.script(b.script)
                 text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
                 out["script_value"] = value if len(text) <= MAX_TEXT else f"{text[:MAX_TEXT]}\n\n...[cut: {len(text)} characters; return less from the script]"
-            except headless.HeadlessError as exc:
+            except (headless.HeadlessError, cdp.CDPError) as exc:       # (a promise that never ends, a value that is no JSON)
                 out["script_error"] = str(exc)
         out |= h.state(b.max_text, MAX_ELEMENTS)
     except (headless.HeadlessError, cdp.CDPError) as exc:
