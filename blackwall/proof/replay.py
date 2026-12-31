@@ -6,6 +6,7 @@ import contextvars
 import sqlite3
 import threading
 import time
+from collections import Counter
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
@@ -268,17 +269,20 @@ def _len_close(a: int, b: int, tol: float) -> bool:
 WITNESS_SIMILARITY = 0.8
 
 
+def _pieces(x) -> Counter:
+    text = x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else str(x)
+    return Counter(active.chunks(active.mask_dynamic(text)))
+
+
 def _page_similarity(a, b) -> float:
     """Share (0..1, Dice) of the pieces two bodies have in common once dynamic values are masked: ``active.chunks``
     of ``active.mask_dynamic`` (the authz test's "missing content" pieces). Two empty bodies are the same page."""
-    def pieces(x) -> dict[str, int]:
-        text = x.decode("utf-8", "replace") if isinstance(x, (bytes, bytearray)) else str(x)
-        out: dict[str, int] = {}
-        for t in active.chunks(active.mask_dynamic(text)):
-            out[t] = out.get(t, 0) + 1
-        return out
-    pa, pb = pieces(a), pieces(b)
-    total = sum(pa.values()) + sum(pb.values())
-    if not total:
-        return 1.0
-    return 2 * sum(min(n, pb.get(t, 0)) for t, n in pa.items()) / total
+    pa, pb = _pieces(a), _pieces(b)
+    total = pa.total() + pb.total()
+    return 2 * (pa & pb).total() / total if total else 1.0
+
+
+def _still_there(was, now) -> float:
+    """Share of the pieces of ``was`` that ``now`` still has: a list that has grown is the same page."""
+    old = _pieces(was)
+    return (old & _pieces(now)).total() / old.total() if old else float(not _pieces(now))

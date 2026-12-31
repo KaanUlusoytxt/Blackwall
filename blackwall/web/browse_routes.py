@@ -12,7 +12,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from blackwall import agentbrowser, agentpolicy, browser, cdp, config, db, headless, project, ratelimit
+from blackwall import agentbrowser, agentpolicy, browser, cdp, config, db, headless, httpsend, project, ratelimit
 from blackwall.recon import host_allowed
 from blackwall.web.browser_routes import _handoff_cookies
 from blackwall.web.common import _in_scope, _require_scope, _target_url
@@ -90,7 +90,8 @@ def page_fetch(allowed: Optional[list[str]], count: Callable[[int], None], over:
         if not _in_scope(host):
             agentpolicy.note_out_of_scope()
             raise headless.Refused(f"{config.BLOCKED_REASON}: {host}{config.out_of_scope_note(host)}")
-        ratelimit.should_send.set(lambda: not over())           # (the context of this one request)
+        ratelimit.should_send.set(lambda: not over())           # (both in the context of this one request)
+        httpsend.head_came.set(r.answering)
         ratelimit.wait_sync(host, "agent-page")
         if why := over():
             raise headless.Refused(why)

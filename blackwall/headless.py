@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import contextvars
+import http
 import json
 import socket
 import threading
@@ -30,12 +31,16 @@ from blackwall.jscrawl import _Page
 MAX_AT_ONCE = 3                 # browsers of this kind the engine runs at the same time
 WORKERS = 6                     # requests of one page sent at the same time, as a browser does per host
 MAX_PAGE_BODY = 8 * 1024 * 1024
+MAX_SENT_BODY = 1024 * 1024     # what a page may send in one request: it is held several times over on its way
 QUIET_S = 6.0                   # the longest wait for a page to stop asking for things, after its load and after each step
 HOLD_S = 5.0                    # after the deadline: the browser is killed, whatever it is doing
-LATE_S = 1.0                    # a request the engine kept waiting longer than this was answered late because of us
+LATE_S = 1.0                    # a page the engine kept waiting for an answer longer than this may do something because of us
 NEAR_S = 0.05                   # two reports of the browser this close to each other may come in the wrong order
 MAX_URL, MAX_WORD = 2000, 40    # characters kept of an address, and of a method, as the page made them
 SKIPPED_TYPES = ("Font", "Media")           # they show nothing to a reader of text and cost a request each
+_IN_PIECES = ("EventSource", "XHR", "Fetch", "Media", "Document")      # a page sees such an answer begin; the engine gives it whole
+WEBRTC = "WebRTC"
+_PHRASES = {s.value: s.phrase for s in http.HTTPStatus}
 _NOT_PASSED = frozenset({"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"})
 _slots = threading.BoundedSemaphore(MAX_AT_ONCE)
 
@@ -55,6 +60,7 @@ class Request(NamedTuple):
     body: Optional[bytes]
     kind: str                   # CDP resource type: Document, Script, XHR, ...
     sending: Callable[[], None] = lambda: None      # ``fetch`` says with it: the next thing that happens is the send
+    answering: Callable[[], None] = lambda: None    # ... and: the answer has begun, its body is still to come
 
 
 class Answer(NamedTuple):
@@ -188,7 +194,8 @@ SPOTS_JS = r"""
 class Headless:
     """Use as a context manager. ``fetch`` is called in worker threads, each in a copy of the context of the thread that
     made this object. ``stopped``: asked again and again; a text ends the visit. ``frame_script``: runs first in every
-    document, with the function ``binding`` in its window; what it is called with is in ``calls``. ``hold``: a request that is
+    document, with the function ``binding`` in its window; what it is called with is in ``calls`` (``WEBRTC``: the document
+    makes such a connection, which this browser cannot; the browser itself does not tell). ``hold``: a request that is
     not sent or failed stays without an answer, so that nothing on the page can take our refusal for an error of the site."""
 
     def __init__(self, fetch: Callable[[Request], Answer], *, total_s: float, max_requests: int,
@@ -206,7 +213,8 @@ class Headless:
         self.ended = ""                         # why the visit was broken off
         self.asked = 0
         self.loaded = False                     # the page said it has loaded
-        self._sends: list[dict] = []            # every request handed to ``fetch``: {url, method, kind, asked, sent, done}
+        self.lost = False                       # events were dropped before they were read
+        self._sends: list[dict] = []            # every request handed to ``fetch``: {url, method, kind, asked, sent, head, done}
         self._unsent: Optional[tuple[float, str]] = None        # the first request the site never got from us, or not whole
         self._context = contextvars.copy_context()
         self._lock = threading.Lock()
@@ -291,15 +299,22 @@ class Headless:
             return [{k: s[k] for k in ("method", "url", "kind")} for s in self._sends if s["sent"] and not s["done"]]
 
     def doubt(self, at: float) -> str:
-        """What the page may have done at ``at`` only because of us: a request before it that was not sent, that failed, or that
-        the engine kept waiting. "" = nothing of ours came before it."""
+        """What the page may have done at ``at`` only because of us: a request before it that was not sent, that failed, or
+        whose answer had begun and was still collected; or the engine kept the page waiting before it sent its requests, all
+        together. "" = nothing of ours came before it."""
         first = [self._unsent] if self._unsent else []
         if self.dead_end.first:
             first.append((self.dead_end.first, "a connection that is not possible in this browser"))
+        waited = upto = 0.0
         with self._lock:
-            for s in self._sends[1:]:                   # (while the page itself was waiting, nothing ran)
-                if (s["sent"] or s["done"] or at) - s["asked"] > LATE_S:
-                    first.append((s["asked"] + LATE_S, f"a request that the engine kept waiting: {s['url'][:200]}"))
+            for s in self._sends[1:]:                   # (in the order they came; while the page itself was waiting, nothing ran)
+                since, until = max(s["asked"], upto), min(s["sent"] or s["done"] or at, at)
+                if until > since:
+                    waited, upto = waited + until - since, until
+                    if waited > LATE_S:
+                        first.append((until - (waited - LATE_S), f"a request that the engine kept waiting: {s['url'][:200]}"))
+                if s["head"] and s["kind"] in _IN_PIECES and (s["done"] or at) - s["head"] > LATE_S:
+                    first.append((s["head"] + LATE_S, f"an answer that a page gets piece by piece and the engine gives whole: {s['url'][:200]}"))
         return next((why for t, why in sorted(first) if t <= at + NEAR_S), "")
 
     def left(self) -> float:
@@ -318,7 +333,14 @@ class Headless:
     def _pump(self, mark: int) -> None:
         """The one reader of the browser's events. A request it does not get to stays paused: nothing is sent."""
         while not self._done.is_set():
-            evs, mark = self.b.wait_events(mark, 0.25)
+            evs, upto = self.b.wait_events(mark, 0.25)
+            if upto - mark > len(evs) and not self.lost:        # a paused request can be among what is gone
+                self.lost = True
+                self._not_sent("more messages of the browser than the engine can read")
+                with self._lock:
+                    self.blocked.append({"url": "", "kind": "Other", "reason": "the page made the browser say more than the engine can "
+                                                                               "read: a request may be missing here and have no answer"})
+            mark = upto
             if not self.ended and (why := self.stopped()):
                 self.ended = why
             for e in evs:
@@ -350,9 +372,13 @@ class Headless:
             self._keep(self.console, {"level": "exception", "text": str((d.get("exception") or {}).get("description") or d.get("text"))[:500]}, 40)
         elif method == "Network.webSocketCreated":
             self._block(str(p.get("url")), "WebSocket", "WebSocket connections are not possible in this browser")
+        elif method == "Network.webTransportCreated":
+            self._block(str(p.get("url")), "WebTransport", "WebTransport connections are not possible in this browser")
         elif method == "Runtime.executionContextCreated":
             c = p.get("context") or {}
             self._worlds[session, c.get("id")] = str(c.get("origin"))[:MAX_URL]
+        elif method == "Runtime.bindingCalled" and p.get("name") == self.binding and p.get("payload") == WEBRTC:
+            self._not_sent("a WebRTC connection that is not possible in this browser")
         elif method == "Runtime.bindingCalled" and p.get("name") == self.binding:
             self._keep(self.calls, {"payload": str(p.get("payload"))[:MAX_URL], "at": time.monotonic(),
                                     "origin": self._worlds.get((session, p.get("executionContextId")))}, 200)
@@ -387,11 +413,16 @@ class Headless:
     def _paused(self, p: dict, session: Optional[str]) -> None:
         r, rid, kind = p["request"], p["requestId"], str(p.get("resourceType"))
         url = r["url"] + (r.get("urlFragment") or "")
-        if kind == "Other" and urlsplit(url).path == "/favicon.ico":      # the browser's own wish, for a tab nobody sees
-            return self._fail(rid, session)
+        if kind == "Other" and str((r.get("headers") or {}).get("Accept")).startswith("image/"):
+            return self._fail(rid, session)         # the icon of a tab nobody sees; the page cannot tell whether it came
+        method, parts = str(r["method"]), r.get("postDataEntries") or []
         why = "" if web_url(url) else "only http and https are loaded"
         if not why and kind in self.skip:
             why = f"{kind.lower()} files are not loaded"
+        if not why and len(method) > MAX_WORD:
+            why = f"its method is longer than {MAX_WORD} characters"
+        if not why and max(len(r.get("postData") or ""), sum(len(x.get("bytes") or "") for x in parts) * 3 // 4) > MAX_SENT_BODY:
+            why = f"its body is larger than {MAX_SENT_BODY} bytes"
         if not why and self.ended:
             why = self.ended
         if not why:
@@ -402,16 +433,15 @@ class Headless:
             self._block(url, kind, why)
             return self._refuse(rid, session)
         body: Optional[bytes] = (r.get("postData") or "").encode("utf-8", "surrogatepass") or None
-        parts = r.get("postDataEntries") or []
         if parts and all(x.get("bytes") for x in parts):
             body = b"".join(base64.b64decode(x["bytes"]) for x in parts)
         elif r.get("hasPostData") and (parts or body is None):
             self._block(url, kind, "its body is a file or a stream, which cannot be read here")
             return self._refuse(rid, session)
-        note: dict[str, Any] = {"url": url[:MAX_URL], "method": str(r["method"])[:MAX_WORD], "kind": kind,
-                                "asked": time.monotonic(), "sent": None, "done": None}
-        req = Request(str(r["method"]), url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind,
-                      lambda: note.update(sent=time.monotonic()))
+        note: dict[str, Any] = {"url": url[:MAX_URL], "method": method, "kind": kind,
+                                "asked": time.monotonic(), "sent": None, "head": None, "done": None}
+        req = Request(method, url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind,
+                      lambda: note.update(sent=time.monotonic()), lambda: note.update(head=time.monotonic()))
         with self._lock:
             self._sends.append(note)
         try:
@@ -438,7 +468,7 @@ class Headless:
             a = self.fetch(req)
         except Refused as exc:
             note["done"] = time.monotonic()
-            self._block(req.url, req.kind, str(exc), note["asked"])
+            self._block(req.url, req.kind, str(exc), None if self.over() else note["asked"])        # (our closing came just now)
             return self._refuse(rid, session)
         except Exception as exc:  # noqa: BLE001 - whatever went wrong, the browser gets no answer and the page goes on
             note["done"] = time.monotonic()
@@ -453,10 +483,15 @@ class Headless:
             self._block(req.url, req.kind, f"its answer is larger than {MAX_PAGE_BODY} bytes", note["asked"])
             return self._refuse(rid, session)
         lines = [k + b": " + v for k, v in a.headers if k.lower().decode("latin-1") not in _NOT_PASSED]
-        with contextlib.suppress(cdp.CDPError):         # the page does not wait for it any more
+        try:
             self.b.call("Fetch.fulfillRequest", {
-                "requestId": rid, "responseCode": a.status, "body": base64.b64encode(a.body).decode("ascii"),
+                "requestId": rid, "responseCode": a.status, "responsePhrase": _PHRASES.get(a.status, "Unknown"),
+                "body": base64.b64encode(a.body).decode("ascii"),
                 **({"binaryResponseHeaders": base64.b64encode(b"\0".join(lines)).decode("ascii")} if lines else {})}, session, timeout=15)
+        except cdp.CDPError as exc:
+            if "Fetch.fulfillRequest: Invalid h" in str(exc):       # (else the page does not wait for it any more)
+                self._block(req.url, req.kind, f"the browser does not take its answer ({str(exc)[:200]})")
+                self._refuse(rid, session)
         return None
 
     # -- what the caller does --------------------------------------------------------------

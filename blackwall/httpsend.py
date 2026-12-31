@@ -400,6 +400,8 @@ def part_only(resp: httpx.Response) -> Optional[str]:
 # read time out. httpcore has no such limit; its "trace" hook tells when it waits for the head and hands over each
 # new connection, whose reads are then bounded.
 _head_until: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar("bw_head_until", default=None)
+# Called when the head of an answer is there and its body is not (``headless``: a stream has begun for a page then).
+head_came: contextvars.ContextVar[Optional[Callable[[], None]]] = contextvars.ContextVar("bw_head_came", default=None)
 
 
 def _bound_reads(stream, is_async: bool) -> None:
@@ -428,6 +430,8 @@ def _limit_head(req: httpx.Request, is_async: bool) -> None:
     def trace(name: str, info: dict) -> None:
         if ".receive_response_headers." in name:
             _head_until.set(time.monotonic() + limit if name.endswith(".started") else None)
+            if name.endswith(".complete") and (tell := head_came.get()):
+                tell()
         elif name.endswith((".connect_tcp.complete", ".start_tls.complete")) and info.get("return_value") is not None:
             _bound_reads(info["return_value"], is_async)
 

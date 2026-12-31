@@ -685,7 +685,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         res = None
         try:
             res = proof.retest(p, rows, costs=costs, fresh_session=sess_id is not None, sess_row=sess, **({"built": pl["built"]} if "built" in pl else {}),
-                               stopped=(lambda: agentpolicy.over(key)) if agent else None)
+                               stopped=(lambda: agentpolicy.over(key)) if agent else None, proven=f["proof_result"])
         finally:
             if agent:
                 sent = res["requests_sent"] if res else cost

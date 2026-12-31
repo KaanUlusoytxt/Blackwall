@@ -560,11 +560,11 @@ def _retest_smuggling(proof: dict, rows: dict, stopped: Optional[Callable[[], st
             "requests_sent": rp.sent_cost}
 
 
-def _retest_script(proof: dict, rows: dict, stopped: Optional[Callable[[], str]], costs) -> dict:
-    """``retest`` of a script_run proof: all looks again. Its controls and the page itself are the witness."""
+def _retest_script(proof: dict, rows: dict, stopped: Optional[Callable[[], str]], costs, proven: Optional[dict]) -> dict:
+    """``retest`` of a script_run proof: all looks again. The witness is the page: it loads as it did for the proof."""
     rp = Replayer(rows, None, cap_for(proof), costs, proof, stopped)
     try:
-        res = _RUN["script_run"](proof, rp, every=True)
+        res = _RUN["script_run"](proof, rp, before=(proven or {}).get("page_state") or {})
         if res.get("passed"):
             verdict, reason = "still_vulnerable", f"the proof passes again: {res['reason']}"
         elif res.get("gone"):
@@ -581,15 +581,17 @@ def _retest_script(proof: dict, rows: dict, stopped: Optional[Callable[[], str]]
 
 
 def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Optional[dict[int, int]] = None,
-           fresh_session: bool = False, sess_row=None, stopped: Optional[Callable[[], str]] = None, built=None) -> dict:
+           fresh_session: bool = False, sess_row=None, stopped: Optional[Callable[[], str]] = None, built=None,
+           proven: Optional[dict] = None) -> dict:
     """Replay a proven finding's proof (``rows``: already checked, a fresh session already in them) and judge it.
+    ``proven``: the finding's proof result.
     ``sess_row``: the session_from_flow_id flow (replayed once as the witness when the proof needs it).
     ``stopped``: why the agent it runs for may send no more ("" = it may), asked before every replay.
     -> {verdict, reason, replay_flow_ids, responses, requests_sent}. Never raises for an expected failure."""
     if proof["kind"] == "smuggling":
         return _retest_smuggling(proof, rows, stopped, built)
     if proof["kind"] == "script_run":
-        return _retest_script(proof, rows, stopped, costs)
+        return _retest_script(proof, rows, stopped, costs, proven)
     seen: list[tuple[int, dict]] = []
     inner = send or replay._engine_send
 
