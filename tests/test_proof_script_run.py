@@ -4,6 +4,7 @@ A small site on 127.0.0.1 with honest XSS holes. What only looks like one: test_
 test_script_run_engine.py; after a fix: test_script_run_retest.py and test_script_run_not_fixed.py."""
 from __future__ import annotations
 
+import contextlib
 import html
 import json
 import re
@@ -18,6 +19,7 @@ import pytest
 from blackwall import browser, config, db, headless, hunt_agent, proof
 from blackwall.mcp_tools import findings
 from blackwall.proof import scriptrun
+from conftest import patch_agent_routes_proof
 from test_agent_containment import _clean_history, _set_scope  # noqa: F401
 
 chromium = pytest.mark.skipif(browser.find_browser() is None, reason="no Chromium/Chrome on this machine")
@@ -73,7 +75,9 @@ class Site:
 
 
 @pytest.fixture
-def site(agent_api):
+def site(agent_api, monkeypatch):
+    # an agent may record 100 findings, and every test of the suite is the same agent
+    patch_agent_routes_proof(monkeypatch, MAX_FINDINGS_PER_TOKEN=10**6)
     s = Site()
     _set_scope("127.0.0.1")
     s.api = agent_api
@@ -94,6 +98,9 @@ def site(agent_api):
     yield s
     s.srv.shutdown()
     s.srv.server_close()
+    with contextlib.closing(proof._connect()) as conn:
+        conn.execute("DELETE FROM agent_findings WHERE run_label = 'test-run'")
+        conn.commit()
 
 
 @pytest.fixture(autouse=True)
