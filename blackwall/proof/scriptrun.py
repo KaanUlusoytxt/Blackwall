@@ -37,6 +37,7 @@ class Visit(NamedTuple):
     store: Optional[dict]       # the request that stores it (a stored XSS)
     page: dict                  # the page that is opened, as a row
     url: str                    # ... its address, fragment included
+    text: str                   # what stands in the place of the payload, as the site reads it
 
 
 def is_xss(vuln_class: str) -> bool:
@@ -102,10 +103,11 @@ def _field(row, num: str) -> Any:
     return at
 
 
-def _make(row, num: str, what: str, literal: str) -> dict:
-    """A copy of ``row`` with the payload (its number replaced), only the literal, or the words of the payload."""
+def _make(row, num: str, what: str, literal: str, note: Callable[[str], Any] = lambda _t: None) -> dict:
+    """A copy of ``row`` with the payload (its number replaced), only the literal, or the words of the payload. ``note`` is told
+    the payload that a control takes the place of."""
     at, d = _field(row, num), dict(row)
-    turn: Callable[[str], str] = (lambda _t: literal) if what == "value" else _words
+    turn: Callable[[str], str] = lambda t: note(t) or (literal if what == "value" else _words(t))
     if at == "url":
         url = str(row["url"]).replace(num, literal)
         if what != "payload":
@@ -163,7 +165,9 @@ def build(proof: dict, rows: dict, rng=None) -> list[Visit]:
     row = dict(rows[fid])
     if not vid and proof.get("fragment"):
         row["url"] = f"{row['url']}#{proof['fragment']}"
-    out = []
+    out, seen = [], []
+    _make(row, num, "words", PLAIN[0], seen.append)
+    payload = unquote_plus(seen[0])
     for what in ("payload", "value", "words", "payload"):
         literal, decimal = number(rng)
         made = _make(row, num, what, literal)
@@ -174,7 +178,8 @@ def build(proof: dict, rows: dict, rng=None) -> list[Visit]:
         else:
             store, url = None, str(made["url"])
             page = _page(row, url) | {"_label": OPENS.format("with " + WHAT[what])}
-        out.append(Visit(what, literal, decimal, store, page, url))
+        text = {"payload": payload, "value": PLAIN[0], "words": _words(payload)}[what].replace(PLAIN[0], literal)
+        out.append(Visit(what, literal, decimal, store, page, url, text))
     return out
 
 

@@ -1,15 +1,21 @@
 """The retest of a script_run proof: "fixed" needs the page to load as it did when the payload ran."""
 from __future__ import annotations
 
+import contextlib
 import html
+import json
 import time
+from types import SimpleNamespace
 from urllib.parse import quote
 
+import httpx
 import pytest
 
-from blackwall.mcp_tools import findings
+from blackwall import hunt_agent
+from blackwall.mcp_tools import engine, findings
+from blackwall.proof import scriptrun_run
 from test_proof_script_run import (  # noqa: F401 - fixtures
-    IMG, PAGE, Q, _board, _clean_history, _echo, _foreground, _reflected, _set_scope, chromium, site,
+    IMG, N, PAGE, Q, TAG, _board, _clean_history, _echo, _foreground, _reflected, _set_scope, chromium, site,
 )
 
 
@@ -95,7 +101,10 @@ DOM = {"/s": lambda r: PAGE % "<b id=o></b><script src=/app.js></script>", "/con
     ("<script>navigator.sendBeacon('http://127.0.0.2:9/rum', 'x')</script>", {}),
     ("<script>new EventSource('/live')</script>",
      {"/live": lambda r: (200, {"Content-Type": "text/event-stream"}, ((time.sleep(0.4), "data: x\n\n")[1] for _ in range(5)))}),
-], ids=["always_missing", "own_post", "foreign_beacon", "stream"])
+    # two requests that look the same to the engine, one of them answered well
+    ("<img src=/avatar/12><img src=/avatar/13>", {"/avatar/12": lambda r: (200, {"Content-Type": "image/gif"}, "x")}),
+    ("<script>fetch('/api?id=1'); fetch('/api?id=2')</script>", {"/api": lambda r: (200 if r.q["id"] == "1" else 401, JSON, "{}")}),
+], ids=["always_missing", "own_post", "foreign_beacon", "stream", "one_of_two_pictures", "one_of_two_queries"])
 def test_a_real_fix_is_seen_on_a_page_where_something_always_fails(site, extra, more):
     site.pages |= more
     f = _reflected(site, lambda r: PAGE % (r.q["q"] + extra))
@@ -103,6 +112,31 @@ def test_a_real_fix_is_seen_on_a_page_where_something_always_fails(site, extra, 
     site.pages["/s"] = lambda r: PAGE % (html.escape(r.q["q"]) + extra)
     got = _again(site, f)
     assert got["verdict"] == "fixed", got
+
+
+@chromium
+def test_a_real_fix_is_seen_on_a_page_that_is_little_more_than_the_payload(site):
+    f = _reflected(site, lambda r: f"<h1>Hello {r.q['q']}</h1>")
+    assert f["status"] == "proven", f["proof_result"]
+    site.pages["/s"] = lambda r: f"<h1>Hello {html.escape(r.q['q'])}</h1>"
+    got = _again(site, f)
+    assert got["verdict"] == "fixed", got
+    site.pages["/s"] = lambda r: "<h1>Blocked</h1>"
+    assert _again(site, f)["verdict"] == "inconclusive"
+
+
+@pytest.mark.parametrize("write", [
+    str, html.escape, lambda t: html.escape(html.escape(t)), quote, lambda t: quote(t).replace("%20", "+"), json.dumps,
+    lambda t: json.dumps(t).replace("<", "\\u003c").replace("&", "\\u0026"), lambda t: t.replace("'", "\\'").replace("/", "\\/").replace("<", "\\x3C"),
+    lambda t: json.dumps(html.escape(t)), lambda t: t.replace("<", "&#60;").replace(">", "&#x3E;").replace("'", "&apos;"),
+], ids=["raw", "html", "html_twice", "address", "form", "json", "json_in_a_script", "script", "html_in_json", "numbers"])
+def test_a_payload_that_was_made_harmless_is_known_again(write):
+    for payload in (IMG, TAG, f"\"' autofocus onfocus=alert({N}) x='ç", f"</script><svg onload=alert&#40;{N})>", f"';alert({N});//"):
+        shown = scriptrun_run._as_shown(payload)
+        assert shown.search(f"<p>{write(payload)}</p>"), (payload, write(payload))
+        for part in ("<", "onerror=", "script>", "alert"):
+            if part in payload:
+                assert not shown.search(f"<p>{write(payload.replace(part, ''))}</p>"), (payload, part)
 
 
 @chromium
@@ -114,6 +148,20 @@ def test_a_real_fix_of_a_dom_xss_is_seen(site):
     site.pages["/app.js"] = lambda r: (200, JS, DOM["/app.js"](r)[2].replace("innerHTML", "textContent"))
     got = _again(site, f)
     assert got["verdict"] == "fixed", got
+
+
+def test_what_only_a_retest_reads_is_not_told_to_the_agent(monkeypatch, tmp_path):
+    got = {"passed": True, "reason": "ran", "page_state": {"echo": {}}, "previous": {"page_state": {}}}
+    answer = httpx.Response(200, json={"id": 1, "status": "proven", "title": "XSS", "proof_result": got})
+    monkeypatch.setattr(engine, "_require_allowed", lambda host: None)
+    monkeypatch.setattr(engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(findings, "_require_finding_allowed", lambda c, i: None)
+    monkeypatch.setattr(engine, "_client", lambda: contextlib.nullcontext(SimpleNamespace(post=lambda *a, **k: answer)))
+    report = hunt_agent.Findings(str(tmp_path), hunt_agent.Redactor([]))
+    report.refresh(lambda: [answer.json()])
+    told = [findings.record_finding("XSS", "xss", "http://a.test/", [1], "e", "high"), findings.verify_finding(1),
+            findings._finding_row(answer.json()), *json.loads((tmp_path / "findings.json").read_text())]
+    assert [f["proof_result"] for f in told] == [{"passed": True, "reason": "ran"}] * 4
 
 
 @chromium

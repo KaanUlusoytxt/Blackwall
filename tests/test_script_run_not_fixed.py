@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import threading
 from urllib.parse import quote
 
 import pytest
 
 from blackwall import db, headless
-from test_proof_script_run import PAGE, Q, _clean_history, _echo, _foreground, _reflected, _set_scope, chromium, site  # noqa: F401 - fixtures
+from test_proof_script_run import IMG, PAGE, Q, TAG, _clean_history, _echo, _foreground, _reflected, _set_scope, chromium, site  # noqa: F401 - fixtures
 from test_script_run_retest import DOM, JS, JSON, _again, _shorter_waits  # noqa: F401
 
 LOGIN = "<!doctype html><title>Log in</title><form>Log in to go on<input name=user></form>"
@@ -42,15 +43,18 @@ def test_a_page_that_was_still_loading_is_no_fix(site, monkeypatch, slow):
 @pytest.mark.parametrize("pages, path, broken, reason", [
     ({"/s": lambda r: PAGE % "<b id=o></b><script src=/app.js></script>", "/app.js": lambda r: (200, JS, f"o.innerHTML = {Q}")},
      "/app.js", lambda r: (404, {}, "gone"), "/app.js is answered 404"),
-    ({"/s": lambda r: APP, "/api": lambda r: (200, JSON, json.dumps(r.q))}, "/api", lambda r: (503, JSON, "{}"), "/api is answered 503"),
+    ({"/s": lambda r: APP, "/api": lambda r: (200, JSON, json.dumps(r.q))}, "/api", lambda r: (503, JSON, "{}"), "/api?q={text} is answered 503"),
     ({"/s": lambda r: APP, "/api": lambda r: (200, JSON, json.dumps(r.q))}, "/api", lambda r: (200, JSON, '{"q": "blocked"}'), "come back in /api"),
     ({"/s": lambda r: (302, {"Location": "/r?q=" + quote(r.q["q"])}, ""), "/r": _echo, "/login": lambda r: LOGIN}, "/s", lambda r: (302, {"Location": "/login"}, ""), "lead to /r"),
-    ({"/s": lambda r: PAGE % "<script>location = '/r' + location.search</script>", "/r": _echo}, "/r", lambda r: (403, {}, "no"), "/r is answered 403"),
+    ({"/s": lambda r: PAGE % "<script>location = '/r' + location.search</script>", "/r": _echo}, "/r", lambda r: (403, {}, "no"), "/r?q={text} is answered 403"),
     ({"/s": lambda r: PAGE % f'<iframe src="/f?q={quote(r.q["q"])}"></iframe>', "/f": _echo}, "/f", lambda r: LOGIN, "come back in /f"),
     # a DOM XSS: the number is in no answer, but the page showed it
     (DOM, "/config", lambda r: (200, JSON, '{"error": "log in"}'), "as the browser shows it"),
     (DOM, "/app.js", lambda r: (200, JS, "/* back soon */"), "as the browser shows it"),
-], ids=["script", "data_fails", "data_blocked", "redirect", "script_redirect", "frame", "dom_data_says_no", "dom_script_empty"])
+    # one of two requests to the same address had failed at the proof too, but not both
+    ({"/s": lambda r: PAGE % f"<b id=o></b><script>fetch('/d/1'); fetch('/d/2').then(r => {{ if (r.ok) o.innerHTML = {Q} }})</script>",
+      "/d/2": lambda r: "ok"}, "/d/2", lambda r: (404, {}, "gone"), "/d/{id} is answered 404, and it was answered 2xx or 4xx"),
+], ids=["script", "data_fails", "data_blocked", "redirect", "script_redirect", "frame", "dom_data_says_no", "dom_script_empty", "one_of_two"])
 def test_a_page_that_does_not_come_as_far_as_it_did_is_no_fix(site, pages, path, broken, reason):
     """The first answer is the same as ever; what the payload needs comes later, and that is what is missing."""
     site.pages |= pages
@@ -59,6 +63,40 @@ def test_a_page_that_does_not_come_as_far_as_it_did_is_no_fix(site, pages, path,
     site.pages[path] = broken
     got = _again(site, f)
     assert got["verdict"] == "inconclusive" and reason in got["reason"], got
+
+
+def _box(r):
+    """The search box of the site, which escapes: the number comes back there whatever happens below."""
+    return f'<input name=q value="{html.escape(r.q["q"])}">'
+
+
+@chromium
+@pytest.mark.parametrize("pages, path, broken, reason", [
+    ({"/s": lambda r: PAGE % (_box(r) + f"<h2>Results for {r.q['q']}</h2>")},
+     "/s", lambda r: PAGE % (_box(r) + (f"<h2>Results for {r.q['q']}</h2>" if "<" not in r.q["q"] else "<h2>Blocked</h2>")), "come back in the page itself as often"),
+    (DOM | {"/s": lambda r: _box(r) + DOM["/s"](r)}, "/config", lambda r: (200, JSON, '{"error": "log in"}'), "as the browser shows it as often"),
+    # two uses of one address, told apart by the plain words of their query
+    ({"/s": lambda r: PAGE % ("<b id=o></b><i id=s></i><script>const j = a => fetch(`/ajax?action=${a}&n=${Math.random()}&q=` + encodeURIComponent(%s)).then(r => r.json());"
+                              "j('suggest').then(d => s.textContent = d.q); j('search').then(d => o.innerHTML = d.q)</script>" % Q),
+      "/ajax": lambda r: (200, JSON, json.dumps(r.q))},
+     "/ajax", lambda r: (200, JSON, json.dumps(r.q if r.q["action"] == "suggest" else {"q": "blocked"})), "come back in /ajax?action=search&n={v}&q={text} as often"),
+], ids=["blocked_inside_the_page", "data_says_no", "one_of_two_actions"])
+def test_a_number_that_stands_elsewhere_too_does_not_hide_that_it_is_missing(site, pages, path, broken, reason):
+    site.pages |= pages
+    f = _reflected(site, pages["/s"])
+    assert f["status"] == "proven", f["proof_result"]
+    site.pages[path] = broken
+    got = _again(site, f)
+    assert got["verdict"] == "inconclusive" and reason in got["reason"], got
+
+
+@chromium
+@pytest.mark.parametrize("payload, taken", [(TAG, "</?script>"), (IMG, "onerror=")], ids=["tag", "handler"])
+def test_a_filter_that_takes_a_part_of_the_payload_out_is_no_fix(site, payload, taken):
+    f = _reflected(site, _echo, payload)
+    site.pages["/s"] = lambda r: PAGE % re.sub(taken, "", r.q["q"])
+    got = _again(site, f)
+    assert got["verdict"] == "inconclusive" and "part of it missing" in got["reason"], got
 
 
 @chromium

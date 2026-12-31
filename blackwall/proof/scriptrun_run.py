@@ -13,7 +13,7 @@ the engine the argument and the origin of the document; the browser itself tells
 - all without any session, a global header that carries one included: what only the sender's own login shows stays a candidate.
 
 How the page loaded when it was proven (``_page_state``) is kept: a retest may call a silent payload "fixed" only when the page
-still loads that way and the number still comes back wherever it did (``_no_witness``)."""
+still loads that way and the number and the payload still come back wherever they did (``_no_witness``)."""
 from __future__ import annotations
 
 import base64
@@ -25,7 +25,7 @@ import re
 import secrets
 import time
 from typing import Any, NamedTuple, Optional
-from urllib.parse import unquote, unquote_plus, urlsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlsplit
 
 from blackwall.proof import scriptrun
 from blackwall.proof.flows import SESSION_HEADERS, _col, _headers_of, _origin_of
@@ -62,10 +62,10 @@ class Look(NamedTuple):
     call: Optional[dict]        # {fn, top} of the call with the right number in the right origin
     other: str                  # ... of one in another origin: which
     status: Optional[int]       # of the page itself
-    body: bytes
+    body: str                   # ... without the text that was put there
     stored: Optional[dict]      # the answer of the storing request
-    asked: list[dict]           # what the page asked its own host for: {at, page, status, why, echo}; status None: no answer (``why``)
-    drawn: bool                 # no call, and the literal is in the page as the browser shows it
+    asked: list[dict]           # what the page asked its own host for: {at, page, status, why, echo, whole}; status None: no answer (``why``)
+    drawn: int                  # no call: how often the literal is in the page as the browser shows it
     trouble: str                # why a silence says nothing ("" = it does)
     seconds: float
     doubt: str = ""             # what the engine did not send before the call: the call may come from that
@@ -123,10 +123,28 @@ def _origin(url: str) -> str:
 
 
 def _address(method: str, url: str, literal: str) -> str:
-    """What a page asks for, the same for each text it is given and from one visit to the next: no query, no id."""
+    """What a page asks for, the same for each text it is given and from one visit to the next: no id, of the query only names and
+    plain words (``?action=search&q={text}``)."""
     from blackwall import coverage
-    path = "/".join("{text}" if literal in s else s for s in coverage.normalize_path(urlsplit(url).path).split("/"))
-    return ("" if method == "GET" else f"{method} ") + path[:100]
+    u = urlsplit(url)
+    path = "/".join("{text}" if literal in s else s for s in coverage.normalize_path(u.path).split("/"))
+    query = "&".join("=".join("{text}" if literal in s else s if re.fullmatch("[A-Za-z_.-]{0,40}", s) else "{v}" for s in pair)
+                     for pair in parse_qsl(u.query, keep_blank_values=True))
+    return ("" if method == "GET" else f"{method} ") + path[:100] + (f"?{query[:100]}" if query else "")
+
+
+def _as_shown(text: str) -> re.Pattern:
+    """``text`` in an answer: as it is, or with its signs escaped for HTML (more than once, too), a script, JSON or an address."""
+    def one(c: str) -> str:
+        if re.fullmatch(r"\w", c, re.A):
+            return c
+        coded = rf"&(?:amp;){{0,3}}#?\w{{1,8}};|\\u\w{{4}}|\\x\w\w|(?:%\w\w){{{len(c.encode('utf-8', 'surrogatepass'))}}}"
+        return rf"(?:\s|\+|{coded})" if c.isspace() else rf"(?:\\?{re.escape(c)}|{coded})"
+    return re.compile("".join(map(one, text)))
+
+
+def _without(body: bytes, text: str) -> str:
+    return _as_shown(text).sub("", body.decode("utf-8", "replace"))
 
 
 def _calls(h, visit: Visit, origin: str) -> tuple[Optional[dict], str]:
@@ -161,6 +179,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
             raise Stop(f"the storing request (flow {fid}) got no answer: {why}")
     left = rp.may_send()
     origin, host = _origin(visit.url), config.canon_host(_origin_of(visit.url)[1])
+    shown = _as_shown(visit.text)
     page: dict[str, Any] = {}
     asked: list[dict] = []
     trouble: list[str] = []
@@ -173,7 +192,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
         first = not asked and r.kind == "Document"
         elsewhere = config.canon_host(headless.host_of(r.url)) != host
         row = {"at": THE_PAGE if first else _address(r.method.upper(), r.url, visit.literal), "page": r.kind == "Document",
-               "status": None, "why": "had no answer yet when the look ended", "echo": False, "since": time.monotonic()}
+               "status": None, "why": "had no answer yet when the look ended", "echo": 0, "whole": 0, "since": time.monotonic()}
         if not elsewhere:
             asked.append(row)
         if r.method.upper() not in READS:
@@ -196,7 +215,8 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
         if len(a.body) > headless.MAX_PAGE_BODY:
             row["why"] = f"got an answer larger than {headless.MAX_PAGE_BODY} bytes, which the page was not given"
         else:
-            row |= {"status": a.status, "echo": visit.literal.encode() in a.body}
+            n = a.body.count(visit.literal.encode())
+            row |= {"status": a.status, "echo": n, "whole": n and len(shown.findall(a.body.decode("utf-8", "replace")))}
         if first:
             page["answer"] = a
         if alone and r.kind == "Document" and _cls(a.status) != 3:
@@ -229,7 +249,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
                 time.sleep(0.05)
             if called():
                 time.sleep(2 * headless.NEAR_S)         # (a refusal reported a moment after the call may have come before it)
-            loaded, end, drawn = h.loaded, time.monotonic(), False
+            loaded, end, drawn = h.loaded, time.monotonic(), 0
             rows = [dict(r) for r in asked]                     # (what is answered from here on, the page never saw)
             if not err and not called():
                 with contextlib.suppress(headless.HeadlessError, cdp.CDPError):
@@ -257,7 +277,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
     # a page that asks again and again is always just asking
     rows = [r for r in rows if r["status"] is not None or end - r["since"] > headless.LATE_S
             or not any(x["at"] == r["at"] and x["status"] is not None for x in rows)]
-    return Look(call, other, a and a.status, a.body if a else b"", stored, rows, drawn,
+    return Look(call, other, a and a.status, _without(a.body, visit.text) if a else "", stored, rows, drawn,
                 trouble[0] if trouble else ("" if a else "the page was not answered"), seconds,
                 h.doubt(call["at"]) if call else "")
 
@@ -355,57 +375,74 @@ def _run(p: dict, rp: Replayer, before: Optional[dict], count: Any, first: Visit
                      f"answer{more}", rp)
     if b.call is not None:
         return _fail("the payload ran in one of two rounds", rp)
-    why = _no_witness(p, rp, before or {}, [a, b], looks)
+    why = _no_witness(p, rp, before or {}, [a, b], looks, first.text.replace(first.literal, str(p["number"])))
     return _fail(why or "the payload did not run in two rounds, the page loads as it did when the finding was proven, and the payload's "
                  "number comes back wherever it did then", rp) | ({} if why else GONE)
 
 
+def _back(x: Look, what: str) -> dict[str, int]:
+    """Where the number (``echo``) or all of the text (``whole``) came back, and how often in one answer."""
+    out: dict[str, int] = {}
+    for r in x.asked:
+        if r[what]:
+            out[r["at"]] = max(out.get(r["at"], 0), r[what])
+    return out
+
+
 def _page_state(a: Look, controls: list[Look]) -> dict:
-    """How the page loaded when the payload ran. ``without``: what gave it no good answer (the class of the answer, None: there was
-    none), so the payload runs without that; ``shows``: where its number came back; ``opens``: the documents (these two only as far
-    as a control asked for them too: the rest came with the payload); ``draws``: the page shows the number of a control."""
-    own = {r["at"] for c in controls for r in c.asked}
-    good = {r["at"] for r in a.asked if _cls(r["status"]) == 2}
-    without: dict[str, Optional[int]] = dict.fromkeys(r["at"] for c in controls for r in c.asked if _cls(r["status"]) != 2)
-    without |= {r["at"]: _cls(r["status"]) for r in sorted(a.asked, key=lambda r: r["status"] or 0)}
-    return {"without": {k: v for k, v in without.items() if k not in good},
-            "shows": sorted({r["at"] for r in a.asked if r["echo"]} & own), "opens": sorted({r["at"] for r in a.asked if r["page"]} & own),
-            "draws": any(c.drawn for c in controls)}
+    """How the page loaded when the payload ran. ``without``: what gave it not only good answers (the classes of the answers, None:
+    there was none), so the payload runs with that; ``echo``, ``whole``: where its number and all of it came back, and how often at
+    least; ``opens``: the documents (these three only as far as a control asked for them too: the rest came with the payload);
+    ``draws``: how often at least the page shows the number of a control."""
+    own = {r["at"].split("?")[0] for c in controls for r in c.asked}
+    came: dict[str, set] = {}
+    for r in [*a.asked, *(r for c in controls for r in c.asked if _cls(r["status"]) != 2)]:
+        came.setdefault(r["at"], set()).add(_cls(r["status"]))
+
+    def least(what: str) -> dict[str, int]:
+        return {at: min([n, *(m for c in controls if (m := _back(c, what).get(at)))]) for at, n in _back(a, what).items() if at.split("?")[0] in own}
+    return {"without": {at: sorted(got, key=str) for at, got in came.items() if got != {2}}, "echo": least("echo"), "whole": least("whole"),
+            "opens": sorted({r["at"] for r in a.asked if r["page"] and r["at"].split("?")[0] in own}),
+            "draws": min((c.drawn for c in controls if c.drawn), default=0)}
 
 
-def _no_witness(p: dict, rp: Replayer, before: dict, silent: list[Look], controls: list[Look]) -> str:
+def _no_witness(p: dict, rp: Replayer, before: dict, silent: list[Look], controls: list[Look], payload: str) -> str:
     """Why the silence of a retest may be something else than a fix ("" = nothing found): the payload may never have reached the
     page, or the page may not have come as far as it did when it was proven (``before``, its ``_page_state``)."""
-    if not before:
+    if "echo" not in before:
         return "how the page loaded when the finding was proven is not known, so the engine cannot compare: record it again as a new finding"
     for x in [*silent, *controls]:
         if x.trouble or x.other:
             return x.trouble or f"the payload runs in the origin {x.other}"
     for x in silent:
+        good = {r["at"] for r in x.asked if _cls(r["status"]) == 2}
         for r in x.asked:
-            now, then = _cls(r["status"]), before["without"].get(r["at"], 2)
-            if then is not None and now != then:
-                return (f"{r['at']} {r['why'] if now is None else 'is answered ' + str(r['status'])}, which was not so when the finding "
-                        f"was proven: what the payload needs may be missing")
+            now, then = _cls(r["status"]), before["without"].get(r["at"], [2])
+            if (r["at"] not in good or now not in then) if 2 in then else (now not in then and None not in then):
+                return (f"{r['at']} {r['why'] if now is None else 'is answered ' + str(r['status'])}, and it was answered "
+                        f"{' or '.join(f'{c}xx' if c else 'not at all' for c in then)} when the finding was proven: what the payload needs may be missing")
         if (gone := [d for d in before["opens"] if not any(r["at"] == d and r["page"] for r in x.asked)]):
             return f"the page does not lead to {gone[0]} any more (a login or block page?), where it did when the finding was proven"
     row = rp.rows[p.get("view_flow_id") or p["flow_id"]]
     was = _col(row, "resp_plain")
-    was = bytes((was if was is not None else _col(row, "resp_body")) or b"")
+    was = _without(bytes((was if was is not None else _col(row, "resp_body")) or b""), payload)
     like = [was, *(c.body for c in controls if _still_there(was, c.body) >= WITNESS_SIMILARITY)]
     if any(max(_still_there(b, x.body) for b in like) < WITNESS_SIMILARITY for x in silent):
         return ("the payload is answered with another page than the stored one (a filter's block page?): another payload may still run"
                 if len(like) > 1 else "the page is not the one it was when the flow was stored (a login or block page, or other content)")
-    if not (before["shows"] or before["draws"]):
+    if not (before["echo"] or before["draws"]):
         return ("the page never showed the payload's number, also when the finding was proven (it went to a place like eval or a javascript: "
                 "address), so nothing tells a fix from a page that does not come that far any more. A human looks at the page")
     for x in silent:
-        lost = [d for d in before["shows"] if not any(r["at"] == d and r["echo"] for r in x.asked)]
-        if before["draws"] and not x.drawn:
+        lost, cut = ([d for d, n in before[what].items() if _back(x, what).get(d, 0) < n] for what in ("echo", "whole"))
+        if x.drawn < before["draws"]:
             lost.append("the page as the browser shows it")
         if lost:
             more = "" if x.stored is None else f" (storing it was answered {x.stored.get('status_code')})"
-            return (f"the payload's number does not come back in {lost[0]} at all{more}, where a number did when the finding "
-                    f"was proven: a filter refuses this payload and another one may still run, something the page needs is missing, or the "
+            return (f"the payload's number does not come back in {lost[0]} as often as a number did when the finding was proven{more}: "
+                    f"a filter refuses this payload and another one may still run, something the page needs is missing, or the "
                     f"site now removes the whole payload, which would be a fix. A human looks at the page")
+        if cut:
+            return (f"the payload comes back in {cut[0]} with a part of it missing: a filter takes that part out, and another payload may "
+                    f"still run. A human looks at the page")
     return ""
