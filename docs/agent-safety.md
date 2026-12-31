@@ -804,13 +804,13 @@ The stored texts stay on the target: harmless calls with a number, but any visit
 `fixed` in a retest needs no call in two rounds (each waits ten seconds), and a page that loads as it did when the finding was proven. The engine keeps that with the proof: which of the page's own requests got no good answer, in which
 answers the number came back, which documents opened, and whether the page showed it. So:
 
-- the page and the storing request are answered with the same kind of status, and what was on the stored page is still there (80 % of its pieces; more may have come, as on a list that grows);
+- the page is answered with the same kind of status, and what was on the stored page is still there (80 % of its pieces; more may have come, as on a list that grows);
 - every request of the page to its own host is answered with `2xx`, except for what already failed at the proof (a script that is always `404`, a `POST` or beacon, which a proof never sends, an endless stream);
 - the page leads to the same documents (redirects and frames), so a login page behind a redirect is no fix;
 - **the payload's number comes back** wherever a number did: in the page, in an answer of its API, and in the page as the browser shows it. A block page, a refusal with status 200 and a list on which nothing was stored are no fix.
 
 Otherwise it is `inconclusive`, with the reason. That includes a real fix that **removes the whole payload**, number and all (a sanitizer, or a check that refuses it): from outside it looks like a filter that stops this payload only, so a human
-looks at the page. Also inconclusive: a page that sends a `POST` to its own host for the first time only seconds after it has loaded, and one with so little text of its own that the fix changes most of it. A payload that now runs later than about ten seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
+looks at the page. Also inconclusive: a payload whose number the page never showed (it went to `eval`, `setTimeout` or a `javascript:` address), a page that sends a `POST` to its own host for the first time only seconds after it has loaded, and one with so little text of its own that the fix changes most of it. A payload that now runs later than about ten seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
 
 ## What it does not do
 

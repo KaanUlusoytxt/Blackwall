@@ -180,6 +180,17 @@ def test_a_payload_that_is_gone_from_the_page_is_left_to_a_human(site):
 
 
 @chromium
+def test_a_payload_whose_number_the_page_never_showed_is_left_to_a_human(site):
+    """It went to setTimeout: a page that has lost its data is as silent as a repaired one."""
+    site.pages |= DOM | {"/app.js": lambda r: (200, JS, f"fetch('/config').then(r => r.json()).then(c => {{ if (c.ok) setTimeout({Q}) }})")}
+    f = _reflected(site, DOM["/s"], "alert(31337)")
+    assert f["status"] == "proven", f["proof_result"]
+    site.pages["/config"] = lambda r: (200, JSON, '{"error": "log in"}')
+    got = _again(site, f)
+    assert got["verdict"] == "inconclusive" and "never showed" in got["reason"], got
+
+
+@chromium
 def test_a_proof_that_does_not_say_how_the_page_loaded_is_never_called_fixed(site):
     f = _reflected(site, _echo)
     old = {k: v for k, v in f["proof_result"].items() if k != "page_state"}

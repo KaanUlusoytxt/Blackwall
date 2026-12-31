@@ -396,13 +396,16 @@ def _no_witness(p: dict, rp: Replayer, before: dict, silent: list[Look], control
     if any(max(_still_there(b, x.body) for b in like) < WITNESS_SIMILARITY for x in silent):
         return ("the payload is answered with another page than the stored one (a filter's block page?): another payload may still run"
                 if len(like) > 1 else "the page is not the one it was when the flow was stored (a login or block page, or other content)")
+    if not (before["shows"] or before["draws"]):
+        return ("the page never showed the payload's number, also when the finding was proven (it went to a place like eval or a javascript: "
+                "address), so nothing tells a fix from a page that does not come that far any more. A human looks at the page")
     for x in silent:
         lost = [d for d in before["shows"] if not any(r["at"] == d and r["echo"] for r in x.asked)]
         if before["draws"] and not x.drawn:
             lost.append("the page as the browser shows it")
-        if lost or x.stored and not (before["shows"] or before["draws"]):
+        if lost:
             more = "" if x.stored is None else f" (storing it was answered {x.stored.get('status_code')})"
-            return (f"the payload's number does not come back in {(lost or [THE_PAGE])[0]} at all{more}, where a number did when the finding "
+            return (f"the payload's number does not come back in {lost[0]} at all{more}, where a number did when the finding "
                     f"was proven: a filter refuses this payload and another one may still run, something the page needs is missing, or the "
                     f"site now removes the whole payload, which would be a fix. A human looks at the page")
     return ""
