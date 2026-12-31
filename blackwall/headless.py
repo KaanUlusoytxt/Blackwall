@@ -41,6 +41,12 @@ _IN_PIECES = ("EventSource", "XHR", "Fetch", "Media", "Document")      # a page 
 WEBRTC = "WebRTC"
 _PHRASES = {s.value: s.phrase for s in http.HTTPStatus}
 _NOT_PASSED = frozenset({"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"})
+_HOLDS_JS = """function holds(w, text) {
+  try {
+    return w.document.documentElement.outerHTML.includes(text) || [...w.document.querySelectorAll("input, textarea")].some(e => e.value.includes(text))
+      || Array.from({ length: w.length }, (_, i) => w[i]).some(f => holds(f, text));
+  } catch { return false }
+}"""
 _slots = threading.BoundedSemaphore(MAX_AT_ONCE)
 
 
@@ -546,6 +552,10 @@ class Headless:
 
     def state(self, max_text: int, max_items: int) -> dict:
         return self._run(STATE_JS % (max_text, max_items), world=self._world()).get("value") or {}
+
+    def shows(self, text: str) -> bool:
+        """The document as it is now, or a frame of its origin, holds ``text``: in its markup or in a field."""
+        return bool(self._run(f"({_HOLDS_JS})(window, {json.dumps(text)})", world=self._world()).get("value"))
 
     def spots(self, body: bytes, content_type: str, literal: str) -> list[str]:
         """The scripts in the markup of ``body`` that hold ``literal`` (``SPOTS_JS``). Read in a tab of its own: the page's tab does

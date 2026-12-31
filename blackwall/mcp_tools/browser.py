@@ -274,7 +274,7 @@ def browse_page(url: str, steps: Optional[list[dict[str, Any]]] = None, script: 
     Every request of the page (scripts, frames, fetch, redirects) is sent by Blackwall like a send_request of yours: same
     scope and allow-list, one request of your budget each, same approvals for DELETE / PUT / PATCH, password tries counted.
     It is in History (source "agent-page"). What was not sent is in `blocked` with the reason. Fonts, audio and video are
-    not loaded and WebSocket does not work here: a page that needs one looks incomplete.
+    not loaded, WebSocket does not work and a request may hold 1 MB: a page that needs more looks incomplete.
 
     Args:
         url: http(s) address, #fragment included. In the allow-list and in scope.
@@ -284,7 +284,7 @@ def browse_page(url: str, steps: Optional[list[dict[str, Any]]] = None, script: 
             {"action": "wait", "seconds": 2} or {"action": "wait", "selector": "#list", "seconds": 10} (at most 15).
         script: a JavaScript expression run in the page after the steps; `script_value` is its value (a promise is
             awaited), e.g. "document.documentElement.outerHTML" or "Object.keys(localStorage)". Longer than 20000
-            characters is cut.
+            characters is cut. If it fails, `script_error` says why and the page is read all the same.
         session_from_flow_id: put the cookies of this History flow (same origin) into the browser first, e.g. of a
             request you sent logged in. Bot-check cookies are left out.
         max_text: characters of the page's text (at most 20000).

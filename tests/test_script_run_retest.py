@@ -10,6 +10,7 @@ from urllib.parse import quote
 import pytest
 
 from blackwall import db, headless
+from blackwall.mcp_tools import findings
 from test_proof_script_run import (  # noqa: F401 - fixtures
     IMG, PAGE, Q, _board, _clean_history, _echo, _foreground, _reflected, _set_scope, _short_waits, chromium, site,
 )
@@ -101,6 +102,8 @@ def _again(site, f):
 
 JS, JSON = {"Content-Type": "text/javascript"}, {"Content-Type": "application/json"}
 LOGIN = "<!doctype html><title>Log in</title><form>Log in to go on<input name=user></form>"
+DOM = {"/s": lambda r: PAGE % "<b id=o></b><script src=/app.js></script>", "/config": lambda r: (200, JSON, '{"ok": 1}'),
+       "/app.js": lambda r: (200, JS, f"fetch('/config').then(r => r.json()).then(c => {{ if (c.ok) o.innerHTML = {Q} }})")}
 APP = PAGE % "<b id=o></b><script>fetch('/api' + location.search).then(r => r.json()).then(d => o.innerHTML = d.q)</script>"
 
 
@@ -113,7 +116,10 @@ APP = PAGE % "<b id=o></b><script>fetch('/api' + location.search).then(r => r.js
     ({"/s": lambda r: (302, {"Location": "/r?q=" + quote(r.q["q"])}, ""), "/r": _echo, "/login": lambda r: LOGIN}, "/s", lambda r: (302, {"Location": "/login"}, ""), "lead to /r"),
     ({"/s": lambda r: PAGE % "<script>location = '/r' + location.search</script>", "/r": _echo}, "/r", lambda r: (403, {}, "no"), "/r is answered 403"),
     ({"/s": lambda r: PAGE % f'<iframe src="/f?q={quote(r.q["q"])}"></iframe>', "/f": _echo}, "/f", lambda r: LOGIN, "come back in /f"),
-], ids=["script", "data_fails", "data_blocked", "redirect", "script_redirect", "frame"])
+    # a DOM XSS: the number is in no answer, but the page showed it
+    (DOM, "/config", lambda r: (200, JSON, '{"error": "log in"}'), "as the browser shows it"),
+    (DOM, "/app.js", lambda r: (200, JS, "/* back soon */"), "as the browser shows it"),
+], ids=["script", "data_fails", "data_blocked", "redirect", "script_redirect", "frame", "dom_data_says_no", "dom_script_empty"])
 def test_a_page_that_does_not_come_as_far_as_it_did_is_no_fix(site, pages, path, broken, reason):
     """The first answer is the same as ever; what the payload needs comes later, and that is what is missing."""
     site.pages |= pages
@@ -137,6 +143,17 @@ def test_a_real_fix_is_seen_on_a_page_where_something_always_fails(site, extra, 
     f = _reflected(site, lambda r: PAGE % (r.q["q"] + extra))
     assert f["status"] == "proven", f["proof_result"]
     site.pages["/s"] = lambda r: PAGE % (html.escape(r.q["q"]) + extra)
+    got = _again(site, f)
+    assert got["verdict"] == "fixed", got
+
+
+@chromium
+def test_a_real_fix_of_a_dom_xss_is_seen(site):
+    site.pages |= DOM
+    f = _reflected(site, DOM["/s"])
+    assert f["status"] == "proven" and f["proof_result"]["page_state"]["draws"], f["proof_result"]
+    assert "page_state" not in findings._finding_row(f)["proof_result"]
+    site.pages["/app.js"] = lambda r: (200, JS, DOM["/app.js"](r)[2].replace("innerHTML", "textContent"))
     got = _again(site, f)
     assert got["verdict"] == "fixed", got
 

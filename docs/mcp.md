@@ -83,9 +83,9 @@ nobody sees it, it starts empty and is deleted after the call.
   a request of the agent ([rules](agent-safety.md#pages-in-the-headless-browser)). In History its source is `agent-page`.
 - **Log in:** `session_from_flow_id` puts the cookies of a History flow (same origin) into the browser. A token that the page keeps
   in `localStorage` is not taken along; set it with a `script` in the same call, or fill in the login form with steps.
-- **Limits of one call:** 80 requests, 75 seconds, 10 steps, 20000 characters of text and of a script's value, 3 browsers at a time, 100,000
+- **Limits of one call:** 80 requests of at most 1 MB each, 75 seconds, 10 steps, 20000 characters of text and of a script's value, 3 browsers at a time, 100,000
   characters for the whole answer (`cut` says what was left out).
-- **Does not work:** WebSocket, server-sent events and other endless answers, file uploads, fonts, audio and video, answers over 8 MB,
+- **Does not work:** WebSocket, WebTransport, server-sent events and other endless answers (the page gets an answer only when it has ended), file uploads, fonts, audio and video, answers over 8 MB,
   windows the page opens (`popups` has the address). The page can tell that it is in a headless browser.
 - A request that waits for an approval is approved as it is: a page that puts a new token into it each time asks again. Send such
   a request with `send_request`.

@@ -226,7 +226,8 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
 - script_run: {flow_id, number, view_flow_id? | fragment?}. XSS (say "xss" in vuln_class): the engine opens the page in
   an empty browser of its own and must see your payload run. The payload calls alert, confirm or prompt with a plain number
   that stands once in the request: alert(31337) with number 31337 (no quotes, no base64, no document.domain); the engine
-  puts a random number there. Reflected / DOM: flow_id is a GET with the payload in its query or path; behind the #, give
+  puts a random number there. In a string of a script use </script><img src=x onerror=alert(31337)> where "<" gets through:
+  '-alert(31337)-' is not proven on a page with files of other hosts. Reflected / DOM: flow_id is a GET with the payload in its query or path; behind the #, give
   the text as fragment and the page as flow_id. Stored: flow_id is the request that stores it (form, JSON, multipart or a
   header), view_flow_id the GET of the page that shows it. The page must be readable WITHOUT a login and the payload must run
   without a click; else it stays a candidate, and so does a payload in a POST answer, a header or a cookie: for those use

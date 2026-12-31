@@ -17,6 +17,7 @@ still loads that way and the number still comes back wherever it did (``_no_witn
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import html
 import json
@@ -64,6 +65,7 @@ class Look(NamedTuple):
     body: bytes
     stored: Optional[dict]      # the answer of the storing request
     asked: list[dict]           # what the page asked its own host for: {at, page, status, why, echo}; status None: no answer (``why``)
+    drawn: bool                 # no call, and the literal is in the page as the browser shows it
     trouble: str                # why a silence says nothing ("" = it does)
     seconds: float
     doubt: str = ""             # what the engine did not send before the call: the call may come from that
@@ -227,8 +229,11 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
                 time.sleep(0.05)
             if called():
                 time.sleep(2 * headless.NEAR_S)         # (a refusal reported a moment after the call may have come before it)
-            loaded, end = h.loaded, time.monotonic()
+            loaded, end, drawn = h.loaded, time.monotonic(), False
             rows = [dict(r) for r in asked]                     # (what is answered from here on, the page never saw)
+            if not err and not called():
+                with contextlib.suppress(headless.HeadlessError, cdp.CDPError):
+                    drawn = h.shows(visit.literal)
         seconds = time.monotonic() - began
         call, other = _calls(h, visit, origin)
         if err:
@@ -252,7 +257,7 @@ def _look(rp: Replayer, p: dict, visit: Visit, count: Any, *, hold: bool = False
     # a page that asks again and again is always just asking
     rows = [r for r in rows if r["status"] is not None or end - r["since"] > headless.LATE_S
             or not any(x["at"] == r["at"] and x["status"] is not None for x in rows)]
-    return Look(call, other, a and a.status, a.body if a else b"", stored, rows,
+    return Look(call, other, a and a.status, a.body if a else b"", stored, rows, drawn,
                 trouble[0] if trouble else ("" if a else "the page was not answered"), seconds,
                 h.doubt(call["at"]) if call else "")
 
@@ -357,14 +362,15 @@ def _run(p: dict, rp: Replayer, before: Optional[dict], count: Any, first: Visit
 
 def _page_state(a: Look, controls: list[Look]) -> dict:
     """How the page loaded when the payload ran. ``without``: what gave it no good answer (the class of the answer, None: there was
-    none), so the payload runs without that; ``shows``: where its number came back; ``opens``: the documents. The last two only as
-    far as a control asked for them too: the rest came with the payload."""
+    none), so the payload runs without that; ``shows``: where its number came back; ``opens``: the documents (these two only as far
+    as a control asked for them too: the rest came with the payload); ``draws``: the page shows the number of a control."""
     own = {r["at"] for c in controls for r in c.asked}
     good = {r["at"] for r in a.asked if _cls(r["status"]) == 2}
     without: dict[str, Optional[int]] = dict.fromkeys(r["at"] for c in controls for r in c.asked if _cls(r["status"]) != 2)
     without |= {r["at"]: _cls(r["status"]) for r in sorted(a.asked, key=lambda r: r["status"] or 0)}
     return {"without": {k: v for k, v in without.items() if k not in good},
-            "shows": sorted({r["at"] for r in a.asked if r["echo"]} & own), "opens": sorted({r["at"] for r in a.asked if r["page"]} & own)}
+            "shows": sorted({r["at"] for r in a.asked if r["echo"]} & own), "opens": sorted({r["at"] for r in a.asked if r["page"]} & own),
+            "draws": any(c.drawn for c in controls)}
 
 
 def _no_witness(p: dict, rp: Replayer, before: dict, silent: list[Look], controls: list[Look]) -> str:
@@ -391,10 +397,12 @@ def _no_witness(p: dict, rp: Replayer, before: dict, silent: list[Look], control
         return ("the payload is answered with another page than the stored one (a filter's block page?): another payload may still run"
                 if len(like) > 1 else "the page is not the one it was when the flow was stored (a login or block page, or other content)")
     for x in silent:
-        for d in before["shows"] or [THE_PAGE]:
-            if (before["shows"] or x.stored) and not any(r["at"] == d and r["echo"] for r in x.asked):
-                more = "" if x.stored is None else f" (storing it was answered {x.stored.get('status_code')})"
-                return (f"the payload's number does not come back in {d} at all{more}, where it did when the finding was proven: a filter "
-                        f"refuses this payload and another one may still run, or the site now removes the whole payload, which would be "
-                        f"a fix. A human looks at the page")
+        lost = [d for d in before["shows"] if not any(r["at"] == d and r["echo"] for r in x.asked)]
+        if before["draws"] and not x.drawn:
+            lost.append("the page as the browser shows it")
+        if lost or x.stored and not (before["shows"] or before["draws"]):
+            more = "" if x.stored is None else f" (storing it was answered {x.stored.get('status_code')})"
+            return (f"the payload's number does not come back in {(lost or [THE_PAGE])[0]} at all{more}, where a number did when the finding "
+                    f"was proven: a filter refuses this payload and another one may still run, something the page needs is missing, or the "
+                    f"site now removes the whole payload, which would be a fix. A human looks at the page")
     return ""

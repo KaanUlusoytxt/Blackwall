@@ -292,4 +292,4 @@ def test_a_run_that_is_over_ends_the_proof(site, monkeypatch):
 
 def test_the_agent_is_told_how():
     for text in (hunt_agent.SYSTEM_PROMPT, findings.record_finding.__doc__):
-        assert "script_run" in text and "view_flow_id" in text and "fragment" in text
+        assert "script_run" in text and "view_flow_id" in text and "fragment" in text and "</script><img" in text

@@ -174,6 +174,8 @@ def record_finding(
             (``<img src=x onerror=alert(31337)>``; not in quotes, base64 or backticks). The engine puts a random number of its
             own there, opens the page in a new, empty browser without any session and must see the call in the origin of
             the page, in two rounds; the number alone and the payload without its punctuation must do nothing.
+            In a string of a script use ``</script><img src=x onerror=alert(31337)>`` where ``<`` gets through:
+            ``'-alert(31337)-'`` is not proven on a page with files of other hosts.
             Reflected or DOM XSS: ``N`` is a GET (send_request or browse_page) with the payload in its query or path; a payload behind the
             ``#`` goes into ``fragment`` and ``N`` is the page. Stored: ``N`` is the request that stores it (the payload in a form,
             JSON or multipart field, the URL or a header), ``V`` the GET of the page that shows it; four texts are stored.
@@ -275,6 +277,8 @@ def _finding_row(f: dict) -> dict:
     """A finding for list_findings: the listed keys and, once it was retested, ``last_retest`` (the newest retest:
     at, verdict, reason, by) and ``retests`` (how many there are)."""
     row = {k: f[k] for k in _FINDING_LIST_KEYS if k in f}
+    if isinstance(row.get("proof_result"), dict):       # (what a retest compares is of no use here)
+        row["proof_result"] = {k: v for k, v in row["proof_result"].items() if k != "page_state"}
     hist = f.get("retests") if isinstance(f.get("retests"), list) else []
     if hist and isinstance(hist[-1], dict):
         row["last_retest"] = {k: hist[-1][k] for k in ("at", "verdict", "reason", "by") if k in hist[-1]}
@@ -339,8 +343,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         polls without error (oast), none of the six payload replays delayed (timing: each under
         0.5 x the delay over the slowest baseline), the false variants answering like the original
         in two stable rounds (differential), two reads after the exploit action without the marker
-        (state_change), two replays without the file and none of the engine's other files either (file_read), a silent payload in two rounds with the page and a control as before (script_run), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling; its and script_run's
-        own controls are the witness). (3) A WITNESS: a request the fix does not touch answers exactly as it did
+        (state_change), two replays without the file and none of the engine's other files either (file_read), a silent payload in two rounds while its number still comes back in the page (script_run; a site that now removes the whole payload is ``inconclusive``: look at the page), the request behind the attack getting its own answer in 6 attack rounds and no other request a wrong one (smuggling: its own controls are the witness, for script_run the page is, compared with how it loaded for the proof). (3) A WITNESS: a request the fix does not touch answers exactly as it did
         when stored (same status, body length within 5 %, the same page once tokens / numbers are
         masked, same redirect target), so the session is
         alive and no login, WAF or rate-limit page stands in for the target. The witness is the
