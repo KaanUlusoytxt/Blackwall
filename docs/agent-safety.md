@@ -121,6 +121,7 @@ Your profiles, the agent window's profiles, your cookie jar and your session rul
   it stays unsent and without an answer, and `blocked` says that this happened.
 - A request counts from the moment it is sent. One whose answer had not come when the page was closed is charged, audited and listed (`no answer when the page was closed`). Passwords in addresses are masked; text and script values are shown as they are.
 - A click is judged by the request it makes, not by what the button says: a `GET` that changes something is as free as with `send_request`.
+- The icon of a page (`favicon.ico`, `<link rel=icon>`) is not loaded, and `blocked` does not list it.
 
 ### Conduct rules
 
@@ -800,17 +801,25 @@ The stored texts stay on the target: harmless calls with a number, but any visit
   does run foreign script then, but the finding may name the wrong field.
 - **a site made to deceive**, with code that reads this kind of number itself and calls `alert`.
 - A server that takes the sender's IP address for a login shows the engine what it shows nobody else.
+- **a short timer beside a stream**: a page that waits less than a second for the first piece of a stream (server-sent events, a long `fetch`) of its own host and then writes the payload runs it here, where the piece comes only with
+  the end, and not for a visitor. A shorter limit would leave DOM XSS unproven on every page that keeps such a stream open.
 
 `fixed` in a retest needs no call in two rounds (each waits ten seconds), and a page that loads as it did when the finding was proven. The engine keeps that with the proof: which of the page's own requests got no good answer, in which
-answers the number came back, which documents opened, and whether the page showed it. So:
+answers the number and the whole payload came back and how often, which documents opened, and how often the page showed the number. So:
 
 - the page is answered with the same kind of status, and what was on the stored page is still there (80 % of its pieces; more may have come, as on a list that grows);
-- every request of the page to its own host is answered with `2xx`, except for what already failed at the proof (a script that is always `404`, a `POST` or beacon, which a proof never sends, an endless stream);
+- every request of the page to its own host is answered with `2xx`, except for what already failed at the proof (a script that is always `404`, a `POST` or beacon, which a proof never sends, an endless stream).
+  Requests are told apart by their path without ids and by the names and plain words of their query (`/ajax?action=search&q={text}`); where one of several such requests got a good answer, one must again;
 - the page leads to the same documents (redirects and frames), so a login page behind a redirect is no fix;
-- **the payload's number comes back** wherever a number did: in the page, in an answer of its API, and in the page as the browser shows it. A block page, a refusal with status 200 and a list on which nothing was stored are no fix.
+- **the payload's number comes back** wherever a number did, and as often: in the page, in an answer of its API, and in the page as the browser shows it. A block page, a refusal with status 200 and a list on which nothing was stored are no fix, also when a search box
+  or a login link still repeats the number;
+- **the payload comes back whole** where it did, as it is or escaped (HTML, JSON, a string of a script, an address). A filter that only takes `<script>` or `onerror=` out is no fix.
 
-Otherwise it is `inconclusive`, with the reason. That includes a real fix that **removes the whole payload**, number and all (a sanitizer, or a check that refuses it): from outside it looks like a filter that stops this payload only, so a human
-looks at the page. Also inconclusive: a payload whose number the page never showed (it went to `eval`, `setTimeout` or a `javascript:` address), a page that sends a `POST` to its own host for the first time only seconds after it has loaded, and one with so little text of its own that the fix changes most of it. A payload that now runs later than about ten seconds after the page is quiet (a timer that was made longer) is not seen: such a `fixed` is wrong, look at the page by hand.
+Otherwise it is `inconclusive`, with the reason. That includes a real fix that **removes the payload or a part of it** (a sanitizer, or a check that refuses it): from outside it looks like a filter that stops this payload only, so a human
+looks at the page. Also inconclusive: a payload whose number the page never showed (it went to `eval`, `setTimeout` or a `javascript:` address), a page that sends a `POST` to its own host for the first time only seconds after it has loaded, one whose own text the fix changes too, when it has little of it, and one that wants more than 80 requests, which can never be `fixed`.
+
+A wrong `fixed` remains possible; look at the page by hand when it matters. A `Content-Security-Policy` that was added, with the payload still in the page as it was, counts as a fix: this payload no longer runs, but one that the policy allows may. A filter in a script of the page
+that takes a part of the payload out (DOM XSS) is not told from a fix. A payload that now runs later than about ten seconds after the page is quiet (a timer that was made longer) is not seen.
 
 ## What it does not do
 
