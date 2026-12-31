@@ -1,6 +1,7 @@
 """The script_run proof: the engine opens the page in a browser of its own and must see its own random number called.
 
-A small site on 127.0.0.1 with honest XSS holes. What only looks like one: test_script_run_doubt.py, after a fix: test_script_run_retest.py."""
+A small site on 127.0.0.1 with honest XSS holes. What only looks like one: test_script_run_doubt.py and
+test_script_run_engine.py; after a fix: test_script_run_retest.py and test_script_run_not_fixed.py."""
 from __future__ import annotations
 
 import html
