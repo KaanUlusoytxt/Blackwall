@@ -763,7 +763,7 @@ def _not_markup(r: Resp) -> bool:
 _DYNAMIC = re.compile(r"[0-9A-Fa-f]{16,}|([A-Za-z0-9+/_-]{20,}={0,2})|\d+")
 _HEX_RUN = re.compile(r"[0-9A-Fa-f]{16,}")
 _TOKENISH = re.compile(r"\d|[a-z][A-Z]")
-_CHUNK = re.compile(r"(<[^>]*>)|\n|(?<=[,{}\[\]])")
+_CHUNK = re.compile(r"(<[^<>]*>)|\n|(?<=[,{}\[\]])")
 
 
 def _mask_one(m: re.Match) -> str:

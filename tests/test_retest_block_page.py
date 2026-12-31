@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import html
 import json
+import time
 from urllib.parse import quote
 
 import pytest
@@ -201,3 +202,12 @@ def test_file_read_without_the_proofs_own_answers_in_history(agent_api, site):  
     conn.close()
     site.fixed = lambda v: (200, _raw(FS)(v) if _ordinary(v) else "No such file")
     _judge(_retest(agent_api, f["id"]), "inconclusive")
+
+
+def test_a_page_full_of_open_tags_is_cut_quickly():
+    """The search for the end of a tag stops at the next "<", not at the end of the page: 2 MB of them took minutes."""
+    from blackwall import active
+    began = time.process_time()
+    assert len(active.chunks("<a " * 700_000)) == 1
+    assert time.process_time() - began < 10
+    assert active.chunks("<p>one <b>two</b>\nthree") == ["<p>", "one", "<b>", "two", "</b>", "three"]
