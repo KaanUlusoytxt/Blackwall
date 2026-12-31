@@ -17,6 +17,7 @@ from test_retest import _row, fake_oast  # noqa: F401
 
 BLOCK = ("<!doctype html><html><head><title>Blocked</title></head><body><h1>Request blocked by the firewall</h1>"
          "<p>Your request looks like an attack. Reference 123</p></body></html>")
+CHALLENGE = "<html><head><script>var _0x1 = document.cookie; setTimeout(function () { location.reload() }, 900)</script></head><body></body></html>"
 LIST = "".join(f"<li><a href=\"/p/{n}\">{w}</a> 5 EUR</li>" for n, w in enumerate(("Book", "Lamp", "Pen", "Chair", "Cup", "Plate", "Desk", "Clock")))
 XSS = "<script>zq17()</script>"
 MARK = "role: administrator"
@@ -104,6 +105,13 @@ def test_timing(before, now, base, verdict):
     ('{"name":"a","role":"admin"}', '{"name":"a","role":"user"}', '{"code":1020,"error":"Request blocked"}', "inconclusive"),
     ('{"ok":true}', None, '{"error":"role is not allowed"}', "inconclusive"),   # a polite refusal looks the same from outside
     ("", None, "Blocked", "inconclusive"),
+    ("", None, CHALLENGE, "inconclusive"),                                      # a page without a word is not a blank one
+    ("<script>alert('Saved');location='/me'</script>", None, CHALLENGE, "inconclusive"),
+    ("", None, '<meta http-equiv="refresh" content="0;url=/check">', "inconclusive"),
+    ('{"success":true,"code":200,"message":"Saved"}', None, '{"success":false,"code":403,"message":"Request blocked"}', "inconclusive"),
+    ('{"success":true,"code":200,"message":"Saved"}', None, '{"success":true,"code":200,"message":"Saved"}', "fixed"),
+    ("<script>alert('Saved');location='/me'</script>", None, "<script>alert('Saved');location='/me'</script>", "fixed"),
+    (_shop("<p>Saved</p>"), None, "{}", "inconclusive"),                        # no JSON of this site
     (_shop("<p>Saved</p>"), None, _shop("<p>Saved</p>"), "fixed"),              # the extra field is ignored
     ('{"name":"a","role":"admin"}', '{"name":"a","role":"user"}', '{"name":"a","role":"user"}', "fixed"),
     ("", None, "", "fixed"),

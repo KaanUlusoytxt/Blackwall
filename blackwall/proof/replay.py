@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 from collections import Counter
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from blackwall import active, db
@@ -293,17 +293,32 @@ def _still_there(was, now) -> float:
 _MARKUP = re.compile(r"<(script|style)\b[^<>]*>.*?(?:</\1\s*>|\Z)|<[^<>]*>", re.I | re.S)
 
 
-def _known_text(now: tuple, before: list[tuple]) -> float:
-    """Share (0..1) of the text of an answer that one of the answers ``before`` has too, each given as (body, what its request
-    sent). The text is cut into lines, text runs and JSON items as by ``active.chunks``, without what pages of any two sites
-    share (markup, brackets, numbers, true / false / null) and without the echo of what was sent. An answer without text passes
-    when it is an empty JSON list or object, or when there was one before (a blank page, a number)."""
-    def read(body: bytes, sent) -> tuple[list[str], str]:
-        t = _MARKUP.sub("\n", active.strip_reflections(body[:MAX_BODY].decode("utf-8", "replace"), sent))
-        found = re.split(r"\n|(?<=[,{}\[\]])", active.mask_dynamic(re.sub(r"\b(?:true|false|null)\b", "0", t)))
-        return [c for x in found if (c := x.strip(" \t\r\"':,{}[]\0"))], t.strip()
-    (new, bare), old = read(*now), [read(*b) for b in before]
-    if not new:
-        return float(bare[:1] in ("[", "{") or any(not t and bool(b) == bool(bare) for t, b in old))
-    known = {c for t, _b in old for c in t}
-    return sum(c in known for c in new) / len(new)
+# The end of a JSON item whose value is a number, true, false or null (all masked as "\0" by then).
+_NO_WORDS = re.compile(r'"\s*:[\s\0.eE+-]*\0[\s\0.eE+-]*[,}\]]?\s*\Z')
+
+
+class Words(NamedTuple):
+    page: str                       # the answer without the echo of what its request sent
+    bare: str                       # ... and without markup
+    text: list[tuple[str, bool]]    # its pieces, and whether one is only a JSON key with a number, true, false or null
+
+
+def _words(body: bytes, sent: list[str]) -> Words:
+    """The text of an answer, cut into lines, text runs and JSON items as by ``active.chunks``, without what pages of any two
+    sites share (markup, brackets, numbers, true / false / null) and without the echo of ``sent``."""
+    page = re.sub(r"\b(?:true|false|null)\b", "0", active.strip_reflections(body[:MAX_BODY].decode("utf-8", "replace"), sent))
+    bare = _MARKUP.sub("\n", page)
+    found = re.split(r"\n|(?<=[,{}\[\]])", active.mask_dynamic(bare))
+    return Words(page, bare.strip(), [(c, bool(_NO_WORDS.search(x))) for x in found if (c := x.strip(" \t\r\"':,{}[]\0"))])
+
+
+def _known_text(now: Words, before: list[Words]) -> float:
+    """Share (0..1) of the text of an answer that one of the answers ``before`` has too. A JSON key that was there before counts
+    for nothing when its value is no text ("code": 403). An answer without text passes when it is an empty JSON list or object
+    and there was JSON before, or when it is the same page as one without text before (blank, a number, only a script)."""
+    if not now.text:
+        return float(any(now.bare[:1] in ("[", "{") and b.bare[:1] in ("[", "{")
+                         or not b.text and _page_similarity(now.page, b.page) >= WITNESS_SIMILARITY for b in before))
+    known = {c for b in before for c, _ in b.text}
+    new = [c for c, no_words in now.text if not (no_words and c in known)]
+    return sum(c in known for c in new) / len(new) if new else 1.0

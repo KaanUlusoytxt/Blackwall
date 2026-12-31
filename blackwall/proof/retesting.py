@@ -15,7 +15,7 @@ from blackwall.proof.flows import (
 )
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import fileread, fileread_local, replay
-from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _known_text, _len_close, _page_similarity, _text
+from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _known_text, _len_close, _page_similarity, _text, _words as _text_words
 from blackwall.proof.boolean import TRUE_ADDS_NOTHING
 from blackwall.proof.kinds import _RUN, _echoed, _oast_unpolled, _same_answer
 
@@ -463,12 +463,12 @@ def _strange_answer(p: dict, rows: dict, seen: list, proven: Optional[dict]) -> 
         ch = one_param_variant(base, row, cookies=True)[0] if base is not None else None
         vals = fileread_local.value_of(row, at) if k == "file_read" else [_echoed(base, row, ch)[0]] if ch else []
         vals += [p["marker"]] if k == "replay_marker" else []
-        return [x for v in vals for x in (v, unquote(v)) if 4 <= len(x) <= 1000]
-    known = [(fileread.stored_answer(r), sent(r)) for r in before]
+        return [x for x in dict.fromkeys(x for v in vals for x in (v, unquote(v))) if 4 <= len(x) <= 1000]
+    known = [_text_words(fileread.stored_answer(r), sent(r)) for r in before]
     for fid, first in _witness_flows(p, rows):
-        known += [(_body(d), []) for i, d in seen if i == fid and fid not in pay][:1 if first else None]
+        known += [_text_words(_body(d), []) for i, d in seen if i == fid and fid not in pay][:1 if first else None]
     for i, d in seen:
-        if abs(i) in pay and (share := _known_text((_body(d), sent(d["_row"])), known)) <= 0.5:
+        if abs(i) in pay and (share := _known_text(_text_words(_body(d), sent(d["_row"])), known)) <= 0.5:
             return (f"the evidence is gone, but the payload gets another page now (flow {d.get('id')}, a replay of flow {abs(i)}). It "
                     f"may be the block page of a filter that stops only this payload: then another one may still work. A fix that "
                     f"refuses the value can look the same, so a human should look at that answer ({share:.0%} of its text was "
