@@ -41,11 +41,11 @@ _IN_PIECES = ("EventSource", "XHR", "Fetch", "Media", "Document")      # a page 
 WEBRTC = "WebRTC"
 _PHRASES = {s.value: s.phrase for s in http.HTTPStatus}
 _NOT_PASSED = frozenset({"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"})
-_HOLDS_JS = """function holds(w, text) {
+_COUNT_JS = """function count(w, text) {
   try {
-    return w.document.documentElement.outerHTML.includes(text) || [...w.document.querySelectorAll("input, textarea")].some(e => e.value.includes(text))
-      || Array.from({ length: w.length }, (_, i) => w[i]).some(f => holds(f, text));
-  } catch { return false }
+    return [w.document.documentElement.outerHTML, ...[...w.document.querySelectorAll("input, textarea")].map(e => e.value)].reduce((n, t) => n + t.split(text).length - 1, 0)
+      + Array.from({ length: w.length }, (_, i) => count(w[i], text)).reduce((n, m) => n + m, 0);
+  } catch { return 0 }
 }"""
 _slots = threading.BoundedSemaphore(MAX_AT_ONCE)
 
@@ -219,7 +219,7 @@ class Headless:
         self.asked = 0
         self.loaded = False                     # the page said it has loaded
         self.lost = False                       # events were dropped before they were read
-        self._sends: list[dict] = []            # every request handed to ``fetch``: {url, method, kind, asked, sent, head, done}
+        self._sends: list[dict] = []            # every request handed to ``fetch``: {id (one for all hops of a redirect), url, method, kind, asked, sent, head, done}
         self._unsent: Optional[tuple[float, str]] = None        # the first request the site never got from us, or not whole
         self._context = contextvars.copy_context()
         self._lock = threading.Lock()
@@ -312,7 +312,9 @@ class Headless:
             first.append((self.dead_end.first, "a connection that is not possible in this browser"))
         waited = upto = 0.0
         with self._lock:
-            for s in self._sends[1:]:                   # (in the order they came; while the page itself was waiting, nothing ran)
+            for s in self._sends:                       # (in the order they came)
+                if s["id"] == self._sends[0]["id"]:     # the page itself and its redirects: nothing ran yet
+                    continue
                 since, until = max(s["asked"], upto), min(s["sent"] or s["done"] or at, at)
                 if until > since:
                     waited, upto = waited + until - since, until
@@ -352,7 +354,8 @@ class Headless:
                 with contextlib.suppress(cdp.CDPError):         # its page or frame is gone
                     self._event(e.get("method") or "", e.get("params") or {}, e.get("sessionId"))
             if not self.b.alive():
-                self.ended = self.ended or "the browser ended"
+                if not self._done.is_set():             # (else we closed it)
+                    self.ended = self.ended or "the browser ended"
                 return
 
     def _event(self, method: str, p: dict, session: Optional[str]) -> None:
@@ -418,8 +421,11 @@ class Headless:
     def _paused(self, p: dict, session: Optional[str]) -> None:
         r, rid, kind = p["request"], p["requestId"], str(p.get("resourceType"))
         url = r["url"] + (r.get("urlFragment") or "")
-        if kind == "Other" and str((r.get("headers") or {}).get("Accept")).startswith("image/"):
+        accept = str((r.get("headers") or {}).get("Accept"))
+        if kind == "Other" and accept.startswith("image/"):
             return self._fail(rid, session)         # the icon of a tab nobody sees; the page cannot tell whether it came
+        if accept == "text/event-stream":           # (CDP calls it XHR)
+            kind = "EventSource"
         method, parts = str(r["method"]), r.get("postDataEntries") or []
         why = "" if web_url(url) else "only http and https are loaded"
         if not why and kind in self.skip:
@@ -443,7 +449,7 @@ class Headless:
         elif r.get("hasPostData") and (parts or body is None):
             self._block(url, kind, "its body is a file or a stream, which cannot be read here")
             return self._refuse(rid, session)
-        note: dict[str, Any] = {"url": url[:MAX_URL], "method": method, "kind": kind,
+        note: dict[str, Any] = {"id": p.get("networkId") or rid, "url": url[:MAX_URL], "method": method, "kind": kind,
                                 "asked": time.monotonic(), "sent": None, "head": None, "done": None}
         req = Request(method, url.split("#", 1)[0], [(str(k), str(v)) for k, v in (r.get("headers") or {}).items()], body, kind,
                       lambda: note.update(sent=time.monotonic()), lambda: note.update(head=time.monotonic()))
@@ -553,9 +559,9 @@ class Headless:
     def state(self, max_text: int, max_items: int) -> dict:
         return self._run(STATE_JS % (max_text, max_items), world=self._world()).get("value") or {}
 
-    def shows(self, text: str) -> bool:
-        """The document as it is now, or a frame of its origin, holds ``text``: in its markup or in a field."""
-        return bool(self._run(f"({_HOLDS_JS})(window, {json.dumps(text)})", world=self._world()).get("value"))
+    def shows(self, text: str) -> int:
+        """How often the document as it is now, with the frames of its origin, holds ``text``: in its markup or in a field."""
+        return int(self._run(f"({_COUNT_JS})(window, {json.dumps(text)})", world=self._world()).get("value") or 0)
 
     def spots(self, body: bytes, content_type: str, literal: str) -> list[str]:
         """The scripts in the markup of ``body`` that hold ``literal`` (``SPOTS_JS``). Read in a tab of its own: the page's tab does

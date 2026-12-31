@@ -417,6 +417,31 @@ def test_an_answer_over_the_limit_loses_the_ends_of_its_longest_lists(monkeypatc
     assert out["cut"]["requests"] + len(out["requests"]) == 80
 
 
+def test_that_requests_were_lost_is_told_before_all_that_was_refused():
+    rows = [{"url": f"http://h{i}.test/", "reason": "out"} for i in range(40) for _ in range(2)] + [{"url": "", "reason": "lost"}]
+    out, more = browse_routes._grouped(rows)
+    assert out[0]["reason"] == "lost" and len(out) == 15 and more == 26
+
+
+@chromium
+def test_a_stream_of_events_is_called_one(site):
+    site.pages |= {"/": "<script>new EventSource('/live'); fetch('/api')</script>", "/live": ("data: x\n\n", "200 OK", "Content-Type: text/event-stream\r\n"), "/api": "ok"}
+    got = {r["url"].rsplit("/", 1)[1]: r["kind"] for r in site.browse().json()["requests"]}
+    assert got["live"] == "EventSource" and got["api"] == "XHR", got
+
+
+@chromium
+def test_a_page_that_we_closed_did_not_end_by_itself(monkeypatch):
+    """The reader of its events is still busy with one when the browser goes."""
+    real, gone = cdp.Browser.close, threading.Event()
+    monkeypatch.setattr(cdp.Browser, "close", lambda self: (real(self), gone.set(), time.sleep(0.3)))
+    with headless.Headless(lambda r: headless.Answer(200, [], b"ok"), total_s=30, max_requests=5) as h:
+        assert h.open("http://a.test/") == ""
+        monkeypatch.setattr(h, "_event", lambda *a: gone.wait(10))
+        h.script("console.log(1)")
+    assert h.ended == "" and h.over() == "the page was closed"
+
+
 def test_a_text_that_json_writes_longer_does_not_empty_the_lists(monkeypatch):
     monkeypatch.setattr(browse_routes, "MAX_OUT", 5000)
     out = browse_routes._bounded({"text": "\x01" * 2000, "requests": [{"n": n} for n in range(20)]})

@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import time
+from urllib.parse import quote
 
 import pytest
 
@@ -117,6 +118,15 @@ def test_an_ordinary_single_page_app_is_proven_with_requests_on_their_way(site, 
     site.pages |= {"/api*": lambda r: (time.sleep(0.2), (200, JSON, "{}"))[1], "/slow*": lambda r: (time.sleep(1.5), (200, JSON, "{}"))[1],
                    "/live": _pieces()}
     f = _reflected(site, lambda r: f"<!doctype html><div id=o></div><script>const j = u => fetch(u).then(r => r.json()); {script}</script>")
+    assert f["status"] == "proven", f["proof_result"]
+
+
+@chromium
+def test_a_page_that_comes_slowly_behind_a_redirect_is_proven(site):
+    """Nothing of the page runs before its own answer is there, however many hops that takes."""
+    slow = lambda r: (200, {}, (time.sleep(0.4) or t for t in ("<h1>Shop</h1>", " ", " ", " ", f"<script>var q = '{r.q['q']}'</script>")))       # noqa: E731
+    site.pages |= {"/b": lambda r: (302, {"Location": "/c?q=" + quote(r.q["q"])}, ""), "/c": slow}
+    f = _reflected(site, lambda r: (301, {"Location": "/b?q=" + quote(r.q["q"])}, ""), f"'-alert({N})-'")
     assert f["status"] == "proven", f["proof_result"]
 
 
