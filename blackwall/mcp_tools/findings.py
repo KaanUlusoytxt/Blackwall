@@ -239,7 +239,7 @@ def record_finding(
     with engine._client() as c:
         r = c.post("/api/agent/findings", json=body)
     engine._raise_for(r)
-    return r.json()
+    return _shown(r.json())
 
 
 @mcp.tool()
@@ -273,12 +273,16 @@ def _fetch_findings(params: dict) -> list[dict]:
     return [f for f in (d.get("findings", []) if isinstance(d, dict) else []) if isinstance(f, dict)]
 
 
+def _shown(f: dict) -> dict:
+    """A finding without what only the engine reads: how the page of a script_run proof loaded, and the result it keeps while it verifies again."""
+    got = f.get("proof_result")
+    return f | {"proof_result": {k: v for k, v in got.items() if k not in ("page_state", "previous")}} if isinstance(got, dict) else f
+
+
 def _finding_row(f: dict) -> dict:
     """A finding for list_findings: the listed keys and, once it was retested, ``last_retest`` (the newest retest:
     at, verdict, reason, by) and ``retests`` (how many there are)."""
-    row = {k: f[k] for k in _FINDING_LIST_KEYS if k in f}
-    if isinstance(row.get("proof_result"), dict):       # (what a retest compares is of no use here)
-        row["proof_result"] = {k: v for k, v in row["proof_result"].items() if k != "page_state"}
+    row = _shown({k: f[k] for k in _FINDING_LIST_KEYS if k in f})
     hist = f.get("retests") if isinstance(f.get("retests"), list) else []
     if hist and isinstance(hist[-1], dict):
         row["last_retest"] = {k: hist[-1][k] for k in ("at", "verdict", "reason", "by") if k in hist[-1]}
@@ -323,7 +327,7 @@ def verify_finding(id: int) -> dict:
         _require_finding_allowed(c, int(id))
         r = c.post(f"/api/agent/findings/{int(id)}/verify")
     engine._raise_for(r)
-    return r.json()
+    return _shown(r.json())
 
 
 @mcp.tool()

@@ -709,7 +709,8 @@ class Findings:
             "evidence": r.prose(f.get("evidence")), "confidence": str(f.get("confidence") or ""),
             "impact": r.prose(f.get("impact")), "reproduction": r.prose(f.get("reproduction")),
             "proof": r.obj(f.get("proof")) if isinstance(f.get("proof"), dict) else None,
-            "proof_result": r.obj(f.get("proof_result")) if isinstance(f.get("proof_result"), dict) else None,
+            "proof_result": r.obj({k: v for k, v in f["proof_result"].items() if k not in ("page_state", "previous")})
+            if isinstance(f.get("proof_result"), dict) else None,
             "recorded_at": f.get("created_at"),
         }
         hist = f.get("retests") if isinstance(f.get("retests"), list) else []

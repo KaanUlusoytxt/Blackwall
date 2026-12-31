@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import contextlib
+import json
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from blackwall import db
@@ -89,3 +92,25 @@ def test_a_method_of_any_length_does_not_fill_the_answers(mcp_agent, flow_db):
     conn.close()
     shown = [m.get_history()[0]["method"], m.get_coverage()["endpoints"][0]["method"], m.get_flow(fid, parts=["request_body"])["method"]]
     assert shown == ["M" * 40] * 3 and m.get_flow(fid)["request"].startswith("M" * 40 + " /api/x ")
+
+
+def test_long_addresses_headers_and_errors_are_cut_and_say_so(mcp_agent, flow_db):
+    long = "/" + "p" * 30_000
+    fid = flow_db(b"", path=long, error="e" * 30_000)
+    row, seen = m.get_history(max_path_chars=0)[0], m.get_coverage()["endpoints"][0]
+    assert row["path"] == long and row["error"] == "e" * 500 + "...[29500/30000 chars cut]"
+    assert seen["path"].startswith(long[:200] + "...[") and len(seen["path"]) < 250
+    conn = db.connect()
+    conn.execute("UPDATE flows SET resp_headers=?, error=NULL, status_code=200 WHERE id=?", (json.dumps([["X-Long", "h" * 30_000], ["X-Last", "1"]]), fid))
+    conn.commit()
+    conn.close()
+    out = m.get_flow(fid)
+    assert len(json.dumps(out)) < 21_000 and out["url"].endswith("chars cut]") and "chars cut]" in out["response"] and "Cookie: sid=abc" in out["request"]
+    assert "chars cut]" in m.get_flow(fid, parts=["response_headers"])["response_headers"]
+
+
+def test_the_text_of_an_approval_is_cut_in_the_status(monkeypatch):
+    monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    answer = httpx.Response(200, json={"approvals": [{"id": 1, "what": "w" * 5000}, {"id": 2, "what": "short"}]})
+    monkeypatch.setattr(mcp_engine, "_client", lambda: contextlib.nullcontext(SimpleNamespace(get=lambda *a, **k: answer)))
+    assert [len(a["what"]) for a in m.get_agent_status()["approvals"]] == [1000 + len("...[4000/5000 chars cut]"), 5]

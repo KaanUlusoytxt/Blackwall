@@ -12,7 +12,14 @@ from blackwall.mcp_tools.render import (
     _mask_url_fields,
 )
 
-MAX_METHOD = 40         # characters shown of a method: a page or a proxied client can make one of any length
+MAX_METHOD = 40         # characters shown of a method: a page or a proxied client can make one of any length ...
+MAX_ERROR, MAX_WHAT, MAX_PATH = 500, 1000, 200      # ... of an error, of what an approval is for, of a path in get_coverage
+MAX_HEAD = 20_000       # ... of address and headers of a flow, all together
+
+
+def _short(text: Optional[str], most: int) -> Optional[str]:
+    return text if not text or len(text) <= most else f"{text[:most]}...[{len(text) - most}/{len(text)} chars cut]"
+
 
 # ---------------------------------------------------------------------------
 # Tools
@@ -32,7 +39,10 @@ def get_agent_status() -> dict:
     with engine._client() as c:
         r = c.get("/api/agent/status")
     engine._raise_for(r)
-    return r.json()
+    out = r.json()
+    for a in out.get("approvals") or ():
+        a["what"] = _short(a.get("what"), MAX_WHAT)
+    return out
 
 
 @mcp.tool()
@@ -115,7 +125,7 @@ def get_history(
             "host": f["host"], "path": path,
             "source": f["source"], "size": f.get("resp_size"),
             "duration_ms": round(f["duration_ms"]) if f.get("duration_ms") is not None else None,
-            "error": f.get("error"),
+            "error": _short(f.get("error"), MAX_ERROR),
         }
         if max_path_chars > 0 and len(path) > max_path_chars:
             row["path"] = path[:max_path_chars]
@@ -172,6 +182,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     lossy; a multipart/form-data body shows part headers and fields, file parts as size + first bytes.
     Real binary content (images, archives) is shown as "[binary N bytes]".
     A chunked request body the proxy captured is shown decoded, without its Transfer-Encoding header.
+    When address and headers have more than 20000 characters, each is cut and says so.
 
     Args:
         flow_id: the flow id from get_history.
@@ -217,7 +228,7 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     # password values in the URL query too (same field names; History keeps them)
     f["url"], url_masked = _mask_url_fields(f.get("url"))
     f["path"], path_masked = _mask_url_fields(f.get("path"))
-    f["method"] = (f.get("method") or "")[:MAX_METHOD]
+    f["method"], f["error"] = (f.get("method") or "")[:MAX_METHOD], _short(f.get("error"), MAX_ERROR)
     url_masked = sorted(set(url_masked) | set(path_masked))
     # and in the headers whose value is a URL (Referer, Location): the same password as in the URL
     # the headers that fit the body shown: an agent sends them again as they are
@@ -231,6 +242,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     decoding = {k: v for k, v in (("request_body", req_dec), ("response_body", resp_dec)) if v}
     req_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("req_headers") or [])
     resp_hdr = "\n".join(f"{k}: {v}" for k, v in f.get("resp_headers") or [])
+    if sum(len(t or "") for t in (f["url"], f["path"], req_hdr, resp_hdr)) > MAX_HEAD:
+        f["url"], f["path"], req_hdr, resp_hdr = (_short(t, MAX_HEAD // 4) for t in (f["url"], f["path"], req_hdr, resp_hdr))
     # Intruder and Race store a long body only in part: said here, or the part is taken for the whole answer
     cut = re.match(r"response body cut in History: first \d+ of (?:at least )?\d+ bytes", f.get("note") or "") if f.get("source") in ("intruder", "race", "raw") else None
     if parts is not None:
@@ -404,7 +417,7 @@ def get_coverage(host: Optional[str] = None, untested_only: bool = False, limit:
     rows = []
     for e in data.get("endpoints", []):
         row = {k: v for k, v in e.items() if not (v is None or v is False or v == {} or v == [])}
-        row["method"] = str(row.get("method", ""))[:MAX_METHOD]
+        row["method"], row["path"] = str(row.get("method", ""))[:MAX_METHOD], _short(row.get("path"), MAX_PATH)
         if host and str(row.get("host", "")).lower() == host.strip().lower():
             row.pop("host")
         rows.append(row)

@@ -144,7 +144,8 @@ def _grouped(rows: list[dict]) -> tuple[list[dict], int]:
         at = headless.host_of(r["url"])[:255] or r["url"][:60], r["reason"]
         n[at] += 1
         first.setdefault(at, r["url"])
-    out = [{"host": h, "requests": k, "reason": why[:600], "url": first[h, why][:300]} for (h, why), k in n.most_common(15)]
+    most = sorted(n.items(), key=lambda x: (x[0][0] != "", -x[1]))         # (no host: that requests were lost, always told)
+    out = [{"host": h, "requests": k, "reason": why[:600], "url": first[h, why][:300]} for (h, why), k in most[:15]]
     return out, max(0, len(n) - 15)
 
 
