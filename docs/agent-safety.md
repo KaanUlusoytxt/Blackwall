@@ -585,12 +585,13 @@ An agent (a hunt, or Claude Code through the MCP server) records a finding with 
 A finding without a proof, or whose proof fails, stays a candidate and is shown as unverified. `verify_finding(id)` re-runs the stored proof.
 
 **Retest.** After the owner fixed a proven finding, `retest_finding(id)` (or the Retest button on the Agent and approvals screen) replays the same proof
-and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs three things: every replay answered as its stored request did
+and answers `still_vulnerable`, `fixed` or `inconclusive`. `fixed` needs four things: every replay answered as its stored request did
 (same status class, no error, 5xx, new 401/403, redirect to another place or truncated body); the evidence cleanly gone twice (two
 exploit replays without the marker while the data owner's own view still shows it, two OAST rounds without an interaction while polling works, no delayed timing replay, two stable
-differential rounds, two reads after the exploit action, two replays without the file and none of the engine's other files either, two silent looks at the page of a `script_run`, three attack rounds in which the ordinary request got its own answer); and a **witness**, a request the fix does not touch (baseline, original,
+differential rounds, two reads after the exploit action, two replays without the file and none of the engine's other files either, two silent looks at the page of a `script_run`, three attack rounds in which the ordinary request got its own answer); a **witness**, a request the fix does not touch (baseline, original,
 control, or for `state_change` the control action and the first read) answering as it did when stored (same status, body length within 5 %, the same page once tokens and numbers are masked: at least 80 % of its pieces, same redirect target), so a 200 login or WAF page after a session
-expired is not mistaken for a fix. An access-control proof or an OAST proof whose request carries a session has no such request: its
+expired is not mistaken for a fix; and an answer to the payload that is a page of this site: more than half of its text was there when the finding was proven or is in the witness's answer. A filter that stops only this payload with a 200 page of its own
+is therefore `inconclusive` (another payload may still work), and so is a fix that politely refuses the value with a text of its own: from outside the two look the same, look at that answer by hand. A filter that answers inside the site's own page still looks like a fix. An access-control proof or an OAST proof whose request carries a session has no request that could be the witness: its
 `fixed` needs `session_from_flow_id` (on the Agent and approvals screen: the number of a History flow in the retest's *flow #* box), a fresh GET of a page only a logged-in user sees, by the same user on the same origin, whose Cookie / Authorization / CSRF headers
 replace the finding's session and which is replayed as the witness, with and without its session: the two answers must differ (names are returned, never values; the session of the control
 or of the data owner is refused). An access proof whose exploit carries no session uses its control, or without one the owner's own
@@ -747,7 +748,8 @@ False proofs that remain possible:
 - **The agent's own text brought in another way:** inside an uploaded archive, in pieces shorter than a line, encoded in a way not listed above, through another host, or by a command that runs on the target.
 
 `fixed` in a retest needs: the agent's request answered with the same kind of status as when it was stored, twice without the file and without any trace of one (a single `root` line, a table or list of the accounts, base64, hex: then it is `inconclusive`; what the control request's stored answer and its new one both show the same way does not count); none of the engine's other files either; no 401, 403, 429 or
-5xx; and a witness, the control request (or, without one, a session flow) answering as before. Without a witness it is `inconclusive`.
+5xx; a witness, the control request (or, without one, a session flow) answering as before; and answers in the site's own words: text of the page as it was, or what the site said during the proof about names that do not exist. A filter's block page with
+status 200 is `inconclusive`, and so is a bare "not found" text when History no longer holds the requests of the proof. Without a witness it is `inconclusive`.
 
 ### The script run proof
 

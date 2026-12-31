@@ -338,7 +338,7 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
     Returns ``{"id", "status", "verdict", "reason", "replay_flow_ids", "responses", "recorded", ...}``.
     ``verdict`` is one of:
       - ``still_vulnerable``: the proof passed again.
-      - ``fixed``: all three hold. (1) Every replay answered as its stored request did: same
+      - ``fixed``: all four hold. (1) Every replay answered as its stored request did: same
         status class, no error, no 5xx, no new 401/403, no redirect where there was a page, a
         redirect to the same path where there was one, no truncated answer. (2) The evidence is
         cleanly gone, seen twice: the marker missing from two replays of the exploit
@@ -356,7 +356,8 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         session; without a control: the owner flow), the request itself (oast without a session). An access-mode replay_marker or an
         oast whose request carries a session has no such request: there ``fixed`` needs
         ``session_from_flow_id`` (a GET without a body of a page only a logged-in user sees: replayed
-        with and without its session, +2 requests, and the two answers must differ).
+        with and without its session, +2 requests, and the two answers must differ). (4) The payload is answered with a page of
+        this site (its text was there before or is in the witness's answer), not with one a filter may give for this payload only.
         ``fixed`` means only that THIS proof no longer passes. It does NOT mean the vulnerability
         class is closed: another parameter, path, payload or identity may still work, so do not
         report "the bug is gone" beyond what the proof covered.
@@ -368,8 +369,9 @@ def retest_finding(id: int, session_from_flow_id: Optional[int] = None) -> dict:
         approval or was refused (budget, policy, busy, no OAST session), the evidence was only
         partly gone (unstable), the request still carries a CSRF / session token of the old session,
         or a ``state_change`` finding without a reset flow still shows its
-        old change ("state already changed"). The reason says which and what to do. A real fix
-        can also land here (an access fix that answers 403/404, an input fix that answers 400, a
+        old change ("state already changed"), or the payload gets another page now (perhaps a filter's block page).
+        The reason says which and what to do. A real fix
+        can also land here (an access fix that answers 403/404, an input fix that answers 400 or refuses with a text of its own, a
         page whose witness changed size): check the replays by hand.
     Stale session: the stored requests carry the cookies of the day the finding was proven. Pass
     ``session_from_flow_id``: a History flow on the SAME origin (scheme + host + port), made with

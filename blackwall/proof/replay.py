@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import contextvars
+import re
 import sqlite3
 import threading
 import time
@@ -286,3 +287,23 @@ def _still_there(was, now) -> float:
     """Share of the pieces of ``was`` that ``now`` still has: a list that has grown is the same page."""
     old = _pieces(was)
     return (old & _pieces(now)).total() / old.total() if old else float(not _pieces(now))
+
+
+# Tags, and scripts and styles with what is in them. (A page can hold any number of "<": no form may search on from each.)
+_MARKUP = re.compile(r"<(script|style)\b[^<>]*>.*?(?:</\1\s*>|\Z)|<[^<>]*>", re.I | re.S)
+
+
+def _known_text(now: tuple, before: list[tuple]) -> float:
+    """Share (0..1) of the text of an answer that one of the answers ``before`` has too, each given as (body, what its request
+    sent). The text is cut into lines, text runs and JSON items as by ``active.chunks``, without what pages of any two sites
+    share (markup, brackets, numbers, true / false / null) and without the echo of what was sent. An answer without text passes
+    when it is an empty JSON list or object, or when there was one before (a blank page, a number)."""
+    def read(body: bytes, sent) -> tuple[list[str], str]:
+        t = _MARKUP.sub("\n", active.strip_reflections(body[:MAX_BODY].decode("utf-8", "replace"), sent))
+        found = re.split(r"\n|(?<=[,{}\[\]])", active.mask_dynamic(re.sub(r"\b(?:true|false|null)\b", "0", t)))
+        return [c for x in found if (c := x.strip(" \t\r\"':,{}[]\0"))], t.strip()
+    (new, bare), old = read(*now), [read(*b) for b in before]
+    if not new:
+        return float(bare[:1] in ("[", "{") or any(not t and bool(b) == bool(bare) for t, b in old))
+    known = {c for t, _b in old for c in t}
+    return sum(c in known for c in new) / len(new)

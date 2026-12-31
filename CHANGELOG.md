@@ -12,6 +12,7 @@ Short notes per release; the full text of each is on the
 
 ### Fixed
 
+- Findings: a retest no longer says "fixed" when a filter in front of an unrepaired site stops only the payload of the proof with a block page of status 200 (reflected XSS, `timing`, `state_change`, `file_read`, `oast` with a session, and `differential` when that page has the size of the original): it is "inconclusive" and says why. A fix that refuses the value with a text of its own looks the same from outside and is left to a human too.
 - Crawler, DOM scan and the other uses of the invisible browser: a browser that had to be ended by force leaves no process and no temporary profile, one that cannot be started leaves nothing either, and of the huge texts a page writes to the console, or the huge requests it sends, only a short part or none is kept (one such message still takes memory until it is read).
 - MCP: what a page can make of any length no longer fills an answer: `get_history`, `get_coverage` and `get_flow` show at most 40 characters of a request's method, long errors, paths, addresses and headers are cut there and say so, and `get_agent_status` cuts the text of an approval at 1000 characters.
 

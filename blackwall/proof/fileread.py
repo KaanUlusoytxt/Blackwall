@@ -19,7 +19,7 @@ from blackwall.proof.base import MAX_BODY, ProofError
 from blackwall.proof.boolean import _fit_length
 from blackwall.proof.flows import (
     _all_headers, _cookie_spans, _cookies_of, _headers_of, _params_of, _scrub, _session_identity,
-    one_param_variant, plain_read,
+    load_flows, one_param_variant, plain_read,
 )
 
 # name -> its path in pieces (a drive or root in front of it stays as the agent wrote it)
@@ -388,6 +388,16 @@ def same_machine(passwd: str, group: str) -> bool:
 def stored_answer(row) -> bytes:
     body = row["resp_plain"] if "resp_plain" in row.keys() and row["resp_plain"] is not None else row["resp_body"]
     return bytes(body or b"")
+
+
+def missing_before(row, flow_ids: list[int]) -> list:
+    """The replays of the proof (``flow_ids``, as far as History still has them) that asked for a name that does not exist: their
+    answers are how this site says so."""
+    at, first, rounds = build(row)
+    asked = [re.escape(v).replace(NAME, "[b-z2-9]{12}") for s in [*first, *(s for r in rounds for s in r)] if not s.want
+             for v in fileread_local.value_of(s.row, at.param)]
+    return [r for r in load_flows(flow_ids).values() if str(r["source"]) == "proof"
+            and any(re.fullmatch(a, v) for a in asked for v in fileread_local.value_of(r, at.param))]
 
 
 def check(proof: dict, rows: dict, vuln_class: str) -> None:

@@ -197,7 +197,22 @@ proof (`proof.retest`; candidate / false_positive: 409) and answers `verdict`: `
    and answering as stored: same status, same Location for a 3xx, body length within 5 %, and the same page: at least
    80 % (`WITNESS_SIMILARITY`) of the pieces (`active.chunks`: tags, text runs, lines, JSON items) of both bodies match
    once dynamic values are masked (`active.mask_dynamic`, Dice share), so a login / WAF page of the same size is no
-   witness.
+   witness;
+4. the answer to the **payload** is a page of this site (`_strange_answer`; not `script_run` and `smuggling`, which have rules of
+   their own). The witness carries no payload, so it does not show a filter that stops only this payload with a 200 page of its own
+   while another payload still works. More than half of the text of every answer to the payload must be in an answer stored with
+   the finding (payload, control, baseline, reads) or in the witness's answer now (`_known_text`: text runs, lines and JSON items, without tags,
+   scripts, styles, brackets, numbers and true / false / null, and without the echo of the payload in any encoding). An empty JSON list or object
+   passes; a blank page or a lone number only when there was one before. Half of the text, not the 80 % of rule 3: "no results"
+   in the frame of the site, or the ordinary list, is what a parameterised query gives. For `file_read` the answers of the proof's
+   own replays that asked for names that do not exist count too (`fileread.missing_before`, read from History, no request more).
+   An access-mode `replay_marker` is left out: its request is an ordinary one, there is no payload to stop.
+
+   Limits, all seen from outside: a fix that refuses the value with status 200 and a text of its own (`{"error":"invalid value"}`,
+   "address not allowed") looks like a block page and is `inconclusive`; so is a site's "no results" that comes without anything
+   else of the page, when no stored answer had it, and a bare "no such file" when History no longer holds the proof's replays. The other
+   way round, a filter inside the application that answers in the site's own page ("invalid search term" under its menu) looks like
+   "no results" there and is still `fixed`.
 
 | kind | witness |
 |---|---|

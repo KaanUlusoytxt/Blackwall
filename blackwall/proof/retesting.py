@@ -5,7 +5,7 @@ import json
 import re
 import time
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, SMUGGLING_RETEST_CAP_S, Stop
 from blackwall.proof.spec import cap_for, primary_flow, schedule
@@ -14,19 +14,20 @@ from blackwall.proof.flows import (
     one_param_variant, plain_read, shared_login,
 )
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
-from blackwall.proof import fileread, replay
-from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _len_close, _page_similarity, _text
+from blackwall.proof import fileread, fileread_local, replay
+from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _known_text, _len_close, _page_similarity, _text
 from blackwall.proof.boolean import TRUE_ADDS_NOTHING
-from blackwall.proof.kinds import _RUN, _oast_unpolled, _same_answer
+from blackwall.proof.kinds import _RUN, _echoed, _oast_unpolled, _same_answer
 
 # -- retest: replay a PROVEN finding's proof after a fix ------------------------------------------------------------
-# Three verdicts. ``still_vulnerable``: the proof passes again. ``fixed`` needs all three of: (1) every replay answered
+# Three verdicts. ``still_vulnerable``: the proof passes again. ``fixed`` needs all four of: (1) every replay answered
 # with the status class its stored flow got (no error, no 5xx, no new 401 / 403, no redirect where there was a page, a
 # redirect to the same place where there was one, no truncated answer); (2) the evidence the proof stands on cleanly
 # gone, confirmed by a second observation (``_confirm``); (3) a WITNESS: a replay of a flow the fix does not touch that
 # answers as it did when it was stored (same status, body length within 5 %, same Location, and the same page: at least
 # ``WITNESS_SIMILARITY`` of its pieces once dynamic values are masked), so the session is alive and no login / WAF /
-# rate-limit page stands in for the target (``_witness_problem``). No witness, no "fixed".
+# rate-limit page stands in for the target (``_witness_problem``). No witness, no "fixed"; (4) the answer to the payload
+# is a page of this site too, not one that a filter may give for this payload only (``_strange_answer``).
 # ``inconclusive``: anything else. "fixed" means only that THIS proof no longer passes, not that the vulnerability
 # class is closed on the target.
 VERDICTS = ("still_vulnerable", "fixed", "inconclusive")
@@ -442,6 +443,39 @@ def _witness_problem(p: dict, rows: dict, seen: list, sess_row) -> Optional[str]
     return pre + "; ".join(whys) if whys else None
 
 
+def _strange_answer(p: dict, rows: dict, seen: list, proven: Optional[dict]) -> Optional[str]:
+    """Why the answer to the payload is no sign of a fix: at most half of its text was in the answers stored with the finding
+    or is in the witness's answer now. A filter that stops only this payload answers like that, and the witness, which carries
+    no payload, does not show it. None for an access proof: its request is an ordinary one, there is no payload to stop."""
+    k = p["kind"]
+    if k == "replay_marker" and not p["reflection"]:
+        return None
+    pay = [*p["true_flow_ids"], *p["false_flow_ids"]] if k == "differential" else [
+        p[x] for x in {"timing": ("flow_id", "double_flow_id"), "state_change": ("action_flow_id",)}.get(k, ("flow_id",))]
+    base = rows.get(p.get({"timing": "baseline_flow_id", "differential": "original_flow_id", "replay_marker": "control_flow_id"}.get(k)))
+    before = list(rows.values())
+    if k == "file_read":
+        at = fileread.locate(rows[p["flow_id"]]).param
+        before += fileread.missing_before(rows[p["flow_id"]], (proven or {}).get("replay_flow_ids") or [])
+
+    def sent(row) -> list[str]:
+        """The payload in ``row``, which a page may repeat (escaped now, or for a file with another name)."""
+        ch = one_param_variant(base, row, cookies=True)[0] if base is not None else None
+        vals = fileread_local.value_of(row, at) if k == "file_read" else [_echoed(base, row, ch)[0]] if ch else []
+        vals += [p["marker"]] if k == "replay_marker" else []
+        return [x for v in vals for x in (v, unquote(v)) if 4 <= len(x) <= 1000]
+    known = [(fileread.stored_answer(r), sent(r)) for r in before]
+    for fid, first in _witness_flows(p, rows):
+        known += [(_body(d), []) for i, d in seen if i == fid and fid not in pay][:1 if first else None]
+    for i, d in seen:
+        if abs(i) in pay and (share := _known_text((_body(d), sent(d["_row"])), known)) <= 0.5:
+            return (f"the evidence is gone, but the payload gets another page now (flow {d.get('id')}, a replay of flow {abs(i)}). It "
+                    f"may be the block page of a filter that stops only this payload: then another one may still work. A fix that "
+                    f"refuses the value can look the same, so a human should look at that answer ({share:.0%} of its text was "
+                    f"there when the finding was proven or is in the answer without the payload; more than half is needed)")
+    return None
+
+
 def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
     """The evidence was gone in the proof run: confirm it with a second observation of the same kind.
     -> (verdict, reason)."""
@@ -598,7 +632,7 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
     def rec(row, timeout):
         t = time.time()
         d = inner(row, timeout)
-        d["_sent_at"] = t
+        d["_sent_at"], d["_row"] = t, row
         if isinstance(row, dict) and row.get("_label"):
             d["_label"] = row["_label"]
         seen.append((int(row["id"]), d))
@@ -635,7 +669,8 @@ def retest(proof: dict, rows: dict, send: Optional[Callable] = None, costs: Opti
                 _replay_witness(proof, rows, rp, seen, sess_row)
             if verdict != "still_vulnerable" and (why := _answer_problem(seen, look, fresh_session)):
                 verdict, reason = "inconclusive", why
-            elif verdict == "fixed" and (why := _witness_problem(proof, rows, seen, sess_row)):
+            elif verdict == "fixed" and (why := _witness_problem(proof, rows, seen, sess_row)
+                                         or _strange_answer(proof, rows, seen, proven)):
                 verdict, reason = "inconclusive", why
     except Stop as exc:
         verdict, reason = "inconclusive", f"the retest could not run to the end: {exc}"
