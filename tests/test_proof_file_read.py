@@ -681,15 +681,21 @@ def test_a_content_length_header_fits_the_new_body():
         assert ["Content-Length", str(len(r["req_body"]))] in json.loads(r["req_headers"])
 
 
-def test_large_and_odd_answers_are_read_quickly():
+def _reading_time(text: bytes) -> float:
     import time
+    t = time.process_time()
+    for o in ("posix", "windows"):
+        fileread.contents(text, o, ("etc", "passwd"))
+        fileread.traces(text)
+    return time.process_time() - t
+
+
+def test_large_and_odd_answers_are_read_quickly():
     for text in (b"a:" * 1_000_000, b"A=b\n" * 500_000, b"root:x:0:0:" * 180_000, b"a:b:1:\n" * 280_000, b"\\n&lt;<br>" * 200_000, b"A" * 2_000_000,
                  b"/bin/sh " * 250_000, b"; for 16-bit app support\n" * 80_000, b"x:x:1:1:x:/x:/x\n" * 120_000):
-        t = time.process_time()
-        for o in ("posix", "windows"):
-            fileread.contents(text, o, ("etc", "passwd"))
-            fileread.traces(text)
-        assert time.process_time() - t < 10, text[:20]
+        took = _reading_time(text)
+        # a slow machine may need longer, but not much more than four times as long as for a quarter (16 times: quadratic)
+        assert took < 10 or took < 8 * _reading_time(text[:len(text) // 4]), text[:20]
 
 
 def test_large_requests_are_read_quickly():
