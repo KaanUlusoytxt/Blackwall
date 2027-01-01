@@ -414,7 +414,7 @@ trusted as written; names there still go through the internal-address guard).
 export ANTHROPIC_API_KEY=...                 # your own API key (hunt needs one)
 blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-5-5] [--max-turns 60] [--max-requests 1500]
               [--max-minutes 60] [--max-usd 5] [--goal "TEXT"] [--goal-pattern REGEX] [--attempts N]
-              [--out DIR] [--engine URL] [--proxy-port N] [--agent-proxy-port N] [--db PATH]
+              [--session NAME=FLOW [--session NAME=FLOW]] [--out DIR] [--engine URL] [--proxy-port N] [--agent-proxy-port N] [--db PATH]
 ```
 
 - It **refuses to start** (exit 125) when the URL is not http(s), the engine is down, `ANTHROPIC_API_KEY` is not set, or the target's host is not already in the
@@ -430,7 +430,41 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   links could reach other hosts of your scope through that window, and the browser profiles hold your sessions.
   `get_coverage` and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
-  `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts.
+  `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts, without the
+  values of their sessions (next item).
+- **Sessions: only the ones you give it.** Without `--session` the agent works as a visitor and with accounts it opens itself.
+  `--session A=1234` lends it an account that **you** logged in to: a name and the number of a request in History that you made
+  with it. Give the option twice for two accounts (access tests between users). **Use test accounts only:** the agent can change
+  and delete what the account can, and the pages it reads go to the model.
+  - **Which request.** A `GET` without a body, to the scheme, host and port of the hunt's URL, of a page that only a logged-in
+    user gets (the account page). Before the run the engine sends it with the session and without one. When the two answers are
+    the same page (changing tokens and numbers aside), when the first is a login page, a redirect, an error or no longer the
+    recorded page, or when this cannot be told, the hunt does not start (exit 125) and says what to choose. Two accounts
+    must be two different logins. These 2 or 3 requests per account count against the budget.
+  - **Nothing else of yours.** In every hunt, also one without `--session`, the engine takes a session only from the accounts'
+    requests and from requests the run sent itself: for `send_request`, `run_race`, `browse_page`, `run_authz` and a retest.
+    `run_authz` replays a request of yours only with `priv_from_flow_id` in place of its recorded session. Your cookie jar,
+    session rules and login macros, and the shared browser windows are closed to it, and `get_flow` and the History search show
+    the session headers and cookies of your requests as `«hidden»`. Other agent tokens are not affected.
+  - **The values stay in the engine.** The agent, its process in the cage and the run directory get names and numbers only. The
+    engine puts the headers on the request, and replaces every value the account has or had in what it answers, and in the audit
+    log, by `«session A»`. `run.json` and `result.json` have `sessions` (name and flow id). History keeps what was sent.
+  - **Renewed cookies.** When the site sets new cookies in an answer to the account's own session, the account uses them from
+    then on, in memory, until the run ends; the recorded request and your cookie jar do not change. New login cookies are
+    used at once only after a plain page view of a site that was seen to renew them. In all other cases (after a change, an
+    error, a redirect, a sign-out) the engine first asks for the account's page with them, and drops them when it does not
+    come (one or two requests, audited as `session_check`). A deleted login cookie is not followed, and neither is a login
+    with a password. A proof still replays its requests byte for byte, with the session they were sent with.
+  - **Limits.** `run_intruder`, `send_raw`, `crawl` and `discover_content` cannot use an account. A `Cookie` header the agent
+    types replaces the account's whole one, and it cannot alter a session value it does not see (cookie and JWT tampering need
+    an account of its own). When the site ends the session during the run, the engine does not log in again. On a site that
+    ends the old session with each renewal, choose the newest request; the run then ends the login of your own browser, a proof
+    can fail because its stored request is out of date, and so can a longer `run_authz`, which takes its sessions once. A
+    token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that repeats one.
+  - **Not recognised**, so the agent could read it: a session value the site repeats in another encoding (base64, reversed), a
+    script in `browse_page` that changes `document.cookie` before it returns it, a session value that is only a short number
+    or an address (hidden in headers, not in pages), and tokens of your own traffic that stand only in URLs, bodies or
+    WebSocket messages. Global headers you set in Blackwall go on a hunt's requests too.
 - **Crawl and content discovery** stay on the start URL's host name, also when your scope holds more hosts: links, forms,
   `<base>`, redirects and `robots.txt` paths that lead elsewhere are not requested. As for every tool, the scope is about
   the host: a link to **another port** of it is followed. The crawler never opens links that look like logout, sign-off,

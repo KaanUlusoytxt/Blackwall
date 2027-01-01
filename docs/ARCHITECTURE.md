@@ -101,6 +101,7 @@ Paths are under `blackwall/`.
 | `model_gate.py` | The caged command's only way to the model API: runs in the launcher, checks each request, adds the real key |
 | `providers.py` | Model providers other than Anthropic for `blackwall hunt`: address, key variable, prices |
 | `hunt.py`, `hunt_agent.py` | Launcher outside the cage; agent runner, tool list and prompt inside it |
+| `hunt_login.py` | In the engine: is an account lent to a hunt (`--session`) logged in? |
 
 **Agent policy (`agentpolicy/`)**: every `/api` call of an agent goes through `gate.handle`
 
@@ -109,6 +110,7 @@ Paths are under `blackwall/`.
 | `base.py` | Categories, defaults, the `agent_policy` config key |
 | `routes.py` | The endpoints an agent may call; anything else is refused |
 | `runs.py` | Who is calling; the budget and the jobs of each agent token |
+| `accounts.py` | The sessions a hunt may use, held per token: added to its requests, renewed, and taken out of every answer to it |
 | `conduct.py` | Passwords and codes a request tries, internal addresses it hands to the target, a POST that deletes |
 | `facts.py` | One concrete request as the human reads it, and whether it counts as state-changing |
 | `send_plan.py`, `authz_plan.py`, `discovery.py` | Cost and approval text per tool, from the requests the engine will send |

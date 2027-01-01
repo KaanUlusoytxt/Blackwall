@@ -3,6 +3,17 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+
+### Added
+
+- `blackwall hunt --session NAME=FLOW` (at most twice) lends the agent an account you logged in to, by the number of a request in History: pages behind a login, and access tests between two users. The engine checks before the run that the session works, keeps the cookies to itself (the agent, its process and the run directory get the name and the number only), and follows cookies the site renews. Use test accounts only. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
+
+### Changed
+
+- `blackwall hunt`, with or without `--session`: the agent can no longer use or read the sessions of your other requests. Its requests take nothing from your cookie jar, session rules and login macros, and `get_flow` and the History search show the session headers and cookies of requests the run did not send as `«hidden»`. Other agents are not affected.
+- `blackwall hunt` and `blackwall cage` show the engine's own reason when it gives no agent token. A hunt does not start on an engine older than the command: restart Blackwall after an update.
+
 ## v1.4.0 — 2026-12-31
 
 ### Added
