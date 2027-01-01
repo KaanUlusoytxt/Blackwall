@@ -34,8 +34,8 @@ a file a human (or step 5) can check.
   agent sees the reason (fixed on `fix/mcp-error-text`: refusal text now reaches the model).
 - **Sessions** (`--session NAME=FLOW`, at most three): bound to the run's token by the engine when it is minted, like the goal
   (`blackwall/agentpolicy/accounts.py`). The cage gets names and flow numbers; the engine checks that each is logged in,
-  adds the headers, follows renewed cookies and refuses every other session of the user's; of the user's other requests the run gets
-  an outline (`accounts.View`). When answers look logged out it asks
+  adds the headers, follows renewed cookies and refuses every other session of the user's; of every request but its own and the
+  named ones the run gets an outline (`accounts.View`). When answers look logged out it asks
   (`blackwall/hunt_login.py`), and closes the account for the rest of the run only on a clear no; it never logs in. With accounts
   the system prompt gets a section on them; without, it is the same text as before, so that measured runs stay comparable.
 - **Stop conditions**: agent says done, max turns, engine 429 (budget/time), SIGINT/SIGTERM.
