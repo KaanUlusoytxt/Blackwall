@@ -112,6 +112,7 @@ Paths are under `blackwall/`.
 | `runs.py` | Who is calling; the budget and the jobs of each agent token |
 | `accounts.py` | The sessions a hunt may use, held per token: added to its requests, renewed, and taken out of every answer to it |
 | `conduct.py` | Passwords and codes a request tries, internal addresses it hands to the target, a POST that deletes |
+| `account.py` | What a request does to the account of the session it carries (logout, password, e-mail, two-step login, closing it), from the words in it |
 | `facts.py` | One concrete request as the human reads it, and whether it counts as state-changing |
 | `send_plan.py`, `authz_plan.py`, `discovery.py` | Cost and approval text per tool, from the requests the engine will send |
 | `describing.py` | `describe`: what a call would do, whatever the tool |

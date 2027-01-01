@@ -7,11 +7,12 @@ import uuid
 from typing import Optional
 from urllib.parse import urlsplit
 
+from blackwall.agentpolicy.account import carries_session
 from blackwall.agentpolicy.accounts import mine, with_session
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
 from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen, hide, inspect
 from blackwall.agentpolicy.facts import (
-    _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target,
+    _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target, account_change,
 )
 from blackwall.agentpolicy.masking import _url_summary, redact
 
@@ -57,6 +58,25 @@ class _Extras:
                     f"{what} runs first; its values and cookies go into this request" if r["when"] == "always" else
                     f"if the answer looks logged out, {what} runs and this request is sent again"))
         return out
+
+    def session(self, url: str) -> bool:
+        """Does the engine put a session on a request to ``url``: a cookie of the jar, a global header, or what a macro brings?"""
+        import httpx
+        from blackwall import config, session
+        try:
+            u = httpx.URL(url)
+        except (httpx.InvalidURL, TypeError):
+            return False
+        jar = session.pick_for_url(self.rows, u) if self.jar else {}
+        return bool(self._rules(u.host)) or carries_session(
+            [*config.active_headers(self.cfg), ("Cookie", "; ".join(f"{n}={c['value']}" for n, c in jar.items()))])
+
+    def judge(self, fact: dict) -> dict:
+        """``fact``, with what it does to the account of a session that the engine adds."""
+        found = fact["found"]
+        if (found.account or found.unread) and self.session(fact["raw"][0]):
+            fact["account"] = account_change(found, (), True)
+        return fact
 
     def notes(self, url: str, headers, names: bool = True) -> tuple[str, ...]:
         """For one request. ``names`` False: without the names of the cookies (one of thousands, not shown itself)."""
@@ -186,7 +206,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
         shown_h, why = _split_breaks(headers) if m.http2 else (headers, ())
         facts = [_fact(plan["method"], line, _url_target(plan["url"]), len(plan["body"] or b""), shown_h, why,
                        raw=(plan["url"], shown_h, plan["body"] or b""))]
-        facts[0]["adds"] = _Extras("repeater", m.use_jar, m.follow_redirects).notes(plan["url"], headers)
+        extras = _Extras("repeater", m.use_jar, m.follow_redirects)
+        extras.judge(facts[0])["adds"] = extras.notes(plan["url"], headers)
         facts[0]["names"] = _header_names(
             plan["method"], httpsend.raw_target(plan["url"]).decode("ascii", "replace"), headers)
         if len(plan["body"] or b"") > hostguard.LARGE:
@@ -208,7 +229,7 @@ def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
     the first one ends (``hostguard._ordinary``)."""
     from blackwall import approvalview, hostguard
     found, seen, room, lines = fact["found"], Seen(each=True), _WIDE_BYTES, []
-    guesses, places, unread = set(found.guesses), list(found.places), found.unread
+    guesses, places, unread, does = set(found.guesses), list(found.places), found.unread, list(found.account)
     try:
         for n, (part, r, decoded) in enumerate(hostguard.stream_requests(wire)):
             headers, body = hostguard.raw_head(part, r.end)
@@ -219,12 +240,15 @@ def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
             f = inspect(r.method, connect, (_full_url(connect, r.target), headers, body.encode("latin-1")), seen)
             guesses |= f.guesses
             places += f.places
+            does += f.account
             unread = unread or f.unread
             if n:
                 lines.append(clean_text(redact(hide(approvalview.request_text(part, r, wire if decoded else b"")), 300)))
     except hostguard.TooMuchPacked as exc:
         unread = unread or f"not read whole: {exc}"
-    fact["found"] = found._replace(guesses=frozenset(guesses), places=tuple(dict.fromkeys(places)), unread=unread)
+    fact["found"] = found._replace(guesses=frozenset(guesses), places=tuple(dict.fromkeys(places)), unread=unread,
+                                   account=tuple(dict.fromkeys(does)))
+    fact["account"] = account_change(fact["found"], fact["raw"][1])
     fact["why"] = tuple(dict.fromkeys([*fact["why"], *([unread] if unread else ()),
                                        *(f"can be read as another request: {x}" for x in lines[:5]),
                                        *([f"... and {len(lines) - 5} more"] if len(lines) > 5 else ())]))
@@ -296,7 +320,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
             connect = _url_target(eng._intruder_url(m.scheme, m.host.strip(), m.port, headers, path))
         except ValueError:
             pass
-        fact = _fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2, seen=seen)
+        fact = extras.judge(_fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2, seen=seen))
         if rec:
             if n == 0:      # does the target's answer decide the password or code? Then every request tries another one
                 one, two = (_fact_from_text(intruder_routes._concrete(segments, [v], in_body), connect)["found"].guesses
@@ -307,7 +331,7 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         # thousands of requests: only those a human will be shown keep their body, the others just their identity
         fact["same"] = approvalview.digest(fact)
         fact["varies"] = varies
-        kept = shown[fact["unsafe"]]
+        kept = shown[fact["unsafe"] or bool(fact["account"])]
         if fact["same"] not in adds:
             adds[fact["same"]] = extras.notes(*fact["raw"][:2], names=len(kept) < approvalview.MAX_REQUESTS)
         fact["adds"] = adds[fact["same"]]
@@ -348,7 +372,7 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
     facts = [_fact_from_text(t, connect, cfg=extras.cfg) for t in texts]
     for f, text, (method, path, _h, _b) in zip(facts, texts, _parsed):
         url, headers, _body = f["raw"]
-        f["adds"] = extras.notes(url, headers) + ((f"TLS SNI: {clean_text(sni, 200)}",) if sni else ())
+        extras.judge(f)["adds"] = extras.notes(url, headers) + ((f"TLS SNI: {clean_text(sni, 200)}",) if sni else ())
         line = text.lstrip("\r\n").split("\n", 1)[0].strip()
         if not single_packet and re.search(r"[ \t]HTTP/1\.[02-9]$", line):        # the card's title does not say it
             f["adds"] += (_line_note(line),)
@@ -439,6 +463,7 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
         fact["unsafe"] = True                           # as for a request sent byte for byte: it may carry more
         if unread:
             fact["found"] = fact["found"]._replace(unread=unread)
+            fact["account"] = account_change(fact["found"], headers)
         facts.append(fact)
     sni = (m.sni or "").strip()
     facts[0]["names"] = names + ([("TLS SNI", sni)] if sni else [])

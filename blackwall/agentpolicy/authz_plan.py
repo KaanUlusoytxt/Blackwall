@@ -43,13 +43,18 @@ def _authz_fact(base) -> dict:
                  base.headers, raw=(base.url, base.headers, base.body or b""))
 
 
+def authz_account(base) -> bool:
+    """Would this recorded request, sent with a session, need ``account_change``?"""
+    return bool(_authz_fact(base)["found"].account)
+
+
 def authz_write_key(_flow_id: int, base) -> Optional[str]:
     """Identity of a recorded request that may change state (any method but GET / HEAD / OPTIONS, or what ``_fact``
-    calls unsafe); None for a harmless one. An authz approval covers exactly the requests with these keys; harmless
+    calls unsafe or a change of the account); None for a harmless one. An authz approval covers exactly the requests with these keys; harmless
     ones are left out, or every page recorded meanwhile would void it. The flow id is not part of it: a byte-identical
     request the open page sent again (a polling POST) is still the one that was approved."""
     from blackwall import authz
-    if not (authz.is_write(base.method, base.headers) or _authz_fact(base)["unsafe"]):
+    if not (authz.is_write(base.method, base.headers) or _authz_fact(base)["unsafe"] or authz_account(base)):
         return None
     whole = repr((base.method, base.url, list(base.headers), base.body or b""))
     return hashlib.sha256(whole.encode("utf-8", "surrogatepass")).hexdigest()
@@ -128,7 +133,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
         plain = _authz_fact(base)
         unsafe = unsafe or plain["unsafe"]
         resent = not write or bool(b.get("resend_original"))
-        facts += [_authz_fact(_with_headers(base, priv_h))] * int(resent) + [plain] * int(bool(b.get("unauth")))
+        facts += [_authz_fact(_with_headers(base, priv_h))] * int(resent) + [dict(plain, account=())] * int(bool(b.get("unauth")))
         if low and changed and (not write and base.method.upper() in authz.SAFE_METHODS or b.get("baseline_unsafe_methods")):
             facts.append(_authz_fact(_with_headers(base, low_h)))
         if low:

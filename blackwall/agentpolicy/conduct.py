@@ -1,5 +1,6 @@
 """What a concrete request of an agent does that a budget does not see: passwords and codes it tries (``password_guess``),
-internal addresses it hands to the target (``internal_address``), and a deletion written as a POST (``unsafe_method``).
+internal addresses it hands to the target (``internal_address``), what it does to the account of its session (``account_change``,
+read in ``account``), and a deletion written as a POST (``unsafe_method``).
 
 Read from the request the engine will send (``facts._fact``), never from what the agent says about it. Only data that is
 built for a later request (``handed``) is judged by what the agent says, and again when it is sent. The values of
@@ -19,7 +20,8 @@ from typing import Any, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from blackwall import netguard, serialized
-from blackwall.agentpolicy.base import clean_text, method_is_unsafe, override_unsafe
+from blackwall.agentpolicy.account import carries_session, judge, signals, switch
+from blackwall.agentpolicy.base import OVERRIDE_HEADERS, clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.masking import (
     _FORM_PAIR_RE, _PART_NAME_RE, BLOCK_CHAR, INNER_KEY_RE, LINE_CHAR, MASK, graphql_code, is_password_field,
 )
@@ -31,7 +33,7 @@ _REQUEST_LINE = re.compile(r"^[ \t]*[A-Za-z!#$%&'*+.^_`|~-]+[ \t]+[^ \t\r\n]+[ \
 
 
 class Field(NamedTuple):
-    where: str          # query | header | cookie | path | body
+    where: str          # query | header | cookie | path | body | flag (true or false in JSON, read by ``account`` only)
     name: str
     value: str
 
@@ -42,6 +44,7 @@ class Found(NamedTuple):
     changes: Optional[str] = None               # why a POST counts as a change of data
     unread: Optional[str] = None                # why a part of the request was not looked at: then a human is asked
     inside: tuple = ()                          # state-changing requests that stand in its body as whole lines
+    account: tuple = ()                         # (what it does to the account of its session, does it carry that session itself?)
 
 
 class Read(NamedTuple):
@@ -51,6 +54,7 @@ class Read(NamedTuple):
     changes: Optional[str] = None
     port: bool = False                          # a field that names a port
     variables: tuple = ()                       # (GraphQL variable, name of the password argument it is given to)
+    account: tuple = ()                         # ``account.signals``
     fields: int = 0
     inside: int = 0                             # values in serialized data; more than MAX_INSIDE when it was not read whole
     cost: int = 0                               # what looking into serialized data has cost (``serialized.budget``)
@@ -86,18 +90,21 @@ class _Pairs(list):
     """A JSON object as its pairs: of two equal names a server may read either."""
 
 
-def _json_values(node: Any, name: str, out: list) -> None:
+def _json_values(node: Any, name: str, out: list, flags: list) -> None:
     if len(out) > MAX_FIELDS:
         return
     if isinstance(node, _Pairs):
         for k, v in node:
-            _json_values(v, name if INNER_KEY_RE.fullmatch(k) else k, out)            # {"password": {"$in": ["a", "b"]}}
+            _json_values(v, name if INNER_KEY_RE.fullmatch(k) else k, out, flags)            # {"password": {"$in": ["a", "b"]}}
             if ":" in k or "/" in k:
                 out.append(("", k))
     elif isinstance(node, list):
         for v in node:
-            _json_values(v, name, out)
-    elif node is not None and not isinstance(node, bool):
+            _json_values(v, name, out, flags)
+    elif isinstance(node, bool):
+        if switch(name):
+            flags.append((name, str(node).lower()))
+    elif node is not None:
         out.append((name, node if isinstance(node, str) else str(node)))
 
 
@@ -147,8 +154,8 @@ def _body_pieces(body: bytes, content_type: str) -> list[tuple[str, list]]:
     if body.lstrip()[:1] in (b"{", b"[", b'"') or b"\0" in body[:4]:          # (UTF-16 / 32 JSON has zero bytes)
         try:
             data = json.loads(body, object_pairs_hook=_Pairs)
-            _json_values(data, "", values := [])
-            out.append(("value", values))
+            _json_values(data, "", values := [], flags := [])
+            out += [("value", values), ("flag", flags)]
         except (ValueError, RecursionError):
             data = None
     form = "=" in text and (data is None or "json" not in kind)
@@ -199,7 +206,7 @@ def _piece_fields(kind: str, piece) -> list[Field]:
         return [Field("path", "", piece)]
     if kind in ("text", "field", "whole", "plain"):
         return [Field("body", *piece)] if kind == "field" else [Field("body", "", piece)]
-    if kind in ("header", "cookie"):
+    if kind in ("header", "cookie", "flag"):
         return [Field(kind, *piece)]
     if kind == "value":                             # of a JSON document or a multipart body: a text of its own
         return [Field("body", *piece), *_text_fields(piece[1])]
@@ -249,6 +256,8 @@ def handed(values: Iterable[tuple[str, str]]) -> Found:
 
 def _read(kind: str, piece, look_inside: bool = True) -> Read:
     own = _piece_fields(kind, piece)
+    if kind == "flag":
+        return Read(account=signals(own))
     with serialized.budget(MAX_COST) as left:
         inside, whole = _unpacked(own, tokens=kind != "whole") if look_inside else ([], True)
     cost = MAX_COST - left[0]
@@ -258,7 +267,8 @@ def _read(kind: str, piece, look_inside: bool = True) -> Read:
     return Read(tuple(_digest(v) for v in _tried(fields)), tuple(dict.fromkeys(places)),
                 next((why for f in fields if (why := _field_changes(f))), None) if kind not in ("path", "header") else None,
                 any(f.where in ("query", "body") and f.value.isdigit() and _PORT_WORD.search(_words(f.name)) for f in fields),
-                tuple(v for f in fields for v in _variables(f.value)), len(own) + len(places), len(inside) if whole else MAX_INSIDE + 1,
+                tuple(v for f in fields for v in _variables(f.value)),
+                signals(fields) if kind not in ("path", "header", "cookie") else (), len(own) + len(places), len(inside) if whole else MAX_INSIDE + 1,
                 cost if cost > 100 else 0)
 
 
@@ -285,7 +295,7 @@ class Seen:
             room -= r.cost
             self.cost += r.cost
             known.add(piece)
-            if any(r[:5]) or r.fields > 20 or r.inside or r.cost:
+            if any(r[:6]) or r.fields > 20 or r.inside or r.cost:
                 telling[piece] = r
             self.size += len(piece) if isinstance(piece, str) else len(piece[0]) + len(piece[1])
         found = telling.keys() & pieces if telling else ()
@@ -586,13 +596,15 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         if method_is_unsafe(verb) or override_unsafe(pairs):
             inside.append(f"{verb} {target}")
     guesses, places, changes, fields, packed = set(), [("the target", connect.rpartition("://")[2], False)], None, 0, 0
-    cost = 0
+    cost, changed = 0, {}
     unread = _TOO_MUCH if len(lines) > 100 else unread
     for verb, target, pairs, content in requests:
         pieces, large = _pieces(target, pairs, content)
         login, secrets, variables, port = f"{host}{_path(target)}", [], {}, False
         found: list = []
-        why = _path_changes(_path(target, fold=False))
+        said: set = set()
+        path = _path(target, fold=False)
+        why = _path_changes(path)
         for kind, items in pieces:
             for r in seen.read(kind, items[:MAX_FIELDS], MAX_COST - cost):
                 cost += r.cost
@@ -601,6 +613,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
                 port = port or r.port
                 why = why or r.changes
                 variables.update(r.variables)
+                said.update(r.account)
                 fields += r.fields
                 packed += r.inside
             if kind == "header":
@@ -611,6 +624,10 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
             secrets += [_digest(v) for v in _tried(given)]
         guesses |= {(login, v) for v in secrets}
         places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
+        overrides = [str(v) for k, v in pairs or () if str(k).strip().lower() in OVERRIDE_HEADERS]
+        if does := judge(verb, path, said, overrides):
+            own = "cred" in said or carries_session(pairs)
+            changed.update({w: own or changed.get(w, False) for w in does})
         changes = changes or (why if verb.strip().upper() == "POST" else None)
         unread = unread or large or (_TOO_MUCH if fields > MAX_FIELDS else _NOT_OPENED if packed > MAX_INSIDE or max(cost - MAX_COST, seen.cost - MAX_COST_CALL) > 0 else None)
     places, room = list(dict.fromkeys(places)), MAX_HOSTS
@@ -619,4 +636,4 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         if room < 0:
             places, unread = places[:n], _TOO_MUCH
             break
-    return Found(frozenset(guesses), tuple(places), changes, unread, tuple(inside))
+    return Found(frozenset(guesses), tuple(places), changes, unread, tuple(inside), tuple(changed.items()))

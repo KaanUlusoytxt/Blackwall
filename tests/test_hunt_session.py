@@ -497,6 +497,10 @@ def test_an_account_page_that_renews_the_session_itself(lab):
 def test_what_a_bad_request_brings_does_not_replace_a_working_session(lab):
     a = lab.user(sid=ALICE)
     h = lab.start(a)
+    with pytest.raises(Exception, match="pending approval"):            # (``account_change``: the session the engine adds counts)
+        _send(lab, "/sign-off", a)
+    assert "/sign-off" not in [r["path"] for r in lab.site.srv.requests]
+    lab.human.post("/api/agent/policy", json={"approval": {"account_change": "allow"}})
     for path in ("/sign-off", "/broken"):
         _send(lab, path, a)
         assert "Account of alice" in _send(lab, "/account", a)["body"] and lab.seen()[-1] == ALICE

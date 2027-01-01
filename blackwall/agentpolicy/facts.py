@@ -7,9 +7,10 @@ import re
 from typing import Optional
 
 from blackwall import netguard
+from blackwall.agentpolicy.account import UNREAD, carries_session
 from blackwall.agentpolicy.base import BadArgs, clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.conduct import Found, hide, inspect
-from blackwall.agentpolicy.masking import redact
+from blackwall.agentpolicy.masking import _url_summary, redact
 
 
 def _engine():
@@ -70,7 +71,8 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     (url, headers, body), unmasked, for ``approvalview`` only: never copied into a text or a summary. A planner may set
     ``adds``: what the engine does beyond these bytes when it sends (``send_plan._Extras``); it does not make a request
     state-changing. ``found``: what
-    ``conduct`` read in it (``seen``: what it already read for this plan)."""
+    ``conduct`` read in it (``seen``: what it already read for this plan). ``account``: what it does to the account of the session
+    it carries; ``send_plan._Extras.judge`` adds the session that the engine puts on it."""
     why = list(why)
     found = inspect(method or "", connect, raw, seen) if raw else Found()
     why += [w for w in (found.changes, found.unread) if w]
@@ -89,7 +91,22 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     m = (method or "").strip()
     return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(hide(line), 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
-            "unsafe": method_is_unsafe(m) or bool(why), "raw": raw, "found": found}
+            "unsafe": method_is_unsafe(m) or bool(why), "raw": raw, "found": found,
+            "account": account_change(found, raw[1] if raw else ())}
+
+
+def account_change(found: Found, headers, session: bool = False) -> tuple[str, ...]:
+    """Why a request needs ``account_change``. ``session``: it carries a session whatever its own headers say."""
+    does = tuple(what for what, carried in found.account if carried or session)
+    if found.unread and UNREAD not in does and (session or carries_session(headers)):
+        does += (UNREAD,)
+    return does
+
+
+def changing(facts: list[dict]) -> tuple[list[str], list[str]]:
+    """(``POST /account/password HTTP/1.1 changes the password ...`` for a human, the reasons alone for the audit)."""
+    lines = {f"{f['line'] or f['method'] + ' ' + _url_summary(f['raw'][0])} {' and '.join(f['account'])}": f["account"] for f in facts if f["account"]}
+    return list(lines), list(dict.fromkeys(what for does in lines.values() for what in does))
 
 
 def _as_sent(headers, body, cfg: Optional[dict] = None) -> list:
@@ -168,18 +185,18 @@ def _render(facts: list[dict]) -> tuple[list[str], dict]:
     never dropped silently; identical requests are folded into one line with a count."""
     groups: dict[tuple, int] = {}
     for f in facts:
-        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], f["why"], f.get("varies"),
-             f.get("adds", ()))
+        k = (f["unsafe"], f["method"], f["line"], f["connect"], f["body"], f["framing"], (*f["account"], *f["why"]), f.get("varies"),
+             f.get("adds", ()), bool(f["account"]))
         groups[k] = groups.get(k, 0) + 1
 
     def row(k, n):
-        _u, _m, line, connect, body, framing, why, varies, adds = k
+        _u, _m, line, connect, body, framing, why, varies, adds, _a = k
         line = line.replace("->", "-\\u003e")      # the arrow before the server is the engine's alone, the line is the agent's
         extra = [f"body {body} B"] + list(framing) + [f"!! {w}" for w in (*why, varies) if w] + [f"+ {a}" for a in adds]
         return f"  [{n}x] {line}  ->  {connect}  | " + "; ".join(extra)
 
-    unsafe = [(k, n) for k, n in groups.items() if k[0]]
-    safe = [(k, n) for k, n in groups.items() if not k[0]]
+    unsafe = [(k, n) for k, n in groups.items() if k[0] or k[-1]]
+    safe = [(k, n) for k, n in groups.items() if not (k[0] or k[-1])]
     lines: list[str] = []
     if unsafe:
         total = sum(n for _k, n in unsafe)

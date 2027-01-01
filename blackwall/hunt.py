@@ -270,7 +270,8 @@ def _note_approvals(engine: str, token: str) -> None:
         approval = cage._engine_call(engine, "GET", "/api/agent/policy", token)["approval"]
         mode, race, raw = approval["unsafe_methods"], approval.get("race"), approval.get("raw")
         rules = [what for key, what in (("password_guess", "many different passwords or codes at one login"),
-                                        ("internal_address", "requests that point the target at an internal address"))
+                                        ("internal_address", "requests that point the target at an internal address"),
+                                        ("account_change", "requests that log its session out or change the password or e-mail address of its account"))
                  if approval.get(key) == "ask"]
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return

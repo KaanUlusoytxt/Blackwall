@@ -11,7 +11,7 @@ from blackwall.agentpolicy.base import clean_text
 from blackwall.agentpolicy.conduct import internal
 from blackwall.agentpolicy.masking import _url_summary
 from blackwall.agentpolicy.describing import describe
-from blackwall.agentpolicy.facts import _render
+from blackwall.agentpolicy.facts import _render, changing
 from blackwall.agentpolicy.gate import _decide
 from blackwall.agentpolicy.runs import current, get_run, refund, take_back
 
@@ -47,12 +47,16 @@ def charge_verification(key: str, label: str, finding_id: int, proof: dict, flow
     inside = internal(facts)
     if inside:
         detail.insert(0, f"INTERNAL ADDRESS: {'; '.join(inside[:20])}")
+    does, kinds = changing(facts)
+    if does:
+        detail.insert(0, f"ACCOUNT CHANGE: {'; '.join(does[:20])}")
     unread = any(f["found"].unread for f in facts)
-    d = {"cost": cost, "categories": ["raw"] * bool(shown) + ["unsafe_method"] * bool(unsafe) + ["password_guess"] * unread + ["internal_address"] * bool(inside or unread),
+    d = {"cost": cost, "categories": ["raw"] * bool(shown) + ["unsafe_method"] * bool(unsafe) + ["password_guess"] * unread + ["internal_address"] * bool(inside or unread)
+         + ["account_change"] * bool(does),
          "guesses": frozenset().union(*(f["found"].guesses for f in facts)), "job": False, "detail": detail,
          "shown": shown or facts, "count": len(shown or facts),
          "summary": {"finding": finding_id, "proof_kind": proof.get("kind"), "flows": flow_ids[:10],
-                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **(extra or {})}}
+                     "requests": cost, "unsafe_requests": unsafe, "methods": summ["methods"], **({"account_change": kinds} if does else {}), **(extra or {})}}
     # the ids alone do not name the requests: another project gives them to other flows
     from blackwall import approvalview
     fp = fingerprint("POST", f"/api/agent/findings/{finding_id}/{action}", b"",
@@ -74,7 +78,7 @@ PAGE_REQUEST = "/api/agent/browse/request"        # what an approval of a page's
 
 def charge_page_request(body: bytes) -> tuple[Optional[str], Callable[[], None]]:
     """One request a page wants to make in the headless browser (``body``: its RepeaterRequest as JSON), judged and charged
-    like a ``send_request`` of the agent call in progress: time, budget, unsafe methods, passwords tried, internal addresses.
+    like a ``send_request`` of the agent call in progress: time, budget, unsafe methods, passwords tried, internal addresses, changes of the account.
     Returns (why it may not be sent or None, what gives the charge back when it was not sent after all). A refusal, and a
     request that needed a category's leave, get an audit row; the others are counted in one row by ``audit_page``."""
     cur = current.get()
