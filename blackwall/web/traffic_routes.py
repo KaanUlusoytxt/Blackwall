@@ -64,7 +64,7 @@ def api_flows(
             host=host, port=port, path_prefix=path_prefix, path_segment=path_segment, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
             mask_url=agentpolicy.mask_url if agent else None,
-            mask_headers=agentpolicy.search_headers if agent else None,
+            mask_headers=(lambda h: agentpolicy.accounts.search_headers(agentpolicy.search_headers(h))) if agent else None,
             row_filter=_agent_may_read_flow if agent else None)
     finally:
         conn.close()
@@ -141,7 +141,7 @@ def api_flow(flow_id: int):
         raise HTTPException(404, "Akış bulunamadı")
     if netguard.agent_ctx.get():       # an agent never reads a password the user typed (body, URL query, Referer /
         # Location; History keeps it)
-        flow = agentpolicy.mask_flow(flow)
+        flow = agentpolicy.mask_flow(agentpolicy.accounts.readable(flow))
     return flow
 
 

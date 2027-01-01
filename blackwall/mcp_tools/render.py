@@ -215,7 +215,7 @@ def _mask_cookie_value(text: str, masked: list[str]) -> str:
     for item in _COOKIE_SPLIT.split(text):
         first, semi, attrs = item.partition(";")
         name, eq, value = first.partition("=")
-        if eq and value.strip() and not re.fullmatch(r"\s*«\d+ chars»\s*", value):
+        if eq and value.strip() and not re.fullmatch(r"\s*«(?:\d+ chars|hidden|session [\w-]+)»\s*", value):
             lead = value[:len(value) - len(value.lstrip())]
             trail = value[len(value.rstrip()):]
             first = f"{name}={lead}«{len(value.strip())} chars»{trail}"

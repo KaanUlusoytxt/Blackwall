@@ -751,7 +751,16 @@ def _session_rows(known: list[dict], sent: set[tuple], cookies: list[dict]) -> l
 
 
 # -- the session-aware send path -------------------------------------------------
+def _hunt() -> bool:
+    """Is a hunt's call in progress? Its requests take nothing from the user's jar, rules and macros, and add nothing to
+    the jar (``agentpolicy.accounts``)."""
+    from blackwall import agentpolicy
+    return agentpolicy.accounts.mine() is not None
+
+
 def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
+    if _hunt():
+        return []
     return [r for r in cfg["session"]["rules"]
             if r["enabled"] and tool in r["tools"] and host_match(host, r["hosts"])]
 
@@ -759,7 +768,7 @@ def active_rules(cfg: dict, tool: str, host: str) -> list[dict]:
 def jar_applies(cfg: dict, tool: str, jar: Optional[bool] = None) -> bool:
     """Does the jar add cookies to this request? ``jar`` is the per-request choice
     (Repeater tab / Intruder checkbox); None falls back to the global tool list."""
-    if tool in NO_JAR_TOOLS:
+    if tool in NO_JAR_TOOLS or _hunt():
         return False
     return tool in cfg["session"]["cookie_jar"]["tools"] if jar is None else bool(jar)
 
@@ -904,7 +913,7 @@ def _observe(resp: httpx.Response, cfg: dict, own: Optional[list] = None) -> Non
     project was opened since the request began (its generation is in ``resp.extensions["bw_since"]``). A failure here is
     logged; it never costs the user the response."""
     from blackwall import project
-    if not cfg["session"]["cookie_jar"]["enabled"]:
+    if not cfg["session"]["cookie_jar"]["enabled"] or own is None and _hunt():
         return
     found = [(r, sc) for r in [*resp.history, resp] if (sc := set_cookies_of(r))]
     if not found:
@@ -966,7 +975,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
               headers: list[tuple[str, str]], body: Optional[bytes],
               follow_redirects: bool, verify_tls: bool = False, jar: Optional[bool] = None):
     """Send with session handling. Returns (resp, req, sent_raw, notes)."""
-    from blackwall import config, httpsend, project
+    from blackwall import agentpolicy, config, httpsend, project
     since = project.begun()
     cfg = config.load()
     host = httpx.URL(url).host
@@ -991,6 +1000,7 @@ def send_sync(client: httpx.Client, *, tool: str, method: str, url: str,
             notes.append("plugins: request modified")
         with _timed(req):
             resp = httpsend.send_sync(client, req, follow_redirects)
+        agentpolicy.accounts.learn_response(resp)
         if not keep:   # a deliberately broken cookie: its Set-Cookie must not replace the real session
             resp.extensions["bw_since"] = since
             _observe(resp, cfg)
@@ -1069,7 +1079,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     payload; the macros run, but their cookies do not replace these. ``should_send``: see ``httpsend.send_async``; a
     cancelled job's macro steps and "invalid session" retry are not sent either (cancelled before the retry: the
     first response is the result)."""
-    from blackwall import config, httpsend, project
+    from blackwall import agentpolicy, config, httpsend, project
     since = project.begun()
     cfg = config.load()
     host = httpx.URL(url).host
@@ -1087,6 +1097,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
             notes.append("plugins: request modified")
         with _timed(req):
             resp = await httpsend.send_async(client, req, follow_redirects, should_send)
+        agentpolicy.accounts.learn_response(resp)
         if cfg["session"]["cookie_jar"]["enabled"] and not keep and tool not in NO_JAR_TOOLS:
             resp.extensions["bw_since"] = since
             await asyncio.to_thread(_observe, resp, cfg, own)
@@ -1114,6 +1125,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
             if first is None:
                 raise
             break
+        agentpolicy.accounts.learn_response(resp)
         if not keep:
             resp.extensions["bw_since"] = since
             await asyncio.to_thread(_observe, resp, cfg, own)

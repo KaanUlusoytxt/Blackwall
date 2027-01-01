@@ -7,6 +7,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall import db
+from blackwall.agentpolicy.accounts import replayed
 from blackwall.agentpolicy.base import RuleRefused, clean_text
 from blackwall.agentpolicy.facts import _engine, _fact, _render, _url_target
 from blackwall.agentpolicy.masking import mask_url
@@ -71,7 +72,7 @@ def _authz_sessions(b: dict, bases=()) -> tuple[list, list, Optional[str]]:
         if b.get(key) is None:
             return []
         try:
-            _r, host, _h, got = authz_routes._authz_session_flow(b[key], names)
+            _r, host, _h, got = authz_routes._authz_session_flow(b[key], names, use=False)
         except (HTTPException, re.error) as exc:        # the engine answers it before anything is sent
             refused.append(f"{key}: {getattr(exc, 'detail', None) or f'invalid csrf_patterns: {exc}'}")
             return []
@@ -121,7 +122,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
         raise RuleRefused(f"the session headers carry a {'; '.join(session['why'])}: every replay may change state. Name the "
                           "requests in flow_ids, without skip_writes")
     facts, unsafe = [], bool(b.get("resend_original")) or session["unsafe"]
-    for _fid, base in bases:
+    for _fid, base in bases if refused else replayed(bases, priv_h, use=False):
         write = authz.is_write(base.method, base.headers)
         swapped, changed = authz.apply_replacements(base, repl, True)
         plain = _authz_fact(base)

@@ -9,7 +9,7 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from blackwall import agentbrowser, browser, cdp, config, db, launch
+from blackwall import agentbrowser, agentpolicy, browser, cdp, config, db, launch
 from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _proxy_listening, _require_scope, _target_url
 
 router = APIRouter()
@@ -169,6 +169,7 @@ def _handoff_cookies(flow_id: int, u: httpx.URL) -> tuple[str, list[tuple[str, s
         r = db.get_flow_raw(conn, flow_id)
     finally:
         conn.close()
+    r = agentpolicy.accounts.session_row(flow_id, r)
     fu = httpx.URL(r["url"]) if r is not None else None
     if fu is None or not _agent_may_read_flow(dict(r)):   # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")

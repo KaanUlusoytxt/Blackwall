@@ -385,6 +385,7 @@ def build_plan(args: argparse.Namespace) -> dict:
         "unreachable_mounts": unreachable_mounts(),
         "clean_env": bool(args.clean_env or args.env_keep), "env_keep": list(args.env_keep or []),
         "token_label": getattr(args, "label", None) or "", "token_budget": _token_budget(args), "token_goal": getattr(args, "goal_spec", None),
+        "token_sessions": getattr(args, "session_spec", None),
     }
 
 
@@ -872,13 +873,25 @@ def child_env(plan: dict, sockdir: str, bundle: str) -> dict:
     return env
 
 
-def _engine_call(engine: str, method: str, path: str, token: str, body: dict | None = None) -> dict:
+def _engine_call(engine: str, method: str, path: str, token: str, body: dict | None = None, timeout: float = 8) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(engine.rstrip("/") + path, data=data, method=method,
                                  headers={"X-Blackwall-Token": token, "Content-Type": "application/json"})
-    with _direct.open(req, timeout=8) as r:
+    with _direct.open(req, timeout=timeout) as r:
         raw = r.read()
     return json.loads(raw) if raw else {}
+
+
+SESSION_CHECK_S = 120       # the engine asks the target whether the sessions of a hunt work before it gives the token
+
+
+def _refusal(exc: urllib.error.HTTPError) -> str:
+    """The engine's own words in an error answer."""
+    try:
+        detail = json.loads(exc.read()).get("detail")
+    except (OSError, ValueError, AttributeError):
+        detail = None
+    return detail if isinstance(detail, str) else str(exc)
 
 
 def stage_agent_token(plan: dict, sockdir: str) -> str:
@@ -896,11 +909,21 @@ def stage_agent_token(plan: dict, sockdir: str) -> str:
             body["budget"] = plan["token_budget"]
         if plan.get("token_goal"):
             body["goal"] = plan["token_goal"]
-        res = _engine_call(engine, "POST", "/api/agent/tokens", security.read_token_file(), body)
+        args, sessions = (engine, "POST", "/api/agent/tokens", security.read_token_file(), body), plan.get("token_sessions")
+        if sessions:
+            body["sessions"] = sessions
+        res = _engine_call(*args, timeout=SESSION_CHECK_S) if sessions and sessions["accounts"] else _engine_call(*args)
+    except urllib.error.HTTPError as exc:
+        raise CageError(f"could not mint a per-cage agent token on {engine}: {_refusal(exc)}") from exc
     except (OSError, ValueError) as exc:
         raise CageError(f"could not mint a per-cage agent token on {engine} ({exc})") from exc
     if not res.get("token") or not res.get("id"):
         raise CageError("the engine returned no agent token for the cage")
+    if sessions and "sessions" not in res:
+        with contextlib.suppress(OSError, ValueError):
+            _engine_call(engine, "DELETE", f"/api/agent/tokens/{res['id']}", security.read_token_file())
+        raise CageError("the Blackwall that is running is older than this command and does not keep the sessions of its user from a "
+                        "hunt: restart Blackwall")
     dst = os.path.join(sockdir, "blackwall_agent_token")
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -1171,7 +1194,8 @@ def launch(args: argparse.Namespace, final_status: dict | None = None, signalled
     up, the first Ctrl+C ends it too, and the second kills it.
     ``args.gate_model`` / ``gate_fallback`` / ``gate_max_requests`` / ``gate_max_bytes`` / ``gate_log``, if set, narrow the model gate (hunt);
     ``args.gate_provider`` / ``gate_max_usd``: it sends to another provider than Anthropic, with that provider's key.
-    ``args.goal_spec`` ({target, pattern}), if set, is given to the engine with the token: it decides whether the goal is reached."""
+    ``args.goal_spec`` ({target, pattern}), if set, is given to the engine with the token: it decides whether the goal is reached.
+    ``args.session_spec`` ({target, accounts: [{name, flow_id}]}), if set, is too: the sessions the token may use."""
     from blackwall import security
     plan = build_plan(args)
     reap_stale_sockdirs()

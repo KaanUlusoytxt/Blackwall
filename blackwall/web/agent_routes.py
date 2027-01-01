@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from blackwall import agentpolicy, config, project, proof, security
+from blackwall import agentpolicy, config, db, hostguard, hunt_login, netguard, project, proof, security
 from blackwall.web.common import TwoLanguageError, _agent_may_read_flow, _url_host, other_project
 
 router = APIRouter()
@@ -59,10 +59,34 @@ class GoalSpec(BaseModel):
     pattern: Optional[str] = Field(None, max_length=2000)
 
 
+class SessionFlow(BaseModel):
+    name: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,20}$")
+    flow_id: int = Field(..., ge=1)
+
+
+class SessionSpec(BaseModel):
+    """What ``blackwall hunt --session`` binds to its token (agentpolicy/accounts.py). An empty list: a hunt without one."""
+    target: str = Field(..., min_length=1, max_length=2000)
+    accounts: list[SessionFlow] = Field(default_factory=list, max_length=agentpolicy.accounts.MAX_ACCOUNTS)
+
+
 class TokenIn(BaseModel):
     label: str = ""
     budget: Optional[BudgetIn] = None
     goal: Optional[GoalSpec] = None
+    sessions: Optional[SessionSpec] = None
+
+
+def _bind_sessions(key: str, label: str, spec: SessionSpec) -> None:
+    """Check the sessions as the token itself: in its scope, on its budget, in its audit log. ValueError, BudgetExceeded: why not."""
+    def work():
+        netguard.agent_ctx.set(True)
+        db.flow_owner.set(agentpolicy.owner_key(key, label))
+        agentpolicy.current.set((key, label))
+        hostguard.begin_call()
+        with project.bound():
+            hunt_login.bind(key, spec.target, [(a.name, a.flow_id) for a in spec.accounts])
+    contextvars.copy_context().run(work)
 
 
 @router.post("/api/agent/tokens")
@@ -77,7 +101,18 @@ def api_agent_token_mint(body: TokenIn):
         raise HTTPException(409, str(exc))
     if body.goal:
         agentpolicy.goals.set_goal(t["id"], body.goal.target, body.goal.pattern)
-    return t | {"run_id": t["id"], "budget": agentpolicy.effective_budget(t["id"])}
+    bound = {}
+    if body.sessions:
+        agentpolicy.accounts.close(t["id"])
+        try:
+            _bind_sessions(t["id"], t["id"], body.sessions)
+        except BaseException as exc:
+            security.revoke_minted(t["id"])
+            if isinstance(exc, (ValueError, agentpolicy.BudgetExceeded)):
+                raise HTTPException(400, str(exc))
+            raise
+        bound = {"sessions": [a.model_dump() for a in body.sessions.accounts]}
+    return t | {"run_id": t["id"], "budget": agentpolicy.effective_budget(t["id"])} | bound
 
 
 @router.get("/api/agent/tokens")
@@ -584,8 +619,7 @@ def _inconclusive(reason: str) -> dict:
 def _session_row(fid: int, f: dict, prim, in_scope):
     """The History flow a retest takes its fresh session from: it exists, its host is in scope (for an agent an
     out-of-scope flow is as absent as an unknown id) and it is on the origin of the finding's own request."""
-    rows = proof.load_flows([fid])
-    r = rows.get(fid)
+    r = agentpolicy.accounts.session_row(fid, proof.load_flows([fid]).get(fid))
     if r is None or not in_scope(str(r["host"]).lower()) or not _agent_may_read_flow(dict(r)):
         raise HTTPException(404, f"session_from_flow_id={fid}: no such flow in History")
     want = (str(prim["scheme"]).lower(), str(prim["host"]).lower(), int(prim["port"]))

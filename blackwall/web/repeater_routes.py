@@ -48,6 +48,9 @@ class RepeaterRequest(BaseModel):
     # the scope (Host header injection test; audited). Excluded, loopback, Blackwall's own and internal names stay
     # refused whatever this says (hostguard).
     allow_foreign_host: bool = False
+    # A HUNT's calls only: the History request whose session headers the engine adds to ``headers``
+    # (agentpolicy/accounts.py: the values stay here, the agent's process never gets them).
+    session_from_flow_id: Optional[int] = None
 
 
 def _host_info(pre: Optional["hostguard.Verdict"]) -> dict:
@@ -172,6 +175,8 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
     detail = _recorded(store)
     if detail["id"] is None:
         agentpolicy.goals.note_lost([dict(method=method, url=target, req_headers=sent_headers, req_body=body)], started)
+    if target.startswith("/"):
+        agentpolicy.accounts.learn(method, origin + target, sent_headers, body, status, resp_headers)
     detail["session_notes"] = notes
     try:                                                      # as httpsend.render_sent shows it
         detail["sent_raw"] = wire.decode("utf-8")
@@ -308,9 +313,10 @@ def _hop_flow(resp: httpx.Response) -> dict:
 
 
 def _repeater_send(reqdata: RepeaterRequest, source: str = "repeater"):
+    reqdata, borrowed = agentpolicy.accounts.with_session(reqdata, reqdata.url or "")
     plan = _repeater_plan(reqdata)
     if plan["verbatim"]:
-        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"], plan.get("body"), source)
+        return _repeater_send_verbatim(plan["reqdata"], plan["reasons"], plan.get("body"), source) | borrowed
     method, url, headers, body = plan["method"], plan["url"], plan["headers"], plan["body"]
 
     try:
@@ -406,7 +412,7 @@ def _repeater_send(reqdata: RepeaterRequest, source: str = "repeater"):
     detail["session_notes"] = notes
     detail["sent_raw"] = sent_raw
     detail.update(_host_info(pre))
-    return detail
+    return detail | borrowed
 
 
 # ---------------------------------------------------------------------------

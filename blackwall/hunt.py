@@ -136,13 +136,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"with --goal: when the agent ends without reaching it and enough of the budget is left, start again "
                         f"in a new conversation, up to N attempts in all (1 to {MAX_ATTEMPTS}, default {DEFAULT_ATTEMPTS}). "
                         "All limits are for the attempts together.")
+    p.add_argument("--session", action="append", metavar="NAME=FLOW",
+                   help="an account the agent may use, logged in by you: a short name and the number of a request in History that "
+                        "you made with it (a GET of a page only a logged-in user gets). Give it twice for two accounts. The agent "
+                        "gets the name and the number, never the cookie. Use test accounts only.")
     return p
 
 
 def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: float | None = DEFAULT_MAX_USD,
                   max_minutes: float = DEFAULT_MAX_MINUTES, auth: str = "api-key",
                   goal: str | None = None, goal_pattern: str | None = None,
-                  attempts: int = DEFAULT_ATTEMPTS, provider: str = "") -> list[str]:
+                  attempts: int = DEFAULT_ATTEMPTS, provider: str = "", sessions: list[dict] | None = None) -> list[str]:
     """The command run inside the cage (the interface part 2, ``hunt_agent``, implements). ``out`` is the
     agent's writable work directory."""
     cmd = [sys.executable, "-m", AGENT_MODULE, "--target", url, "--model", model,
@@ -155,6 +159,8 @@ def agent_command(url: str, model: str, max_turns: int, out: Path, max_usd: floa
         cmd += ["--attempts", str(attempts)]
     if goal_pattern:
         cmd.append(f"--goal-pattern={goal_pattern}")
+    for s in sessions or ():
+        cmd.append(f"--session={s['name']}={s['flow_id']}")
     return cmd
 
 
@@ -524,6 +530,24 @@ def _resolve_goal(args: argparse.Namespace) -> tuple[str | None, str | None]:
     return goal, pattern
 
 
+def _resolve_sessions(args: argparse.Namespace) -> list[dict]:
+    """``--session NAME=FLOW`` as [{name, flow_id}], or CageError. What the requests are worth is for the engine to check
+    (``hunt_login.bind``). A wrong value is not repeated: it could be a pasted cookie."""
+    from blackwall.agentpolicy.accounts import MAX_ACCOUNTS, NAME
+    out: list[dict] = []
+    for text in args.session or ():
+        name, _, flow = text.partition("=")
+        if not NAME.fullmatch(name) or not re.fullmatch(r"[1-9][0-9]{0,17}", flow):
+            raise cage.CageError("--session needs NAME=FLOW: a name of up to 20 letters, digits, - or _ and the number of a request "
+                                 "in History, such as A=1234")
+        if any(s["name"] == name or s["flow_id"] == int(flow) for s in out):
+            raise cage.CageError("--session: two accounts need two names and two requests")
+        out.append({"name": name, "flow_id": int(flow)})
+    if len(out) > MAX_ACCOUNTS:
+        raise cage.CageError(f"--session: at most {MAX_ACCOUNTS} accounts")
+    return out
+
+
 def run_hunt(args: argparse.Namespace) -> int:
     from blackwall import __version__, security
 
@@ -539,6 +563,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         attempts = resolve_attempts(args.attempts, goal)
     except ValueError as exc:
         raise cage.CageError(str(exc))
+    sessions = _resolve_sessions(args)
     _note_approvals(engine, security.read_token_file())
 
     run_dir = make_run_dir(args.out, host)
@@ -555,6 +580,8 @@ def run_hunt(args: argparse.Namespace) -> int:
     if goal:
         red = _redactor()
         run |= {"goal": red.prose(goal), "goal_pattern": red.prose(goal_pattern) if goal_pattern else None}
+    if sessions:
+        run["sessions"] = sessions
     _write_json(run_dir / "run.json", run)
 
     # No --ro of the repo root: in a checkout that is also the data dir. The package and the venv are bound by
@@ -573,7 +600,7 @@ def run_hunt(args: argparse.Namespace) -> int:
         "--label", f"hunt-{host}-{time.strftime('%Y%m%d-%H%M%S')}",
         "--max-requests", str(args.max_requests), "--max-minutes", str(args.max_minutes),
         "--", *agent_command(args.url, args.model, args.max_turns, work_dir, max_usd, args.max_minutes, auth,
-                             goal, goal_pattern, attempts, *([prov.name] if prov else []))])
+                             goal, goal_pattern, attempts, prov.name if prov else "", sessions)])
     if cage_args.cmd[:1] == ["--"]:          # (cage.main strips it after parsing; launch() expects it gone)
         cage_args.cmd = cage_args.cmd[1:]
     cage_args.deadline_s = args.max_minutes * 60 + DEADLINE_GRACE_S     # an agent that hangs cannot stop itself
@@ -585,6 +612,7 @@ def run_hunt(args: argparse.Namespace) -> int:
     cage_args.gate_max_requests = args.max_turns * GATE_REQUESTS_PER_TURN + GATE_REQUESTS_EXTRA
     cage_args.gate_max_bytes = GATE_MAX_BYTES
     cage_args.goal_spec = {"target": args.url, "pattern": goal_pattern} if goal else None
+    cage_args.session_spec = {"target": args.url, "accounts": sessions}     # (an empty list too: then it uses no session of the user's)
     cage_args.gate_log = str(run_dir / "model-gate.log")
     if cage_args.gate_model is None:
         print(f"blackwall hunt: {args.model} is an alias: the model gate cannot hold the run to one model "
@@ -595,6 +623,11 @@ def run_hunt(args: argparse.Namespace) -> int:
               "and sessions and personal data in them", file=sys.stderr)
         if not price:
             print(f"blackwall hunt: warning: no price is known for {args.model}: this run has no cost limit", file=sys.stderr)
+
+    if sessions:
+        print(f"blackwall hunt: warning: the agent acts as {' and '.join(s['name'] for s in sessions)} and can change or delete what "
+              "these accounts can: use test accounts only. The pages it reads, with the personal data in them, go to the model.",
+              file=sys.stderr)
 
     if auth == "subscription" and not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
         _warn_login_expiry(args.max_minutes)

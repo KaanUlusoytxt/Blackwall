@@ -155,8 +155,10 @@ def run_race(
         for e, item in zip(entries, items):
             if e["session_from_flow_id"] is not None:
                 got, skipped = _session_from_flow(c, e["session_from_flow_id"], e["url"], item["headers"])
-                item["headers"] = item["headers"] + got
-                borrowed_names |= {k.lower() for k, _ in got}
+                if got is None:
+                    item["session_from_flow_id"] = e["session_from_flow_id"]
+                item["headers"] = item["headers"] + (got or [])
+                borrowed_names |= {k.lower() for k, _ in got or ()}
                 bot_skipped |= set(skipped)
         payload: dict[str, Any] = {
             "host": _url_host(entries[0]["url"]), "port": target[2], "tls": target[0] == "https",
@@ -168,6 +170,8 @@ def run_race(
         r = c.post("/api/race/run", json=payload)
         engine._raise_for(r)
         data = r.json()
+    borrowed_names |= set(data.get("session_headers_from_flow") or ())
+    bot_skipped |= set(data.get("cookies_skipped_bot_check") or ())
     out = _race_result(data, http_version, len(items) * copies, max_body_chars, keep_headers, reveal_set_cookie)
     if as_json:
         out["body_encoded_as_json"] = True

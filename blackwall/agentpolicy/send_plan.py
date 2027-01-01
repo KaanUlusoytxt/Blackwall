@@ -7,6 +7,7 @@ import uuid
 from typing import Optional
 from urllib.parse import urlsplit
 
+from blackwall.agentpolicy.accounts import mine, with_session
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
 from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen, hide, inspect
 from blackwall.agentpolicy.facts import (
@@ -29,6 +30,9 @@ class _Extras:
 
     def __init__(self, tool: str, jar, follow: bool = False, plugins_run: bool = True) -> None:
         from blackwall import config, db, plugins, session
+        if jar and mine() is not None:
+            raise RuleRefused("use_jar: a hunt does not use the cookies of Blackwall's cookie jar, they are the user's. Use "
+                              "session_from_flow_id")
         self.tool, self.follow, self.cfg = tool, follow, config.load()
         self.rows, self.jar = [], session.jar_applies(self.cfg, tool, jar)
         if self.jar:
@@ -122,7 +126,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     """(cost, facts, summary) of a Repeater call, from the engine's own plan (verbatim path or httpx)."""
     from fastapi import HTTPException
     from blackwall import config, db, hostguard, httpsend, rawrequest
-    eng = _engine()
+    eng, session_flow = _engine(), m.session_from_flow_id
+    m, _ = with_session(m, m.url or "", use=False)
     try:
         plan = eng._repeater_plan(m)
     except HTTPException as exc:
@@ -190,7 +195,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
     summ = {"connect": f0["connect"], "method": f0["method"], "url": _url_summary(m.url or m.target or ""),
             "headers": sorted({str(h[0]) for h in (m.headers or []) if h})[:20], "body_bytes": f0["body"],
             "verbatim": bool(plan["verbatim"]), "follow_redirects": m.follow_redirects,
-            **({"use_jar": True} if m.use_jar and not plan["verbatim"] else {})}
+            **({"use_jar": True} if m.use_jar and not plan["verbatim"] else {}),
+            **({"session_from_flow_id": session_flow} if session_flow is not None else {})}
     return cost, facts, summ
 
 
@@ -328,7 +334,9 @@ AGENT_MAX_RACE = 30           # most requests an agent's race sends at once, cop
 
 
 def _plan_race(m) -> tuple[int, list[dict], dict]:
-    eng = _engine()
+    from blackwall.web import raw_routes
+    eng, sessions = _engine(), sorted({i.session_from_flow_id for i in m.requests or () if i.session_from_flow_id is not None})
+    m, _ = raw_routes._race_sessions(m, use=False)
     try:
         texts, _parsed, single, copies = eng._race_plan(m)
     except (ValueError, TypeError, AttributeError) as exc:
@@ -356,7 +364,8 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
     if copies > 1:                                      # the single request is sent ``copies`` times
         facts = [dict(f) for f in facts for _ in range(copies)]
     summ = {"connect": connect, "groups": len(texts), "copies": copies, "sync_mode": m.sync_mode,
-            "payload_count": len([v for v in m.payloads if v != ""]), **({"use_jar": True} if m.use_jar else {})}
+            "payload_count": len([v for v in m.payloads if v != ""]), **({"use_jar": True} if m.use_jar else {}),
+            **({"session_from_flow_id": sessions} if sessions else {})}
     return cost, facts, summ
 AGENT_MAX_DELAY_MS = 5000         # longest pause an agent crawl / discovery / intruder may ask between requests (more is refused)
 

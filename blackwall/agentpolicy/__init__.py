@@ -96,7 +96,7 @@ from blackwall.agentpolicy.audit import (
     audit_extra, audit_host, audit_replays, note_out_of_scope, AUDIT_SCHEMA, _schema_ready, _ensure_schema, _audit_insert,
     _insert_row, _audit_update, audit_rows, refused_names,
 )
-from blackwall.agentpolicy import goals
+from blackwall.agentpolicy import accounts, goals
 from blackwall.agentpolicy.gate import (
     _refuse, _short, _out_of_scope, _more_budget, stop_overdue, _decide, _nothing_sent, handle,
 )

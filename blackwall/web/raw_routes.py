@@ -537,6 +537,7 @@ class RaceItem(BaseModel):
     path: str = "/"                     # the request target, from its "/" on
     headers: list[tuple[str, str]] = Field(default_factory=list)
     body_base64: Optional[str] = None
+    session_from_flow_id: Optional[int] = None      # a hunt's calls only, see RepeaterRequest
 
 
 class RaceRequest(BaseModel):
@@ -667,6 +668,16 @@ def _race_target(reqdata: "RaceRequest") -> tuple[str, str, int]:
     return scheme, raw._unbracket(host), port or (443 if scheme == "https" else 80)
 
 
+def _race_sessions(reqdata: "RaceRequest", use: bool = True) -> tuple["RaceRequest", dict]:
+    """``accounts.with_session`` for the requests of a race that name one."""
+    if all(i.session_from_flow_id is None for i in reqdata.requests or ()):
+        return reqdata, {}
+    scheme, host, port = _race_target(reqdata)
+    got = [agentpolicy.accounts.with_session(i, _race_url(scheme, host, port, i.path), use) for i in reqdata.requests]
+    return (reqdata.model_copy(update={"requests": [i for i, _ in got]}),
+            {k: sorted({n for _, says in got for n in says.get(k, ())}) for k in ("session_headers_from_flow", "cookies_skipped_bot_check")})
+
+
 RACE_KEEP = 1024 * 1024         # bytes of one answer an agent's race reads for History (which keeps MAX_STORED_BODY of its body)
 RACE_MAX_SAMPLES = 5            # answers an agent gets in full
 RACE_MAX_WAIT = 45.0            # seconds an agent's race waits for the rate limit of its host
@@ -787,6 +798,8 @@ def _race_record(result: dict, sent: list[dict]) -> None:
     stored = False
     try:
         flows = [_race_flow(sent[r["index"]], r, started, result.get("lead_ms") or 0.0) for r in out]
+        for f in flows:
+            agentpolicy.accounts.learn(f["method"], f["url"], f["req_headers"], f["req_body"], f["status_code"], f["resp_headers"], sure=False)
         _race_compare(out)
         detail = _recorded(store)
         stored = detail["id"] is not None
@@ -858,6 +871,7 @@ async def _race_run(reqdata: RaceRequest) -> dict:
     if not (1 <= port <= 65535):
         raise HTTPException(400, "port 1-65535 arası olmalı")
 
+    reqdata, borrowed = await asyncio.to_thread(_race_sessions, reqdata)
     try:
         texts, parsed, single, copies = _race_plan(reqdata)
     except ValueError as exc:
@@ -945,7 +959,7 @@ async def _race_run(reqdata: RaceRequest) -> dict:
     result["session_notes"] = jar_notes
     result["sent_request"] = sep.join(shown)
     result["sent_request_hex"] = raw.hexdump(result["sent_request"].encode("latin-1", "replace"))
-    return result
+    return result | borrowed
 
 
 def _render_h2_request(method, path, authority, headers, body: Optional[bytes]) -> str:

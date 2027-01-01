@@ -12,6 +12,7 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 from blackwall import config, project, security
+from blackwall.agentpolicy.accounts import held, hidden
 from blackwall.agentpolicy.approvals import _approval_for, _prune_approvals, _sweep, fingerprint
 from blackwall.agentpolicy.audit import _audit_insert, _audit_update
 from blackwall.agentpolicy.base import APPROVAL_TTL, BadArgs, CATEGORIES, MAX_PENDING_PER_TOKEN, OUT_OF_SCOPE, RuleRefused, clean_text, policy
@@ -274,6 +275,14 @@ async def handle(request, call_next, key: str, label: str = ""):
         await asyncio.to_thread(_audit_insert, row)
         return _refuse(403, msg)
     tool, quiet = r
+    if tool.startswith("browser_") and held(key) is not None:          # its profiles hold what the user logged in to
+        run.blocked += 1
+        msg = ("The shared browser windows are not open to a hunt: they can hold the user's sessions. Use browse_page. Nothing was "
+               "sent.")
+        row = {"ts": t0, "run_id": label, "tool": tool, "method": method, "path": path, "summary": {"token": key},
+               "decision": "denied", "reason": msg, "status": 403}
+        await asyncio.to_thread(_audit_insert, row)
+        return _refuse(403, msg)
     quiet = quiet or (tool == "get_history" and request.url.query == "limit=1")   # MCP health check
     async def busy():
         msg = f"{Busy()} Nothing was sent."
@@ -412,6 +421,7 @@ async def handle(request, call_next, key: str, label: str = ""):
         why = redact(_json(data).get("detail", "forbidden by engine (scope)"), 300)
     elif resp.status_code >= 400:
         why = redact(_json(data).get("detail", f"HTTP {resp.status_code}"), 300)
+    why = hidden(held(key), why)
     try:
         if row_id is None and final != "allowed":
             row_id = await asyncio.to_thread(_audit_insert, row)

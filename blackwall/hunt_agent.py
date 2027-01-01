@@ -1395,6 +1395,7 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
         f"- Target: {target}",
         f"- Stop reason: **{result['stop_reason']}**" + (f" ({result['error']})" if result["error"] else ""),
         f"- Turns: {result['turns']}",
+        *(f"- Account {s['name']}: the session of request {s['flow_id']}" for s in result.get("sessions") or ()),
         *([f"- Continued after stopping without finish(): {result['continuations']} time(s)"] if result.get("continuations") else []),
         *(["- **The target gave no answer at the end of the run.** Check that it is up: a request of the run may have been the "
            "cause. What was not tested by then is not covered."] if result.get("target_down") else []),
@@ -1480,6 +1481,9 @@ async def _drive(args, query_fn, state, findings, transcript, redactor, counts) 
     goal = getattr(args, "goal", None)
     prompt = (f"Target: {args.target}\nTest this target for vulnerabilities as described in your "
               f"instructions. Record findings with record_finding (with a proof) and call finish when done.")
+    if accounts := getattr(args, "session", None):
+        prompt += ("\nThe operator logged in for you. Use these sessions by the number of their request (the cookies themselves are "
+                   "not shown to you):\n" + "\n".join(f"account {name}: session_from_flow_id={flow}" for name, flow in accounts))
     if goal:
         prompt += "\n" + goal_prompt(goal, getattr(args, "goal_pattern", None))
     attempts = resolve_attempts(getattr(args, "attempts", None), goal)
@@ -1698,6 +1702,8 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     }
     if state.target_down:
         result["target_down"] = True
+    if accounts := getattr(args, "session", None):
+        result["sessions"] = [{"name": name, "flow_id": flow} for name, flow in accounts]
     if state.provider:
         result |= {"provider": state.provider.name, "model": args.model,
                    "cost_kind": "estimate" if state.cost is not None else "unknown"}
@@ -1739,6 +1745,11 @@ def _auth_mode(text: str) -> str:
     raise argparse.ArgumentTypeError("invalid --auth value (choose from api-key)")
 
 
+def _session(text: str) -> tuple[str, int]:
+    name, _, flow = text.partition("=")
+    return name, int(flow)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m blackwall.hunt_agent",
                                 description="Unattended web-security agent (runs inside blackwall cage).")
@@ -1757,6 +1768,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="regex the engine must match in the goal evidence (optional; only with --goal)")
     p.add_argument("--attempts", type=int, default=None, metavar="N",
                    help=f"attempts at the goal, 1 to {MAX_ATTEMPTS} (default {DEFAULT_ATTEMPTS}; only with --goal)")
+    p.add_argument("--session", type=_session, action="append", metavar="NAME=FLOW", help="an account the operator logged in")
     return p.parse_args(argv)
 
 

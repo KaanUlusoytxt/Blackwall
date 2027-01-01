@@ -239,7 +239,7 @@ async def _guard(request: Request, call_next):
         netguard.agent_ctx.set(True)
         db.flow_owner.set(agentpolicy.owner_key(key, label))   # every flow this call writes: token (+ run) is its owner
         try:
-            resp = await agentpolicy.handle(request, call_next, key, label)
+            resp = await agentpolicy.accounts.hidden_answer(key, agentpolicy.handle(request, call_next, key, label))
         except sqlite3.Error as exc:            # its audit row could not be written: nothing was sent
             resp = _storage_error(request, exc)
     else:
@@ -485,4 +485,5 @@ AGENT_MODELS: dict[str, type] = {
     "goal_check": agent_routes.GoalIn,
 }
 AGENT_MODELS.update({"crawl": CrawlIn, "discover_content": DiscoverIn, "browse_page": browse_routes.BrowseIn})
-security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid), agentpolicy.goals.drop(tid)))
+security.on_token_end(lambda tid: (agentpolicy.cancel_jobs(tid), agentpolicy.drop_run(tid), agentpolicy.goals.drop(tid),
+                                     agentpolicy.accounts.end(tid)))

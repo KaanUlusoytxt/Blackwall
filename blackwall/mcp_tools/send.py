@@ -15,41 +15,25 @@ from blackwall.mcp_tools.render import (
 )
 
 
-def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> tuple[list[list[str]], list[str]]:
-    """(session headers, names of the bot-check cookies left out) of History flow ``flow_id``: its
-    Cookie, Authorization and CSRF/XSRF headers (the same rule as run_authz's low_from_flow_id),
-    minus the names the caller typed. The flow must be on the SAME origin (scheme + host + port)
-    as ``url``: a session never goes to another host. The allow-list is checked by the caller's
-    send loop as usual. Bot-check cookies (cf_clearance, datadome, _abck, ...) are left out of
-    the borrowed Cookie header by the same filter as browser_open's hand-over
-    (``agentbrowser.handoff_cookies``). run_authz's low_from_flow_id / priv_from_flow_id do NOT
-    filter: an authz verdict compares whole sessions, so they replay the session as recorded."""
-    from blackwall import agentbrowser, authz
+def _session_from_flow(c, flow_id: int, url: str, typed: list[list[str]]) -> tuple[Optional[list[list[str]]], list[str]]:
+    """(session headers, names of the bot-check cookies left out) of History flow ``flow_id`` by
+    ``authz.borrowed_session``, minus the names the caller typed. The allow-list is checked by the
+    caller's send loop as usual. (None, []): a hunt, whose sessions stay in the engine: the caller passes
+    the id on, and the engine adds the headers and names them. run_authz's low_from_flow_id /
+    priv_from_flow_id do NOT leave bot-check cookies out: an authz verdict compares whole sessions, so
+    they replay the session as recorded."""
+    from blackwall import authz
     r = c.get(f"/api/flows/{flow_id}")
     if r.status_code == 404:
         raise ValueError(f"session_from_flow_id={flow_id}: no such flow in History")
     engine._raise_for(r)
     f = r.json()
-    src = f.get("url", "")
-    if not _origin(url)[1] or _origin(src) != _origin(url):
-        s, h, p = _origin(src)
-        raise ValueError(f"session_from_flow_id={flow_id} is on another origin ({s}://{h}:{p}) than the "
-                         f"target {url}: a session is never sent to another host")
-    engine._require_allowed(_url_host(src))
-    got = authz.extract_session_headers([(k, v) for k, v in f.get("req_headers") or []])
-    if not got:
-        raise ValueError(f"session_from_flow_id={flow_id}: the flow carries no Cookie/Authorization/CSRF header")
-    names = {k.lower() for k, _ in typed}
-    cookies = [v for k, v in got if k.lower() == "cookie"] if "cookie" not in names else []
-    kept, skipped = agentbrowser.handoff_cookies(cookies) if cookies else ([], [])
-    if skipped:      # the Cookie header(s) rebuilt without them; untouched when there is nothing to leave out
-        got = [(k, v) for k, v in got if k.lower() != "cookie"]
-        if kept:
-            got.append(("Cookie", "; ".join(f"{n}={v}" for n, v in kept)))
-        if not got:
-            raise ValueError(f"session_from_flow_id={flow_id}: the flow carries only bot-check cookies "
-                             f"({', '.join(skipped)}), which are never handed over")
-    return [[k, v] for k, v in got if k.lower() not in names], skipped
+    if f.get("session_by_engine"):
+        return None, []
+    got, skipped = authz.borrowed_session(flow_id, f.get("url", ""), [(k, v) for k, v in f.get("req_headers") or []], url,
+                                          {k.lower() for k, _ in typed})
+    engine._require_allowed(_url_host(f.get("url", "")))
+    return [[k, v] for k, v in got], skipped
 
 
 def _header(pairs, name: str) -> str:
@@ -202,7 +186,8 @@ def send_request(
     engine._check_blackwall_running()
     cur_url, cur_method, cur_body, cur_b64 = url, method, body, body_base64
     redirects: list[str] = []
-    borrowed: list[list[str]] = []
+    borrowed: Optional[list[list[str]]] = []
+    borrowed_names: set[str] = set()
     bot_skipped: list[str] = []
     dropped: list[str] = []
     dropped_typed: set[str] = set()
@@ -210,13 +195,14 @@ def send_request(
     with engine._client() as c:
         if session_from_flow_id is not None:
             borrowed, bot_skipped = _session_from_flow(c, session_from_flow_id, url, header_pairs)
+            borrowed_names = {k.lower() for k, _ in borrowed or ()}
         while True:
             same_origin = _origin(cur_url) == _origin(url)
             payload: dict[str, Any] = {
                 "method": cur_method,
                 "url": cur_url,
                 # a redirect left the first origin: every session header stays behind
-                "headers": header_pairs + borrowed if same_origin else portable,
+                "headers": header_pairs + (borrowed or []) if same_origin else portable,
                 "body_text": cur_body,
                 "body_base64": cur_b64,
                 "verify_tls": verify_tls,
@@ -227,6 +213,8 @@ def send_request(
             }
             if allow_foreign_host:
                 payload["allow_foreign_host"] = True
+            if borrowed is None and same_origin:
+                payload["session_from_flow_id"] = session_from_flow_id
             try:
                 engine._require_allowed(_url_host(cur_url))
                 r = c.post("/api/repeater/send", json=payload)
@@ -245,9 +233,11 @@ def send_request(
                 not_followed = {"url": redirects.pop(), "reason": str(answer["error"])}
                 break
             f = answer
+            borrowed_names |= set(f.get("session_headers_from_flow") or ())
+            bot_skipped = bot_skipped or f.get("cookies_skipped_bot_check") or []
             if f.get("project_changed"):        # the rest of the chain would go out in, and be stored in, another project
                 break
-            if not same_origin and (borrowed or typed_session):
+            if not same_origin and (borrowed or borrowed_names or typed_session):
                 dropped.append(cur_url)
                 dropped_typed |= typed_session
             loc = _header(f.get("resp_headers", []), "location")
@@ -282,7 +272,7 @@ def send_request(
                                f"there is no flow_id (and no evidence): {f['not_stored']}. Do not repeat a state-changing "
                                "request because of this")
     if session_from_flow_id is not None:
-        extra["session_headers_from_flow"] = sorted({k.lower() for k, _ in borrowed})
+        extra["session_headers_from_flow"] = sorted(borrowed_names)
         extra["cookies_skipped_bot_check"] = bot_skipped
     if dropped:
         extra["session_headers_dropped_on_redirect"] = dropped

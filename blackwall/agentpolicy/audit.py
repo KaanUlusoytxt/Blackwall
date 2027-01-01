@@ -8,19 +8,21 @@ import time
 from typing import Optional
 
 from blackwall import config, db
+from blackwall.agentpolicy.accounts import held, hidden
 from blackwall.agentpolicy.base import OUT_OF_SCOPE, clean_text
 from blackwall.agentpolicy.masking import redact
 from blackwall.agentpolicy.runs import _runs, current, note
 
 
-def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None) -> None:
-    """One audit row for the extra requests ``charge_extra`` charged for one piece of work (one macro run)."""
+def audit_extra(tool: str, what: str, sent: int, refused: Optional[str] = None, kind: str = "macro") -> None:
+    """One audit row for the extra requests ``charge_extra`` charged for one piece of work (one macro run, one login check
+    of a hunt's ``session``)."""
     cur = current.get()
     if cur is None or not (sent or refused):
         return
     key, label = cur
     _audit_insert({"ts": time.time(), "run_id": label or key, "tool": tool, "method": "-", "path": "-",
-                   "summary": {"macro": clean_text(what, 80), "token": key},
+                   "summary": {kind: clean_text(what, 80), "token": key},
                    "decision": "blocked-budget" if refused else "allowed", "reason": refused,
                    "requests": sent, "status": None})
 
@@ -97,6 +99,8 @@ def _ensure_schema(conn, force: bool = False) -> None:
 
 
 def _audit_insert(row: dict) -> int:
+    accounts = held(row["summary"].get("token") or "")
+    row = {**row, **{k: hidden(accounts, row.get(k)) for k in ("summary", "reason")}}
     conn = db.connect()
     try:
         try:

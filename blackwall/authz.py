@@ -365,6 +365,44 @@ def extract_session_headers(headers, names=None, csrf_patterns=None) -> list[tup
     return [(k, v) for k, v in headers if k.lower() in want or rx.search(k)]
 
 
+def origin_of(url: str) -> tuple[str, str, Optional[int]]:
+    """(scheme, host, port) a URL is sent to; ("", "", None) when it cannot be read."""
+    import httpx
+    from blackwall import config
+    try:
+        u = httpx.URL(url)
+        scheme = (u.scheme or "").lower()
+        return scheme, config.canon_host(u.host or ""), u.port or {"http": 80, "https": 443}.get(scheme)
+    except Exception:  # noqa: BLE001 - reading the host of http://xn--/ raises too
+        return "", "", None
+
+
+def borrowed_session(flow_id: int, src: str, headers, url: str, typed=()) -> tuple[list[tuple[str, str]], list[str]]:
+    """(session headers, names of the bot-check cookies left out) that a request to ``url`` takes from History flow
+    ``flow_id`` (``session_from_flow_id``: its URL ``src``, its request ``headers``): Cookie, Authorization and CSRF/XSRF,
+    the same rule as run_authz's low_from_flow_id, minus the names ``typed`` by the caller (lower case). Only on the SAME
+    origin: a session never goes to another host. Bot-check cookies (cf_clearance, datadome, _abck, ...) are left out by
+    the filter of browser_open's hand-over (``agentbrowser.handoff_cookies``). ValueError: why there is none."""
+    from blackwall import agentbrowser
+    if not origin_of(url)[1] or origin_of(src) != origin_of(url):
+        s, h, p = origin_of(src)
+        raise ValueError(f"session_from_flow_id={flow_id} is on another origin ({s}://{h}:{p}) than the "
+                         f"target {url}: a session is never sent to another host")
+    got = extract_session_headers(headers)
+    if not got:
+        raise ValueError(f"session_from_flow_id={flow_id}: the flow carries no Cookie/Authorization/CSRF header")
+    cookies = [v for k, v in got if k.lower() == "cookie"] if "cookie" not in typed else []
+    kept, skipped = agentbrowser.handoff_cookies(cookies) if cookies else ([], [])
+    if skipped:      # the Cookie header(s) rebuilt without them; untouched when there is nothing to leave out
+        got = [(k, v) for k, v in got if k.lower() != "cookie"]
+        if kept:
+            got.append(("Cookie", "; ".join(f"{n}={v}" for n, v in kept)))
+        if not got:
+            raise ValueError(f"session_from_flow_id={flow_id}: the flow carries only bot-check cookies "
+                             f"({', '.join(skipped)}), which are never handed over")
+    return [(k, v) for k, v in got if k.lower() not in typed], skipped
+
+
 def _body_kind(headers, body: bytes) -> str:
     """"json" (a JSON object body), "form" (application/x-www-form-urlencoded), "multipart" or ""."""
     ct = next((v for k, v in headers if k.lower() == "content-type"), "").lower()

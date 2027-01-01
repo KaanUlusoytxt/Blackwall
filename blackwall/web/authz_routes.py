@@ -110,15 +110,16 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
         conn.close()
 
 
-def _authz_session_flow(fid: int, body: AuthzIn):
+def _authz_session_flow(fid: int, body: AuthzIn, use: bool = True):
     """(row, host, request headers, session headers) of the History flow an authz session is taken from
     (``low_from_flow_id`` / ``priv_from_flow_id``): Cookie, Authorization and CSRF/XSRF headers by
-    ``low_header_names`` / ``csrf_patterns``, and the ``authz.credential_header`` ones (no replay keeps the original's). Out of an agent's scope it is as absent as an unknown id."""
+    ``low_header_names`` / ``csrf_patterns``, and the ``authz.credential_header`` ones (no replay keeps the original's). Out of an agent's scope it is as absent as an unknown id. ``use``: see ``accounts.session_row``."""
     conn = db.connect()
     try:
         r = db.get_flow_raw(conn, fid)
     finally:
         conn.close()
+    r = agentpolicy.accounts.session_row(fid, r, use)
     host = (httpx.URL(r["url"]).host or "").lower() if r is not None else ""
     if r is None or not _agent_may_read_flow(dict(r)):   # out of an agent's scope: as if absent
         raise HTTPException(404, "Akış bulunamadı")
@@ -183,7 +184,7 @@ async def api_authz(body: AuthzIn):
     except re.error as exc:
         raise bad_regex(exc, "Geçersiz CSRF deseni", "Invalid CSRF pattern")
     if body.low_from_flow_id is not None:
-        r, low_host, fh, got = _authz_session_flow(body.low_from_flow_id, body)
+        r, low_host, fh, got = await asyncio.to_thread(_authz_session_flow, body.low_from_flow_id, body)
         if not got and not low:
             raise HTTPException(400, "Akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
         typed = {k.lower() for k, _ in low}      # typed lines win over the flow's
@@ -197,7 +198,7 @@ async def api_authz(body: AuthzIn):
     priv_host = ""
     priv_csrf: list = []
     if body.priv_from_flow_id is not None:
-        r, priv_host, fh, priv = _authz_session_flow(body.priv_from_flow_id, body)
+        r, priv_host, fh, priv = await asyncio.to_thread(_authz_session_flow, body.priv_from_flow_id, body)
         priv_csrf = authz.body_csrf_fields(r["req_body"], fh, csrf_rx)
         if not priv:
             raise HTTPException(400, "priv_from_flow_id: akışta oturum header'ı (Cookie/Authorization/CSRF) bulunamadı")
@@ -262,6 +263,7 @@ async def api_authz(body: AuthzIn):
         if priv_host and (httpx.URL(b.url).host or "").lower() != priv_host:
             raise HTTPException(400, f"priv_from_flow_id host '{priv_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
+    bases = await asyncio.to_thread(agentpolicy.accounts.replayed, bases, priv)
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, agent=bool(netguard.agent_ctx.get()), low_member_of=members, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
