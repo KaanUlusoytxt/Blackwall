@@ -720,17 +720,17 @@ def _race_flow(sent: dict, row: dict, started_at: float, lead_ms: float) -> dict
     version, status, reason, headers, body = rawrequest.parse_response(data)
     size, least = len(body), False
     chunked = next((v for k, v in headers if k.lower() == "transfer-encoding"), "").strip().lower() == "chunked"
-    if row.get("response_truncated"):
-        start = rawrequest.dechunk_start(body) if chunked else None
+    plain = rawrequest.dechunk(body) if chunked else None       # (odd framing is left as it arrived, as in Repeater)
+    hunt = bool(agentpolicy.accounts.mine())                    # (but not for a hunt: a value of its accounts would be in pieces)
+    if row.get("response_truncated") or hunt and chunked and plain is None:
+        start = rawrequest.dechunk_start(body, hunt) if chunked else None
         if start is None:
             size += row["response_size"] - len(data)
         else:
             body, size, least = start, len(start), True
-    elif chunked:
-        plain = rawrequest.dechunk(body)            # (odd framing is left as it arrived, as in Repeater)
-        if plain is not None:
-            body = plain[0]
-            size = len(body)
+    elif plain is not None:
+        body = plain[0]
+        size = len(body)
     row["length"], row["body"] = (size, body) if data else (None, b"")
     if least:
         row["at_least"] = True
@@ -792,7 +792,7 @@ def _race_record(result: dict, sent: list[dict]) -> None:
         by_row = dict(zip((r["index"] for r in out), ids))
         samples = []
         for r in _race_samples(out):
-            flow = db.get_flow(conn, by_row[r["index"]])
+            flow = agentpolicy.accounts.hidden(agentpolicy.accounts.mine(), db.get_flow(conn, by_row[r["index"]]))     # (its note says where it is cut)
             samples.append({"index": r["index"], **{k: flow[k] for k in _SAMPLE_KEYS}})
         return {"id": ids[0], "ids": by_row, "samples": samples}
     stored = False
@@ -810,7 +810,9 @@ def _race_record(result: dict, sent: list[dict]) -> None:
         if stored:
             r["flow_id"] = detail["ids"][r["index"]]
         r["body_id"] = (r["body_id"] or "")[:12] or None
-        if len(r.get("response_base64") or "") > raw.RACE_BODY_CAP * 4 // 3 + 4:
+        if agentpolicy.accounts.mine():             # (the bytes as they arrived: see ``_race_flow``; its agent reads the samples)
+            r["response_base64"] = ""
+        elif len(r.get("response_base64") or "") > raw.RACE_BODY_CAP * 4 // 3 + 4:
             r.update(raw._stored(base64.b64decode(r["response_base64"])))
     if not stored:
         for s in detail["samples"]:

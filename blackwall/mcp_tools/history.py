@@ -186,8 +186,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     Real binary content (images, archives) is shown as "[binary N bytes]".
     A chunked request body the proxy captured is shown decoded, without its Transfer-Encoding header.
     When address and headers have more than 20000 characters, each is cut and says so.
-    In a hunt, a request that neither you nor an account of the run sent comes as an outline: address, parameter names, status, type,
-    sizes and "not_shown" (why). Ask the same address yourself.
+    In a hunt, a request of the user's that is not the one named for an account comes as an outline: address, parameter names, status,
+    type, sizes and "not_shown" (why). Ask the same address yourself (behind a login with session_from_flow_id).
 
     Args:
         flow_id: the flow id from get_history.

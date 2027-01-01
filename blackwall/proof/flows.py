@@ -341,11 +341,33 @@ def identity_only_variant(a, b) -> tuple[Optional[str], str]:
     return "identity header(s) differ: " + ", ".join(n.title() for n in names), ""
 
 
+def browser_of(row) -> str:
+    """The User-Agent of a request."""
+    return next((v for k, v in _headers_of(row) if k.lower() == "user-agent"), "")
+
+
+def without_browser(row) -> dict:
+    return {k: row[k] for k in row.keys()} | {"req_headers": json.dumps([h for h in _headers_of(row) if h[0].lower() != "user-agent"])}
+
+
+def own_browsers(proof: dict, rows: dict) -> bool:
+    """Does each identity of this access proof have a browser of its own? A hunt sends the session of an account with the User-Agent
+    it was recorded with (``accounts.dressed``). Once the hunt is over its accounts are not known any more, but no other proof was
+    recorded with a difference in it."""
+    cid = proof.get("control_flow_id")
+    return bool(proof["kind"] == "replay_marker" and not proof.get("reflection") and proof.get("owner_flow_id")
+                and (accounts.mine() or cid and browser_of(rows[proof["flow_id"]]) != browser_of(rows[cid])))
+
+
 def describe_diff(proof: dict, rows: dict) -> str:
     """Short text of how the control differs from the exploit request (for proof_result / the report)."""
     if not proof.get("control_flow_id"):
         return "no control: the exploit request carries no session (the owner's view without its session is the check)"
-    a, b = (accounts.undressed(rows[proof[k]], True) for k in ("flow_id", "control_flow_id"))
+    a, b = rows[proof["flow_id"]], rows[proof["control_flow_id"]]
+    if own_browsers(proof, rows):
+        others = [what for what, r in (("control", b), ("owner", rows[proof["owner_flow_id"]])) if browser_of(r) != browser_of(a)]
+        d, _ = identity_only_variant(without_browser(a), without_browser(b))
+        return _scrub((d or "") + (f"; other User-Agent than the exploit: {', '.join(others)}" if others else ""))
     ch, _ = one_param_variant(a, b)
     if ch:
         return _scrub(f"parameter {ch[0]}: {ch[1]!r} -> {ch[2]!r}")

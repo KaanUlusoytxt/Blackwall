@@ -209,8 +209,19 @@ def test_a_session_goes_with_the_browser_it_was_recorded_in(lab, bound):
     assert len(used) > 20 and {(s, want.get(s, want[ALICE])) for s, _ in used} == set(used), set(used)
     assert lab.site.who[ALICE] == "alice" and lab.site.who[BOB] == "bob"
     assert all(x.down is None for x in h.accounts)
-    _send(lab, "/open", a, headers=[["user-agent", "own"]])
-    assert _agent(lab.site.srv.requests[-1]) == "own"
+    for fid, own in ((a, "own"), (a, "Mozilla/5.0 (bo)"), (None, "Mozilla/5.0 (bo)")):         # (also when it is that of another account)
+        _send(lab, "/open", fid, headers=[["user-agent", own]])
+        assert _agent(lab.site.srv.requests[-1]) == own
+
+
+def test_a_dead_session_is_not_taken_for_a_living_one_by_its_browser(lab):
+    """The broken login of the second account goes out with its own User-Agent too: a page may be another one for each browser."""
+    lab.site.pages["/hello"] = lambda req: Srv.reply(f"<h1>Welcome</h1><p>{'Get it in the store' if b'Phone' in req else 'Shortcuts and downloads'}</p>".encode())
+    a, dead = lab.user(sid=ALICE, headers=[["User-Agent", "Desktop/1"]]), lab.user("/hello", "dead.00998877", headers=[["User-Agent", "Phone/1"]])
+    lab.site.srv.requests.clear()
+    r = lab.mint(a, dead)
+    assert r.status_code == 400 and "session B" in r.json()["detail"] and "same page without the session" in r.json()["detail"], r.text
+    assert {_agent(q) for q in lab.site.srv.requests if b"GET /hello" in q} == {"Phone/1"}
 
 
 def test_without_a_recorded_browser_nothing_is_added(lab):

@@ -38,19 +38,15 @@ def _sent(lab):
 
 # -- the user's own requests: an outline, and no replay -------------------------------------------------
 JSON = [["Content-Type", "application/json"]]
-# What a request of the user's can hold besides an account's session, each way with TOKEN in it: (path, cookie, method, more)
+# What a request of the user's can be that --session does not name: (path, cookie, method, more)
 OTHERS = {
-    "no login at all": ("/orders", "", "GET", {}), "another user": ("/orders", OTHER, "GET", {}),
+    "no login at all": ("/orders", "", "GET", {}), "another user": ("/orders", OTHER, "GET", {}), "the account itself": ("/orders", ALICE, "GET", {}),
     "a password": ("/login", ALICE, "POST", {"body_text": "user=admin&password=hunter2"}),
-    "a token next to it": ("/orders", ALICE, "GET", {"headers": [["Authorization", f"Bearer {TOKEN}"]]}),
-    "a header of the site's own": ("/orders", ALICE, "GET", {"headers": [["X-Acme", "1234"]]}),
-    "a cookie of another name": ("/orders", f"{ALICE}; acme={TOKEN}", "GET", {}),
-    "a token in the URL": (f"/orders?access_token={TOKEN}", ALICE, "GET", {})}
+    "another login next to it": ("/orders", ALICE, "GET", {"headers": [["Authorization", f"Bearer {TOKEN}"]]})}
 
 
 @pytest.mark.parametrize("what", OTHERS)
-def test_what_is_not_an_accounts_is_neither_read_nor_replayed(lab, what):
-    """With an account's cookie in it too: whoever else it was sent for."""
+def test_what_is_not_named_is_neither_read_nor_replayed(lab, what):
     path, sid, method, more = OTHERS[what]
     theirs, a = lab.user(path, sid, method, **more), lab.user(sid=ALICE)
     h = lab.start(a)
@@ -63,35 +59,28 @@ def test_what_is_not_an_accounts_is_neither_read_nor_replayed(lab, what):
     row = next(x for x in _authz(h, flow_ids=[theirs, own], low_from_flow_id=own)["rows"] if x["flow_id"] == theirs)
     assert row["skipped"] == accounts.NOT_REPLAYED and row["low"] is None           # (next to one of its own it is left out, and said so)
     assert b"/orders" not in _sent(lab) and b"/login" not in _sent(lab)
-    assert not any(v in g for g in h.got for v in (TOKEN, OTHER, ALICE, "hunter2", "1234"))
+    assert not any(v in g for g in h.got for v in (TOKEN, OTHER, ALICE, "hunter2"))
 
 
-def test_a_request_of_an_account_is_read_and_replayed_as_the_account_is_now(lab):
-    a = lab.user(sid=ALICE)
-    theirs = lab.user("/orders", f"{ALICE}; _ga=GA1.2.{TOKEN}; theme=dark", headers=[["Accept", "text/html"], ["Referer", f"http://x.test/?t={TOKEN}"]])
-    h = lab.start(a)
-    got = h.c.get(f"/api/flows/{theirs}").json()
-    assert "Account of alice" in got["resp_body"]["text"] and ["Accept", "text/html"] in got["req_headers"] and "not_shown" not in got
-    assert ["Referer", "http://x.test/?«hidden»"] in got["req_headers"] and not any(v in g for g in h.got for v in (TOKEN, ALICE))
-    _send(lab, "/renew", a), lab.site.srv.requests.clear()
-    job = _authz(h, flow_ids=[theirs], low_headers="Cookie: sid=x", unauth=False)
-    assert job["rows"][0]["orig_status"] == 200 and lab.seen()[0].startswith("new.") and ALICE not in lab.seen(), job
-
-
-def test_what_an_answer_to_an_account_sets_is_hidden_too(lab):
-    """The user's own request made the site renew the session: the new value is the account's, and it can stand in the page."""
-    renewed = {"/renew2": TOKEN, "/me": f"q{TOKEN}"}
-    for path in renewed:
-        lab.site.pages[path] = lambda req, v=renewed[path]: Srv.reply(f"<p>Account of alice</p><p>{v}</p>".encode(), extra=f"{HTML}Set-Cookie: sid={v}; Path=/\r\n") \
+def test_the_named_request_is_read_and_replayed_as_the_account_is_now(lab):
+    """Without a login in its address, and without the session that the site answered it with. Only this one: not the same request made again."""
+    def me(req):
+        new = "" if b"renewed=no" in req else TOKEN
+        return Srv.reply(f"<p>Account of alice</p><p>{new}</p>".encode(), extra=f"{HTML}{f'Set-Cookie: sid={new}; Path=/' if new else 'X-Y: 1'}\r\n") \
             if lab.site.who.get(lab.site.sid(req)) else Srv.reply(b"", "302 Found", "Location: /login\r\n")
-    theirs, a = lab.user("/renew2", ALICE), lab.user("/me", ALICE)
-    lab.site.pages["/me"] = lambda req: Srv.reply(b"<p>Account of alice</p>", extra=HTML) if lab.site.who.get(lab.site.sid(req)) else Srv.reply(
-        b"", "302 Found", "Location: /login\r\n")
+    lab.site.pages["/me"] = me
+    a, again = (lab.user(f"/me?access_token={JWT}&view=1", ALICE, headers=[["Accept", "text/html"]]) for _ in range(2))
+    lab.site.pages["/me"] = lambda req: me(req + b"renewed=no")
     h = lab.start(a)
-    for fid in (a, theirs):
-        assert h.c.get(f"/api/flows/{fid}").json()["resp_body"]["text"] == "<p>Account of alice</p><p>«session A»</p>"
-        assert not h.c.get("/api/flows", params={"body_q": TOKEN[2:12]}).json()["flows"]
-    assert not any(TOKEN in g for g in h.got)
+    got = h.c.get(f"/api/flows/{a}").json()
+    assert got["resp_body"]["text"] == "<p>Account of alice</p><p>«session A»</p>" and ["Accept", "text/html"] in got["req_headers"]
+    assert got["url"].endswith("/me?access_token=«session A»&view=1") and "not_shown" not in got
+    assert h.c.get(f"/api/flows/{again}").json()["outline"]
+    assert not h.c.get("/api/flows", params={"body_q": TOKEN[2:12]}).json()["flows"]
+    _send(lab, "/renew", a), lab.site.srv.requests.clear()
+    job = _authz(h, flow_ids=[a], low_headers="Cookie: sid=x", unauth=False)
+    assert job["rows"][0]["orig_status"] == 200 and lab.seen()[0].startswith("new.") and ALICE not in lab.seen(), job
+    assert not any(v in g for g in h.got for v in (TOKEN, ALICE, JWT))
 
 
 def test_a_run_over_a_whole_host_says_how_many_requests_of_the_users_it_left_out(lab):
@@ -248,7 +237,8 @@ def test_where_every_answer_renews_the_login_a_race_sends_two_requests_with_one(
 
     def claim(ids):
         return json.dumps(_claim(h, lab.site.origin + "/always", kind="timing", min_delay_s=1, **dict(zip(("baseline_flow_id", "flow_id", "double_flow_id"), ids))))
-    assert "in one run_race" in claim([_send(lab, f"/always?x={x}", a)["id"] for x in (0, 1, 2)])
+    said = claim([_send(lab, f"/always?x={x}", a)["id"] for x in (0, 1, 2)])
+    assert "in one run_race" in said and "lets a human approve that first; without it, record the finding without a proof" in said
     r = h.c.post("/api/race/run", json={"host": "127.0.0.1", "port": lab.site.srv.port, "requests": [{"path": f"/always?x={x}", "session_from_flow_id": a} for x in (0, 1, 2)]})
     ids = [s["id"] for s in sorted(r.json()["samples"], key=lambda s: s["index"])]
     assert "different values of an account" not in claim(ids)
@@ -257,7 +247,8 @@ def test_where_every_answer_renews_the_login_a_race_sends_two_requests_with_one(
 def test_one_account_is_not_two_people(lab):
     """replay_marker, the site renewed the session in between: the exploit, the control and the owner are told apart by their account."""
     lab.site.who[carol := "ca.99aa88bb77cc66dd"] = "carol"
-    a, b, c = lab.user(sid=ALICE), lab.user(sid=BOB), lab.user("/account", f"{carol}; nick=Account of bobby")
+    both = "device=d9f8e7a6b5c4d3e2f1a0"                                            # (one browser, or one office: no sign of one account)
+    a, b, c = (lab.user(sid=f"{sid}; {both}; {more}") for sid, more in ((ALICE, "remember_token=r1a2b3c4d5"), (BOB, "x=1"), (carol, "nick=Account of bobby")))
     h = lab.start(a, b, c)
     send = lambda path, f: _send(lab, path, f)["id"]          # noqa: E731
     first = {n: send("/x", f) for n, f in zip("abc", (a, b, c))}
@@ -268,6 +259,9 @@ def test_one_account_is_not_two_people(lab):
     for who, ids in (("A", (first["a"], first["b"], send("/account", a))), ("A", (first["a"], send("/x", a), send("/account", b))),
                      ("B", (first["a"], first["b"], send("/account", b)))):
         assert f"both sent with account {who} of this run" in claim(*ids)
+    typed = [_send(lab, "/x", f, headers=[["Cookie", f"remember_token=zz{f}"]])["id"] for f in (a, c)]         # (in place of the account's, or a new one)
+    _send(lab, "/renew", a)
+    assert "both sent with account A of this run" in claim(*typed, send("/account", a))
     other = claim(first["a"], first["c"], send("/account", b))
     assert "both sent with account" not in other and "is also in what the engine added to flow" in other          # (the name in a cookie of C)
 

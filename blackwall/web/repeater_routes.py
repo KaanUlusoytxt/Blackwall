@@ -157,6 +157,10 @@ def _repeater_send_verbatim(reqdata: "RepeaterRequest", reasons: list[str], exac
             resp_body, extra = plain
             notes.append("chunked framing removed from the response body"
                          + (f"; it also carried: {'; '.join(extra)[:500]}" if extra else ""))
+        elif agentpolicy.accounts.mine():       # (a hunt: a value of its accounts would be in pieces between the chunks)
+            resp_body = rawrequest.dechunk_start(resp_body, True)
+            notes.append("response truncated: its chunked framing is odd or cut short, only the data before that is kept")
+            error = error or notes[-1]
     head, _, body = wire.partition(b"\r\n\r\n")
     sent_headers = [(db.header_text(k).strip(tools.HTTP_WS), db.header_text(v).strip(tools.HTTP_WS)) for k, c, v in
                     (h.partition(b":") for h in head.split(b"\r\n")[1:]) if c]

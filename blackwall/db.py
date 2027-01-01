@@ -565,7 +565,7 @@ def iter_flows(
         url_col, path_col = "bw_mask_url(url)", "bw_mask_url(path)"
     if view is not None:
         for name, n, seen in (("open", 1, view.open), ("address", 2, view.address), ("names", 1, view.names), ("text", -1, view.text),
-                              ("headers", 2, view.headers)):
+                              ("headers", 1, view.headers)):
             conn.create_function(f"bw_{name}", n, seen, deterministic=True)
         url_col, path_col = f"bw_address({url_col}, id)", f"bw_address({path_col}, id)"
     if q:
@@ -578,7 +578,7 @@ def iter_flows(
         where.append("(CASE WHEN bw_open(id) THEN " + " OR ".join([
             f"{body_col} LIKE ? {esc} AND bw_text({body_col}) LIKE ? {esc}",
             f"(CAST({resp} AS TEXT) LIKE ? {esc} OR instr({resp}, CAST(? AS BLOB)) > 0) AND bw_text({resp}, status_code, note, error) LIKE ? {esc}",
-            *(f"{raw} LIKE ? {esc} AND bw_headers({col}, id) LIKE ? {esc}"
+            *(f"{raw} LIKE ? {esc} AND bw_headers({col}) LIKE ? {esc}"
               for raw, col in (("req_headers", req_hdr_col), ("resp_headers", resp_hdr_col)))]) + f" ELSE bw_names(id) LIKE ? {esc} END)")
         args += [like, like, like, body_q, like, like, like, like, like, like]
     elif body_q:

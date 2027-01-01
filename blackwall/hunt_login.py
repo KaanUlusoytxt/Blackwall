@@ -91,8 +91,9 @@ def _two_users(a: Account, b: Account) -> None:
     """Each page is asked for with the other session too: what only its own one is shown tells the two users apart (``Account.own``,
     ``theirs``). ValueError when neither page shows a difference."""
     alike, random = [], False
+    theirs = lambda h: _carries(h[0].lower()) or h[0].lower() == "user-agent"         # noqa: E731 - (a session in its own browser)
     for x, y in ((a, b), (b, a)):
-        headers = [h for h in x.headers if not _carries(h[0].lower())] + [h for h in y.renewed(x.url, y.headers) if _carries(h[0].lower())]
+        headers = [h for h in x.headers if not theirs(h)] + [h for h in y.renewed(x.url, y.headers) if theirs(h)]
         try:
             d = _get(x, headers)
         except HTTPException:
@@ -102,8 +103,8 @@ def _two_users(a: Account, b: Account) -> None:
         if replay._failed(d) or not 200 <= d["status_code"] < 300:
             continue
         recorded, now, got = _words(x.recorded_page), _words(x.page), _words(d)
-        own, theirs = recorded & now - got, got - recorded - now
-        mine, other = ({w for w in s if re.search(r"[^\W\d_]{3}", w)} for s in (own, theirs))
+        own = recorded & now - got
+        mine, other = ({w for w in s if re.search(r"[^\W\d_]{3}", w)} for s in (own, got - recorded - now))
         x.own = mine if x.own is None else x.own & mine
         x.theirs.append(other)
         alike.append(not own)
@@ -246,8 +247,8 @@ def _seen(d: dict) -> active.Resp:
 
 def _elsewhere(a: Account) -> bool:
     """Its page says something that a block, a new address or a question for the password would say too. Is the account really logged
-    out? Then another page that the run read with it is no longer given either, and answered as with a broken session. Gone or
-    forbidden counts only while the site's start page is not."""
+    out? Then another page that the run read with it is no longer given either, and answered as with a broken session. Gone, forbidden
+    or sent elsewhere than to a login counts only while the site's start page is not (a block, maintenance)."""
     count = 0
 
     def answer(headers: list, url: str) -> dict:
@@ -259,7 +260,8 @@ def _elsewhere(a: Account) -> bool:
             now = answer(a.renewed(url, a.headers), url)
             if _no_answer(now) or now["status_code"] < 300 and not authz.login_page_now(_seen(now), was) or not _same(now, answer(_broken(a, url), url)):
                 continue
-            if now["status_code"] in (403, 404) and (_no_answer(home := answer(_guest(a), urljoin(url, "/"))) or _same(now, home)):
+            if (now["status_code"] == 403 or now["status_code"] >= 300 and not authz.session_stale(_seen(now))) and (
+                    _no_answer(home := answer(_guest(a), urljoin(url, "/"))) or _same(now, home)):
                 continue
             return True
     except HTTPException:

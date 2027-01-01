@@ -33,7 +33,7 @@ from blackwall import config, db, passive, paths
 
 PROJECT_DIR = Path(config.CONFIG_PATH.parent / "projects")
 # Persistent data that belongs to a project (transient queues are left out).
-TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "target_meta",
+TABLES = ["flows", "ws_flows", "ws_messages", "cookie_jar", "macros", "discovered", "discovered_by", "target_meta",
           "issues", "scan_meta", "dom_events", "ui_state", "agent_findings"]
 NAME_RE = re.compile(r"^[A-Za-z0-9._ -]{1,80}$")
 # Settings that belong to this machine, not to a project: opening a project file keeps the live values, and a

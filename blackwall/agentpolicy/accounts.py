@@ -8,8 +8,8 @@ The agent names an account by the number of its request. Its values stay in the 
 (``Loan``), follows the ones the site renews (``learn``) and takes them out of everything the agent's process gets
 (``hidden``). They live in memory until the token ends; the recorded request and the user's cookie jar stay as they are.
 
-Of the other requests of the user's it reads no more than an outline (``View``, ``outline``): address, names of parameters,
-status, type and sizes. There is no list of what could be a session in them.
+Of every other request of the user's it reads no more than an outline (``View``, ``outline``): address, names of parameters,
+status, type and sizes. So nothing in them has to be recognised as a login.
 
 What the agent's side reads, it also searches and compares: every search, pattern and marker of a hunt runs on the text with
 the values taken out (``shown``, ``seen_row``, ``View``), or asking often enough would tell them letter by letter.
@@ -38,12 +38,9 @@ from blackwall.agentpolicy.runs import _lock, current, owner_key
 MAX_ACCOUNTS = 3                # two users and the third login that an access proof asks (``replay_marker``)
 NAME = re.compile(r"[A-Za-z0-9_-]{1,20}")
 MAX_COOKIES = 300               # a site can make up a new name in every answer
+_SETS = {"set-cookie", "set-cookie2"}
 HIDDEN = "«hidden»"             # something in a request of the user's that this run may not read
 _AWAY = re.compile(r"(?i)(log|sign)[-_]?(in|out|off|on)")
-# Headers that a browser, or the tracing of a page, sends by itself. None is a login
-_ORDINARY = re.compile(r"(?i):.*|accept(-.*)?|user-agent|host|origin|referer|content-(type|length|encoding|language|disposition)|connection|keep-alive"
-                       r"|(proxy-)?connection|cache-control|pragma|upgrade-insecure-requests|sec-(ch|fetch|gpc|purpose)\b.*|dnt|te|expect|range|if-.*"
-                       r"|priority|purpose|save-data|x-requested-with|traceparent|tracestate|baggage|sentry-trace|x-(request|correlation)-id")
 # A piece of what a page says anyway: a word (with a short number behind it), a number (with a unit), a size, a time
 _PLAIN = re.compile(r"(?:[A-Za-z]?[a-z]{0,13}(?:[A-Z][a-z]{2,13})*|[A-Z]{1,13})\d{0,4}|\d{1,13}[A-Za-z]{0,2}|\d{1,5}[xT]\d{1,5}Z?")
 LEAST = 8                       # characters of a value, or of a part of one, that are looked for in text
@@ -181,7 +178,7 @@ class Account:
     that last showed the account's own page. ``rolls``: the site was seen to renew the login."""
 
     def __init__(self, name: str, row: dict) -> None:
-        from blackwall import authz, project
+        from blackwall import active, authz, project
         self.name, self.row, self.flow_id, self.url = name, row, int(row["id"]), str(row["url"])
         self.since = project.generation()
         self.headers = _pairs(json.loads(row["req_headers"] or "[]"))
@@ -221,17 +218,14 @@ class Account:
         self.own: Optional[set[str]] = None
         self.theirs: list[set[str]] = []
         self.values, self.room = Values(), MAX_FORMS
-        for n, v in recorded:
+        # ... with what the site answered it, and a login in its address or body
+        said = _pairs(json.loads(row.get("resp_headers") or "[]"))
+        for n, v in [*recorded, *(c for k, h in said if k.lower() in _SETS for c in _cookies(h.partition(";")[0]))]:
             self._look_for(v, n)
-        for n, v in self.other.items():
+        for n, v in [*self.other.items(), *((k.lower(), v) for k, v in said if _carries(k.lower())),
+                     *authz.other_credentials(active.Base("GET", self.url, self.headers, row.get("req_body"))).items()]:
             self._look_for(_bare(v), n, True)
             self.values.exact.setdefault(v, self.mark(n))
-        self.heard(row.get("resp_headers"))
-
-    def heard(self, stored: Optional[str]) -> None:
-        """An answer to a request of it (its headers as stored): what it sets is a value of the account too."""
-        for n, v in [(n, v) for k, h in _pairs(json.loads(stored or "[]")) if k.lower() in _SETS for n, v in _cookies(h.partition(";")[0])]:
-            self._look_for(v, n)
 
     def mark(self, name: str) -> str:
         """What is shown in the place of a value. The one of a CSRF token can be written into a request (``Loan.fill``)."""
@@ -268,21 +262,6 @@ class Account:
         if any(login not in [v for k, v in headers if k.lower() == name] for name, login in self.login.items()):
             return False
         return bool(self.telling or self.login)
-
-    def alone(self, url: str, headers) -> bool:
-        """Is nothing else in this request that could be a login? (Its cookie next to somebody else's token.) The name of a header
-        does not tell, so each one that no browser sends by itself must be as in the account's own request."""
-        from blackwall import active, authz
-        from blackwall.agentbrowser import is_bot_check_cookie
-        known = self.values.exact
-
-        def plain(part: str) -> bool:
-            name, eq, value = (x.strip() for x in part.partition("="))
-            return not part.strip() or value in known or bool(eq) and (
-                authz._TRACKING_COOKIE.search(name) is not None or is_bot_check_cookie(name) or not _session_name(name) and _piece(value) == value)
-        return all(all(plain(p) for p in v.split(";")) if k.lower() == "cookie" else
-                   _ORDINARY.fullmatch(k) or _csrf(k) or v in known or (k, v) in self.headers for k, v in _pairs(headers)) \
-            and set(authz.other_credentials(active.Base("GET", url, [], None)).values()) <= set(known)
 
     def renewed(self, url: str, headers) -> list[tuple[str, str]]:
         """``headers`` of a request of this account with the values the site has renewed since, and the cookies it added. A
@@ -395,35 +374,25 @@ def _whose(accounts: Iterable[Account], url: str, headers, past: bool = False) -
     return None, None
 
 
-def account_of(row: Any) -> Optional[str]:
-    """The name of the account of the hunt in progress that this stored request went out with: the one it is now or was before."""
-    a = _whose(mine() or (), str(row["url"]), json.loads(row["req_headers"] or "[]"), past=True)[0]
-    return a and a.name
+def accounts_of(row: Any) -> set[str]:
+    """The accounts of the hunt in progress that a login in this stored request belongs to, now or before, also when the agent typed
+    others next to it. (A value that two of them share tells nothing.)"""
+    headers = _pairs(json.loads(row["req_headers"] or "[]"))
+    sent = {(k.lower(), v) for k, v in headers} | {c for k, v in headers if k.lower() == "cookie" for c in _cookies(v)}
+    has = {a.name: {(n, v) for n in a.telling for v in a.past[n]} | set(a.other.items()) for a in mine() or ()}
+    return {name for name, its in has.items() if sent & its - set().union(*(x for n, x in has.items() if n != name))}
 
 
 def dressed(url: str, headers, typed: bool = True) -> Any:
     """``headers`` of a request of the hunt in progress with the User-Agent that the session in it was recorded with (a session the run
-    opened itself, or none: that of the first account): some sites end a session that comes from another browser. One that the
-    agent wrote stays; ``typed`` False: it did not write this one."""
+    opened itself, or none: that of the first account): some sites end a session that comes from another browser. One that is
+    there stays; ``typed`` False: it was not chosen for this request."""
     from blackwall import authz
     accounts = mine()
-    if not accounts or authz.origin_of(url) != authz.origin_of(accounts[0].url):
+    if not accounts or authz.origin_of(url) != authz.origin_of(accounts[0].url) or typed and any(str(h[0]).lower() == "user-agent" for h in headers):
         return headers
     agent = (_whose(accounts, url, headers, past=True)[0] or accounts[0]).agent
-    there = [str(h[1]) for h in headers if str(h[0]).lower() == "user-agent"]
-    if there == [agent] * bool(agent) or typed and not {*there} <= {a.agent for a in accounts}:
-        return headers
     return [h for h in headers if str(h[0]).lower() != "user-agent"] + ([("User-Agent", agent)] if agent else [])
-
-
-def undressed(row: Any, always: bool = False) -> Any:
-    """A stored request without the User-Agent that ``dressed`` gave it, to compare two that went out with different sessions.
-    ``always``: without any."""
-    known = {a.agent for a in mine() or ()}
-    if not known and not always:
-        return row
-    headers = [h for h in json.loads(row["req_headers"] or "[]") if h[0].lower() != "user-agent" or not always and h[1] not in known]
-    return {k: row[k] for k in row.keys()} | {"req_headers": json.dumps(headers)}
 
 
 def _refuse(why: Exception, use: bool, status: int = 400) -> Exception:
@@ -647,7 +616,8 @@ def with_session(item, url: str, use: bool = True) -> tuple[Any, dict]:
 
 def replayed(bases: list, use: bool = True) -> list:
     """The recorded requests [(flow id, request)] of a run_authz call, each one that the hunt in progress may read (``View.open``), as
-    they are replayed: one of an account goes with the session it has now. ``use``: see ``session_row``."""
+    they are replayed: one of an account goes with the session it has now, and each replay with the User-Agent of its session
+    (``dressed``), unless the agent wrote another one. ``use``: see ``session_row``."""
     accounts = mine()
     if not accounts:
         return bases
@@ -660,7 +630,8 @@ def replayed(bases: list, use: bool = True) -> list:
         if a is not None and use:
             _settle(a)
             b = active.Base(b.method, b.url, a.renewed(b.url, b.headers), b.body)
-        out.append((f, b))
+        agent = (a or accounts[0]).agent
+        out.append((f, active.Base(b.method, b.url, [(k, v) for k, v in b.headers if k.lower() != "user-agent" or v != agent], b.body)))
     return out
 
 
@@ -792,21 +763,6 @@ def _in_header(name: str, value: str, mask) -> str:
     return mask(value)
 
 
-_SETS = {"set-cookie", "set-cookie2"}
-
-
-def _mask_headers(headers, request: bool = True) -> list[list[str]]:
-    """The headers of a request of the user's with an account, or (``request`` False) of its answer: names, and no value that could
-    be a session of it. (What the page before had in its query is no part of this request.)"""
-    from blackwall import authz
-
-    def own(name: str, value: str) -> bool:
-        return name in _SETS or _carries(name) or request and name not in ("host", "x-forwarded-host") and bool(
-            authz._RANDOM_COOKIE.fullmatch(value.strip()))
-    return [[k, _in_header(k, v, lambda _v: HIDDEN) if own(k.lower(), v) else f"{v.partition('?')[0]}?{HIDDEN}" if k.lower() == "referer" and "?" in v
-             else v] for k, v in _pairs(headers)]
-
-
 def leaves(headers: Iterable[tuple[str, str]], body: bytes) -> tuple[set[str], bool]:
     """Of a request that follows a redirect to another origin: (names of headers that hold a value of an account, does the body
     hold one?). Those go to their own origin only."""
@@ -835,10 +791,10 @@ def shown(text: str, of: Any) -> str:
     return text
 
 
-NOT_SHOWN = ("this request was not sent by this run, and not with the session of one of its accounts: only its address, the names of its "
-             "parameters, its status, type and sizes are given. Ask the same address with a request of your own")
-NOT_REPLAYED = ("a hunt replays only requests that it sent itself or that carry the session of one of its accounts: ask the same address "
-                "with a request of your own and test that one")
+NOT_SHOWN = ("this request was not sent by this run and is not the one that --session names: only its address, the names of its parameters, "
+             "its status, type and sizes are given. Ask the same address yourself (behind a login with session_from_flow_id)")
+NOT_REPLAYED = ("a hunt replays only requests that it sent itself and the ones that --session names: ask the same address yourself "
+                "(behind a login with session_from_flow_id) and test that request")
 # What a hunt gets of it from a list, as it is
 _OUTLINE = {"id", "flow_id", "created_at", "source", "method", "scheme", "host", "port", "status_code", "resp_size", "state", "msg_count", "last_msg_at"}
 MAX_NAMES = 50
@@ -878,34 +834,20 @@ def _fields(headers, body: Optional[bytes]) -> list[str]:
 
 
 class View:
-    """History as the hunt in progress may read it, and so search it. A request of its own it reads, and one of the user's that
-    went out with the session of an account: with the values of the accounts taken out. Of every other one it has the outline."""
+    """History as the hunt in progress may read it, and so search it: the requests it sent and the ones that ``--session`` names, with
+    the values of the accounts taken out. Of every other request of the user's it has the outline."""
 
     def __init__(self, conn) -> None:
-        self.conn, self.accounts, self.me = conn, mine() or [], owner_key(*current.get())
-        self.known: dict[int, int] = {}
+        from blackwall import project
+        self.conn, self.me = conn, owner_key(*current.get())
+        self.known = {a.flow_id: True for a in mine() or () if a.since == project.begun()}
 
-    def open(self, flow_id: int) -> int:
-        """2: the run sent this request; 1: it is one of an account's; 0: only the outline."""
+    def open(self, flow_id: int) -> bool:
+        """May it read this one as a whole?"""
         if flow_id not in self.known:
-            self.known[flow_id] = self._open(flow_id)
+            r = self.conn.execute("SELECT owner FROM flows WHERE id=?", (flow_id,)).fetchone()
+            self.known[flow_id] = r is not None and r["owner"] == self.me
         return self.known[flow_id]
-
-    def _open(self, flow_id: int) -> int:
-        from blackwall import project, session
-        r = self.conn.execute("SELECT owner, source, url, req_headers, resp_headers FROM flows WHERE id=?", (flow_id,)).fetchone()
-        if r is None or r["owner"] == self.me:
-            return 2 if r else 0
-        if any(a.flow_id == flow_id and a.since == project.begun() for a in self.accounts):
-            return 1
-        headers = json.loads(r["req_headers"] or "[]")
-        a = next((a for a in self.accounts if a.carried(r["url"], headers, past=True) and a.alone(r["url"], headers)), None)
-        if a is None or r["source"] == "raw":
-            return 0
-        a.heard(r["resp_headers"])
-        # (one that sends a password logs in somebody, perhaps somebody else)
-        body = self.conn.execute("SELECT req_body FROM flows WHERE id=?", (flow_id,)).fetchone()[0]
-        return int(not session._sends_password(r["url"].encode() + b"\n" + bytes(body or b"")))
 
     def address(self, text: Optional[str], flow_id: int) -> Optional[str]:
         """``text``: the URL or the path of this request."""
@@ -917,13 +859,13 @@ class View:
             text = text.decode("utf-8", "replace").replace("\0", " ")
         return text and shown(text, dict(zip(("status_code", "note", "error"), of)))
 
-    def headers(self, stored: Optional[str], flow_id: int) -> Optional[str]:
+    def headers(self, stored: Optional[str]) -> Optional[str]:
         """Stored headers (JSON text) of one it may read."""
         try:
             headers = json.loads(stored or "")
         except ValueError:
             return stored
-        return json.dumps(hidden(self.accounts, headers if self.open(flow_id) == 2 else _mask_headers(headers)), ensure_ascii=False)
+        return json.dumps(hidden(mine(), headers), ensure_ascii=False)
 
     def more(self, flow_id: int) -> dict:
         """What the outline of a request has besides its row in a list."""
@@ -979,12 +921,10 @@ def readable(flow: dict) -> dict:
     conn = db.connect()
     try:
         seen = View(conn)
-        kind, more = seen.open(flow["id"]), {} if seen.open(flow["id"]) else seen.more(flow["id"])
+        flow = flow if seen.open(flow["id"]) else outline(flow) | seen.more(flow["id"]) | {"not_shown": NOT_SHOWN}
     finally:
         conn.close()
-    if kind == 1:
-        flow = {**flow, "req_headers": _mask_headers(flow.get("req_headers")), "resp_headers": _mask_headers(flow.get("resp_headers"), False)}
-    return {**(flow if kind else outline(flow) | more | {"not_shown": NOT_SHOWN}), "session_by_engine": True}
+    return {**flow, "session_by_engine": True}
 
 
 # The request as it went out, in one text or as a hex dump: nothing the agent's side reads, and values are cut up in it.

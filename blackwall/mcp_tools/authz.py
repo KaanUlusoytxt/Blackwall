@@ -122,7 +122,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         out["merged_duplicates_note"] = (f"{job['merged_duplicates']} request(s) were NOT tested on their own: another "
                                          "selected one has the same endpoint and parameter names. Test one alone "
                                          "(flow_ids) to compare its values")
-    if job.get("users_requests"):           # a hunt: not its own and not an account's
+    if job.get("users_requests"):           # a hunt: not its own and not named for an account
         out["users_requests"] = job["users_requests"]
     if job.get("other_host_not_tested"):    # a count only: the other host's name is not told
         out["other_host_not_tested"] = job["other_host_not_tested"]

@@ -309,6 +309,7 @@ def test_a_long_plain_answer_does_not_differ_by_its_headers(agent, monkeypatch):
     (b"5\r\nhello\r\n0\r\n\r\nmore", None), (b"x" * 50, None)])
 def test_dechunk_start(body, out):
     assert rawrequest.dechunk_start(body) == out
+    assert rawrequest.dechunk_start(body, odd=True) == (out if out is not None else b"hello" if body.startswith(b"5\r\nhello\r\n") else b"")
 
 
 def test_the_session_of_a_flow_and_the_jar(agent, gate, wire):

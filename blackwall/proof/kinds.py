@@ -21,7 +21,7 @@ from blackwall.agentpolicy import accounts
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
 from blackwall.proof.markers import other_charset
-from blackwall.proof.planning import _owner_rows
+from blackwall.proof.planning import _browser_rows, _owner_rows
 from blackwall.proof.replay import (
     GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _holds, _len_close, _ok, _page_similarity, _text,
 )
@@ -204,6 +204,20 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                      f"owner's own view (flow {oid}) shows it and that view without a session does not), but this is "
                      f"access without a session: whether the data is meant to be public the engine cannot decide, a "
                      f"human confirms it. Not proven", rp) | extra | {"replay_held": True}
+    for what, i, row in _browser_rows(p, rp.rows):
+        x = rp.replay(i, row=row)
+        if (err := _failed(x)):
+            return _fail(f"flow {i} sent with another User-Agent got no complete response: {err}", rp) | extra
+        if what != "owner" and _holds(x, marker):
+            return _fail(f"flow {i} shows the marker to the control identity too when it is sent with the User-Agent of another one: the "
+                         f"browser makes the difference, not the identity", rp) | extra
+        if what == "alive" and not _same_answer(x, oc):
+            return _fail(f"the identities have different User-Agents, and with another one the control identity gets another page (flow {oid}): "
+                         f"the site may bind a session to its browser, or show each browser something else. So it is not known whether the "
+                         f"identity or the User-Agent makes the difference. Not proven", rp) | extra
+        if what == "owner" and not _holds(x, marker):
+            return _fail(f"the owner flow {oid} sent with the User-Agent of the exploit flow {fid} does not show the marker to the owner "
+                         f"either: that the exploit identity does not see it there says nothing about whose data it is", rp) | extra
     return _ok(f"marker seen by this identity in both replays of flow {fid}, absent for the control identity of flow "
                f"{cid} ({diff}); it is the owner's data: shown by the owner's own view (flow {oid}) and absent from "
                f"that view asked with the exploit identity's session; whether that data is private is for a human to "

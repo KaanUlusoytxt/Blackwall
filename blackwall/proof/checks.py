@@ -14,7 +14,8 @@ from blackwall.proof import fileread, scriptrun, smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
-    identity_only_variant, one_param_variant, plain_read, same_host, shared_login, state_param_diff, wire_path,
+    identity_only_variant, one_param_variant, own_browsers, plain_read, same_host, shared_login, state_param_diff, wire_path,
+    without_browser,
 )
 from blackwall.proof.markers import (
     _MarkerText, _SENT_BY, marker_elsewhere, marker_in_request, marker_sent, marker_written, other_charset,
@@ -82,17 +83,20 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         return fileread.check(proof, rows, vuln_class)
     if kind == "script_run":
         return scriptrun.check(proof, rows, vuln_class)
-    # A hunt sends each account's session with the User-Agent of its browser: a part of the identity. (``again``: its accounts are
-    # no longer known, and with any other difference in it the finding would not have been recorded.)
-    rows = {i: accounts.undressed(r, again) for i, r in rows.items()}
     if kind in ("timing", "differential"):
         _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
         # the owner flow of an access proof is the OWNER's own view (another request): bound in _check_marker
         bound = [i for i in ids if i != proof.get("owner_flow_id")]
+        # ... and there each identity may have a browser of its own: the replays look whether that made the difference. (``again``: a
+        # human verifies a finding that was recorded; its accounts are no longer known.)
+        if (again or accounts.mine()) and own_browsers(proof, rows):
+            sent = {i: without_browser(rows[i]) for i in bound}
+        else:
+            sent = rows
         for n, a in enumerate(bound):
             for b in bound[n + 1:]:
-                if (why := bind_reason(a, rows[a], b, rows[b])):
+                if (why := bind_reason(a, sent[a], b, sent[b])):
                     raise ProofError(why)
     if kind == "replay_marker":
         _check_marker(proof, rows, vuln_class, owner)
@@ -125,7 +129,8 @@ def _check_smuggling(proof: dict, rows: dict, vuln_class: str) -> None:
 
 # A hunt reads every value of an account as one mark, so a comparison of what it reads is not enough
 SESSION_CHANGED = ("they carry different values of an account where you read the same mark (the site renewed its session in between). Send "
-                   "them again, one right after the other, or in one run_race where every answer renews it")
+                   "them again, one right after the other, or in one run_race where every answer renews it (the default policy lets a human "
+                   "approve that first; without it, record the finding without a proof and go on)")
 
 
 def _check_one_param(proof: dict, rows: dict) -> None:
@@ -198,11 +203,11 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
             raise ProofError(f"the control flow {cid} must be flow {fid} with ONE parameter value changed: {why}")
         return
     oid = proof.get("owner_flow_id")
-    used = [(i, accounts.account_of(rows[i])) for i in (fid, cid, oid) if i]
+    used = [(i, accounts.accounts_of(rows[i])) for i in (fid, cid, oid) if i]
     for n, (i, who) in enumerate(used):
-        if (j := next((j for j, other in used[:n] if who and who == other), None)):
-            raise ProofError(f"flows {j} and {i} were both sent with account {who} of this run: the exploit, the control and the owner must be "
-                             "three different accounts")
+        if (j := next((j for j, other in used[:n] if who & other), None)):
+            raise ProofError(f"flows {j} and {i} were both sent with account {min(who & dict(used)[j])} of this run: the exploit, the control "
+                             "and the owner must be three different accounts")
     mine = _session_identity(a)
     people = [rows[i] for i in (fid, cid, oid) if i]
     if cid is None and mine:
@@ -215,7 +220,7 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
                 f"echo of your own input proves nothing (pick text only the response can contain; for XSS use "
                 f"reflection: true)")
     if cid is not None:
-        desc, why = identity_only_variant(a, b)
+        desc, why = identity_only_variant(without_browser(a), without_browser(b))      # (see ``bind_reason`` above)
         if not desc:
             raise ProofError(f"the control flow {cid} must be the same request as flow {fid} with another identity: "
                              f"{why}")

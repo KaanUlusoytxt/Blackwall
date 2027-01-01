@@ -50,6 +50,11 @@ CREATE TABLE IF NOT EXISTS discovered (
     created_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_discovered_host ON discovered (host);
+CREATE TABLE IF NOT EXISTS discovered_by (      -- which agent runs found the link too (``source_flow`` is only the first)
+    owner       TEXT NOT NULL,          -- flows.owner
+    url         TEXT NOT NULL,
+    UNIQUE (owner, url)
+);
 CREATE TABLE IF NOT EXISTS target_meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -292,6 +297,7 @@ def _analyze(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]]) -> int:
 
 def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int]) -> None:
     now = time.time()
+    found_in = conn.execute("SELECT owner FROM flows WHERE id=?", (source_flow,)).fetchone()
     for url, kind in links:
         try:
             sp = urlsplit(url)
@@ -308,6 +314,8 @@ def record_links(conn, links: list[tuple[str, str]], source_flow: Optional[int])
                      " ON CONFLICT(url) DO UPDATE SET source_flow=excluded.source_flow"
                      " WHERE discovered.source_flow IS NULL AND excluded.source_flow IS NOT NULL",
                      (url, sp.hostname.lower(), path, kind, source_flow, now))
+        if found_in is not None and found_in["owner"]:
+            conn.execute("INSERT OR IGNORE INTO discovered_by (owner, url) VALUES (?,?)", (found_in["owner"], url))
 
 
 def _default_port(scheme: Optional[str]) -> int:
@@ -323,9 +331,10 @@ def _discovered(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]], host:
                         f" LEFT JOIN flows f ON f.id = d.source_flow {where} ORDER BY d.id", args)
     if flow_ok is None:
         return list(rows)
+    own = () if view is None else {r["url"] for r in conn.execute("SELECT url FROM discovered_by WHERE owner=?", (view.me,))}
     return [r for r in rows
             if flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)
-            and (view is None or view.open(r["src_id"]))]
+            and (view is None or r["url"] in own or view.open(r["src_id"]))]
 
 
 def sitemap(conn, host: Optional[str] = None,

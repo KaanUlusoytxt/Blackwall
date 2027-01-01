@@ -131,6 +131,9 @@ SECOND_LOOK = {
     "the password is asked for in place": (_to("/login"), lambda req: _html("<h1>Is it you?</h1><input type=password name=p>"), None, None, None),
     "a field for a new password": (_to("/login"), lambda req: _html(f"<p>Account of alice</p><p>{TEXT}</p><h2>Security</h2>{NEWS}<input type=password name=new>"),
                                    None, None, False),
+    "maintenance": (_to("/login"), _to("/maintenance"), _to("/maintenance"), _to("/maintenance"), None),
+    "logged out, sent to a page for visitors": (_to("/login"), _to("/hello"), _to("/hello"), None, True),
+    "logged out, and the start page wants a login": (_to("/hello"), _to("/login"), _to("/login"), _to("/login"), True),
     "logged out, another way to the login": (_to("/login"), _to("/signin"), _to("/signin"), None, True),
     "logged out, in other words": (_to("/login"), lambda req: _html("<h1>Your session has expired</h1>"), _to("/login"), None, True),
 }
@@ -145,7 +148,7 @@ def test_what_a_block_or_a_new_address_says_too_needs_another_page(lab, at_once,
     def answers(path):
         def answer(req):
             user = lab.site.who.get(lab.site.sid(req))
-            if now.get(path) and (user or path == "/" or visitor in (MISSING, FORBIDDEN) or closed):
+            if now.get(path) and (user or path == "/" or visitor in (MISSING, FORBIDDEN) or start or closed):
                 return now[path](req)
             return _html(f"<p>{'Account' if path == '/me' else 'Orders'} of {user}</p><p>{TEXT}</p>") if user else visitor(req)
         return answer

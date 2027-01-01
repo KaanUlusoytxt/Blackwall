@@ -11,16 +11,21 @@ from blackwall import agentpolicy
 from blackwall.proof import fileread, scriptrun, smuggling
 from blackwall.proof.base import ProofError, REQUEST_TIMEOUT_S
 from blackwall.proof.spec import schedule
-from blackwall.proof.flows import IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _shown, describe_state_diff
+from blackwall.proof.flows import (
+    IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _session_identity, _shown, browser_of, describe_state_diff, own_browsers,
+)
 from blackwall.proof.boolean import PROBE_ROUNDS, _diff_info, _probe_rows
 
 
-def _as_identity(row, ident_row, label: str = "") -> dict:
+def _as_identity(row, ident_row, label: str = "", browser=None) -> dict:
     """A copy of ``row`` sent as the identity of ``ident_row``: its Cookie / Authorization / identity headers replaced
     by those of ``ident_row`` (none when it has none, or when ``ident_row`` is None). Its id is the negative of the
-    row's (a derived request with no stored answer of its own)."""
+    row's (a derived request with no stored answer of its own). ``browser``: with the User-Agent of this request (an
+    empty one when it has none and ``ident_row`` has)."""
     d = dict(row)
-    hs = [[k, v] for k, v in _headers_of(row) if k.lower() not in IDENTITY_HEADERS]
+    hs = [[k, v] for k, v in _headers_of(row) if k.lower() not in IDENTITY_HEADERS and (browser is None or k.lower() != "user-agent")]
+    if browser is not None and (browser_of(browser) or ident_row is not None and browser_of(ident_row)):
+        hs.append(["User-Agent", browser_of(browser)])
     if ident_row is not None:
         hs += [[k, v] for k, v in _headers_of(ident_row) if k.lower() in IDENTITY_HEADERS]
     d["req_headers"] = json.dumps(hs)
@@ -34,11 +39,33 @@ def _owner_rows(proof: dict, rows: dict) -> list:
     request itself, else the request the engine builds from it (as the exploit identity; in round 1 with a control
     also as the control identity and without any session)."""
     own, fid, cid = proof["owner_flow_id"], proof["flow_id"], proof.get("control_flow_id")
-    oa = _as_identity(rows[own], rows[fid], _OWNER_AS_EXPLOIT)
+    each = own_browsers(proof, rows)        # (a session in the browser of another one may be ended by the site)
+    oa = _as_identity(rows[own], rows[fid], _OWNER_AS_EXPLOIT, rows[fid] if each else None)
     first = [None, oa]
     if cid:
-        first += [_as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL), _as_identity(rows[own], None, _OWNER_AS_GUEST)]
+        control = rows[cid] if each else None
+        first += [_as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL, control), _as_identity(rows[own], None, _OWNER_AS_GUEST, control)]
     return first + [None, oa]
+
+
+def _browser_rows(proof: dict, rows: dict) -> list[tuple[str, int, dict]]:
+    """[(what it is, flow id, request)]: what an access proof sends last when its identities have different browsers, to see that the
+    User-Agent is not what makes the difference. The session of the exploit identity stays in its browser, and the owner's leaves it
+    only after the control's got its page in another one: a site that binds a session to its browser may end it.
+    "alive": is the control still logged in there; "control": its request with the User-Agent of the exploit; "owner": the
+    owner's view with that."""
+    own, fid, cid = proof.get("owner_flow_id"), proof["flow_id"], proof.get("control_flow_id")
+    if not cid or not own_browsers(proof, rows) or not _session_identity(rows[fid]):
+        return []
+    exploit, control, owner = (browser_of(rows[i]) for i in (fid, cid, own))
+    if exploit == control == owner:
+        return []
+    out = [("alive", own, _as_identity(rows[own], rows[cid], _OWNER_AS_CONTROL + _ELSEWHERE, rows[own if exploit == control else fid]))]
+    if exploit != control:
+        out.append(("control", cid, _as_identity(rows[cid], rows[cid], "the control request" + _ELSEWHERE, rows[fid])))
+    if exploit != owner:
+        out.append(("owner", own, _as_identity(rows[own], rows[own], "the owner's view" + _ELSEWHERE, rows[fid])))
+    return out
 
 
 # -- cost / approval text: the SAME plan the send_request gate makes ------------------------------------------
@@ -63,6 +90,7 @@ def request_of(row, timeout: float = REQUEST_TIMEOUT_S, swap: Optional[tuple[str
 _OWNER_AS_EXPLOIT = "the owner's view sent with the exploit identity's session (built by the engine)"
 _OWNER_AS_CONTROL = "the owner's view sent with the control identity's session (built by the engine)"
 _OWNER_AS_GUEST = "the owner's view sent without any session (built by the engine)"
+_ELSEWHERE = ", with the User-Agent of another identity"
 _WITNESS_AS_GUEST = "the session flow sent without any session (built by the engine)"
 
 
@@ -113,6 +141,7 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
         for n, f in enumerate(sched):
             if f == own and (r := next(built)) is not None:
                 out[n] = derived(r, r["_label"], own)
+        out += [derived(r, r["_label"], f) for _what, f, r in _browser_rows(proof, rows)]
     if proof["kind"] == "differential":
         t = proof["true_flow_ids"][0]
         info = _diff_info(proof, rows)
